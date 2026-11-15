@@ -425,6 +425,7 @@ async fn run(state: &AppState, p: &Participant, name: &str, args: &Map<String, V
                 description: s(args, "description").unwrap_or_default().to_string(),
                 lane: s(args, "lane").map(str::to_string),
                 target_branch: None,
+                template: None,
             };
             let mut permissions = Map::new();
             permissions.insert("merge".into(), Value::Bool(false));

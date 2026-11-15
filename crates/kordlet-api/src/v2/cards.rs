@@ -9,6 +9,8 @@
 //!   run that is running a steerable stage now; `redirect` is an interrupt whose text says to drop the current
 //!   approach. With nothing running, 409 `not_running`. A key seen before answers that steer again (even after its
 //!   step ended); the same key with other guidance is 409 `idempotency_mismatch`.
+//! - `POST /api/v2/cards/<id>/accept`: `WorkflowTemplates`, the owner's acceptance (or refusal) of the `human` phase
+//!   of the card's workflow run that waits for them; 409 when no such phase waits.
 //!
 //! Every answer is a typed shape of `kordlet_types::api`; every failure is the v2 error envelope.
 
@@ -18,7 +20,9 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use http::{HeaderMap, StatusCode};
 use kordlet_domain::{Actor, Command, Reply, Submission, View};
-use kordlet_types::api::cards::{CardCreate, CardMove, CardView, SteerDelivery, SteerMode, SteerRequest, SteerView};
+use kordlet_types::api::cards::{
+    CardAccept, CardCreate, CardMove, CardView, SteerDelivery, SteerMode, SteerRequest, SteerView,
+};
 use kordlet_types::api::common::{IDEMPOTENCY_HEADER, Page, valid_idempotency_key};
 use kordlet_types::api::runs::{RunView, StepView};
 use serde::Deserialize;
@@ -64,6 +68,10 @@ pub fn card_view(view: &dyn View, doc: &Value) -> CardView {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default(),
+        template: doc
+            .as_object()
+            .and_then(kordlet_domain::workflow::engine::template_id)
+            .map(str::to_string),
         revision: doc.get("revision").and_then(Value::as_i64).unwrap_or(0),
         created_at: text(doc, "created_at").to_string(),
         updated_at: text(doc, "updated_at").to_string(),
@@ -109,6 +117,10 @@ pub fn run_view(view: &dyn View, run_id: &str) -> Option<RunView> {
         created_at: text(&run, "created_at").to_string(),
         updated_at: text(&run, "updated_at").to_string(),
         steps,
+        workflow: run
+            .get(kordlet_domain::workflow::engine::STATE_FIELD)
+            .filter(|w| w.is_object())
+            .cloned(),
     })
 }
 
@@ -277,6 +289,9 @@ pub(crate) async fn create_card(
     if let Some(branch) = &create.target_branch {
         v1.insert("target_branch".into(), json!(branch));
     }
+    if let Some(template) = &create.template {
+        v1.insert(kordlet_domain::workflow::engine::TEMPLATE_FIELD.into(), json!(template));
+    }
     v1.insert("idempotency_key".into(), json!(format!("v2:{key}")));
     let reply = state
         .controller
@@ -361,6 +376,63 @@ async fn post_move(
             seen.pop_front();
         }
         seen.push_back((key, id, request.lane, answer.clone()));
+    }
+    Ok(json_ok(StatusCode::OK, &answer))
+}
+
+/// `WorkflowTemplates`: the owner accepts (or refuses) the `human` phase of the card's workflow run that waits for
+/// them. The acceptance is the phase's receipt, recorded by the controller; a phase that does not wait is 409. A key
+/// seen before answers what it did then (kept with the moves' keys: one key, one mutation).
+async fn post_accept(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    let key = mutation_key(&state, &headers)?;
+    let request: CardAccept = strict(&body)?;
+    let what = format!("accept:{}:{}", request.phase, request.accepted);
+    let prior = moves()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, ..)| *k == key)
+        .cloned();
+    if let Some((_, card, done, answer)) = prior {
+        if card != id || done != what {
+            return Err(V2Error::coded(
+                ApiError::Conflict("This idempotency key was used for another change".into()),
+                "idempotency_mismatch",
+            ));
+        }
+        return Ok(json_ok(StatusCode::OK, &answer));
+    }
+    state.controller.live().card(&id).ok_or(ApiError::NotFound)?;
+    state
+        .controller
+        .submit(Submission::new(
+            Command::Card(kordlet_domain::command::card::Cmd::WorkflowAccept {
+                card_id: Some(id.clone()),
+                run_id: None,
+                phase: request.phase,
+                accepted: request.accepted,
+                actor: "owner".into(),
+            }),
+            Actor::new("owner"),
+        ))
+        .await
+        .map_err(ApiError::from)?;
+    let live = state.controller.live();
+    let card = live.card(&id).ok_or(ApiError::NotFound)?.to_v1();
+    let answer = serde_json::to_value(card_view(&*live, &card)).unwrap_or(Value::Null);
+    {
+        let mut seen = moves().lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= MOVE_KEYS {
+            seen.pop_front();
+        }
+        seen.push_back((key, id, what, answer.clone()));
     }
     Ok(json_ok(StatusCode::OK, &answer))
 }
@@ -589,6 +661,9 @@ pub fn openapi() -> Value {
             "/api/v2/cards/{id}/move": {"post": {"operationId": "moveCard", "parameters": both(&id, &mutation),
                 "requestBody": body("CardMove"),
                 "responses": with_failure(answer("200", "CardView", "The card in its new lane"))}},
+            "/api/v2/cards/{id}/accept": {"post": {"operationId": "acceptCardPhase", "parameters": both(&id, &mutation),
+                "requestBody": body("CardAccept"),
+                "responses": with_failure(answer("200", "CardView", "The card after the owner's acceptance"))}},
             "/api/v2/cards/{id}/runs": {"get": {"operationId": "listCardRuns", "parameters": id,
                 "responses": with_failure(answer("200", "RunViewPage", "The card's runs, newest first"))}},
             "/api/v2/cards/{id}/steers": {"post": {"operationId": "steerCard", "parameters": both(&id, &mutation),
@@ -623,4 +698,5 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .route("/api/v2/cards/{id}/runs", get(get_card_runs))
         .route("/api/v2/cards/{id}/move", post(post_move))
         .route("/api/v2/cards/{id}/steers", post(post_steer))
+        .route("/api/v2/cards/{id}/accept", post(post_accept))
 }

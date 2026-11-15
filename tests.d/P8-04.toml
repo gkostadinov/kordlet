@@ -2,4 +2,5 @@
 package = "P8-04"
 
 [added]
-kordlet-domain = 5
+kordlet-compat-v1 = 1
+kordlet-domain = 13

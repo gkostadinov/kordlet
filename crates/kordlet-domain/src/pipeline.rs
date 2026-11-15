@@ -977,6 +977,16 @@ pub fn submit(
             return Err(bad("External plan requires the enrolled repository base_commit"));
         }
     }
+    // `WorkflowTemplates`: a run on a template other than `code-change` (a card's, or the submission's own). Absent,
+    // the request and its digest are v1's.
+    let asked = match lane_context {
+        Some(lane) => lane.get(crate::workflow::engine::TEMPLATE_FIELD),
+        None => body.get(crate::workflow::engine::TEMPLATE_FIELD),
+    };
+    let workflow = crate::workflow::engine::checked(ctx, asked)?;
+    if workflow.is_some() && !external.is_null() {
+        return Err(bad("A workflow template run takes no external plan"));
+    }
     let mut digest_fields = vec![
         json!(project),
         json!(idea),
@@ -987,6 +997,9 @@ pub fn submit(
     ];
     if let Some(lane) = lane_context {
         digest_fields.push(lane.clone());
+    }
+    if let Some(id) = &workflow {
+        digest_fields.push(json!({"template": id}));
     }
     let digest_text = py::dumps(&Value::Array(digest_fields), true);
     let digest = kordlet_types::sha256(digest_text.as_bytes()).to_vec();
@@ -1027,6 +1040,9 @@ pub fn submit(
     doc.insert("terminal_permissions".into(), Value::Object(permissions));
     doc.insert("created_at".into(), now.clone());
     doc.insert("updated_at".into(), now);
+    if let Some(id) = &workflow {
+        doc.insert(crate::workflow::engine::TEMPLATE_FIELD.into(), json!(id));
+    }
     if let Some(lane) = lane_context {
         let card_id = py::identifier(lane.get("card_id"), "card id")?;
         doc.insert("execution_mode".into(), json!("lane"));
@@ -1088,67 +1104,74 @@ pub fn submit(
     let run_id = run.id().to_string();
     let idea_text = run.str("idea").to_string();
     put_message(ctx, &mut out, &run_id, "user", &idea_text);
-    let mut vars = plan_brief_vars(&p, &idea_text)?;
-    // `PlanDedupe`: the planner searches the destination for the same feature first (empty with the flag off).
-    vars.task_shape.push_str(crate::dedupe::note(
-        ctx.flags.on(kordlet_types::Flag::PlanDedupe),
-        crate::dedupe::PLAN_NOTE,
-    ));
-    // `RoleRouting`: an Auto card's planner takes the brain's route; an external plan runs no planner session.
-    let routed = if external.is_null() {
-        crate::routing_policy::route_step(ctx, &run.cur, "plan", Some(&brain), &allowed, &Map::new())
+    if let Some(t) = workflow.as_deref().and_then(crate::workflow::engine::template) {
+        // A template run starts its first phases; it has no planner (`workflow::engine`).
+        on_top_mut(ctx, &mut out, |ctx, out| {
+            crate::workflow::engine::start(ctx, out, &mut run, &t)
+        })?;
     } else {
-        None
-    };
-    let (planner_harness, role_route) = match routed {
-        Some(routed) => {
-            out.extend(routed.card_event);
-            (routed.harness, Some(routed.record))
+        let mut vars = plan_brief_vars(&p, &idea_text)?;
+        // `PlanDedupe`: the planner searches the destination for the same feature first (empty with the flag off).
+        vars.task_shape.push_str(crate::dedupe::note(
+            ctx.flags.on(kordlet_types::Flag::PlanDedupe),
+            crate::dedupe::PLAN_NOTE,
+        ));
+        // `RoleRouting`: an Auto card's planner takes the brain's route; an external plan runs no planner session.
+        let routed = if external.is_null() {
+            crate::routing_policy::route_step(ctx, &run.cur, "plan", Some(&brain), &allowed, &Map::new())
+        } else {
+            None
+        };
+        let (planner_harness, role_route) = match routed {
+            Some(routed) => {
+                out.extend(routed.card_event);
+                (routed.harness, Some(routed.record))
+            }
+            None => (brain.clone(), None),
+        };
+        let (rendered, kit_executor) =
+            crate::prompts::render_step_marked(ctx, &run.cur, &planner_harness, &PromptVars::PlanBrief(vars));
+        let prompt = rendered.text;
+        let planner_opts = StepOptions {
+            harness: Some(planner_harness),
+            kit_executor,
+            role_route,
+            ..StepOptions::default()
+        };
+        let mut planner = on_top_mut(ctx, &mut out, |ctx, out| {
+            job(ctx, out, &mut run, "plan", &prompt, planner_opts)
+        })?;
+        if let Some(card_id) = lane_card {
+            let more = on_top(ctx, &out, |ctx| {
+                let card = ctx.view.card(&card_id);
+                card.map(|card| crate::board::deps::prepare(ctx, &card, &run.run(), &planner.step()))
+            });
+            out.extend(more.ok_or(Rejection::NotFound)?);
         }
-        None => (brain.clone(), None),
-    };
-    let (rendered, kit_executor) =
-        crate::prompts::render_step_marked(ctx, &run.cur, &planner_harness, &PromptVars::PlanBrief(vars));
-    let prompt = rendered.text;
-    let planner_opts = StepOptions {
-        harness: Some(planner_harness),
-        kit_executor,
-        role_route,
-        ..StepOptions::default()
-    };
-    let mut planner = on_top_mut(ctx, &mut out, |ctx, out| {
-        job(ctx, out, &mut run, "plan", &prompt, planner_opts)
-    })?;
-    if let Some(card_id) = lane_card {
-        let more = on_top(ctx, &out, |ctx| {
-            let card = ctx.view.card(&card_id);
-            card.map(|card| crate::board::deps::prepare(ctx, &card, &run.run(), &planner.step()))
-        });
-        out.extend(more.ok_or(Rejection::NotFound)?);
-    }
-    if let Value::Object(plan) = &external {
-        planner.set("status", json!("succeeded"));
-        planner.set("completed_at", json!(v1_now(ctx.now)));
-        planner.set("external", Value::Bool(true));
-        planner.set(
-            "result",
-            json!({"ok": true, "summary": py::dumps(&Value::Object(plan.clone()), false),
-                "data": {"git": {"base_commit": base_commit, "head": base_commit}}}),
-        );
-        planner.put(&mut out);
-        // v1 sets `brain_mode` on the dict and `_advance` writes it with the plan; a seam starts from the stored
-        // run, so it is written here first.
-        run.set("brain_mode", json!("external"));
-        run.put(&mut out);
-        let (run_now, step_now) = (run.run(), planner.step());
-        let more = on_top(ctx, &out, |ctx| try_advance(ctx, &run_now, &step_now))?;
-        out.extend(more);
-        event(
-            &mut out,
-            "plan.submitted_external",
-            json!({"harness": brain, "source": source}),
-            Some(&run_id),
-        );
+        if let Value::Object(plan) = &external {
+            planner.set("status", json!("succeeded"));
+            planner.set("completed_at", json!(v1_now(ctx.now)));
+            planner.set("external", Value::Bool(true));
+            planner.set(
+                "result",
+                json!({"ok": true, "summary": py::dumps(&Value::Object(plan.clone()), false),
+                    "data": {"git": {"base_commit": base_commit, "head": base_commit}}}),
+            );
+            planner.put(&mut out);
+            // v1 sets `brain_mode` on the dict and `_advance` writes it with the plan; a seam starts from the stored
+            // run, so it is written here first.
+            run.set("brain_mode", json!("external"));
+            run.put(&mut out);
+            let (run_now, step_now) = (run.run(), planner.step());
+            let more = on_top(ctx, &out, |ctx| try_advance(ctx, &run_now, &step_now))?;
+            out.extend(more);
+            event(
+                &mut out,
+                "plan.submitted_external",
+                json!({"harness": brain, "source": source}),
+                Some(&run_id),
+            );
+        }
     }
     event(
         &mut out,
@@ -1362,6 +1385,10 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
         if let Some(reason) = reason {
             return Ok(crate::ci_recovery::hold(ctx, run, &reason, Some(step)));
         }
+    }
+    // `WorkflowTemplates`: a run on a template other than `code-change` is advanced by its template's phases.
+    if let Some(advanced) = crate::workflow::engine::on_step(ctx, run, step) {
+        return advanced;
     }
     if run_row.get("kind") == &json!("brainstorm") && stage == "brainstorm" {
         return Ok(crate::brainstorm::complete(ctx, run, step));
@@ -1579,7 +1606,7 @@ fn plan_dedupe(view: &dyn View, run: &Map<String, Value>, head: &str, said: &str
 /// v1's queueing of the review after a successful test (`controller.py:1515-1524`): the project's review harness (the
 /// planner's when it is not allowed), the brief on the card's kit, depending on `depends_on`. `gate` marks a review
 /// started beside its test (`ParallelGates`).
-fn queue_review(
+pub(crate) fn queue_review(
     ctx: &mut Ctx<'_>,
     out: &mut Vec<NewEvent>,
     run_row: &mut Row,

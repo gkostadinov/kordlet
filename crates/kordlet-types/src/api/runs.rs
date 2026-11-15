@@ -21,6 +21,10 @@ pub struct RunView {
     pub created_at: String,
     pub updated_at: String,
     pub steps: Vec<StepView>,
+    /// `WorkflowTemplates`: a template run's progress, `{phases: {<id>: {status, ...}}, receipts: {<name>: {phase,
+    /// ref, at}}, lane}`; only verified receipts are in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<serde_json::Value>,
 }
 
 /// One phase instance of a run.

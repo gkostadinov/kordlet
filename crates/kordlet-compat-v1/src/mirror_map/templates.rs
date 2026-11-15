@@ -68,6 +68,36 @@ pub fn park(doc: &mut Value) {
     }
 }
 
+/// v1's board lanes (`swarmhub/board.py` `LANES`).
+pub const V1_LANES: [&str; 6] = ["backlog", "plan", "implement", "test", "review", "done"];
+
+/// Places a card on a template other than `code-change` that stands in one of its template's own lanes (`gather`,
+/// `build`, `capture`, ...), at the top of the row or under `data`, in v1's Plan lane, where v1 shows it with its
+/// parked run (blocked) and offers Backlog or Plan. A held card (`PlanDedupe`) is the dedupe map's.
+pub fn place_card(doc: &mut Value) {
+    let templated = |v: &Value| {
+        v.get(TEMPLATE)
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty() && t != PARITY)
+    };
+    if !templated(doc) && !doc.get("data").is_some_and(templated) {
+        return;
+    }
+    let place = |v: &mut Value| {
+        let foreign = v
+            .get("lane")
+            .and_then(Value::as_str)
+            .is_some_and(|l| !V1_LANES.contains(&l) && l != "held");
+        if foreign {
+            v["lane"] = json!("plan");
+        }
+    };
+    place(doc);
+    if let Some(data) = doc.get_mut("data") {
+        place(data);
+    }
+}
+
 impl MirrorMap for Map {
     fn flag(&self) -> Flag {
         Flag::WorkflowTemplates
@@ -76,6 +106,7 @@ impl MirrorMap for Map {
     fn to_v1(&self, view: &dyn View, doc: &mut Value) {
         let _ = view;
         park(doc);
+        place_card(doc);
     }
 
     fn at_handback(&self, ctx: &mut Ctx<'_>) -> Vec<NewEvent> {
@@ -125,6 +156,33 @@ mod tests {
             json!({"id": "run-4", "status": "completed", "data": {"status": "completed", "template": "research"}}),
             json!({"id": "job-1", "run_id": "run-1", "status": "queued", "data": {"run_id": "run-1", "status": "queued",
                 "template": "research"}}),
+        ] {
+            let before = other.clone();
+            Map.to_v1(&view, &mut other);
+            assert_eq!(other, before);
+        }
+    }
+
+    #[test]
+    fn a_templated_card_in_its_templates_own_lane_reaches_v1_in_plan() {
+        let view = kordlet_domain::view::MemView::new();
+        let mut row = json!({"id": "card-1", "lane": "gather", "run_id": "run-1",
+            "data": {"id": "card-1", "lane": "gather", "template": "research", "run_id": "run-1"}});
+        Map.to_v1(&view, &mut row);
+        assert_eq!(
+            (row["lane"].as_str(), row["data"]["lane"].as_str()),
+            (Some("plan"), Some("plan"))
+        );
+        assert_eq!(
+            row["data"]["template"], "research",
+            "the template stays for the next flip"
+        );
+        for mut other in [
+            json!({"id": "card-2", "lane": "review", "data": {"lane": "review", "template": "qa-visual"}}),
+            json!({"id": "card-3", "lane": "done", "data": {"lane": "done", "template": "research"}}),
+            json!({"id": "card-4", "lane": "held", "data": {"lane": "held", "template": "research"}}),
+            json!({"id": "card-5", "lane": "gather", "data": {"lane": "gather"}}),
+            json!({"id": "card-6", "lane": "gather", "data": {"lane": "gather", "template": "code-change"}}),
         ] {
             let before = other.clone();
             Map.to_v1(&view, &mut other);

@@ -1,6 +1,25 @@
 {
   "components": {
     "schemas": {
+      "CardAccept": {
+        "additionalProperties": false,
+        "description": "`POST /api/v2/cards/<id>/accept`: the owner's acceptance of a `human` phase of the card's workflow run.",
+        "properties": {
+          "accepted": {
+            "description": "`true` records the acceptance receipt and the run goes on; `false` fails the run at the phase.",
+            "type": "boolean"
+          },
+          "phase": {
+            "description": "The phase that waits for the owner (its id in the template).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "phase",
+          "accepted"
+        ],
+        "type": "object"
+      },
       "CardCreate": {
         "additionalProperties": false,
         "description": "`POST /api/v2/cards`.",
@@ -20,6 +39,13 @@
             "type": "string"
           },
           "target_branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "template": {
+            "description": "`WorkflowTemplates`: a workflow template other than `code-change` (`experiment`, `ops-change`, `research`,\n`qa-visual`); refused while the flag is off.",
             "type": [
               "string",
               "null"
@@ -98,6 +124,13 @@
             ]
           },
           "target_branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "template": {
+            "description": "`WorkflowTemplates`: the card's workflow template when it is not `code-change`; its lanes are the template's.",
             "type": [
               "string",
               "null"
@@ -245,6 +278,9 @@
           },
           "updated_at": {
             "type": "string"
+          },
+          "workflow": {
+            "description": "`WorkflowTemplates`: a template run's progress, `{phases: {<id>: {status, ...}}, receipts: {<name>: {phase,\nref, at}}, lane}`; only verified receipts are in it."
           }
         },
         "required": [
@@ -598,6 +634,70 @@
               }
             },
             "description": "The card"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The v2 error envelope"
+          }
+        }
+      }
+    },
+    "/api/v2/cards/{id}/accept": {
+      "post": {
+        "operationId": "acceptCardPhase",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CardAccept"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardView"
+                }
+              }
+            },
+            "description": "The card after the owner's acceptance"
           },
           "default": {
             "content": {

@@ -27,6 +27,18 @@ pub enum Cmd {
     Delete { card_id: String, body: Map<String, Value> },
     /// `POST /api/v1/cards/<id>/restore` (owner only).
     Restore { card_id: String, body: Map<String, Value> },
+    /// `WorkflowTemplates`: a template run's phase approval was decided or expired; the run records the verified
+    /// approval and moves on, or fails at the phase (`workflow::engine::resume`). Submitted by [`react`].
+    WorkflowResume { run_id: String },
+    /// `WorkflowTemplates`: the owner accepts (or refuses) a `human` phase of a template run, named by its card or
+    /// its run (`POST /api/v2/cards/<id>/accept`). `actor` is the authenticated submitter; only the owner decides.
+    WorkflowAccept {
+        card_id: Option<String>,
+        run_id: Option<String>,
+        phase: String,
+        accepted: bool,
+        actor: String,
+    },
 }
 
 /// Replies of the `card` family.
@@ -45,6 +57,18 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         Cmd::Move { card_id, body } => crate::board::lanes::move_card(ctx, &card_id, &body),
         Cmd::Delete { card_id, body } => crate::board::trash::delete(ctx, &card_id, &body),
         Cmd::Restore { card_id, body } => crate::board::trash::restore(ctx, &card_id, &body),
+        Cmd::WorkflowResume { run_id } => crate::workflow::engine::resume(ctx, &run_id),
+        Cmd::WorkflowAccept {
+            card_id,
+            run_id,
+            phase,
+            accepted,
+            actor,
+        } => {
+            let run_id = crate::workflow::engine::run_of_target(ctx.view, card_id.as_deref(), run_id.as_deref())
+                .ok_or(Rejection::NotFound)?;
+            crate::workflow::engine::accept(ctx, &run_id, &phase, accepted, &actor)
+        }
     }
 }
 
@@ -62,6 +86,31 @@ pub(crate) fn react(
     flags: &Flags,
     config: &Config,
 ) -> Vec<Submission> {
-    let _ = (view, applied, now, flags, config);
-    Vec::new()
+    let _ = (now, config);
+    // `WorkflowTemplates`: a decided or expired phase approval resumes its template run, once per run per batch.
+    if !flags.on(kordlet_types::Flag::WorkflowTemplates) {
+        return Vec::new();
+    }
+    let mut runs: Vec<String> = Vec::new();
+    for env in applied
+        .iter()
+        .filter(|e| e.kind == "approval.decided" || e.kind == "approval.expired")
+    {
+        let Some(id) = env.payload.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(run_id) = crate::workflow::engine::runs_of_approval(view, id)
+            && !runs.contains(&run_id)
+        {
+            runs.push(run_id);
+        }
+    }
+    runs.into_iter()
+        .map(|run_id| {
+            Submission::new(
+                crate::engine::Command::Card(Cmd::WorkflowResume { run_id }),
+                crate::engine::Actor::new("system"),
+            )
+        })
+        .collect()
 }

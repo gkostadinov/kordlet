@@ -627,6 +627,14 @@ pub(crate) fn create_with(
     if body.contains_key("ci_autofix") {
         fields.push(json!({"ci_autofix": ci_autofix}));
     }
+    // `WorkflowTemplates`: a card on a template other than `code-change`; absent, the card and its digest are v1's.
+    let workflow = crate::workflow::engine::checked(ctx, body.get(crate::workflow::engine::TEMPLATE_FIELD))?;
+    if workflow.is_some() && external.is_some() {
+        return bad("A workflow template card takes no external plan");
+    }
+    if let Some(id) = &workflow {
+        fields.push(json!({"template": id}));
+    }
     let digest = sha256(py_dumps(&Value::Array(fields)).as_bytes()).to_vec();
     let digest_hex = hex::encode(&digest);
     // This controller's receipt, else v1's row of it (a card v1 created before a flip, or one created here before a
@@ -689,6 +697,9 @@ pub(crate) fn create_with(
     if let Some(plan) = external {
         put("external_plan", plan.clone());
         put("base_commit", base_commit);
+    }
+    if let Some(id) = workflow {
+        put(crate::workflow::engine::TEMPLATE_FIELD, json!(id));
     }
     let mut work = Work::new(ctx);
     work.put_card(card);
@@ -1321,6 +1332,10 @@ fn public_working(view: &dyn View, config: &Config, mut card: Doc, project: &Doc
             _ => {}
         }
     }
+    // `WorkflowTemplates`: a templated card's lanes follow its receipts; the owner only restarts it or puts it back.
+    if crate::workflow::engine::template_id(&card).is_some() {
+        transitions.retain(|lane| matches!(*lane, "backlog" | "plan"));
+    }
     card.insert("available_transitions".to_string(), json!(transitions));
     if let Some(retry) = &inputs.retry {
         card.insert("retry".to_string(), retry.clone());
@@ -1624,7 +1639,21 @@ pub fn board_listing(
     let held = shown
         .iter()
         .any(|c| c.get("lane").and_then(Value::as_str) == Some(crate::dedupe::HELD_LANE));
-    let lanes: &[&str] = if held { &crate::dedupe::BOARD_LANES } else { &LANES };
+    let base: &[&str] = if held { &crate::dedupe::BOARD_LANES } else { &LANES };
+    let mut lanes: Vec<String> = base.iter().map(|l| l.to_string()).collect();
+    // `WorkflowTemplates`: a board that holds a templated card shows its template's lanes too, before Done, in the
+    // template's order (its `inbox` is the Backlog). A board without one is v1's.
+    for card in &shown {
+        let Some(template) = card.as_object().and_then(crate::workflow::engine::of_doc) else {
+            continue;
+        };
+        for lane in template.lanes.iter().filter(|l| *l != "inbox") {
+            if !lanes.contains(lane) {
+                let at = lanes.iter().position(|l| l == "done").unwrap_or(lanes.len());
+                lanes.insert(at, lane.clone());
+            }
+        }
+    }
     Ok(
         json!({"cards": shown, "brainstorms": drafts, "lanes": lanes, "total": total,
         "history_total": history_total, "next_cursor": next_cursor}),

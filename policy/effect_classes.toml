@@ -31,3 +31,6 @@ exec = ["ssh.exec", "host.exec"]
 "login.complete" = "T4"
 "repository.make_public" = "T4"
 "payment.make" = "T4"
+
+# A workflow template's approval phase (WorkflowTemplates): the phase names its own tier, never below this.
+"workflow.gate" = "T1"

@@ -474,6 +474,14 @@ pub(crate) fn move_card_with(
     if truthy_at(&before, "managed_externally") {
         return Err(Rejection::Conflict(board_card::EXTERNAL_REASON.to_string()));
     }
+    // `WorkflowTemplates`: a templated card moves through its template's lanes on its receipts alone; the owner can
+    // only start it again or put it back.
+    if crate::workflow::engine::template_id(&before).is_some() && !matches!(lane.as_str(), "plan" | "backlog") {
+        return Err(Rejection::Conflict(
+            "A workflow card moves on its verified receipts; move it to Plan to start it again or to Backlog"
+                .to_string(),
+        ));
+    }
     let status = text(&before, "status").unwrap_or_default();
     let in_flight = matches!(
         status,
@@ -571,7 +579,7 @@ fn to_plan(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str, before: Do
     };
     let project = text(&card, "project").unwrap_or_default().to_string();
     let assignee = card.get("assignee").cloned().unwrap_or(Value::Null);
-    let lane_context = json!({
+    let mut lane_context = json!({
         "card_id": card_id,
         "assignee": assignee,
         "autopilot": card.get("autopilot").cloned().unwrap_or(Value::Null),
@@ -580,6 +588,13 @@ fn to_plan(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str, before: Do
         "completion_action": card.get("completion_action").cloned().unwrap_or(Value::Null),
         "terminal_permissions": card.get("terminal_permissions").cloned().unwrap_or(json!({})),
     });
+    // `WorkflowTemplates`: a templated card's run is on its template (a card without one has v1's lane context).
+    if let (Some(id), Some(context)) = (
+        crate::workflow::engine::template_id(&card),
+        lane_context.as_object_mut(),
+    ) {
+        context.insert(crate::workflow::engine::TEMPLATE_FIELD.to_string(), json!(id));
+    }
     let revision = card.get("revision").and_then(Value::as_i64).unwrap_or(0);
     let body = doc_of(json!({
         "project": project,

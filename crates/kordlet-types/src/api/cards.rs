@@ -32,6 +32,9 @@ pub struct CardView {
     pub target_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// `WorkflowTemplates`: the card's workflow template when it is not `code-change`; its lanes are the template's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
     /// The card's revision; every change raises it.
     pub revision: i64,
     pub created_at: String,
@@ -51,6 +54,20 @@ pub struct CardCreate {
     pub lane: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_branch: Option<String>,
+    /// `WorkflowTemplates`: a workflow template other than `code-change` (`experiment`, `ops-change`, `research`,
+    /// `qa-visual`); refused while the flag is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+}
+
+/// `POST /api/v2/cards/<id>/accept`: the owner's acceptance of a `human` phase of the card's workflow run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CardAccept {
+    /// The phase that waits for the owner (its id in the template).
+    pub phase: String,
+    /// `true` records the acceptance receipt and the run goes on; `false` fails the run at the phase.
+    pub accepted: bool,
 }
 
 /// `POST /api/v2/cards/<id>/move`.

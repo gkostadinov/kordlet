@@ -225,6 +225,10 @@ pub fn on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
 /// v1's routing of [`on_failure`], with the error v1 raises (and that rolls back the worker's completion). The requeue
 /// after a flip is [`on_failure`]'s, before this.
 pub fn try_on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewEvent>, Rejection> {
+    // `WorkflowTemplates`: a run on a template other than `code-change` routes its phases' failures itself.
+    if let Some(routed) = crate::workflow::engine::on_failure(ctx, run, step) {
+        return routed;
+    }
     // `ParallelGates`: a gate started beside its sibling is routed once the sibling's outcome is known.
     if let Some(joined) = pipeline::parallel_failure(ctx, run, step) {
         return joined;
