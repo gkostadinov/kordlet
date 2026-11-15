@@ -18,8 +18,9 @@
 //! worktree lock; a card worktree another attempt holds, or one holding uncommitted work (kept, retained and listed,
 //! never cleaned), sends the attempt to a worktree of its own. A trusted stage gets a gate checkout of its own. The
 //! attempt's branch is made in the mirror, as v1 makes it in the enrolled repository. A base the mirror cannot get,
-//! and any mirror error (its init, its `origin`, a fetch, a worktree), falls back to v1's checkout for that attempt;
-//! a mirror Git can no longer read is moved aside then, and made afresh on its next use. A card worktree that is not
+//! and any mirror error (its init, its `origin`, a fetch, a worktree), falls back to v1's checkout for that attempt,
+//! and the cause is logged; a mirror Git ran on and refused is moved aside then, while none of the project's warm
+//! worktrees is in use, and made afresh on its next use. A card worktree that is not
 //! the mirror's (its mirror was moved aside) is kept, never cleaned, and the attempt gets a worktree of its own.
 //!
 //! The worktree lock of a card's worktree names the attempt's own process tree once its session starts
@@ -35,7 +36,7 @@ use kordlet_types::failure::FailureCode;
 
 use super::checkout::{JobSpec, Workspace, checkout_failed, identifier, is_identifier, is_revision, path_arg};
 use super::governor::{Action, Candidate, DiskGovernor, TreeKind};
-use super::mirror::BareMirror;
+use super::mirror::{BareMirror, KEEP_QUARANTINED, MirrorHealth};
 use super::registry::{APP_WORKTREES, Entry, WARM_WORKTREES};
 use super::retention::{GcPolicy, GcReport, Removal, is_agent_stage, retention_due};
 use super::wtlock::{Guard, Holder, WorktreeLock};
@@ -251,21 +252,50 @@ impl Workspace {
             Ok(warm) => Ok(warm),
             Err(failure) => {
                 let code = failure.full_code();
-                tracing::warn!(target: "kordlet::worktree", %project, %code, "the warm worktree could not be made; this attempt uses v1's checkout");
-                let path = self.cfg.state.join("projects").join(&project).join("mirror.git");
-                if !BareMirror::healthy(&self.git, &path) {
-                    match BareMirror::quarantine(&path) {
-                        Ok(_) => {
-                            tracing::warn!(target: "kordlet::worktree", %project, "the project's mirror is corrupt; it was moved aside and is made again on its next use")
-                        }
-                        Err(e) => {
-                            tracing::warn!(target: "kordlet::worktree", %project, error = %e, "a corrupt mirror could not be moved aside")
-                        }
-                    }
-                }
+                // The detail is Git's message, already redacted (`Git::run`).
+                let detail = failure
+                    .params
+                    .get("detail")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                tracing::warn!(target: "kordlet::worktree", %project, %code, %detail, "the warm worktree could not be made; this attempt uses v1's checkout");
+                self.quarantine_if_corrupt(&project, root);
                 Ok(None)
             }
         }
+    }
+
+    /// Moves the project's mirror aside when Git ran on it and refused it ([`BareMirror::check`]), and only while no
+    /// warm worktree of the project is in use: every card and gate lock is held across the move, so no attempt takes
+    /// one meanwhile, and a lock held (or a leftover tree still running) keeps the mirror as it is. A check that timed
+    /// out or could not run keeps it too. Then the mirrors moved aside are bounded
+    /// ([`BareMirror::prune_quarantined`]).
+    fn quarantine_if_corrupt(&self, project: &str, root: &Path) {
+        let path = self.cfg.state.join("projects").join(project).join("mirror.git");
+        let why = match BareMirror::check(&self.git, &path) {
+            MirrorHealth::Usable => return,
+            MirrorHealth::Unknown(code) => {
+                tracing::warn!(target: "kordlet::worktree", %project, %code, "the project's mirror could not be checked; it is kept as it is");
+                return;
+            }
+            MirrorHealth::Corrupt(why) => why,
+        };
+        let warm = self.cfg.worktrees.join(WARM_DIR).join(project);
+        let Some(held) = WorktreeLock::hold_all(&[warm.join("cards"), warm.join("gates")]) else {
+            tracing::warn!(target: "kordlet::worktree", %project, %why, "the project's mirror looks corrupt, but a warm worktree of it is in use; it is kept until none is");
+            return;
+        };
+        match BareMirror::quarantine(&path) {
+            Ok(_) => {
+                tracing::warn!(target: "kordlet::worktree", %project, %why, "the project's mirror is corrupt; it was moved aside and is made again on its next use")
+            }
+            Err(e) => {
+                tracing::warn!(target: "kordlet::worktree", %project, error = %e, "a corrupt mirror could not be moved aside")
+            }
+        }
+        drop(held);
+        BareMirror::prune_quarantined(&self.git, &path, root, KEEP_QUARANTINED);
     }
 
     fn try_warm_worktree(
@@ -766,6 +796,8 @@ mod tests {
             };
             let names: Vec<&str> = job.metadata.iter().map(|(n, _)| n.as_str()).collect();
             assert_eq!(names, ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"]);
+            // Review of 69f7725: without the global configuration the mirror names itself a safe directory.
+            assert!(has(cmd, "safe.directory="), "{cmd:?}");
         }
     }
 
@@ -823,5 +855,110 @@ mod tests {
         // Held by a live attempt: none, and nothing is stopped.
         assert!(warm_lock(&card, &Holder::current("step-1", 3, 3)).is_none());
         assert_eq!(taken.holder().attempt, 2);
+    }
+
+    /// The system runner, except that `fsck` times out (`timeout`) or no Git can run at all (`missing`).
+    struct Failing {
+        missing: bool,
+        timeouts: std::sync::Mutex<Vec<Duration>>,
+    }
+
+    impl kordlet_proc::run::Runner for Failing {
+        fn run(
+            &self,
+            cmd: &kordlet_proc::BoundedCommand,
+            sink: &mut dyn kordlet_proc::OutputSink,
+            cancel: &kordlet_proc::CancelToken,
+        ) -> Result<kordlet_proc::RunResult, kordlet_proc::RunError> {
+            if self.missing {
+                return Err(kordlet_proc::RunError::Spawn(std::io::Error::other("no git")));
+            }
+            if cmd.argv.iter().any(|a| a == "fsck") {
+                self.timeouts.lock().unwrap().push(cmd.deadline);
+                return Ok(kordlet_proc::RunResult {
+                    exit_code: None,
+                    signal: None,
+                    timed_out: true,
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                });
+            }
+            kordlet_proc::run(cmd, sink, cancel)
+        }
+    }
+
+    // Review of 69f7725 (Medium 2): a mirror is corrupt only when Git ran on it and refused it. A check that timed out
+    // (`fsck` gets its own, longer timeout) or could not run is unknown, never corrupt.
+    #[test]
+    fn a_mirror_check_that_times_out_or_cannot_run_is_never_corrupt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (origin, project) = (tmp.path().join("origin"), tmp.path().join("project"));
+        origin_repo(&origin);
+        let path = project.join("mirror.git");
+        let state = tmp.path().join("state");
+        let mirror = BareMirror::open(Git::new(&state), &path, &origin.to_string_lossy()).unwrap();
+        mirror.fetch().unwrap();
+        assert_eq!(BareMirror::check(mirror.git(), &path), MirrorHealth::Usable);
+        let slow = std::sync::Arc::new(Failing {
+            missing: false,
+            timeouts: Default::default(),
+        });
+        let health = BareMirror::check(&Git::with_runner(&state, slow.clone()), &path);
+        assert!(matches!(health, MirrorHealth::Unknown(_)), "{health:?}");
+        assert_eq!(*slow.timeouts.lock().unwrap(), [crate::worktree::mirror::FSCK_TIMEOUT]);
+        let missing = std::sync::Arc::new(Failing {
+            missing: true,
+            timeouts: Default::default(),
+        });
+        let health = BareMirror::check(&Git::with_runner(&state, missing), &path);
+        assert!(matches!(health, MirrorHealth::Unknown(_)), "{health:?}");
+        std::fs::remove_dir_all(path.join("objects")).unwrap();
+        let health = BareMirror::check(mirror.git(), &path);
+        assert!(matches!(health, MirrorHealth::Corrupt(_)), "{health:?}");
+    }
+
+    // Review of 69f7725 (Medium 2): of the mirrors moved aside the newest two stay; an older one goes only when every
+    // branch it holds is in the enrolled repository, and one whose branches cannot be read, or that holds a branch the
+    // enrolled repository lacks, is kept.
+    #[test]
+    fn only_old_mirrors_moved_aside_whose_branches_are_all_published_are_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        let base = origin_repo(&origin);
+        git(&origin, &["branch", "codex/swarm-w-a-attempt-1"]);
+        std::fs::write(origin.join("src.txt"), "later\n").unwrap();
+        git(&origin, &["commit", "-q", "-am", "later"]);
+        let path = tmp.path().join("project").join("mirror.git");
+        let aside = |secs: u32, branch: &str, commit: &str, packed: bool| {
+            let dir = path.with_file_name(format!("mirror.git.corrupt-{secs}"));
+            if packed {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(
+                    dir.join("packed-refs"),
+                    format!("# pack-refs\n{commit} refs/heads/{branch}\n"),
+                )
+                .unwrap();
+            } else {
+                let file = dir.join("refs/heads").join(branch);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, format!("{commit}\n")).unwrap();
+            }
+            dir
+        };
+        // Published: the same branch at that commit (packed), or a branch the enrolled repository has moved past.
+        let same = aside(100, "codex/swarm-w-a-attempt-1", &base, true);
+        let behind = aside(110, "main", &base, false);
+        // Not published: a branch the enrolled repository lacks; unreadable: not a commit id.
+        let lacking = aside(120, "codex/swarm-w-b-attempt-1", &base, false);
+        let unreadable = aside(130, "codex/swarm-w-c-attempt-1", "garbage", false);
+        let newest = [aside(140, "x", &base, false), aside(150, "y", &base, false)];
+        let removed = BareMirror::prune_quarantined(&Git::new(&tmp.path().join("state")), &path, &origin, 2);
+        assert_eq!(removed.len(), 2, "{removed:?}");
+        assert!(!same.exists() && !behind.exists());
+        assert!(lacking.is_dir() && unreadable.is_dir());
+        assert!(
+            newest.iter().all(|d| d.is_dir()),
+            "the newest two stay whatever they hold"
+        );
     }
 }

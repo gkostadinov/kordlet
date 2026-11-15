@@ -277,6 +277,21 @@ impl Git {
         .map(OsString::from)
         .collect();
         argv.extend(self.owner_config(root).into_iter().map(OsString::from));
+        if self.hardening(root) == Some(true) {
+            // Without the global configuration its `safe.directory` is gone too: the mirror names itself, as given and
+            // as resolved (Git compares the resolved path).
+            let mut safe = vec![path_arg(root)];
+            if let Ok(real) = root.canonicalize() {
+                let real = path_arg(&real);
+                if !safe.contains(&real) {
+                    safe.push(real);
+                }
+            }
+            for dir in safe {
+                argv.push("-c".into());
+                argv.push(format!("safe.directory={dir}").into());
+            }
+        }
         argv.push("-C".into());
         argv.push(path_arg(root).into());
         argv.extend(args.iter().map(OsString::from));
@@ -1565,6 +1580,36 @@ mod tests {
         assert_eq!(fresh.path(), warm.join("cards/j4-attempt-1"));
         assert_eq!(fresh.head().unwrap(), moved);
         assert_eq!(std::fs::read_to_string(card.join("work.txt")).unwrap(), "kept\n");
+    }
+
+    // Review of 69f7725 (Medium 2): a corrupt mirror is not moved aside while another attempt's warm worktree of it is
+    // in use (its worktree points into the mirror); the failing attempt falls back to v1, and the mirror is moved
+    // aside on a failure once none is.
+    #[test]
+    fn a_corrupt_mirror_stays_while_a_warm_worktree_of_it_is_in_use() {
+        let rig = rig(false);
+        let projects = rig.dir.path().join("state/projects/demo");
+        let mirror = projects.join("mirror.git");
+        let first = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        std::fs::remove_dir_all(mirror.join("objects")).unwrap();
+        let v1 = |id: &str| rig.dir.path().join(format!("worktrees/demo/run-1/{id}-attempt-1"));
+        let beside = rig
+            .ws
+            .prepare(&warm_job("j2", "review", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(beside.path(), v1("j2"));
+        drop(beside);
+        assert!(mirror.is_dir(), "kept while the card's attempt holds its worktree");
+        drop(first);
+        let after = rig
+            .ws
+            .prepare(&warm_job("j3", "review", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(after.path(), v1("j3"));
+        assert!(!mirror.exists(), "moved aside once nothing uses it");
     }
 
     // P4-13: warm worktrees follow the checkout retention: a finished, clean card goes after the window, a dirty one

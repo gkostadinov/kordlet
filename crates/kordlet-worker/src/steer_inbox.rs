@@ -47,7 +47,8 @@ fn steer_id_ok(id: &str) -> bool {
 pub fn normalize_steer(raw: &Value) -> Option<Steer> {
     let obj = raw.as_object()?;
     let id = obj.get("id")?.as_str()?;
-    if !steer_id_ok(id) {
+    // The prefix of Kordlet's own notes (the stall watchdog's "continue") is never an owner's.
+    if !steer_id_ok(id) || id.starts_with(kordlet_exec::steer::NOTE_ID_PREFIX) {
         return None;
     }
     let text = obj.get("text")?.as_str()?.trim();
@@ -183,6 +184,13 @@ mod tests {
         let many: Vec<Value> = (0..40).map(|i| json!({"id": format!("m{i}"), "text": "t"})).collect();
         inbox.offer(Some(&Value::Array(many)));
         assert_eq!(inbox.drain().len(), 32);
+    }
+
+    // Review of 69f7725: the prefix of Kordlet's own notes is never an owner's steer id.
+    #[test]
+    fn an_owner_steer_in_the_prefix_of_kordlets_notes_is_dropped() {
+        assert!(normalize_steer(&json!({"id": "kordlet-stall-continue-1", "text": "x"})).is_none());
+        assert!(normalize_steer(&json!({"id": "kordletish", "text": "x"})).is_some());
     }
 
     #[test]

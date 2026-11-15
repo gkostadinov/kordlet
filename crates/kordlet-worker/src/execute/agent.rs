@@ -2461,7 +2461,7 @@ pub(crate) fn drive(
                             // the same process, or refuses (nothing interrupted) where it cannot.
                             continues += 1;
                             let note = TurnInput {
-                                id: format!("kordlet-stall-continue-{continues}"),
+                                id: format!("{}stall-continue-{continues}", kordlet_exec::steer::NOTE_ID_PREFIX),
                                 text: stall_note(silence_s),
                                 mode: SteerMode::Interrupt,
                             };

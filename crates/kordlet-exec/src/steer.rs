@@ -74,6 +74,15 @@ pub enum Offer {
     Invalid,
 }
 
+/// The prefix of the ids of Kordlet's own notes (`kordlet-stall-continue-<n>`): reserved, so no owner steer takes one
+/// and an owner's id never collides with a note's.
+pub const NOTE_ID_PREFIX: &str = "kordlet-";
+
+/// Whether `id` may name an owner steer: a valid id outside the prefix reserved for Kordlet's notes.
+fn owner_steer_id(id: &str) -> bool {
+    valid_steer_id(id) && !id.starts_with(NOTE_ID_PREFIX)
+}
+
 fn valid_steer_id(id: &str) -> bool {
     let n = id.chars().count();
     (1..=120).contains(&n)
@@ -84,10 +93,10 @@ fn valid_steer_id(id: &str) -> bool {
 }
 
 /// Accepts only a bounded owner steer (`adapters.normalize_steer`): an object with an id of
-/// `[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}` and text that is not blank, stripped and cut to 8000 characters. An
-/// unknown mode is `queue`.
+/// `[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}` outside [`NOTE_ID_PREFIX`] and text that is not blank, stripped and cut to
+/// 8000 characters. An unknown mode is `queue`.
 pub fn normalize_steer(raw: &Value) -> Option<Steer> {
-    let id = raw.get("id")?.as_str().filter(|id| valid_steer_id(id))?;
+    let id = raw.get("id")?.as_str().filter(|id| owner_steer_id(id))?;
     let text = raw.get("text")?.as_str().filter(|t| !t.trim().is_empty())?;
     let mode = match raw.get("mode").and_then(Value::as_str) {
         Some("interrupt") => SteerMode::Interrupt,
@@ -234,6 +243,10 @@ impl Steering {
 
     /// [`Steering::offer`] for a steer that is already normalised.
     pub fn offer_steer(&mut self, steer: Steer) -> Offer {
+        // An id in the prefix reserved for Kordlet's notes is not the owner's.
+        if steer.id.starts_with(NOTE_ID_PREFIX) {
+            return Offer::Invalid;
+        }
         if self.states.contains_key(&steer.id) {
             return Offer::Duplicate;
         }
@@ -503,6 +516,30 @@ mod tests {
     // Review of 670a087: the stall watchdog's "continue" is Kordlet's note, not the owner's. It rides the same queue
     // and turns, but never counts against the owner's cap, its prompt and entry name Kordlet (never "the owner"), an
     // undelivered note leaves no entry, and a stage that cannot be steered refuses it.
+    // Review of 69f7725: the ids of Kordlet's notes are reserved, so an owner steer can never take one first and make
+    // the stall watchdog's note a duplicate, nor pass for a note.
+    #[test]
+    fn an_owner_steer_never_takes_an_id_reserved_for_kordlets_notes() {
+        let id = format!("{NOTE_ID_PREFIX}stall-continue-1");
+        let mut st = Steering::new("implement", 10);
+        assert_eq!(st.offer(&raw(&id, "interrupt")), Offer::Invalid);
+        assert!(normalize_steer(&raw(&id, "queue")).is_none());
+        let owner = Steer {
+            id: id.clone(),
+            text: "mine".into(),
+            mode: SteerMode::Queue,
+        };
+        assert_eq!(st.offer_steer(owner), Offer::Invalid);
+        assert!(st.state(&id).is_none());
+        assert_eq!(st.offer_note(note(&id)), Offer::Queued);
+        assert!(st.is_note(&id));
+        assert_eq!(
+            st.offer(&raw("kordlet", "queue")),
+            Offer::Queued,
+            "only the prefix is reserved"
+        );
+    }
+
     #[test]
     fn a_kordlet_note_is_never_the_owners_and_never_uses_the_owners_turns() {
         let mut st = Steering::new("review", 1);
