@@ -2300,7 +2300,8 @@ fn value_result(value: Value) -> JobResult {
     JobResult { ok, summary, extra }
 }
 
-/// A v1 failure result from a failure code.
+/// A v1 failure result from a failure code, carrying the code itself as `data.failure_code` (`class.code`): the
+/// typed recovery ladders pick their ladder by it (`kordlet_domain::recovery::ladders::code_of`).
 pub(crate) fn failure_result(code: &FailureCode, secrets: &[&str]) -> JobResult {
     let v1 = render_v1(code);
     let message = ["message", "detail"]
@@ -2317,7 +2318,8 @@ pub(crate) fn failure_result(code: &FailureCode, secrets: &[&str]) -> JobResult 
     );
     out.extra.insert(
         "data".into(),
-        json!({"failure": {"category": v1.category, "reason": v1.reason, "repair_code": false}}),
+        json!({"failure": {"category": v1.category, "reason": v1.reason, "repair_code": false},
+            "failure_code": code.full_code()}),
     );
     out
 }
@@ -2433,6 +2435,20 @@ pub(crate) mod tests {
     use crate::v1_client::fake::FakeController;
 
     pub const CANARY: &str = "canary-secret-7f3a9b2c";
+
+    // A failure result carries its typed code as `data.failure_code`, in the form the recovery ladders read, beside
+    // v1's category and reason; the message is redacted.
+    #[test]
+    fn a_failure_result_carries_its_typed_failure_code() {
+        let code = FailureCode::new(FailureClass::Transient, "controller_unreachable")
+            .unwrap()
+            .with_param("message", format!("lost {CANARY}"));
+        let result = failure_result(&code, &[CANARY]);
+        let data = &result.extra["data"];
+        assert_eq!(data["failure_code"], "transient.controller_unreachable");
+        assert!(data["failure"]["category"].is_string());
+        assert!(!result.summary.contains(CANARY));
+    }
     pub const TOKEN: &str = "worker-token-secret-value";
 
     /// A provider session id (built here so no literal id sits in the source).
