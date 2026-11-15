@@ -66,6 +66,11 @@ pub enum Cmd {
         environment: String,
         actor: String,
     },
+    /// The watchdog's repair of a run that holds none of L1 to L4 (`crate::liveness`, BUILD_PLAN P4-01): the run is
+    /// evaluated again from its latest completed step, as the completion of that step evaluated it
+    /// (`pipeline::advance`). A run that is not stalled now, or whose latest step did not complete, is left as it is
+    /// (no events): a failed step is recovery's, and the violation stays recorded for the owner.
+    Reevaluate { run_id: String },
 }
 
 /// Replies of the `run` family.
@@ -82,6 +87,40 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         } => crate::pipeline::submit(ctx, &body, terminal_permissions.as_ref(), lane_context.as_ref()),
         Cmd::Message { run_id, body, context } => crate::answers::message(ctx, &run_id, &body, &context),
         Cmd::Refresh { run_id } => Ok(Decision::events(crate::answers::refresh_actions(ctx.view, &run_id))),
+        Cmd::Reevaluate { run_id } => {
+            let run = ctx.view.run(&run_id).ok_or(Rejection::NotFound)?;
+            let stalled = crate::liveness::check_liveness(ctx.view, ctx.now)
+                .iter()
+                .any(|v| v.run_id == run_id);
+            if !stalled {
+                return Ok(Decision::events(Vec::new()));
+            }
+            let status = |s: &crate::entities::step::Step| {
+                s.to_v1()
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            // The latest step by creation time (then id), whatever order the index lists them in.
+            let created = |s: &crate::entities::step::Step| {
+                let row = s.to_v1();
+                (
+                    row.get("created_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    row.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
+                )
+            };
+            let steps = ctx.view.steps_of_run(&run_id);
+            let latest = steps.iter().max_by_key(|s| created(s));
+            let Some(latest) = latest.filter(|s| status(s) == "completed") else {
+                return Ok(Decision::events(Vec::new()));
+            };
+            let latest = latest.clone();
+            Ok(Decision::events(crate::pipeline::advance(ctx, &run, &latest)))
+        }
         Cmd::RequestDeploy {
             run_id,
             environment,
@@ -130,4 +169,48 @@ pub(crate) fn react(
 ) -> Vec<Submission> {
     let _ = (view, applied, now, flags, config);
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::Command;
+    use crate::entities::run::Run;
+    use crate::entities::step::Step;
+    use crate::pipeline::testing::World;
+
+    fn reevaluate(world: &mut World) -> Result<Decision, Rejection> {
+        world.decide(Command::Run(Cmd::Reevaluate { run_id: "run-1".into() }))
+    }
+
+    // The watchdog's repair moves only a stalled run, and only from a completed latest step: a run that holds a queued
+    // step, or whose latest step failed, is left alone; an unknown run is refused.
+    #[test]
+    fn reevaluation_touches_only_a_stalled_run_with_a_completed_latest_step() {
+        let mut world = World::new();
+        world.flags.set(kordlet_types::Flag::WaitsStops, true);
+        assert_eq!(reevaluate(&mut world).unwrap_err(), Rejection::NotFound);
+        let run = Run::from_v1(&json!({"id": "run-1", "status": "implementing", "project": "demo"})).unwrap();
+        world.view.put(&run);
+        // Stalled, no step at all: nothing to evaluate from.
+        assert!(reevaluate(&mut world).unwrap().events.is_empty());
+        // Its latest step failed: recovery's, not the watchdog's.
+        let failed = Step::from_v1(
+            &json!({"id": "job-1", "run_id": "run-1", "status": "failed", "stage": "implement",
+            "created_at": "2026-01-01T00:00:00+00:00"}),
+        )
+        .unwrap();
+        world.view.put(&failed);
+        assert!(reevaluate(&mut world).unwrap().events.is_empty());
+        // A queued step holds L4: the run is not stalled.
+        let queued = Step::from_v1(
+            &json!({"id": "job-2", "run_id": "run-1", "status": "queued", "stage": "implement",
+            "created_at": "2026-01-01T00:01:00+00:00"}),
+        )
+        .unwrap();
+        world.view.put(&queued);
+        assert!(reevaluate(&mut world).unwrap().events.is_empty());
+    }
 }

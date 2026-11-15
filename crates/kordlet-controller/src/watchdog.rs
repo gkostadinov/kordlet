@@ -4,8 +4,14 @@
 //!
 //! - a wait whose look-again time came is cleared by its timer (the run is reopened and its blocking step retried), and
 //!   an owner stop that went unanswered is escalated (the next reminder: 15 minutes, 2 hours, then daily);
-//! - a non-terminal run that holds none of L1 to L4 (`kordlet_domain::liveness`) is recorded as
-//!   `system.invariant_violation` with the run as its subject, once per run per hour.
+//! - a non-terminal run that holds none of L1 to L4 (`kordlet_domain::liveness`), once per run per hour, is repaired
+//!   (evaluated again from its latest completed step, `run::Cmd::Reevaluate`), recorded as
+//!   `system.invariant_violation` with the run as its subject, and filed as a defect card on the project
+//!   `controller.json` names as `self_project`, with the run's last journal events attached ([`defect_body`]).
+//!
+//! Defect cards are bounded: one per run (a card with the same title on that project, in any lane, is never filed
+//! again, so a run that stalls every hour files once), and at most [`DEFECT_CARDS_PER_DAY`] a day in all, so a
+//! violation that recurs across many runs cannot flood the board. Without `self_project` nothing is filed.
 //!
 //! The sweep runs only with the flag on: in parity mode v1's `blocked` is terminal and its owner-waiting statuses
 //! are not stalls, and a sidecar never writes.
@@ -25,6 +31,176 @@ pub const SWEEP: Duration = Duration::from_secs(10);
 pub const REPEAT_US: i64 = 3600 * TsUs::SECOND;
 /// The service's name.
 pub const SERVICE: &str = "watchdog";
+/// The most defect cards the watchdog files in a day.
+pub const DEFECT_CARDS_PER_DAY: usize = 5;
+/// The most journal events of a run a defect card carries.
+pub const SLICE_EVENTS: usize = 20;
+/// How far back the journal is read for a run's events.
+const SLICE_SCAN: i64 = 2000;
+const DAY_US: i64 = 86_400 * TsUs::SECOND;
+
+/// The defect cards filed today, for the daily bound.
+#[derive(Debug, Default)]
+pub struct Defects {
+    day: i64,
+    filed: usize,
+}
+
+impl Defects {
+    /// Whether one more card may be filed now; counts it when it may.
+    pub fn take(&mut self, now: TsUs) -> bool {
+        let day = now.0.div_euclid(DAY_US);
+        if day != self.day {
+            self.day = day;
+            self.filed = 0;
+        }
+        if self.filed >= DEFECT_CARDS_PER_DAY {
+            return false;
+        }
+        self.filed += 1;
+        true
+    }
+}
+
+/// The title of a stalled run's defect card: one per run.
+pub fn defect_title(run_id: &str) -> String {
+    format!("Liveness: run {run_id} held none of L1-L4")
+}
+
+/// The body of a stalled run's defect card on `project`: what was found, whether the repair moved the run, and the
+/// run's last journal events (`seq kind`), no payloads.
+pub fn defect_body(
+    project: &str,
+    v: &liveness::Violation,
+    repaired: bool,
+    slice: &[(i64, String)],
+    now: TsUs,
+) -> Map<String, Value> {
+    let events: String = slice.iter().map(|(seq, kind)| format!("- {seq} {kind}\n")).collect();
+    let description = format!(
+        "The watchdog found run {run} in status `{status}` at {at} holding none of the liveness conditions L1 to L4 \
+         (no live attempt, nothing scheduled, no open wait, no queued step). It evaluated the run again from its \
+         latest completed step: {outcome}.\n\nThe run's last journal events:\n{events}\nFind why the run stalled \
+         and propose a fix to the code or the policy.",
+        run = v.run_id,
+        status = v.status,
+        at = kordlet_types::rfc3339(now),
+        outcome = if repaired {
+            "the run moved on"
+        } else {
+            "the run is still stalled"
+        },
+        events = if events.is_empty() {
+            "- none found\n".to_string()
+        } else {
+            events
+        },
+    );
+    let body = serde_json::json!({"project": project, "title": defect_title(&v.run_id),
+        "description": description, "lane": "backlog"});
+    body.as_object().cloned().unwrap_or_default()
+}
+
+/// The last [`SLICE_EVENTS`] events of a run's stream among the journal's most recent ones.
+fn run_slice(journal: &kordlet_journal::Journal, run_id: &str) -> Vec<(i64, String)> {
+    let read = journal.readers();
+    let head = read.head().ok().flatten().map_or(0, |c| c.seq);
+    let stream = format!("run:{run_id}");
+    let mut found: Vec<(i64, String)> = read
+        .events_after((head - SLICE_SCAN).max(0), SLICE_SCAN as usize)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.stream == stream)
+        .map(|e| (e.seq, e.kind.clone()))
+        .collect();
+    let keep = found.len().saturating_sub(SLICE_EVENTS);
+    found.drain(..keep);
+    found
+}
+
+/// What one sweep keeps between sweeps.
+#[derive(Debug, Default)]
+pub struct Sweep {
+    pub recorded: Recorded,
+    pub defects: Defects,
+}
+
+/// One sweep: due waits cleared or escalated, then each fresh liveness violation repaired, recorded and filed as a
+/// defect card on `project` (bounded, [`Defects`]).
+pub async fn sweep_once(handle: &crate::Handle, state: &mut Sweep, project: Option<&str>, now: TsUs) {
+    let live = handle.live();
+    for (wait_id, owner) in kordlet_domain::wait::due(&*live, now) {
+        let cmd = if owner {
+            kordlet_domain::wait::Cmd::Escalate { wait_id }
+        } else {
+            kordlet_domain::wait::Cmd::Clear {
+                wait_id,
+                by: "timer".into(),
+            }
+        };
+        let _ = handle
+            .submit(Submission::new(Command::Wait(cmd), Actor::new("system")))
+            .await;
+    }
+    let found = state.recorded.fresh(liveness::check_liveness(&*live, now), now);
+    if found.is_empty() {
+        return;
+    }
+    for v in &found {
+        let _ = handle
+            .submit(Submission::new(
+                Command::Run(kordlet_domain::command::run::Cmd::Reevaluate {
+                    run_id: v.run_id.clone(),
+                }),
+                Actor::new("system"),
+            ))
+            .await;
+    }
+    let events: Vec<NewEvent> = found.iter().map(violation_event).collect();
+    let journal = handle.journal().clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        journal
+            .writer()
+            .submit(move |tx| tx.append(events, now).map(|_| ()))
+            .wait()
+    })
+    .await;
+    let Some(project) = project else {
+        return;
+    };
+    let live = handle.live();
+    let still: Vec<String> = liveness::check_liveness(&*live, now)
+        .into_iter()
+        .map(|v| v.run_id)
+        .collect();
+    let filed: std::collections::BTreeSet<String> = live
+        .docs_of(&kordlet_domain::entities::card::KIND)
+        .into_iter()
+        .filter(|c| c.doc.get("project").and_then(Value::as_str) == Some(project))
+        .filter_map(|c| c.doc.get("title").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    for v in &found {
+        if filed.contains(&defect_title(&v.run_id)) || !state.defects.take(now) {
+            continue;
+        }
+        let journal = handle.journal().clone();
+        let run_id = v.run_id.clone();
+        let slice = tokio::task::spawn_blocking(move || run_slice(&journal, &run_id))
+            .await
+            .unwrap_or_default();
+        let body = defect_body(project, v, !still.contains(&v.run_id), &slice, now);
+        let _ = handle
+            .submit(Submission::new(
+                Command::Card(kordlet_domain::command::card::Cmd::Create {
+                    body,
+                    actor: "system".into(),
+                    terminal_permissions: Map::new(),
+                }),
+                Actor::new("system"),
+            ))
+            .await;
+    }
+}
 
 /// Which runs were recorded when, so a stalled run is not recorded every ten seconds.
 #[derive(Debug, Default)]
@@ -82,37 +258,12 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
     }
     let handle = deps.handle.clone();
     let clock = deps.clock.clone();
+    let project = crate::objectives::self_project(&deps.config.domain);
     let task = tokio::spawn(async move {
-        let mut recorded = Recorded::default();
+        let mut state = Sweep::default();
         loop {
             tokio::time::sleep(SWEEP).await;
-            let now = clock.now();
-            let live = handle.live();
-            for (wait_id, owner) in kordlet_domain::wait::due(&*live, now) {
-                let cmd = if owner {
-                    kordlet_domain::wait::Cmd::Escalate { wait_id }
-                } else {
-                    kordlet_domain::wait::Cmd::Clear {
-                        wait_id,
-                        by: "timer".into(),
-                    }
-                };
-                let _ = handle
-                    .submit(Submission::new(Command::Wait(cmd), Actor::new("system")))
-                    .await;
-            }
-            let found = recorded.fresh(liveness::check_liveness(&*live, now), now);
-            if !found.is_empty() {
-                let events: Vec<NewEvent> = found.iter().map(violation_event).collect();
-                let journal = handle.journal().clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    journal
-                        .writer()
-                        .submit(move |tx| tx.append(events, now).map(|_| ()))
-                        .wait()
-                })
-                .await;
-            }
+            sweep_once(&handle, &mut state, project.as_deref(), clock.now()).await;
         }
     });
     Some(crate::ServiceHandle {
@@ -145,5 +296,26 @@ mod tests {
         assert_eq!(r.fresh(vec![v("run-1")], TsUs(t.0 + REPEAT_US + 2)).len(), 1);
         let e = violation_event(&v("run-9"));
         assert_eq!(e.event.kind(), "system.invariant_violation");
+    }
+
+    // At most DEFECT_CARDS_PER_DAY cards a day, counted again the next day; one title per run.
+    #[test]
+    fn defect_cards_are_bounded_per_day_and_named_per_run() {
+        let mut d = Defects::default();
+        let t = TsUs(10 * DAY_US + 1);
+        for _ in 0..DEFECT_CARDS_PER_DAY {
+            assert!(d.take(t));
+        }
+        assert!(!d.take(t), "the day's bound");
+        assert!(d.take(TsUs(11 * DAY_US)), "a new day");
+        assert_eq!(defect_title("run-1"), defect_title("run-1"));
+        assert_ne!(defect_title("run-1"), defect_title("run-2"));
+        let body = defect_body("kordlet", &v("run-1"), false, &[(7, "job.completed".into())], t);
+        assert_eq!(body["project"], "kordlet");
+        let text = body["description"].as_str().unwrap();
+        assert!(
+            text.contains("- 7 job.completed") && text.contains("still stalled"),
+            "{text}"
+        );
     }
 }
