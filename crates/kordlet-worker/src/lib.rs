@@ -16,6 +16,7 @@ pub mod lease;
 pub mod link;
 pub mod preflight;
 pub mod receipts;
+pub mod replay_session;
 pub mod reservation;
 pub mod run_loop;
 pub mod slots;

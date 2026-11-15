@@ -25,6 +25,7 @@ toml = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 sha2 = { workspace = true }
+zeroize = { workspace = true }
 hex = { workspace = true }
 
 [dev-dependencies]
