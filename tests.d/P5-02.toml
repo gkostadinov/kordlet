@@ -7,4 +7,4 @@ kordlet-domain = 22
 kordlet-exec = 7
 kordlet-api = 1
 kordlet-compat-v1 = 2
-kordlet-controller = 11
+kordlet-controller = 12

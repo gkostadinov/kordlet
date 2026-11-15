@@ -46,11 +46,61 @@ pub const SWEEP: Duration = Duration::from_secs(10);
 /// The service's name.
 pub const SERVICE: &str = "accounts";
 
-/// Words that make a key name a credential once it is lowercased with `-` and `_` removed (`apiKey`, `API_KEY`,
-/// `session_key`, `Authorization`, `cookie`, `passwd`, `bearer`); an account carrying one, at any depth, is refused.
-const CREDENTIAL_WORDS: [&str; 7] = ["key", "token", "secret", "auth", "cookie", "pass", "bearer"];
-/// Whole key names, normalised the same way, that are a credential too.
-const CREDENTIAL_NAMES: [&str; 2] = ["credential", "credentials"];
+/// Words of a key name (split at `-`, `_`, `.` and lowercase-to-uppercase steps, then lowercased) that make it a
+/// credential: `apiKey`, `API_KEY`, `session_key`, `Authorization`, `cookie`, `passwd`, `bearer`. Whole words only,
+/// so `monkey` or `bypass` are ordinary keys. An account carrying one, at any depth, is refused.
+const CREDENTIAL_WORDS: [&str; 11] = [
+    "key",
+    "token",
+    "secret",
+    "auth",
+    "authorization",
+    "cookie",
+    "pass",
+    "passwd",
+    "password",
+    "bearer",
+    "apikey",
+];
+/// Whole key names (their words joined, lowercased) that are a credential: two words without a separator
+/// (`accesstoken`, `privatekey`), and `credential` itself — but not `credential_ref`, which names where a broker
+/// keeps a metered key, not the key.
+const CREDENTIAL_NAMES: [&str; 9] = [
+    "accesstoken",
+    "authtoken",
+    "sessionkey",
+    "privatekey",
+    "clientsecret",
+    "refreshtoken",
+    "apitoken",
+    "credential",
+    "credentials",
+];
+
+/// The words of a key name: split at separators and at a lowercase letter followed by an uppercase one.
+fn key_words(key: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut prev_lower = false;
+    for c in key.chars() {
+        if !c.is_alphanumeric() {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if c.is_uppercase() && prev_lower && !word.is_empty() {
+            words.push(std::mem::take(&mut word));
+        }
+        prev_lower = c.is_lowercase();
+        word.extend(c.to_lowercase());
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
 
 /// Whether a string looks like a credential to the workspace's redactors (provider keys, JWTs, bearer and
 /// authorization values, key/token/password/secret assignments, URL credentials and query strings).
@@ -62,13 +112,10 @@ fn looks_like_credential(text: &str) -> bool {
 fn carries_credential(v: &Value) -> bool {
     match v {
         Value::Object(map) => map.iter().any(|(k, v)| {
-            let norm: String = k
-                .chars()
-                .filter(|c| *c != '-' && *c != '_')
-                .flat_map(char::to_lowercase)
-                .collect();
-            CREDENTIAL_WORDS.iter().any(|w| norm.contains(w))
-                || CREDENTIAL_NAMES.contains(&norm.as_str())
+            let words = key_words(k);
+            let joined = words.concat();
+            words.iter().any(|w| CREDENTIAL_WORDS.contains(&w.as_str()))
+                || CREDENTIAL_NAMES.contains(&joined.as_str())
                 || looks_like_credential(k)
                 || carries_credential(v)
         }),
@@ -83,6 +130,9 @@ fn carries_credential(v: &Value) -> bool {
 pub struct Configured {
     pub accounts: Vec<AccountDefined>,
     pub notices: Vec<String>,
+    /// Ids of entries refused (a credential, a subscription with a credential_ref): left as they stand in the
+    /// journal rather than retired, so a mistaken entry never turns quota gating off for its harness.
+    pub refused: Vec<String>,
 }
 
 fn strings(v: Option<&Value>) -> Vec<String> {
@@ -119,6 +169,7 @@ pub fn configured(config: &Config) -> Configured {
             out.notices.push(format!(
                 "account {id} carries a credential; Kordlet never holds or proxies one, so it is ignored"
             ));
+            out.refused.push(id.to_string());
             continue;
         }
         let cost_basis = e.get("cost_basis").and_then(Value::as_str).unwrap_or("subscription");
@@ -127,6 +178,7 @@ pub fn configured(config: &Config) -> Configured {
                 "account {id} is a subscription with a credential_ref; its login lives on its machine, so it is \
                  ignored"
             ));
+            out.refused.push(id.to_string());
             continue;
         }
         let provider = e.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
@@ -370,7 +422,14 @@ pub fn sweep(view: &dyn View, config: &Config, flags: &Flags, now: TsUs) -> Vec<
     let now_s = now.0.div_euclid(TsUs::SECOND);
     let mut out = Vec::new();
     let defined = configured(config);
-    let configured_ids: BTreeSet<String> = defined.accounts.iter().map(|a| a.account_id.clone()).collect();
+    // A refused entry counts as still configured here: it stays as the journal holds it, never retired, so a
+    // mistaken entry is reported (the notices) rather than silently turning quota gating off for its harness.
+    let configured_ids: BTreeSet<String> = defined
+        .accounts
+        .iter()
+        .map(|a| a.account_id.clone())
+        .chain(defined.refused.iter().cloned())
+        .collect();
     let journal = journal_accounts(view, &defined.accounts);
     let mut accounts = Vec::new();
     for a in defined.accounts {
@@ -917,6 +976,39 @@ mod tests {
         assert_eq!(ids, ["ok"], "{:?}", c.notices);
         assert_eq!(c.notices.len(), leaky.len());
         assert!(c.notices.iter().all(|n| !n.contains("sk-ant")), "{:?}", c.notices);
+    }
+
+    #[test]
+    fn ordinary_keys_are_not_credentials_and_a_refused_entry_is_reported_not_retired() {
+        for key in ["monkey", "bypass_rules", "passive", "keyboard_layout", "author"] {
+            let mut e = json!({"id": "a", "provider": "claude-code", "harness": "claude", "bindings": ["w1"]});
+            e[key] = json!("x");
+            assert!(!carries_credential(&e), "{key}");
+        }
+        for key in [
+            "apiKey",
+            "accessToken",
+            "client_secret",
+            "Authorization",
+            "x-auth-token",
+        ] {
+            let mut e = json!({"id": "a"});
+            e[key] = json!("x");
+            assert!(carries_credential(&e), "{key}");
+        }
+        // Defined once, then the entry is edited to carry a credential: it is refused and reported, and it keeps
+        // its bindings rather than being retired, so quota gating for its harness is not silently turned off.
+        let good = config(json!([{"id": "max", "provider": "claude-code", "harness": "claude", "bindings": ["w1"]}]));
+        let mut view = world(&["w1"], Vec::new());
+        tick(&mut view, &good, &on(), at(NOW));
+        let bad = config(
+            json!([{"id": "max", "provider": "claude-code", "harness": "claude", "bindings": ["w1"],
+            "apiKey": "x"}]),
+        );
+        assert_eq!(configured(&bad).refused, ["max"]);
+        tick(&mut view, &bad, &on(), at(NOW + 10));
+        let doc = view.entity(KIND, "max").unwrap();
+        assert_eq!(doc["bindings"], json!(["w1"]), "a refused entry is not retired");
     }
 
     #[test]
