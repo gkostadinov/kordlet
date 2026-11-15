@@ -584,6 +584,20 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
         TsUs(promoted_at),
     )
     .unwrap();
+    // The role puts the candidate's content first (`kit-put`); the controller records it for the scope and refuses
+    // to promote content it did not admit there.
+    journal
+        .submit(
+            Cmd::RecordVariant {
+                scope: SCOPE.into(),
+                variant: variant.clone(),
+                files: 1,
+                bytes: 1,
+                by: "eval".into(),
+            },
+            promoted_at,
+        )
+        .unwrap();
     journal.submit(promote, promoted_at).unwrap();
     let pointer = journal.pointer();
     assert_eq!(pointer.champion.as_deref(), Some(variant.as_str()));
@@ -673,7 +687,7 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
         })
         .count();
     assert_eq!(pointer_moves, 2, "one journaled move each way");
-    assert_eq!(journal.events.len(), 3, "and the canary it opened");
+    assert_eq!(journal.events.len(), 4, "the content record and the canary it opened");
 
     // 9. The report: one proposal, decided in 90 minutes, with the stored power curve and the cases it needs.
     let report = eval.report().unwrap();

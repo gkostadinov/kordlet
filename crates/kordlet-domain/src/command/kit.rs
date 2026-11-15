@@ -126,6 +126,12 @@ pub fn variant_recorded(view: &dyn View, variant: &str) -> bool {
         .is_some_and(|d| d.as_object().is_some_and(|m| !m.is_empty()))
 }
 
+/// The scope a recorded variant was admitted for ([`Cmd::RecordVariant`]); `None` when it was never recorded.
+pub fn variant_scope(view: &dyn View, variant: &str) -> Option<String> {
+    view.entity(kordlet_types::EntityKind::new(VARIANT_KIND), variant)
+        .and_then(|d| d.get("scope").and_then(Value::as_str).map(str::to_string))
+}
+
 /// Where a rollout is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanaryPhase {
@@ -605,6 +611,14 @@ fn start_canary(
         return Err(Rejection::BadRequest("a variant is a 64 hex hash".into()));
     }
     let cause = one_line(cause, CAUSE_MAX, "a cause")?;
+    // Only content the controller admitted for this scope (`kit-put`, recorded by `RecordVariant`) may be promoted:
+    // the store would rebuild any tree whose blobs it holds, including one a file of an admitted variant spells out,
+    // which never went through admission; and a variant admitted for one scope's layer would not render in another.
+    if variant_scope(ctx.view, &candidate).as_deref() != Some(scope.as_str()) {
+        return Err(Rejection::Conflict(
+            "that variant was not admitted for this scope; put its content first".into(),
+        ));
+    }
     if promotions_paused(ctx.view, &scope).is_some() {
         return Err(Rejection::Conflict(
             "promotions are paused in this scope until the owner looks at the sealed audit".into(),
@@ -1251,7 +1265,29 @@ mod tests {
 
     const S: &str = "project:demo";
 
+    fn admit(view: &mut MemView, scope: &str, variant: &str, now: i64) {
+        submit(
+            view,
+            Cmd::RecordVariant {
+                scope: scope.into(),
+                variant: variant.into(),
+                files: 1,
+                bytes: 10,
+                by: "eval".into(),
+            },
+            now,
+        )
+        .expect("recorded");
+    }
+
     fn start(view: &mut MemView, candidate: &str, now: i64) -> Result<Vec<NewEvent>, Rejection> {
+        if variant_scope(view, candidate).is_none() && hash_ok(candidate) {
+            admit(view, S, candidate, now);
+        }
+        start_unadmitted(view, candidate, now)
+    }
+
+    fn start_unadmitted(view: &mut MemView, candidate: &str, now: i64) -> Result<Vec<NewEvent>, Rejection> {
         submit(
             view,
             Cmd::StartCanary {
@@ -1277,6 +1313,30 @@ mod tests {
             },
             now,
         )
+    }
+
+    // Only a variant the controller admitted for this very scope may be promoted: one never put, or put for
+    // another scope (another layer), is refused before anything moves.
+    #[test]
+    fn a_canary_starts_only_from_content_admitted_for_its_scope() {
+        let mut view = MemView::default();
+        let v = "c".repeat(64);
+        let refused = start_unadmitted(&mut view, &v, 1).unwrap_err();
+        assert!(
+            matches!(refused, Rejection::Conflict(ref m) if m.contains("not admitted")),
+            "{refused:?}"
+        );
+        admit(&mut view, "project:other", &v, 2);
+        let refused = start_unadmitted(&mut view, &v, 3).unwrap_err();
+        assert!(
+            matches!(refused, Rejection::Conflict(ref m) if m.contains("not admitted")),
+            "{refused:?}"
+        );
+        assert_eq!(champion(&view, S), None, "nothing moved");
+        let w = "d".repeat(64);
+        admit(&mut view, S, &w, 4);
+        start_unadmitted(&mut view, &w, 5).expect("admitted for this scope");
+        assert_eq!(champion(&view, S), Some(w));
     }
 
     /// A card id inside (or outside) the slice of `S`.

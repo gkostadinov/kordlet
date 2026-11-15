@@ -241,8 +241,26 @@ pub(crate) mod journal {
             }
         }
 
-        /// Decides `cmd` at `now` and applies what it journals.
+        /// Decides `cmd` at `now` and applies what it journals. A `StartCanary` is preceded by the record of its
+        /// candidate's content for the scope, as the role's `kit-put` leaves it: the controller refuses to promote
+        /// content it did not admit for that scope.
         pub fn submit(&mut self, cmd: Cmd, now: i64) -> Result<(), Rejection> {
+            if let Cmd::StartCanary { scope, candidate, .. } = &cmd
+                && kordlet_domain::command::kit::variant_scope(&self.view, candidate).is_none()
+            {
+                let put = Cmd::RecordVariant {
+                    scope: scope.clone(),
+                    variant: candidate.clone(),
+                    files: 1,
+                    bytes: 1,
+                    by: "eval".into(),
+                };
+                self.decide(put, now)?;
+            }
+            self.decide(cmd, now)
+        }
+
+        fn decide(&mut self, cmd: Cmd, now: i64) -> Result<(), Rejection> {
             let config = Config::default();
             let flags = Flags::none();
             let mut entropy = Seven;

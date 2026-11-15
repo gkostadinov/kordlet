@@ -135,7 +135,7 @@ impl KitStore {
         }
         if let Some((role, _)) = routing.models.iter().find(|(r, m)| base.models.get(*r) != Some(*m)) {
             return Err(StoreError::Inadmissible(format!(
-                "{}: the model of subagent role {role} is the builtin's",
+                "{}: the model of subagent role {role} must stay the builtin's",
                 routing_policy::KIT_FILE
             )));
         }
