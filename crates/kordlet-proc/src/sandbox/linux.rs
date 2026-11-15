@@ -13,7 +13,9 @@
 //! Under `None` (a candidate replay's tools) Landlock is not enough: it does not cover a Unix socket bound to a path.
 //! The helper then also installs a seccomp filter ([`socket_filter`]) that refuses the `socket` system call of every
 //! family, and `io_uring_setup` (whose rings can make sockets), with `EACCES`, and stops a process of another
-//! architecture's system call table; `socketpair` stays, since its two ends reach nothing outside.
+//! architecture's system call table; `socketpair` stays, since its two ends reach nothing outside. Such a session also
+//! starts programs only from the profile's toolchain ([`exec_roots`]), the workspace and its temporary directory: the
+//! read roots grant no `EXECUTE` right there, and the temporary directory is writable besides the workspace.
 
 #[cfg(target_os = "linux")]
 pub use imp::*;
@@ -218,6 +220,25 @@ mod imp {
         roots
     }
 
+    /// The directories beneath which a session without network may start programs: each toolchain directory, split
+    /// around every denied path beneath it like [`read_roots`], and none under a denied path.
+    pub fn exec_roots(toolchain: &[PathBuf], denied: &[PathBuf]) -> Vec<PathBuf> {
+        let denied: Vec<PathBuf> = denied.iter().map(|d| real(d)).filter(|d| d.is_absolute()).collect();
+        let split = read_roots(&denied);
+        let mut out = Vec::new();
+        for t in toolchain.iter().map(|t| real(t)).filter(|t| t.is_absolute()) {
+            if denied.iter().any(|d| t.starts_with(d)) {
+                continue;
+            }
+            if denied.iter().any(|d| d.starts_with(&t)) {
+                out.extend(split.iter().filter(|r| r.starts_with(&t)).cloned());
+            } else {
+                out.push(t);
+            }
+        }
+        out
+    }
+
     impl Ruleset {
         /// Builds the ruleset for a profile. Allocates and opens files: call it in the helper, never after `fork`.
         pub fn build(profile: &SandboxProfile) -> Result<Ruleset, SandboxError> {
@@ -260,9 +281,18 @@ mod imp {
                 },
                 sockets: no_network.then(socket_filter),
             };
-            let writable = profile.writable().unwrap_or_else(|| vec![PathBuf::from("/")]);
+            let mut writable = profile.writable().unwrap_or_else(|| vec![PathBuf::from("/")]);
+            // Without network, the read roots carry no right to start a program: only the toolchain does, besides
+            // the writable directories.
+            let read = if no_network { READ & !EXECUTE } else { READ };
             for root in read_roots(&profile.deny_paths) {
-                ruleset.add_path(&root, READ & handled_fs)?;
+                ruleset.add_path(&root, read & handled_fs)?;
+            }
+            if no_network {
+                for root in exec_roots(&profile.toolchain, &profile.deny_paths) {
+                    ruleset.add_path(&root, EXECUTE & handled_fs)?;
+                }
+                writable.extend(profile.temp.iter().cloned());
             }
             for dir in writable {
                 ruleset.add_path(&real(&dir), handled_fs)?;
@@ -380,9 +410,13 @@ mod imp {
             .ok_or_else(|| SandboxError::Profile("empty command".into()))?;
         let mut command = Command::new(program);
         command.args(args);
-        // SAFETY: the hook makes only the prctl and landlock_restrict_self calls, which are async-signal-safe.
+        // SAFETY: the hook makes only the close_range, getrlimit, fcntl, prctl and landlock_restrict_self calls, which
+        // are async-signal-safe. The program inherits no descriptor above standard error.
         unsafe {
-            command.pre_exec(move || ruleset.restrict_self());
+            command.pre_exec(move || {
+                crate::posix::cloexec_from(3);
+                ruleset.restrict_self()
+            });
         }
         Ok(command)
     }
@@ -535,6 +569,59 @@ mod imp {
             );
             let _ = held.kill();
             let _ = held.wait();
+        }
+
+        #[test]
+        fn exec_roots_split_the_toolchain_around_denied_paths() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = real(dir.path());
+            for d in ["tools/bin", "tools/secret", "other", "denied/tools"] {
+                fs::create_dir_all(root.join(d)).unwrap();
+            }
+            let toolchain = vec![root.join("tools"), root.join("other"), root.join("denied/tools")];
+            let denied = vec![root.join("tools/secret"), root.join("denied")];
+            let roots = exec_roots(&toolchain, &denied);
+            assert!(roots.contains(&root.join("tools/bin")));
+            assert!(roots.contains(&root.join("other")));
+            assert!(
+                !roots
+                    .iter()
+                    .any(|r| r == &root.join("tools") || r.starts_with(root.join("tools/secret")))
+            );
+            assert!(!roots.iter().any(|r| r.starts_with(root.join("denied"))));
+        }
+
+        // A replay's tools start programs from the toolchain, the workspace and the temporary directory only.
+        #[test]
+        fn no_network_starts_no_program_outside_the_toolchain() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            let tmp = dir.path().join("tmp");
+            let elsewhere = dir.path().join("elsewhere");
+            for d in [&ws, &tmp, &elsewhere] {
+                fs::create_dir(d).unwrap();
+                fs::copy("/bin/true", d.join("t")).unwrap();
+                fs::set_permissions(d.join("t"), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let replay = SandboxProfile::replay(&ws).with_temp(&tmp);
+            let Some(inside) = sh(
+                &replay,
+                &format!("'{}' && '{}'", ws.join("t").display(), tmp.join("t").display()),
+            ) else {
+                eprintln!("skipped: this kernel has no Landlock");
+                return;
+            };
+            assert!(inside.status.success(), "{inside:?}");
+            let out = sh(&replay, &format!("'{}'", elsewhere.join("t").display())).unwrap();
+            assert!(!out.status.success(), "{out:?}");
+            let control = sh(
+                &SandboxProfile::workspace_write(&ws, vec![]),
+                &format!("'{}'", elsewhere.join("t").display()),
+            );
+            assert!(control.unwrap().status.success(), "the control");
+            let write = sh(&replay, &format!("echo x > '{}'", tmp.join("f").display())).unwrap();
+            assert!(write.status.success(), "the temporary directory is writable: {write:?}");
         }
 
         #[test]

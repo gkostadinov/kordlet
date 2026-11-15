@@ -61,6 +61,73 @@ pub fn pid() -> u32 {
     std::process::id()
 }
 
+/// The parent process id of this process.
+pub fn ppid() -> u32 {
+    // SAFETY: no arguments; cannot fail.
+    unsafe { libc::getppid() as u32 }
+}
+
+/// Asks the kernel to send `sig` to this process when the thread that started it exits (Linux `PR_SET_PDEATHSIG`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn set_parent_death_signal(sig: i32) -> io::Result<()> {
+    // SAFETY: plain prctl with integer arguments.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, sig as libc::c_ulong, 0, 0, 0) } != 0 {
+        return Err(last());
+    }
+    Ok(())
+}
+
+/// Blocks until process `pid` has exited, by a kqueue `EVFILT_PROC` `NOTE_EXIT` event; returns at once when it has
+/// gone already. `still` is checked once the event is registered (a process that went just before is not waited for).
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+pub fn wait_exit_event(pid: u32, still: impl Fn() -> bool) -> io::Result<()> {
+    // SAFETY: no arguments; returns a new descriptor or -1.
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return Err(last());
+    }
+    // SAFETY: `kq` was just returned by kqueue and is owned here.
+    let kq = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(kq) };
+    let raw = std::os::fd::AsRawFd::as_raw_fd(&kq);
+    // SAFETY: kevent is plain data; zeroed is valid.
+    let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+    change.ident = pid as libc::uintptr_t;
+    change.filter = libc::EVFILT_PROC;
+    change.flags = libc::EV_ADD | libc::EV_ONESHOT;
+    change.fflags = libc::NOTE_EXIT;
+    // SAFETY: one change from a local, no event list, no timeout.
+    let rc = unsafe { libc::kevent(raw, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+    if rc < 0 {
+        let err = last();
+        return if err.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(err)
+        };
+    }
+    if !still() {
+        return Ok(());
+    }
+    loop {
+        // SAFETY: kevent is plain data; zeroed is valid.
+        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        // SAFETY: no changes, one event into a local, no timeout.
+        let n = unsafe { libc::kevent(raw, std::ptr::null(), 0, &mut event, 1, std::ptr::null()) };
+        if n > 0 {
+            return Ok(());
+        }
+        let err = last();
+        if n < 0 && err.raw_os_error() != Some(libc::EINTR) {
+            return Err(err);
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------------ signals
 
 /// Sends a signal to one process. `Ok(false)` when it does not exist.
@@ -100,6 +167,50 @@ pub fn killpg(pgid: u32, sig: i32) -> io::Result<bool> {
         Ok(false)
     } else {
         Err(err)
+    }
+}
+
+/// The most descriptors [`cloexec_from`] looks at one by one, where the kernel cannot mark a range.
+pub const MAX_FD_SWEEP: i32 = 65_536;
+
+/// Marks every open descriptor from `first` up close-on-exec, so a program this process executes next inherits only
+/// the ones below (standard input, output and error). Linux marks the whole range at once (`close_range` with
+/// `CLOSE_RANGE_CLOEXEC`); elsewhere, or on an older kernel, each descriptor below the open-file limit (at most
+/// [`MAX_FD_SWEEP`]) is marked. Only `syscall`, `getrlimit` and `fcntl`: async-signal-safe, so it may run between
+/// `fork` and `exec`.
+pub fn cloexec_from(first: i32) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        /// `CLOSE_RANGE_CLOEXEC` (Linux 5.11).
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        // SAFETY: plain syscall with integer arguments.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                first as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+    }
+    // SAFETY: rlimit is plain data; zeroed is valid and getrlimit writes into it.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: a pointer to a local.
+    let top = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        i32::try_from(limit.rlim_cur).unwrap_or(MAX_FD_SWEEP).min(MAX_FD_SWEEP)
+    } else {
+        MAX_FD_SWEEP
+    };
+    for fd in first.max(0)..top {
+        // SAFETY: fcntl on an integer descriptor; a closed one answers -1.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+            // SAFETY: as above, on a descriptor that is open.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        }
     }
 }
 

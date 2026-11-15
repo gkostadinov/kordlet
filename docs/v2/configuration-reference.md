@@ -109,6 +109,8 @@ See [configuration](configuration.md) for how the pieces fit together.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
+| `max_spend_cap_usd` | number | required | The largest spend cap one replay attempt may have, in dollars, across all its leases: a replay's own cap is clamped to it. |
+| `models` | list of string | required | The models a replay's lease may name; the others a replay asks for are dropped, and a replay left with none is not leased a key. |
 | `slot` | string | required | The custody slot that holds the provider's key, such as `metered/openrouter`. |
 | `usd_per_mtok_in` | number | required | Dollars per million input tokens. |
 | `usd_per_mtok_out` | number | required | Dollars per million output tokens. |

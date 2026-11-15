@@ -15,12 +15,16 @@
 //! holds no proxy and no credential, in the workspace only (compared as real paths). [`confined`] admits only
 //! Kordlet's own OS profile (`SandboxProfile::replay`) that writes in the workspace and nowhere else, has no network
 //! at all (`NetPolicy::None`: no socket of any family, so no loopback port, SSH agent, container engine or other
-//! session's proxy; on macOS no lookup of the keychain and credential services either), and denies the standard
-//! credential places, the other users' homes, the system's credential and Kordlet places, and every path the worker
-//! names ([`ReplaySpec::must_deny`]: its token file, its state directory, the project roots, the other jobs'
-//! workspaces). The sandbox layer allows reads everywhere but the denied paths, on macOS (Seatbelt) and Linux
-//! (Landlock) alike: it has no read allowlist, so the denies are what keep hidden material out of reach. A replay
-//! worker runs as a dedicated OS user with no credential of its own (`crate::canary` attests it).
+//! session's proxy; on macOS no Mach service at all either), and denies the standard credential places, the other
+//! users' homes, the system's credential and Kordlet places, and every path the worker names
+//! ([`ReplaySpec::must_deny`]: its token file, its state directory, the project roots, the other jobs' workspaces).
+//! Programs start from the profile's toolchain, the workspace and the session's temporary directory only. On macOS the
+//! profile denies by default and reads only the system, the toolchain, the workspace and that directory; on Linux
+//! (Landlock) reads are allowed everywhere but the denied paths, so there the denies are what keep hidden material out
+//! of reach. A replay worker runs as a dedicated OS user with no credential of its own (`crate::canary` attests it).
+//! Every command starts under `env -i` with only `PATH` (the toolchain's real binaries first:
+//! `kordlet_proc::sandbox::profile::replay_path`), `HOME` (the workspace), `TMPDIR` (the profile's temporary
+//! directory) and `LANG`.
 //!
 //! The patch is taken inside the sandbox by `git add -A` and `git diff --cached --binary --no-ext-diff --no-textconv
 //! HEAD`, under `env -i` with only `PATH`, `HOME` (the workspace), `GIT_CONFIG_NOSYSTEM=1` and
@@ -62,9 +66,6 @@ pub const MAX_PATCH_BYTES: usize = 8 * 1024 * 1024;
 
 /// The largest repository configuration a session may start with.
 pub const MAX_GIT_CONFIG: u64 = 64 * 1024;
-
-/// The `PATH` of the patch's `git`.
-pub const GIT_PATH: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
 
 /// A session's model turns relayed through the controller (`POST /api/v2/workers/<id>/attempts/<step>/model-turn`),
 /// bound to the attempt and its lease token. The worker holds no key.
@@ -185,6 +186,26 @@ pub fn confined(profile: &SandboxProfile, workspace: &Path, must_deny: &[PathBuf
 pub struct ReplayRunner {
     pub inner: Arc<dyn Runner>,
     pub workspace: PathBuf,
+    /// The whole environment every command starts with ([`session_env`]), set by `env -i`.
+    pub env: Vec<String>,
+}
+
+/// The environment of a session's commands: `PATH` with the toolchain's real binaries first (on macOS the developer
+/// tools' `/usr/bin` shims ask `xcodebuild`, which the profile does not let run), `HOME` the workspace, `TMPDIR` the
+/// profile's temporary directory, and `LANG`.
+pub fn session_env(spec: &ReplaySpec) -> Vec<String> {
+    let mut env = vec![
+        format!(
+            "PATH={}",
+            kordlet_proc::sandbox::profile::replay_path(&spec.profile.toolchain)
+        ),
+        format!("HOME={}", spec.workspace.display()),
+        "LANG=C.UTF-8".to_string(),
+    ];
+    if let Some(temp) = &spec.profile.temp {
+        env.push(format!("TMPDIR={}", temp.display()));
+    }
+    env
 }
 
 impl Runner for ReplayRunner {
@@ -199,6 +220,12 @@ impl Runner for ReplayRunner {
         }
         let mut constructed = cmd.clone();
         constructed.env = EnvSpec::Allowlist(Vec::new());
+        constructed.argv = ["/usr/bin/env", "-i"]
+            .iter()
+            .map(std::ffi::OsString::from)
+            .chain(self.env.iter().map(std::ffi::OsString::from))
+            .chain(cmd.argv.iter().cloned())
+            .collect();
         self.inner.run(&constructed, sink, cancel)
     }
 }
@@ -235,9 +262,12 @@ pub fn run_with(
             return out;
         }
     };
+    let env = session_env(spec);
+    let path = env[0].trim_start_matches("PATH=").to_string();
     let runner: Arc<dyn Runner> = Arc::new(ReplayRunner {
         inner: runner,
         workspace: spec.workspace.clone(),
+        env,
     });
     let model = BrokeredModel {
         wire: spec.wire,
@@ -284,7 +314,7 @@ pub fn run_with(
             }
         };
     };
-    match ended.and_then(|()| patch(&spec.workspace, &git, &runner, cancel)) {
+    match ended.and_then(|()| patch(&spec.workspace, &path, &git, &runner, cancel)) {
         Ok(patch) => out.patch = patch,
         Err(why) => out.failed = Some(why),
     }
@@ -342,11 +372,11 @@ impl GitState {
 
 /// The argv of one of the patch's `git` commands: a constructed environment, no system or global configuration, no
 /// hooks, no file-system monitor, no global attributes.
-pub fn git_argv<'a>(workspace: &'a Path, args: &[&'a str]) -> Vec<String> {
+pub fn git_argv<'a>(workspace: &'a Path, path: &str, args: &[&'a str]) -> Vec<String> {
     let mut argv: Vec<String> = [
         "/usr/bin/env".to_string(),
         "-i".to_string(),
-        format!("PATH={GIT_PATH}"),
+        format!("PATH={path}"),
         format!("HOME={}", workspace.display()),
         "GIT_CONFIG_NOSYSTEM=1".to_string(),
         "GIT_CONFIG_GLOBAL=/dev/null".to_string(),
@@ -367,10 +397,16 @@ pub fn git_argv<'a>(workspace: &'a Path, args: &[&'a str]) -> Vec<String> {
 
 /// The session's change as a binary patch against the base commit, taken inside the sandbox once the repository's
 /// configuration is put back.
-fn patch(workspace: &Path, git: &GitState, runner: &Arc<dyn Runner>, cancel: &CancelToken) -> Result<String, String> {
+fn patch(
+    workspace: &Path,
+    path: &str,
+    git: &GitState,
+    runner: &Arc<dyn Runner>,
+    cancel: &CancelToken,
+) -> Result<String, String> {
     git.restore(workspace)?;
     let run = |args: &[&str]| -> Result<Vec<u8>, String> {
-        let command = BoundedCommand::new(git_argv(workspace, args), workspace, PATCH_DEADLINE);
+        let command = BoundedCommand::new(git_argv(workspace, path, args), workspace, PATCH_DEADLINE);
         let mut sink = CollectSink::default();
         match runner.run(&command, &mut sink, cancel) {
             Ok(result) if result.exit_code == Some(0) && !result.timed_out => Ok(sink.stdout),
@@ -559,6 +595,7 @@ mod tests {
         let runner = ReplayRunner {
             inner: recorded.clone(),
             workspace: ws.path().to_path_buf(),
+            env: session_env(&spec(ws.path())),
         };
         let mut sink = CollectSink::default();
         for elsewhere in [std::env::temp_dir(), ws.path().join("..")] {
@@ -574,6 +611,14 @@ mod tests {
         let commands = recorded.commands.lock().unwrap();
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].env, EnvSpec::Allowlist(Vec::new()), "the base set only");
+        let argv: Vec<String> = commands[0]
+            .argv
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(&argv[..2], ["/usr/bin/env", "-i"], "nothing else is inherited");
+        assert!(argv[2].starts_with("PATH=") && argv[3] == format!("HOME={}", ws.path().display()));
+        assert_eq!(argv.last().map(String::as_str), Some("true"));
     }
 
     // The patch's git runs under `env -i` with only the variables it needs, with no system or global configuration,
@@ -590,9 +635,14 @@ mod tests {
         let out = run_with(&spec(ws.path()), relay, recorded.clone(), &CancelToken::new());
         assert_eq!(out.failed, None, "{out:?}");
         let commands = recorded.commands.lock().unwrap();
+        // Past the environment every command starts with, the patch's own `env -i`.
         let argvs: Vec<Vec<String>> = commands
             .iter()
-            .map(|c| c.argv.iter().map(|a| a.to_string_lossy().into_owned()).collect())
+            .map(|c| {
+                let argv: Vec<String> = c.argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+                let inner = argv.iter().skip(1).position(|a| a == "/usr/bin/env").unwrap() + 1;
+                argv[inner..].to_vec()
+            })
             .collect();
         assert_eq!(argvs.len(), 2);
         for argv in &argvs {

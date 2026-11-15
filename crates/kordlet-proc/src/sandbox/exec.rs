@@ -144,7 +144,9 @@ pub fn spawn_sandboxed_with(
 }
 
 /// The helper's side: applies the profile in this (single-threaded) process and runs `argv`. On POSIX it replaces this
-/// process and returns only on failure; on Windows it runs a bypass command and returns its exit code.
+/// process and returns only on failure, and the program inherits no descriptor above standard error (each one is
+/// marked close-on-exec first: `crate::posix::cloexec_from`); on Windows it runs a bypass command and returns its exit
+/// code.
 pub fn run_helper(profile: &SandboxProfile, argv: &[OsString]) -> Result<i32, SandboxError> {
     let (program, args) = argv
         .split_first()
@@ -153,6 +155,7 @@ pub fn run_helper(profile: &SandboxProfile, argv: &[OsString]) -> Result<i32, Sa
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        crate::posix::cloexec_from(3);
         if profile.is_bypass() {
             return Err(Command::new(program).args(args).exec().into());
         }
@@ -183,7 +186,7 @@ pub fn run_helper(profile: &SandboxProfile, argv: &[OsString]) -> Result<i32, Sa
 
 /// Runs `argv` under the profile inside this process's own child, without the helper binary: Seatbelt through
 /// `sandbox-exec` on macOS, Landlock between `fork` and `exec` on Linux. For the canary and tests that have no
-/// `kordlet` binary.
+/// `kordlet` binary. A sandboxed program inherits no descriptor above standard error.
 pub fn direct_command(profile: &SandboxProfile, argv: &[OsString]) -> Result<Command, SandboxError> {
     support(profile)?;
     let (program, args) = argv
@@ -196,8 +199,17 @@ pub fn direct_command(profile: &SandboxProfile, argv: &[OsString]) -> Result<Com
     }
     #[cfg(target_os = "macos")]
     {
+        use std::os::unix::process::CommandExt;
         let _ = (program, args);
-        Ok(super::macos::command(profile, argv))
+        let mut command = super::macos::command(profile, argv);
+        // SAFETY: the hook makes only fcntl and getrlimit calls, which are async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                crate::posix::cloexec_from(3);
+                Ok(())
+            });
+        }
+        Ok(command)
     }
     #[cfg(target_os = "linux")]
     {
@@ -234,6 +246,34 @@ mod tests {
         assert!(back.is_bypass());
         drop(file);
         assert!(!path.exists());
+    }
+
+    // A descriptor this process holds open without close-on-exec reaches a plain child, but not a sandboxed one.
+    #[cfg(unix)]
+    #[test]
+    fn a_sandboxed_program_inherits_no_descriptor_above_standard_error() {
+        use std::os::fd::AsRawFd as _;
+        let dir = tempfile::tempdir().unwrap();
+        let held = std::fs::File::open(dir.path()).unwrap();
+        let fd = held.as_raw_fd();
+        // SAFETY: fcntl on a descriptor this test owns.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            assert!(libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) >= 0);
+        }
+        let argv: Vec<OsString> = ["/bin/sh", "-c", &format!("test -e /dev/fd/{fd}")]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        let control = Command::new(&argv[0]).args(&argv[1..]).status().unwrap();
+        assert!(control.success(), "the control: a plain child inherits it");
+        let profile = SandboxProfile::workspace_write(dir.path(), vec![]);
+        let Ok(mut sandboxed) = direct_command(&profile, &argv) else {
+            eprintln!("skipped: no sandbox here");
+            return;
+        };
+        assert!(!sandboxed.status().unwrap().success(), "the sandboxed program does not");
+        drop(held);
     }
 
     #[cfg(windows)]

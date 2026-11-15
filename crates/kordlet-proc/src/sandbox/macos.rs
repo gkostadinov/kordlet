@@ -2,10 +2,9 @@
 //!
 //! The policy allows by default and then denies, because later rules win in SBPL: every write except the writable
 //! directories and the terminal devices, every read and write under the denied paths, and every network operation
-//! except to and from loopback. Under [`NetPolicy::None`] (a candidate replay's tools) every network operation is
-//! denied, Unix sockets included, and so is every lookup of the services that hold or broker credentials
-//! ([`CREDENTIAL_SERVICES`], [`CREDENTIAL_SERVICE_PREFIXES`]). The policy text is built on every platform so it can be
-//! checked anywhere.
+//! except to and from loopback. Under [`NetPolicy::None`] (a candidate replay's tools) the policy instead denies by
+//! default ([`deny_default_policy`]): no network, no Mach service and no program outside the toolchain, the workspace
+//! and the session's temporary directory. The policy text is built on every platform so it can be checked anywhere.
 
 use std::path::Path;
 
@@ -13,23 +12,6 @@ use super::profile::{FsPolicy, NetPolicy, SandboxProfile, real};
 
 /// The system helper that applies a Seatbelt profile.
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
-
-/// The Mach services a session without network never looks up: the security server and keychain daemons, the
-/// authorization and local-authentication daemons, the token and account stores.
-pub const CREDENTIAL_SERVICES: &[&str] = &[
-    "com.apple.SecurityServer",
-    "com.apple.secd",
-    "com.apple.authd",
-    "com.apple.CoreAuthentication.daemon",
-    "com.apple.CoreAuthentication.agent",
-    "com.apple.sbd",
-    "com.apple.accountsd.accountmanager",
-    "com.apple.AccountPolicyHelper",
-    "com.apple.identityservicesd.desktop.auth",
-];
-
-/// Prefixes of further such services (`com.apple.securityd`, `com.apple.security.agent`, the token kit).
-pub const CREDENTIAL_SERVICE_PREFIXES: &[&str] = &["com.apple.security", "com.apple.ctkd", "com.apple.ctkahp"];
 
 /// An SBPL string literal.
 fn quote(path: &Path) -> String {
@@ -49,6 +31,9 @@ fn quote(path: &Path) -> String {
 
 /// The Seatbelt policy for a profile.
 pub fn policy(profile: &SandboxProfile) -> String {
+    if profile.net == NetPolicy::None {
+        return deny_default_policy(profile);
+    }
     let mut p = String::from("(version 1)\n(allow default)\n");
     if let Some(writable) = profile.writable() {
         p.push_str("(deny file-write*)\n");
@@ -69,19 +54,6 @@ pub fn policy(profile: &SandboxProfile) -> String {
             q = quote(&path)
         ));
     }
-    if profile.net == NetPolicy::None {
-        p.push_str("(deny network*)\n");
-        let names: Vec<String> = CREDENTIAL_SERVICES
-            .iter()
-            .map(|s| format!("(global-name \"{s}\")"))
-            .chain(
-                CREDENTIAL_SERVICE_PREFIXES
-                    .iter()
-                    .map(|s| format!("(global-name-prefix \"{s}\")")),
-            )
-            .collect();
-        p.push_str(&format!("(deny mach-lookup {})\n", names.join(" ")));
-    }
     if profile.net == NetPolicy::LoopbackOnly {
         p.push_str("(deny network*)\n");
         // Not `network* (local ip ...)`: an outbound socket's unbound local end matches it and lets every connection
@@ -89,6 +61,71 @@ pub fn policy(profile: &SandboxProfile) -> String {
         p.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
         p.push_str("(allow network-bind network-inbound (local ip \"localhost:*\"))\n");
         p.push_str("(allow network* (remote unix-socket) (local unix-socket))\n");
+    }
+    p
+}
+
+/// The system places a deny-by-default profile reads besides its toolchain: the root's own entries (path walking), the
+/// dynamic loader's cache, the system's configuration and the devices a toolchain opens.
+pub const SYSTEM_READS: &[&str] = &["/System", "/private/var/db/dyld", "/private/etc", "/private/var/select"];
+
+/// The devices a deny-by-default profile reads and writes.
+pub const DEVICES: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/tty",
+    "/dev/dtracehelper",
+];
+
+/// The Seatbelt policy of a profile without network (a candidate replay's tools): it denies by default, so nothing
+/// may ask a system service to act for it (no `mach-lookup` at all: not `nsurlsessiond`, `trustd`, `launchd`, the
+/// keychain or Launch Services), and then allows only what a toolchain needs: forking, signals within the sandbox,
+/// reading system settings (`sysctl-read`) and any file's metadata (path walking), reading the system's libraries and
+/// configuration, the toolchain, the workspace and the session's temporary directory, writing the workspace and that
+/// directory, and starting programs from the toolchain, the workspace and that directory (a built test runs from the
+/// workspace). The denied paths are denied again last. The developer tools' `/usr/bin` shims need `xcodebuild` and
+/// fail here; a replay's `PATH` names the real binaries first (`super::profile::replay_path`).
+pub fn deny_default_policy(profile: &SandboxProfile) -> String {
+    let lit = |path: &str| format!("(literal {})", quote(Path::new(path)));
+    let sub = |path: &Path| format!("(subpath {})", quote(&real(path)));
+    let mut writable: Vec<String> = profile.writable().unwrap_or_default().iter().map(|d| sub(d)).collect();
+    writable.extend(profile.temp.iter().map(|t| sub(t)));
+    let mut reads: Vec<String> = SYSTEM_READS.iter().map(|d| sub(Path::new(d))).collect();
+    reads.extend(
+        ["/", "/private", "/private/var", "/var", "/tmp", "/etc"]
+            .iter()
+            .map(|l| lit(l)),
+    );
+    reads.extend(profile.toolchain.iter().map(|t| sub(t)));
+    reads.extend(writable.iter().cloned());
+    let devices: Vec<String> = DEVICES.iter().map(|d| lit(d)).collect();
+    let mut exec: Vec<String> = profile.toolchain.iter().map(|t| sub(t)).collect();
+    exec.extend(writable.iter().cloned());
+    let mut p = String::from("(version 1)\n(deny default)\n");
+    p.push_str("(allow process-fork)\n(allow signal (target same-sandbox))\n(allow sysctl-read)\n");
+    p.push_str("(allow file-read-metadata)\n");
+    p.push_str(&format!(
+        "(allow file-read* {} {})\n",
+        reads.join(" "),
+        devices.join(" ")
+    ));
+    p.push_str(&format!(
+        "(allow file-write* {} {} (regex #\"^/dev/fd/\") (regex #\"^/dev/ttys[0-9]+$\"))\n",
+        writable.join(" "),
+        devices.join(" ")
+    ));
+    p.push_str("(allow file-ioctl (literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\"))\n");
+    if !exec.is_empty() {
+        p.push_str(&format!("(allow process-exec {})\n", exec.join(" ")));
+    }
+    for denied in &profile.deny_paths {
+        let path = real(denied);
+        p.push_str(&format!(
+            "(deny file-read* file-write* process-exec (literal {q}) (subpath {q}))\n",
+            q = quote(&path)
+        ));
     }
     p
 }
@@ -121,11 +158,17 @@ mod tests {
         assert!(!ro.contains("(subpath \"/no/such/ws\")"));
         let open = policy(&SandboxProfile::bypass());
         assert_eq!(open, "(version 1)\n(allow default)\n");
-        let none = policy(&SandboxProfile::replay("/no/such/ws"));
-        assert!(none.contains("(deny network*)"));
-        assert!(!none.contains("(allow network"), "no network rule is opened again");
-        assert!(none.contains("(deny mach-lookup (global-name \"com.apple.SecurityServer\")"));
-        assert!(none.contains("(global-name-prefix \"com.apple.security\")"));
+        let none = policy(&SandboxProfile::replay("/no/such/ws").with_temp("/no/such/tmp"));
+        assert!(none.starts_with("(version 1)\n(deny default)\n"));
+        assert!(!none.contains("(allow default)"));
+        assert!(!none.contains("(allow network"), "no network rule is opened");
+        assert!(!none.contains("mach"), "no Mach service is looked up");
+        assert!(!none.contains("(allow process-exec*"));
+        let exec = none.lines().find(|l| l.starts_with("(allow process-exec ")).unwrap();
+        assert!(exec.contains("(subpath \"/no/such/ws\")") && exec.contains("(subpath \"/no/such/tmp\")"));
+        assert!(exec.contains("(subpath \"/usr\")") && !exec.contains("/Applications\")"));
+        let write = none.lines().find(|l| l.starts_with("(allow file-write* ")).unwrap();
+        assert!(write.contains("(subpath \"/no/such/tmp\")") && !write.contains("(subpath \"/usr\")"));
     }
 
     #[cfg(target_os = "macos")]
@@ -159,6 +202,173 @@ mod tests {
             command(profile, &["/bin/sh".into(), "-c".into(), script.into()])
                 .output()
                 .unwrap()
+        }
+
+        /// The replay's profile over a fresh workspace and temporary directory, and its `PATH`.
+        fn replay(dir: &std::path::Path) -> (SandboxProfile, std::path::PathBuf, String) {
+            let ws = dir.join("ws");
+            let tmp = dir.join("tmp");
+            fs::create_dir(&ws).unwrap();
+            fs::create_dir(&tmp).unwrap();
+            let profile = SandboxProfile::replay(&ws).with_temp(&tmp);
+            let path = super::super::super::profile::replay_path(&profile.toolchain);
+            (profile, ws, path)
+        }
+
+        /// A loopback HTTP server in a child process; answers it with the port.
+        fn http_server(root: &std::path::Path) -> (std::process::Child, u16) {
+            use std::io::BufRead as _;
+            let script = "import http.server, sys\n\
+                          s = http.server.HTTPServer(('127.0.0.1', 0), http.server.SimpleHTTPRequestHandler)\n\
+                          print(s.server_address[1], flush=True)\n\
+                          s.serve_forever()\n";
+            let mut child = std::process::Command::new("python3")
+                .args(["-I", "-c", script])
+                .current_dir(root)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            (child, line.trim().parse().unwrap())
+        }
+
+        // The toolchain a replay needs runs under its deny-by-default profile: git (a repository is made, committed to
+        // and diffed), python and make from the developer tools, with the replay's `PATH`.
+        #[test]
+        fn no_network_runs_the_toolchain_in_the_workspace() {
+            let dir = tempfile::tempdir().unwrap();
+            let (profile, ws, path) = replay(dir.path());
+            let script = format!(
+                "export PATH='{path}' HOME='{ws}' TMPDIR='{tmp}'; cd '{ws}' && git init -q r && cd r && echo x > a \
+                 && git add a && git -c user.name=t -c user.email=t@e.invalid commit -q -m m && echo y >> a \
+                 && git diff --binary | grep -q '^+y' && python3 -c 'import json; print(json.dumps(1))' \
+                 && make --version >/dev/null && mktemp \"$TMPDIR/x.XXXX\" >/dev/null",
+                ws = ws.display(),
+                tmp = profile.temp.as_ref().unwrap().display()
+            );
+            let out = sh(&profile, &script);
+            assert!(out.status.success(), "{out:?}");
+            // Nothing is written outside the workspace and the temporary directory.
+            let outside = dir.path().join("outside");
+            assert!(
+                !sh(&profile, &format!("echo x > '{}'", outside.display()))
+                    .status
+                    .success()
+            );
+            assert!(!outside.exists());
+        }
+
+        // A replay's tools cannot ask a system service to act for them: Launch Services (`open -a`), launchd
+        // (`launchctl submit`), the URL loading system (`nscurl`, which goes through the system's networking daemons),
+        // a plain socket (`curl`) or the trust daemon (`security verify-cert`). Each works under the normal profile.
+        #[test]
+        fn no_network_refuses_every_system_service() {
+            let dir = tempfile::tempdir().unwrap();
+            let (replay, ws, _) = replay(dir.path());
+            let normal = SandboxProfile::workspace_write(&ws, vec![]);
+            let (mut server, port) = http_server(&ws);
+            fs::write(ws.join("page"), "served-page").unwrap();
+            let url = format!("http://127.0.0.1:{port}/page");
+
+            // The control asks Launch Services for an application that does not exist (nothing is started); the replay
+            // asks for one that does, hidden and in the background, and must not reach it.
+            let control = sh(&normal, "/usr/bin/open -a NoSuchAppForTheKordletSandboxTest");
+            assert!(
+                String::from_utf8_lossy(&control.stderr).contains("Unable to find application"),
+                "the control: Launch Services answers otherwise: {control:?}"
+            );
+            let out = sh(&replay, "/usr/bin/open -g -j -a Calculator");
+            assert!(!out.status.success(), "{out:?}");
+
+            // launchd still answers a question over the bootstrap port (`launchctl managername`), but takes no job. It
+            // takes none from any sandboxed process, so the control submits outside a sandbox: a job that runs `true`,
+            // removed at once.
+            let submit = |profile: Option<&SandboxProfile>, label: &str| {
+                let script = format!("/bin/launchctl submit -l {label} -- /usr/bin/true");
+                let out = match profile {
+                    Some(profile) => sh(profile, &script),
+                    None => std::process::Command::new("/bin/sh")
+                        .args(["-c", &script])
+                        .output()
+                        .unwrap(),
+                };
+                let removed = std::process::Command::new("/bin/launchctl")
+                    .args(["remove", label])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                (out, removed)
+            };
+            let pid = std::process::id();
+            let (control, removed) = submit(None, &format!("kordlet.sandbox-test.control.{pid}"));
+            assert!(control.status.success() && removed, "the control: {control:?}");
+            let (out, removed) = submit(Some(&replay), &format!("kordlet.sandbox-test.replay.{pid}"));
+            assert!(!out.status.success() && !removed, "launchd took the job: {out:?}");
+
+            for fetch in [format!("/usr/bin/nscurl '{url}'"), format!("/usr/bin/curl -sf '{url}'")] {
+                let control = sh(&normal, &fetch);
+                assert!(
+                    String::from_utf8_lossy(&control.stdout).contains("served-page"),
+                    "the control: {fetch}: {control:?}"
+                );
+                // `nscurl` exits 0 after a failed load; what it printed tells.
+                let out = sh(&replay, &fetch);
+                assert!(
+                    !String::from_utf8_lossy(&out.stdout).contains("served-page"),
+                    "{fetch}: {out:?}"
+                );
+            }
+            assert!(!sh(&replay, &format!("/usr/bin/curl -sf '{url}'")).status.success());
+
+            let trust = "/usr/bin/security verify-cert -c /private/etc/ssl/cert.pem -p basic -L -q";
+            assert!(
+                sh(&normal, trust).status.success(),
+                "the control: the trust daemon answers otherwise"
+            );
+            assert!(!sh(&replay, trust).status.success(), "the trust daemon was reached");
+            assert!(!sh(&replay, "/usr/bin/security list-keychains").status.success());
+
+            let _ = server.kill();
+            let _ = server.wait();
+        }
+
+        // A replay's tools cannot start a program outside the toolchain, the workspace and the temporary directory.
+        #[test]
+        fn no_network_starts_no_program_outside_the_toolchain() {
+            let dir = tempfile::tempdir().unwrap();
+            let (replay, ws, _) = replay(dir.path());
+            use std::os::unix::fs::PermissionsExt as _;
+            let elsewhere = dir.path().join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            for d in [&ws, &elsewhere] {
+                fs::write(d.join("run.sh"), "#!/bin/sh\necho ran\n").unwrap();
+                fs::set_permissions(d.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let inside = sh(&replay, &format!("'{}'", ws.join("run.sh").display()));
+            assert!(inside.status.success(), "{inside:?}");
+            let out = sh(&replay, &format!("'{}'", elsewhere.join("run.sh").display()));
+            assert!(!out.status.success(), "{out:?}");
+            assert!(
+                sh(
+                    &SandboxProfile::workspace_write(&ws, vec![]),
+                    &format!("'{}'", elsewhere.join("run.sh").display())
+                )
+                .status
+                .success(),
+                "the control"
+            );
+            assert!(
+                !sh(
+                    &replay,
+                    "/System/Applications/Calculator.app/Contents/MacOS/Calculator -h"
+                )
+                .status
+                .success()
+            );
         }
 
         #[test]
@@ -223,7 +433,14 @@ mod tests {
             fs::create_dir(&ws).unwrap();
             let sock = dir.path().join("s.sock");
             let (mut held, port) = listeners(&sock);
-            let replay = SandboxProfile::replay(&ws);
+            let tmp = dir.path().join("tmp");
+            fs::create_dir(&tmp).unwrap();
+            let replay = SandboxProfile::replay(&ws).with_temp(&tmp);
+            let python = super::super::super::profile::replay_path(&replay.toolchain)
+                .split(':')
+                .map(|d| std::path::Path::new(d).join("python3"))
+                .find(|p| p.is_file())
+                .unwrap();
             let loopback = SandboxProfile::workspace_write(&ws, vec![]);
             let tcp_try = format!("exec 3<>/dev/tcp/127.0.0.1/{port}");
             assert!(
@@ -233,7 +450,8 @@ mod tests {
             let out = sh(&replay, &tcp_try);
             assert!(!out.status.success(), "{out:?}");
             let unix_try = format!(
-                "/usr/bin/python3 -I -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"{}\")'",
+                "'{}' -I -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"{}\")'",
+                python.display(),
                 sock.display()
             );
             assert!(

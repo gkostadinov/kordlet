@@ -317,6 +317,12 @@ struct RawCustodyProvider {
     usd_per_mtok_in: f64,
     /// Dollars per million output tokens.
     usd_per_mtok_out: f64,
+    /// The largest spend cap one replay attempt may have, in dollars, across all its leases: a replay's own cap is
+    /// clamped to it.
+    max_spend_cap_usd: f64,
+    /// The models a replay's lease may name; the others a replay asks for are dropped, and a replay left with none
+    /// is not leased a key.
+    models: Vec<String>,
 }
 
 impl Default for RawCustody {
@@ -1039,11 +1045,22 @@ impl Kordlet {
             {
                 return Err(bad(key, "a price is a positive number of dollars per million tokens"));
             }
+            if !(p.max_spend_cap_usd.is_finite() && (0.0..=1_000.0).contains(&p.max_spend_cap_usd)) {
+                return Err(bad(
+                    format!("{key}.max_spend_cap_usd"),
+                    "must be between 0 and 1000 dollars",
+                ));
+            }
+            if p.models.is_empty() || p.models.iter().any(|m| m.is_empty() || m.len() > 200) {
+                return Err(bad(format!("{key}.models"), "lists the model names a replay may use"));
+            }
             providers.insert(
                 id.clone(),
                 kordlet_controller::fx_sessions::ProviderTerms {
                     slot: p.slot.clone(),
                     price,
+                    max_spend_cap_usd: p.max_spend_cap_usd,
+                    models: p.models.clone(),
                 },
             );
         }
@@ -1479,7 +1496,7 @@ mod tests {
         let full = format!(
             "{}[custody]\nfx_socket = \"run/fx.sock\"\nfx_config = \"fx.toml\"\nfx_seal_key = \"{key}\"\n\
              store_dir = \"custody\"\n[custody.providers.p]\nslot = \"metered/p\"\nusd_per_mtok_in = 0.5\n\
-             usd_per_mtok_out = 2.0\n",
+             usd_per_mtok_out = 2.0\nmax_spend_cap_usd = 5.0\nmodels = [\"small\"]\n",
             minimal()
         );
         let c = parse(&full).expect("parses");
@@ -1488,10 +1505,15 @@ mod tests {
         assert_eq!(sessions.fx_socket, base().join("run/fx.sock"));
         assert_eq!(sessions.store_dir, base().join("custody"));
         assert_eq!(sessions.providers["p"].slot, "metered/p");
+        assert_eq!(sessions.providers["p"].max_spend_cap_usd, 5.0);
+        assert_eq!(sessions.providers["p"].models, vec!["small".to_string()]);
         assert_eq!(c.controller_config().custody, Some(sessions));
         for bad in [
             full.replace(&key, "nothex"),
             full.replace("usd_per_mtok_in = 0.5", "usd_per_mtok_in = 0.0"),
+            full.replace("max_spend_cap_usd = 5.0", "max_spend_cap_usd = -1.0"),
+            full.replace("max_spend_cap_usd = 5.0\n", ""),
+            full.replace("models = [\"small\"]", "models = []"),
             full.replace("slot = \"metered/p\"", "slot = \"../p\""),
             full.replace("store_dir = \"custody\"\n", ""),
         ] {

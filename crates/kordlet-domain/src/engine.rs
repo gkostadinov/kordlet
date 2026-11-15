@@ -466,10 +466,35 @@ fn refuse_plaintext_tokens(events: &[NewEvent]) -> Result<(), Rejection> {
     Ok(())
 }
 
+/// The step fields only the eval role's replay queue (`command::system::Cmd::QueueReplay`) writes: a replay's job and
+/// its lease terms, which the controller opens a custody session with. Any other decision that sets one on a step is
+/// refused here, the one choke point, so no other path (a v1 job, a requeue, an operator's edit) makes a lease.
+pub const REPLAY_ONLY_FIELDS: [&str; 2] = ["replay_job", "replay_terms"];
+
+fn refuse_replay_fields(queues_replay: bool, events: &[NewEvent]) -> Result<(), Rejection> {
+    if queues_replay {
+        return Ok(());
+    }
+    let sets = events.iter().any(|e| match &e.event {
+        Event::Fields(fields) => {
+            fields.kind == entities::step::KIND && REPLAY_ONLY_FIELDS.iter().any(|f| fields.set.contains_key(*f))
+        }
+        _ => false,
+    });
+    if sets {
+        return Err(Rejection::BadRequest(
+            "only the eval role's replay queue sets a replay's job and lease terms".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn decide_with(ctx: &mut Ctx<'_>, sub: Submission, spans: &mut SpansFn<'_>) -> Result<Decision, Rejection> {
     let actor = sub.actor.id;
+    let queues_replay = matches!(&sub.command, Command::System(command::system::Cmd::QueueReplay { .. }));
     let mut decision = dispatch(ctx, sub.command)?;
     refuse_plaintext_tokens(&decision.events)?;
+    refuse_replay_fields(queues_replay, &decision.events)?;
     fill_actor(&mut decision.events, &actor);
     let mut after = Overlay::new(ctx.view);
     after.apply_events(&decision.events);
@@ -941,6 +966,31 @@ mod tests {
             crate::entities::settings::put("other", json!({"lease_token": "not a step"})),
         ];
         assert_eq!(refuse_plaintext_tokens(&cleared), Ok(()));
+    }
+
+    // A replay's job and lease terms are set by the eval role's replay queue only: the same field change from any
+    // other decision is refused, and a step change without them passes.
+    #[test]
+    fn only_the_replay_queue_sets_a_replays_terms() {
+        let step = crate::entities::step::KIND;
+        for field in REPLAY_ONLY_FIELDS {
+            let set = vec![fields_set(
+                step.clone(),
+                "job-1",
+                obj(json!({field: {"provider": "p", "models": ["m"], "spend_cap_usd": 1.0}})),
+                vec![],
+            )];
+            assert!(matches!(
+                refuse_replay_fields(false, &set),
+                Err(Rejection::BadRequest(_))
+            ));
+            assert_eq!(refuse_replay_fields(true, &set), Ok(()));
+        }
+        let other = vec![
+            fields_set(step, "job-1", obj(json!({"status": "queued"})), vec![]),
+            crate::entities::settings::put("other", json!({"replay_terms": "not a step"})),
+        ];
+        assert_eq!(refuse_replay_fields(false, &other), Ok(()));
     }
 
     #[test]

@@ -151,6 +151,49 @@ pub fn is_in_tree(pid: u32, root: &ProcIdentity) -> bool {
     processes().is_some_and(|rows| in_tree(pid, root, &rows))
 }
 
+/// Ties this process to `parent`, which must be its parent process now (pid and birth time): otherwise an error, and
+/// the caller must not start. On Linux the kernel then sends this process `SIGTERM` when the thread that started it
+/// exits (`PR_SET_PDEATHSIG`; the caller's starting thread lives as long as it does), checked again after it is set
+/// so a parent that went in between is noticed. Elsewhere [`wait_exit`] is the caller's watch.
+#[cfg(unix)]
+pub fn tie_to_parent(parent: &ProcIdentity) -> io::Result<()> {
+    let mismatch = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the parent process is not the one named",
+        )
+    };
+    if crate::posix::ppid() != parent.pid || !alive(parent) {
+        return Err(mismatch());
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        crate::posix::set_parent_death_signal(libc::SIGTERM)?;
+        if crate::posix::ppid() != parent.pid {
+            return Err(mismatch());
+        }
+    }
+    Ok(())
+}
+
+/// Blocks until the process `id` has exited: by a kqueue `NOTE_EXIT` event on macOS and the BSDs, by looking every
+/// second elsewhere (or when the event cannot be registered).
+#[cfg(unix)]
+pub fn wait_exit(id: &ProcIdentity) {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    if crate::posix::wait_exit_event(id.pid, || alive(id)).is_ok() {
+        return;
+    }
+    while alive(id) {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 /// Sends a signal to a process only if it is still the process that was recorded. `Ok(true)` when signalled.
 #[cfg(unix)]
 pub fn signal_identity(id: &ProcIdentity, sig: i32) -> io::Result<bool> {

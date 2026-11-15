@@ -13,9 +13,12 @@
 //! A worker's session sends its turns up its worker channel; the key never leaves this host.
 //!
 //! With a `[custody]` table ([`FxCustody`]) the process serves that control service until its parent goes: the
-//! controller starts `kordlet fx` as its child and restarts it when it dies, and `fx` serves its parent process only
-//! (`kordlet_net::ipc::PeerRule::process_of`) and exits once that process has gone, so a restarted controller always
-//! finds the socket free. Its X25519 key (the one the controller seals leases to) is made once in its custody store
+//! controller starts `kordlet fx` as its child, naming itself (`--parent-pid`, `--parent-start`), and restarts it when
+//! it dies. `fx` refuses to start unless that process is its parent (`kordlet_proc::tree::tie_to_parent`), serves it
+//! only (`kordlet_net::ipc::PeerRule::process_of`), and exits once it has gone: on Linux the kernel sends it `SIGTERM`
+//! (`PR_SET_PDEATHSIG`), on macOS a kqueue `NOTE_EXIT` event stops it (`kordlet_proc::tree::wait_exit`). So a
+//! restarted controller always finds the socket free. Each start has its own boot id ([`FxControl::boot`]): the
+//! controller notices a restart by it, since every session ends with the process. Its X25519 key (the one the controller seals leases to) is made once in its custody store
 //! and read afterwards; its public half is printed at start for the controller's `custody.fx_seal_key`. Live sessions
 //! end with the process; their frames stay spent ([`SpentFrames`]).
 
@@ -139,8 +142,9 @@ fn provider_routes(
     Ok(out)
 }
 
-/// Runs the `fx` process with a grant issued by the binary.
-pub fn run(grant: LiveGrant, config: &Path) -> ExitCode {
+/// Runs the `fx` process with a grant issued by the binary. `parent` is the process that started it, as that process
+/// named itself; custody is served only for it.
+pub fn run(grant: LiveGrant, config: &Path, parent: Option<kordlet_proc::tree::ProcIdentity>) -> ExitCode {
     let parsed = match std::fs::read_to_string(config)
         .map_err(|e| format!("{:?}", e.kind()))
         .and_then(|t| parse_config(&t))
@@ -159,7 +163,11 @@ pub fn run(grant: LiveGrant, config: &Path) -> ExitCode {
         println!("{}", serde_json::json!({"custody": "ready", "epoch": parsed.epoch}));
         return ExitCode::SUCCESS;
     };
-    match serve_custody(grant, &custody, parsed.epoch) {
+    let Some(parent) = parent else {
+        eprintln!("kordlet fx: custody is served only for the parent named by --parent-pid and --parent-start");
+        return ExitCode::FAILURE;
+    };
+    match serve_custody(grant, &custody, parsed.epoch, parent) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("kordlet fx: {e}");
@@ -218,10 +226,15 @@ pub fn custody_control(
     Ok((control, seal_key))
 }
 
-/// Serves the credential broker for the parent process (the controller that started `fx`) until it has gone.
-fn serve_custody(grant: LiveGrant, custody: &FxCustody, epoch: u64) -> Result<(), String> {
-    let me = kordlet_proc::tree::process(std::process::id()).ok_or("fx cannot read its own process")?;
-    let parent = kordlet_proc::tree::identity(me.ppid).ok_or("fx's parent process has gone")?;
+/// Serves the credential broker for `parent` (the controller that started `fx`, as it named itself) until it has
+/// gone; refused unless it is this process's parent.
+fn serve_custody(
+    grant: LiveGrant,
+    custody: &FxCustody,
+    epoch: u64,
+    parent: kordlet_proc::tree::ProcIdentity,
+) -> Result<(), String> {
+    kordlet_proc::tree::tie_to_parent(&parent).map_err(|_| "fx's parent is not the process named".to_string())?;
     let (control, seal_key) = custody_control(&grant, custody, parent)?;
     let endpoint = kordlet_net::ipc::Endpoint::Unix(custody.socket.clone());
     let listener = kordlet_net::ipc::bind(&endpoint).map_err(|e| format!("the control socket: {e}"))?;
@@ -230,16 +243,14 @@ fn serve_custody(grant: LiveGrant, custody: &FxCustody, epoch: u64) -> Result<()
     std::thread::Builder::new()
         .name("kordlet-fx-parent".into())
         .spawn(move || {
-            while kordlet_proc::tree::alive(&parent) {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-            }
+            kordlet_proc::tree::wait_exit(&parent);
             stopper.stop();
         })
         .map_err(|e| e.to_string())?;
     println!(
         "{}",
         serde_json::json!({"custody": "serving", "epoch": epoch, "seal_key": seal_key.to_hex(),
-            "parent": parent.pid})
+            "parent": parent.pid, "boot": control.boot()})
     );
     serve_control(listener, std::sync::Arc::new(control)).map_err(|e| e.to_string())
 }
@@ -502,6 +513,8 @@ impl SpentFrames {
 /// - `{"op": "end", "session"}` ends it: `{"ok": true, "usage": {"requests", "input_tokens", "output_tokens",
 ///   "cost_usd"}}`. A session that ended on its own (its lease expired) is answered from what the sweep kept, for
 ///   [`REAPED_KEEP_US`].
+/// - `{"op": "boot"}` answers this start's boot id: `{"ok": true, "boot"}`. A restart has another, and holds none of
+///   the sessions before it.
 ///
 /// Every refusal is `{"ok": false, "error"}`; no answer or error carries the key.
 ///
@@ -517,7 +530,11 @@ pub struct FxControl {
     spent: std::sync::Mutex<SpentFrames>,
     /// The usage of sessions that ended on their own, with when, until the controller ends them.
     reaped: std::sync::Mutex<std::collections::BTreeMap<String, (kordlet_exec::broker::SessionUsage, i64)>>,
+    boot: String,
 }
+
+/// Tells apart two control services started in one process within the same microsecond.
+static BOOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn usage_json(usage: &kordlet_exec::broker::SessionUsage) -> serde_json::Value {
     serde_json::json!({"ok": true, "usage": kordlet_exec::broker::usage_json(usage)})
@@ -539,7 +556,18 @@ impl FxControl {
             controller: std::sync::Mutex::new(controller),
             spent: std::sync::Mutex::new(spent),
             reaped: Default::default(),
+            boot: format!(
+                "{:x}-{:x}-{:x}",
+                std::process::id(),
+                kordlet_proc::clock::wall_us().0,
+                BOOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
         }
+    }
+
+    /// This start's boot id: another for every start, so the controller can tell that the sessions it opened are gone.
+    pub fn boot(&self) -> &str {
+        &self.boot
     }
 
     /// The controller process served now.
@@ -583,6 +611,7 @@ impl FxControl {
                 Some("open") => self.open(req),
                 Some("turn") => self.turn(req),
                 Some("end") => self.end(req),
+                Some("boot") => Ok(serde_json::json!({"ok": true, "boot": self.boot})),
                 _ => Err("the request names no operation `fx` knows".to_string()),
             }
         };
@@ -630,7 +659,7 @@ impl FxControl {
             .unwrap_or_else(|p| p.into_inner())
             .open(lease, route.model, frame.attempt)
             .map_err(|e| e.to_string())?;
-        Ok(serde_json::json!({"ok": true, "session": session}))
+        Ok(serde_json::json!({"ok": true, "session": session, "boot": self.boot}))
     }
 
     fn turn(&self, req: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -1083,6 +1112,19 @@ except OSError as e:
         control_with(dir, url, Box::new(TestSeal))
     }
 
+    // Each start of fx answers its own boot id, and the open of a session names it: a restarted fx is told apart.
+    #[cfg(unix)]
+    #[test]
+    fn each_start_answers_its_own_boot_id() {
+        let (one, two) = (short_dir(), short_dir());
+        let first = control(one.path(), "http://127.0.0.1:9".into());
+        let second = control(two.path(), "http://127.0.0.1:9".into());
+        let answer = first.call(&serde_json::json!({"op": "boot"}));
+        assert_eq!(answer["ok"], true);
+        assert_eq!(answer["boot"], first.control.boot());
+        assert_ne!(first.control.boot(), second.control.boot());
+    }
+
     // The controller opens a session from a lease frame, relays the attempt's turns through fx (which attaches the
     // key and calls the provider) and ends it, getting its usage. A turn for another attempt or another session is
     // refused. A frame that expired, does not open, names a provider fx does not send to or a key of another slot
@@ -1093,7 +1135,10 @@ except OSError as e:
         let (server, _) = provider(dir.path());
         let ctl = control(dir.path(), server.url());
         let opened = ctl.open(frame_of("sess-a/p", 1, 60));
-        assert_eq!(opened, serde_json::json!({"ok": true, "session": "sess-a"}));
+        assert_eq!(
+            opened,
+            serde_json::json!({"ok": true, "session": "sess-a", "boot": ctl.control.boot()})
+        );
         let answered = ctl.turn("sess-a", 1);
         assert_eq!(answered["ok"], true, "{answered}");
         assert_eq!(answered["usage"]["requests"], 1, "the session's usage so far");

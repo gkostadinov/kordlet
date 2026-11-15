@@ -285,11 +285,18 @@ fn model_turns(
 /// The longest pause before the custody process is started again after it ended.
 const FX_RESTART_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Starts the custody process (`kordlet fx --config <fx_config>`) as this controller's child, and starts it again
-/// whenever it ends, waiting longer after each quick end (at most [`FX_RESTART_MAX`]). The custody process serves its
-/// parent only and ends when its parent has gone, so it never outlives this controller. Its live sessions end with it;
-/// their lease frames stay spent.
-fn supervise_fx(fx_config: std::path::PathBuf) {
+/// Starts the custody process (`kordlet fx --config <fx_config>`) as this controller's child, naming this process as
+/// its parent (pid and start time: `fx` refuses to start for another), and starts it again whenever it ends, waiting
+/// longer after each quick end (at most [`FX_RESTART_MAX`]). The custody process serves its parent only and ends when
+/// its parent has gone, so it never outlives this controller; the thread that starts it lives as long as the
+/// controller (on Linux the kernel signals `fx` when that thread exits). Before each start a socket at `fx_socket` that
+/// a gone custody process left is removed ([`clear_stale_fx_socket`]). Its live sessions end with it; their lease
+/// frames stay spent, and the controller's custody sessions notice the restart by its boot id.
+fn supervise_fx(fx_config: std::path::PathBuf, fx_socket: Option<std::path::PathBuf>) {
+    let Some(me) = kordlet_proc::tree::current() else {
+        tracing::warn!(target: "kordlet::custody", "the custody process cannot be started: this process cannot be read");
+        return;
+    };
     let spawned = std::thread::Builder::new()
         .name("kordlet-fx-supervisor".into())
         .spawn(move || {
@@ -303,10 +310,17 @@ fn supervise_fx(fx_config: std::path::PathBuf) {
                         return;
                     }
                 };
+                if let Some(socket) = &fx_socket {
+                    clear_stale_fx_socket(socket);
+                }
                 match std::process::Command::new(exe)
                     .arg("fx")
                     .arg("--config")
                     .arg(&fx_config)
+                    .arg("--parent-pid")
+                    .arg(me.pid.to_string())
+                    .arg("--parent-start")
+                    .arg(me.start.to_string())
                     .stdin(std::process::Stdio::null())
                     .status()
                 {
@@ -325,6 +339,29 @@ fn supervise_fx(fx_config: std::path::PathBuf) {
     if let Err(e) = spawned {
         tracing::warn!(target: "kordlet::custody", error = %e, "the custody process cannot be supervised");
     }
+}
+
+/// Removes the socket a gone custody process left at `socket`: only a socket (never another file or a link) of this
+/// process's user that nothing answers on. A live one stays (`fx` then refuses to bind it and is started again later).
+fn clear_stale_fx_socket(socket: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        let Ok(meta) = std::fs::symlink_metadata(socket) else {
+            return;
+        };
+        if !meta.file_type().is_socket() || meta.uid() != kordlet_proc::posix::euid() {
+            return;
+        }
+        let endpoint = kordlet_net::ipc::Endpoint::Unix(socket.to_path_buf());
+        if let Err(kordlet_net::ipc::IpcError::Connect(_)) =
+            kordlet_net::ipc::call(&endpoint, &serde_json::json!({"op": "boot"}))
+        {
+            let _ = std::fs::remove_file(socket);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = socket;
 }
 
 /// The memory store beside the journal (`memory.db`). A store that does not open leaves the controller running
@@ -457,7 +494,7 @@ async fn run_controller(boot: Boot) -> Result<(), Failure> {
     };
     let app = server::app(state, vec![kordlet_compat_v1::routes()]);
     if let Some(fx_config) = config.custody.fx_config.clone() {
-        supervise_fx(fx_config);
+        supervise_fx(fx_config, config.custody.fx_socket.clone());
     }
     println!("Kordlet controller listening on {bound}");
     // Under the launcher, a new version commits once it opened its journal and listens.

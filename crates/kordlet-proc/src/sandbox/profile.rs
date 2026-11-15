@@ -47,6 +47,69 @@ pub struct SandboxProfile {
     /// TCP ports a `LoopbackOnly` session may connect to on Linux (the egress proxy, a local service).
     #[serde(default)]
     pub loopback_ports: Vec<u16>,
+    /// Under [`NetPolicy::None`] (a replay): the toolchain's directories, the only places besides the system's own
+    /// libraries, the workspace and `temp` that are read, and with the workspace and `temp` the only places a program
+    /// is started from. On macOS such a profile denies by default.
+    #[serde(default)]
+    pub toolchain: Vec<PathBuf>,
+    /// Under [`NetPolicy::None`]: the session's own temporary directory, writable besides the workspace.
+    #[serde(default)]
+    pub temp: Option<PathBuf>,
+}
+
+/// The toolchain directories a replay reads and runs programs from by default: the system's own binaries and
+/// libraries, the developer tools (the one `xcode-select` chose on macOS, read from its link), Homebrew and
+/// `/usr/local`. A worker adds a project's toolchain directories.
+pub fn default_toolchain() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = [
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/opt/homebrew",
+        "/Library/Developer/CommandLineTools",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    if let Ok(dev) = std::fs::read_link("/var/db/xcode_select_link") {
+        out.push(dev);
+    }
+    out
+}
+
+/// The `PATH` a replay's commands get: the developer tools' real binaries before `/usr/bin`, whose macOS shims ask
+/// `xcodebuild` (which a replay's profile does not let run) where the tools are.
+pub fn replay_path(toolchain: &[PathBuf]) -> String {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(dev) = std::fs::read_link("/var/db/xcode_select_link") {
+        dirs.push(dev.join("usr/bin"));
+        dirs.push(dev.join("Toolchains/XcodeDefault.xctoolchain/usr/bin"));
+    }
+    dirs.push(PathBuf::from("/Library/Developer/CommandLineTools/usr/bin"));
+    for t in toolchain {
+        if t.join("bin").is_dir() {
+            dirs.push(t.join("bin"));
+        }
+    }
+    for d in [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ] {
+        dirs.push(PathBuf::from(d));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    dirs.into_iter()
+        .filter(|d| d.is_dir() && seen.insert(d.clone()))
+        .map(|d| d.display().to_string())
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 /// Credential directories under the home directory that a sandboxed session never reads: SSH and cloud credentials and
@@ -131,6 +194,8 @@ impl SandboxProfile {
             net: NetPolicy::LoopbackOnly,
             deny_paths: standard_denies(),
             loopback_ports: Vec::new(),
+            toolchain: Vec::new(),
+            temp: None,
         }
     }
 
@@ -144,6 +209,8 @@ impl SandboxProfile {
             net: NetPolicy::LoopbackOnly,
             deny_paths: standard_denies(),
             loopback_ports: Vec::new(),
+            toolchain: Vec::new(),
+            temp: None,
         }
     }
 
@@ -154,7 +221,14 @@ impl SandboxProfile {
         let mut profile = SandboxProfile::workspace_write(workspace, Vec::new());
         profile.net = NetPolicy::None;
         profile.deny_paths.extend(replay_denies());
+        profile.toolchain = default_toolchain();
         profile
+    }
+
+    /// The session's own temporary directory.
+    pub fn with_temp(mut self, temp: impl Into<PathBuf>) -> Self {
+        self.temp = Some(temp.into());
+        self
     }
 
     /// No sandbox. Only for an enrollment the owner marked so.
@@ -164,6 +238,8 @@ impl SandboxProfile {
             net: NetPolicy::Unrestricted,
             deny_paths: Vec::new(),
             loopback_ports: Vec::new(),
+            toolchain: Vec::new(),
+            temp: None,
         }
     }
 
