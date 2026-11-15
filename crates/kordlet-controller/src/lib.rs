@@ -10,6 +10,7 @@ pub mod clock_driver;
 pub mod concierge;
 pub mod consolidator;
 pub mod disk_guard;
+pub mod fx_sessions;
 pub mod github;
 pub mod hub_intake;
 pub mod hub_svc;
@@ -74,6 +75,7 @@ pub fn projections() -> Vec<Box<dyn kordlet_journal::Projection>> {
     all.extend(hub_svc::projection());
     all.extend(admin_sock::projection());
     all.extend(disk_guard::projection());
+    all.extend(fx_sessions::projection());
     all
 }
 
@@ -112,6 +114,7 @@ pub fn async_projections() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     all.extend(hub_svc::async_projection());
     all.extend(admin_sock::async_projection());
     all.extend(disk_guard::async_projection());
+    all.extend(fx_sessions::async_projection());
     all
 }
 
@@ -139,5 +142,6 @@ pub fn services() -> Vec<ServiceFactory> {
         objectives::service,
         memory_svc::service,
         hub_svc::service,
+        fx_sessions::service,
     ]
 }

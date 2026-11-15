@@ -88,6 +88,9 @@ pub struct Config {
     /// The private run directory that holds the admin socket; `None` serves no admin socket.
     pub run_dir: Option<PathBuf>,
     pub limits: Limits,
+    /// The custody process the controller opens candidate replays' broker sessions in (`crate::fx_sessions`); `None`
+    /// opens none.
+    pub custody: Option<crate::fx_sessions::CustodyConfig>,
 }
 
 impl Config {
