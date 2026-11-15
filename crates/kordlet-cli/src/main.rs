@@ -75,6 +75,7 @@ fn admin_commands() -> Vec<(Command, Runner)> {
         (admin::preflight::command(), admin::preflight::cli),
         (admin::redact::command(), admin::redact::run),
         (admin::sign::command(), admin::sign::run),
+        (admin::handover::command(), admin::handover::run),
     ]
 }
 
@@ -201,6 +202,7 @@ mod tests {
             "preflight",
             "redact-event",
             "sign-release",
+            "handover",
         ] {
             assert!(admin.find_subcommand(verb).is_some(), "missing admin verb {verb}");
         }
