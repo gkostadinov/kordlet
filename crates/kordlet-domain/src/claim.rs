@@ -11,6 +11,11 @@
 //!
 //! The token is generated here, written to the journal only as its hash (`lease_token_sha256` and the
 //! `LeaseOp::Put` row), and handed to the facade once, in `Reply::Claim`.
+//!
+//! `QuotaDispatch` (`crate::sched::quota`): a worker whose quota ledger does not admit the step is not one of its
+//! candidates, so neither the claim nor the router hands the step to a binding without headroom, and the grant
+//! reserves the new attempt's share of its account's windows in the same decision. Off, the ledger admits every worker
+//! and reserves nothing: the claim is v1's.
 
 use kordlet_types::NewEvent;
 use serde_json::{Map, Value};
@@ -25,6 +30,7 @@ use crate::lease::{
 };
 use crate::reply::Reply;
 use crate::sched::eligible::Eligibility;
+use crate::sched::quota::{Admission, Ledger, reserved_event};
 use crate::sched::workspace::WorkspaceDecision;
 
 /// How long a routing ticket stays valid (`controller.py:787`).
@@ -154,12 +160,17 @@ fn dependencies_done(work: &mut Work<'_, '_>, job: &Map<String, Value>) -> bool 
 }
 
 /// v1 `_eligible` over every worker: the eligible workers that did not fail this step before, else all of them.
+/// With `QuotaDispatch` on, only the workers whose quota ledger admits the step.
 fn candidates(work: &mut Work<'_, '_>, step: &Step, seams: &dyn Seams) -> Vec<Worker> {
     work.with(|c| {
+        let ledger = Ledger::new(c.view, c.config, c.flags);
         let mut preferred = Vec::new();
         let mut all = Vec::new();
         for worker in c.view.workers() {
             if let Eligibility::Eligible { preferred: p } = seams.eligible(c.view, step, &worker, c.config, c.now) {
+                if ledger.admit(step, &worker, c.now) != Admission::Admit {
+                    continue;
+                }
                 if p {
                     preferred.push(worker.clone());
                 }
@@ -458,6 +469,13 @@ fn grant(
         work.put::<Step>(id, &job);
         return Ok(no_job(std::mem::take(&mut work.events)));
     }
+    // `QuotaDispatch`: the account the attempt runs on (none when no account covers it, or with the flag off). The
+    // candidates were admitted, so a refusal here is the ledger changing under the router.
+    let Ok(account) = work.with(|c| Ledger::new(c.view, c.config, c.flags).account_for(&step, &valid, c.now)) else {
+        job.remove("routing");
+        work.put::<Step>(id, &job);
+        return Ok(no_job(std::mem::take(&mut work.events)));
+    };
     if is_set(&job, "publication_pending") {
         let deadline = if is_set(&job, "publication_verification_only") {
             number(&job, "operator_verification_until", 0.0)
@@ -537,6 +555,14 @@ fn grant(
     let token = work.with(|c| new_token(&mut *c.entropy));
     let lease_until = now.0 + work.ctx.config.lease_seconds * 1_000_000;
     let attempt = step.attempt() + 1;
+    if let Some(account) = account {
+        // The new attempt's share of every window of its account, held until it ends and is trued up.
+        let mut granted = job.clone();
+        granted.insert("attempt".into(), Value::from(attempt));
+        let granted: Step = crate::lease::typed(&granted);
+        let reserved = work.with(|c| Ledger::new(c.view, c.config, c.flags).reserve(&granted, &account));
+        work.events.extend(reserved.into_iter().map(reserved_event));
+    }
     let machine = valid.machine.as_deref().unwrap_or_default().to_string();
     job.insert("status".into(), Value::from("running"));
     job.insert("worker_id".into(), Value::from(worker_id));
@@ -1202,5 +1228,111 @@ mod tests {
             serde_json::json!([["npm", "publish"], ["git", "push"]]),
             "git push always asks"
         );
+    }
+
+    /// An account of `harness` bound to `bindings`, its five-hour window `used` percent full until an hour from now.
+    fn account(w: &mut World, id: &str, harness: &str, bindings: &[&str], used: f64) {
+        w.view.put_doc(kordlet_types::EntityDoc {
+            kind: crate::entities::account::KIND,
+            id: id.into(),
+            rev: 1,
+            status: None,
+            doc: json!({"id": id, "harness": harness, "cost_basis": "subscription", "owner_reserve_pct": 15.0,
+                "bindings": bindings, "windows": {"five_hour": {"utilization_pct": used,
+                "reset_at": T0 / 1_000_000 + 3600, "reservations": {}}}}),
+        });
+    }
+
+    fn reservations(w: &World, account: &str) -> Value {
+        w.view.entity(crate::entities::account::KIND, account).unwrap()["windows"]["five_hour"]["reservations"].clone()
+    }
+
+    #[test]
+    fn with_quota_dispatch_only_a_binding_with_headroom_takes_the_step_and_its_grant_reserves() {
+        let mut w = world();
+        w.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::QuotaDispatch]);
+        account(&mut w, "max", "codex", &["worker-1"], 100.0);
+        account(&mut w, "pro", "codex", &["worker-2"], 10.0);
+        queued(&mut w, "job-1", "plan", json!("codex"));
+        let fake = Fake::default();
+        let refused = take(&mut w, "worker-1", &fake);
+        assert_eq!(job_of(&refused), None, "worker-1's account has no headroom");
+        assert!(!kinds(&refused).contains(&"account.reserved".to_string()));
+        assert_eq!(reservations(&w, "max"), json!({}));
+        let granted = take(&mut w, "worker-2", &fake);
+        assert_eq!(job_of(&granted).expect("granted")["worker_id"], "worker-2");
+        assert!(
+            kinds(&granted).contains(&"account.reserved".to_string()),
+            "{:?}",
+            kinds(&granted)
+        );
+        // The granted attempt's key, so the accounts service finds it held and trues it up when it ends.
+        assert_eq!(reservations(&w, "pro"), json!({"job-1:1": 2.0}));
+        assert_eq!(reservations(&w, "max"), json!({}));
+    }
+
+    #[test]
+    fn two_claims_never_both_take_the_last_headroom() {
+        let mut w = world();
+        w.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::QuotaDispatch]);
+        // 77% used of the 80% Kordlet may spend: room for one plan step (2%), not two.
+        account(&mut w, "max", "codex", &["worker-1", "worker-2"], 77.0);
+        queued(&mut w, "job-1", "plan", json!("codex"));
+        queued(&mut w, "job-2", "plan", json!("codex"));
+        let fake = Fake::default();
+        assert_eq!(job_of(&take(&mut w, "worker-1", &fake)).expect("first")["id"], "job-1");
+        assert_eq!(job_of(&take(&mut w, "worker-2", &fake)), None, "the window is spent");
+        assert_eq!(reservations(&w, "max"), json!({"job-1:1": 2.0}));
+        assert_eq!(status_of(&w.view.step("job-2").unwrap()), "queued");
+    }
+
+    /// Plays the existing claim fixtures: a policy route, a router ticket answered and granted, a trusted command
+    /// stage, and the claims that find nothing.
+    fn play(w: &mut World) -> Vec<Decision> {
+        queued(w, "job-plan", "plan", json!("codex"));
+        queued(w, "job-impl", "implement", json!("claude"));
+        queued(w, "job-test", "test", Value::Null);
+        let fake = Fake::default();
+        let mut out = Vec::new();
+        for worker in ["worker-1", "worker-2", "worker-1", "worker-2"] {
+            out.push(take(w, worker, &fake));
+        }
+        let ticket = out.iter().find_map(|d| match &d.reply {
+            Reply::ClaimPending { ticket } => Some(ticket.clone()),
+            _ => None,
+        });
+        let ticket = ticket.expect("the implement step asked the router");
+        let answered = route_answered(
+            &mut w.ctx(),
+            &ticket,
+            &json!({"worker_id": "worker-2", "harness": "claude", "source": "router", "usage": {}}),
+        )
+        .unwrap();
+        w.commit(&answered);
+        out.push(answered);
+        out.push(take_ticket(w, "worker-2", &ticket, &fake));
+        out
+    }
+
+    #[test]
+    fn with_quota_dispatch_off_every_claim_is_v1s_whatever_accounts_exist() {
+        let mut v1 = world();
+        let baseline = play(&mut v1);
+        // The plan step and the command stage are granted; the routed step then finds its chosen worker busy.
+        assert_eq!(
+            baseline.iter().filter(|d| job_of(d).is_some()).count(),
+            2,
+            "the fixtures grant"
+        );
+        // Accounts left in the journal from a time the flag was on, every one of them exhausted: ignored.
+        let mut left = world();
+        for (id, harness) in [("max", "codex"), ("pro", "claude")] {
+            account(&mut left, id, harness, &["worker-1", "worker-2"], 100.0);
+        }
+        assert_eq!(play(&mut left), baseline);
+        // The flag on with no account defined: every dispatch is admitted, as v1.
+        let mut on = world();
+        on.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::QuotaDispatch]);
+        assert_eq!(play(&mut on), baseline);
     }
 }

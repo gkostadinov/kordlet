@@ -14,14 +14,16 @@
 //! provider every dispatch is admitted, as v1.
 //!
 //! [`Ledger`] is the flag-aware entry: with `QuotaDispatch` off it admits everything and reserves nothing, so dispatch
-//! is exactly as before. The free [`admit`] is the seam `schedule()` calls; it needs no flag because accounts exist
-//! only when the flag let `account.defined` through. Subscriptions count $0 toward the dollar caps
-//! ([`cost_toward_caps`]).
+//! is exactly as before, even when accounts defined while the flag was on are still in the journal. `schedule()` and
+//! the claim both go through it; within one pass (or one claim) it counts the attempts it already reserved, so two
+//! placements never both take the last headroom. The free [`admit`] has no flag and no memory of the pass: it serves
+//! the handback's quota waits and [`parked`], which run only with the flag on. Subscriptions count $0 toward the
+//! dollar caps ([`cost_toward_caps`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kordlet_types::events::account::{Reserved, TruedUp};
-use kordlet_types::{Flag, Flags, IndexArg, TsUs};
+use kordlet_types::events::account::{AccountEvent, Reserved, TruedUp};
+use kordlet_types::{Event, Flag, Flags, IndexArg, NewEvent, TsUs};
 use serde_json::Value;
 
 use crate::config::Config;
@@ -535,6 +537,18 @@ impl<'a> Ledger<'a> {
     }
 }
 
+/// The journal event of a reservation a decision outside the `account` command family makes: a claim's grant. The
+/// writer fills in the actor.
+pub fn reserved_event(r: Reserved) -> NewEvent {
+    NewEvent {
+        stream: format!("{}:{}", KIND.as_str(), r.account_id),
+        event: Event::Account(AccountEvent::Reserved(r)),
+        actor: String::new(),
+        cause: None,
+        corr: None,
+    }
+}
+
 /// A queued step whose pinned provider has no headroom on any worker that offers it: it parks until `until` (the
 /// earliest reset). A step some worker may take now, or whose wait has no known reset, is not parked.
 #[derive(Debug, Clone, PartialEq)]
@@ -998,7 +1012,8 @@ mod tests {
         let state = json!({"runs": [fixture::run()], "jobs": [fixture::job("s1", "implement", Some("claude")),
             fixture::job("s2", "review", Some("claude"))], "workers": [fixture::worker("w1", &["claude"])]});
         let pass = |view: &crate::view::MemView| {
-            let (a, e) = schedule(view, fixture::now(), &config, &Policy::default());
+            let flags = Flags::from_iter([Flag::QuotaDispatch]);
+            let (a, e) = schedule(view, fixture::now(), &config, &flags, &Policy::default());
             (
                 a.into_iter().map(|a| (a.step_id, a.worker_id)).collect::<Vec<_>>(),
                 e.into_iter().map(|e| (e.step_id, e.code)).collect::<Vec<_>>(),
@@ -1047,6 +1062,68 @@ mod tests {
             "{explained:?}"
         );
         assert_eq!(parked(&on, &config, fixture::now()).len(), 2);
+    }
+
+    /// `(step, worker)` per assignment and `(step, code)` per explain record.
+    type Pass = (Vec<(String, String)>, Vec<(String, String)>);
+
+    fn scheduled(view: &crate::view::MemView, config: &Config, flags: &Flags) -> Pass {
+        use crate::sched::lanes::{Policy, schedule};
+        let (a, e) = schedule(view, fixture::now(), config, flags, &Policy::default());
+        (
+            a.into_iter().map(|a| (a.step_id, a.worker_id)).collect(),
+            e.into_iter().map(|e| (e.step_id, e.code)).collect(),
+        )
+    }
+
+    #[test]
+    fn two_placements_in_one_pass_never_both_take_the_last_headroom() {
+        let config = fixture::config(json!({"demo": {"allowed_harnesses": ["claude"]}}));
+        let mut w = fixture::worker("w1", &["claude"]);
+        w["slots"] = json!({"agent": 4});
+        let mut view = fixture::view(&json!({"runs": [fixture::run()], "jobs": [
+            fixture::job("s1", "implement", Some("claude")), fixture::job("s2", "implement", Some("claude"))],
+            "workers": [w]}));
+        // 74% used of the 80% Kordlet may spend: room for one implement step (5%), not two.
+        view.put_doc(account(
+            json!({"five_hour": {"utilization_pct": 74.0, "reset_at": fixture::NOW + 3600, "reservations": {}}}),
+        ));
+        let on = Flags::from_iter([Flag::QuotaDispatch]);
+        let (assigned, explained) = scheduled(&view, &config, &on);
+        assert_eq!(assigned.len(), 1, "{assigned:?}");
+        assert_eq!(explained.len(), 1, "{explained:?}");
+        assert_eq!(explained[0].1, "queued.quota");
+        // Each step alone would fit: the free admission, which forgets the pass, admits both.
+        let worker = view.worker("w1").unwrap();
+        for s in view.queued_steps() {
+            assert_eq!(admit(&view, &s, &worker, &config, fixture::now()), Admission::Admit);
+        }
+    }
+
+    #[test]
+    fn turning_the_flag_off_after_accounts_exist_removes_every_quota_wait() {
+        let config = fixture::config(json!({"demo": {"allowed_harnesses": ["claude"]}}));
+        let mut w = fixture::worker("w1", &["claude"]);
+        w["slots"] = json!({"agent": 2});
+        let state = json!({"runs": [fixture::run()], "jobs": [fixture::job("s1", "implement", Some("claude")),
+            fixture::job("s2", "review", Some("claude"))], "workers": [w]});
+        let v1 = scheduled(&fixture::view(&state), &config, &Flags::none());
+        assert_eq!(v1.0.len(), 2, "{v1:?}");
+        // An exhausted account defined while the flag was on stays in the journal.
+        let mut left = fixture::view(&state);
+        left.put_doc(account(
+            json!({"five_hour": {"utilization_pct": 100.0, "reset_at": fixture::NOW + 1800, "reservations": {}}}),
+        ));
+        let on = scheduled(&left, &config, &Flags::from_iter([Flag::QuotaDispatch]));
+        assert!(
+            on.0.is_empty() && on.1.iter().all(|(_, code)| code == "queued.quota"),
+            "{on:?}"
+        );
+        assert_eq!(
+            scheduled(&left, &config, &Flags::none()),
+            v1,
+            "off, quota plays no part"
+        );
     }
 
     #[test]

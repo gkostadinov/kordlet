@@ -3,7 +3,7 @@ package = "P5-02"
 
 [added]
 kordlet-types = 1
-kordlet-domain = 13
+kordlet-domain = 18
 kordlet-exec = 7
 kordlet-api = 1
 kordlet-compat-v1 = 2

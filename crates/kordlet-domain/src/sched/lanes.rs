@@ -4,9 +4,11 @@
 //! background), and within a lane by `ready_at`, older first, so a lower lane never delays a higher one. A placement
 //! is feasible when the node is eligible by v1's rules (online, enrolled, harness and provider constraints: a pinned
 //! provider is never switched), has a free slot of the step's class with its governor open for that class, does not
-//! still hold the card's worktree for an earlier attempt, and the quota ledger admits it (`sched::quota::admit`). The
-//! interactive slot is reserved: batch work never takes it. Among feasible nodes the [`score`] decides, ties on a
-//! stable hash. Every ready step left unassigned gets an [`Explain`] with the binding constraint.
+//! still hold the card's worktree for an earlier attempt, and the quota ledger admits it (`sched::quota::Ledger`, flag
+//! `QuotaDispatch`: off, quota plays no part, whatever accounts the journal holds). A placement reserves its share of
+//! the account's windows for the rest of the pass, so two steps never both take the last headroom. The interactive
+//! slot is reserved: batch work never takes it. Among feasible nodes the [`score`] decides, ties on a stable hash.
+//! Every ready step left unassigned gets an [`Explain`] with the binding constraint.
 //!
 //! A node's slots come from its document (`slots: {agent: 4, ...}`); without them, from its cores with the default
 //! counts: `interactive 1`, `agent clamp(cores / 2, 2, 6)`, `command max(1, cores / 4)`, `heavy 1`, `landing 1`.
@@ -14,11 +16,11 @@
 
 use std::collections::BTreeMap;
 
-use kordlet_types::TsUs;
+use kordlet_types::{Flags, TsUs};
 use serde_json::Value;
 
 use super::explain::Explain;
-use super::quota::{Admission, admit};
+use super::quota::{Admission, Ledger};
 use super::score::{NodeLoad, Weights, score, stable_hash};
 use crate::config::Config;
 use crate::entities::step::Step;
@@ -191,7 +193,14 @@ pub fn ready_at(step: &Value) -> i64 {
 }
 
 /// The scheduling pass: assignments for the ready steps that can run now, and an explain record for every other.
-pub fn schedule(view: &dyn View, now: TsUs, config: &Config, policy: &Policy) -> (Vec<Assignment>, Vec<Explain>) {
+pub fn schedule(
+    view: &dyn View,
+    now: TsUs,
+    config: &Config,
+    flags: &Flags,
+    policy: &Policy,
+) -> (Vec<Assignment>, Vec<Explain>) {
+    let mut ledger = Ledger::new(view, config, flags);
     let mut ready: Vec<(Step, Value)> = view
         .queued_steps()
         .into_iter()
@@ -322,7 +331,7 @@ pub fn schedule(view: &dyn View, now: TsUs, config: &Config, policy: &Policy) ->
                 });
                 continue;
             }
-            if let Admission::Defer { reason, .. } = admit(view, &step, worker, config, now) {
+            if let Admission::Defer { reason, .. } = ledger.admit(&step, worker, now) {
                 binding.get_or_insert_with(|| Explain::new(&step_id, "queued.quota", reason, "the window resets"));
                 continue;
             }
@@ -339,6 +348,12 @@ pub fn schedule(view: &dyn View, now: TsUs, config: &Config, policy: &Policy) ->
         }
         match best {
             Some((s, _, wid)) => {
+                // The placement holds its share of the account's windows for the rest of the pass.
+                if let Some(worker) = candidates.iter().find(|w| w.id() == wid)
+                    && let Ok(Some(account)) = ledger.account_for(&step, worker, now)
+                {
+                    ledger.reserve(&step, &account);
+                }
                 if let Some(f) = free.get_mut(&wid).and_then(|f| f.get_mut(&class)) {
                     *f -= 1;
                 }
@@ -374,7 +389,7 @@ mod tests {
 
     fn pass(jobs: Vec<Value>, workers: Vec<Value>) -> (Vec<Assignment>, Vec<Explain>) {
         let view = fixture::view(&json!({"runs": [run()], "jobs": jobs, "workers": workers}));
-        schedule(&view, fixture::now(), &demo(), &Policy::default())
+        schedule(&view, fixture::now(), &demo(), &Flags::none(), &Policy::default())
     }
 
     fn queued(id: &str, stage: &str, harness: Option<&str>, ready: i64) -> Value {
