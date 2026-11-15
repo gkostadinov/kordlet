@@ -3,6 +3,6 @@ package = "P10-01"
 
 [added]
 kordlet-types = 4
-kordlet-api = 10
+kordlet-api = 13
 kordlet-cli = 1
 xtask = 2

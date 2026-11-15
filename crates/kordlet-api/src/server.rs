@@ -2,7 +2,8 @@
 //!
 //! [`routes`] merges every route module of this crate; [`app`] adds the routers the binary hands in (the v1 facade
 //! of the compatibility crate), v1's origin check on every request (`swarmhub/server.py:91-96`), v1's security
-//! headers on every reply, and v1's answer for anything unrouted: the caller must still authenticate, then gets 404
+//! headers on every reply, the v2 mutation headers on every `/api/v2/` mutation ([`check_v2_mutation`]), and v1's
+//! answer for anything unrouted: the caller must still authenticate, then gets 404
 //! `Unknown route` (`swarmhub/server.py:331-335`). [`serve`] runs it on the public listener and on the optional TLS
 //! worker listener; both come from `kordlet_net::listen`, so this crate binds nothing itself. [`V1Json`] reads a
 //! request body under v1's rules (`swarmhub/server.py:135-153`).
@@ -54,8 +55,26 @@ async fn check_origin(State(state): State<AppState>, request: Request, next: Nex
     next.run(request).await
 }
 
-/// The whole application: this crate's routes, the routers the binary passes in, the origin check, the security
-/// headers and the unrouted answer.
+/// Every mutation of `/api/v2/` (any method but GET, HEAD and OPTIONS), whichever module serves it, carries the v2
+/// mutation headers (`docs/v2/api.md`): from a browser the exact configured `Origin` and an `Idempotency-Key`, from a
+/// bearer client valid ones if it sends them (`v2::approvals::require_mutation_headers`). Checked here, before any
+/// route, so a new route cannot forget it.
+async fn check_v2_mutation(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let safe = matches!(
+        *request.method(),
+        http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+    );
+    if !safe
+        && request.uri().path().starts_with("/api/v2/")
+        && let Err(e) = crate::v2::approvals::require_mutation_headers(&state, request.headers())
+    {
+        return e.into_response();
+    }
+    next.run(request).await
+}
+
+/// The whole application: this crate's routes, the routers the binary passes in, the origin check, the v2 mutation
+/// headers, the security headers and the unrouted answer.
 pub fn app(state: AppState, extra: Vec<Router<AppState>>) -> Router {
     let mut router = crate::routes();
     for r in extra {
@@ -64,6 +83,7 @@ pub fn app(state: AppState, extra: Vec<Router<AppState>>) -> Router {
     router
         .fallback(unrouted)
         .method_not_allowed_fallback(unrouted)
+        .layer(middleware::from_fn_with_state(state.clone(), check_v2_mutation))
         .layer(middleware::from_fn_with_state(state.clone(), check_origin))
         .layer(middleware::map_response(crate::headers::secure))
         .with_state(state)
