@@ -14,6 +14,7 @@ See [configuration](configuration.md) for how the pieces fit together.
 |---|---|---|---|
 | `auth` | table |  | Passkey sign-in for the web and mobile clients. |
 | `brains` | tables by name |  | Scoped automation clients (v1 `brain_tokens`), by name. |
+| `custody` | table |  | The custody process (`kordlet fx`) on this host, which holds metered provider keys. |
 | `flags` | list of string | `[]` | The parity-difference flags that are on (`kordlet_types::Flag` names). Off by default: the controller behaves as v1 until the owner turns one on. |
 | `limits` | table |  | Resource limits of the controller. |
 | `passthrough` | table | `{}` | Anything this schema has no place for, kept and never read (the v1 translator fills it). |
@@ -45,6 +46,15 @@ See [configuration](configuration.md) for how the pieces fit together.
 | `projects` | list of string | `[]` | The projects it may touch. |
 | `scopes` | list of string | `[]` | What it may do, such as `runs:read` or `participants:register`. |
 | `token_file` | string | required | The brain's bearer token. |
+
+## `custody`
+
+`[custody]`. The custody process (`kordlet fx`) runs on the controller's host as the controller's own OS user, which no agent runs as. A worker's brokered model turns (candidate replays) are relayed to it over its control socket, and only while the controller's custody isolation fact is `isolated`; without `fx_socket` they are not relayed.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `fx_socket` | string (optional) |  | The custody process's control socket. Optional: without it no brokered turn is relayed. |
+| `turn_timeout_s` | integer | `300` | The longest one relayed model turn may take, the provider's time included, in seconds (10 to 3,600). |
 
 ## `limits`
 

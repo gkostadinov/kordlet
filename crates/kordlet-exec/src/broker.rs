@@ -514,6 +514,15 @@ pub fn lease_from_terms(terms: &kordlet_secrets::Secret) -> Result<KeyLease, Str
     })
 }
 
+/// The broker session of an attempt in the custody process: a name derived from the attempt alone, so the
+/// controller's relay of the attempt's turns (`crate::apiloop::transport::FxTurns`) and whatever opened the session
+/// name the same one without telling each other.
+pub fn session_for(attempt: &kordlet_types::link::AttemptRef) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(format!("{}\0{}", attempt.step_id, attempt.attempt));
+    format!("r-{}", &hex::encode(digest)[..32])
+}
+
 /// The controller's link frame of `lease` for one attempt: its key and terms sealed to `fx`'s key `to`
 /// (`kordlet_secrets::seal`), bound to the attempt, the slot the key came from and the expiry, so the worker that
 /// relays it reads nothing and changes nothing.
@@ -1132,6 +1141,21 @@ mod tests {
         let _ = outsider.kill();
         let _ = outsider.wait();
         s.stopper.stop();
+    }
+
+    // An attempt's broker session is named by the attempt alone: the same for the same attempt, another for another
+    // attempt or step, and always a valid session id.
+    #[test]
+    fn an_attempts_session_is_named_by_the_attempt_alone() {
+        let a = |step: &str, n: i64| kordlet_types::link::AttemptRef {
+            step_id: step.into(),
+            attempt: n,
+        };
+        let one = session_for(&a("job-1", 1));
+        assert_eq!(one, session_for(&a("job-1", 1)));
+        assert_ne!(one, session_for(&a("job-1", 2)));
+        assert_ne!(one, session_for(&a("job-11", 1)));
+        assert!(one.len() <= 64 && one.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
     }
 
     /// A custody store that counts its reads and holds one slot.

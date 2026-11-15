@@ -149,6 +149,9 @@ struct Raw {
     /// Resource limits of the controller.
     #[serde(default)]
     limits: RawLimits,
+    /// The custody process (`kordlet fx`) on this host, which holds metered provider keys.
+    #[serde(default)]
+    custody: RawCustody,
     /// The v1 controller keys the scheduler and the services read, verbatim. Only the keys listed in this reference
     /// are accepted.
     #[serde(default)]
@@ -277,6 +280,27 @@ impl Default for RawAuth {
             origin: d.origin,
             rp_name: d.rp_name,
             session_days: d.session_days,
+        }
+    }
+}
+
+/// `[custody]`. The custody process (`kordlet fx`) runs on the controller's host as the controller's own OS user, which
+/// no agent runs as. A worker's brokered model turns (candidate replays) are relayed to it over its control socket,
+/// and only while the controller's custody isolation fact is `isolated`; without `fx_socket` they are not relayed.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+struct RawCustody {
+    /// The custody process's control socket. Optional: without it no brokered turn is relayed.
+    fx_socket: Option<PathBuf>,
+    /// The longest one relayed model turn may take, the provider's time included, in seconds (10 to 3,600).
+    turn_timeout_s: u64,
+}
+
+impl Default for RawCustody {
+    fn default() -> Self {
+        RawCustody {
+            fx_socket: None,
+            turn_timeout_s: 300,
         }
     }
 }
@@ -492,6 +516,13 @@ pub struct LimitSettings {
     pub idem_ttl_days: u64,
 }
 
+/// The custody process the controller relays brokered model turns to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Custody {
+    pub fx_socket: Option<PathBuf>,
+    pub turn_timeout: std::time::Duration,
+}
+
 /// What kind of file a secret reference names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretKind {
@@ -523,6 +554,7 @@ pub struct Kordlet {
     pub brains: BTreeMap<String, Brain>,
     pub auth: AuthConfig,
     pub limits: LimitSettings,
+    pub custody: Custody,
     /// Dotted keys of the `[passthrough]` table, for `kordlet doctor`.
     pub passthrough: Vec<String>,
     /// The flags that are on.
@@ -948,6 +980,16 @@ impl Kordlet {
             tail_check: l.tail_check,
             idem_ttl_days: l.idem_ttl_days,
         };
+        if !(10..=3_600).contains(&raw.custody.turn_timeout_s) {
+            return Err(bad("custody.turn_timeout_s", "must be between 10 and 3600"));
+        }
+        let custody = Custody {
+            fx_socket: match &raw.custody.fx_socket {
+                Some(p) => Some(path("custody.fx_socket", p)?),
+                None => None,
+            },
+            turn_timeout: std::time::Duration::from_secs(raw.custody.turn_timeout_s),
+        };
 
         // The keys the deciders read, in v1's shape.
         let mut v1 = Map::new();
@@ -1018,6 +1060,7 @@ impl Kordlet {
             brains,
             auth,
             limits,
+            custody,
             passthrough,
             v1,
         })
@@ -1332,6 +1375,25 @@ mod tests {
         assert_eq!(c.limits.disk_floor_mib, 1024);
         assert!(c.auth.enabled && c.auth.rp_id.is_empty());
         assert_eq!(c.domain_config().projects.len(), 0);
+    }
+
+    // Without `[custody]` no brokered turn is relayed; with it the custody process's socket is resolved like every
+    // path, and a turn timeout out of range is refused.
+    #[test]
+    fn the_custody_section_names_the_fx_socket_and_bounds_a_turn() {
+        let none = parse(&minimal()).expect("parses");
+        assert_eq!(none.custody.fx_socket, None);
+        assert_eq!(none.custody.turn_timeout, std::time::Duration::from_secs(300));
+        let c = parse(&format!(
+            "{}[custody]\nfx_socket = \"run/fx.sock\"\nturn_timeout_s = 120\n",
+            minimal()
+        ))
+        .expect("parses");
+        assert_eq!(c.custody.fx_socket, Some(base().join("run/fx.sock")));
+        assert_eq!(c.custody.turn_timeout, std::time::Duration::from_secs(120));
+        for bad in ["turn_timeout_s = 5\n", "turn_timeout_s = 7200\n", "key_file = \"k\"\n"] {
+            assert!(parse(&format!("{}[custody]\n{bad}", minimal())).is_err(), "{bad}");
+        }
     }
 
     #[test]

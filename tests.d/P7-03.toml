@@ -7,3 +7,5 @@ kordlet-worker = 7
 kordlet-compat-v1 = 4
 kordlet-domain = 2
 kordlet-proc = 1
+kordlet-cli = 1
+kordlet-exec = 1
