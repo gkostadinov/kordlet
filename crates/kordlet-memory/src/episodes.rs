@@ -175,13 +175,27 @@ pub fn watermark(conn: &Connection) -> Result<i64, String> {
     .map_err(|e| e.to_string())
 }
 
+/// Starts the watermark at `seq` when it was never set: on first enable the writer begins at the journal's head and
+/// does not backfill the history before it (the plan writes episodes "as phases close"). Answers the watermark.
+pub fn start_at(conn: &Connection, seq: i64) -> Result<i64, String> {
+    conn.execute(
+        "INSERT OR IGNORE INTO memory_cursors(name, seq) VALUES (?1, ?2)",
+        params![WATERMARK, seq],
+    )
+    .map_err(|e| e.to_string())?;
+    watermark(conn)
+}
+
 /// Writes the episodes `events` close and moves the watermark to the last event's sequence, in one transaction;
 /// answers how many episodes were new. `project_of` answers the project of what an event closes (`None` when its run
-/// or card is unknown, and then the event closes no episode). An event at or below the watermark is skipped.
+/// or card is unknown, and then the event closes no episode). `also` runs for every event of the batch inside the same
+/// transaction (the atlas): its error, like any other, rolls the whole batch back with the watermark, so the batch is
+/// read again and nothing is skipped. An event at or below the watermark is skipped.
 pub fn ingest(
     conn: &Connection,
     events: &[kordlet_types::Envelope],
     project_of: &dyn Fn(&Closes) -> Option<String>,
+    also: &mut dyn FnMut(&Connection, &kordlet_types::Envelope) -> Result<(), String>,
 ) -> Result<usize, String> {
     let Some(last) = events.iter().map(|e| e.seq).max() else {
         return Ok(0);
@@ -190,6 +204,7 @@ pub fn ingest(
     let from = watermark(&tx)?;
     let mut written = 0;
     for e in events.iter().filter(|e| e.seq > from) {
+        also(&tx, e)?;
         let Some((what, _)) = closes(e) else { continue };
         let Some(project) = project_of(&what).filter(|p| !p.is_empty()) else {
             continue;
@@ -329,7 +344,7 @@ mod tests {
         {
             let conn = crate::schema::open(&path).unwrap();
             assert_eq!(watermark(&conn).unwrap(), 0);
-            assert_eq!(ingest(&conn, &events[..3], &project_of).unwrap(), 2);
+            assert_eq!(ingest(&conn, &events[..3], &project_of, &mut |_, _| Ok(())).unwrap(), 2);
             assert_eq!(watermark(&conn).unwrap(), 3);
         }
         // A restart: the service resumes from the watermark, and an overlapping batch writes nothing twice.
@@ -337,12 +352,12 @@ mod tests {
         let from = watermark(&conn).unwrap();
         assert_eq!(from, 3);
         assert_eq!(
-            ingest(&conn, &events[1..], &project_of).unwrap(),
+            ingest(&conn, &events[1..], &project_of, &mut |_, _| Ok(())).unwrap(),
             2,
             "card-1 and card-2 only"
         );
         assert_eq!(watermark(&conn).unwrap(), 6);
-        assert_eq!(ingest(&conn, &events, &project_of).unwrap(), 0);
+        assert_eq!(ingest(&conn, &events, &project_of, &mut |_, _| Ok(())).unwrap(), 0);
         assert_eq!(
             count(&conn),
             4,
@@ -373,5 +388,41 @@ mod tests {
             .query_row("SELECT project FROM episodes WHERE id = 'E-3'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(project, "demo", "scoped to its project");
+    }
+
+    #[test]
+    fn a_failure_inside_the_batch_rolls_back_its_episodes_and_the_watermark_so_nothing_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::schema::open(&dir.path().join("memory.db")).unwrap();
+        assert_eq!(start_at(&conn, 1).unwrap(), 1, "first enable starts at the head");
+        assert_eq!(start_at(&conn, 9).unwrap(), 1, "and only once");
+        let project_of = |_: &Closes| Some("demo".to_string());
+        let batch = vec![
+            envelope(
+                2,
+                "job.succeeded",
+                Some("run-1"),
+                json!({"job_id": "s1", "stage": "test"}),
+            ),
+            envelope(3, "run.completed", Some("run-1"), json!({})),
+        ];
+        // The atlas of the batch fails (a crash between ingest and observe is the same: nothing commits).
+        let failed = ingest(&conn, &batch, &project_of, &mut |_, e| {
+            if e.seq == 3 { Err("atlas failed".into()) } else { Ok(()) }
+        });
+        assert!(failed.is_err());
+        assert_eq!((count(&conn), watermark(&conn).unwrap()), (0, 1), "rolled back whole");
+        // The batch read again, and a later one: nothing lost.
+        let mut seen = Vec::new();
+        let written = ingest(&conn, &batch, &project_of, &mut |_, e| {
+            seen.push(e.seq);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(written, 2);
+        assert_eq!(seen, [2, 3], "the atlas step runs again for every event");
+        let later = vec![envelope(4, "run.failed", Some("run-2"), json!({}))];
+        assert_eq!(ingest(&conn, &later, &project_of, &mut |_, _| Ok(())).unwrap(), 1);
+        assert_eq!((count(&conn), watermark(&conn).unwrap()), (3, 4));
     }
 }

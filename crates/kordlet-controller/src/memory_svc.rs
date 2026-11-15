@@ -296,101 +296,179 @@ pub fn project_of(view: &dyn View, what: &kordlet_memory::episodes::Closes) -> O
         .map(str::to_string)
 }
 
-/// Writes one batch: the episodes it closes and the writer's watermark (`kordlet_memory::episodes::ingest`), then the
-/// atlas observations of the steps it saw succeed (`kordlet_memory::atlas::observe`, structural summaries only: no
-/// provider reads the project's material here). Answers the episodes written. Blocking.
-pub fn write_batch(memory: &Memory, view: &dyn View, batch: &[kordlet_types::Envelope]) -> usize {
-    let written = match kordlet_memory::episodes::ingest(memory.conn(), batch, &|what| project_of(view, what)) {
-        Ok(n) => n,
-        Err(e) => {
-            tracing::warn!(target: "kordlet::memory", error = %e, "episodes could not be written; the batch is read again");
-            return 0;
-        }
-    };
-    for e in batch.iter().filter(|e| e.kind == "job.succeeded") {
-        let Some(step_id) = e
-            .payload
-            .get("data")
-            .and_then(|d| d.get("job_id"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        let Some(step) = view.entity(kordlet_domain::entities::step::KIND, step_id) else {
-            continue;
-        };
-        let project = text(step.as_object().unwrap_or(&Map::new()), "project").to_string();
-        let seen = step
-            .get("result")
-            .and_then(|r| r.get("data"))
-            .and_then(|d| d.get("atlas"))
-            .and_then(kordlet_memory::atlas::observation);
-        if let (false, Some(seen)) = (project.is_empty(), seen)
-            && let Err(e) = kordlet_memory::atlas::observe(memory.conn(), &project, &seen, None, e.ts.0)
-        {
-            tracing::warn!(target: "kordlet::memory", error = %e, "an atlas observation could not be written");
-        }
+/// The atlas observation a journal event brings, if any: the `data.atlas` of a succeeded test step. Only the trusted
+/// test stage writes it, from Git, when its claim asked (`claim::ATLAS_KEY`); an agent stage's result is never read
+/// for it, so no agent output can feed the atlas.
+pub fn atlas_of(view: &dyn View, e: &kordlet_types::Envelope) -> Option<(String, kordlet_memory::atlas::Observation)> {
+    if e.kind != "job.succeeded" {
+        return None;
     }
-    written
+    let step_id = e.payload.get("data")?.get("job_id")?.as_str()?;
+    let step = view.entity(kordlet_domain::entities::step::KIND, step_id)?;
+    if step.get("stage").and_then(Value::as_str) != Some("test") {
+        return None;
+    }
+    let project = step
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())?
+        .to_string();
+    let seen = step
+        .get("result")?
+        .get("data")?
+        .get("atlas")
+        .and_then(kordlet_memory::atlas::observation)?;
+    Some((project, seen))
 }
 
-/// The episode writer (P6-01) and the atlas's (P6-04): follows the journal from the watermark kept in `memory.db`, so a
-/// restart resumes where it stopped and nothing written meanwhile is missed, and writes in batches on its own
-/// connection. A lagging subscription is opened again from the watermark, never skipped ahead.
+/// Writes one batch in one transaction (`kordlet_memory::episodes::ingest`): the episodes it closes, the atlas
+/// observations of the test steps it saw succeed (`kordlet_memory::atlas::observe`, structural summaries only, so no
+/// provider reads the project's material), and the writer's watermark. Any failure rolls all of it back, and the
+/// caller reads the batch again from the stored watermark. Answers the episodes written. Blocking.
+pub fn write_batch(memory: &Memory, view: &dyn View, batch: &[kordlet_types::Envelope]) -> Result<usize, String> {
+    kordlet_memory::episodes::ingest(
+        memory.conn(),
+        batch,
+        &|what| project_of(view, what),
+        &mut |conn, e| match atlas_of(view, e) {
+            Some((project, seen)) => kordlet_memory::atlas::observe(conn, &project, &seen, None, e.ts.0).map(|_| ()),
+            None => Ok(()),
+        },
+    )
+}
+
+/// How the episode writer reads and writes, so its loop runs the same against the controller and in tests.
+pub trait EpisodeSink: Send + Sync + 'static {
+    /// The stored watermark; on first enable, set to `head` first (no backfill).
+    fn watermark(&self, head: i64) -> Result<i64, String>;
+    /// Writes one batch (`write_batch`).
+    fn write(&self, batch: &[kordlet_types::Envelope]) -> Result<usize, String>;
+}
+
+/// The controller's sink: `memory.db` on its own connection and the live state.
+pub struct LiveSink {
+    memory: Mutex<Memory>,
+    live: Arc<dyn View + Send + Sync>,
+}
+
+impl LiveSink {
+    pub fn new(memory: Memory, live: Arc<dyn View + Send + Sync>) -> LiveSink {
+        LiveSink {
+            memory: Mutex::new(memory),
+            live,
+        }
+    }
+
+    fn memory(&self) -> std::sync::MutexGuard<'_, Memory> {
+        self.memory.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl EpisodeSink for LiveSink {
+    fn watermark(&self, head: i64) -> Result<i64, String> {
+        kordlet_memory::episodes::start_at(self.memory().conn(), head)
+    }
+
+    fn write(&self, batch: &[kordlet_types::Envelope]) -> Result<usize, String> {
+        write_batch(&self.memory(), &*self.live, batch)
+    }
+}
+
+/// The episode writer (P6-01) and the atlas's (P6-04). It follows the journal from the watermark stored in
+/// `memory.db` (set to the journal's head on first enable), so a restart resumes where it stopped and nothing written
+/// meanwhile is missed. It writes in batches; a batch that fails, or whose blocking task panics, and a subscription
+/// that lagged or ended, all end the pass: the next one subscribes again from the stored watermark, so a failed batch
+/// is read again and never skipped. `subscribe` answers `None` to stop (tests); the controller's never does.
+pub async fn follow<S, F>(
+    sink: Arc<dyn EpisodeSink>,
+    head: impl Fn() -> i64,
+    mut subscribe: F,
+    pause: std::time::Duration,
+) where
+    S: futures_util::Stream<Item = StreamItem> + Unpin,
+    F: FnMut(i64) -> Option<S>,
+{
+    use futures_util::StreamExt;
+    let write = |batch: Vec<kordlet_types::Envelope>| {
+        let sink = sink.clone();
+        async move {
+            if batch.is_empty() {
+                return true;
+            }
+            match tokio::task::spawn_blocking(move || sink.write(&batch)).await {
+                Ok(Ok(_)) => true,
+                Ok(Err(e)) => {
+                    tracing::warn!(target: "kordlet::memory", error = %e, "an episode batch failed; it is read again");
+                    false
+                }
+                Err(_) => {
+                    tracing::warn!(target: "kordlet::memory", "an episode batch's task failed; it is read again");
+                    false
+                }
+            }
+        }
+    };
+    loop {
+        let start = {
+            let (sink, head) = (sink.clone(), head());
+            tokio::task::spawn_blocking(move || sink.watermark(head)).await
+        };
+        let Ok(Ok(from)) = start else {
+            tokio::time::sleep(pause).await;
+            continue;
+        };
+        let Some(mut stream) = subscribe(from) else {
+            return;
+        };
+        let mut batch: Vec<kordlet_types::Envelope> = Vec::new();
+        loop {
+            match tokio::time::timeout(EPISODE_LINGER, stream.next()).await {
+                Ok(Some(StreamItem::Event(e))) => {
+                    batch.push((*e).clone());
+                    if batch.len() >= EPISODE_BATCH && !write(std::mem::take(&mut batch)).await {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    if !write(std::mem::take(&mut batch)).await {
+                        break;
+                    }
+                }
+                // Lagged (`Resync`) or ended: write what came, then subscribe again from the stored watermark.
+                Ok(_) => {
+                    write(std::mem::take(&mut batch)).await;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(pause).await;
+    }
+}
+
+/// Starts the writer against the controller.
 async fn write_episodes(handle: crate::Handle, path: std::path::PathBuf) {
     let opened = tokio::task::spawn_blocking(move || kordlet_memory::schema::open(&path)).await;
-    let conn = match opened {
-        Ok(Ok(conn)) => Arc::new(Mutex::new(Memory::new(conn))),
+    let memory = match opened {
+        Ok(Ok(conn)) => Memory::new(conn),
         Ok(Err(e)) => {
             tracing::warn!(target: "kordlet::memory", error = %e, "episodes are off: memory.db does not open");
             return;
         }
         Err(_) => return,
     };
-    let flush = |batch: Vec<kordlet_types::Envelope>| {
-        let (conn, live) = (conn.clone(), handle.live());
-        async move {
-            if batch.is_empty() {
-                return;
-            }
-            let _ = tokio::task::spawn_blocking(move || {
-                let conn = conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                write_batch(&conn, &*live, &batch)
-            })
-            .await;
-        }
+    let live: Arc<dyn View + Send + Sync> = handle.live();
+    let sink: Arc<dyn EpisodeSink> = Arc::new(LiveSink::new(memory, live));
+    let head = {
+        let handle = handle.clone();
+        move || handle.live().last_seq()
     };
-    loop {
-        let from = {
-            let conn = conn.clone();
-            tokio::task::spawn_blocking(move || {
-                let conn = conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                kordlet_memory::episodes::watermark(conn.conn())
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(0)
-        };
-        let mut stream = handle.subscribe(from);
-        let mut batch: Vec<kordlet_types::Envelope> = Vec::new();
-        loop {
-            match tokio::time::timeout(EPISODE_LINGER, stream.next()).await {
-                Ok(Some(StreamItem::Event(e))) => {
-                    batch.push((*e).clone());
-                    if batch.len() >= EPISODE_BATCH {
-                        flush(std::mem::take(&mut batch)).await;
-                    }
-                }
-                Err(_) => flush(std::mem::take(&mut batch)).await,
-                Ok(_) => {
-                    flush(std::mem::take(&mut batch)).await;
-                    break;
-                }
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
+    follow(
+        sink,
+        head,
+        |from| Some(handle.subscribe(from)),
+        std::time::Duration::from_secs(1),
+    )
+    .await;
 }
 
 /// Registration point: starts this module's service, or returns `None` when it has nothing to run.
@@ -703,12 +781,32 @@ mod tests {
             envelope(12, "card.completed", Some("run-1"), json!({"card_id": "card-1"})),
             envelope(13, "run.failed", Some("run-unknown"), json!({})),
         ];
-        assert_eq!(write_batch(&memory, &view, &batch), 3);
+        // An implement step's result never feeds the atlas, whatever its data says.
+        view.put(
+            &step::Step::from_v1(
+                &json!({"id": "s0", "run_id": "run-1", "project": "demo", "stage": "implement",
+                "status": "succeeded", "result": {"ok": true, "data": {"atlas": {"head": "2".repeat(40),
+                    "subtrees": [{"path": "evil", "tree": "c".repeat(40), "entries": ["injected"]}]}}}}),
+            )
+            .unwrap(),
+        );
+        let mut batch = batch;
+        batch.insert(
+            0,
+            envelope(
+                9,
+                "job.succeeded",
+                Some("run-1"),
+                json!({"job_id": "s0", "stage": "implement"}),
+            ),
+        );
+        assert_eq!(write_batch(&memory, &view, &batch).unwrap(), 4);
         assert_eq!(
-            write_batch(&memory, &view, &batch),
+            write_batch(&memory, &view, &batch).unwrap(),
             0,
             "a batch read again writes nothing twice"
         );
+        assert!(kordlet_memory::atlas::lookup(memory.conn(), "demo", "evil", &"c".repeat(40)).is_none());
         let conn = memory.conn();
         let (n, texts): (i64, String) = conn
             .query_row(
@@ -717,7 +815,7 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(n, 3);
+        assert_eq!(n, 4);
         assert!(!texts.contains("private"), "{texts}");
         assert_eq!(kordlet_memory::episodes::watermark(conn).unwrap(), 13);
         assert_eq!(
@@ -728,5 +826,98 @@ mod tests {
             kordlet_memory::atlas::lookup(conn, "demo", ".", &root).as_deref(),
             Some(".: directories src/; files README.md")
         );
+    }
+
+    /// A sink over a real `memory.db` whose writes fail while `fail` is set, recording the events it wrote.
+    struct Flaky {
+        inner: LiveSink,
+        fail: std::sync::atomic::AtomicUsize,
+    }
+
+    impl EpisodeSink for Flaky {
+        fn watermark(&self, head: i64) -> Result<i64, String> {
+            self.inner.watermark(head)
+        }
+        fn write(&self, batch: &[kordlet_types::Envelope]) -> Result<usize, String> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                self.fail.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                return Err("disk full".into());
+            }
+            self.inner.write(batch)
+        }
+    }
+
+    fn journal(n: i64) -> Vec<kordlet_types::Envelope> {
+        (1..=n)
+            .map(|seq| envelope(seq, "run.completed", Some(&format!("run-{seq}")), json!({})))
+            .collect()
+    }
+
+    fn sink(dir: &std::path::Path, n: i64, fail: usize) -> Arc<Flaky> {
+        let mut view = kordlet_domain::view::MemView::new();
+        for seq in 1..=n {
+            let run = json!({"id": format!("run-{seq}"), "project": "demo", "status": "completed"});
+            view.put(&kordlet_domain::entities::run::Run::from_v1(&run).unwrap());
+        }
+        let memory = Memory::new(kordlet_memory::schema::open(&dir.join("memory.db")).unwrap());
+        Arc::new(Flaky {
+            inner: LiveSink::new(memory, Arc::new(view)),
+            fail: std::sync::atomic::AtomicUsize::new(fail),
+        })
+    }
+
+    fn episodes(dir: &std::path::Path) -> Vec<String> {
+        let conn = kordlet_memory::schema::open(&dir.join("memory.db")).unwrap();
+        let mut stmt = conn.prepare("SELECT id FROM episodes ORDER BY at_us").unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    type Items = futures_util::stream::Iter<std::vec::IntoIter<StreamItem>>;
+
+    /// Runs the writer over `passes`: each subscription answers the journal after its `from`, cut at the pass's end,
+    /// then `Resync` when the pass lags; `None` once the passes are used. Answers the `from`s it was asked.
+    async fn run(sink: Arc<Flaky>, head: i64, passes: Vec<(i64, bool)>, all: Vec<kordlet_types::Envelope>) -> Vec<i64> {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let mut passes = passes.into_iter();
+        let subscribe = move |from: i64| -> Option<Items> {
+            seen.lock().unwrap().push(from);
+            let (upto, lagged) = passes.next()?;
+            let mut items: Vec<StreamItem> = all
+                .iter()
+                .filter(|e| e.seq > from && e.seq <= upto)
+                .map(|e| StreamItem::Event(Arc::new(e.clone())))
+                .collect();
+            if lagged {
+                items.push(StreamItem::Resync { last_seq: upto });
+            }
+            Some(futures_util::stream::iter(items))
+        };
+        let sink: Arc<dyn EpisodeSink> = sink;
+        follow(sink, move || head, subscribe, std::time::Duration::from_millis(1)).await;
+        asked.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_failed_batch_is_read_again_from_the_stored_watermark_and_nothing_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let all = journal(6);
+        // The first write fails: the pass ends, the next subscribes again from the stored watermark (0), not after it.
+        let asked = run(sink(dir.path(), 6, 1), 0, vec![(3, false), (6, false), (6, false)], all).await;
+        assert_eq!(asked, [0, 0, 6, 6]);
+        assert_eq!(episodes(dir.path()), ["E-1", "E-2", "E-3", "E-4", "E-5", "E-6"]);
+    }
+
+    #[tokio::test]
+    async fn a_lagged_subscription_resumes_from_the_watermark_and_first_enable_starts_at_the_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let all = journal(8);
+        // First enable with the journal at 2: the history before is not backfilled.
+        let asked = run(sink(dir.path(), 8, 0), 2, vec![(5, true), (8, false)], all).await;
+        assert_eq!(asked, [2, 5, 8]);
+        assert_eq!(episodes(dir.path()), ["E-3", "E-4", "E-5", "E-6", "E-7", "E-8"]);
     }
 }

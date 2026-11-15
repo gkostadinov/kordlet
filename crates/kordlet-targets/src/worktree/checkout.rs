@@ -328,13 +328,25 @@ impl Git {
                 .map(|(dir, _, name)| if *dir { format!("{name}/") } else { name.clone() })
                 .collect()
         };
+        // A listing cut at the bound says so (`truncated`), so the atlas never takes it for the whole subtree.
+        let subtree = |path: &str, sha: &str, entries: &[(bool, String, String)]| {
+            let mut s = serde_json::json!({"path": path, "tree": sha, "entries": names(entries)});
+            if entries.len() > ATLAS_ENTRIES {
+                s["truncated"] = serde_json::Value::Bool(true);
+            }
+            s
+        };
         let top = listing(tree.text())?;
-        let mut subtrees = vec![serde_json::json!({"path": ".", "tree": tree.text(), "entries": names(&top)})];
-        for (_, sha, name) in top.iter().filter(|(dir, ..)| *dir).take(ATLAS_SUBTREES - 1) {
-            let inner = listing(sha)?;
-            subtrees.push(serde_json::json!({"path": name, "tree": sha, "entries": names(&inner)}));
+        let dirs: Vec<&(bool, String, String)> = top.iter().filter(|(dir, ..)| *dir).collect();
+        let mut subtrees = vec![subtree(".", tree.text(), &top)];
+        for (_, sha, name) in dirs.iter().take(ATLAS_SUBTREES - 1) {
+            subtrees.push(subtree(name, sha, &listing(sha)?));
         }
-        Ok(serde_json::json!({"head": head.text(), "subtrees": subtrees}))
+        let mut seen = serde_json::json!({"head": head.text(), "subtrees": subtrees});
+        if dirs.len() > ATLAS_SUBTREES - 1 {
+            seen["truncated"] = serde_json::Value::Bool(true);
+        }
+        Ok(seen)
     }
 }
 
