@@ -2,6 +2,6 @@
 package = "P5-07"
 
 [added]
-kordlet-domain = 16
+kordlet-domain = 17
 kordlet-compat-v1 = 4
 kordlet-worker = 2

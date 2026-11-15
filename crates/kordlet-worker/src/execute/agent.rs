@@ -1454,7 +1454,8 @@ pub fn job_kit(spec: &Value) -> Option<JobKit> {
     })
 }
 
-/// The step key under which `RoleRouting` records the role table's decision (`kordlet_domain::routing_policy::STEP_KEY`).
+/// The step key under which `RoleRouting` records the role table's decision. The worker does not depend on the domain,
+/// so the two names are tied by a test in `kordlet-domain` (`claim::tests`), which holds the same literals.
 pub const ROLE_ROUTE_KEY: &str = "role_route";
 /// The claim reply key that names the account a `QuotaDispatch` grant reserved (`kordlet_domain::claim::ACCOUNT_KEY`).
 pub const ACCOUNT_KEY: &str = "account_id";
@@ -1496,8 +1497,7 @@ fn v1_route(spec: &Value) -> Option<kordlet_types::session::RouteDecision> {
         .position(|id| Some(*id) == route.get("worker_id").and_then(Value::as_str))?;
     let source = route.get("source").and_then(Value::as_str).unwrap_or_default();
     let reason = route.get("reason").and_then(Value::as_str).unwrap_or_default();
-    let distribution = route.get("distribution").and_then(Value::as_object);
-    let stated: Option<Vec<f64>> = distribution.and_then(|d| ids.iter().map(|id| d.get(*id)?.as_f64()).collect());
+    let stated = scorer_propensities(route, &ids);
     let propensities = match stated {
         Some(p) if (p.iter().sum::<f64>() - 1.0).abs() <= 1e-6 => p,
         _ if matches!(source, "deterministic" | "policy") => {
@@ -1530,6 +1530,26 @@ fn v1_route(spec: &Value) -> Option<kordlet_types::session::RouteDecision> {
         policy_version: format!("v1:{source}:{reason}"),
     };
     decision.validate().is_ok().then_some(decision)
+}
+
+/// The route scorer's distribution as one propensity per eligible worker, in `ids` order. v1 keys the distribution by
+/// route label (`w000`, `w001`, ... one per eligible worker and harness, `swarmhub/routing.py`) and names each label's
+/// worker in the route's own `candidates`; a worker with several harnesses gets the sum of its labels. `None` when a
+/// label is unmapped, maps to a worker that is not eligible, or a value is not a probability.
+fn scorer_propensities(route: &Map<String, Value>, ids: &[&str]) -> Option<Vec<f64>> {
+    let distribution = route.get("distribution")?.as_object()?;
+    if distribution.is_empty() {
+        return None;
+    }
+    let labels = route.get("candidates")?.as_object()?;
+    let mut sums = vec![0.0_f64; ids.len()];
+    for (label, p) in distribution {
+        let p = p.as_f64().filter(|p| (0.0..=1.0).contains(p))?;
+        let worker = labels.get(label)?.get("worker_id")?.as_str()?;
+        let i = ids.iter().position(|id| *id == worker)?;
+        sums[i] += p;
+    }
+    Some(sums)
 }
 
 /// The account a `QuotaDispatch` grant reserved the attempt on ([`ACCOUNT_KEY`]); `None` without one.
@@ -2877,29 +2897,54 @@ pub(crate) mod tests {
         assert_eq!(v1_route["candidates"][1]["node"], json!("worker-b"));
         assert_eq!(starts[2]["account"], json!("unknown"));
         let seen = rig.drivers.seen.lock().unwrap();
-        assert_eq!(seen[0].prompt, seen[1].prompt, "the route never reaches the prompt");
+        assert_eq!(
+            seen[0].prompt, seen[1].prompt,
+            "the route and account never reach the prompt"
+        );
+        assert_eq!(seen[0].prompt, seen[2].prompt, "nor does v1's route");
+        drop(seen);
+        let envs = format!("{:?}", rig.drivers.envs.lock().unwrap());
+        for leak in ["pro", ROLE_ROUTE_KEY, "router_unavailable"] {
+            assert!(!envs.contains(leak), "the agent's environment carries {leak}: {envs}");
+        }
     }
 
     // v1's route of a claim is reported only with known propensities: the scorer's distribution when it covers every
     // candidate and sums to one, the chosen worker alone for a deterministic or policy route, and nothing otherwise.
     #[test]
     fn a_v1_route_is_reported_only_with_known_propensities() {
-        let job = |route: Value| json!({"routing": {"candidates": ["w000", "w001"], "route": route}});
+        // v1's record: eligible worker ids, and the scorer's distribution keyed by route label (one per worker and
+        // harness), each label naming its worker in the route's own `candidates`.
+        let job = |route: Value| json!({"routing": {"candidates": ["mac-a", "pc-b"], "route": route}});
+        let labels = json!({"w000": {"worker_id": "mac-a", "harness": "codex"},
+            "w001": {"worker_id": "pc-b", "harness": "claude"}, "w002": {"worker_id": "pc-b", "harness": "codex"}});
         let scored = job_route(&job(
-            json!({"worker_id": "w001", "harness": "codex", "source": "fixture-router",
-            "reason": "router_choice", "distribution": {"w000": 0.1, "w001": 0.9}}),
+            json!({"worker_id": "pc-b", "harness": "claude", "source": "fixture-router",
+            "reason": "router_choice", "candidates": labels.clone(),
+            "distribution": {"w000": 0.25, "w001": 0.5, "w002": 0.25}}),
         ))
         .expect("a scored route");
-        assert_eq!((scored.chosen, scored.propensities.clone()), (1, vec![0.1, 0.9]));
-        assert_eq!(scored.candidates[0].provider, Known::Value("codex".into()));
+        assert_eq!(
+            (scored.chosen, scored.propensities.clone()),
+            (1, vec![0.25, 0.75]),
+            "a worker's labels add up"
+        );
+        assert_eq!(scored.candidates[0].provider, Known::Value("claude-code".into()));
         for unknown in [
-            json!({"worker_id": "w001", "source": "fixture-router", "reason": "router_choice", "distribution": {}}),
-            json!({"worker_id": "w001", "source": "fixture-router", "distribution": {"w000": 0.1, "w001": 0.8}}),
+            // Keyed by worker id, not by label: not v1's shape, so not trusted.
+            json!({"worker_id": "pc-b", "source": "fixture-router", "candidates": labels.clone(),
+                "distribution": {"mac-a": 0.1, "pc-b": 0.9}}),
+            json!({"worker_id": "pc-b", "source": "fixture-router", "reason": "router_choice", "distribution": {}}),
+            json!({"worker_id": "pc-b", "source": "fixture-router", "distribution": {"w000": 0.1, "w001": 0.9}}),
+            json!({"worker_id": "pc-b", "source": "fixture-router", "candidates": labels.clone(),
+                "distribution": {"w000": 0.1, "w001": 0.8}}),
+            json!({"worker_id": "pc-b", "source": "fixture-router",
+                "candidates": {"w000": {"worker_id": "elsewhere"}}, "distribution": {"w000": 1.0}}),
             json!({"worker_id": "w009", "source": "deterministic"}),
         ] {
             assert_eq!(job_route(&job(unknown.clone())), None, "{unknown}");
         }
-        let policy = job_route(&job(json!({"worker_id": "w000", "source": "policy", "reason": "x"}))).unwrap();
+        let policy = job_route(&job(json!({"worker_id": "mac-a", "source": "policy", "reason": "x"}))).unwrap();
         assert_eq!(policy.propensities, vec![1.0, 0.0]);
         assert_eq!(job_route(&json!({})), None);
         assert_eq!(job_account(&json!({ACCOUNT_KEY: ""})), None);

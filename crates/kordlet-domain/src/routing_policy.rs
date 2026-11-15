@@ -640,6 +640,15 @@ mod tests {
 
     use super::*;
 
+    // The Rust worker reads these two keys from a claimed job without depending on the domain
+    // (`kordlet_worker::execute::agent::{ROLE_ROUTE_KEY, ACCOUNT_KEY}` hold the same literals): a rename here must be
+    // made there too, or the worker's session start records them as unknown.
+    #[test]
+    fn the_keys_the_worker_reads_keep_their_names() {
+        assert_eq!(STEP_KEY, "role_route");
+        assert_eq!(crate::claim::ACCOUNT_KEY, "account_id");
+    }
+
     fn cand(id: &str, provider: &str, model: &str) -> RouteCandidate {
         RouteCandidate {
             id: id.into(),
