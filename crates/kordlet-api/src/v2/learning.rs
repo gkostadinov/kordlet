@@ -12,8 +12,9 @@
 //! - `GET /api/v2/learning/scopes`: the eval plane's isolation level and, per scope, what it decided and its power
 //!   curve, read from `eval.db` read-only (`KORDLET_EVAL_DIR`), and per scope what `kordlet eval report` shows
 //!   (`decisions`: time to a decision, the stored power curve, the cases that reach the power target and the cases
-//!   the gate needs). Where the eval directory belongs to its own OS user, the controller cannot read it and the
-//!   answer says so: this view never weakens that isolation.
+//!   the gate needs), and per scope the routing table's decision-policy replay (`routing_replay`). Where the eval
+//!   directory belongs to its own OS user, the controller cannot read it and the answer says so: this view never
+//!   weakens that isolation.
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -181,8 +182,24 @@ pub fn decision_report(r: &kordlet_eval::store::ScopeReport) -> DecisionReport {
     }
 }
 
+/// Per scope, the eval role's last decision-policy replay of the routing table (`kordlet_eval::decision::ope`): the
+/// routed decisions, the builtin table's estimated value with its interval and effective sample size, or why it is
+/// inconclusive. Observe level: nothing here was promoted.
+pub fn routing_replay(store: &kordlet_eval::store::EvalStore) -> serde_json::Map<String, Value> {
+    let prefix = kordlet_eval::role::ROUTING_REPLAY_FACT;
+    store
+        .facts(prefix)
+        .into_iter()
+        .filter_map(|(key, text)| {
+            let scope = key.strip_prefix(prefix)?.to_string();
+            Some((scope, serde_json::from_str(&text).ok()?))
+        })
+        .collect()
+}
+
 /// What the scopes view answers for an eval directory: `available` false with the reason when there is none or it
-/// cannot be read. `decisions` holds each scope's [`DecisionReport`].
+/// cannot be read. `decisions` holds each scope's [`DecisionReport`], `routing_replay` each scope's
+/// [`routing_replay`].
 pub fn scopes_answer(dir: Option<&std::path::Path>) -> Value {
     let unavailable = |why: &str| serde_json::json!({"available": false, "reason": why});
     let Some(dir) = dir else {
@@ -204,6 +221,7 @@ pub fn scopes_answer(dir: Option<&std::path::Path>) -> Value {
             "custody": store.meta("custody"),
             "decisions": rows.iter().map(decision_report).collect::<Vec<_>>(),
             "scopes": rows,
+            "routing_replay": routing_replay(&store),
         }),
         Err(_) => unavailable("The eval records could not be read."),
     }
@@ -246,11 +264,21 @@ mod tests {
             store
                 .record_power_curve("project:demo", &[(20, 0.4), (40, 0.8)])
                 .unwrap();
+            store
+                .record_fact(
+                    "loop:routing_replay:project:demo",
+                    r#"{"at_us": 7, "decisions": 40, "builtin": {"verdict": "estimated", "ess": 38.5}}"#,
+                )
+                .unwrap();
         }
         let answer = scopes_answer(Some(dir.path()));
         assert_eq!(answer["available"], true);
         assert_eq!(answer["isolation"], "sandbox_only");
         assert_eq!(answer["custody"], "shared_user");
+        assert_eq!(
+            answer["routing_replay"]["project:demo"]["builtin"]["verdict"], "estimated",
+            "the routing replay is shown per scope"
+        );
     }
 
     #[test]

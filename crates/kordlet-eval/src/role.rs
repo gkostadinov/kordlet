@@ -24,6 +24,11 @@
 //! The role persists where a restart resumes (just before the first event of any card it still holds) and the modes
 //! the journal set, and observes again only the scopes whose cases changed, plus every scope once an hour.
 //!
+//! With that hourly pass it also replays the routing table (`crate::decision::ope`): the routed steps of each
+//! finished card are kept per scope (`loop:routing_log:<scope>`), and the builtin table's off-policy value on them,
+//! with its interval and effective sample size or an inconclusive answer, is the loop fact
+//! `loop:routing_replay:<scope>`. Observe level only: nothing is promoted and no kit command is sent.
+//!
 //! Every scope is observed here. The role never gates and never writes to the journal itself: with the
 //! controller's run directory (`controller_run_dir`) it sends the loop's kit commands to the controller's eval
 //! endpoint (`crate::kit_channel`), which journals them as `eval` and refuses any other kind. Through it the role
@@ -423,6 +428,17 @@ impl Folded {
         }
     }
 
+    /// The routed steps of a folded run, for the routing replay (`crate::decision::ope::routed_entry`).
+    fn routed_entries(&self, run: &str, fallback_us: i64) -> Vec<crate::decision::ope::RoutedEntry> {
+        let touches = self.touches.get(run).map_or(0, Vec::len);
+        self.steps_of
+            .get(run)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| crate::decision::ope::routed_entry(id, self.steps.get(id)?, touches, fallback_us))
+            .collect()
+    }
+
     fn record(&self, run: &str) -> Option<CardRecord> {
         let doc = self.runs.get(run)?;
         if !doc.get("status").and_then(Value::as_str).is_some_and(is_terminal) {
@@ -609,6 +625,16 @@ pub const MAX_ORACLE_ATTEMPTS: u32 = 3;
 pub const QUIET_US: i64 = 10 * 60 * 1_000_000;
 /// How often every scope is observed again although none of its cases changed.
 pub const OBSERVE_ALL_US: i64 = 3_600 * 1_000_000;
+
+/// A scope's routed steps for the routing replay, by step (`crate::decision::ope::RoutedEntry`).
+pub const ROUTING_LOG_FACT: &str = "loop:routing_log:";
+/// A scope's last routing replay (`crate::decision::ope::replay_fact`), where the Learning API reads it.
+pub const ROUTING_REPLAY_FACT: &str = "loop:routing_replay:";
+
+/// A stored replay log; an unreadable one is empty (it is rebuilt from the cards the role still sees).
+fn routing_log(text: Option<&str>) -> BTreeMap<String, crate::decision::ope::RoutedEntry> {
+    text.and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default()
+}
 
 impl Observer {
     /// An observer that resumes where the last one left off: from just before the first event of any card it
@@ -986,6 +1012,7 @@ impl Observer {
             .collect();
         let mut work: BTreeSet<String> = dirty;
         work.extend(retry);
+        let mut routes: BTreeMap<String, Vec<crate::decision::ope::RoutedEntry>> = BTreeMap::new();
         for run in work {
             let Some(mut card) = self.folded.record(&run) else {
                 continue;
@@ -1005,9 +1032,14 @@ impl Observer {
             let split = assign_split(&card.card_id, card.closed_us, now_us);
             report.cases += self.record_card(&card, split, now_us, unscored.as_deref())?;
             report.cards += 1;
+            routes
+                .entry(scope.clone())
+                .or_default()
+                .extend(self.folded.routed_entries(&run, card.closed_us));
             touched_scopes.insert(scope);
             self.cards.insert(run, (card, split));
         }
+        self.log_routes(routes)?;
         // Splits move forward in time: a gate card ages into dev, and its cases (and oracle) move with it.
         let aged: Vec<String> = self
             .cards
@@ -1057,15 +1089,18 @@ impl Observer {
         }
         // Only scopes whose cases changed are observed again, and every scope once an hour as rates move.
         let mut scopes = touched_scopes;
-        if self
+        let all_due = self
             .observed_all_us
-            .is_none_or(|t| now_us.saturating_sub(t) >= OBSERVE_ALL_US)
-        {
+            .is_none_or(|t| now_us.saturating_sub(t) >= OBSERVE_ALL_US);
+        if all_due {
             scopes.extend(self.store.case_scopes().map_err(|e| e.to_string())?);
             self.observed_all_us = Some(now_us);
         }
         for scope in scopes {
             self.observe_scope(&scope, now_us, source)?;
+        }
+        if all_due {
+            self.replay_routes(now_us)?;
         }
         self.drive_kits(now_us)?;
         for scope in std::mem::take(&mut self.folded.modes_dirty) {
@@ -1082,6 +1117,51 @@ impl Observer {
             .record_fact("loop:resume_seq", &self.folded.resume_after(self.cursor).to_string())
             .map_err(|e| e.to_string())?;
         Ok(report)
+    }
+
+    /// Keeps the routed steps of the cards recorded this pass in their scope's replay log (`loop:routing_log:<scope>`,
+    /// keyed by step, the newest `crate::decision::ope::LOG_LIMIT` kept), so the replay reads every routed decision
+    /// of the journal after its card left memory and across restarts. Written only when it changed.
+    fn log_routes(&self, routes: BTreeMap<String, Vec<crate::decision::ope::RoutedEntry>>) -> Result<(), String> {
+        for (scope, entries) in routes {
+            if entries.is_empty() {
+                continue;
+            }
+            let key = format!("{ROUTING_LOG_FACT}{scope}");
+            let mut log = routing_log(self.store.meta(&key).as_deref());
+            if crate::decision::ope::merge_log(&mut log, entries) {
+                let text = serde_json::to_string(&log).map_err(|e| e.to_string())?;
+                self.store.record_fact(&key, &text).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Decision-policy replay of the routing table, at observe level: for each scope with a replay log, what the
+    /// builtin table would have earned on its routed decisions (`crate::decision::ope::replay_fact`), as the loop
+    /// fact `loop:routing_replay:<scope>`, at most once an hour per scope (a restart within the hour does not
+    /// repeat it). It promotes nothing and sends no kit command.
+    fn replay_routes(&self, now_us: i64) -> Result<(), String> {
+        for (key, text) in self.store.facts(ROUTING_LOG_FACT) {
+            let Some(scope) = key.strip_prefix(ROUTING_LOG_FACT) else {
+                continue;
+            };
+            let fact = format!("{ROUTING_REPLAY_FACT}{scope}");
+            let last = self
+                .store
+                .meta(&fact)
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v.get("at_us").and_then(Value::as_i64));
+            if last.is_some_and(|t| now_us.saturating_sub(t) < OBSERVE_ALL_US) {
+                continue;
+            }
+            let log = routing_log(Some(&text));
+            let answer = crate::decision::ope::replay_fact(&log, kordlet_domain::routing_policy::builtin(), now_us);
+            self.store
+                .record_fact(&fact, &answer.to_string())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     /// Holds a retired live card for the canary of its scope, when a channel can count it there.
@@ -1760,6 +1840,70 @@ mod tests {
             cause: cause.map(str::to_string),
             payload: serde_json::json!({"kind": kind, "id": id, "set": set, "unset": []}),
         }
+    }
+
+    // The role keeps a finished card's routed steps per scope and records the builtin table's replay on them as a
+    // loop fact, at most hourly, without a kit channel: observe level, nothing promoted.
+    #[test]
+    fn the_role_records_the_routing_replay_per_scope_at_most_hourly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let mut o = Observer::new(store, Custody::SharedUser);
+        let cand = |id: &str, provider: &str| {
+            serde_json::json!({"id": id, "executor": id, "provider": provider, "model": "unknown",
+                "account": "unknown", "node": "unknown"})
+        };
+        let route = serde_json::json!({"role": "lead", "pinned": false, "explored": false,
+            "decision": {"candidates": [cand("claude", "claude-code"), cand("codex", "codex")],
+                "propensities": [0.975, 0.025], "chosen": 0, "policy_version": "builtin-1"},
+            "outcomes": [{"attempt": 0, "outcome": "lost", "route": "claude"},
+                {"attempt": 1, "outcome": "succeeded", "route": "claude"}]});
+        let mut rows = Rows(vec![
+            fields(
+                1,
+                "run",
+                "r1",
+                serde_json::json!({"project": "demo", "idea": "x", "status": "completed",
+                    "updated_at": 1_700_000_000}),
+                None,
+            ),
+            fields(
+                2,
+                "step",
+                "s1",
+                serde_json::json!({"run_id": "r1", "stage": "implement", "status": "succeeded",
+                    "role_route": route}),
+                None,
+            ),
+        ]);
+        let now = 1_800_000_000_000_000;
+        o.pass(&mut rows, now).unwrap();
+        let fact = |o: &Observer| -> Value {
+            serde_json::from_str(&o.store().meta("loop:routing_replay:project:demo").unwrap()).unwrap()
+        };
+        let first = fact(&o);
+        assert_eq!(first["at_us"], now);
+        assert_eq!(first["decisions"], 1);
+        assert_eq!(first["builtin"]["n"], 1);
+        assert_eq!(
+            first["builtin"]["verdict"], "inconclusive",
+            "one decision is far below the ESS floor"
+        );
+        assert_eq!(
+            first["builtin"]["logged_value"], 1.0,
+            "the lost attempt is left out, not a zero"
+        );
+        // Within the hour the replay is not repeated, also by a fresh observer after a restart.
+        o.pass(&mut rows, now + 60_000_000).unwrap();
+        assert_eq!(fact(&o)["at_us"], now);
+        let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let mut o = Observer::new(store, Custody::SharedUser);
+        o.pass(&mut rows, now + 120_000_000).unwrap();
+        assert_eq!(fact(&o)["at_us"], now);
+        assert_eq!(fact(&o)["decisions"], 1, "the log survived the restart");
+        o.pass(&mut rows, now + OBSERVE_ALL_US + 120_000_000).unwrap();
+        assert_eq!(fact(&o)["at_us"], now + OBSERVE_ALL_US + 120_000_000);
+        assert!(o.store().facts("loop:kits:").is_empty(), "no kit command, no canary");
     }
 
     #[test]
