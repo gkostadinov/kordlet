@@ -402,7 +402,9 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     host.secrets = secrets.clone();
     host.runtime_preflight = cfg.runtime_preflight.clone();
     let upload_client = client.clone();
-    host.upload_evidence = Arc::new(move |body| upload_client.artifact(body).map_err(|e| e.message));
+    host.upload_evidence = Arc::new(move |body| {
+        retry_transient(EVIDENCE_PATIENCE, || upload_client.artifact(body)).map_err(|e| e.message)
+    });
     let mut workspace = kordlet_targets::worktree::checkout::WorkspaceConfig::new(&cfg.id, &state, &worktrees);
     workspace.job_retention_hours = cfg.retention_hours("job_worktree_retention_hours").map_err(|e| e.0)?;
     workspace.owner_retention_hours = cfg.retention_hours("app_worktree_retention_hours").map_err(|e| e.0)?;
@@ -1174,5 +1176,81 @@ mod live {
             self.managed.save();
             let _ = self.client.register(&self.advertise());
         }
+    }
+}
+
+/// How long an evidence upload keeps trying while the controller is out of reach (a restart, a flip, a handback):
+/// the job's lease is renewed meanwhile, so the finished work is not redone for a short gap.
+const EVIDENCE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Calls `f` again with growing pauses (0.5 s up to 5 s) while it fails with a transient error (no connection, a
+/// timeout, a 5xx), for at most `patience`; a refusal (4xx) is answered at once.
+fn retry_transient<T>(
+    patience: std::time::Duration,
+    mut f: impl FnMut() -> Result<T, kordlet_worker::v1_client::ControllerError>,
+) -> Result<T, kordlet_worker::v1_client::ControllerError> {
+    retry_transient_with(patience, &mut f, &mut |d| std::thread::sleep(d))
+}
+
+fn retry_transient_with<T>(
+    patience: std::time::Duration,
+    f: &mut dyn FnMut() -> Result<T, kordlet_worker::v1_client::ControllerError>,
+    sleep: &mut dyn FnMut(std::time::Duration),
+) -> Result<T, kordlet_worker::v1_client::ControllerError> {
+    let mut waited = std::time::Duration::ZERO;
+    let mut pause = std::time::Duration::from_millis(500);
+    loop {
+        match f() {
+            Err(e) if e.transient && waited + pause <= patience => {
+                sleep(pause);
+                waited += pause;
+                pause = (pause * 2).min(std::time::Duration::from_secs(5));
+            }
+            other => return other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod evidence_retry_tests {
+    use super::*;
+    use kordlet_worker::v1_client::ControllerError;
+
+    #[test]
+    fn a_transient_failure_is_retried_within_its_patience_and_a_refusal_is_not() {
+        let mut slept = Vec::new();
+        let mut calls = 0;
+        let ok = retry_transient_with(
+            EVIDENCE_PATIENCE,
+            &mut || {
+                calls += 1;
+                if calls < 4 {
+                    Err(ControllerError::transport())
+                } else {
+                    Ok(calls)
+                }
+            },
+            &mut |d| slept.push(d),
+        );
+        assert_eq!(ok.unwrap(), 4);
+        assert_eq!(slept.len(), 3);
+        let mut calls = 0;
+        let refused: Result<(), _> = retry_transient_with(
+            EVIDENCE_PATIENCE,
+            &mut || {
+                calls += 1;
+                Err(ControllerError::rejected(409, "conflict"))
+            },
+            &mut |_| {},
+        );
+        assert!(refused.is_err());
+        assert_eq!(calls, 1, "a refusal is not retried");
+        let mut total = std::time::Duration::ZERO;
+        let gone: Result<(), _> =
+            retry_transient_with(EVIDENCE_PATIENCE, &mut || Err(ControllerError::transport()), &mut |d| {
+                total += d
+            });
+        assert!(gone.is_err());
+        assert!(total <= EVIDENCE_PATIENCE, "it gives up within its patience: {total:?}");
     }
 }
