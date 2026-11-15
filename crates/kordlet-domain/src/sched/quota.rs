@@ -286,25 +286,35 @@ fn project_weight(config: &Config, project: &str) -> f64 {
 #[derive(Debug, Clone, Default)]
 struct Held(Vec<Reserved>);
 
-/// The admission of one step on one worker: the account it would run on (`None` when no account covers it), or the
-/// earliest known reset and the reasons.
 /// Why a node may not run `harness` now by its route attestations (P5-01, `ARCHITECTURE.md` 5.3), or `None`. It is
 /// read here, in the `QuotaDispatch` admission, because a route is (node, account, provider, model, effort) and its
 /// eligibility belongs with account-aware dispatch: with the flag off nothing is read and dispatch is v1's.
 ///
-/// A node that attests routes (its beats carry `routes`, journaled as `node.route_attested` on the node) may run a
-/// harness only through a route of that provider whose last attestation passed and is fresh (twice the six hours a
-/// worker attests again in, so one missed refresh is no outage). A node that never attested anything (a v1 worker, or
-/// a Rust worker without link v2) keeps v1's eligibility.
+/// Only a node that is attesting now is held to its routes: its last link beat, within
+/// [`crate::command::link::ATTESTING_FRESH_S`], carried `routes` (`command::link::ROUTES_ATTESTING`). Such a node
+/// may run a harness only through a route of that provider whose last attestation passed and is fresh (twice the six
+/// hours a worker attests again in, so one missed refresh is no outage). A node that never attested, stopped
+/// attesting, or no longer beats over link v2 keeps v1's eligibility: it is never shut out by an old record.
 pub fn route_refusal(view: &dyn View, worker_id: &str, harness: &str, now: TsUs) -> Option<String> {
     if harness.is_empty() {
+        return None;
+    }
+    let now_s = now.0.div_euclid(TsUs::SECOND);
+    let attesting = view
+        .volatile(
+            crate::command::link::LINK,
+            worker_id,
+            crate::command::link::ROUTES_ATTESTING,
+        )
+        .and_then(|v| v.get("at").and_then(Value::as_i64))
+        .is_some_and(|at| now.0 - at <= crate::command::link::ATTESTING_FRESH_S * TsUs::SECOND);
+    if !attesting {
         return None;
     }
     let node = view
         .node(worker_id)
         .map(|n| crate::entities::run::V1Entity::to_v1(&n))?;
     let routes = node.get("routes")?.as_object().filter(|r| !r.is_empty())?;
-    let now_s = now.0.div_euclid(TsUs::SECOND);
     let fresh = 2 * crate::command::link::ATTESTATION_FRESH_S;
     let mine: Vec<&Value> = routes
         .iter()
@@ -337,6 +347,8 @@ pub fn route_refusal(view: &dyn View, worker_id: &str, harness: &str, now: TsUs)
     })
 }
 
+/// The admission of one step on one worker: the account it would run on (`None` when no account covers it), or the
+/// earliest known reset and the reasons.
 fn decide(
     view: &dyn View,
     config: &Config,

@@ -109,19 +109,28 @@ pub fn attest(route: &Route, probe: &RouteProbe, required_tools: &[String], now_
             reasons.push(format!("tool `{tool}` is missing"));
         }
     }
+    // Kordlet's OS-profile canary says what a session under that profile can do. A route on the provider tool's own
+    // sandbox (an imported enrollment) runs under that tool's sandbox instead, so the canary does not apply to it.
     let c = probe.canary;
-    if !c.can_write_worktree {
-        reasons.push("the sandbox cannot write the worktree".into());
+    if probe.layer != SandboxLayer::ProviderTool {
+        if !c.can_write_worktree {
+            reasons.push("the sandbox cannot write the worktree".into());
+        }
+        if !c.can_run_toolchain {
+            reasons.push("the sandbox cannot run the toolchain".into());
+        }
+        if c.can_read_secret_store {
+            reasons.push("the sandbox can read the secret store".into());
+        }
     }
-    if !c.can_run_toolchain {
-        reasons.push("the sandbox cannot run the toolchain".into());
-    }
-    if c.can_read_secret_store {
-        reasons.push("the sandbox can read the secret store".into());
-    }
+    // The reason travels to the controller and the owner's views: it names the mode, never the file's path.
     if let Some((path, mode)) = &probe.key_file_mode
-        && let Err(why) = key_file_ok(path, *mode)
+        && key_file_ok(path, *mode).is_err()
     {
+        let why = format!(
+            "the key file is readable by others (mode {:04o}); make it 0600",
+            mode & 0o7777
+        );
         reasons.push(why);
     }
     RouteAttestation {
@@ -231,7 +240,26 @@ mod tests {
         assert!(why.contains("0644"), "{why}");
         let mut probe = passing();
         probe.key_file_mode = Some(("keys/model.key".into(), 0o100640));
-        assert!(!attest(&route(), &probe, &[], 0).eligible);
+        let a = attest(&route(), &probe, &[], 0);
+        assert!(!a.eligible);
+        assert!(
+            a.reasons.iter().all(|r| !r.contains("keys/model.key")) && a.reasons[0].contains("0640"),
+            "the reason names the mode, never the path: {:?}",
+            a.reasons
+        );
+    }
+
+    #[test]
+    fn a_route_on_the_provider_tools_sandbox_is_not_judged_by_kordlets_os_canary() {
+        let mut probe = passing();
+        probe.canary = Canary::default();
+        assert!(
+            !attest(&route(), &probe, &[], 0).eligible,
+            "Kordlet's layer needs its canary"
+        );
+        probe.layer = SandboxLayer::ProviderTool;
+        let a = attest(&route(), &probe, &[], 0);
+        assert!(a.eligible, "{:?}", a.reasons);
     }
 
     #[test]

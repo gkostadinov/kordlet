@@ -5,4 +5,4 @@ package = "P6-04"
 kordlet-memory = 4
 kordlet-targets = 1
 kordlet-domain = 1
-kordlet-worker = 1
+kordlet-worker = 2

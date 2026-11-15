@@ -343,6 +343,8 @@ pub trait EpisodeSink: Send + Sync + 'static {
     fn watermark(&self, head: i64) -> Result<i64, String>;
     /// Writes one batch (`write_batch`).
     fn write(&self, batch: &[kordlet_types::Envelope]) -> Result<usize, String>;
+    /// Moves the watermark to `seq` (past a batch given up on, or back to the head when it is ahead of it).
+    fn set_watermark(&self, seq: i64) -> Result<i64, String>;
 }
 
 /// The controller's sink: `memory.db` on its own connection and the live state.
@@ -372,73 +374,144 @@ impl EpisodeSink for LiveSink {
     fn write(&self, batch: &[kordlet_types::Envelope]) -> Result<usize, String> {
         write_batch(&self.memory(), &*self.live, batch)
     }
+
+    fn set_watermark(&self, seq: i64) -> Result<i64, String> {
+        kordlet_memory::episodes::set_watermark(self.memory().conn(), seq)
+    }
+}
+
+/// How many times in a row the same batch may fail before the writer moves past it.
+pub const MAX_BATCH_FAILURES: u32 = 5;
+
+/// What the writer reports when it gave up on a batch: the journal's `memory.episodes_skipped` event.
+pub fn skipped_event(from: i64, to: i64, reason: &str) -> kordlet_types::NewEvent {
+    kordlet_types::NewEvent {
+        stream: kordlet_types::events::memory::EPISODES_STREAM.to_string(),
+        event: kordlet_types::Event::Memory(kordlet_types::events::memory::MemoryEvent::EpisodesSkipped(
+            kordlet_types::events::memory::EpisodesSkipped {
+                from,
+                to,
+                reason: reason.chars().take(500).collect(),
+            },
+        )),
+        actor: "system".into(),
+        cause: None,
+        corr: None,
+    }
+}
+
+/// One batch's outcome in the writer's loop.
+enum Wrote {
+    Done,
+    Failed(String),
 }
 
 /// The episode writer (P6-01) and the atlas's (P6-04). It follows the journal from the watermark stored in
 /// `memory.db` (set to the journal's head on first enable), so a restart resumes where it stopped and nothing written
-/// meanwhile is missed. It writes in batches; a batch that fails, or whose blocking task panics, and a subscription
-/// that lagged or ended, all end the pass: the next one subscribes again from the stored watermark, so a failed batch
-/// is read again and never skipped. `subscribe` answers `None` to stop (tests); the controller's never does.
+/// meanwhile is missed. It writes in batches of [`EPISODE_BATCH`], or what came within [`EPISODE_LINGER`]. A batch
+/// that fails, or whose blocking task panics, and a subscription that lagged or ended, all end the pass: the next one
+/// subscribes again from the stored watermark, so a failed batch is read again. When the same batch has failed
+/// [`MAX_BATCH_FAILURES`] times in a row, the writer moves the watermark past it, reports it once through `skipped`
+/// (the controller journals `memory.episodes_skipped` and logs an error) and carries on. A watermark ahead of the
+/// journal's head is set back to the head, with a warning. `subscribe` answers `None` to stop (tests); the
+/// controller's never does.
 pub async fn follow<S, F>(
     sink: Arc<dyn EpisodeSink>,
     head: impl Fn() -> i64,
     mut subscribe: F,
+    skipped: impl Fn(i64, i64, &str),
     pause: std::time::Duration,
 ) where
     S: futures_util::Stream<Item = StreamItem> + Unpin,
     F: FnMut(i64) -> Option<S>,
 {
     use futures_util::StreamExt;
-    let write = |batch: Vec<kordlet_types::Envelope>| {
-        let sink = sink.clone();
+    let write = |batch: &[kordlet_types::Envelope]| {
+        let (sink, batch) = (sink.clone(), batch.to_vec());
         async move {
             if batch.is_empty() {
-                return true;
+                return Wrote::Done;
             }
             match tokio::task::spawn_blocking(move || sink.write(&batch)).await {
-                Ok(Ok(_)) => true,
-                Ok(Err(e)) => {
-                    tracing::warn!(target: "kordlet::memory", error = %e, "an episode batch failed; it is read again");
-                    false
-                }
-                Err(_) => {
-                    tracing::warn!(target: "kordlet::memory", "an episode batch's task failed; it is read again");
-                    false
-                }
+                Ok(Ok(_)) => Wrote::Done,
+                Ok(Err(e)) => Wrote::Failed(e),
+                Err(_) => Wrote::Failed("the batch's task failed".into()),
             }
         }
     };
+    // The first sequence of the batch that failed last, and how many times in a row it did.
+    let mut failing: Option<(i64, u32)> = None;
     loop {
+        let head_now = head();
         let start = {
-            let (sink, head) = (sink.clone(), head());
-            tokio::task::spawn_blocking(move || sink.watermark(head)).await
+            let sink = sink.clone();
+            tokio::task::spawn_blocking(move || sink.watermark(head_now)).await
         };
-        let Ok(Ok(from)) = start else {
+        let Ok(Ok(mut from)) = start else {
             tokio::time::sleep(pause).await;
             continue;
         };
+        if from > head_now {
+            tracing::warn!(target: "kordlet::memory", watermark = from, head = head_now,
+                "the episode watermark is ahead of the journal; it is set back to the head");
+            let sink = sink.clone();
+            match tokio::task::spawn_blocking(move || sink.set_watermark(head_now)).await {
+                Ok(Ok(at)) => from = at,
+                _ => {
+                    tokio::time::sleep(pause).await;
+                    continue;
+                }
+            }
+        }
         let Some(mut stream) = subscribe(from) else {
             return;
         };
         let mut batch: Vec<kordlet_types::Envelope> = Vec::new();
         loop {
-            match tokio::time::timeout(EPISODE_LINGER, stream.next()).await {
+            let (flush, last) = match tokio::time::timeout(EPISODE_LINGER, stream.next()).await {
                 Ok(Some(StreamItem::Event(e))) => {
                     batch.push((*e).clone());
-                    if batch.len() >= EPISODE_BATCH && !write(std::mem::take(&mut batch)).await {
-                        break;
-                    }
+                    (batch.len() >= EPISODE_BATCH, false)
                 }
-                Err(_) => {
-                    if !write(std::mem::take(&mut batch)).await {
-                        break;
-                    }
-                }
+                Err(_) => (true, false),
                 // Lagged (`Resync`) or ended: write what came, then subscribe again from the stored watermark.
-                Ok(_) => {
-                    write(std::mem::take(&mut batch)).await;
+                Ok(_) => (true, true),
+            };
+            if !flush {
+                continue;
+            }
+            let wrote = write(&batch).await;
+            let (first, end) = (batch.first().map(|e| e.seq), batch.last().map(|e| e.seq));
+            batch.clear();
+            match (wrote, first, end) {
+                (Wrote::Done, ..) => {
+                    if first.is_some() {
+                        failing = None;
+                    }
+                    if last {
+                        break;
+                    }
+                }
+                (Wrote::Failed(why), Some(first), Some(end)) => {
+                    let count = match failing {
+                        Some((f, n)) if f == first => n + 1,
+                        _ => 1,
+                    };
+                    failing = Some((first, count));
+                    if count >= MAX_BATCH_FAILURES {
+                        let sink = sink.clone();
+                        if let Ok(Ok(_)) = tokio::task::spawn_blocking(move || sink.set_watermark(end)).await {
+                            tracing::error!(target: "kordlet::memory", from = first, to = end, error = %why,
+                                "an episode batch failed {MAX_BATCH_FAILURES} times; its episodes are skipped");
+                            skipped(first, end, &why);
+                            failing = None;
+                        }
+                    } else {
+                        tracing::warn!(target: "kordlet::memory", error = %why, "an episode batch failed; it is read again");
+                    }
                     break;
                 }
+                (Wrote::Failed(_), ..) => break,
             }
         }
         tokio::time::sleep(pause).await;
@@ -462,10 +535,26 @@ async fn write_episodes(handle: crate::Handle, path: std::path::PathBuf) {
         let handle = handle.clone();
         move || handle.live().last_seq()
     };
+    let journal = handle.clone();
+    let skipped = move |from: i64, to: i64, reason: &str| {
+        let sub = kordlet_domain::Submission::new(
+            kordlet_domain::Command::System(kordlet_domain::command::system::Cmd::Record {
+                events: vec![skipped_event(from, to, reason)],
+            }),
+            kordlet_domain::Actor::new("system"),
+        );
+        let submit = journal.submit(sub);
+        tokio::spawn(async move {
+            if let Err(e) = submit.await {
+                tracing::error!(target: "kordlet::memory", error = ?e, "the skipped episode batch could not be journaled");
+            }
+        });
+    };
     follow(
         sink,
         head,
         |from| Some(handle.subscribe(from)),
+        skipped,
         std::time::Duration::from_secs(1),
     )
     .await;
@@ -845,6 +934,9 @@ mod tests {
             }
             self.inner.write(batch)
         }
+        fn set_watermark(&self, seq: i64) -> Result<i64, String> {
+            self.inner.set_watermark(seq)
+        }
     }
 
     fn journal(n: i64) -> Vec<kordlet_types::Envelope> {
@@ -875,30 +967,77 @@ mod tests {
             .unwrap()
     }
 
-    type Items = futures_util::stream::Iter<std::vec::IntoIter<StreamItem>>;
+    /// How a pass's subscription ends after its events.
+    #[derive(Clone, Copy)]
+    enum End {
+        /// The stream ends at once.
+        Ends,
+        /// The bus says the subscriber lagged.
+        Lags,
+        /// Nothing comes for longer than the writer lingers, then the stream lags.
+        Lingers,
+    }
+
+    type Items = std::pin::Pin<Box<dyn futures_util::Stream<Item = StreamItem> + Send>>;
 
     /// Runs the writer over `passes`: each subscription answers the journal after its `from`, cut at the pass's end,
-    /// then `Resync` when the pass lags; `None` once the passes are used. Answers the `from`s it was asked.
-    async fn run(sink: Arc<Flaky>, head: i64, passes: Vec<(i64, bool)>, all: Vec<kordlet_types::Envelope>) -> Vec<i64> {
+    /// then ends as the pass says; `None` once the passes are used. Answers the `from`s it was asked and the batches
+    /// reported skipped.
+    async fn run(
+        sink: Arc<Flaky>,
+        head: i64,
+        passes: Vec<(i64, End)>,
+        all: Vec<kordlet_types::Envelope>,
+    ) -> (Vec<i64>, Vec<(i64, i64)>) {
+        use futures_util::StreamExt;
         let asked = Arc::new(Mutex::new(Vec::new()));
         let seen = asked.clone();
         let mut passes = passes.into_iter();
+        // The journal's head: `head` when the writer first looks (its first enable), the last event after that.
+        let last = all.last().map_or(0, |e| e.seq).max(head);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
         let subscribe = move |from: i64| -> Option<Items> {
             seen.lock().unwrap().push(from);
-            let (upto, lagged) = passes.next()?;
-            let mut items: Vec<StreamItem> = all
+            let (upto, end) = passes.next()?;
+            let items: Vec<StreamItem> = all
                 .iter()
                 .filter(|e| e.seq > from && e.seq <= upto)
                 .map(|e| StreamItem::Event(Arc::new(e.clone())))
                 .collect();
-            if lagged {
-                items.push(StreamItem::Resync { last_seq: upto });
-            }
-            Some(futures_util::stream::iter(items))
+            let head = futures_util::stream::iter(items);
+            Some(match end {
+                End::Ends => head.boxed(),
+                End::Lags => head
+                    .chain(futures_util::stream::iter([StreamItem::Resync { last_seq: upto }]))
+                    .boxed(),
+                End::Lingers => head
+                    .chain(futures_util::stream::once(async move {
+                        tokio::time::sleep(EPISODE_LINGER * 3).await;
+                        StreamItem::Resync { last_seq: upto }
+                    }))
+                    .boxed(),
+            })
         };
+        let skipped = Arc::new(Mutex::new(Vec::new()));
+        let noted = skipped.clone();
         let sink: Arc<dyn EpisodeSink> = sink;
-        follow(sink, move || head, subscribe, std::time::Duration::from_millis(1)).await;
-        asked.lock().unwrap().clone()
+        follow(
+            sink,
+            move || {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    head
+                } else {
+                    last
+                }
+            },
+            subscribe,
+            move |from, to, _: &str| noted.lock().unwrap().push((from, to)),
+            std::time::Duration::from_millis(1),
+        )
+        .await;
+        let asked = asked.lock().unwrap().clone();
+        let skipped = skipped.lock().unwrap().clone();
+        (asked, skipped)
     }
 
     #[tokio::test]
@@ -906,8 +1045,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let all = journal(6);
         // The first write fails: the pass ends, the next subscribes again from the stored watermark (0), not after it.
-        let asked = run(sink(dir.path(), 6, 1), 0, vec![(3, false), (6, false), (6, false)], all).await;
+        let passes = vec![(3, End::Ends), (6, End::Ends), (6, End::Ends)];
+        let (asked, skipped) = run(sink(dir.path(), 6, 1), 0, passes, all).await;
         assert_eq!(asked, [0, 0, 6, 6]);
+        assert!(skipped.is_empty());
         assert_eq!(episodes(dir.path()), ["E-1", "E-2", "E-3", "E-4", "E-5", "E-6"]);
     }
 
@@ -916,8 +1057,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let all = journal(8);
         // First enable with the journal at 2: the history before is not backfilled.
-        let asked = run(sink(dir.path(), 8, 0), 2, vec![(5, true), (8, false)], all).await;
+        let (asked, _) = run(sink(dir.path(), 8, 0), 2, vec![(5, End::Lags), (8, End::Ends)], all).await;
         assert_eq!(asked, [2, 5, 8]);
         assert_eq!(episodes(dir.path()), ["E-3", "E-4", "E-5", "E-6", "E-7", "E-8"]);
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_keeps_failing_is_skipped_once_reported_and_the_writer_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let all = journal(6);
+        let mut passes = vec![(3, End::Ends); MAX_BATCH_FAILURES as usize];
+        passes.extend([(6, End::Ends), (6, End::Ends)]);
+        let (asked, skipped) = run(sink(dir.path(), 6, MAX_BATCH_FAILURES as usize), 0, passes, all).await;
+        assert_eq!(asked, [0, 0, 0, 0, 0, 3, 6, 6]);
+        assert_eq!(skipped, [(1, 3)], "reported once, with the batch's sequences");
+        assert_eq!(episodes(dir.path()), ["E-4", "E-5", "E-6"]);
+        let e = skipped_event(1, 3, "disk full");
+        assert_eq!(e.event.kind_name(), "memory.episodes_skipped");
+    }
+
+    #[tokio::test]
+    async fn a_watermark_ahead_of_the_journal_is_set_back_to_the_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = sink(dir.path(), 4, 0);
+        s.set_watermark(9).unwrap();
+        let (asked, _) = run(s, 2, vec![(4, End::Ends)], journal(4)).await;
+        assert_eq!(asked, [2, 4], "subscribed from the head, not from 9");
+        assert_eq!(episodes(dir.path()), ["E-3", "E-4"]);
+    }
+
+    #[tokio::test]
+    async fn a_full_batch_is_written_at_once_and_a_quiet_stream_after_the_linger() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = EPISODE_BATCH as i64 + 4;
+        let (asked, _) = run(sink(dir.path(), n, 0), 0, vec![(n, End::Lingers)], journal(n)).await;
+        assert_eq!(asked, [0, n]);
+        assert_eq!(episodes(dir.path()).len(), n as usize);
     }
 }

@@ -522,6 +522,10 @@ pub fn run_test_stage(input: &StageInput<'_>, scope: &DependencyScope<'_>) -> Jo
         data(&mut result).insert("dependencies".into(), receipt);
         python = py;
     }
+    // The repo atlas (`MemoryBriefs`): the checkout's HEAD before the tests can move it.
+    let head_before = (input.job.get(ATLAS_KEY) == Some(&Value::Bool(true)))
+        .then(|| hardened_head(input.cwd))
+        .flatten();
     match run_commands(input, &expected, python.as_deref(), &[], &mut result) {
         Ok(true) => {}
         Ok(false) => return result,
@@ -540,7 +544,7 @@ pub fn run_test_stage(input: &StageInput<'_>, scope: &DependencyScope<'_>) -> Jo
         );
     } else {
         result.summary = format!("All {} enrolled test commands passed.", expected.len());
-        if let Some(seen) = atlas_of(input) {
+        if let Some(seen) = atlas_of(input, head_before.as_deref()) {
             data(&mut result).insert(ATLAS_KEY.into(), seen);
         }
     }
@@ -550,24 +554,187 @@ pub fn run_test_stage(input: &StageInput<'_>, scope: &DependencyScope<'_>) -> Jo
 /// The claim key that asks a test step for the repository structure at its tested head (`MemoryBriefs`, the repo
 /// atlas; `kordlet_domain::claim::ATLAS_KEY` holds the same literal), and the result key that carries it.
 pub const ATLAS_KEY: &str = "atlas";
-/// The most bytes the structure may take as JSON in a result; a larger one is left out.
-pub const MAX_ATLAS_BYTES: usize = 256 * 1024;
+/// The most characters the structure may take in a result, counted as the controller counts a result (Python's
+/// `json.dumps`: `", "` and `": "` separators, non-ASCII escaped). The controller refuses a result above 100,000
+/// (`kordlet_domain::complete::MAX_RESULT_CHARS`), so the structure keeps well within it and the listings are cut
+/// to fit, each cut one marked `truncated`.
+pub const MAX_ATLAS_CHARS: usize = 32_000;
+/// The most subtrees, and names per subtree, a listing starts from (`kordlet_memory::atlas::MAX_SUBTREES` and
+/// `MAX_ENTRIES`).
+const ATLAS_SUBTREES: usize = 200;
+const ATLAS_ENTRIES: usize = 50;
+/// The longest any one Git read of the structure may take.
+const ATLAS_GIT_DEADLINE: Duration = Duration::from_secs(30);
 
-/// The repository structure at the tested head for the repo atlas (P6-04): only when the claim asked for it
-/// ([`ATLAS_KEY`], sent only with `MemoryBriefs`), read from Git by this trusted stage (`Git::atlas`), never by an
-/// agent, and left out when Git cannot list it or it is larger than [`MAX_ATLAS_BYTES`]. It never fails the stage.
-fn atlas_of(input: &StageInput<'_>) -> Option<Value> {
+/// The length of `value` as Python's `json.dumps(value)` writes it (ASCII only: every non-ASCII character escaped,
+/// one astral character as two escapes).
+pub fn py_dumps_len(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(n) => n.to_string().len(),
+        Value::String(s) => {
+            2 + s
+                .chars()
+                .map(|c| match c {
+                    '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+                    c if (c as u32) < 0x20 => 6,
+                    c if c.is_ascii() => 1,
+                    c if (c as u32) > 0xFFFF => 12,
+                    _ => 6,
+                })
+                .sum::<usize>()
+        }
+        Value::Array(items) => 2 + items.iter().map(py_dumps_len).sum::<usize>() + 2 * items.len().saturating_sub(1),
+        Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, v)| py_dumps_len(&Value::String(k.clone())) + 2 + py_dumps_len(v))
+                .sum::<usize>()
+                + 2 * map.len().saturating_sub(1)
+        }
+    }
+}
+
+/// One read of the structure through Git, hardened as the replay patch's Git is (`crate::replay_session::git_argv`):
+/// a constructed environment (`env -i` with only `PATH` and `HOME`), no system or global configuration, no hooks,
+/// no file-system monitor, no global attributes, and replace objects off (`--no-replace-objects` and
+/// `GIT_NO_REPLACE_OBJECTS=1`), so `git replace` in the checkout cannot change what is read.
+fn atlas_git(cwd: &Path, args: &[&str]) -> Option<String> {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut argv = crate::replay_session::git_argv(cwd, &path, &[]);
+    // After `env -i`: the variable that turns replace objects off whatever the configuration says.
+    argv.insert(2, "GIT_NO_REPLACE_OBJECTS=1".into());
+    argv.push("--no-replace-objects".into());
+    argv.extend(args.iter().map(|a| (*a).to_string()));
+    let command = kordlet_proc::run::BoundedCommand::new(argv, cwd, ATLAS_GIT_DEADLINE);
+    let mut sink = kordlet_proc::run::CollectSink::default();
+    let run = kordlet_proc::run::Runner::run(
+        &kordlet_proc::run::SystemRunner,
+        &command,
+        &mut sink,
+        &kordlet_proc::CancelToken::new(),
+    );
+    match run {
+        Ok(r) if r.exit_code == Some(0) && !r.timed_out => String::from_utf8(sink.stdout).ok(),
+        _ => None,
+    }
+}
+
+/// The commit this test step was claimed for: the head of the last bundle its workspace applies, else its base.
+fn claimed_head(job: &Value) -> Option<String> {
+    let ws = job.get("workspace")?;
+    let from_bundle = ws
+        .get("bundles")
+        .and_then(Value::as_array)
+        .and_then(|b| b.last())
+        .and_then(|b| b.get("head"))
+        .and_then(Value::as_str);
+    let head = from_bundle.or_else(|| ws.get("base_commit").and_then(Value::as_str))?;
+    sha40(head).then(|| head.to_string())
+}
+
+/// The checkout's HEAD, read through the hardened Git.
+fn hardened_head(cwd: &Path) -> Option<String> {
+    let out = atlas_git(cwd, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let head = out.trim().to_string();
+    sha40(&head).then_some(head)
+}
+
+/// The structure at `commit`: the root and each top-level directory with its tree hash and the names in it (a
+/// directory's with a trailing `/`), up to [`ATLAS_SUBTREES`] subtrees and [`ATLAS_ENTRIES`] names each; then cut
+/// until it fits [`MAX_ATLAS_CHARS`]: fewer names per listing first, then fewer subtrees, each cut marked
+/// `truncated`. `None` when Git cannot read it.
+pub fn atlas_at(cwd: &Path, commit: &str) -> Option<Value> {
+    if !sha40(commit) {
+        return None;
+    }
+    let tree = atlas_git(cwd, &["rev-parse", "--verify", &format!("{commit}^{{tree}}")])?
+        .trim()
+        .to_string();
+    if !sha40(&tree) {
+        return None;
+    }
+    let listing = |treeish: &str| -> Option<Vec<(bool, String, String)>> {
+        let out = atlas_git(cwd, &["ls-tree", "-z", treeish])?;
+        Some(
+            out.split('\0')
+                .filter_map(|line| {
+                    let (meta, name) = line.split_once('\t')?;
+                    let mut parts = meta.split_whitespace();
+                    let (_, kind, sha) = (parts.next()?, parts.next()?, parts.next()?);
+                    Some((kind == "tree", sha.to_string(), name.to_string()))
+                })
+                .collect(),
+        )
+    };
+    let top = listing(&tree)?;
+    let mut listed: Vec<(String, String, Vec<String>)> = vec![(".".into(), tree.clone(), names(&top))];
+    let dirs: Vec<&(bool, String, String)> = top.iter().filter(|(dir, ..)| *dir).collect();
+    for (_, sha, name) in dirs.iter().take(ATLAS_SUBTREES - 1) {
+        listed.push((name.clone(), sha.clone(), names(&listing(sha)?)));
+    }
+    let more_dirs = dirs.len() > ATLAS_SUBTREES - 1;
+    let build = |limit: usize, keep: usize| {
+        let subtrees: Vec<Value> = listed
+            .iter()
+            .take(keep)
+            .map(|(path, sha, entries)| {
+                let mut s =
+                    json!({"path": path, "tree": sha, "entries": entries.iter().take(limit).collect::<Vec<_>>()});
+                if entries.len() > limit {
+                    s["truncated"] = Value::Bool(true);
+                }
+                s
+            })
+            .collect();
+        let mut seen = json!({"head": commit, "subtrees": subtrees});
+        if more_dirs || keep < listed.len() {
+            seen["truncated"] = Value::Bool(true);
+        }
+        seen
+    };
+    for limit in [ATLAS_ENTRIES, 25, 12, 6, 3, 1, 0] {
+        let seen = build(limit, listed.len());
+        if py_dumps_len(&seen) <= MAX_ATLAS_CHARS {
+            return Some(seen);
+        }
+    }
+    let mut keep = listed.len();
+    while keep > 0 {
+        keep = keep.saturating_sub((keep / 4).max(1));
+        let seen = build(0, keep);
+        if py_dumps_len(&seen) <= MAX_ATLAS_CHARS {
+            return Some(seen);
+        }
+    }
+    None
+}
+
+/// The names of one listing (a directory's with a trailing `/`), up to [`ATLAS_ENTRIES`]; one more is kept when there
+/// are more, so the cut can mark the listing `truncated`.
+fn names(entries: &[(bool, String, String)]) -> Vec<String> {
+    entries
+        .iter()
+        .take(ATLAS_ENTRIES + 1)
+        .map(|(dir, _, name)| if *dir { format!("{name}/") } else { name.clone() })
+        .collect()
+}
+
+/// The repository structure for the repo atlas (P6-04), read at the commit this step was claimed for: only when the
+/// claim asked for it ([`ATLAS_KEY`], sent only with `MemoryBriefs`), only when the checkout's HEAD was that commit
+/// before the tests ran (`head_before`) and still is after them, read by this trusted stage through the hardened Git
+/// ([`atlas_at`]), never by an agent. It never fails the stage: anything off leaves it out.
+fn atlas_of(input: &StageInput<'_>, head_before: Option<&str>) -> Option<Value> {
     if input.job.get(ATLAS_KEY) != Some(&Value::Bool(true)) {
         return None;
     }
-    let head = input
-        .git
-        .git(input.cwd, &["rev-parse", "HEAD"])
-        .ok()?
-        .text()
-        .to_string();
-    let seen = input.git.atlas(input.cwd, &head).ok()?;
-    (serde_json::to_vec(&seen).ok()?.len() <= MAX_ATLAS_BYTES).then_some(seen)
+    let claimed = claimed_head(input.job)?;
+    if head_before != Some(claimed.as_str()) || hardened_head(input.cwd).as_deref() != Some(claimed.as_str()) {
+        return None;
+    }
+    atlas_at(input.cwd, &claimed)
 }
 
 /// Reads the forge with the worker's own read credential (filled by the forge adapter).
@@ -810,20 +977,21 @@ mod tests {
             act: Box::new(|_, _| exit(0)),
         };
         let commands = json!([["cargo", "test"]]);
+        let head = git_out(&root, &["rev-parse", "HEAD"]);
         let mut asked = job(commands.clone());
         asked[ATLAS_KEY] = json!(true);
+        asked["workspace"] = json!({"base_commit": head, "bundles": []});
         let (result, _) = check(dir.path(), &root, &local(commands.clone()), &asked, &exec);
         assert!(result.ok, "{result:?}");
         let seen = &result.extra["data"][ATLAS_KEY];
-        let head = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&root)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap();
-        assert_eq!(seen["head"], String::from_utf8_lossy(&head.stdout).trim());
+        assert_eq!(seen["head"], head.as_str(), "read at the claimed head");
         assert_eq!(seen["subtrees"][0]["path"], ".");
         assert_eq!(seen["subtrees"][0]["entries"], json!(["app.txt"]));
+        // A claim for another commit than the checkout's HEAD gets no structure.
+        let mut other = asked.clone();
+        other["workspace"]["base_commit"] = json!("a".repeat(40));
+        let (moved, _) = check(dir.path(), &root, &local(commands.clone()), &other, &exec);
+        assert!(moved.ok && moved.extra["data"].get(ATLAS_KEY).is_none());
         let (plain, _) = check(
             dir.path(),
             &root,
@@ -839,6 +1007,67 @@ mod tests {
         let (failed, _) = check(dir.path(), &root, &local(commands), &asked, &failing);
         assert!(!failed.ok);
         assert!(failed.extra["data"].get(ATLAS_KEY).is_none());
+    }
+
+    fn git_out(root: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit_all(root: &Path) {
+        git_out(root, &["add", "-A"]);
+        git_out(
+            root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "more",
+            ],
+        );
+    }
+
+    #[test]
+    fn the_atlas_fits_the_result_cap_cutting_listings_first_and_ignores_replace_objects() {
+        let (_dir, root) = repo();
+        let long = "n".repeat(190);
+        for d in 0..4 {
+            let sub = root.join(format!("d{d}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..60 {
+                std::fs::write(sub.join(format!("{long}{f:03}")), "x").unwrap();
+            }
+        }
+        commit_all(&root);
+        let head = git_out(&root, &["rev-parse", "HEAD"]);
+        let seen = atlas_at(&root, &head).unwrap();
+        assert!(py_dumps_len(&seen) <= MAX_ATLAS_CHARS, "{}", py_dumps_len(&seen));
+        let subtrees = seen["subtrees"].as_array().unwrap();
+        assert_eq!(subtrees.len(), 5, "listings are cut before subtrees are dropped");
+        assert_eq!(subtrees[1]["truncated"], true);
+        assert!(subtrees[1]["entries"].as_array().unwrap().len() < 50);
+        assert!(seen.get("truncated").is_none());
+        // `git replace` cannot change what is read: the root's real listing, not the replacement's.
+        let real = git_out(&root, &["rev-parse", "HEAD^{tree}"]);
+        std::fs::write(root.join("planted.txt"), "x").unwrap();
+        commit_all(&root);
+        let planted = git_out(&root, &["rev-parse", "HEAD^{tree}"]);
+        git_out(&root, &["replace", "-f", &real, &planted]);
+        let seen = atlas_at(&root, &head).unwrap();
+        let root_names = seen["subtrees"][0]["entries"].as_array().unwrap();
+        assert!(root_names.iter().all(|n| n != "planted.txt"), "{root_names:?}");
+        // Python writes it with the accent escaped as six characters: twenty in all.
+        assert_eq!(py_dumps_len(&json!({"a": [1, "\u{e9}"]})), 20);
     }
 
     #[test]

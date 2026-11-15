@@ -46,6 +46,10 @@ pub const TOKEN_DELTAS_KEY: &str = "token_deltas";
 /// the repo atlas; `kordlet_worker::execute::command_stage::ATLAS_KEY` holds the same literal, and the result carries
 /// it as `data.atlas`).
 pub const ATLAS_KEY: &str = "atlas";
+/// The key of the claim reply that asks a worker over link v2 to attest its routes in its beats (`QuotaDispatch`,
+/// P5-01; `kordlet_worker::run_loop::ATTEST_ROUTES_KEY` holds the same literal). A worker whose claim replies stop
+/// carrying it stops attesting, and is then dispatched as v1 dispatches.
+pub const ATTEST_ROUTES_KEY: &str = "attest_routes";
 /// The key of the claim reply that turns the stall watchdog on for the job's sessions (`StallWatchdog`;
 /// `kordlet_worker::execute::agent::STALL_WATCHDOG_KEY` holds the same literal).
 pub const STALL_WATCHDOG_KEY: &str = "stall_watchdog";
@@ -699,6 +703,11 @@ fn grant(
     claimed.remove(TOKEN_DELTAS_KEY);
     if work.ctx.flags.on(kordlet_types::Flag::TokenDeltas) {
         claimed.insert(TOKEN_DELTAS_KEY.into(), Value::Bool(true));
+    }
+    // `QuotaDispatch` (P5-01): the worker attests its routes in its beats. Only in the reply; off, the claim is v1's.
+    claimed.remove(ATTEST_ROUTES_KEY);
+    if work.ctx.flags.on(kordlet_types::Flag::QuotaDispatch) {
+        claimed.insert(ATTEST_ROUTES_KEY.into(), Value::Bool(true));
     }
     // `MemoryBriefs` (P6-04): a test step reports the repository structure at its tested head for the repo atlas. Only
     // in the reply; with the flag off there is none and the claim is v1's.
@@ -1379,6 +1388,23 @@ mod tests {
         assert!(off.get(ATLAS_KEY).is_none(), "{off}");
     }
 
+    // P5-01: with `QuotaDispatch` every claim reply asks the worker to attest its routes; off, the reply is v1's.
+    #[test]
+    fn a_claim_asks_for_route_attestation_only_with_quota_dispatch() {
+        assert_eq!(ATTEST_ROUTES_KEY, "attest_routes");
+        let fake = Fake::default();
+        let mut w = world();
+        w.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::QuotaDispatch]);
+        queued(&mut w, "job-1", "plan", json!("codex"));
+        let granted = job_of(&take(&mut w, "worker-1", &fake)).expect("granted");
+        assert_eq!(granted[ATTEST_ROUTES_KEY], json!(true));
+        assert!(w.view.step("job-1").unwrap().to_v1().get(ATTEST_ROUTES_KEY).is_none());
+        let mut off = world();
+        queued(&mut off, "job-1", "plan", json!("codex"));
+        let granted = job_of(&take(&mut off, "worker-1", &fake)).expect("granted");
+        assert!(granted.get(ATTEST_ROUTES_KEY).is_none(), "{granted}");
+    }
+
     // P4-13, P4-14: with `StallWatchdog` and `WarmWorktrees` the claim reply turns the worker's stall watchdog and warm
     // worktrees on; the step document carries neither, and with the flags off the reply has no such key: it is v1's.
     // The worker reads the same literals.
@@ -1545,9 +1571,19 @@ mod tests {
             account(&mut left, id, harness, &["worker-1", "worker-2"], 100.0);
         }
         assert_eq!(play(&mut left), baseline);
-        // The flag on with no account defined: every dispatch is admitted, as v1.
+        // The flag on with no account defined: every dispatch is admitted, as v1; the replies only add the ask for
+        // route attestations (P5-01).
         let mut on = world();
         on.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::QuotaDispatch]);
-        assert_eq!(play(&mut on), baseline);
+        let mut played = play(&mut on);
+        for d in &mut played {
+            if let Reply::Claim { job: Some(job) } = &mut d.reply {
+                assert_eq!(
+                    job.as_object_mut().unwrap().remove(ATTEST_ROUTES_KEY),
+                    Some(json!(true))
+                );
+            }
+        }
+        assert_eq!(played, baseline);
     }
 }

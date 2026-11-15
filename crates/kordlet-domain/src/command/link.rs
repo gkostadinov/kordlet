@@ -156,6 +156,12 @@ pub const MAX_REASONS: usize = 8;
 /// How long a route's attestation holds before it is journaled again (`kordlet_exec::attest::IDLE_REATTEST_S`, the
 /// same six hours: the worker attests again then), in seconds.
 pub const ATTESTATION_FRESH_S: i64 = 6 * 3600;
+/// The volatile key of a node that attests its routes now (`link`/`<worker id>`): `{"at"}` of its last beat that
+/// carried `routes`, cleared by a beat without them.
+pub const ROUTES_ATTESTING: &str = "routes_attesting";
+/// How long after its last such beat a node still counts as attesting, in seconds: beats come every five seconds, so
+/// a node that stopped beating over link v2 (fell back to v1, or went away) is soon treated as never attested.
+pub const ATTESTING_FRESH_S: i64 = 120;
 /// The sandbox layers a route can run under (`kordlet_exec::attest::SandboxLayer`).
 const LAYERS: [&str; 3] = ["provider_tool", "kordlet_os", "none"];
 
@@ -200,6 +206,14 @@ fn route_attestation(worker_id: &str, item: &Value, now: TsUs) -> Option<(String
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let key = format!("{account}|{provider}|{model}|{effort}");
+    // The worker's time of the attestation, which the freshness window counts from, kept within the controller's
+    // clock: never in the future, never older than an attestation lasts.
+    let now_s = now.0.div_euclid(TsUs::SECOND);
+    let at = item
+        .get("at")
+        .and_then(Value::as_i64)
+        .unwrap_or(now_s)
+        .clamp(now_s - ATTESTATION_FRESH_S, now_s);
     let record = json!({
         "route": {"node": worker_id, "account": account, "provider": provider, "model": model, "effort": effort},
         "eligible": eligible && reasons.is_empty(),
@@ -208,7 +222,7 @@ fn route_attestation(worker_id: &str, item: &Value, now: TsUs) -> Option<(String
         "egress_enforced": item.get("egress_enforced").and_then(Value::as_bool).unwrap_or(false),
         "tools": tools,
         "cli_version": bounded(item.get("cli_version"), 64),
-        "at": now.0.div_euclid(TsUs::SECOND),
+        "at": at,
     });
     let eligible = record["eligible"].as_bool().unwrap_or(false);
     Some((key, eligible, record))
@@ -324,6 +338,17 @@ fn beat(
     if ctx.flags.on(Flag::QuotaDispatch) {
         d.events
             .extend(route_attestations(ctx.view, worker_id, &telemetry, ctx.now));
+        // Whether the node attests now: only such a node is held to its routes (`sched::quota::route_refusal`).
+        let attesting = telemetry
+            .get("routes")
+            .and_then(Value::as_array)
+            .is_some_and(|r| !r.is_empty());
+        d.volatile.push(VolatileOp {
+            kind: LINK,
+            id: worker_id.to_string(),
+            key: ROUTES_ATTESTING.into(),
+            value: attesting.then(|| json!({"at": ctx.now.0})),
+        });
     }
     let mut telemetry = telemetry.to_string();
     if telemetry.len() > MAX_TELEMETRY {
@@ -685,26 +710,43 @@ mod tests {
     fn attestation(node: &str, provider: &str, eligible: bool, reasons: &[&str]) -> Value {
         json!({"route": {"node": node, "account": "default", "provider": provider, "model": "default",
             "effort": "default"}, "eligible": eligible, "reasons": reasons, "layer": "kordlet_os",
-            "egress_enforced": false, "tools": {}, "cli_version": null, "at": 1})
+            "egress_enforced": false, "tools": {}, "cli_version": null, "at": NOW / 1_000_000})
+    }
+
+    /// Decides a beat of `w1` with `telemetry` and folds it into the view, events and volatile state; answers its
+    /// events.
+    fn beat_into(view: &mut MemView, flags: &Flags, sequence: u64, telemetry: Value) -> Vec<NewEvent> {
+        let cmd = Cmd::Beat {
+            worker_id: "w1".into(),
+            boot: 1,
+            sequence,
+            telemetry,
+            held: Vec::new(),
+        };
+        let d = decide(view, flags, cmd).expect("a beat");
+        view.apply_events(&d.events);
+        for op in &d.volatile {
+            let key = (op.kind.as_str().to_string(), op.id.clone(), op.key.clone());
+            match &op.value {
+                Some(v) => {
+                    view.volatile.insert(key, v.clone());
+                }
+                None => {
+                    view.volatile.remove(&key);
+                }
+            }
+        }
+        d.events
     }
 
     // P5-01: with `QuotaDispatch` a beat's route attestations are journaled on the enrolled node when they change (or
-    // grow old), and dispatch refuses a harness whose route failed; with the flag off nothing is journaled.
+    // grow old), and dispatch refuses a harness whose route failed while the node attests; with the flag off nothing
+    // is journaled, and a node that stops attesting is never shut out by its old record.
     #[test]
     fn a_beats_route_attestations_are_journaled_when_they_change_and_dispatch_follows_them() {
         let mut view = world();
         view.put(&crate::entities::node::Node::from_v1(&json!({"id": "w1", "machine": "m1"})).unwrap());
         let routes = |list: Vec<Value>| json!({"routes": list});
-        let beat_with = |view: &MemView, flags: &Flags, sequence: u64, telemetry: Value| {
-            let cmd = Cmd::Beat {
-                worker_id: "w1".into(),
-                boot: 1,
-                sequence,
-                telemetry,
-                held: Vec::new(),
-            };
-            decide(view, flags, cmd).expect("a beat").events
-        };
         let on = Flags::from_iter([Flag::LinkV2, Flag::QuotaDispatch]);
         let off = Flags::from_iter([Flag::LinkV2]);
         let failing = routes(vec![
@@ -712,16 +754,17 @@ mod tests {
             attestation("w2", "codex", true, &[]),
             json!({"route": {"node": "w1"}, "eligible": true}),
         ]);
+        let mut fresh = world();
+        fresh.put(&crate::entities::node::Node::from_v1(&json!({"id": "w1", "machine": "m1"})).unwrap());
         assert!(
-            beat_with(&view, &off, 1, failing.clone()).is_empty(),
+            beat_into(&mut fresh, &off, 1, failing.clone()).is_empty(),
             "flag off: v1's beat"
         );
-        let events = beat_with(&view, &on, 1, failing.clone());
+        let events = beat_into(&mut view, &on, 1, failing.clone());
         assert_eq!(events.len(), 1, "another node's and a malformed one are ignored");
         assert_eq!(events[0].stream, "node:w1");
-        view.apply_events(&events);
         assert!(
-            beat_with(&view, &on, 2, failing).is_empty(),
+            beat_into(&mut view, &on, 2, failing.clone()).is_empty(),
             "unchanged, not journaled again"
         );
         let now = TsUs(NOW);
@@ -735,37 +778,60 @@ mod tests {
                 "stage": stage, "status": "queued", "harness": "codex", "attempt": 0}))
             .unwrap()
         };
-        let admit = |flags: &Flags, stage: &str| {
-            crate::sched::quota::Ledger::new(&view, &config, flags).admit(&step(stage), &worker, now)
+        let admit = |view: &MemView, flags: &Flags, stage: &str| {
+            crate::sched::quota::Ledger::new(view, &config, flags).admit(&step(stage), &worker, now)
         };
         assert!(matches!(
-            admit(&on, "implement"),
+            admit(&view, &on, "implement"),
             crate::sched::quota::Admission::Defer { until: None, .. }
         ));
-        assert_eq!(admit(&on, "test"), crate::sched::quota::Admission::Admit);
+        assert_eq!(admit(&view, &on, "test"), crate::sched::quota::Admission::Admit);
         assert_eq!(
-            admit(&off, "implement"),
+            admit(&view, &off, "implement"),
             crate::sched::quota::Admission::Admit,
             "flag off: v1's dispatch"
         );
         assert!(
             crate::sched::quota::route_refusal(&view, "w1", "claude", now).is_some(),
-            "never attested"
+            "not attested"
         );
         assert_eq!(
             crate::sched::quota::route_refusal(&view, "w9", "codex", now),
             None,
             "a node that never attests"
         );
-        let passing = routes(vec![attestation("w1", "codex", true, &[])]);
-        let events = beat_with(&view, &on, 3, passing);
-        assert_eq!(events.len(), 1, "the eligibility changed");
-        view.apply_events(&events);
+        // A beat without routes: the node no longer attests and is not held to its old record.
+        beat_into(&mut view, &on, 3, json!({"free_slots": 1}));
         assert_eq!(crate::sched::quota::route_refusal(&view, "w1", "codex", now), None);
-        let later = TsUs(NOW + 2 * ATTESTATION_FRESH_S * TsUs::SECOND);
-        assert!(
-            crate::sched::quota::route_refusal(&view, "w1", "codex", later).is_some(),
-            "stale"
+        beat_into(&mut view, &on, 4, failing);
+        assert!(crate::sched::quota::route_refusal(&view, "w1", "codex", now).is_some());
+        let gone = TsUs(NOW + (ATTESTING_FRESH_S + 1) * TsUs::SECOND);
+        assert_eq!(
+            crate::sched::quota::route_refusal(&view, "w1", "codex", gone),
+            None,
+            "a node that stopped beating over link v2"
+        );
+        let passing = routes(vec![attestation("w1", "codex", true, &[])]);
+        let events = beat_into(&mut view, &on, 5, passing);
+        assert_eq!(events.len(), 1, "the eligibility changed");
+        assert_eq!(crate::sched::quota::route_refusal(&view, "w1", "codex", now), None);
+        let at = view.node("w1").unwrap().to_v1()["routes"]["default|codex|default|default"]["at"].clone();
+        assert_eq!(at, json!(NOW / 1_000_000), "the worker's time of the attestation");
+    }
+
+    #[test]
+    fn a_workers_attestation_time_is_kept_within_the_controllers_clock() {
+        let now = TsUs(NOW);
+        let mut a = attestation("w1", "codex", true, &[]);
+        a["at"] = json!(NOW / 1_000_000 + 9_999);
+        let (_, _, record) = route_attestation("w1", &a, now).unwrap();
+        assert_eq!(record["at"], json!(NOW / 1_000_000), "never in the future");
+        a["at"] = json!(1);
+        let (_, _, record) = route_attestation("w1", &a, now).unwrap();
+        assert_eq!(
+            record["at"],
+            json!(NOW / 1_000_000 - ATTESTATION_FRESH_S),
+            "never older than it lasts"
         );
     }
 }

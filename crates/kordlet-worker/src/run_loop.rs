@@ -504,31 +504,48 @@ impl ReplayAttester {
     }
 }
 
-/// What a worker attests of its routes (P5-01, `ARCHITECTURE.md` 5.3), sent in every link beat as `{"routes":
-/// [<kordlet_exec::attest::RouteAttestation>]}`, which the controller journals as `node.route_attested` and, with
-/// `QuotaDispatch`, enforces in dispatch (`kordlet_domain::sched::quota::route_refusal`). A route is one enrolled
-/// harness on this node with its account, model and effort (`default` when the enrollment names none); `probe`
-/// answers what the node saw of it ([`kordlet_exec::attest::RouteProbe`]), and [`kordlet_exec::attest::attest`]
-/// decides. The probes run at start and again every [`kordlet_exec::attest::IDLE_REATTEST_S`], off the beat's
-/// thread. Only beats carry it, so a worker on the v1 protocol attests nothing and keeps v1's dispatch.
+/// What a worker attests of its routes (P5-01, `ARCHITECTURE.md` 5.3), sent in its link beats as `{"routes":
+/// [<kordlet_exec::attest::RouteAttestation>]}`, which the controller journals as `node.route_attested` and enforces
+/// in dispatch with `QuotaDispatch` (`kordlet_domain::sched::quota::route_refusal`).
+///
+/// It runs only while the controller asks for it: a claim reply over link v2 that carries
+/// [`ATTEST_ROUTES_KEY`] (sent only with `QuotaDispatch`) turns it on, one without it turns it off. Off, it probes
+/// nothing and the beat carries no `routes`, so the controller treats the node as one that never attested (v1's
+/// dispatch). A route is one enrolled harness on this node with its account, model and effort (`default` when the
+/// enrollment names none). `probe` answers what the node sees of every route now (the CLI runs the sandbox canary
+/// afresh for each call), and [`kordlet_exec::attest::attest`] decides. The probes run once on enabling and again
+/// every [`kordlet_exec::attest::IDLE_REATTEST_S`], off the beat's thread; a probe that panics records every route
+/// as failed with that reason, and attestation carries on at the next refresh. The beat's `routes` stay within
+/// [`ROUTES_BUDGET`] bytes.
 pub struct RouteAttester {
     routes: Vec<kordlet_exec::attest::Route>,
-    probe: Box<dyn Fn(&kordlet_exec::attest::Route) -> kordlet_exec::attest::RouteProbe + Send + Sync>,
+    probe: RouteProbeFn,
     state: Mutex<RouteState>,
 }
 
+/// What a [`RouteAttester`] asks: the probes of every route, in order, now.
+pub type RouteProbeFn =
+    Box<dyn Fn(&[kordlet_exec::attest::Route]) -> Vec<kordlet_exec::attest::RouteProbe> + Send + Sync>;
+
+/// The claim key that asks the worker to attest its routes (`kordlet_domain::claim::ATTEST_ROUTES_KEY`, the same
+/// literal).
+pub const ATTEST_ROUTES_KEY: &str = "attest_routes";
+/// The most bytes the beat's `routes` take, so the beat's telemetry stays within the controller's cap
+/// (`kordlet_domain::command::link::MAX_TELEMETRY`, 4096).
+pub const ROUTES_BUDGET: usize = 2048;
+/// The most characters of one reason the beat carries.
+const REASON_CHARS: usize = 160;
+
 #[derive(Debug, Default)]
 struct RouteState {
+    enabled: bool,
     last: Vec<kordlet_exec::attest::RouteAttestation>,
     checked_at_s: Option<i64>,
     running: bool,
 }
 
 impl RouteAttester {
-    pub fn new(
-        routes: Vec<kordlet_exec::attest::Route>,
-        probe: Box<dyn Fn(&kordlet_exec::attest::Route) -> kordlet_exec::attest::RouteProbe + Send + Sync>,
-    ) -> Arc<RouteAttester> {
+    pub fn new(routes: Vec<kordlet_exec::attest::Route>, probe: RouteProbeFn) -> Arc<RouteAttester> {
         Arc::new(RouteAttester {
             routes,
             probe,
@@ -565,27 +582,61 @@ impl RouteAttester {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Probes and attests every route now, at `now_s`.
+    /// Turns attestation on or off, as the latest claim reply says.
+    pub fn set_enabled(&self, on: bool) {
+        let mut s = self.state();
+        if s.enabled != on {
+            s.enabled = on;
+            s.checked_at_s = None;
+            s.last.clear();
+        }
+    }
+
+    /// Whether attestation is on.
+    pub fn enabled(&self) -> bool {
+        self.state().enabled
+    }
+
+    /// Probes and attests every route now, at `now_s`. A probe that panics records every route as failed.
     pub fn refresh(&self, now_s: i64) {
-        let last = self
-            .routes
-            .iter()
-            .map(|r| kordlet_exec::attest::attest(r, &(self.probe)(r), &[], now_s))
-            .collect();
+        let probed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.probe)(&self.routes)));
+        let last: Vec<kordlet_exec::attest::RouteAttestation> = match probed {
+            Ok(probes) if probes.len() == self.routes.len() => self
+                .routes
+                .iter()
+                .zip(&probes)
+                .map(|(r, p)| kordlet_exec::attest::attest(r, p, &[], now_s))
+                .collect(),
+            _ => self
+                .routes
+                .iter()
+                .map(|r| kordlet_exec::attest::RouteAttestation {
+                    route: r.clone(),
+                    eligible: false,
+                    reasons: vec!["the route probe failed on this node".into()],
+                    layer: kordlet_exec::attest::SandboxLayer::None,
+                    egress_enforced: false,
+                    tools: Default::default(),
+                    cli_version: None,
+                    at: now_s,
+                })
+                .collect(),
+        };
         let mut s = self.state();
         s.last = last;
         s.checked_at_s = Some(now_s);
         s.running = false;
     }
 
-    /// Attests on a thread of its own when it never did or did [`kordlet_exec::attest::IDLE_REATTEST_S`] ago.
+    /// Attests on a thread of its own when it is on and never did, or did [`kordlet_exec::attest::IDLE_REATTEST_S`]
+    /// ago.
     pub fn refresh_if_due(self: &Arc<Self>, now_s: i64) {
         {
             let mut s = self.state();
             let due = s
                 .checked_at_s
                 .is_none_or(|at| now_s - at >= kordlet_exec::attest::IDLE_REATTEST_S || at > now_s);
-            if !due || s.running {
+            if !s.enabled || !due || s.running {
                 return;
             }
             s.running = true;
@@ -599,9 +650,30 @@ impl RouteAttester {
         }
     }
 
-    /// The beat telemetry's `routes` value: the last attestations, `[]` before the first.
-    pub fn telemetry(&self) -> Value {
-        serde_json::to_value(&self.state().last).unwrap_or_else(|_| json!([]))
+    /// The beat telemetry's `routes` value, or `None` while attestation is off: the last attestations, each reason cut
+    /// to [`REASON_CHARS`], as many as fit in [`ROUTES_BUDGET`] bytes.
+    pub fn telemetry(&self) -> Option<Value> {
+        let s = self.state();
+        if !s.enabled {
+            return None;
+        }
+        let mut out: Vec<Value> = Vec::new();
+        let mut size = 2;
+        for a in &s.last {
+            let mut a = a.clone();
+            for r in &mut a.reasons {
+                *r = r.chars().take(REASON_CHARS).collect();
+            }
+            a.reasons.truncate(4);
+            let v = serde_json::to_value(&a).unwrap_or(Value::Null);
+            let len = v.to_string().len() + 1;
+            if size + len > ROUTES_BUDGET {
+                break;
+            }
+            size += len;
+            out.push(v);
+        }
+        Some(Value::Array(out))
     }
 }
 
@@ -1102,6 +1174,10 @@ impl Supervisor {
         if let Some(link) = link {
             state.link = Some(link);
             link.hold(&state);
+            // P5-01: the controller asks for route attestations in every claim reply while `QuotaDispatch` is on.
+            if let Some(routes) = &link.routes {
+                routes.set_enabled(job.spec.get(ATTEST_ROUTES_KEY) == Some(&Value::Bool(true)));
+            }
         }
         let (tx, rx) = sync_channel::<(String, Value)>(PROGRESS_QUEUE);
         // `TokenDeltas`: only a job whose claim asked for deltas, over link v2, and never an evidence-only answer.
@@ -1304,9 +1380,6 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
                 // The canaries run once before the first beat, so the first beat already attests what they found.
                 if let Some(attester) = &l.replay {
                     attester.refresh(sup.clock.now().0);
-                }
-                if let Some(routes) = &l.routes {
-                    routes.refresh(sup.clock.now().0.div_euclid(1_000_000));
                 }
                 let linked = Arc::new(Linked {
                     client: l.client,
@@ -1647,7 +1720,9 @@ fn renew(sup: &Supervisor, linked: &Linked) {
     }
     if let Some(routes) = &linked.routes {
         routes.refresh_if_due(sup.clock.now().0.div_euclid(1_000_000));
-        telemetry["routes"] = routes.telemetry();
+        if let Some(attested) = routes.telemetry() {
+            telemetry["routes"] = attested;
+        }
     }
     match linked.client.beat(free, telemetry, &tokens) {
         Ok(reply) => {
@@ -1765,35 +1840,66 @@ pub(crate) mod tests {
             ("w", "team", "big")
         );
         assert_eq!(routes[1].model, "default", "a name that cannot be keyed is the default");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
         let attester = RouteAttester::new(
             routes,
-            Box::new(|route| RouteProbe {
-                micro_request: if route.provider == "alpha" {
-                    Ok(())
-                } else {
-                    Err("env.tool_missing".into())
-                },
-                tools: Default::default(),
-                canary: Canary {
-                    can_write_worktree: true,
-                    can_run_toolchain: true,
-                    can_reach_registry: true,
-                    can_read_secret_store: false,
-                },
-                layer: SandboxLayer::KordletOs,
-                egress_enforced: false,
-                key_file_mode: None,
-                cli_version: None,
+            Box::new(move |routes| {
+                // The second probe panics: attestation records the failure and carries on.
+                if seen.fetch_add(1, Ordering::SeqCst) == 1 {
+                    panic!("the probe broke");
+                }
+                routes
+                    .iter()
+                    .map(|route| RouteProbe {
+                        micro_request: if route.provider == "alpha" {
+                            Ok(())
+                        } else {
+                            Err("env.tool_missing".into())
+                        },
+                        tools: Default::default(),
+                        canary: Canary {
+                            can_write_worktree: true,
+                            can_run_toolchain: true,
+                            can_reach_registry: true,
+                            can_read_secret_store: false,
+                        },
+                        layer: SandboxLayer::KordletOs,
+                        egress_enforced: false,
+                        key_file_mode: None,
+                        cli_version: None,
+                    })
+                    .collect()
             }),
         );
-        assert_eq!(attester.telemetry(), json!([]));
+        assert_eq!(
+            attester.telemetry(),
+            None,
+            "off until a claim asks: no routes in the beat"
+        );
+        attester.refresh_if_due(1_000);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "off, nothing is probed");
+        attester.set_enabled(true);
+        assert_eq!(attester.telemetry(), Some(json!([])));
         attester.refresh(1_000);
-        let t = attester.telemetry();
+        let t = attester.telemetry().unwrap();
         assert_eq!(t[0]["route"]["provider"], "alpha");
         assert_eq!(t[0]["eligible"], true);
         assert_eq!(t[1]["eligible"], false);
         assert_eq!(t[1]["reasons"][0], "the micro-request failed: env.tool_missing");
         assert_eq!(t[0]["at"], 1_000);
+        attester.refresh(1_000 + kordlet_exec::attest::IDLE_REATTEST_S);
+        let t = attester.telemetry().unwrap();
+        assert_eq!(t[0]["eligible"], false);
+        assert_eq!(t[0]["reasons"][0], "the route probe failed on this node");
+        attester.refresh(2_000 + kordlet_exec::attest::IDLE_REATTEST_S);
+        assert_eq!(
+            attester.telemetry().unwrap()[0]["eligible"],
+            true,
+            "carries on after a panic"
+        );
+        attester.set_enabled(false);
+        assert_eq!(attester.telemetry(), None);
     }
 
     // The attestation runs both canaries at start and again once a day, off the beat's thread; it sends the canary's

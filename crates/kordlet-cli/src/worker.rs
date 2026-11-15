@@ -303,15 +303,17 @@ fn install_archive(
     }));
 }
 
-/// The route attester of this node (P5-01): one route per enrolled harness ([`run_loop::RouteAttester::routes_of`]),
-/// probed at start and every six hours from what the node can show:
+/// The route attester of this node (P5-01): one route per enrolled harness ([`run_loop::RouteAttester::routes_of`]).
+/// It probes only while the controller asks (`QuotaDispatch`, in its claim replies), and each probe reads afresh:
 /// - the route answers only when its executable resolves here (the driver's own micro-request, `Executor::attest`,
 ///   is not run from here yet, so a resolvable CLI with an expired login still attests; its first `auth` failure
 ///   is the controller's to see);
-/// - the sandbox canary (`kordlet_proc::sandbox::canary`: can write the worktree and run a toolchain, cannot read a
-///   planted secret; a local child only, no connection), run once now;
-/// - the layer: the provider tool's own sandbox for an imported (v1) enrollment, Kordlet's OS profile for a native one
-///   where the canary could apply it, none otherwise;
+/// - for a native enrollment, Kordlet's sandbox canary (`kordlet_proc::sandbox::canary`: can write the worktree and
+///   run a toolchain, cannot read a planted secret; a local child only, no connection), run again at every
+///   attestation, so a canary that failed once is not held against the node for good; the layer is Kordlet's OS
+///   profile where the canary applied it, none otherwise;
+/// - for an imported (v1) enrollment, whose sessions run under the provider tool's own sandbox, no Kordlet canary at
+///   all: the route is attested on the provider tool's layer, where the canary does not apply;
 /// - egress enforced, from the replay attester's egress canary when this worker runs replays;
 /// - a key file named by the enrollment (`key_file`), refused when group or others can read it.
 fn install_routes(
@@ -321,45 +323,55 @@ fn install_routes(
     replay: Option<Arc<run_loop::ReplayAttester>>,
 ) -> Arc<run_loop::RouteAttester> {
     use kordlet_exec::attest::{Canary, RouteProbe, SandboxLayer};
-    let profile = SandboxProfile::workspace_write(worktrees, Vec::new());
-    let _ = std::fs::create_dir_all(worktrees);
-    let report = kordlet_proc::sandbox::canary::run(&profile, worktrees);
-    let canary = Canary {
-        can_write_worktree: report.can_write_worktree,
-        can_run_toolchain: report.can_run_toolchain,
-        can_reach_registry: report.network != kordlet_proc::sandbox::canary::NetCheck::Blocked,
-        can_read_secret_store: report.secret_readable,
-    };
-    let layer = if imported {
-        SandboxLayer::ProviderTool
-    } else if report.passed(true) {
-        SandboxLayer::KordletOs
-    } else {
-        SandboxLayer::None
-    };
     let harnesses = cfg.harnesses.clone();
+    let worktrees = worktrees.to_path_buf();
     run_loop::RouteAttester::new(
         run_loop::RouteAttester::routes_of(cfg),
-        Box::new(move |route| {
-            let settings = harnesses.get(&route.provider).cloned().unwrap_or(Value::Null);
-            let key_file_mode = settings
-                .get("key_file")
-                .and_then(Value::as_str)
-                .filter(|p| !p.is_empty())
-                .and_then(|p| key_mode(Path::new(p)).map(|m| (p.to_string(), m)));
-            RouteProbe {
-                micro_request: if live::resolvable(&route.provider, &settings) {
-                    Ok(())
+        Box::new(move |routes| {
+            let (canary, layer) = if imported {
+                (Canary::default(), SandboxLayer::ProviderTool)
+            } else {
+                let profile = SandboxProfile::workspace_write(&worktrees, Vec::new());
+                let _ = std::fs::create_dir_all(&worktrees);
+                let report = kordlet_proc::sandbox::canary::run(&profile, &worktrees);
+                let canary = Canary {
+                    can_write_worktree: report.can_write_worktree,
+                    can_run_toolchain: report.can_run_toolchain,
+                    can_reach_registry: report.network != kordlet_proc::sandbox::canary::NetCheck::Blocked,
+                    can_read_secret_store: report.secret_readable,
+                };
+                let layer = if report.passed(true) {
+                    SandboxLayer::KordletOs
                 } else {
-                    Err("env.tool_missing".into())
-                },
-                tools: Default::default(),
-                canary,
-                layer,
-                egress_enforced: replay.as_ref().is_some_and(|r| r.egress_enforced()),
-                key_file_mode,
-                cli_version: None,
-            }
+                    SandboxLayer::None
+                };
+                (canary, layer)
+            };
+            let egress = replay.as_ref().is_some_and(|r| r.egress_enforced());
+            routes
+                .iter()
+                .map(|route| {
+                    let settings = harnesses.get(&route.provider).cloned().unwrap_or(Value::Null);
+                    let key_file_mode = settings
+                        .get("key_file")
+                        .and_then(Value::as_str)
+                        .filter(|p| !p.is_empty())
+                        .and_then(|p| key_mode(Path::new(p)).map(|m| (p.to_string(), m)));
+                    RouteProbe {
+                        micro_request: if live::resolvable(&route.provider, &settings) {
+                            Ok(())
+                        } else {
+                            Err("env.tool_missing".into())
+                        },
+                        tools: Default::default(),
+                        canary,
+                        layer,
+                        egress_enforced: egress,
+                        key_file_mode,
+                        cli_version: None,
+                    }
+                })
+                .collect()
         }),
     )
 }

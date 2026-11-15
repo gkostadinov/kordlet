@@ -163,11 +163,14 @@ default (it is the `quota_dispatch` flag): each worker then uses the login its C
 proxies a subscription credential.
 
 The same flag enforces route attestation, because a route is a node, an account, a provider, a model and an effort,
-and its eligibility belongs with account-aware dispatch. A worker on link v2 attests each route it can serve in its
-beats (its executable resolves, the sandbox canary passed, no key file readable by others); the controller records
-each change as `node.route_attested` and, with `quota_dispatch` on, gives a node that attests routes agent work
-only through a route whose last attestation passed within the last twelve hours. A node that never attests (a v1
-worker) keeps v1's dispatch. With the flag off nothing is recorded or enforced.
+and its eligibility belongs with account-aware dispatch. With `quota_dispatch` on, the controller's claim replies ask
+a worker on link v2 to attest the routes it can serve in its beats: its executable resolves, no key file readable by
+others, and for a native enrollment Kordlet's sandbox canary passes (run again at every attestation, every six
+hours); an imported enrollment's sessions run under the provider tool's own sandbox, so its routes are attested on
+that layer without Kordlet's canary. The controller records each change as `node.route_attested` and gives a node
+that attests now agent work only through a route whose last attestation passed within twelve hours. A node that
+never attests, stops attesting, or no longer beats over link v2 (a v1 worker, a fallback) keeps v1's dispatch. With
+the flag off nothing is asked, recorded or enforced.
 
 ## Defaults
 

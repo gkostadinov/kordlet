@@ -186,6 +186,17 @@ pub fn start_at(conn: &Connection, seq: i64) -> Result<i64, String> {
     watermark(conn)
 }
 
+/// Moves the watermark to `seq` whatever it was: past a batch the writer gives up on, or back to the journal's head
+/// when it is ahead of it (a journal restored from an older copy). Answers the watermark.
+pub fn set_watermark(conn: &Connection, seq: i64) -> Result<i64, String> {
+    conn.execute(
+        "INSERT INTO memory_cursors(name, seq) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET seq = excluded.seq",
+        params![WATERMARK, seq],
+    )
+    .map_err(|e| e.to_string())?;
+    watermark(conn)
+}
+
 /// Writes the episodes `events` close and moves the watermark to the last event's sequence, in one transaction;
 /// answers how many episodes were new. `project_of` answers the project of what an event closes (`None` when its run
 /// or card is unknown, and then the event closes no episode). `also` runs for every event of the batch inside the same
