@@ -194,16 +194,41 @@ pub fn materialise(
     }
 }
 
+/// Whether every directory from `root` down to `p`'s parent is a real directory, not a link. A session may replace a
+/// directory of its kit with a link before the kit is removed; removing through it would delete files elsewhere.
+fn no_link_on_the_way(root: &Path, p: &Path) -> bool {
+    let Ok(rel) = p.strip_prefix(root) else {
+        return false;
+    };
+    let mut at = root.to_path_buf();
+    let is_dir = |d: &Path| std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir());
+    if !is_dir(&at) {
+        return false;
+    }
+    let parts: Vec<_> = rel.components().collect();
+    for c in &parts[..parts.len().saturating_sub(1)] {
+        at.push(c);
+        if !is_dir(&at) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Removes exactly the files an install wrote, then the directories under `root` that are left empty, then `root`.
+/// A file reached through a link (a directory the session replaced) is left alone.
 pub fn remove(root: &Path, written: &[PathBuf]) {
     for p in written {
-        if p.starts_with(root) {
+        if p.starts_with(root)
+            && no_link_on_the_way(root, p)
+            && std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink())
+        {
             let _ = std::fs::remove_file(p);
         }
     }
     let mut dirs: Vec<PathBuf> = written
         .iter()
-        .filter(|p| p.starts_with(root))
+        .filter(|p| p.starts_with(root) && no_link_on_the_way(root, p))
         .flat_map(|p| p.ancestors().skip(1).map(Path::to_path_buf).collect::<Vec<_>>())
         .filter(|d| d.starts_with(root))
         .collect();
@@ -257,6 +282,27 @@ mod tests {
             );
             assert_eq!(std::fs::read_dir(tmp.path().join("repo/.claude")).unwrap().count(), 0);
         }
+    }
+
+    // A session that replaced a kit directory with a link before removal gets nothing deleted through it.
+    #[cfg(unix)]
+    #[test]
+    fn removal_never_follows_a_link_the_session_planted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kit = kit_with(&[("subagents/reader.md", "role: read")]);
+        let root = kit_root(tmp.path());
+        let written = materialise(&kit, &root, "skills", "agents", &[]).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("reader.md"), "the owner's file").unwrap();
+        std::fs::remove_file(root.join("agents/reader.md")).unwrap();
+        std::fs::remove_dir(root.join("agents")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("agents")).unwrap();
+        remove(&root, &written);
+        assert_eq!(
+            std::fs::read_to_string(elsewhere.join("reader.md")).unwrap(),
+            "the owner's file"
+        );
     }
 
     #[test]

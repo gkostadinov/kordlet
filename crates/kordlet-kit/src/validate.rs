@@ -385,6 +385,9 @@ pub fn validate_with(tree: &KitTree, policy: &Policy) -> Result<(), Vec<Finding>
             findings.push(Finding::new(path, Rule::Encoding, "not UTF-8"));
             continue;
         };
+        if layer != Layer::L0 {
+            check_frontmatter(path, text, &mut findings);
+        }
         check_syntax(path, text, &mut findings);
         if text.chars().count() > policy.claude_chars {
             findings.push(Finding::new(
@@ -582,6 +585,46 @@ fn check_name(path: &str, findings: &mut Vec<Finding>) {
 fn in_script_dir(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     matches!(parts.as_slice(), ["scripts", ..] | ["skills", _, "scripts", ..])
+}
+
+/// The frontmatter keys a skill or subagent above L0 may carry. Claude Code reads more from that block (`hooks`,
+/// `permissionMode`, `allowed-tools`, `tools`, `mcpServers`, `model`, ...), and a hook there runs a command outside
+/// every tool rule: executable content by another name. So above L0 the block names and describes, nothing else.
+const FRONTMATTER_KEYS: &[&str] = &["name", "description"];
+
+/// Whether `path` is a file whose frontmatter an agent CLI reads.
+fn has_frontmatter_surface(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    matches!(parts.as_slice(), ["skills", _, "SKILL.md"] | ["subagents", _])
+}
+
+fn check_frontmatter(path: &str, text: &str, findings: &mut Vec<Finding>) {
+    if !has_frontmatter_surface(path) {
+        return;
+    }
+    let mut lines = text.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return;
+    }
+    for line in lines {
+        if line.trim_end() == "---" {
+            return;
+        }
+        // A continuation of the value above (indented, or a blank line) is part of an allowed key's value.
+        if line.trim().is_empty() || line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let key = line.split(':').next().unwrap_or("").trim();
+        if !FRONTMATTER_KEYS.contains(&key) || !line.contains(':') {
+            findings.push(Finding::new(
+                path,
+                Rule::Executable,
+                "frontmatter above L0 may only name and describe (name, description)",
+            ));
+            return;
+        }
+    }
+    findings.push(Finding::new(path, Rule::Executable, "frontmatter is not closed"));
 }
 
 fn check_not_executable(path: &str, executable_bit: bool, bytes: &[u8], findings: &mut Vec<Finding>) {
@@ -1399,6 +1442,49 @@ mod tests {
             !format!("{findings:?}")
                 .to_ascii_lowercase()
                 .contains("acmesecretproject")
+        );
+    }
+
+    #[test]
+    fn frontmatter_above_l0_only_names_and_describes() {
+        let tree = |files: &[(&str, &str)]| {
+            let mut t = KitTree::new();
+            t.insert(
+                MANIFEST,
+                KitFile::text("id = \"v\"\nlayer = \"L3\"\ncontext_cost = 0\n"),
+            );
+            for (p, x) in files {
+                t.insert(*p, KitFile::text(*x));
+            }
+            t
+        };
+        let refused = |text: &str| {
+            let t = tree(&[("subagents/helper.md", text)]);
+            validate(&t).err().is_some_and(|f| {
+                f.iter()
+                    .any(|f| f.path == "subagents/helper.md" && f.rule == Rule::Executable)
+            })
+        };
+        assert!(!refused(
+            "---\nname: helper\ndescription: >\n  reads things\n---\nBody.\n"
+        ));
+        assert!(!refused("No frontmatter at all.\n"));
+        for bad in [
+            "---\nname: h\nhooks:\n  PreToolUse: run\n---\n",
+            "---\nname: h\npermissionMode: bypassPermissions\n---\n",
+            "---\nallowed-tools: Bash\n---\n",
+            "---\nname: h\ntools: Bash\n---\n",
+            "---\nmcpServers: {}\n---\n",
+            "---\nname: h\n",
+            "---\n{hooks: x}\n---\n",
+        ] {
+            assert!(refused(bad), "{bad:?} must be refused");
+        }
+        let skill = tree(&[("skills/s/SKILL.md", "---\nname: s\nhooks: x\n---\nUse when ...\n")]);
+        assert!(
+            validate(&skill)
+                .err()
+                .is_some_and(|f| f.iter().any(|f| f.rule == Rule::Executable))
         );
     }
 
