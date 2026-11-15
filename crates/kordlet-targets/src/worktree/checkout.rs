@@ -473,10 +473,22 @@ pub struct Checkout {
     pub(crate) git: Git,
     pub(crate) state: PathBuf,
     pub(crate) dependency_enabled: bool,
+    /// The owner's own checkout of the repository, when the project's worktrees go there (v1 `_app_project_root`).
+    pub(crate) owner: Option<PathBuf>,
+    /// Whether this worktree was placed in the owner's checkout (v1 `_is_owner_worktree`).
+    pub(crate) owner_worktree: bool,
     pub(crate) _guard: Guard,
 }
 
 impl Checkout {
+    /// The owner's own checkout of the repository (the app project's root), when one is found for the project.
+    pub fn owner(&self) -> Option<&Path> {
+        self.owner.as_deref()
+    }
+    /// Whether this worktree lives in the owner's checkout.
+    pub fn owner_worktree(&self) -> bool {
+        self.owner_worktree
+    }
     /// The worktree directory.
     pub fn path(&self) -> &Path {
         &self.path
@@ -768,6 +780,7 @@ impl Workspace {
                 placement = None;
             }
         }
+        let owner_worktree = owner.is_some() && placement.is_some();
         let (path, branch) = match (&owner, &placement) {
             (Some(owner), Some(_)) => (self.owner_worktree(job, owner, &root, &base, &attempt)?, None),
             _ => {
@@ -805,6 +818,8 @@ impl Workspace {
             git: self.git.clone(),
             state: self.cfg.state.clone(),
             dependency_enabled: self.cfg.dependency_enabled,
+            owner,
+            owner_worktree,
             _guard: guard,
         })
     }
@@ -1028,6 +1043,40 @@ mod tests {
             ..ProjectSpec::default()
         };
         assert!(rig.ws.prepare(&job("j9", "plan", 1), &missing, &rig.art).is_err());
+    }
+
+    // A checkout says whether it found the owner's own checkout (the app project's root) and placed its worktree
+    // there; without an app project root it found none.
+    #[test]
+    fn a_checkout_names_the_owners_checkout_it_was_placed_in() {
+        let rig = rig(false);
+        let plain = rig
+            .ws
+            .prepare(&job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!((plain.owner(), plain.owner_worktree()), (None, false));
+        drop(plain);
+        let root = rig.repo.path().to_path_buf();
+        std::fs::write(root.join(".gitignore"), ".claude/\n").unwrap();
+        // The owner's checkout is known by the repository it clones.
+        let added = std::process::Command::new("git")
+            .args(["remote", "set-url", "origin", "https://github.com/acme/demo.git"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(added.success());
+        let owned = ProjectSpec {
+            app_project_root: AppProjectRoot::Path(root.clone()),
+            ..project(&rig)
+        };
+        let c = rig.ws.prepare(&job("j2", "implement", 1), &owned, &rig.art).unwrap();
+        let owner = c.owner().expect("the owner's checkout").to_path_buf();
+        assert_eq!(owner, root.canonicalize().unwrap());
+        assert!(
+            c.owner_worktree() && c.path().starts_with(owner.join(".claude")),
+            "{:?}",
+            c.path()
+        );
     }
 
     #[test]

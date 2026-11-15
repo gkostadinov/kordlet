@@ -250,6 +250,9 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
             kit: crate::execute::agent::job_kit(spec),
             route: crate::execute::agent::job_route(spec),
             account: crate::execute::agent::job_account(spec),
+            // No job variables and no app project: an evidence answer has no workspace.
+            job: kordlet_proc::env::JobVars::default(),
+            app_root: None,
         },
         ctx,
     );

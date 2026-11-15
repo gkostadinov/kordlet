@@ -589,6 +589,24 @@ pub struct PreflightResult {
 }
 
 impl PreflightResult {
+    /// The runtime's directories an implementation session's `PATH` starts with (v1 `RuntimeResult.path_prefixes`): the
+    /// node and Python binaries' directories, in that order, without repeats.
+    pub fn path_prefixes(&self) -> Vec<std::path::PathBuf> {
+        let mut out: Vec<std::path::PathBuf> = Vec::new();
+        for name in ["node", "python"] {
+            if let Some(dir) = self
+                .tools
+                .get(name)
+                .and_then(|argv| argv.first())
+                .and_then(|p| std::path::Path::new(p).parent())
+                && !out.iter().any(|d| d == dir)
+            {
+                out.push(dir.to_path_buf());
+            }
+        }
+        out
+    }
+
     fn failed(e: PreflightError) -> Self {
         PreflightResult {
             findings: vec![json!({"category": e.category, "reason": e.reason})],

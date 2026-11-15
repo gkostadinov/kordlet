@@ -17,10 +17,13 @@
 //! An implementation runs the runtime preflight and the dependency setup first, and after its source is recorded the
 //! enrolled evidence commands run and the evidence files are uploaded (none of them may change the source).
 //!
-//! Not ported yet, so a job that needs them runs without them: the `KORDLET_*` variables and the runtime `PATH` of an
-//! implementation session's own environment (a driver's child environment takes an environment spec only, and the
-//! preamble still names the evidence directory and the trusted tools), the egress proxy of a confined session, and
-//! the owner's app-project worktrees.
+//! An implementation session's own environment carries the job's variables (v1 `_job_environment`,
+//! [`implementation_vars`]): the `KORDLET_*` metadata when the project collects evidence, and the runtime's directories
+//! in front of `PATH`, passed to the driver with the child's environment spec (`EnvSpec::WithJob`). A session under
+//! Kordlet's own OS profile reaches loopback only, so its provider (and an implementation's project hosts) are reached
+//! through a loopback egress proxy with the phase's allowlist ([`confine_egress`]); v1 had no OS profile, so an
+//! imported or bypass enrollment starts none. When the project's worktrees go into the owner's own checkout, the Codex
+//! app-server files the session under that app project and the result names it (`data.app_project`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -120,6 +123,7 @@ impl DriverFactory for SystemDrivers {
             "codex" => {
                 let mut opts = CodexOptions::system(config, sandbox.layer, launch);
                 opts.child_env = sandbox.env.clone();
+                opts.app_root = sandbox.app_root.clone();
                 Ok(Box::new(CodexAppServer::new(opts)))
             }
             "omp" => {
@@ -1096,7 +1100,7 @@ impl WorkerHost {
             modes::effective_permission_mode(call.harness, call.settings.get("permission_mode"), call.stage)
                 .map_err(|e| StageError::config(&e))?;
         let mode = modes::sandbox_mode(&effective);
-        let sandbox = modes::session_sandbox(
+        let mut sandbox = modes::session_sandbox(
             call.local,
             self.imported,
             call.stage,
@@ -1106,6 +1110,26 @@ impl WorkerHost {
             self.node,
         )
         .map_err(|e| StageError::new(&e, "sandbox", "sandbox"))?;
+        // P2-10: the app project's root for the Codex app-server, the egress proxy of a confined session (held until
+        // the session ends), and the job's own variables (v1 `_job_environment`) carried with the child's environment.
+        sandbox.app_root = call.app_root.clone();
+        let proxy = confine_egress(
+            &mut sandbox,
+            call.harness,
+            call.settings,
+            call.local,
+            call.stage,
+            &self.grant,
+        )
+        .map_err(|e| StageError::new(&e, "sandbox", "sandbox"))?;
+        let mut job_vars = call.job.clone();
+        if let Some(handle) = &proxy {
+            let vars = crate::egress::env(handle);
+            job_vars = job_vars
+                .with_proxy(vars)
+                .map_err(|e| StageError::new(&e.to_string(), "sandbox", "sandbox"))?;
+        }
+        sandbox.env = sandbox.env.clone().with_job(job_vars);
         let mut config = executor_config(call.harness, call.settings).map_err(|e| StageError::config(&e))?;
         config.inherit_permission = call.harness == "claude" && effective == "default";
         config.permission_envelope = call.permission.clone();
@@ -1162,6 +1186,7 @@ impl WorkerHost {
             call.harness,
         );
         run.permission_mode = effective;
+        drop(proxy);
         Ok(run)
     }
 
@@ -1339,6 +1364,29 @@ impl WorkerHost {
             Some((text, id)) => (text, Some(id)),
             None => (String::new(), None),
         };
+        // P2-10: the implementation session's own variables (v1 `_job_env`, `_runtime_path`); a value v1 would refuse
+        // is a process that could not start.
+        let evidence_dir = if stage == "implement" && truthy(local.get("evidence_globs")) {
+            Some(evidence::evidence_dir(&self.state, spec).map_err(|e| e.to_result(runtime, &refs))?)
+        } else {
+            None
+        };
+        let run_id = spec.get("run_id").and_then(Value::as_str).unwrap_or_default();
+        let job_vars = implementation_vars(
+            stage,
+            evidence_dir.as_deref().map(|d| (d, base, job.id.as_str(), run_id)),
+            runtime,
+            dependency_python.as_deref(),
+        )
+        .map_err(|e| {
+            let mut out = JobResult::failure("Agent process could not start.", "process_start_failed");
+            out.extra.insert(
+                "data".into(),
+                json!({"harness": harness, "failure": {"category": "runtime", "message": e.to_string(),
+                    "source": "process_start"}}),
+            );
+            out
+        })?;
         let run = self
             .session(
                 SessionCall {
@@ -1362,6 +1410,8 @@ impl WorkerHost {
                     kit: job_kit(spec),
                     route: job_route(spec),
                     account: job_account(spec),
+                    job: job_vars,
+                    app_root: checkout.owner().map(Path::to_path_buf),
                 },
                 ctx,
             )
@@ -1369,6 +1419,13 @@ impl WorkerHost {
         let mut result = shape_result(&run, stage, &harness, &settings, &refs);
         if let Some(receipt) = dependency_receipt {
             data(&mut result).insert("dependencies".into(), receipt);
+        }
+        // v1 `data.app_project`: the owner's checkout the session was filed under, and whether its worktree is there.
+        if let Some(owner) = checkout.owner() {
+            data(&mut result).insert(
+                "app_project".into(),
+                json!({"root": owner.display().to_string(), "owner_worktree": checkout.owner_worktree()}),
+            );
         }
         self.merge_accounts(&run.accounts);
         if let Some(session) = run.session_id.as_deref() {
@@ -1424,6 +1481,133 @@ pub(crate) struct SessionCall<'a> {
     pub route: Option<kordlet_types::session::RouteDecision>,
     /// The account a `QuotaDispatch` grant reserved the attempt on ([`job_account`]).
     pub account: Option<String>,
+    /// The job's own variables of an implementation session ([`implementation_vars`]); empty otherwise.
+    pub job: kordlet_proc::env::JobVars,
+    /// The owner's checkout the worktree belongs to (`Checkout::owner`), for the Codex app-server.
+    pub app_root: Option<PathBuf>,
+}
+
+/// The API hosts a provider's CLI reaches by default, when its enrollment names none (`api_hosts`).
+pub fn default_api_hosts(harness: &str) -> &'static [&'static str] {
+    match harness {
+        "claude" => &["api.anthropic.com:443"],
+        "codex" => &["api.openai.com:443", "chatgpt.com:443"],
+        _ => &[],
+    }
+}
+
+/// A provider's egress: the enrollment's `api_hosts` (`"host"` or `"host:port"`, port 443 by default), else
+/// [`default_api_hosts`]. A malformed entry is left out.
+pub fn provider_egress(harness: &str, settings: &Value) -> crate::egress::ProviderEgress {
+    let named: Option<Vec<String>> = settings
+        .get("api_hosts")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
+    let hosts = named.unwrap_or_else(|| default_api_hosts(harness).iter().map(|h| (*h).to_string()).collect());
+    let api_hosts = hosts
+        .iter()
+        .filter_map(|h| {
+            let (host, port) = match h.rsplit_once(':') {
+                Some((host, port)) => (host, port.parse::<u16>().ok()?),
+                None => (h.as_str(), 443),
+            };
+            (!host.is_empty() && !host.contains('/')).then(|| kordlet_net::proxy::AllowEntry::new(host, port))
+        })
+        .collect();
+    crate::egress::ProviderEgress {
+        provider: harness.to_string(),
+        api_hosts,
+    }
+}
+
+/// The egress phase of a stage.
+pub fn egress_phase(stage: &str) -> crate::egress::EgressPhase {
+    use crate::egress::EgressPhase;
+    match stage {
+        "implement" => EgressPhase::Implement,
+        "review" => EgressPhase::Review,
+        "brainstorm" => EgressPhase::Brainstorm,
+        "answer" | "evidence_answer" => EgressPhase::Answer,
+        _ => EgressPhase::Plan,
+    }
+}
+
+/// The hosts a session's egress proxy lets through: its provider's, and for an implementation the project's
+/// (`egress.implement`), as `crate::egress::for_phase` gives them for the stage's phase.
+pub fn session_allowlist(harness: &str, settings: &Value, local: &Value, stage: &str) -> kordlet_net::proxy::Allowlist {
+    let project: crate::egress::ProjectEgress = local
+        .get("egress")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    crate::egress::for_phase(egress_phase(stage), &provider_egress(harness, settings), &project)
+}
+
+/// The egress proxy of a confined session: a session under Kordlet's own OS profile reaches loopback only, so its
+/// provider (and, for an implementation, the hosts its project names, `egress.implement`) are reached through a
+/// loopback CONNECT proxy with the phase's allowlist (`crate::egress::for_phase`); the profile opens the proxy's port and
+/// the session's environment points at it. Nothing is started for any other session (an imported or bypass enrollment,
+/// the CLI's own tool sandbox): v1's behaviour. The proxy stops when the handle is dropped, after the session.
+pub fn confine_egress(
+    sandbox: &mut SessionSandbox,
+    harness: &str,
+    settings: &Value,
+    local: &Value,
+    stage: &str,
+    grant: &LiveGrant,
+) -> Result<Option<kordlet_net::proxy::ProxyHandle>, String> {
+    let Some(profile) = sandbox.profile.clone() else {
+        return Ok(None);
+    };
+    if sandbox.layer != SandboxLayer::KordletOs
+        || profile.net != kordlet_proc::sandbox::profile::NetPolicy::LoopbackOnly
+    {
+        return Ok(None);
+    }
+    let list = session_allowlist(harness, settings, local, stage);
+    let listener = kordlet_net::listen::tcp(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        kordlet_net::NetPolicy::new(),
+    )
+    .map_err(|_| "The session's egress proxy could not start".to_string())?;
+    let handle = kordlet_net::proxy::serve(listener, list, grant)
+        .map_err(|_| "The session's egress proxy could not start".to_string())?;
+    sandbox.profile = Some(crate::egress::confine(profile, &handle));
+    Ok(Some(handle))
+}
+
+/// The job's own variables of an implementation session (v1 `_job_env` and `_runtime_path`, `worker.py:1945-1962`):
+/// the `KORDLET_*` metadata when the project collects evidence (`evidence_globs`), and the runtime's node and Python
+/// directories (and the trusted project Python's) in front of `PATH`. Every other stage gets none. Checked as v1's
+/// `_job_environment` checks them (`kordlet_proc::env::JobVars::validate`).
+pub fn implementation_vars(
+    stage: &str,
+    evidence: Option<(&Path, &str, &str, &str)>,
+    runtime: Option<&PreflightResult>,
+    dependency_python: Option<&str>,
+) -> Result<kordlet_proc::env::JobVars, kordlet_proc::env::JobEnvError> {
+    if stage != "implement" {
+        return Ok(kordlet_proc::env::JobVars::default());
+    }
+    let metadata: Vec<(String, String)> = evidence
+        .map(|(dir, base, job_id, run_id)| {
+            vec![
+                ("KORDLET_EVIDENCE_DIR".to_string(), dir.display().to_string()),
+                ("KORDLET_BASE_COMMIT".to_string(), base.to_string()),
+                ("KORDLET_JOB_ID".to_string(), job_id.to_string()),
+                ("KORDLET_RUN_ID".to_string(), run_id.to_string()),
+            ]
+        })
+        .unwrap_or_default();
+    let mut runtime_path: Vec<PathBuf> = Vec::new();
+    if let Some(rt) = runtime {
+        runtime_path = rt.path_prefixes();
+        if let Some(python) = dependency_python
+            && let Some(parent) = Path::new(python).parent()
+        {
+            runtime_path.push(parent.to_path_buf());
+        }
+    }
+    kordlet_proc::env::JobVars::validate(stage, metadata, runtime_path)
 }
 
 /// The kit a job's attempt runs on, as the claim carries it: the resolved hash and its layers.
@@ -3363,5 +3547,121 @@ pub(crate) mod tests {
         assert_eq!(result["ok"], false, "{result}");
         assert_eq!(result["error"], "artifact_invalid", "{result}");
         assert_eq!(ctl.bodies("/artifacts").len(), 1);
+    }
+
+    // P2-10, tests/test_worker.py (evidence and runtime environment): an implementation whose project collects
+    // evidence gets the `KORDLET_*` metadata in its child's environment, carried with the stripped spec, and no other
+    // stage does; v1's limits refuse a runtime directory that is not absolute and a value with a control character.
+    #[test]
+    fn an_implementation_session_gets_the_jobs_variables_and_no_other_stage_does() {
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented".into(),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            |host| {
+                let mut projects = host.projects();
+                projects.get_mut("demo").unwrap()["evidence_globs"] = json!(["*.png"]);
+                host.set_projects(projects);
+            },
+        );
+        let result = rig.run(rig.job("implement", json!({})));
+        assert_eq!(result["ok"], true, "{result}");
+        let envs = rig.drivers.envs.lock().unwrap().clone();
+        let kordlet_proc::EnvSpec::WithJob { base, job } = &envs[0] else {
+            panic!("{envs:?}")
+        };
+        assert_eq!(
+            **base,
+            kordlet_proc::EnvSpec::InheritStripped,
+            "the base stays stripped"
+        );
+        let names: Vec<&str> = job.metadata.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "KORDLET_EVIDENCE_DIR",
+                "KORDLET_BASE_COMMIT",
+                "KORDLET_JOB_ID",
+                "KORDLET_RUN_ID"
+            ]
+        );
+        assert_eq!(job.metadata[1].1, rig.repo.head());
+        assert!(job.proxy.is_empty(), "no proxy without Kordlet's own profile");
+        let plan = implementation_vars("plan", None, None, None).unwrap();
+        assert_eq!(plan, kordlet_proc::env::JobVars::default());
+        let dir = rig.dir.path();
+        assert!(implementation_vars("implement", Some((dir, "b\u{1}", "j", "r")), None, None).is_err());
+        let runtime = crate::preflight::PreflightResult {
+            ready: true,
+            tools: [("node".to_string(), vec!["relative/node".to_string()])].into(),
+            ..crate::preflight::PreflightResult::default()
+        };
+        assert!(implementation_vars("implement", None, Some(&runtime), None).is_err());
+    }
+
+    // P2-10: a session under Kordlet's own OS profile reaches its provider through a loopback egress proxy that only
+    // lets the phase's hosts through: the profile opens the proxy's port and the session's environment points at it.
+    // A session under another layer starts no proxy (v1's behaviour). A provider's hosts come from its enrollment, else
+    // the defaults.
+    #[test]
+    fn a_confined_session_gets_an_egress_proxy_with_its_phases_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut confined = SessionSandbox {
+            layer: SandboxLayer::KordletOs,
+            profile: Some(kordlet_proc::sandbox::profile::SandboxProfile::workspace_write(
+                dir.path(),
+                vec![],
+            )),
+            env: kordlet_proc::EnvSpec::InheritStripped,
+            label: "kordlet_os:workspace_write".into(),
+            mode: kordlet_exec::contract::SandboxMode::WorkspaceWrite,
+            app_root: None,
+        };
+        let grant = kordlet_testkit::sut::test_grant();
+        let local = json!({"egress": {"implement": [{"host": "docs.example.com", "port": 443}]}});
+        let settings = json!({"api_hosts": ["api.example.com", "alt.example.com:8443"]});
+        let handle = confine_egress(&mut confined, "claude", &settings, &local, "implement", &grant)
+            .unwrap()
+            .expect("a proxy");
+        let port = handle.addr().port();
+        assert!(confined.profile.as_ref().unwrap().loopback_ports.contains(&port));
+        let hosts: Vec<(String, u16)> = session_allowlist("claude", &settings, &local, "implement")
+            .entries()
+            .iter()
+            .map(|e| (e.host().to_string(), e.port()))
+            .collect();
+        assert_eq!(
+            hosts,
+            [
+                ("api.example.com".to_string(), 443),
+                ("alt.example.com".to_string(), 8443),
+                ("docs.example.com".to_string(), 443)
+            ]
+        );
+        let env = crate::egress::env(&handle);
+        assert!(
+            env.iter()
+                .any(|(n, v)| n == "HTTPS_PROXY" && v.ends_with(&port.to_string()))
+        );
+        let mut tool = SessionSandbox {
+            layer: SandboxLayer::ProviderTool,
+            profile: None,
+            ..confined.clone()
+        };
+        assert!(
+            confine_egress(&mut tool, "claude", &settings, &local, "implement", &grant)
+                .unwrap()
+                .is_none()
+        );
+        let defaults = provider_egress("codex", &json!({}));
+        assert_eq!(defaults.api_hosts.len(), 2);
+        assert!(
+            provider_egress("claude", &json!({"api_hosts": ["bad/host"]}))
+                .api_hosts
+                .is_empty()
+        );
     }
 }

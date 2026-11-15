@@ -32,6 +32,9 @@ pub enum EnvSpec {
     Allowlist(Vec<String>),
     /// The caller's whole environment, as v1 did. Only for an enrollment the owner marked so; it is badged.
     InheritFull,
+    /// `base`, with the job's own variables applied last ([`JobVars`]): what an implementation session's child gets
+    /// (v1 `_job_environment`), carried through the drivers with the spec.
+    WithJob { base: Box<EnvSpec>, job: JobVars },
 }
 
 impl EnvSpec {
@@ -48,7 +51,22 @@ impl EnvSpec {
     pub fn badge(&self) -> Option<&'static str> {
         match self {
             EnvSpec::InheritFull => Some("full environment"),
+            EnvSpec::WithJob { base, .. } => base.badge(),
             _ => None,
+        }
+    }
+
+    /// This spec with `job`'s variables applied last; the spec itself when `job` sets nothing.
+    pub fn with_job(self, job: JobVars) -> Self {
+        if job == JobVars::default() {
+            return self;
+        }
+        match self {
+            EnvSpec::WithJob { base, job: _ } => EnvSpec::WithJob { base, job },
+            base => EnvSpec::WithJob {
+                base: Box::new(base),
+                job,
+            },
         }
     }
 }
@@ -199,7 +217,13 @@ where
     V: Into<OsString>,
 {
     let service: Vec<(OsString, OsString)> = service_env.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+    if let EnvSpec::WithJob { base, job: own } = spec {
+        let mut out = build_env(base, service, own);
+        apply_job(&mut out, job);
+        return out;
+    }
     let mut out: Vec<(OsString, OsString)> = match spec {
+        EnvSpec::WithJob { .. } => unreachable!("handled above"),
         EnvSpec::InheritFull => service,
         EnvSpec::InheritStripped => keep(service, |n, v| strip_reason(n, v, &[]).is_none()),
         EnvSpec::InheritStrippedWith { pass } => keep(service, |n, v| strip_reason(n, v, pass).is_none()),
@@ -211,11 +235,18 @@ where
             listed && !is_provider_name(&u) && !is_provider_value(v) && !is_loader_name(&u)
         }),
     };
-    for (name, value) in &job.metadata {
-        set(&mut out, OsString::from(name), OsString::from(value));
+    apply_job(&mut out, job);
+    out
+}
+
+/// Sets the job's variables in a built environment: its metadata, the egress proxy's variables, and its runtime
+/// directories in front of `PATH`.
+fn apply_job(out: &mut Vec<(OsString, OsString)>, job: &JobVars) {
+    for (name, value) in job.metadata.iter().chain(&job.proxy) {
+        set(out, OsString::from(name), OsString::from(value));
     }
     if !job.runtime_path.is_empty() {
-        let current = get(&out, "PATH").unwrap_or_default();
+        let current = get(out, "PATH").unwrap_or_default();
         let mut dirs: Vec<PathBuf> = Vec::new();
         for dir in &job.runtime_path {
             if !dirs.contains(dir) {
@@ -226,9 +257,8 @@ where
         let mut joined = std::env::join_paths(&dirs).unwrap_or_default();
         joined.push(if cfg!(windows) { ";" } else { ":" });
         joined.push(current);
-        set(&mut out, OsString::from("PATH"), joined);
+        set(out, OsString::from("PATH"), joined);
     }
-    out
 }
 
 fn keep(env: Vec<(OsString, OsString)>, f: impl Fn(&OsStr, &OsStr) -> bool) -> Vec<(OsString, OsString)> {
@@ -280,13 +310,26 @@ pub fn apply(spec: &EnvSpec, command: &mut std::process::Command) {
     command.envs(env);
 }
 
-/// The job's own variables: worker-owned `KORDLET_*` metadata and the runtime path, both implement-stage only.
+/// The job's own variables: worker-owned `KORDLET_*` metadata and the runtime path, both implement-stage only, and the
+/// egress proxy's variables of a confined session ([`JobVars::with_proxy`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobVars {
     pub metadata: Vec<(String, String)>,
     /// Directories put in front of `PATH`, deduplicated in order.
     pub runtime_path: Vec<PathBuf>,
+    /// The proxy variables of the session's egress proxy (`HTTPS_PROXY` and the like), set by the worker itself.
+    pub proxy: Vec<(String, String)>,
 }
+
+/// The names [`JobVars::with_proxy`] takes: the proxy variables in both cases.
+pub const PROXY_NAMES: &[&str] = &[
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+];
 
 /// The metadata names and their length limits (v1 `JOB_ENV_LIMITS`, `adapters.py:42-43`).
 pub const JOB_ENV_LIMITS: &[(&str, usize)] = &[
@@ -312,6 +355,19 @@ fn has_control(value: &str) -> bool {
 }
 
 impl JobVars {
+    /// These variables with the egress proxy's: only [`PROXY_NAMES`] are taken, each value free of control
+    /// characters; anything else is refused.
+    pub fn with_proxy(mut self, vars: Vec<(String, String)>) -> Result<Self, JobEnvError> {
+        if vars
+            .iter()
+            .any(|(n, v)| !PROXY_NAMES.contains(&n.as_str()) || v.is_empty() || v.len() > 4096 || has_control(v))
+        {
+            return Err(JobEnvError::InvalidMetadata);
+        }
+        self.proxy = vars;
+        Ok(self)
+    }
+
     /// Checks the job's variables as v1's `_job_environment` does (`adapters.py:660-682`): only the implement stage
     /// takes any; metadata names come from [`JOB_ENV_LIMITS`], values are non-blank, within their limit and free of
     /// control characters; the runtime path has at most 8 absolute, existing directories of at most 4096 characters.
@@ -345,7 +401,11 @@ impl JobVars {
                 return Err(JobEnvError::InvalidMetadata);
             }
         }
-        Ok(JobVars { metadata, runtime_path })
+        Ok(JobVars {
+            metadata,
+            runtime_path,
+            proxy: Vec::new(),
+        })
     }
 }
 
@@ -515,5 +575,48 @@ mod tests {
         assert!(out.contains("KORDLET_TEST_INHERITED=preserved"));
         assert!(!out.contains("planted-provider-value"));
         assert!(!out.contains("planted-generic-value"));
+    }
+
+    // A spec carrying the job's variables (what a driver passes on with the child's environment) builds the base
+    // spec, then sets the metadata, the egress proxy's variables and the runtime directories in front of PATH; the
+    // base's stripping still holds and its badge is kept. Only the proxy names are taken as proxy variables.
+    #[test]
+    fn a_spec_with_the_jobs_variables_applies_them_after_its_base() {
+        let d = std::env::temp_dir();
+        let job = JobVars::validate(
+            "implement",
+            vec![("KORDLET_JOB_ID".into(), "job-1".into())],
+            vec![d.clone()],
+        )
+        .unwrap()
+        .with_proxy(vec![("HTTPS_PROXY".into(), "http://127.0.0.1:9".into())])
+        .unwrap();
+        let spec = EnvSpec::InheritStripped.with_job(job.clone());
+        assert!(matches!(spec, EnvSpec::WithJob { .. }));
+        assert_eq!(
+            EnvSpec::InheritStripped.with_job(JobVars::default()),
+            EnvSpec::InheritStripped
+        );
+        let built = build_env(&spec, service(), &JobVars::default());
+        let get = |k: &str| {
+            built
+                .iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(get("KORDLET_JOB_ID").as_deref(), Some("job-1"));
+        assert_eq!(get("HTTPS_PROXY").as_deref(), Some("http://127.0.0.1:9"));
+        assert!(get("PATH").unwrap().starts_with(&d.display().to_string()));
+        assert!(
+            !built
+                .iter()
+                .any(|(_, v)| v.to_string_lossy().contains("planted-provider-value"))
+        );
+        assert_eq!(EnvSpec::InheritFull.with_job(job).badge(), Some("full environment"));
+        assert!(
+            JobVars::default()
+                .with_proxy(vec![("LD_PRELOAD".into(), "/x".into())])
+                .is_err()
+        );
     }
 }

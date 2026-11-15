@@ -2,5 +2,7 @@
 package = "P2-10"
 
 [added]
-kordlet-worker = 21
+kordlet-worker = 23
 kordlet-cli = 2
+kordlet-proc = 1
+kordlet-targets = 1

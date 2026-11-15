@@ -264,6 +264,9 @@ pub struct SessionSandbox {
     /// The confinement the session runs under. A permission mode of `full_access` or `bypass_permissions` unconfines
     /// a session only on a bypass enrollment; on a sandboxed one it means writing the workspace.
     pub mode: SandboxMode,
+    /// The owner's checkout the session's worktree belongs to (the app project's root): the Codex app-server files
+    /// the session's thread under it (v1 `_app_project_root`).
+    pub app_root: Option<PathBuf>,
 }
 
 /// Chooses the sandbox of one session from the enrollment, the stage's mode and the node's attestation.
@@ -334,6 +337,7 @@ pub fn session_sandbox(
         env,
         label: format!("{layer_name}:{mode_name}"),
         mode,
+        app_root: None,
     })
 }
 
