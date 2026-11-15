@@ -218,7 +218,7 @@ async fn stops_answers_503_without_a_classifier() {
     let (_dir, _state, router) = seeded(false);
     let (status, body) = call(&router, "/api/v2/stops", Some(ADMIN)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(body["error"].as_str().unwrap().contains("classifier"));
+    assert!(body["error"]["message"].as_str().unwrap().contains("classifier"));
 }
 
 #[tokio::test]
@@ -274,7 +274,8 @@ async fn only_the_owner_reads_these_surfaces() {
     for path in ["/api/v2/ask?q=status", "/api/v2/stops", "/api/v2/time?week=current"] {
         let (status, body) = call(&router, path, Some(BRAIN)).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
-        assert_eq!(body["error"], "Workspace owner authentication required");
+        assert_eq!(body["error"]["message"], "Workspace owner authentication required");
+        assert_eq!(body["error"]["code"], "forbidden");
         let (status, _) = call(&router, path, None).await;
         assert_ne!(status, StatusCode::OK, "{path} answered without credentials");
     }

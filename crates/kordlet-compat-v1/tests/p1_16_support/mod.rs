@@ -235,7 +235,13 @@ pub fn text(r: &Response) -> String {
 }
 
 pub fn error_of(r: &Response) -> String {
-    json_of(r)["error"].as_str().unwrap_or_default().to_string()
+    // v1's `{"error": text}`, or the v2 envelope's message on `/api/v2` routes.
+    let body = json_of(r);
+    body["error"]
+        .as_str()
+        .or_else(|| body["error"]["message"].as_str())
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// The project policy the facade tests share.

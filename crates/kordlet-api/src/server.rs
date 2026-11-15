@@ -101,8 +101,68 @@ fn keyless_headers(state: &AppState, headers: &http::HeaderMap) -> Result<(), cr
     Ok(())
 }
 
+/// The stable code of a v2 error answered without one, from its status (as `V2Error::code` names the causes).
+fn v2_code(status: http::StatusCode, message: &str) -> &'static str {
+    match status.as_u16() {
+        400 => "bad_request",
+        403 => "forbidden",
+        404 if message == "Unknown route" => "unknown_route",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        409 => "conflict",
+        413 => "payload_too_large",
+        415 => "unsupported_media_type",
+        422 => "unprocessable",
+        429 => "rate_limited",
+        503 => "unavailable",
+        s if s >= 500 => "internal",
+        _ => "error",
+    }
+}
+
+/// Every error of `/api/v2/` has the one v2 shape, `{"error": {"code", "message", "detail"}}` (`docs/v2/api.md`),
+/// whatever answered it: a route still written with v1's `ApiError`, an extractor's refusal (the caller's identity, a
+/// body or path that does not parse), the origin check or the unrouted answer. A v1-shaped body (`{"error": text}`)
+/// or a plain-text refusal is rewritten here with its status and headers kept; an envelope passes as it is. `/api/v1`
+/// is never touched.
+async fn v2_errors(request: Request, next: Next) -> Response {
+    let v2 = request.uri().path().starts_with("/api/v2/");
+    let response = next.run(request).await;
+    if !v2 || !(response.status().is_client_error() || response.status().is_server_error()) {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
+        let envelope = crate::errors::V2Error::from(ApiError::Internal);
+        return envelope.into_response();
+    };
+    let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+    // Only exactly v1's body (one `error` text) is rewritten: any other JSON answer keeps every field it has.
+    let message = match parsed.as_ref().and_then(Value::as_object) {
+        Some(o) if o.len() == 1 && o.get("error").is_some_and(Value::is_string) => {
+            o["error"].as_str().unwrap_or_default().to_string()
+        }
+        Some(_) => return Response::from_parts(parts, Body::from(bytes)),
+        None if parsed.is_some() => return Response::from_parts(parts, Body::from(bytes)),
+        None => String::from_utf8_lossy(&bytes).trim().chars().take(300).collect(),
+    };
+    let message = if message.is_empty() {
+        parts.status.canonical_reason().unwrap_or("Error").to_string()
+    } else {
+        message
+    };
+    let envelope = kordlet_types::api::common::ErrorEnvelope::new(v2_code(parts.status, &message), message);
+    let body = crate::errors::py_json(&serde_json::to_value(&envelope).unwrap_or(Value::Null));
+    parts.headers.remove(http::header::CONTENT_LENGTH);
+    parts.headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static(crate::errors::JSON),
+    );
+    Response::from_parts(parts, Body::from(body))
+}
+
 /// The whole application: this crate's routes, the routers the binary passes in, the origin check, the v2 mutation
-/// headers, the security headers and the unrouted answer.
+/// headers, the v2 error shape, the security headers and the unrouted answer.
 pub fn app(state: AppState, extra: Vec<Router<AppState>>) -> Router {
     let mut router = crate::routes();
     for r in extra {
@@ -113,6 +173,7 @@ pub fn app(state: AppState, extra: Vec<Router<AppState>>) -> Router {
         .method_not_allowed_fallback(unrouted)
         .layer(middleware::from_fn_with_state(state.clone(), check_v2_mutation))
         .layer(middleware::from_fn_with_state(state.clone(), check_origin))
+        .layer(middleware::from_fn(v2_errors))
         .layer(middleware::map_response(crate::headers::secure))
         .with_state(state)
 }

@@ -13,7 +13,8 @@ API (`/api/v1`) stays served unchanged by the compatibility facade while v1 clie
   different body is `409 idempotency_mismatch`.
 - **Errors** have one shape: `{"error": {"code", "message", "detail"}}`. `code` is stable (`bad_request`,
   `not_found`, `conflict`, `forbidden`, `idempotency_mismatch`, `memory_unavailable`, ...); `message` is a sentence
-  for people.
+  for people. This holds for every `/api/v2/` answer, including a refused credential, a body that does not parse
+  and an unknown path; only MCP (`/api/v2/mcp`), once authenticated, answers in JSON-RPC's own error object.
 - **Lists** are pages: `{"items", "next", "seq"}`. Pass `next` as `cursor` for the next page. `seq` is the journal
   sequence the page was read at: follow the stream from it and nothing committed in between is lost.
 
