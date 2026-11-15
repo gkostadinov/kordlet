@@ -93,6 +93,60 @@ pub fn v1_stream(run_id: Option<&str>) -> String {
     }
 }
 
+/// The kind of the documents that keep a v1 row verbatim (`{table, key, row}`; `kordlet_compat_v1::import::settings`
+/// writes them on import, and the mirror writes their rows back into v1's tables at handback).
+pub const V1_PASSTHROUGH: EntityKind = EntityKind::new("v1_passthrough");
+
+/// The id of the passthrough document of a v1 row: `<table>/<canonical JSON of its key>`.
+pub fn v1_passthrough_id(table: &str, key: &Value) -> String {
+    format!("{table}/{}", kordlet_types::canonical::canonical_string(key))
+}
+
+/// A v1 idempotency receipt as v1's own table holds it (`submissions(key, run_id, digest)`,
+/// `board_submissions(id, card_id, digest)`): what the key answered and the hex digest of its first input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V1Receipt {
+    pub response: String,
+    pub digest_hex: String,
+}
+
+/// The v1 receipt of `key` in `table`, whose answer is in column `response`, if a v1 row of it is kept: imported from
+/// v1, or written with a receipt of this controller ([`v1_receipt_event`]).
+///
+/// The journal keeps its own receipts by the key's hash only, which v1 cannot read; v1's tables are keyed by the key
+/// itself. Without the row, a key used under one authority is unknown to the other after a flip or a handback, and
+/// the same key is then answered as a new request (a duplicate card or run) instead of a replay or a conflict.
+pub fn v1_receipt(view: &dyn View, table: &str, response: &str, key: &str) -> Option<V1Receipt> {
+    let doc = view.entity(V1_PASSTHROUGH, &v1_passthrough_id(table, &Value::from(vec![key])))?;
+    let row = doc.get("row")?;
+    Some(V1Receipt {
+        response: row.get(response)?.as_str()?.to_string(),
+        digest_hex: row.get("digest")?.as_str()?.to_string(),
+    })
+}
+
+/// The v1 row of a receipt this controller writes, in v1's form (`key_column`, `response_column`, `digest`), so the
+/// mirror carries it into v1's table at handback and a later flip finds it ([`v1_receipt`]).
+pub fn v1_receipt_event(
+    table: &str,
+    key_column: &str,
+    response_column: &str,
+    key: &str,
+    response: &str,
+    digest_hex: &str,
+) -> NewEvent {
+    let key_value = Value::from(vec![key]);
+    let mut row = Map::new();
+    row.insert(key_column.to_string(), Value::from(key));
+    row.insert(response_column.to_string(), Value::from(response));
+    row.insert("digest".to_string(), Value::from(digest_hex));
+    let mut set = Map::new();
+    set.insert("table".to_string(), Value::from(table));
+    set.insert("key".to_string(), key_value.clone());
+    set.insert("row".to_string(), Value::Object(row));
+    fields_set(V1_PASSTHROUGH, &v1_passthrough_id(table, &key_value), set, Vec::new())
+}
+
 /// A field change. The actor is left empty: `decide` fills it with the submitter.
 pub fn fields_set(kind: EntityKind, id: &str, set: Map<String, Value>, unset: Vec<String>) -> NewEvent {
     NewEvent {

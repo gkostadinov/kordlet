@@ -627,15 +627,25 @@ pub(crate) fn create_with(
         fields.push(json!({"ci_autofix": ci_autofix}));
     }
     let digest = sha256(py_dumps(&Value::Array(fields)).as_bytes()).to_vec();
-    if let Some(key) = &request_id
-        && let Some(prior) = ctx.view.idem(BOARD_SUBMISSIONS, key)
-    {
-        if prior.digest != digest {
+    let digest_hex = hex::encode(&digest);
+    // This controller's receipt, else v1's row of it (a card v1 created before a flip, or one created here before a
+    // handback and a later flip).
+    let prior = request_id.as_ref().and_then(|key| {
+        ctx.view
+            .idem(BOARD_SUBMISSIONS, key)
+            .map(|p| (p.digest == digest, p.response))
+            .or_else(|| {
+                crate::view::v1_receipt(ctx.view, BOARD_SUBMISSIONS, "card_id", key)
+                    .map(|r| (r.digest_hex == digest_hex, r.response))
+            })
+    });
+    if let Some((same, card_id)) = prior {
+        if !same {
             return Err(Rejection::Conflict(
                 "Card idempotency key was used for a different task".to_string(),
             ));
         }
-        let card = raw_in(ctx.view, &prior.response)?;
+        let card = raw_in(ctx.view, &card_id)?;
         return Ok(Decision::reply(Reply::V1(Value::Object(public_pure(ctx, card)?))));
     }
     let now = now_text(ctx.now);
@@ -687,6 +697,15 @@ pub(crate) fn create_with(
         None,
     ));
     if let Some(key) = request_id {
+        // v1's `INSERT INTO board_submissions`, kept as v1's row so the handback mirror carries the key.
+        work.d.events.push(crate::view::v1_receipt_event(
+            BOARD_SUBMISSIONS,
+            "id",
+            "card_id",
+            &key,
+            &card_id,
+            &digest_hex,
+        ));
         work.d.idem = Some(IdemRecord {
             scope: BOARD_SUBMISSIONS.to_string(),
             key,
@@ -2021,6 +2040,51 @@ mod tests {
         assert_eq!(again["id"], first["id"]);
         assert_eq!(w.view.docs_of(&card_entity::KIND).count(), 1);
         assert_eq!(w.fake.called("submit"), 1);
+        assert_eq!(
+            w.create(json!({"description": "A different request", "idempotency_key": "logical-card"})),
+            Err(Rejection::Conflict(
+                "Card idempotency key was used for a different task".to_string()
+            ))
+        );
+        assert_eq!(w.view.docs_of(&card_entity::KIND).count(), 1);
+    }
+
+    // The receipt is also kept as v1's own `board_submissions` row (the key itself, the card, the hex digest of v1's
+    // `json.dumps(fields, sort_keys=True)`), which the mirror writes back at handback, and a key known only by such a
+    // row (v1 created the card before a flip; this controller created it before a handback and a flip back) is a
+    // replay or a conflict, never a second card.
+    #[test]
+    fn a_card_receipt_is_kept_as_v1s_row_and_a_v1_row_alone_answers_the_key() {
+        let mut w = World::new();
+        let body = json!({"description": "One logical request", "idempotency_key": "logical-card"});
+        let first = w.create(body.clone()).unwrap();
+        let row = crate::view::v1_receipt(&w.view, BOARD_SUBMISSIONS, "card_id", "logical-card").expect("v1's row");
+        assert_eq!(row.response, first["id"].as_str().unwrap());
+        let fields = json!([
+            "demo",
+            "One logical request",
+            "One logical request",
+            null,
+            null,
+            true,
+            true,
+            "backlog",
+            null,
+            null
+        ]);
+        assert_eq!(row.digest_hex, hex::encode(sha256(py_dumps(&fields).as_bytes())));
+        let passthrough = w
+            .view
+            .entity(crate::view::V1_PASSTHROUGH, "board_submissions/[\"logical-card\"]")
+            .unwrap();
+        assert_eq!(passthrough["key"], json!(["logical-card"]));
+        assert_eq!(
+            passthrough["row"],
+            json!({"id": "logical-card", "card_id": first["id"], "digest": row.digest_hex})
+        );
+        // Only v1's row: this controller's own receipt is not there.
+        w.view.idem.clear();
+        assert_eq!(w.create(body.clone()).unwrap()["id"], first["id"]);
         assert_eq!(
             w.create(json!({"description": "A different request", "idempotency_key": "logical-card"})),
             Err(Rejection::Conflict(

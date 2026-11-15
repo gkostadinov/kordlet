@@ -217,6 +217,18 @@ mod tests {
     }
 
     #[test]
+    fn the_domain_writes_v1_receipts_as_these_passthrough_documents() {
+        // The deciders keep v1's idempotency rows (`board_submissions`, `submissions`) as passthrough documents, so
+        // the mirror writes them back at handback: the kind and the id must be these.
+        assert_eq!(PASSTHROUGH, kordlet_domain::view::V1_PASSTHROUGH);
+        let key = json!(["logical-card"]);
+        assert_eq!(
+            passthrough_id("board_submissions", &key),
+            kordlet_domain::view::v1_passthrough_id("board_submissions", &key)
+        );
+    }
+
+    #[test]
     fn passthrough_documents_name_table_and_key() {
         let row = setting("custom:thing", json!({"a": 1}));
         let Op::Doc { kind, id, doc } = passthrough_op(&row, &json!({"key": "custom:thing", "data": {"a": 1}})) else {

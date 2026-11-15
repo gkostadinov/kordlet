@@ -983,14 +983,25 @@ pub fn submit(
     }
     let digest_text = py::dumps(&Value::Array(digest_fields), true);
     let digest = kordlet_types::sha256(digest_text.as_bytes()).to_vec();
-    if let Some(prior) = ctx.view.idem(SUBMISSIONS_SCOPE, &key) {
-        let same = prior.digest == digest || prior.digest == hex::encode(&digest).into_bytes();
+    // This controller's receipt, else v1's row of it (a run v1 created before a flip).
+    let prior = ctx
+        .view
+        .idem(SUBMISSIONS_SCOPE, &key)
+        .map(|p| {
+            let same = p.digest == digest || p.digest == hex::encode(&digest).into_bytes();
+            (same, p.response)
+        })
+        .or_else(|| {
+            crate::view::v1_receipt(ctx.view, SUBMISSIONS_SCOPE, "run_id", &key)
+                .map(|r| (r.digest_hex == hex::encode(&digest), r.response))
+        });
+    if let Some((same, run_id)) = prior {
         if !same {
             return Err(Rejection::Conflict(
                 "Idempotency key was already used with different input".into(),
             ));
         }
-        let run = ctx.view.run(&prior.response).ok_or(Rejection::NotFound)?;
+        let run = ctx.view.run(&run_id).ok_or(Rejection::NotFound)?;
         let public = public_run(ctx.view, ctx.config, &run, ctx.now);
         return Ok(Decision::reply(Reply::V1(public)));
     }
@@ -1049,6 +1060,15 @@ pub fn submit(
         put_card(ctx, &mut out, &stored, card);
         lane_card = Some(card_id);
     }
+    // v1's `INSERT INTO submissions`, kept as v1's row so the handback mirror carries the key.
+    out.push(crate::view::v1_receipt_event(
+        SUBMISSIONS_SCOPE,
+        "key",
+        "run_id",
+        &key,
+        run.id(),
+        &hex::encode(&digest),
+    ));
     let receipt = IdemRecord {
         scope: SUBMISSIONS_SCOPE.to_string(),
         key,
@@ -2752,6 +2772,7 @@ mod tests {
             kinds(&decision.events),
             [
                 "run.fields_set",
+                "v1_passthrough.fields_set",
                 "message.fields_set",
                 "step.fields_set",
                 "job.queued",
@@ -2777,6 +2798,14 @@ mod tests {
         assert_eq!(
             receipt.receipt.digest,
             kordlet_types::sha256(digest_input.as_bytes()).to_vec()
+        );
+        // v1's `submissions` row of the receipt, as v1 writes it: the key itself and the hex digest.
+        assert_eq!(
+            crate::view::v1_receipt(&world.view, SUBMISSIONS_SCOPE, "run_id", "one"),
+            Some(crate::view::V1Receipt {
+                response: public["id"].as_str().unwrap().to_string(),
+                digest_hex: hex::encode(kordlet_types::sha256(digest_input.as_bytes())),
+            })
         );
         let planner = world.step_of(public["id"].as_str().unwrap(), "plan");
         let prompt = planner.prompt.as_deref().unwrap();
