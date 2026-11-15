@@ -15,10 +15,12 @@
 //! A kit never makes recovery longer or less bounded than the builtin. A variant's table is the builtin's with the
 //! variant's entries laid over it (budgets by class, ladders by code, class defaults by class), and every ladder it
 //! changes ([`admissible`]) keeps the builtin's budget class for that code, uses a wait remedy only where the builtin
-//! ladder for that code already waits, and ends in a wait or a stop when its budget is zero. Applied, a changed ladder
-//! is strict: a limit of zero is zero attempts (the builtin's `none` ladders keep their meaning only as the builtin
-//! wrote them), the decision keeps v1's budget label so v1's own totals (infrastructure 8, code repairs, replans)
-//! still count it, and a replan counts as one against the replan ceiling whatever ladder produced it.
+//! ladder for that code already waits, and ends in a wait or a stop when its budget is zero. Every ladder applied, the
+//! builtin's included, follows the same rules: a limit of zero is zero attempts (so a `none` ladder holds only waits
+//! and stops), the decision keeps v1's budget label so v1's own totals (infrastructure 8, code repairs, replans)
+//! still count it, a spent budget takes the ladder's wait when it has one (a recoverable failure parks instead of
+//! stopping for the owner) and is a stop otherwise, and a replan counts as one against the replan ceiling whatever
+//! ladder produced it. Every ladder therefore ends in success, a wait or a stop, inside v1's totals.
 //!
 //! This file is a frozen safety surface (`frozen.d/`): the ceilings and the stop rule live here.
 
@@ -395,9 +397,10 @@ pub fn apply(
 
 /// [`apply`] by the ladder table `table` (a card's kit's, from [`parse_variant`]): whether a ladder decided, so the
 /// caller records the kit only when its table was used. The ceilings hold here too: a ladder's limit is clamped by its
-/// budget class's ceiling, and a ladder whose budget class has none leaves v1's decision standing. A ladder that is
-/// not the builtin's for the failure code is checked again ([`admissible`]; one that fails leaves v1's decision
-/// standing) and applied strictly: zero is zero attempts, the decision keeps v1's budget label (a replan's is
+/// budget class's ceiling, and a ladder whose budget class has none leaves v1's decision standing. Every ladder, the
+/// builtin's included, is checked again ([`admissible`], against the builtin's ladder for the code; one that fails
+/// leaves v1's decision standing) and applied by the same rules: zero is zero attempts, a spent budget takes the
+/// ladder's first wait when it has one and is a stop otherwise, the decision keeps v1's budget label (a replan's is
 /// `replan`), and a replan past the replan ceiling is a stop.
 pub fn apply_on(
     table: &Table,
@@ -422,9 +425,10 @@ pub fn apply_on(
         return false;
     };
     let limit = ladder.limit.clamp(0, cap);
-    let base = builtin().ladder_for(class, &code);
-    let strict = base != Some(ladder);
-    if strict && !base.is_some_and(|b| admissible(ladder, b).is_ok()) {
+    // The builtin's own ladder is held to the same rules as a kit's (against itself), so every ladder applied here is
+    // admissible: it ends in a wait or a stop when its budget is zero.
+    let base = builtin().ladder_for(class, &code).unwrap_or(ladder);
+    if admissible(ladder, base).is_err() {
         return false;
     }
     let used = history
@@ -439,13 +443,22 @@ pub fn apply_on(
         .count();
     let next = step(ladder, used);
     let mut action = next.action;
-    // The builtin's own ladders read a zero limit as "no ladder limit" (v1's totals still bound them); a kit's is zero.
-    let spent = used as i64 >= limit && (strict || limit > 0);
-    if action.is_applied() && spent {
-        action = RecoveryAction::Stop;
+    let mut rung = next.rung;
+    // A zero limit is zero attempts, for the builtin's ladders as for a kit's. A spent budget on a ladder that can wait
+    // (a busy or locked workspace parks until the holder ends) takes its first wait instead of stopping for the owner:
+    // the failure recovers by waiting, uncounted, still bounded by the elapsed limit and liveness. A ladder without a
+    // wait stops.
+    if action.is_applied() && used as i64 >= limit {
+        match ladder.remedies.iter().position(|r| r.action() == RecoveryAction::Wait) {
+            Some(wait) => {
+                action = RecoveryAction::Wait;
+                rung = wait;
+            }
+            None => action = RecoveryAction::Stop,
+        }
     }
     let replan_cap = ceiling("replan").unwrap_or(0);
-    if strict && action == RecoveryAction::Replan && decision.counts.replan >= replan_cap {
+    if action == RecoveryAction::Replan && decision.counts.replan >= replan_cap {
         action = RecoveryAction::Stop;
     }
     action = match action {
@@ -454,14 +467,11 @@ pub fn apply_on(
         other => other,
     };
     decision.action = action;
-    decision.budget = if !strict {
-        Some(ladder.budget.clone())
-    } else if action == RecoveryAction::Replan {
-        Some("replan".to_string())
-    } else {
-        decision.budget.clone()
-    };
-    decision.reason = format!("ladder:{}.{code}:{}", class.as_str(), next.rung);
+    // v1's label stays, so v1's own totals count the decision; a replan counts as a replan whatever produced it.
+    if action == RecoveryAction::Replan {
+        decision.budget = Some("replan".to_string());
+    }
+    decision.reason = format!("ladder:{}.{code}:{rung}", class.as_str());
     true
 }
 
@@ -503,9 +513,9 @@ mod tests {
             "past the end the stop holds"
         );
         assert!(ladder.default.is_some());
-        // Quota spends no budget and ends waiting for the reset.
+        // Quota switches account or provider within the infrastructure budget and ends waiting for the reset.
         let quota = table.ladder_for(FailureClass::Quota, "window_exhausted").unwrap();
-        assert_eq!(quota.limit, 0);
+        assert_eq!((quota.budget.as_str(), quota.limit), ("infrastructure", 8));
         assert_eq!(step(quota, 5).remedy, Remedy::ParkUntil);
     }
 
@@ -557,7 +567,7 @@ mod tests {
         let mut d = decision("unknown", RecoveryAction::Retry);
         apply(&mut d, &applied(0), reported);
         assert_eq!(d.action, RecoveryAction::Retry);
-        assert_eq!(d.budget.as_deref(), Some("unclassified"));
+        assert_eq!(d.budget, None, "v1's label stays (this v1 decision has none)");
         let mut d = decision("unknown", RecoveryAction::Retry);
         apply(&mut d, &applied(1), reported);
         assert_eq!(
@@ -746,7 +756,7 @@ mod tests {
             assert_eq!(d, v1(RecoveryAction::Retry, "infrastructure", 0));
         }
         // A park where the builtin parks is allowed, in its class.
-        assert!(parse_variant(&ladder("quota.window_exhausted", "\"park_until\"", "none")).is_ok());
+        assert!(parse_variant(&ladder("quota.window_exhausted", "\"park_until\"", "infrastructure")).is_ok());
         // Escalations: each counts as a replan, and one past the replan ceiling is a stop, whatever the ladder.
         let escalate = parse_variant(&ladder(
             "code.tests_failed",
@@ -771,15 +781,118 @@ mod tests {
             ));
             assert_eq!(d.action, RecoveryAction::Stop, "escalation {}", used + 1);
         }
-        // The builtin's own ladders are unchanged: a zero limit there is still no ladder limit.
+    }
+
+    // With the flag on, every builtin ladder ends in success, a wait or a stop, inside v1's totals: it is admissible
+    // against itself (a ladder without a budget holds only waits and stops), every ladder with an applied remedy has a
+    // budget that stops it, the decision keeps v1's label so v1 counts it, and an escalation is a replan, one at most.
+    #[test]
+    fn every_builtin_ladder_ends_or_is_bounded_inside_v1s_totals() {
+        let table = builtin();
+        for (class, code) in CODES {
+            let ladder = table.ladder_for(*class, code).unwrap();
+            let name = format!("{}.{code}", class.as_str());
+            admissible(ladder, ladder).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let applies = ladder.remedies.iter().any(|r| r.action().is_applied());
+            assert!(!applies || ladder.limit > 0, "{name}: an applied remedy needs a budget");
+            // Walked far past its end, the ladder has stopped, or waits; never another applied attempt.
+            let mut d = v1(RecoveryAction::Retry, "infrastructure", 1);
+            let walked = applied(ladder.limit.max(0) as usize + ladder.remedies.len(), "retry");
+            assert!(apply_on(table, &mut d, &walked, Some(&name)), "{name}");
+            assert!(
+                matches!(d.action, RecoveryAction::Stop | RecoveryAction::Wait),
+                "{name}: {:?}",
+                d.action
+            );
+            assert_eq!(d.budget.as_deref(), Some("infrastructure"), "{name}: v1's label");
+        }
+        // The cases the review named. A busy workspace or a locked one, and a capacity failure in general, no longer
+        // move nodes without end: other_node is bounded by the infrastructure budget, then a stop.
+        for code in ["capacity.workspace_busy", "workspace.locked", "capacity.node_offline"] {
+            let ladder = table
+                .ladder_for(code_of(Some(code), "").0, code.split_once('.').unwrap().1)
+                .unwrap();
+            assert_eq!((ladder.budget.as_str(), ladder.limit), ("infrastructure", 8), "{code}");
+            let mut d = v1(RecoveryAction::Failover, "infrastructure", 0);
+            assert!(apply_on(table, &mut d, &applied(7, "failover"), Some(code)));
+            assert!(
+                d.action.is_applied() || d.action == RecoveryAction::Wait,
+                "{code}: {:?}",
+                d.action
+            );
+            // After 8 moves the ladder parks (its wait, uncounted) rather than stopping for the owner: waiting for the
+            // holder recovers by itself.
+            for moves in [8, 20] {
+                let mut d = v1(RecoveryAction::Failover, "infrastructure", 0);
+                assert!(apply_on(table, &mut d, &applied(moves, "failover"), Some(code)));
+                assert_eq!(d.action, RecoveryAction::Wait, "{code} after {moves} moves");
+                assert_eq!(ladder.remedies[0], Remedy::ParkUntil, "{code}");
+                assert!(d.reason.ends_with(":0"), "{code}: {}", d.reason);
+                assert_eq!(d.budget.as_deref(), Some("infrastructure"));
+            }
+        }
+        // A ladder without a wait still stops when its budget is spent: a moved destination after 12 iterations.
+        let mut d = v1(RecoveryAction::Retry, "infrastructure", 0);
+        assert!(apply_on(
+            table,
+            &mut d,
+            &applied(12, "retry"),
+            Some("destination.moved")
+        ));
+        assert_eq!(d.action, RecoveryAction::Stop);
+        // A low disk keeps its owner stop however long it ran.
         let mut d = v1(RecoveryAction::Failover, "infrastructure", 0);
         assert!(apply_on(
-            builtin(),
+            table,
             &mut d,
-            &applied(5, "failover"),
-            Some("capacity.workspace_busy")
+            &applied(8, "failover"),
+            Some("capacity.disk_low")
         ));
-        assert_eq!((d.action, d.budget.as_deref()), (RecoveryAction::Retry, Some("none")));
+        assert_eq!(d.action, RecoveryAction::Stop);
+        // A low disk evicts, tries one other node, then stops for the owner; its other-node rung is budgeted too.
+        let disk = table.ladder_for(FailureClass::Capacity, "disk_low").unwrap();
+        assert_eq!((disk.budget.as_str(), disk.limit), ("infrastructure", 8));
+        let mut d = v1(RecoveryAction::Failover, "infrastructure", 0);
+        assert!(apply_on(
+            table,
+            &mut d,
+            &applied(2, "failover"),
+            Some("capacity.disk_low")
+        ));
+        assert_eq!(d.action, RecoveryAction::Stop);
+        // A command failure's ladder is labelled with v1's budget, not `unclassified`, so v1's total of 8 counts it.
+        let mut d = v1(RecoveryAction::Retry, "infrastructure", 0);
+        assert!(apply_on(table, &mut d, &[], Some("code.command_failed")));
+        assert_eq!(
+            (d.action, d.budget.as_deref()),
+            (RecoveryAction::Retry, Some("infrastructure"))
+        );
+        // The builtin escalation of a test failure is a replan, and a second replan in the run is a stop.
+        let tests_failed = table.ladder_for(FailureClass::Code, "tests_failed").unwrap();
+        let rung = tests_failed
+            .remedies
+            .iter()
+            .position(|r| *r == Remedy::EscalateRole)
+            .unwrap();
+        let mut d = v1(RecoveryAction::Repair, "code", 0);
+        assert!(apply_on(
+            table,
+            &mut d,
+            &applied(rung, "repair"),
+            Some("code.tests_failed")
+        ));
+        assert_eq!(
+            (d.action, d.budget.as_deref()),
+            (RecoveryAction::Replan, Some("replan"))
+        );
+        let mut d = v1(RecoveryAction::Repair, "code", 1);
+        assert!(apply_on(
+            table,
+            &mut d,
+            &applied(rung, "repair"),
+            Some("code.tests_failed")
+        ));
+        assert_eq!((d.action, d.budget.as_deref()), (RecoveryAction::Stop, Some("code")));
     }
 
     #[test]
