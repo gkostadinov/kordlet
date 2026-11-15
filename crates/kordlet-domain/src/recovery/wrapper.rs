@@ -1222,6 +1222,13 @@ fn gather(
             && let Some(evidence) = out.get_mut("evidence").and_then(Value::as_object_mut)
         {
             evidence.insert("attempt_active_s".to_string(), json!(seconds));
+            // Which attempt the seconds belong to: while that step row still carries the attempt, its own interval
+            // already counts it, and the history entry must not count it a second time.
+            evidence.insert("attempt_job_id".to_string(), json!(text_of(job, "id")));
+            evidence.insert(
+                "attempt_no".to_string(),
+                job.get("attempt").cloned().unwrap_or(Value::Null),
+            );
         }
         out
     };
@@ -1335,6 +1342,16 @@ fn active_time(run: &Value, job: &Value, jobs: &[Value], history: &[Value], now:
             continue;
         }
         counted.push(failure);
+        let evidence = entry.get("evidence");
+        let of = |k: &str| evidence.and_then(|e| e.get(k));
+        let still_on_its_row = of("attempt_job_id").and_then(Value::as_str).is_some_and(|id| {
+            jobs.iter()
+                .chain(std::iter::once(job))
+                .any(|row| text_of(row, "id") == id && row.get("attempt") == of("attempt_no") && ran(row).is_some())
+        });
+        if still_on_its_row {
+            continue;
+        }
         total += entry
             .get("evidence")
             .and_then(|e| e.get("attempt_active_s"))
@@ -3276,6 +3293,19 @@ mod tests {
         ];
         let (total, attempt) = active_time(&run, &job, &jobs, &history, 2_200.0);
         assert_eq!(attempt, 20.0);
+        // A repair keeps the failed row (its interval counts) beside the history entry naming that same attempt:
+        // counted once, from the row.
+        let failed = json!({"id": "job-f", "status": "failed", "attempt": 1,
+            "started_at": t(1_600), "completed_at": t(1_640)});
+        let mut repaired = jobs.clone();
+        repaired.push(failed);
+        let mut with_repair = history.clone();
+        with_repair.push(
+            json!({"run_id": "run-1", "failure_id": "f-3", "applied": true, "at": 1_650.0,
+            "evidence": {"attempt_active_s": 40.0, "attempt_job_id": "job-f", "attempt_no": 1}}),
+        );
+        let (repaired_total, _) = active_time(&run, &job, &repaired, &with_repair, 2_200.0);
+        assert_eq!(repaired_total, 570.0 + 40.0, "the failed attempt counts once");
         // 300 (implement) + 200 (running test) + 20 (this attempt) + 50 (f-1, once); not f-0 (before the clock),
         // not f-2 (not applied), not the queued step.
         assert_eq!(total, 570.0);
