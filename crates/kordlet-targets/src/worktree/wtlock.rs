@@ -179,6 +179,14 @@ impl WorktreeLock {
         // A child this process forked holds a copy of a just-released lock until it execs: waited out, not read as a
         // holder (`kordlet_proc::lock::try_lock_settled`).
         match kordlet_proc::lock::try_lock_settled(&file) {
+            // A `remove` may have unlinked the file while this one waited: a lock on the old inode excludes nobody
+            // who opens the path now, so it counts as not taken.
+            Ok(true) if !kordlet_proc::lock::still_at(&file, &lock_path) => {
+                return Err(Busy {
+                    holder: Self::read_holder(dir),
+                    error: None,
+                });
+            }
             Ok(true) => {}
             Ok(false) => {
                 return Err(Busy {

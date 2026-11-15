@@ -31,7 +31,13 @@ pub const FORK_SETTLE: Duration = Duration::from_millis(250);
 /// Takes an exclusive lock on `file` without blocking, trying again for [`FORK_SETTLE`] while it looks held, so a
 /// copy a forked child holds until its exec is not read as another holder. `Ok(false)` when it is still held.
 pub fn try_lock_settled(file: &File) -> std::io::Result<bool> {
-    let deadline = crate::clock::continuous_us().saturating_add(FORK_SETTLE.as_micros() as u64);
+    try_lock_settled_within(file, FORK_SETTLE)
+}
+
+/// [`try_lock_settled`], trying again for at most `settle` (never more than [`FORK_SETTLE`]), so a caller with a
+/// deadline of its own does not overshoot it.
+pub fn try_lock_settled_within(file: &File, settle: Duration) -> std::io::Result<bool> {
+    let deadline = crate::clock::continuous_us().saturating_add(settle.min(FORK_SETTLE).as_micros() as u64);
     loop {
         if try_lock(file)? {
             return Ok(true);
@@ -40,6 +46,25 @@ pub fn try_lock_settled(file: &File) -> std::io::Result<bool> {
             return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Whether `file` is still the file at `path`: after a lock is taken on a file that may have been unlinked (a lock
+/// file removed and created again), the lock is on the old inode and excludes nobody who opens the path now. On
+/// Windows an open file cannot be deleted, so it always is.
+pub fn still_at(file: &File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (file.metadata(), std::fs::symlink_metadata(path)) {
+            (Ok(open), Ok(now)) => open.dev() == now.dev() && open.ino() == now.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        true
     }
 }
 
@@ -72,7 +97,7 @@ impl StateLock {
     pub fn acquire(dir: &Path) -> Result<Self, LockBusy> {
         let path = dir.join(LOCK_FILE);
         let file = open(&path)?;
-        match try_both(dir, &file) {
+        match try_both(dir, &file, FORK_SETTLE) {
             Ok(Some(v1)) => Ok(StateLock { file, path, v1 }),
             Ok(None) => Err(LockBusy::Held),
             Err(e) => Err(LockBusy::Unavailable(e.to_string())),
@@ -89,7 +114,8 @@ impl StateLock {
         }
         let file = open(&path)?;
         loop {
-            match try_both(dir, &file) {
+            let left = deadline.saturating_sub(crate::clock::continuous_us());
+            match try_both(dir, &file, Duration::from_micros(left)) {
                 Ok(Some(v1)) => {
                     if stop() {
                         return Err(LockBusy::Stopped);
@@ -123,18 +149,21 @@ impl StateLock {
 
 /// Locks `file` and, when the directory has v1's lock file, that one too. `Ok(None)` when either is held elsewhere
 /// (a v1 lock taken here is released when its file is dropped).
-fn try_both(dir: &Path, file: &File) -> std::io::Result<Option<Option<File>>> {
+fn try_both(dir: &Path, file: &File, settle: Duration) -> std::io::Result<Option<Option<File>>> {
+    // One settle window for both locks, so a held directory costs at most `settle` however many locks it has.
+    let until = crate::clock::continuous_us().saturating_add(settle.min(FORK_SETTLE).as_micros() as u64);
+    let left = || Duration::from_micros(until.saturating_sub(crate::clock::continuous_us()));
     let v1_path = dir.join(V1_LOCK_FILE);
     let v1 = if v1_path.exists() {
         let v1 = open(&v1_path).map_err(|e| std::io::Error::other(e.to_string()))?;
-        if !try_lock_settled(&v1)? {
+        if !try_lock_settled_within(&v1, left())? {
             return Ok(None);
         }
         Some(v1)
     } else {
         None
     };
-    if !try_lock_settled(file)? {
+    if !try_lock_settled_within(file, left())? {
         return Ok(None);
     }
     Ok(Some(v1))
@@ -193,6 +222,32 @@ mod tests {
         assert_eq!(text, "original-owner-marker");
         drop(owner);
         assert!(StateLock::acquire(dir.path()).is_ok());
+    }
+
+    // A lock taken on a lock file that was unlinked and created again holds the old inode, which excludes nobody.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_on_an_unlinked_file_is_seen_as_not_at_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        let file = open(&path).unwrap();
+        assert!(still_at(&file, &path));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!still_at(&file, &path), "gone");
+        let _again = open(&path).unwrap();
+        assert!(!still_at(&file, &path), "another inode at the path");
+    }
+
+    // A settle never runs past a caller's shorter wait.
+    #[test]
+    fn a_short_wait_is_not_stretched_by_the_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let _owner = StateLock::acquire(dir.path()).unwrap();
+        let started = crate::clock::continuous_us();
+        let err = StateLock::acquire_wait(dir.path(), Duration::from_millis(20), &|| false).unwrap_err();
+        assert_eq!(err, LockBusy::Held);
+        let elapsed = crate::clock::continuous_us() - started;
+        assert!(elapsed < 200_000, "waited {elapsed} us for a 20 ms wait");
     }
 
     #[test]
