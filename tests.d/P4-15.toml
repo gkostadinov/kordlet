@@ -3,7 +3,7 @@ package = "P4-15"
 
 [added]
 kordlet-cli = 1
-kordlet-compat-v1 = 8
+kordlet-compat-v1 = 9
 kordlet-exec = 2
 kordlet-testkit = 3
 kordlet-worker = 1

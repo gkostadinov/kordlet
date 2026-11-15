@@ -962,7 +962,8 @@ fn linked_loop(
                     if jobs.is_empty() && linked.held_count() == 0 && free_runners() == slots && disk_ok() {
                         jobs.extend(sup.client.claim(None)?);
                     }
-                    for job in jobs {
+                    let mut jobs = jobs.into_iter();
+                    while let Some(job) = jobs.next() {
                         let mut runner = pool.lock().unwrap_or_else(|p| p.into_inner()).pop();
                         let Some(r) = runner.as_mut() else {
                             handoff.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
@@ -971,11 +972,22 @@ fn linked_loop(
                         started += 1;
                         let outcome = sup.run_job(job, r.as_mut());
                         pool.lock().unwrap_or_else(|p| p.into_inner()).extend(runner);
-                        outcome?;
+                        if let Err(e) = outcome {
+                            // The jobs not run yet still hold leases: they wait in the handoff queue.
+                            handoff.lock().unwrap_or_else(|p| p.into_inner()).extend(jobs);
+                            return Err(e);
+                        }
                     }
                     return Ok(());
                 }
-                jobs.extend(take_offers(sup, linked, slots - free_runners() + jobs.len(), disk_ok)?);
+                match take_offers(sup, linked, slots - free_runners() + jobs.len(), disk_ok, handoff) {
+                    Ok(more) => jobs.extend(more),
+                    Err(e) => {
+                        // The jobs taken from the handoff queue still hold leases: put them back.
+                        handoff.lock().unwrap_or_else(|p| p.into_inner()).extend(jobs);
+                        return Err(e);
+                    }
+                }
                 for job in jobs {
                     let Some(mut runner) = pool.lock().unwrap_or_else(|p| p.into_inner()).pop() else {
                         handoff.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
@@ -1025,6 +1037,7 @@ fn take_offers(
     linked: &Linked,
     busy: usize,
     disk_ok: &Arc<dyn Fn() -> bool + Send + Sync>,
+    handoff: &Handoff,
 ) -> Result<Vec<Value>, ControllerError> {
     let frames: Vec<(u64, DownFrame)> = linked
         .down
@@ -1034,7 +1047,8 @@ fn take_offers(
         .collect();
     let mut jobs = Vec::new();
     let mut disk: Option<bool> = None;
-    for (received_us, frame) in frames {
+    let mut frames = frames.into_iter();
+    while let Some((received_us, frame)) = frames.next() {
         if frame.kind != "offer" {
             linked.apply_down(&frame);
             continue;
@@ -1050,7 +1064,22 @@ fn take_offers(
             continue;
         }
         match linked.client.accept(offer) {
-            Ok(true) => jobs.extend(sup.client.claim(None)?),
+            Ok(true) => match sup.client.claim(None) {
+                Ok(job) => jobs.extend(job),
+                Err(e) => {
+                    // The jobs claimed so far hold leases: they go to the handoff queue and run next round. Of the
+                    // frames not read yet, a cancel or steer is applied now; an offer is dropped, as one past its
+                    // second would be (the controller offers again). Putting the frames back would wake the loop at
+                    // once, and a claim that keeps failing would then spin and starve the lease keeper.
+                    handoff.lock().unwrap_or_else(|p| p.into_inner()).extend(jobs);
+                    for (_, frame) in frames {
+                        if frame.kind != "offer" {
+                            linked.apply_down(&frame);
+                        }
+                    }
+                    return Err(e);
+                }
+            },
             Ok(false) => {}
             Err(LinkError::UseV1) => {
                 linked.fall_back();
@@ -1606,6 +1635,40 @@ pub(crate) mod tests {
                 .is_some_and(|x| x == "json")),
             "the spool is empty"
         );
+    }
+
+    #[test]
+    fn a_failed_claim_in_a_batch_of_offers_loses_none_of_the_jobs_already_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeController::new();
+        let net = Arc::new(crate::link::fake::FakeLink::new());
+        for n in 0..3 {
+            net.queue(
+                "offer",
+                json!({"offer_id": format!("offer-{n}"), "ttl_ms": 1_000_000_000u64}),
+            );
+        }
+        // The first claim gets j1, the second fails in transit; the third offer is dropped and offered again.
+        fake.answer("/claim", Ok(json!({"job": far_job("j1")})));
+        fake.answer("/claim", Err(ControllerError::transport()));
+        fake.answer("/claim", Ok(json!({"job": far_job("j3")})));
+        let gate = Gate::default();
+        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 3);
+        assert!(
+            wait_until(10, || gate.running.load(Ordering::SeqCst) == 1),
+            "j1, claimed before the failure, runs"
+        );
+        net.queue("offer", json!({"offer_id": "offer-again", "ttl_ms": 1_000_000_000u64}));
+        assert!(
+            wait_until(10, || gate.running.load(Ordering::SeqCst) == 2),
+            "the offer the controller made again is claimed"
+        );
+        gate.open.store(true, Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
+        let mut ran = gate.ran.lock().unwrap().clone();
+        ran.sort();
+        assert_eq!(ran, vec!["j1".to_string(), "j3".to_string()]);
     }
 
     /// The last beat names no lease once every completion was acknowledged.

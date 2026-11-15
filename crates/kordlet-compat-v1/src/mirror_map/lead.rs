@@ -6,7 +6,8 @@
 //! What would go wrong is the way back: v1 moves the card on without the session, so a lead session left open in the
 //! journal would be resumed after a later flip from a conversation that never saw v1's turns, and it keeps the card
 //! from opening a fresh one (`command::session` allows one open lead session per card). The handback therefore ends
-//! every open session of a card whose run is not finished ([`end_open_sessions`], reason [`REASON`]); the next flip
+//! every open session of a card whose run v1 may still move: a run not finished, and a failed or blocked one, which
+//! v1's owner retry and repair start again ([`end_open_sessions`], reason [`REASON`]); the next flip
 //! opens a new session with a handoff brief generated from the journal, which then holds v1's turns too.
 
 use kordlet_domain::engine::Ctx;
@@ -24,11 +25,21 @@ pub struct Map;
 /// The reason an open session is ended with at handback.
 pub const REASON: &str = "handback";
 
-/// `session.ended` for every open session of a card whose run is not finished, once per session.
+/// The run statuses v1 can start again (owner retry, repair): their cards' sessions end too.
+pub const RESTARTABLE: [&str; 2] = ["failed", "blocked"];
+
+/// `session.ended` for every open session of a card whose run v1 may still move, once per session.
 pub fn end_open_sessions(view: &dyn View) -> Vec<NewEvent> {
     let mut ended: Vec<String> = Vec::new();
-    for run in view.nonterminal_runs() {
-        let doc = run.to_v1();
+    let mut runs: Vec<Value> = view.nonterminal_runs().iter().map(|r| r.to_v1()).collect();
+    for status in RESTARTABLE {
+        runs.extend(
+            view.query("run_status", &[IndexArg::from(status)])
+                .into_iter()
+                .map(|d| d.doc),
+        );
+    }
+    for doc in runs {
         let Some(card) = doc.get("card_id").and_then(Value::as_str).filter(|c| !c.is_empty()) else {
             continue;
         };
@@ -126,5 +137,18 @@ mod tests {
             "a finished card's session is not v1's business"
         );
         assert!(end_open_sessions(&view).is_empty(), "a second handback ends nothing");
+    }
+
+    #[test]
+    fn a_failed_or_blocked_run_that_v1_may_retry_has_its_session_ended_too() {
+        let mut view = MemView::new();
+        for (id, card, status) in [("run-f", "card-f", "failed"), ("run-b", "card-b", "blocked")] {
+            view.put(&Run::from_v1(&json!({"id": id, "card_id": card, "status": status, "project": "demo"})).unwrap());
+        }
+        session(&mut view, "sess-f", "card-f", "open", false);
+        session(&mut view, "sess-b", "card-b", "open", false);
+        let mut ids: Vec<String> = end_open_sessions(&view).into_iter().map(|e| e.stream).collect();
+        ids.sort();
+        assert_eq!(ids, ["session:sess-b", "session:sess-f"]);
     }
 }

@@ -4,5 +4,5 @@ package = "P4-09"
 [added]
 kordlet-domain = 2
 kordlet-controller = 3
-kordlet-worker = 10
+kordlet-worker = 11
 kordlet-compat-v1 = 4
