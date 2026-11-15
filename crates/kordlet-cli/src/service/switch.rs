@@ -6,7 +6,10 @@
 //!   and its `run.py`), installs under another name, enabled for logon but not started, and never edits the old one.
 //! - `switch --from <old> --to <new>` first detaches from the calling service, then starts the new one, waits until
 //!   its launcher's child committed, and only then disables and stops the old one. If the new one does not commit in
-//!   time, it is stopped and disabled and the old one is left as it was.
+//!   time, it is stopped and disabled and the old one is left as it was. A worker that cannot start while the old one
+//!   runs (its configuration's state directory is locked by another process, as when a v1 worker hands over to a Rust
+//!   worker on the same state) is started only after the old one was stopped; if it does not commit, the old one is
+//!   started again.
 //! - `revert` is the last switch in the other direction. `status` lists the receipts.
 //!
 //! Every call to a service manager goes through [`Manager`], so the order of calls is tested on every OS.
@@ -152,6 +155,36 @@ pub trait Manager {
     /// Whether the role's child under the launcher at `install` committed.
     fn committed(&mut self, install: &Path, role: &str) -> bool;
     fn sleep(&mut self, d: Duration);
+    /// Whether the new service cannot start while another process runs: a worker whose state directory
+    /// ([`worker_state_dir`]) another process holds locked.
+    fn state_held(&mut self, new: &Receipt) -> bool;
+}
+
+/// The state directory of a worker service: from the configuration its arguments name (`--config <file>`), or, for a
+/// receipt written before receipts kept the arguments, the one its definition names. `None` for another role.
+pub fn worker_state_dir(receipt: &Receipt) -> Option<PathBuf> {
+    if receipt.role != "worker" {
+        return None;
+    }
+    let after_config = |tokens: &[String]| {
+        tokens
+            .iter()
+            .position(|t| t == "--config")
+            .and_then(|i| tokens.get(i + 1))
+            .map(PathBuf::from)
+    };
+    let config = after_config(&receipt.args).or_else(|| {
+        let text = std::fs::read_to_string(&receipt.definition_path).ok()?;
+        let tokens: Vec<String> = text
+            .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect();
+        after_config(&tokens)
+    })?;
+    kordlet_worker::config::WorkerConfig::load(&config)
+        .ok()
+        .map(|c| c.state_dir)
 }
 
 /// Where a host keeps its definitions and receipts.
@@ -232,6 +265,9 @@ pub struct Receipt {
     pub enabled: bool,
     #[serde(default)]
     pub adopted_from: Option<String>,
+    /// The arguments the role runs with (after `--`); empty in a receipt written before they were kept.
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 fn enabled_default() -> bool {
@@ -443,6 +479,7 @@ pub fn install(
         activated: false,
         enabled: false,
         adopted_from: adopt_from.map(str::to_string),
+        args: spec.args.clone(),
     };
     write_receipt(host, &receipt)?;
     for argv in &planned {
@@ -497,7 +534,14 @@ pub fn switch(
     let old_cmds = host.commands(from);
     // A commit left by an earlier run must not count as this start's.
     let _ = std::fs::remove_file(new.install.join("run").join(format!("{}.commit", new.role)));
-    // Start the new service; the old one keeps running until the new one committed.
+    // A new service that cannot start beside the old one gets the old one stopped first (not disabled).
+    let stop_first = manager.state_held(&new);
+    if stop_first {
+        run_all(manager, &old_cmds.stop).map_err(|e| {
+            ServiceError::Manager(format!("{from} could not be stopped to hand its state to {to}: {e}"))
+        })?;
+    }
+    // Start the new service; otherwise the old one keeps running until the new one committed.
     let started = run_all(manager, &new_cmds.load)
         .and_then(|()| run_all(manager, &new_cmds.enable))
         .and_then(|()| run_all(manager, &new_cmds.start));
@@ -520,6 +564,20 @@ pub fn switch(
         let mut new = new;
         new.enabled = false;
         write_receipt(host, &new)?;
+        if stop_first {
+            // The old one is enabled still; it is started again as it was.
+            let restarted = run_all(manager, &old_cmds.start);
+            return Err(ServiceError::Refused(match restarted {
+                Ok(()) => format!(
+                    "{to} did not commit within {}s; it was stopped and {from} was started again",
+                    deadline.as_secs()
+                ),
+                Err(e) => format!(
+                    "{to} did not commit within {}s; it was stopped, and {from} could not be started again: {e}",
+                    deadline.as_secs()
+                ),
+            }));
+        }
         return Err(ServiceError::Refused(format!(
             "{to} did not commit within {}s; it was stopped and {from} was left running",
             deadline.as_secs()
@@ -528,7 +586,11 @@ pub fn switch(
     // The new service committed. Disabling and stopping the old one may fail part way; the receipts still say what
     // was done, and the failure is reported after.
     let disabled = run_all(manager, &old_cmds.disable);
-    let stopped = run_all(manager, &old_cmds.stop);
+    let stopped = if stop_first {
+        Ok(())
+    } else {
+        run_all(manager, &old_cmds.stop)
+    };
     let mut old = old;
     old.enabled = disabled.is_err();
     write_receipt(host, &old)?;
@@ -622,6 +684,15 @@ impl Manager for System {
 
     fn sleep(&mut self, d: Duration) {
         std::thread::sleep(d);
+    }
+
+    fn state_held(&mut self, new: &Receipt) -> bool {
+        worker_state_dir(new).is_some_and(|dir| {
+            matches!(
+                kordlet_proc::StateLock::acquire_wait(&dir, Duration::ZERO, &|| false),
+                Err(kordlet_proc::LockBusy::Held)
+            )
+        })
     }
 }
 
@@ -859,6 +930,7 @@ mod tests {
         fail_on: Option<String>,
         commit_after: Option<u32>,
         looks: u32,
+        held: bool,
     }
 
     impl Script {
@@ -868,6 +940,7 @@ mod tests {
                 fail_on: None,
                 commit_after,
                 looks: 0,
+                held: false,
             }
         }
     }
@@ -890,6 +963,9 @@ mod tests {
             self.commit_after.is_some_and(|n| self.looks > n)
         }
         fn sleep(&mut self, _d: Duration) {}
+        fn state_held(&mut self, _new: &Receipt) -> bool {
+            self.held
+        }
     }
 
     fn host(platform: Platform, home: &Path) -> Host {
@@ -1048,6 +1124,78 @@ mod tests {
             assert!(!read_receipt(&h, "new").unwrap().unwrap().enabled);
             assert!(last_switch(&h).is_err(), "a failed switch leaves nothing to revert");
         }
+    }
+
+    // A worker whose state the old one holds is started only after the old one was stopped (not disabled); when it
+    // commits the old one is disabled, and when it does not, it is stopped and the old one started again.
+    #[test]
+    fn a_worker_on_the_old_ones_state_starts_after_it_stopped_and_a_failure_restarts_it() {
+        for p in ALL {
+            let dir = tempfile::tempdir().unwrap();
+            let h = installed_pair(p, dir.path());
+            let argv = vec!["kordlet".to_string()];
+            let (old, new) = (h.commands("old"), h.commands("new"));
+            let mut m = Script::new(Some(2));
+            m.held = true;
+            assert_eq!(
+                switch(&h, "old", "new", true, &argv, COMMIT_DEADLINE, &mut m).unwrap(),
+                Switched::Done
+            );
+            let at = |m: &Script, line: &Vec<String>| m.calls.iter().position(|c| *c == line.join(" "));
+            assert!(
+                at(&m, &old.stop[0]).unwrap() < at(&m, &new.start[0]).unwrap(),
+                "{p:?}: {:?}",
+                m.calls
+            );
+            assert!(at(&m, &old.disable[0]).is_some());
+            assert!(!read_receipt(&h, "old").unwrap().unwrap().enabled);
+
+            let dir = tempfile::tempdir().unwrap();
+            let h = installed_pair(p, dir.path());
+            let (old, new) = (h.commands("old"), h.commands("new"));
+            let mut m = Script::new(None);
+            m.held = true;
+            let e = switch(&h, "old", "new", true, &argv, Duration::from_secs(3), &mut m).unwrap_err();
+            assert!(e.to_string().contains("started again"), "{e}");
+            let restarted = m.calls.iter().rposition(|c| *c == old.start[0].join(" ")).unwrap();
+            assert!(at(&m, &new.stop[0]).unwrap() < restarted, "{p:?}: {:?}", m.calls);
+            assert!(at(&m, &old.disable[0]).is_none(), "the old one stays enabled");
+            assert!(read_receipt(&h, "old").unwrap().unwrap().enabled);
+            assert!(!read_receipt(&h, "new").unwrap().unwrap().enabled);
+        }
+    }
+
+    // A worker service's state directory is read from the configuration its receipt's arguments name, or from its
+    // definition for an older receipt; another role has none.
+    #[test]
+    fn a_worker_services_state_directory_is_read_from_its_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("worker.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "id = \"worker-1\"\nmachine = \"m\"\ncontroller = \"http://127.0.0.1:1\"\ntoken_file = \"{t}\"\n\
+                 state_dir = \"{s}\"\nevidence_answers = true\n",
+                t = dir.path().join("w.key").display(),
+                s = dir.path().join("state").display()
+            ),
+        )
+        .unwrap();
+        let h = host(Platform::Linux, dir.path());
+        let mut m = Script::new(None);
+        let mut s = spec("w");
+        s.args = vec!["--config".into(), config.display().to_string()];
+        install(&h, s, None, true, &mut m).unwrap();
+        let mut receipt = read_receipt(&h, "w").unwrap().unwrap();
+        assert_eq!(worker_state_dir(&receipt), Some(dir.path().join("state")));
+        receipt.args.clear();
+        assert_eq!(
+            worker_state_dir(&receipt),
+            Some(dir.path().join("state")),
+            "from the definition"
+        );
+        receipt.role = "controller".into();
+        assert_eq!(worker_state_dir(&receipt), None);
     }
 
     /// `packaging/` holds what the generators write for a placeholder service; set `KORDLET_WRITE_TEMPLATES=1` to
