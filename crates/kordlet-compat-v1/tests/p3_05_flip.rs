@@ -143,6 +143,23 @@ fn a_flip_runs_every_step_takes_authority_and_leaves_the_original_read_only() {
     assert_eq!(j.readers().epoch().unwrap(), 1);
     // The carried job's lease came across with it.
     assert!(j.readers().lease(&running).unwrap().is_some());
+    // And the journal knows the flip carried it, with the epoch and the window in which a transport failure of its
+    // worker is the swap's: the acquire plus v1's lease and the swap budget.
+    let record = j
+        .readers()
+        .entity(
+            kordlet_domain::failure_routing::FLIP_KIND,
+            kordlet_domain::failure_routing::CARRIED_ID,
+        )
+        .unwrap()
+        .expect("the carried record");
+    assert_eq!(record.doc["jobs"], serde_json::json!([running]));
+    assert_eq!(record.doc["epoch"], serde_json::json!(1));
+    assert_eq!(record.doc["acquired_at_us"], serde_json::json!(T0 + 5_000_000));
+    assert_eq!(
+        record.doc["until_us"],
+        serde_json::json!(T0 + 5_000_000 + (90 + 45) * 1_000_000)
+    );
     // The mirror equals the original, which was never written.
     let mirror = db::open(&report.mirror, Mode::ReadOnly, pragmas()).unwrap();
     let original = manifest::build(&v1.conn()).unwrap().0;

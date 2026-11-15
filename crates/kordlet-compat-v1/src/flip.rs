@@ -16,7 +16,9 @@
 //!    copy would drop commits that live only in the WAL), and its manifest is compared with the journal's again. The
 //!    original is opened read-only and never written.
 //! 6. **Acquire**: `system.authority_acquired` with epoch + 1, the v1 event cursor and the v1 snapshot's hash, if the
-//!    swap budget has not run out.
+//!    swap budget has not run out. The same transaction records the jobs carried across
+//!    (`kordlet_domain::failure_routing::carried_event`), so a carried job whose worker could not reach a controller
+//!    during the swap is requeued once instead of failing (`failure_routing::requeue_after_flip`).
 //! 7. **Bind**: the Rust controller takes v1's addresses under its own service; the old definition is disabled, not
 //!    edited ([`Hooks::bind_rust`]).
 //! 8. **Read-only**: the original database and its WAL files are made read-only, so a Python controller started on
@@ -541,6 +543,11 @@ pub fn run(owned: Journal, opts: &FlipOpts, hooks: &mut dyn Hooks) -> Result<Fli
         let holder = opts.holder.clone();
         let now = opts.now;
         let note = format!("v1 cursor {cursor}; v1 database {digest}");
+        let carried = state.carried.clone();
+        // A carried job's transport failure is the swap's until its lease could have run out after the acquire and
+        // the swap budget with it.
+        let window_us = (crate::import::jobs::LEASE_S as i64 + opts.swap_budget.as_secs() as i64) * 1_000_000;
+        let until = TsUs(now.0.saturating_add(window_us));
         let epoch = journal
             .writer()
             .submit(move |tx| {
@@ -561,6 +568,22 @@ pub fn run(owned: Journal, opts: &FlipOpts, hooks: &mut dyn Hooks) -> Result<Fli
                     }],
                     now,
                 )?;
+                let mut record = kordlet_domain::failure_routing::carried_event(epoch, now, until, &carried);
+                record.actor = "admin:flip".to_string();
+                let folded = record.event.clone();
+                tx.append(vec![record], now)?;
+                let kind = kordlet_domain::failure_routing::FLIP_KIND;
+                let id = kordlet_domain::failure_routing::CARRIED_ID;
+                let mut doc = tx.entity(kind.clone(), id)?.unwrap_or(kordlet_types::EntityDoc {
+                    kind,
+                    id: id.to_string(),
+                    rev: 0,
+                    status: None,
+                    doc: serde_json::Value::Object(serde_json::Map::new()),
+                });
+                kordlet_domain::apply(&mut doc, &folded);
+                doc.rev += 1;
+                tx.put_entity(&doc)?;
                 Ok(epoch)
             })
             .wait()
