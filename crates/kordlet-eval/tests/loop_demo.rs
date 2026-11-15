@@ -262,19 +262,18 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
     assert_eq!(weaknesses[0].key, "failure:code.tests_failed");
 
     // 3. Propose one guardrail; a proposal that adds a script is rejected before anything runs.
+    let guardrail = "- [G-run-tests] Run the task's check before finishing.\n";
     let proposal = kordlet_eval::mutate::Proposal {
         parent: champion.hash.clone(),
         operator: "guardrail.add".into(),
-        files: vec!["guardrails.md".into()],
-        hook_action: None,
+        patch: vec![kordlet_eval::mutate::FileChange::write("guardrails.md", guardrail)],
         hypothesis: "Running the task's check before finishing removes careless patches.".into(),
-        adds_executable: false,
+        weakness: Some("failure:code.tests_failed".into()),
     };
     kordlet_eval::mutate::validate(&proposal).unwrap();
     let mut scripted = proposal.clone();
-    scripted.files = vec!["scripts/fix.sh".into()];
+    scripted.patch = vec![kordlet_eval::mutate::FileChange::write("scripts/fix.sh", "make\n")];
     assert!(kordlet_eval::mutate::validate(&scripted).is_err());
-    let guardrail = "- [G-run-tests] Run the task's check before finishing.\n";
     let tree = candidate_tree(&champion.hash, guardrail);
 
     // 4. Validate and store it; a variant with a script is refused by the store too.

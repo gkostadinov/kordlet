@@ -24,8 +24,12 @@
 //! The role persists where a restart resumes (just before the first event of any card it still holds) and the modes
 //! the journal set, and observes again only the scopes whose cases changed, plus every scope once an hour.
 //!
-//! Every scope runs in `observe` here: the role never proposes, never gates, never touches a kit and never writes
-//! to the journal. A scope set to `off` is skipped. A scope the journal set to `shadow` or `auto` is refused on a
+//! Every scope is observed here: the role never gates, never touches a kit and never writes to the journal. A scope
+//! set to `off` is skipped. In a scope the journal set to `shadow` or `auto`, on a custody-isolated host, the role
+//! also runs the improver (`crate::improver`) at most every six hours ([`Observer::learning_mode`]): with a model
+//! ([`Observer::with_improver_model`]) its accepted proposals go to `eval.db`'s proposal store for the gate, and
+//! without one the step is skipped and counted (`skipped_model_steps`, and the loop fact `loop:improver:<scope>`).
+//! In `observe` and `off` the improver never runs. A scope the journal set to `shadow` or `auto` is refused on a
 //! host without custody isolation (and stays `observe`, recorded as refused); `auto` is refused too while the
 //! scope's stored power curve does not reach the target at its observed volume (`crate::modes::PowerEvidence`); on
 //! an isolated host it is otherwise recorded as not served yet, since candidate replays, the gate and the canary
@@ -447,6 +451,8 @@ pub struct Observer {
     waiting: BTreeMap<String, String>,
     /// When every scope was last observed (rates move with time even when no case changed).
     observed_all_us: Option<i64>,
+    /// The improver's model; without one an improver step in `shadow` or `auto` is skipped and counted.
+    improver: Option<Arc<dyn crate::improver::ImproverModel>>,
 }
 
 /// Oracle runs of one card that may fail before the role stops retrying it (it stays pending, unscored, and held:
@@ -482,7 +488,95 @@ impl Observer {
             unscored: BTreeMap::new(),
             waiting: BTreeMap::new(),
             observed_all_us: None,
+            improver: None,
         }
+    }
+
+    /// The observer with a model for the improver (`crate::improver`), which then runs in scopes in `shadow` or
+    /// `auto` on a custody-isolated host.
+    pub fn with_improver_model(mut self, model: Arc<dyn crate::improver::ImproverModel>) -> Observer {
+        self.improver = Some(model);
+        self
+    }
+
+    /// The learning mode the improver may act in for a scope: `shadow` or `auto` as the journal set it, when the
+    /// host's custody isolation allows it (and, for `auto`, the power test passes); otherwise `observe` or `off`.
+    pub fn learning_mode(&self, scope: &str) -> Mode {
+        match self.folded.modes.get(scope).copied() {
+            Some(Mode::Off) => Mode::Off,
+            Some(m @ (Mode::Shadow | Mode::Auto))
+                if self.custody == Custody::Isolated
+                    && self.store.hidden().is_some()
+                    && (m == Mode::Shadow
+                        || crate::modes::PowerEvidence::from_store(&self.store, scope).is_some_and(|p| p.passes())) =>
+            {
+                m
+            }
+            _ => Mode::Observe,
+        }
+    }
+
+    /// One improver step for a scope when its learning mode allows one and the last attempt is
+    /// [`crate::improver::IMPROVE_EVERY_US`] old: answers whether it was skipped for want of a model. What it did
+    /// is kept as the loop fact `loop:improver:<scope>` (the last attempt, and sessions, proposals, skips and
+    /// errors, cumulative).
+    fn improve_scope(&self, scope: &str, now_us: i64) -> Result<bool, String> {
+        use crate::improver::{IMPROVE_EVERY_US, Run, improve, seed_for};
+        let mode = self.learning_mode(scope);
+        if !mode.needs_gate() {
+            return Ok(false);
+        }
+        let key = format!("loop:improver:{scope}");
+        let mut fact: Map<String, Value> = self
+            .store
+            .meta(&key)
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let last = fact.get("at_us").and_then(Value::as_i64);
+        if last.is_some_and(|t| now_us.saturating_sub(t) < IMPROVE_EVERY_US) {
+            return Ok(false);
+        }
+        let seed = seed_for(scope, now_us);
+        let run = improve(
+            &self.store,
+            scope,
+            mode,
+            self.custody,
+            self.improver.as_deref(),
+            seed,
+            now_us,
+        );
+        let bump = |fact: &mut Map<String, Value>, k: &str| {
+            let n = fact.get(k).and_then(Value::as_u64).unwrap_or(0) + 1;
+            fact.insert(k.into(), n.into());
+        };
+        // A failed step is recorded and tried again after the interval; it never stops the observing loop.
+        let last = match &run {
+            Err(e) => {
+                bump(&mut fact, "errors");
+                format!("error: {e}")
+            }
+            Ok(Run::NotAllowed) => "not_allowed".to_string(),
+            Ok(Run::Idle(why)) => format!("idle: {why}"),
+            Ok(Run::Skipped) => {
+                bump(&mut fact, "skipped_no_model");
+                "skipped: no model is configured".to_string()
+            }
+            Ok(Run::Ran { outcome, variant }) => {
+                bump(&mut fact, "sessions");
+                if variant.is_some() {
+                    bump(&mut fact, "proposals");
+                }
+                format!("{:?}", outcome.ended)
+            }
+        };
+        fact.insert("at_us".into(), now_us.into());
+        fact.insert("mode".into(), mode.as_str().into());
+        fact.insert("last".into(), last.into());
+        self.store
+            .record_fact(&key, &Value::Object(fact).to_string())
+            .map_err(|e| e.to_string())?;
+        Ok(run == Ok(Run::Skipped))
     }
 
     /// Whether a recorded card is final, so the role can forget it: not in the gate window (whose cards age into
@@ -883,6 +977,11 @@ impl Observer {
         self.store
             .record_weaknesses(scope, &weaknesses, now_us)
             .map_err(|e| e.to_string())?;
+        // The improver, in `shadow` and `auto` only: its proposals go to the proposal store for the gate. Without a
+        // model it is skipped and counted.
+        if self.improve_scope(scope, now_us)? {
+            o.skipped_model_steps += 1;
+        }
         self.store.record_observed(scope, &o).map_err(|e| e.to_string())
     }
 }
@@ -1203,6 +1302,121 @@ mod tests {
             "an off scope is skipped"
         );
         assert!(!tmp.path().join("gate").exists() && !tmp.path().join("sealed").exists());
+        assert_eq!(o.store().proposal_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn the_improver_never_runs_in_observe_or_off_and_runs_in_shadow_only_with_a_model() {
+        use crate::improver::tests::{GUARD, Scripted};
+        let mode = |seq: i64, scope: &str, m: &str| JournalRow {
+            seq,
+            ts_us: seq,
+            kind: "eval.mode_set".into(),
+            stream: format!("eval:mode:{scope}"),
+            cause: None,
+            payload: serde_json::json!({"scope": scope, "mode": m, "previous": "observe", "custody": "isolated",
+                "by": "owner", "at_us": seq}),
+        };
+        let failed = |seq: i64, run: &str, project: &str| {
+            vec![
+                fields(
+                    seq,
+                    "run",
+                    run,
+                    serde_json::json!({"project": project, "idea": "x", "status": "failed",
+                        "updated_at": 1_700_000_000}),
+                    None,
+                ),
+                fields(
+                    seq + 1,
+                    "step",
+                    &format!("{run}-s"),
+                    serde_json::json!({"run_id": run, "stage": "implement", "status": "failed",
+                        "result": {"ok": false, "error": "tests_failed"}}),
+                    None,
+                ),
+            ]
+        };
+        let now = 1_800_000_000_000_000;
+        let improver_fact = |o: &Observer, scope: &str| -> Value {
+            o.store()
+                .meta(&format!("loop:improver:{scope}"))
+                .map(|t| serde_json::from_str(&t).unwrap())
+                .unwrap_or(Value::Null)
+        };
+        let root = crate::improver::builtin_root();
+        let script = || {
+            Arc::new(Scripted::new(vec![(
+                "kit_propose",
+                serde_json::json!({"parent": root, "operator": "guardrail.add",
+                    "patch": [{"path": "guardrails.md", "content": GUARD}],
+                    "hypothesis": "Checking the test command first avoids tests_failed.",
+                    "weakness": "failure:implement.tests_failed"}),
+            )]))
+        };
+
+        // Observe and off: a model is configured and never asked.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::Isolated, IsolationLevel::OsUser).unwrap();
+        let model = script();
+        let mut o = Observer::new(store, Custody::Isolated).with_improver_model(model.clone());
+        let mut rows = vec![mode(1, "project:quiet", "off")];
+        rows.extend(failed(2, "r1", "demo"));
+        rows.extend(failed(4, "r2", "quiet"));
+        o.pass(&mut Rows(rows), now).unwrap();
+        assert_eq!(o.learning_mode("project:demo"), Mode::Observe);
+        assert_eq!(model.turns(), 0, "observe never runs the improver");
+        assert_eq!(improver_fact(&o, "project:demo"), Value::Null);
+        assert_eq!(improver_fact(&o, "project:quiet"), Value::Null);
+        assert_eq!(o.store().proposal_count().unwrap(), 0);
+
+        // Shadow on an isolated host with a model: one session, one proposal in the store.
+        let mut rows = vec![mode(10, "project:demo", "shadow")];
+        rows.extend(failed(11, "r3", "demo"));
+        o.pass(&mut Rows(rows), now + 1).unwrap();
+        assert_eq!(o.learning_mode("project:demo"), Mode::Shadow);
+        assert_eq!(model.turns(), 1);
+        assert_eq!(o.store().proposal_count().unwrap(), 1);
+        let fact = improver_fact(&o, "project:demo");
+        assert_eq!(
+            (fact["sessions"].as_u64(), fact["proposals"].as_u64()),
+            (Some(1), Some(1)),
+            "{fact}"
+        );
+        // Not again before the interval.
+        o.pass(&mut Rows(failed(20, "r4", "demo")), now + 2).unwrap();
+        assert_eq!(model.turns(), 1);
+
+        // Shadow without a model: skipped and counted.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::Isolated, IsolationLevel::OsUser).unwrap();
+        let mut o = Observer::new(store, Custody::Isolated);
+        let mut rows = vec![mode(1, "project:demo", "shadow")];
+        rows.extend(failed(2, "r1", "demo"));
+        o.pass(&mut Rows(rows), now).unwrap();
+        let fact = improver_fact(&o, "project:demo");
+        assert_eq!(fact["skipped_no_model"].as_u64(), Some(1), "{fact}");
+        let observed = o
+            .store()
+            .report()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.scope == "project:demo")
+            .unwrap();
+        let observed = observed.observed.unwrap();
+        assert_eq!(observed.skipped_model_steps, observed.weaknesses + 1);
+        assert_eq!(o.store().proposal_count().unwrap(), 0);
+
+        // Shadow on a shared host: refused, so the improver never runs.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let model = script();
+        let mut o = Observer::new(store, Custody::SharedUser).with_improver_model(model.clone());
+        let mut rows = vec![mode(1, "project:demo", "shadow")];
+        rows.extend(failed(2, "r1", "demo"));
+        o.pass(&mut Rows(rows), now).unwrap();
+        assert_eq!(o.learning_mode("project:demo"), Mode::Observe);
+        assert_eq!(model.turns(), 0);
         assert_eq!(o.store().proposal_count().unwrap(), 0);
     }
 
