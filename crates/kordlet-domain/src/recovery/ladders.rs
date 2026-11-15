@@ -2,7 +2,9 @@
 //!
 //! For each failure code the policy holds an ordered ladder of remedies with a budget class: code-specific ladders
 //! first, then one default per failure class, so every code in `kordlet_types::failure::CODES` has one. The table is
-//! `kits/builtin/recovery.toml`, compiled in; its budgets are clamped by the frozen ceilings here. A ladder ends in
+//! the card's kit's [`KIT_FILE`] when a champion layer resolves for it and the file parses ([`apply_on`]), else
+//! `kits/builtin/recovery.toml`, compiled in ([`apply`]); either way its budgets are clamped by the frozen ceilings
+//! here, when parsed and again when applied, so a kit narrows below them and never above. A ladder ends in
 //! success (a remedy that works), a wait (`park_until`), or one of the six owner stops (`owner_item:<class>`); a ladder
 //! that ends in an owner decision names the default taken after a bounded wait.
 //!
@@ -20,6 +22,9 @@ use kordlet_types::events::wait::StopClass;
 use serde::Deserialize;
 
 use super::decide::RecoveryAction;
+
+/// The kit data file that holds the ladder table.
+pub const KIT_FILE: &str = "recovery.toml";
 
 /// The frozen ceilings of each budget class; a kit tunes below them, never above.
 pub const CEILINGS: [(&str, i64); 8] = [
@@ -285,19 +290,35 @@ pub fn apply(
     history: &[serde_json::Value],
     failure_code: Option<&str>,
 ) {
+    apply_on(builtin(), decision, history, failure_code);
+}
+
+/// [`apply`] by the ladder table `table` (a card's kit's, from [`parse`]): whether a ladder decided, so the caller
+/// records the kit only when its table was used. The ceilings hold here too: a ladder's limit is clamped by its budget
+/// class's ceiling, and a ladder whose budget class has none leaves v1's decision standing.
+pub fn apply_on(
+    table: &Table,
+    decision: &mut super::decide::RecoveryDecision,
+    history: &[serde_json::Value],
+    failure_code: Option<&str>,
+) -> bool {
     if !decision.action.is_applied() {
-        return;
+        return false;
     }
     // Only a failure code the worker reported at the source (a Rust worker's `data.failure_code`) picks a ladder; a
     // category alone (a Python worker) is too coarse to tell a test failure from an invalid plan, so v1's decision
     // stands.
     let Some(reported) = failure_code.filter(|c| c.contains('.')) else {
-        return;
+        return false;
     };
     let (class, code) = code_of(Some(reported), &decision.category);
-    let Some(ladder) = builtin().ladder_for(class, &code) else {
-        return;
+    let Some(ladder) = table.ladder_for(class, &code).filter(|l| !l.remedies.is_empty()) else {
+        return false;
     };
+    let Some(cap) = ceiling(&ladder.budget) else {
+        return false;
+    };
+    let limit = ladder.limit.clamp(0, cap);
     let used = history
         .iter()
         .filter(|e| e.get("fingerprint").and_then(serde_json::Value::as_str) == Some(decision.fingerprint.as_str()))
@@ -310,7 +331,7 @@ pub fn apply(
         .count();
     let next = step(ladder, used);
     let mut action = next.action;
-    if action.is_applied() && ladder.limit > 0 && used as i64 >= ladder.limit {
+    if action.is_applied() && limit > 0 && used as i64 >= limit {
         action = RecoveryAction::Stop;
     }
     action = match action {
@@ -321,6 +342,7 @@ pub fn apply(
     decision.action = action;
     decision.budget = Some(ladder.budget.clone());
     decision.reason = format!("ladder:{}.{code}:{}", class.as_str(), next.rung);
+    true
 }
 
 #[cfg(test)]
@@ -469,6 +491,50 @@ mod tests {
         assert_eq!(renew("code", 6, false, false), None, "no progress, no renewal");
         assert_eq!(renew("code", 10, false, true), None, "at the ceiling");
         assert_eq!(renew("metered_cost", 25, false, true), None);
+    }
+
+    // P7-01: a card's kit ladder table goes through the same ceilings. A variant that asks for 50 code repairs gets the
+    // ceiling of 10, at parse and again when applied (a table built by hand cannot get past it either), and a ladder
+    // whose budget class has no ceiling leaves v1's decision standing and is not reported as used.
+    #[test]
+    fn a_kit_ladder_that_asks_past_a_ceiling_is_clamped_when_applied() {
+        let wider = "[budgets]\ncode = 50\n[[ladder]]\ncode = \"code.tests_failed\"\nremedies = [\"repair_turn\"]\n\
+            budget = \"code\"\n";
+        let table = parse(wider).unwrap();
+        assert_eq!(table.ladder_for(FailureClass::Code, "tests_failed").unwrap().limit, 10);
+        let mut by_hand = table.clone();
+        by_hand.by_code.get_mut("code.tests_failed").unwrap().limit = 50;
+        let repairs = |n: usize| -> Vec<serde_json::Value> {
+            (0..n)
+                .map(|_| serde_json::json!({"fingerprint": "fp", "action": "repair"}))
+                .collect()
+        };
+        for t in [&table, &by_hand] {
+            let mut d = decision("code", RecoveryAction::Retry);
+            assert!(apply_on(t, &mut d, &repairs(9), Some("code.tests_failed")));
+            assert_eq!(
+                d.action,
+                RecoveryAction::Retry,
+                "the ninth repair (no checkpoint, so a rerun)"
+            );
+            let mut d = decision("code", RecoveryAction::Retry);
+            assert!(apply_on(t, &mut d, &repairs(10), Some("code.tests_failed")));
+            assert_eq!(d.action, RecoveryAction::Stop, "never past the ceiling of 10");
+            assert_eq!(d.reason, "ladder:code.tests_failed:0");
+        }
+        let mut unbounded = table.clone();
+        unbounded.by_code.get_mut("code.tests_failed").unwrap().budget = "forever".into();
+        let mut d = decision("code", RecoveryAction::Retry);
+        assert!(!apply_on(&unbounded, &mut d, &repairs(30), Some("code.tests_failed")));
+        assert_eq!((d.action, d.reason.as_str()), (RecoveryAction::Retry, ""));
+        // The builtin path is the builtin table through the same function.
+        let (mut a, mut b) = (
+            decision("code", RecoveryAction::Retry),
+            decision("code", RecoveryAction::Retry),
+        );
+        apply(&mut a, &repairs(3), Some("code.tests_failed"));
+        assert!(apply_on(builtin(), &mut b, &repairs(3), Some("code.tests_failed")));
+        assert_eq!(a, b);
     }
 
     #[test]

@@ -274,6 +274,29 @@ pub fn step_data<'a>(
     ctx.prompts.data_layered(&layers, path)
 }
 
+/// A kit data table a step of `run` that runs on `executor` decides by (the recovery ladders, the routing table),
+/// parsed by `parse` from the kit [`step_data`] reads, together with that kit: `Some` only when layers above L0
+/// resolve to a kit ([`Prompts::resolved`]) that has the file and the file parses. `None` (the builtin kit alone,
+/// which is every installation without a champion; a variant that does not resolve; a kit without the file; a file
+/// that does not parse) means the caller decides by its builtin table and records no kit, so what a decision records
+/// is the kit it was made by.
+pub fn step_table<T, E>(
+    ctx: &crate::engine::Ctx<'_>,
+    run: &serde_json::Map<String, serde_json::Value>,
+    executor: &str,
+    path: &str,
+    parse: impl FnOnce(&str) -> Result<T, E>,
+) -> Option<(T, KitRecord)> {
+    let layers = crate::command::kit::step_layers(ctx.view, run, executor, ctx.now);
+    if layers.is_empty() {
+        return None;
+    }
+    let kit = ctx.prompts.resolved(&layers)?;
+    let text = ctx.prompts.data_layered(&layers, path)?;
+    let table = parse(&text).ok()?;
+    Some((table, kit))
+}
+
 /// The stages whose prompts may be rendered with [`render_step_marked`]: the plan brief; a plan task, with its repair
 /// prefix or the combine prompt, and the text of a CI repair or a destination update, which runs as its
 /// integration's implement task; the review brief with its rubric; a brainstorm round; a follow-up answer. A step of

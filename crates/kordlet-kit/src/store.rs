@@ -505,6 +505,55 @@ mod tests {
         }
     }
 
+    // P7-01: the recovery ladders and the routing table the domain decides a card by come through the same layers. A
+    // variant's narrower budget reaches the domain's ladders; one that asks past a frozen ceiling is clamped by the
+    // resolve step and again by the domain; a routing table is narrowed to the builtin's; without layers both are
+    // exactly the builtin tables.
+    #[test]
+    fn a_variants_ladders_and_routing_reach_the_domain_narrowed() {
+        use kordlet_domain::recovery::ladders;
+        use kordlet_domain::routing_policy;
+        use kordlet_types::FailureClass;
+        let dir = tempfile::tempdir().unwrap();
+        let cas = Cas::open(&dir.path().join("cas")).unwrap();
+        let builtin = std::sync::Arc::new(Kit::load_embedded());
+        let prompts = LayeredPrompts::new(builtin.clone(), cas.clone());
+        let store = KitStore::new(cas);
+        let ladders_of = |layers: &[(u8, String)]| {
+            ladders::parse(&prompts.data_layered(layers, ladders::KIT_FILE).unwrap()).unwrap()
+        };
+        let routing_of = |layers: &[(u8, String)]| {
+            routing_policy::parse_variant(&prompts.data_layered(layers, routing_policy::KIT_FILE).unwrap()).unwrap()
+        };
+        assert_eq!(ladders_of(&[]), *ladders::builtin());
+        assert_eq!(routing_of(&[]), *routing_policy::builtin());
+        let mut narrower = variant("L3", "Check the tests.");
+        narrower.insert(ladders::KIT_FILE, KitFile::text("[budgets]\ncode = 4\n"));
+        narrower.insert(
+            routing_policy::KIT_FILE,
+            KitFile::text("exploration_pct = 2.0\n[[role]]\nrole = \"lead\"\nproviders = [\"codex\", \"other\"]\n"),
+        );
+        let narrower = vec![(3u8, store.put(&narrower, &Policy::default()).unwrap())];
+        let table = ladders_of(&narrower);
+        assert_eq!(table.ladder_for(FailureClass::Code, "tests_failed").unwrap().limit, 4);
+        assert_eq!(
+            table.ladder_for(FailureClass::Transient, "provider_stream_stalled"),
+            ladders::builtin().ladder_for(FailureClass::Transient, "provider_stream_stalled"),
+            "what the variant leaves alone is the builtin's"
+        );
+        let routed = routing_policy::narrow(routing_policy::builtin(), &routing_of(&narrower), "v".into());
+        assert_eq!(routed.exploration_pct, 2.0);
+        assert_eq!(routed.order["lead"], vec!["codex".to_string(), "claude-code".into()]);
+        assert_eq!(routed.order["reviewer"], routing_policy::builtin().order["reviewer"]);
+        let mut wider = variant("L3", "Check the tests.");
+        wider.insert(ladders::KIT_FILE, KitFile::text("[budgets]\ncode = 50\n"));
+        wider.insert(routing_policy::KIT_FILE, KitFile::text("exploration_pct = 9.0\n"));
+        let wider = vec![(3u8, store.put(&wider, &Policy::default()).unwrap())];
+        let table = ladders_of(&wider);
+        assert_eq!(table.ladder_for(FailureClass::Code, "tests_failed").unwrap().limit, 10);
+        assert_eq!(routing_of(&wider).exploration_pct, routing_policy::MAX_EXPLORATION_PCT);
+    }
+
     // The review texts the domain reads through a card's layers (`pipeline::review_brief_on_kit`) are v1's in the
     // builtin files, so a variant that leaves them alone reviews by exactly v1's standard.
     #[test]

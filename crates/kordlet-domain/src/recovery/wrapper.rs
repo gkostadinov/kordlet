@@ -17,6 +17,7 @@ use super::checkpoint::{ARTIFACT_KIND, recovery_points, verify_bundle};
 use super::classify::classify_failure;
 use super::classify::py::{PyError, PyErrorClass, PyNum, eq_opt, identity, is_hex, truthy};
 use super::decide::decide_recovery;
+use super::ladders;
 use super::state::{RecoveryLedger, ledger_key};
 use crate::config::{Config, effective_project, effective_projects};
 use crate::engine::{Ctx, Rejection, on_top};
@@ -351,6 +352,23 @@ fn validate_plan_receipt(run: &Value, git: &Map<String, Value>) -> Result<(), St
     Ok(())
 }
 
+/// The executor whose kit a failed step's recovery ladder comes from: the one whose kit rendered its prompt (its
+/// [`crate::prompts::KIT_EXECUTOR`] marker), else the executor it ran on, so the ladder is the kit its attempt ran on.
+fn ladder_executor(job: &Value) -> &str {
+    job.as_object()
+        .and_then(crate::prompts::marker)
+        .unwrap_or_else(|| text_of(job, "harness"))
+}
+
+/// Drops the kit a ladder decision recorded when a wrapper rule replaces that decision, so a recorded decision names
+/// a kit only when the kit's ladder made it.
+fn unset_kit(decision: &mut Value) {
+    if let Some(map) = decision.as_object_mut() {
+        map.remove("kit_hash");
+        map.remove("kit_layers");
+    }
+}
+
 struct Facts {
     decision: Value,
     classification: Value,
@@ -472,6 +490,7 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
         } else {
             ("wait", "workflow_jobs_active")
         };
+        unset_kit(&mut decision);
         set(&mut decision, "action", json!(next));
         set(&mut decision, "reason", json!(reason));
         set(&mut decision, "budget", Value::Null);
@@ -511,6 +530,7 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
         };
         repair_markers = Some((original_marker, marker));
         if prefix.chars().count() > REPAIR_PREFIX_LIMIT {
+            unset_kit(&mut decision);
             set(&mut decision, "action", json!("stop"));
             set(&mut decision, "reason", json!("repair_scope_budget_exhausted"));
             set(&mut decision, "category", json!("authority"));
@@ -520,6 +540,7 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
         task_repair_prefix = Some(prefix);
     }
     if truthy(ctx.view.setting("paused").as_ref()) && applied_actions.contains(&action.as_str()) {
+        unset_kit(&mut decision);
         set(&mut decision, "action", json!("wait"));
         set(&mut decision, "reason", json!("controller_paused"));
         set(&mut decision, "budget", Value::Null);
@@ -1169,7 +1190,25 @@ fn gather(
             .and_then(|r| r.get("data"))
             .and_then(|d| d.get("failure_code"))
             .and_then(Value::as_str);
-        super::ladders::apply(&mut decision, &state.history, code);
+        let on_kit = run_doc.as_object().and_then(|run| {
+            crate::prompts::step_table(ctx, run, ladder_executor(job), ladders::KIT_FILE, ladders::parse)
+        });
+        let (table, kit) = match &on_kit {
+            Some((table, kit)) => (table, Some(kit)),
+            None => (ladders::builtin(), None),
+        };
+        if ladders::apply_on(table, &mut decision, &state.history, code)
+            && let Some(kit) = kit
+        {
+            let mut out = decision.to_v1();
+            set(&mut out, "kit_hash", json!(kit.hash));
+            set(&mut out, "kit_layers", json!(kit.layers));
+            return Ok(Facts {
+                decision: out,
+                classification: classification.to_v1(),
+                policy,
+            });
+        }
     }
     Ok(Facts {
         decision: decision.to_v1(),
@@ -1821,16 +1860,27 @@ mod tests {
         }
 
         fn recover(&mut self, step_id: &str, seams: &Seams) -> Option<Vec<NewEvent>> {
-            let run = self.view.run("run-1").unwrap();
+            self.recover_on("run-1", step_id, seams, &Flags::none(), &EchoKit)
+        }
+
+        /// [`World::recover`] of a step of `run_id`, with `flags` and the kit `prompts`.
+        fn recover_on(
+            &mut self,
+            run_id: &str,
+            step_id: &str,
+            seams: &Seams,
+            flags: &Flags,
+            prompts: &dyn Prompts,
+        ) -> Option<Vec<NewEvent>> {
+            let run = self.view.run(run_id).unwrap();
             let step = self.view.step(step_id).unwrap();
-            let flags = Flags::none();
             let mut entropy = Counter(0);
             let mut ctx = Ctx {
                 view: &self.view,
                 now: NOW,
                 config: &self.config,
-                flags: &flags,
-                prompts: &EchoKit,
+                flags,
+                prompts,
                 entropy: &mut entropy,
             };
             let events = recover_failure_with(&mut ctx, &run, &step, seams);
@@ -2157,6 +2207,245 @@ mod tests {
         assert!(job.get(crate::prompts::KIT_EXECUTOR).is_none());
         assert!(job.get(ORIGINAL_KIT_EXECUTOR).is_none());
         assert_eq!(recorded(&world, "job-impl"), None);
+    }
+
+    /// A kit whose variants each carry their own `recovery.toml` (`None`: the variant leaves it to the builtin's).
+    /// A variant it does not know does not resolve, as one missing from the store.
+    struct LadderKit(Vec<(String, Option<&'static str>)>);
+
+    const BUILTIN_LADDERS: &str = include_str!("../../../../kits/builtin/recovery.toml");
+
+    impl LadderKit {
+        fn variant(&self, layers: &crate::prompts::Layers) -> Option<&(String, Option<&'static str>)> {
+            let (_, v) = layers.last()?;
+            self.0.iter().find(|(name, _)| name == v)
+        }
+    }
+
+    impl Prompts for LadderKit {
+        fn render(&self, key: PromptKey, vars: &PromptVars) -> Rendered {
+            EchoKit.render(key, vars)
+        }
+        fn data(&self, path: &str) -> Option<&str> {
+            (path == ladders::KIT_FILE).then_some(BUILTIN_LADDERS)
+        }
+        fn data_paths(&self, _: &str) -> Vec<&str> {
+            Vec::new()
+        }
+        fn render_layered(&self, layers: &crate::prompts::Layers, key: PromptKey, vars: &PromptVars) -> Rendered {
+            EchoKit.render_layered(layers, key, vars)
+        }
+        fn resolved(&self, layers: &crate::prompts::Layers) -> Option<crate::prompts::KitRecord> {
+            let (name, _) = self.variant(layers)?;
+            Some(crate::prompts::KitRecord {
+                hash: format!("kit-{}", &name[..1]),
+                layers: std::iter::once("L0".to_string())
+                    .chain(layers.iter().map(|(n, v)| format!("L{n}:{v}")))
+                    .collect(),
+            })
+        }
+        fn data_layered(&self, layers: &crate::prompts::Layers, path: &str) -> Option<std::borrow::Cow<'_, str>> {
+            match self.variant(layers) {
+                Some((_, table)) if path == ladders::KIT_FILE => {
+                    Some(std::borrow::Cow::Borrowed(table.unwrap_or(BUILTIN_LADDERS)))
+                }
+                Some(_) => None,
+                None => self.data(path).map(std::borrow::Cow::Borrowed),
+            }
+        }
+    }
+
+    /// A champion for `scope` moved at `at_us`.
+    fn champion_at(scope: &str, variant: &str, at_us: i64) -> NewEvent {
+        let mut event = champion(scope, variant);
+        if let kordlet_types::Event::Kit(kordlet_types::events::kit::KitEvent::ChampionSet(set)) = &mut event.event {
+            set.at_us = at_us;
+        }
+        event
+    }
+
+    /// A narrower ladder: an unknown command failure stops for the owner at once instead of rerunning twice.
+    const NARROW: &str = "[budgets]\nunclassified = 1\n[[ladder]]\ncode = \"code.command_failed\"\nremedies = \
+        [\"owner_item:owner.human_action\"]\nbudget = \"unclassified\"\n";
+    /// A ladder table that does not parse as one (an unknown remedy).
+    const BROKEN: &str = "[budgets]\n[[ladder]]\ncode = \"code.command_failed\"\nremedies = [\"reboot_the_world\"]\n\
+        budget = \"unclassified\"\n";
+
+    /// Adds `run_id` (its own card, created at `created`) with a failed review a Rust worker reported as an unknown
+    /// command failure; for run-1, sets its start and fails its review the same way.
+    fn add_command_failure(world: &mut World, run_id: &str, created: &str) {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let failure = json!({"ok": false, "summary": "the command exited 3",
+            "data": {"failure_code": "code.command_failed", "git": {"base_commit": a, "head": b}}});
+        if run_id == "run-1" {
+            let mut run = world.view.run("run-1").unwrap().to_v1();
+            run["created_at"] = json!(created);
+            world.view.put(&Run::from_v1(&run).unwrap());
+            world.fail("job-review", failure);
+            return;
+        }
+        world.view.put(
+            &Run::from_v1(
+                &json!({"id": run_id, "project": "demo", "idea": "Add a page", "status": "reviewing",
+                "created_at": created, "base_commit": a, "cycle": 0}),
+            )
+            .unwrap(),
+        );
+        // Its own implementation and verified test checkpoint, as run-1's.
+        let (impl_id, test_id, artifact_id) = (
+            format!("{run_id}-impl"),
+            format!("{run_id}-test"),
+            format!("{run_id}-artifact"),
+        );
+        let mut implementation = world.step("job-impl");
+        implementation["id"] = json!(impl_id);
+        implementation["run_id"] = json!(run_id);
+        world.view.put(&Step::from_v1(&implementation).unwrap());
+        let mut test = world.step("job-test");
+        test["id"] = json!(test_id);
+        test["run_id"] = json!(run_id);
+        test["depends_on"] = json!([impl_id]);
+        test["result"]["data"]["git"]["bundle"]["id"] = json!(artifact_id);
+        world.view.put(&Step::from_v1(&test).unwrap());
+        world.view.put_doc(kordlet_types::EntityDoc {
+            kind: ARTIFACT_KIND,
+            id: artifact_id.clone(),
+            rev: 1,
+            status: None,
+            doc: json!({"id": artifact_id, "run_id": run_id, "project": "demo", "job_id": test_id,
+                "kind": "git_bundle", "suffix": ".bundle", "sha256": "c".repeat(64), "size": 100}),
+        });
+        let mut review = world.step("job-review");
+        review["id"] = json!(format!("{run_id}-review"));
+        review["run_id"] = json!(run_id);
+        review["depends_on"] = json!([test_id]);
+        review["status"] = json!("failed");
+        review["result"] = failure;
+        world.view.put(&Step::from_v1(&review).unwrap());
+    }
+
+    fn ladders_on() -> Flags {
+        [kordlet_types::Flag::RecoveryLadders].into_iter().collect()
+    }
+
+    /// The last recovery decision recorded for `run_id`.
+    fn last_decision(world: &World, run_id: &str) -> Value {
+        let ledger = world.view.setting(&format!("recovery:{run_id}")).unwrap_or(Value::Null);
+        ledger["history"]
+            .as_array()
+            .and_then(|h| h.last())
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    // P7-01: the recovery ladders come from the card's kit, fixed at the card's start. A card whose kit narrows the
+    // unknown-command ladder stops for the owner at once and its decision names that kit; another card of the same
+    // scope that started after the pointer moved keeps its own kit's table (here the builtin ladders, carried by its
+    // kit), which reruns, and names its own kit.
+    #[test]
+    fn a_cards_kit_ladder_decides_its_recovery_and_another_card_keeps_its_own() {
+        let (narrow, plain) = ("n".repeat(64), "p".repeat(64));
+        let kit = LadderKit(vec![(narrow.clone(), Some(NARROW)), (plain.clone(), None)]);
+        let mut world = World::new();
+        world.view.apply_events(&[
+            champion_at("project:demo", &narrow, 1_600_000_000_000_000),
+            champion_at("project:demo", &plain, 1_699_999_500_000_000),
+        ]);
+        add_command_failure(&mut world, "run-1", "2023-11-14T22:00:00+00:00");
+        add_command_failure(&mut world, "run-2", "2023-11-14T22:10:00+00:00");
+        world
+            .recover_on("run-1", "job-review", &FAKES, &ladders_on(), &kit)
+            .unwrap();
+        let first = last_decision(&world, "run-1");
+        assert_eq!(first["action"], json!("stop"), "{first}");
+        assert_eq!(first["reason"], json!("ladder:code.command_failed:0"));
+        assert_eq!(first["kit_hash"], json!("kit-n"));
+        assert_eq!(first["kit_layers"], json!(["L0", format!("L3:{narrow}")]));
+        assert_eq!(world.run()["recovery"]["status"], json!("needs_owner"));
+        world
+            .recover_on("run-2", "run-2-review", &FAKES, &ladders_on(), &kit)
+            .unwrap();
+        let second = last_decision(&world, "run-2");
+        assert_eq!(second["action"], json!("retry"), "{second}");
+        assert_eq!(second["reason"], json!("ladder:code.command_failed:0"));
+        assert_eq!(second["kit_hash"], json!("kit-p"));
+        assert_eq!(second["kit_layers"], json!(["L0", format!("L3:{plain}")]));
+    }
+
+    // A kit whose ladder table does not parse, or a variant that does not resolve, decides by the builtin ladders and
+    // records no kit; so does a decision the ladder did not make (no reported failure code), and with the flag off the
+    // kit is never read.
+    #[test]
+    fn a_broken_or_unused_kit_ladder_falls_back_to_the_builtin_and_records_nothing() {
+        let broken = "x".repeat(64);
+        let kit = LadderKit(vec![(broken.clone(), Some(BROKEN))]);
+        let build = |pointer: Option<&str>| {
+            let mut world = World::new();
+            if let Some(v) = pointer {
+                world
+                    .view
+                    .apply_events(&[champion_at("project:demo", v, 1_600_000_000_000_000)]);
+            }
+            add_command_failure(&mut world, "run-1", "2023-11-14T22:00:00+00:00");
+            world
+        };
+        let mut builtin = build(None);
+        let expected = builtin
+            .recover_on("run-1", "job-review", &FAKES, &ladders_on(), &kit)
+            .unwrap();
+        let decision = last_decision(&builtin, "run-1");
+        assert_eq!(decision["action"], json!("retry"), "{decision}");
+        assert_eq!(decision["reason"], json!("ladder:code.command_failed:0"));
+        assert!(decision.get("kit_hash").is_none() && decision.get("kit_layers").is_none());
+        for pointer in [broken.clone(), "m".repeat(64)] {
+            let mut world = build(Some(&pointer));
+            let events = world
+                .recover_on("run-1", "job-review", &FAKES, &ladders_on(), &kit)
+                .unwrap();
+            assert_eq!(events, expected, "{pointer}");
+            assert_eq!(last_decision(&world, "run-1"), decision);
+        }
+        // A narrowing kit leaves alone a decision its ladder did not make: a Python worker's failure carries no code,
+        // and with the flag off no ladder decides at all.
+        let narrow = "n".repeat(64);
+        let kit = LadderKit(vec![(narrow.clone(), Some(NARROW))]);
+        for (flags, coded) in [(ladders_on(), false), (Flags::none(), true)] {
+            let mut world = build(Some(&narrow));
+            if !coded {
+                let mut review = world.step("job-review");
+                review["result"]["data"].as_object_mut().unwrap().remove("failure_code");
+                world.view.put(&Step::from_v1(&review).unwrap());
+            }
+            world.recover_on("run-1", "job-review", &FAKES, &flags, &kit).unwrap();
+            let d = last_decision(&world, "run-1");
+            assert_ne!(d["action"], json!("stop"), "{d}");
+            assert!(!d["reason"].as_str().unwrap_or_default().starts_with("ladder:"), "{d}");
+            assert!(d.get("kit_hash").is_none(), "{d}");
+        }
+    }
+
+    // Without a champion pointer every recovery decision, step document and claim is byte-identical whatever the kit
+    // would answer through layers: the ladders are the builtin's and nothing records a kit.
+    #[test]
+    fn without_a_champion_the_ladder_decision_is_byte_identical() {
+        let kit = LadderKit(vec![("n".repeat(64), Some(NARROW))]);
+        let run = |prompts: &dyn Prompts| {
+            let mut world = World::new();
+            add_command_failure(&mut world, "run-1", "2023-11-14T22:00:00+00:00");
+            let events = world
+                .recover_on("run-1", "job-review", &FAKES, &ladders_on(), prompts)
+                .unwrap();
+            (events, world)
+        };
+        let (expected, plain) = run(&EchoKit);
+        let (events, world) = run(&kit);
+        assert_eq!(events, expected);
+        assert_eq!(world.ledger(), plain.ledger());
+        assert_eq!(world.step("job-review"), plain.step("job-review"));
+        let decision = last_decision(&world, "run-1");
+        assert_eq!(decision["reason"], json!("ladder:code.command_failed:0"));
+        assert!(decision.get("kit_hash").is_none() && decision.get("kit_layers").is_none());
+        assert_eq!(recorded(&world, "job-review"), None);
     }
 
     #[test]
