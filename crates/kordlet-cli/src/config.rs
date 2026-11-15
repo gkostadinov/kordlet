@@ -1025,6 +1025,12 @@ impl Kordlet {
             tail_check: l.tail_check,
             idem_ttl_days: l.idem_ttl_days,
         };
+        if raw.custody.host_agent_uids.as_ref().is_some_and(Vec::is_empty) {
+            return Err(bad(
+                "custody.host_agent_uids",
+                "lists the users agents run as here and cannot be empty; leave it unset to count the controller's own user",
+            ));
+        }
         if !(10..=3_600).contains(&raw.custody.turn_timeout_s) {
             return Err(bad("custody.turn_timeout_s", "must be between 10 and 3600"));
         }

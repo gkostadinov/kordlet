@@ -21,6 +21,8 @@ pub const CREDENTIALS: &str = "credentials";
 pub const CHALLENGES: &str = "challenges";
 /// Storage key of the owner's WebAuthn user handle.
 pub const ADMIN_USER: &str = "admin_user";
+/// Set once v1's sign-in rows were carried into this store ([`import_v1_passthrough`]).
+pub const V1_CARRIED: &str = "v1_sign_in_carried";
 
 /// Passkeys enrolled at most.
 pub const MAX_PASSKEYS: usize = 32;
@@ -173,6 +175,11 @@ pub fn import_v1_credentials(
 /// added. Answers how many passkeys were added; a second run adds none.
 pub fn import_v1_passthrough(tx: &mut Tx<'_>, rows: &[(String, Value)], now: TsUs) -> Result<usize, TxError> {
     use base64::Engine as _;
+    // Once only: a passkey the owner removes here afterwards must not come back from the lingering v1 rows.
+    if tx_read::<bool>(tx, V1_CARRIED)? == Some(true) {
+        return Ok(0);
+    }
+    tx_write(tx, V1_CARRIED, &true)?;
     let blob = |v: Option<&Value>| -> Option<Vec<u8>> {
         let text = v?.get("$base64")?.as_str()?;
         base64::engine::general_purpose::STANDARD.decode(text).ok()

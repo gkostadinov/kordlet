@@ -539,6 +539,23 @@ async fn v1_passthrough_sign_in_rows_are_carried_once() {
     login(&rig, &mut key, &ceremony().user_handle(&handle))
         .await
         .expect("the carried passkey signs in");
+    // Removed here afterwards, the passkey does not come back from the v1 rows on the next start.
+    rig.auth.revoke_passkey(&key.credential_id_b64()).await.unwrap();
+    let rows3 = vec![(
+        "auth_credentials".to_string(),
+        serde_json::json!({"id": key.credential_id_b64(),
+        "name": "My Mac", "public_key": b64(&key.cose_public_key()), "sign_count": 0,
+        "created_at": "2026-01-01T00:00:00+00:00"}),
+    )];
+    let third = rig
+        .journal
+        .writer()
+        .submit(move |tx| kordlet_api::auth::passkey::import_v1_passthrough(tx, &rows3, now))
+        .wait()
+        .unwrap()
+        .value;
+    assert_eq!(third, 0, "a removed passkey stays removed");
+    assert!(rig.auth.credentials().await.unwrap().is_empty());
 }
 
 #[tokio::test]
