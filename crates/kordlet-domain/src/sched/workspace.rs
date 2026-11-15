@@ -124,8 +124,16 @@ fn build(view: &dyn View, config: &Config, step: &Step, run: &Run, deps: &dyn Wo
     let stage = field(&job, "stage").as_str().unwrap_or_default();
     let mut bundles: Vec<Value> = Vec::new();
     let mut expected = Value::Null;
-    match stage {
-        "review" | "deploy" | "answer" | "merge" => {
+    let gate = job.as_object().and_then(crate::workflow::lead::parallel_gate);
+    match (stage, gate) {
+        // `ParallelGates`: a review started beside its test checks out the implementation it was started on.
+        ("review", Some(gate)) => {
+            expected = gate.get("head").cloned().unwrap_or(Value::Null);
+            if let Some(bundle) = gate.get("bundle").filter(|b| truthy(b)) {
+                bundles = vec![bundle.clone()];
+            }
+        }
+        ("review" | "deploy" | "answer" | "merge", _) => {
             let last = all_jobs.iter().rev().find(|j| {
                 field(j, "stage").as_str() == Some("test") && field(j, "status").as_str() == Some("succeeded")
             });
@@ -137,7 +145,7 @@ fn build(view: &dyn View, config: &Config, step: &Step, run: &Run, deps: &dyn Wo
                 }
             }
         }
-        "test" => {
+        ("test", _) => {
             let implementations: Vec<&Value> = all_jobs
                 .iter()
                 .filter(|j| {
@@ -156,7 +164,7 @@ fn build(view: &dyn View, config: &Config, step: &Step, run: &Run, deps: &dyn Wo
                 .map(|j| git_of(j, "bundle").clone())
                 .collect();
         }
-        "implement" => {
+        ("implement", _) => {
             let mut seen: Vec<String> = Vec::new();
             for dep in field(&job, "depends_on").as_array().into_iter().flatten() {
                 visit(&all_jobs, dep, &mut seen, &mut bundles)?;

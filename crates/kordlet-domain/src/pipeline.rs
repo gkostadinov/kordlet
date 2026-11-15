@@ -23,6 +23,7 @@ use crate::plan::{self, py};
 use crate::prompts::{ImplementTaskVars, PlanBriefVars, PromptKey, PromptVars, ReviewBriefVars};
 use crate::reply::Reply;
 use crate::view::{View, fields_set, v1_event};
+use crate::workflow::lead;
 
 /// v1's blocking review standard (`controller.py:28-34`); the kit's `review/rubric.md` carries the same text.
 pub const REVIEW_STANDARD: &str = "Set approved to false only for a blocking problem: a stated requirement of the task \
@@ -727,6 +728,9 @@ pub struct StepOptions {
     /// `RoleRouting`: the routing decision that chose `harness` (`routing_policy::route_step`), stored on the step
     /// under `routing_policy::STEP_KEY`; `None` stores nothing.
     pub role_route: Option<Value>,
+    /// `ParallelGates`: a review started beside its cycle's test, stored on the step under
+    /// [`crate::workflow::lead::PARALLEL_GATE`]; `None` stores nothing.
+    pub parallel_gate: Option<Value>,
 }
 
 /// v1 `_job` (`controller.py:181-214`): the new queued step and its events (`job.queued`, and the run's frozen
@@ -841,6 +845,9 @@ pub fn job(
     crate::prompts::mark(&mut doc, opts.kit_executor);
     if let Some(record) = opts.role_route {
         doc.insert(crate::routing_policy::STEP_KEY.into(), record);
+    }
+    if let Some(gate) = opts.parallel_gate {
+        doc.insert(crate::workflow::lead::PARALLEL_GATE.into(), gate);
     }
     if stage == "merge" {
         let named = if py::truthy(run.get("publication_title")) {
@@ -1464,56 +1471,86 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
                 .iter()
                 .any(|j| g(j, "stage") == &json!("test") && py_eq(g(j, "cycle"), &cycle));
             if implementations.iter().all(|j| g(j, "status") == &json!("succeeded")) && !tested {
+                let depends_on: Vec<String> = implementations.iter().map(|j| text(g(j, "id")).to_string()).collect();
                 let opts = StepOptions {
-                    depends_on: implementations.iter().map(|j| text(g(j, "id")).to_string()).collect(),
+                    depends_on: depends_on.clone(),
                     ..StepOptions::default()
                 };
-                job(ctx, &mut out, &mut run_row, "test", TEST_PROMPT, opts)?;
+                let test = job(ctx, &mut out, &mut run_row, "test", TEST_PROMPT, opts)?;
+                // `ParallelGates`: the review starts beside the test when the project's review reads no test evidence
+                // and the cycle has one implementation head to review (`workflow::lead`).
+                let parallel =
+                    lead::gate_order(&p, ctx.flags.on(kordlet_types::Flag::ParallelGates)) == lead::GateOrder::Parallel;
+                if parallel && let Some((head, bundle)) = lead::parallel_source(&implementations) {
+                    let gate = json!({"test_job_id": test.id(), "head": head, "bundle": bundle});
+                    on_top_mut(ctx, &mut out, |ctx, out| {
+                        queue_review(ctx, out, &mut run_row, &p, &allowed, depends_on, Some(gate))
+                    })?;
+                }
             }
         }
-        "test" => {
-            let planner = p.get("planner_harness").cloned().unwrap_or(json!("codex"));
-            let default_review = if planner == json!("codex") { "claude" } else { "codex" };
-            let mut review = p.get("review_harness").cloned().unwrap_or(json!(default_review));
-            if !matches!(&review, Value::String(h) if allowed.contains(h)) {
-                review = planner;
+        "test" => match parallel_review_of(ctx.view, run_row.id(), job_row.id()) {
+            // `ParallelGates`: the review started beside this test; the later of the two continues the run.
+            Some(review) => {
+                let mut review_row = Row::of_step(&review);
+                let same = lead::parallel_gate(&review_row.cur).is_some_and(|gate| lead::same_head(gate, &job_row.cur));
+                match lead::Sibling::of(review_row.str("status")) {
+                    lead::Sibling::Pending => {}
+                    // The review's failure waited for this test, so its repair starts from the tested bundle.
+                    lead::Sibling::Failed if same => {
+                        join(&mut out, &mut review_row, job_row.id());
+                        let joined = review_row.step();
+                        let routed = on_top(ctx, &out, |ctx| {
+                            crate::failure_routing::try_on_failure(ctx, run, &joined)
+                        })?;
+                        out.extend(routed);
+                    }
+                    lead::Sibling::Succeeded if same => {
+                        join(&mut out, &mut review_row, job_row.id());
+                        let reviewed = obj_at(&review_row.value(), &["result"]);
+                        on_top_mut(ctx, &mut out, |ctx, out| {
+                            after_review(ctx, out, &mut run_row, &p, review_row.id(), &reviewed)
+                        })?;
+                    }
+                    // The test checked out another head than the one reviewed, or the review is gone: v1's review of
+                    // the tested head.
+                    lead::Sibling::Failed | lead::Sibling::Succeeded | lead::Sibling::Gone => {
+                        let depends_on = vec![job_row.id().to_string()];
+                        queue_review(ctx, &mut out, &mut run_row, &p, &allowed, depends_on, None)?;
+                    }
+                }
             }
-            let vars = review_brief_on_kit(ctx, &run_row.cur, review.as_str().unwrap_or_default());
-            let (rendered, kit_executor) = crate::prompts::render_step_marked(
-                ctx,
-                &run_row.cur,
-                review.as_str().unwrap_or_default(),
-                &PromptVars::ReviewBrief(vars),
-            );
-            let prompt = rendered.text;
-            let opts = StepOptions {
-                kit_executor,
-                harness: review.as_str().map(str::to_string),
-                depends_on: vec![job_row.id().to_string()],
-                ..StepOptions::default()
-            };
-            job(ctx, &mut out, &mut run_row, "review", &prompt, opts)?;
-        }
-        "review" => {
-            if py::truthy(gv(&p, "auto_deploy")) {
-                let opts = StepOptions {
-                    depends_on: vec![job_row.id().to_string()],
-                    ..StepOptions::default()
+            None => {
+                let depends_on = vec![job_row.id().to_string()];
+                queue_review(ctx, &mut out, &mut run_row, &p, &allowed, depends_on, None)?;
+            }
+        },
+        "review" => match lead::parallel_gate(&job_row.cur) {
+            // `ParallelGates`: a review started beside its test continues the run once the test succeeded on the
+            // reviewed head; a failed test, whose routing waited for this review, is routed now.
+            Some(gate) => {
+                let Some(test) = ctx.view.step(lead::joined_test(gate)) else {
+                    return Ok(out);
                 };
-                job(ctx, &mut out, &mut run_row, "deploy", DEPLOY_PROMPT, opts)?;
-            } else {
-                let verdict = plan::structured(&result)?;
-                let summary = match verdict.get("summary") {
-                    None => String::new(),
-                    Some(Value::String(s)) => s.clone(),
-                    Some(_) => return Err(bad(py::NOT_TEXT)),
-                };
-                let text = format!(
-                    "Implementation passed configured tests and independent review. Deployment is not configured for this project.\n{summary}"
-                );
-                finish(ctx, &mut out, &mut run_row, RunStatus::Completed, &text, None);
+                let test_row = Row::of_step(&test);
+                match lead::Sibling::of(test_row.str("status")) {
+                    lead::Sibling::Succeeded if lead::same_head(gate, &test_row.cur) => {
+                        let mut review_row = Row::of_step(step);
+                        join(&mut out, &mut review_row, test_row.id());
+                        on_top_mut(ctx, &mut out, |ctx, out| {
+                            after_review(ctx, out, &mut run_row, &p, review_row.id(), &result)
+                        })?;
+                    }
+                    lead::Sibling::Succeeded => {
+                        let depends_on = vec![test_row.id().to_string()];
+                        queue_review(ctx, &mut out, &mut run_row, &p, &allowed, depends_on, None)?;
+                    }
+                    lead::Sibling::Failed => return crate::failure_routing::try_on_failure(ctx, run, &test),
+                    lead::Sibling::Pending | lead::Sibling::Gone => {}
+                }
             }
-        }
+            None => after_review(ctx, &mut out, &mut run_row, &p, job_row.id(), &result)?,
+        },
         "deploy" => {
             let summary = match result.get("summary") {
                 Some(Value::String(s)) => s.clone(),
@@ -1526,6 +1563,148 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
         _ => {}
     }
     Ok(out)
+}
+
+/// v1's queueing of the review after a successful test (`controller.py:1515-1524`): the project's review harness (the
+/// planner's when it is not allowed), the brief on the card's kit, depending on `depends_on`. `gate` marks a review
+/// started beside its test (`ParallelGates`).
+fn queue_review(
+    ctx: &mut Ctx<'_>,
+    out: &mut Vec<NewEvent>,
+    run_row: &mut Row,
+    p: &Value,
+    allowed: &[String],
+    depends_on: Vec<String>,
+    gate: Option<Value>,
+) -> Result<Row, Rejection> {
+    let planner = p.get("planner_harness").cloned().unwrap_or(json!("codex"));
+    let default_review = if planner == json!("codex") { "claude" } else { "codex" };
+    let mut review = p.get("review_harness").cloned().unwrap_or(json!(default_review));
+    if !matches!(&review, Value::String(h) if allowed.contains(h)) {
+        review = planner;
+    }
+    let vars = review_brief_on_kit(ctx, &run_row.cur, review.as_str().unwrap_or_default());
+    let (rendered, kit_executor) = crate::prompts::render_step_marked(
+        ctx,
+        &run_row.cur,
+        review.as_str().unwrap_or_default(),
+        &PromptVars::ReviewBrief(vars),
+    );
+    let prompt = rendered.text;
+    let opts = StepOptions {
+        kit_executor,
+        harness: review.as_str().map(str::to_string),
+        depends_on,
+        parallel_gate: gate,
+        ..StepOptions::default()
+    };
+    job(ctx, out, run_row, "review", &prompt, opts)
+}
+
+/// v1's continuation after a successful review (`controller.py:1525-1533`): a deploy depending on it, or the run
+/// completed with the review's verdict.
+fn after_review(
+    ctx: &mut Ctx<'_>,
+    out: &mut Vec<NewEvent>,
+    run_row: &mut Row,
+    p: &Value,
+    review_id: &str,
+    result: &Map<String, Value>,
+) -> Result<(), Rejection> {
+    if py::truthy(gv(p, "auto_deploy")) {
+        let opts = StepOptions {
+            depends_on: vec![review_id.to_string()],
+            ..StepOptions::default()
+        };
+        job(ctx, out, run_row, "deploy", DEPLOY_PROMPT, opts)?;
+    } else {
+        let verdict = plan::structured(result)?;
+        let summary = match verdict.get("summary") {
+            None => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err(bad(py::NOT_TEXT)),
+        };
+        let text = format!(
+            "Implementation passed configured tests and independent review. Deployment is not configured for this project.\n{summary}"
+        );
+        finish(ctx, out, run_row, RunStatus::Completed, &text, None);
+    }
+    Ok(())
+}
+
+/// `ParallelGates`: a review started beside its test, joined once the test succeeded on the reviewed head, becomes the
+/// review v1 would have queued: it depends on that test alone and has no gate record. Everything that reads a review
+/// through its test (the verified source of a follow-up, an owner repair's checkpoint, the v1 mirror) then reads it as
+/// v1's.
+fn join(out: &mut Vec<NewEvent>, review: &mut Row, test_id: &str) {
+    review.pop(lead::PARALLEL_GATE);
+    review.set("depends_on", json!([test_id]));
+    review.put(out);
+}
+
+/// `ParallelGates`: the review started beside `test_id` (the newest, when several name it), if any.
+pub fn parallel_review_of(view: &dyn View, run_id: &str, test_id: &str) -> Option<Step> {
+    view.steps_of_run(run_id).into_iter().rfind(|s| {
+        s.stage() == "review"
+            && s.to_v1()
+                .as_object()
+                .and_then(lead::parallel_gate)
+                .is_some_and(|gate| lead::joined_test(gate) == test_id)
+    })
+}
+
+/// `ParallelGates`: what a failed gate's routing does while its sibling gate is still out. A failed review waits for
+/// its test, so a repair starts from the tested bundle (`failure_routing::repair`) and never from an older cycle's; a
+/// failed test cancels a review that has not started and is routed, and waits for a running one. When the test
+/// failed too, the test's failure is the one routed, as in v1's sequence, where the review never ran. `None`: route
+/// `step` as v1 does.
+pub fn parallel_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Option<Result<Vec<NewEvent>, Rejection>> {
+    match step.stage() {
+        "review" => {
+            let job = step.to_v1();
+            let gate = job.as_object().and_then(lead::parallel_gate)?;
+            let test = ctx.view.step(lead::joined_test(gate))?;
+            let test_doc = test.to_v1();
+            let same = test_doc.as_object().is_some_and(|t| lead::same_head(gate, t));
+            match lead::Sibling::of(test.status().map_or("", |s| s.as_str())) {
+                lead::Sibling::Pending => Some(Ok(Vec::new())),
+                lead::Sibling::Failed => Some(crate::failure_routing::try_on_failure(ctx, run, &test)),
+                lead::Sibling::Succeeded if same => {
+                    let mut out = Vec::new();
+                    let mut review = Row::of_step(step);
+                    join(&mut out, &mut review, test.id());
+                    let joined = review.step();
+                    let routed = on_top(ctx, &out, |ctx| {
+                        crate::failure_routing::try_on_failure(ctx, run, &joined)
+                    });
+                    Some(routed.map(|more| {
+                        out.extend(more);
+                        out
+                    }))
+                }
+                lead::Sibling::Succeeded | lead::Sibling::Gone => None,
+            }
+        }
+        "test" => {
+            let review = parallel_review_of(ctx.view, run.id(), step.id())?;
+            match review.status() {
+                Some(step::StepStatus::Queued | step::StepStatus::Blocked) => {
+                    let mut out = Vec::new();
+                    let mut row = Row::of_step(&review);
+                    row.set("status", json!("cancelled"));
+                    row.put(&mut out);
+                    let routed = on_top(ctx, &out, |ctx| crate::failure_routing::try_on_failure(ctx, run, step));
+                    Some(routed.map(|more| {
+                        out.extend(more);
+                        out
+                    }))
+                }
+                Some(step::StepStatus::Running | step::StepStatus::Parked) => Some(Ok(Vec::new())),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// The kit file holding the blocking review standard.
@@ -1676,13 +1855,20 @@ pub fn finish(
 }
 
 /// The exact commit a review, deploy or merge must use: the head of the newest successful test step
-/// (`_workspace`, `controller.py:596-602`), or the frozen dispatch workspace's of a recovery step (667-682).
+/// (`_workspace`, `controller.py:596-602`), or the frozen dispatch workspace's of a recovery step (667-682). A review
+/// started beside its test (`ParallelGates`) uses the implementation head it was started on
+/// ([`lead::PARALLEL_GATE`]): the test's head is that head or the review is done again ([`try_advance`]).
 pub fn expected_commit(view: &dyn View, step: &Map<String, Value>) -> Value {
     if py::truthy(g(step, "recovery_failure_id")) && py::truthy(g(step, "dispatch_workspace")) {
         return gv(g(step, "dispatch_workspace"), "expected_commit").clone();
     }
     if !matches!(text(g(step, "stage")), "review" | "deploy" | "answer" | "merge") {
         return Value::Null;
+    }
+    if text(g(step, "stage")) == "review"
+        && let Some(gate) = lead::parallel_gate(step)
+    {
+        return g(gate, "head").clone();
     }
     view.steps_of_run(text(g(step, "run_id")))
         .iter()
@@ -3639,6 +3825,134 @@ mod tests {
         assert_eq!(
             docs(kordlet_types::Flags::from_iter([kordlet_types::Flag::RoleRouting])),
             docs(kordlet_types::Flags::none())
+        );
+    }
+
+    /// `ParallelGates`: a run whose one implementation succeeded, with the flag set as `on` says.
+    fn implemented(world: &mut World, on: bool) -> String {
+        if on {
+            world.flags.set(kordlet_types::Flag::ParallelGates, true);
+        }
+        let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        world.plan(&run_id, one_task());
+        let code = world.step_of(&run_id, "implement");
+        world.finish(code.id(), json!({"ok": true, "summary": "CSV implemented"}));
+        run_id
+    }
+
+    fn approved() -> Value {
+        json!({"ok": true, "summary": "{\"approved\": true, \"summary\": \"Fine\"}"})
+    }
+
+    fn stages(world: &World, run_id: &str) -> Vec<String> {
+        world.steps(run_id).iter().map(|s| s.stage().to_string()).collect()
+    }
+
+    #[test]
+    fn parallel_gates_start_the_review_beside_the_test_on_the_implementation_head_and_the_later_gate_continues() {
+        let mut off = World::new();
+        let run_id = implemented(&mut off, false);
+        assert_eq!(
+            stages(&off, &run_id),
+            ["plan", "implement", "test"],
+            "parity: sequential"
+        );
+
+        let mut world = World::new();
+        let run_id = implemented(&mut world, true);
+        assert_eq!(stages(&world, &run_id), ["plan", "implement", "test", "review"]);
+        let code = world.step_of(&run_id, "implement");
+        let (test, review) = (world.step_of(&run_id, "test"), world.step_of(&run_id, "review"));
+        assert_eq!(review.depends_on.get().cloned(), Some(vec![code.id().to_string()]));
+        assert_eq!(review.harness.as_deref(), Some("claude"));
+        let gate = review.to_v1()[lead::PARALLEL_GATE].clone();
+        assert_eq!(gate["test_job_id"], json!(test.id()));
+        assert_eq!(gate["head"], json!(A40));
+        match crate::sched::workspace::workspace_of(&world.view, &world.config, &review) {
+            crate::sched::workspace::WorkspaceDecision::Ready(ws) => assert_eq!(ws["expected_commit"], json!(A40)),
+            other => panic!("the review is dispatchable: {other:?}"),
+        }
+        assert_eq!(
+            expected_commit(&world.view, review.to_v1().as_object().unwrap()),
+            json!(A40)
+        );
+        // The review finishes first and waits; the test then continues the run as v1's review would.
+        assert!(world.finish(review.id(), approved()).is_empty());
+        world.finish(test.id(), tests_ok());
+        let deploy = world.step_of(&run_id, "deploy");
+        assert_eq!(deploy.depends_on.get().cloned(), Some(vec![review.id().to_string()]));
+        assert_eq!(
+            stages(&world, &run_id),
+            ["plan", "implement", "test", "review", "deploy"]
+        );
+        // Joined, the review is v1's: it depends on its test alone and carries no gate record.
+        let joined = world.view.step(review.id()).unwrap();
+        assert_eq!(joined.depends_on.get().cloned(), Some(vec![test.id().to_string()]));
+        assert!(joined.to_v1().get(lead::PARALLEL_GATE).is_none());
+    }
+
+    #[test]
+    fn a_parallel_review_finishing_after_its_test_continues_the_run_and_evidence_globs_keep_the_sequence() {
+        let mut world = World::new();
+        world.project_mut().insert("auto_deploy".into(), json!(false));
+        let run_id = implemented(&mut world, true);
+        let (test, review) = (world.step_of(&run_id, "test"), world.step_of(&run_id, "review"));
+        world.finish(test.id(), tests_ok());
+        assert_eq!(world.run(&run_id).status(), Some(RunStatus::Running));
+        world.finish(review.id(), approved());
+        assert_eq!(world.run(&run_id).status(), Some(RunStatus::Completed));
+        assert_eq!(stages(&world, &run_id), ["plan", "implement", "test", "review"]);
+
+        for key in lead::EVIDENCE_KEYS {
+            let mut world = World::new();
+            world.project_mut().insert(key.into(), json!(["*.png"]));
+            let run_id = implemented(&mut world, true);
+            assert_eq!(stages(&world, &run_id), ["plan", "implement", "test"], "{key}");
+        }
+    }
+
+    #[test]
+    fn a_failed_parallel_review_waits_for_its_test_and_a_failed_test_cancels_a_review_not_yet_started() {
+        let mut world = World::new();
+        let run_id = implemented(&mut world, true);
+        let (test, review) = (world.step_of(&run_id, "test"), world.step_of(&run_id, "review"));
+        let rejected = json!({"ok": false, "summary": "Blocking finding"});
+        assert!(
+            world.finish(review.id(), rejected).is_empty(),
+            "no repair before the test's outcome"
+        );
+        assert_eq!(world.run(&run_id).cycle.get().copied(), Some(0));
+        let routed = world.finish(test.id(), tests_ok());
+        assert!(kinds(&routed).contains(&"repair.queued".to_string()));
+        assert_eq!(world.run(&run_id).cycle.get().copied(), Some(1));
+
+        let mut world = World::new();
+        let run_id = implemented(&mut world, true);
+        let (test, review) = (world.step_of(&run_id, "test"), world.step_of(&run_id, "review"));
+        let routed = world.finish(test.id(), json!({"ok": false, "summary": "1 failed"}));
+        assert!(kinds(&routed).contains(&"repair.queued".to_string()));
+        assert_eq!(
+            world.view.step(review.id()).unwrap().status(),
+            Some(StepStatus::Cancelled)
+        );
+    }
+
+    #[test]
+    fn a_test_that_tested_another_head_than_the_parallel_review_gets_a_review_of_the_tested_head() {
+        let mut world = World::new();
+        let run_id = implemented(&mut world, true);
+        let (test, review) = (world.step_of(&run_id, "test"), world.step_of(&run_id, "review"));
+        world.finish(review.id(), approved());
+        let moved = json!({"ok": true, "summary": "Tests pass", "data": {"git": {"base_commit": A40, "head": B40},
+            "commands": [{"argv": ["python3", "-m", "unittest"], "returncode": 0}]}});
+        world.finish(test.id(), moved);
+        let again = world.step_of(&run_id, "review");
+        assert_ne!(again.id(), review.id());
+        assert_eq!(again.depends_on.get().cloned(), Some(vec![test.id().to_string()]));
+        assert!(lead::parallel_gate(again.to_v1().as_object().unwrap()).is_none());
+        assert_eq!(
+            expected_commit(&world.view, again.to_v1().as_object().unwrap()),
+            json!(B40)
         );
     }
 }

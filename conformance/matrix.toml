@@ -259,3 +259,8 @@ reason = "the run is parked with an open wait instead of blocked; v1 sees it blo
 scenario = "recovery-stops-after-seventy-two-hours"
 flag = "active_time_budget"
 reason = "the 72 h budget counts the time attempts ran, not wall-clock time since the run began: a run that waited out the hours has not spent them"
+
+[[flag-difference]]
+scenario = "a-trusted-stage-policy-pins-the-tests-to-the-enrolled-machine"
+flag = "parallel_gates"
+reason = "the review starts beside the test, so the implementing worker is offered the review while the enrolled machine still gets the test"

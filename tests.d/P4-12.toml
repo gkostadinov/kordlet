@@ -3,5 +3,5 @@ package = "P4-12"
 
 [added]
 kordlet-types = 1
-kordlet-domain = 7
-kordlet-compat-v1 = 1
+kordlet-domain = 11
+kordlet-compat-v1 = 2

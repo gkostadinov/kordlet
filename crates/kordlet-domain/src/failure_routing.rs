@@ -225,6 +225,10 @@ pub fn on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
 /// v1's routing of [`on_failure`], with the error v1 raises (and that rolls back the worker's completion). The requeue
 /// after a flip is [`on_failure`]'s, before this.
 pub fn try_on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewEvent>, Rejection> {
+    // `ParallelGates`: a gate started beside its sibling is routed once the sibling's outcome is known.
+    if let Some(joined) = pipeline::parallel_failure(ctx, run, step) {
+        return joined;
+    }
     let mut out = Vec::new();
     let mut run_row = Row::of_run(run);
     let mut job = Row::of_step(step);

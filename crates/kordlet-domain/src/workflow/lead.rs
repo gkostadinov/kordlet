@@ -9,7 +9,7 @@
 //! * Test failures and review findings are merged into one repair turn ([`merged_repair`]), and the re-review covers
 //!   only the delta since the reviewed checkpoint, with the earlier findings attached ([`rereview`]).
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 /// Where the plan runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,17 +43,117 @@ pub enum GateOrder {
     TestsFirst,
 }
 
+/// The project keys that make a review read test-produced evidence: `review_evidence_globs`, and v1's
+/// `evidence_globs` (`swarmhub/projects.py`, a managed project's default `["*.png", "*.json"]`), under which every
+/// stage but a brainstorm uploads the files it wrote and the review downloads those of the test at its head
+/// (`swarmhub/review_evidence.py`).
+pub const EVIDENCE_KEYS: [&str; 2] = ["review_evidence_globs", "evidence_globs"];
+
 /// The gate order of a project (its policy document): sequential when it has review evidence globs or when
 /// `ParallelGates` is off, parallel otherwise.
 pub fn gate_order(project: &Value, parallel_gates: bool) -> GateOrder {
-    let globs = project
-        .get("review_evidence_globs")
-        .and_then(Value::as_array)
-        .is_some_and(|g| !g.is_empty());
+    let globs = EVIDENCE_KEYS.iter().any(|key| {
+        project
+            .get(*key)
+            .and_then(Value::as_array)
+            .is_some_and(|g| !g.is_empty())
+    });
     if parallel_gates && !globs {
         GateOrder::Parallel
     } else {
         GateOrder::TestsFirst
+    }
+}
+
+/// The step field of a review started beside its cycle's test (`ParallelGates`): `{"test_job_id", "head",
+/// "bundle"}`, the test it joins and the implementation it reviews. It is data on the step, so the join, the
+/// workspace and the mirror hold for that review whether or not the flag is still on.
+pub const PARALLEL_GATE: &str = "parallel_gate";
+
+fn git_of<'v>(job: &'v Map<String, Value>, key: &str) -> &'v Value {
+    job.get("result")
+        .and_then(|r| r.get("data"))
+        .and_then(|d| d.get("git"))
+        .and_then(|g| g.get(key))
+        .unwrap_or(&Value::Null)
+}
+
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// The head and bundle a review started beside the test checks out, or `None` when the gates run in sequence: a
+/// cycle whose succeeded implementations (`implementations`, v1 job dicts) end in more than one leaf is integrated by
+/// the test (the worker applies every leaf bundle and the test's head is new), so its review must wait for the test's
+/// head, as v1's does. A single leaf's head is what the test checks out and tests.
+pub fn parallel_source(implementations: &[&Map<String, Value>]) -> Option<(Value, Value)> {
+    let depended: Vec<&Value> = implementations
+        .iter()
+        .flat_map(|j| j.get("depends_on").and_then(Value::as_array).into_iter().flatten())
+        .collect();
+    let leaves: Vec<&&Map<String, Value>> = implementations
+        .iter()
+        .filter(|j| !depended.contains(&j.get("id").unwrap_or(&Value::Null)))
+        .collect();
+    let [leaf] = leaves.as_slice() else {
+        return None;
+    };
+    let head = git_of(leaf, "head");
+    if !matches!(head, Value::String(h) if !h.is_empty()) {
+        return None;
+    }
+    let bundle = git_of(leaf, "bundle");
+    Some((head.clone(), if truthy(bundle) { bundle.clone() } else { Value::Null }))
+}
+
+/// The [`PARALLEL_GATE`] record of a review step (a v1 job dict), when it was started beside its test.
+pub fn parallel_gate(job: &Map<String, Value>) -> Option<&Map<String, Value>> {
+    job.get(PARALLEL_GATE).and_then(Value::as_object).filter(|g| {
+        g.get("test_job_id")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty())
+    })
+}
+
+/// The test step a parallel review joins.
+pub fn joined_test(gate: &Map<String, Value>) -> &str {
+    gate.get("test_job_id").and_then(Value::as_str).unwrap_or_default()
+}
+
+/// Whether a test result tested exactly the head the parallel review reviewed; a test that integrated something else
+/// leaves the review to be done again on the tested head, as v1's sequence does.
+pub fn same_head(gate: &Map<String, Value>, test: &Map<String, Value>) -> bool {
+    let reviewed = gate.get("head").unwrap_or(&Value::Null);
+    truthy(reviewed) && git_of(test, "head") == reviewed
+}
+
+/// How far a gate's sibling is, for the join of two parallel gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sibling {
+    /// Queued, running, blocked or parked: its outcome is still to come.
+    Pending,
+    Succeeded,
+    Failed,
+    /// Cancelled or superseded: it has no outcome to join.
+    Gone,
+}
+
+impl Sibling {
+    /// The state of a step status (v1 text).
+    pub fn of(status: &str) -> Sibling {
+        match status {
+            "succeeded" => Sibling::Succeeded,
+            "failed" => Sibling::Failed,
+            "cancelled" | "superseded" => Sibling::Gone,
+            _ => Sibling::Pending,
+        }
     }
 }
 
