@@ -253,3 +253,69 @@ fn only_a_selected_worker_is_offered_the_published_bridge() {
     bridge::select(&j, &[]).unwrap();
     assert_eq!(bridge::offer(&j, "worker-1"), None);
 }
+
+// The owner's handover ops: a bridge is built only for enrolled workers and pins the channel's signed release; it is
+// offered to nobody until selected, only workers its pins name can be selected, and a new bridge withdraws the offer.
+#[test]
+fn a_bridge_is_offered_only_to_workers_the_owner_selects_from_its_pins() {
+    let dir = tempfile::tempdir().unwrap();
+    let j = p1_13_support::journal(dir.path());
+    let enrolled = |w: &str| w == "worker-1" || w == "worker-2";
+    let op = |req: Value| bridge::admin_op(&j, &enrolled, &req);
+    let root = repo().to_string_lossy().to_string();
+    let build = |workers: Value| json!({"op": "build", "workers": workers, "v1_root": root});
+    let refused = op(build(json!(["worker-1"])));
+    assert_eq!(refused["ok"], false);
+    assert!(
+        refused["error"].as_str().unwrap().contains("no fleet release"),
+        "{refused}"
+    );
+    let manifest = json!({"manifest": {"version": "2.1.0", "sequence": 1,
+        "targets": {"aarch64-apple-darwin": {"sha256": "cd".repeat(32), "size": 9}},
+        "min_launcher": "2.0.0", "protocols": [1]}, "signature": "00".repeat(64)});
+    j.writer()
+        .submit(move |tx| tx.put_setting(&kordlet_controller::release::channel_key("fleet"), &manifest))
+        .wait()
+        .unwrap();
+    let refused = op(build(json!(["worker-9"])));
+    assert!(
+        refused["error"].as_str().unwrap().contains("not an enrolled worker"),
+        "{refused}"
+    );
+    assert_eq!(op(build(json!([])))["ok"], false, "a bridge names its workers");
+    let refused = op(json!({"op": "select", "workers": ["worker-1"]}));
+    assert!(
+        refused["error"].as_str().unwrap().contains("no bridge is published"),
+        "{refused}"
+    );
+    let built = op(build(json!(["worker-1"])));
+    assert_eq!(built["ok"], true, "{built}");
+    assert_eq!(built["pins"]["version"], "2.1.0");
+    assert_eq!(built["pins"]["binaries"]["aarch64-apple-darwin"]["size"], 9);
+    assert_eq!(built["selected"], json!([]));
+    assert_eq!(bridge::offer(&j, "worker-1"), None, "publishing offers it to nobody");
+    let refused = op(json!({"op": "select", "workers": ["worker-2"]}));
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not pin worker worker-2"),
+        "{refused}"
+    );
+    assert_eq!(
+        op(json!({"op": "select", "workers": ["worker-1"]}))["selected"],
+        json!(["worker-1"])
+    );
+    assert!(bridge::offer(&j, "worker-1").is_some());
+    assert_eq!(bridge::offer(&j, "worker-2"), None);
+    assert_eq!(op(build(json!(["worker-1", "worker-2"])))["ok"], true);
+    assert_eq!(bridge::offer(&j, "worker-1"), None, "a new bridge withdraws the offer");
+    assert_eq!(op(json!({"op": "select", "workers": ["worker-2"]}))["ok"], true);
+    assert_eq!(op(json!({"op": "clear"}))["selected"], json!([]));
+    assert_eq!(bridge::offer(&j, "worker-2"), None);
+    assert_eq!(
+        op(json!({"op": "status"}))["pins"]["workers"],
+        json!(["worker-1", "worker-2"])
+    );
+    assert_eq!(op(json!({"op": "nope"}))["ok"], false);
+}

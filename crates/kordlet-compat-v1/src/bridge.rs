@@ -12,6 +12,23 @@
 //! the heartbeat's `release` and serves the bridge on the release routes. Every other worker gets no release to
 //! follow, so nothing happens to it. `handover.maybe_run()` does nothing unless the pins file lists the worker
 //! itself. This file is a frozen safety surface (`frozen.d/`).
+//!
+//! **Only the owner hands a worker over** (`ARCHITECTURE.md` 11.5, BUILD_PLAN O-4), with `kordlet admin handover`,
+//! over the controller's `handover` socket ([`service`]): like the admin socket it lives in the controller's private
+//! run directory and admits only a peer running as the controller's own OS user, which no agent does under the
+//! custody topology (`docs/v2/security.md`). Its ops ([`admin_op`]):
+//!
+//! | Request | Response |
+//! |---|---|
+//! | `{"op": "status"}` | `{"ok": true, "bridge", "pins", "selected"}` |
+//! | `{"op": "build", "workers": [...], "channel"?, "v1_root"?}` | `{"ok": true, "bridge", "pins"}` |
+//! | `{"op": "select", "workers": [...]}` | `{"ok": true, "selected"}` |
+//! | `{"op": "clear"}` | `{"ok": true, "selected": []}` |
+//!
+//! `build` pins the channel's current signed release (`fleet` by default) for the named workers, which must be
+//! enrolled, builds the bridge from the pinned v1 tree of the flip (or `v1_root`) and publishes it. Publishing offers
+//! it to nobody and withdraws any earlier offer: a worker gets a bridge only once the owner selects it, and only a
+//! worker the published pins name can be selected. Nothing else in Kordlet calls [`select`].
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -32,6 +49,10 @@ pub const HANDOVER_FILE: &str = "swarmhub/handover.py";
 pub const SELECTED_KEY: &str = "handover.selected";
 /// The setting describing the published bridge.
 pub const BRIDGE_KEY: &str = "handover.bridge";
+/// The setting holding the published bridge's pins.
+pub const PINS_KEY: &str = "handover.pins";
+/// The handover socket's name inside the controller's run directory.
+pub const ENDPOINT_NAME: &str = "handover";
 /// v1's largest bundle (`release.MAX_BUNDLE`).
 pub const MAX_BUNDLE: usize = 48 * 1024 * 1024;
 
@@ -74,6 +95,8 @@ pub struct BridgeInfo {
 pub struct Bridge {
     pub bytes: Vec<u8>,
     pub info: BridgeInfo,
+    /// The pins the bundle carries.
+    pub pins: Pins,
 }
 
 /// Why a bridge was not built.
@@ -187,6 +210,7 @@ pub fn build(v1_root: &Path, pins: &Pins) -> Result<Bridge, BridgeError> {
             size: bytes.len() as u64,
         },
         bytes,
+        pins: pins.clone(),
     })
 }
 
@@ -209,23 +233,60 @@ fn bundle(files: &[(String, Vec<u8>, bool)]) -> Result<Vec<u8>, BridgeError> {
     Ok(gz.finish()?)
 }
 
-/// Stores a built bridge: the bundle in the content store, its description in [`BRIDGE_KEY`].
+/// Stores a built bridge: the bundle in the content store, its description in [`BRIDGE_KEY`] and its pins in
+/// [`PINS_KEY`]. The selection is emptied in the same transaction: a new bridge is offered to nobody until the owner
+/// selects again.
 pub fn publish(journal: &Journal, bridge: &Bridge) -> Result<(), BridgeError> {
     journal
         .cas()
         .put(&bridge.bytes)
         .map_err(|e| BridgeError::Io(e.to_string()))?;
     let value = serde_json::to_value(&bridge.info).map_err(|e| BridgeError::Invalid(e.to_string()))?;
+    let pins = serde_json::to_value(&bridge.pins).map_err(|e| BridgeError::Invalid(e.to_string()))?;
     journal
         .writer()
-        .submit(move |tx| tx.put_setting(BRIDGE_KEY, &value))
+        .submit(move |tx| {
+            tx.put_setting(SELECTED_KEY, &serde_json::json!([]))?;
+            tx.put_setting(PINS_KEY, &pins)?;
+            tx.put_setting(BRIDGE_KEY, &value)
+        })
         .wait()
         .map(|_| ())
         .map_err(|e| BridgeError::Io(e.to_string()))
 }
 
-/// Chooses the workers that get the bridge (an empty list stops offering it).
+fn setting<T: serde::de::DeserializeOwned>(journal: &Journal, key: &str) -> Option<T> {
+    journal
+        .readers()
+        .setting(key)
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_value(v).ok())
+}
+
+/// The pins of the published bridge.
+pub fn published_pins(journal: &Journal) -> Option<Pins> {
+    setting(journal, PINS_KEY)
+}
+
+/// The workers the bridge is offered to.
+pub fn selected(journal: &Journal) -> Vec<String> {
+    setting(journal, SELECTED_KEY).unwrap_or_default()
+}
+
+/// Chooses the workers that get the bridge (an empty list stops offering it). Every worker named must be one the
+/// published bridge's pins list: a bridge whose pins do not name a worker would update its tree for nothing.
 pub fn select(journal: &Journal, workers: &[String]) -> Result<(), BridgeError> {
+    if !workers.is_empty() {
+        let pinned = published_pins(journal)
+            .ok_or_else(|| BridgeError::Invalid("no bridge is published: build one first".into()))?
+            .workers;
+        if let Some(w) = workers.iter().find(|w| !pinned.contains(w)) {
+            return Err(BridgeError::Invalid(format!(
+                "the published bridge does not pin worker {w}; build one that does"
+            )));
+        }
+    }
     let value = serde_json::to_value(workers).map_err(|e| BridgeError::Invalid(e.to_string()))?;
     journal
         .writer()
@@ -264,6 +325,111 @@ pub fn default_root(data_dir: &Path) -> PathBuf {
     data_dir.join(crate::flip::PINNED_SOURCE)
 }
 
+/// The pins of a bridge for `workers`: the channel's current signed release, its version and one binary per target.
+pub fn pins_from_release(journal: &Journal, workers: &[String], channel: &str) -> Result<Pins, BridgeError> {
+    let signed = kordlet_controller::release::manifest(journal, channel)
+        .map_err(|e| BridgeError::Io(e.to_string()))?
+        .ok_or_else(|| BridgeError::Invalid(format!("no {channel} release is published to pin")))?;
+    Ok(Pins {
+        workers: workers.to_vec(),
+        version: signed.manifest.version.clone(),
+        binaries: signed
+            .manifest
+            .targets
+            .iter()
+            .map(|(triple, t)| {
+                (
+                    triple.clone(),
+                    PinnedBinary {
+                        sha256: t.sha256.clone(),
+                        size: t.size,
+                    },
+                )
+            })
+            .collect(),
+        channel: channel.to_string(),
+    })
+}
+
+fn names(req: &serde_json::Value) -> Result<Vec<String>, BridgeError> {
+    let list = req
+        .get("workers")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| BridgeError::Invalid("workers is a list of worker ids".into()))?;
+    let mut out = Vec::new();
+    for w in list {
+        let w = w
+            .as_str()
+            .filter(|w| !w.is_empty() && w.len() <= 128)
+            .ok_or_else(|| BridgeError::Invalid("workers is a list of worker ids".into()))?;
+        if !out.iter().any(|o: &String| o == w) {
+            out.push(w.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// One request of the handover socket (the table in the module docs). `enrolled` says whether a worker id is an
+/// enrolled worker of this controller.
+pub fn admin_op(journal: &Journal, enrolled: &dyn Fn(&str) -> bool, req: &serde_json::Value) -> serde_json::Value {
+    use serde_json::json;
+    let fail = |e: &dyn std::fmt::Display| json!({"ok": false, "error": e.to_string()});
+    let state = |journal: &Journal| {
+        json!({"ok": true,
+            "bridge": setting::<BridgeInfo>(journal, BRIDGE_KEY),
+            "pins": published_pins(journal),
+            "selected": selected(journal)})
+    };
+    match req.get("op").and_then(serde_json::Value::as_str) {
+        Some("status") => state(journal),
+        Some("build") => {
+            let workers = match names(req) {
+                Ok(w) if !w.is_empty() => w,
+                Ok(_) => return fail(&"name the workers the bridge is for"),
+                Err(e) => return fail(&e),
+            };
+            if let Some(w) = workers.iter().find(|w| !enrolled(w)) {
+                return fail(&format!("{w} is not an enrolled worker of this controller"));
+            }
+            let channel = req
+                .get("channel")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("fleet");
+            let root = req
+                .get("v1_root")
+                .and_then(serde_json::Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| default_root(journal.dir()));
+            let built = pins_from_release(journal, &workers, channel)
+                .and_then(|pins| build(&root, &pins))
+                .and_then(|bridge| publish(journal, &bridge).map(|()| bridge));
+            match built {
+                Ok(_) => state(journal),
+                Err(e) => fail(&e),
+            }
+        }
+        Some("select") => match names(req).and_then(|w| select(journal, &w).map(|()| w)) {
+            Ok(_) => state(journal),
+            Err(e) => fail(&e),
+        },
+        Some("clear") => match select(journal, &[]) {
+            Ok(()) => state(journal),
+            Err(e) => fail(&e),
+        },
+        _ => fail(&"unknown handover op: status, build, select or clear"),
+    }
+}
+
+/// The handover socket of a run directory.
+pub fn endpoint(run_dir: &Path) -> kordlet_net::ipc::Endpoint {
+    kordlet_net::ipc::Endpoint::in_dir(run_dir, ENDPOINT_NAME)
+}
+
+/// Sends one request to the handover socket in `run_dir` (`kordlet admin handover`).
+pub fn call(run_dir: &Path, req: &serde_json::Value) -> Result<serde_json::Value, kordlet_net::ipc::IpcError> {
+    kordlet_net::ipc::call_within(&endpoint(run_dir), req, std::time::Duration::from_secs(120))
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -274,8 +440,54 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
 }
 
-/// Registration point: starts this module's service, or returns `None` when it has nothing to run.
+/// Registration point: serves the handover socket in the controller's run directory, for a peer running as the
+/// controller's own OS user only. `None` without a run directory, or when the socket cannot be bound.
 pub fn service(deps: &kordlet_controller::ServiceDeps) -> Option<kordlet_controller::ServiceHandle> {
-    let _ = deps;
-    None
+    let dir = deps.config.run_dir.clone()?;
+    let listener = match kordlet_net::ipc::bind(&endpoint(&dir)) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(error = %e, "could not bind the handover socket; `kordlet admin handover` is unavailable");
+            return None;
+        }
+    };
+    let stopper = listener.stopper();
+    let handle = deps.handle.clone();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("kordlet-handover-sock".into())
+        .spawn(move || {
+            kordlet_net::ipc::serve(
+                listener,
+                kordlet_net::ipc::PeerRule::same_user(),
+                move |_peer: &kordlet_proc::PeerCred, req: serde_json::Value| {
+                    let live = handle.live();
+                    let enrolled = |w: &str| kordlet_domain::View::worker(&*live, w).is_some();
+                    admin_op(handle.journal(), &enrolled, &req)
+                },
+            );
+            let _ = done_tx.send(());
+        });
+    let thread = match spawned {
+        Ok(t) => std::sync::Mutex::new(Some(t)),
+        Err(e) => {
+            tracing::error!(error = %e, "could not start the handover socket thread");
+            return None;
+        }
+    };
+    deps.handle.on_shutdown(Box::new(move || {
+        stopper.stop();
+        let t = thread.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(t) = t {
+            let _ = t.join();
+        }
+    }));
+    let task = tokio::spawn(async move {
+        let _ = done_rx.await;
+    });
+    Some(kordlet_controller::ServiceHandle {
+        name: "handover",
+        state: None,
+        task,
+    })
 }

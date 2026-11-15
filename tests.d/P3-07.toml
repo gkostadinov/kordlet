@@ -3,5 +3,5 @@
 package = "P3-07"
 
 [added]
-kordlet-compat-v1 = 5
+kordlet-compat-v1 = 6
 kordlet-worker = 2
