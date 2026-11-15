@@ -316,30 +316,6 @@ fn bind_unix(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
     Ok(listener)
 }
 
-/// Lets the members of group `gid` connect to a bound Unix socket: its directory becomes `0710` (members may pass
-/// through it, not list it) and the socket `0660`, both of that group. For a server of another OS user (the custody
-/// process) whose client runs as a member of a group it shares; the server's [`PeerRule`] still decides who is
-/// served, by user and process, before a request is read. Elsewhere it changes nothing.
-pub fn share_with_group(endpoint: &Endpoint, gid: u32) -> io::Result<()> {
-    match endpoint {
-        #[cfg(unix)]
-        Endpoint::Unix(path) => {
-            use std::os::unix::fs::PermissionsExt;
-            let parent = path
-                .parent()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the socket path has no directory"))?;
-            std::os::unix::fs::chown(parent, None, Some(gid))?;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o710))?;
-            std::os::unix::fs::chown(path, None, Some(gid))?;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
-        }
-        _ => {
-            let _ = gid;
-            Ok(())
-        }
-    }
-}
-
 impl LocalListener {
     fn new(inner: Inner, endpoint: Endpoint, owns_path: bool) -> Self {
         LocalListener {
