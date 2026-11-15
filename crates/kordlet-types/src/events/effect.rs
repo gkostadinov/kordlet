@@ -152,6 +152,17 @@ pub enum Observation {
         node: String,
         detail: String,
     },
+    /// The node the probe must run on refused it on every read it was asked (it enrolls no such health address, or it
+    /// has no health probe). Nothing was learned about the address.
+    NodeRefused {
+        node: String,
+        detail: String,
+    },
+    /// No node may run the probe: the environment's `health_from` names no usable origin (no enrolled environment, or
+    /// more than one, has this health address; the worker that deployed is not known; the origin is invalid).
+    OriginUnresolved {
+        detail: String,
+    },
 }
 
 #[cfg(test)]

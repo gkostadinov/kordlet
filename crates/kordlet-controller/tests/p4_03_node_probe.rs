@@ -1,7 +1,8 @@
 //! P4-03: the node-side health probe. A health read-back runs where the environment's `health_from` says: a probe
 //! frame to the named node, answered only by that node, for the probe nonce it was sent and the address it asked. A
-//! 403 or a refused connection is `unverifiable` with the allowlist cause; a node that cannot be asked is a skipped
-//! read until the schedule's last, then `node_unreachable`; only the old revision answering 2xx is `absent`.
+//! 403 or a refused connection is `unverifiable` with the allowlist cause; a node that cannot be asked, a node that
+//! refuses and an origin that cannot be resolved are skipped reads until the schedule's last, then `node_unreachable`,
+//! `probe_refused` or `origin_unresolved`; only the old revision answering 2xx is `absent`.
 
 mod p1_14_support;
 
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 
 const EDGE: &str = "https://edge.example.com/health";
 const LEGACY: &str = "https://legacy.example.com/health";
+const NOWHERE: &str = "https://nowhere.example.com/health";
 
 fn health(url: &str) -> Expect {
     Expect::Health {
@@ -135,6 +137,7 @@ async fn a_health_read_back_runs_on_the_named_node_and_only_the_old_revision_is_
     let declined = unknown_effect(&h, "k-declined", EDGE, None).await;
     let silent = unknown_effect(&h, "k-silent", EDGE, None).await;
     let legacy = unknown_effect(&h, "k-legacy", LEGACY, Some("run-9")).await;
+    let nowhere = unknown_effect(&h, "k-nowhere", NOWHERE, None).await;
     let origin = |id: &str, url: &str| {
         let live = h.live();
         origin_of(&*live, &h.config().domain, &doc(&h, id), &health(url))
@@ -145,6 +148,7 @@ async fn a_health_read_back_runs_on_the_named_node_and_only_the_old_revision_is_
         Origin::Node("edge-2".into()),
         "the node that deployed"
     );
+    assert!(matches!(origin(&nowhere, NOWHERE), Origin::Unresolved(_)));
 
     // The first read: one probe per effect down edge-1's link, with the enrolled revision field; edge-2 is not on
     // the link, so its read is skipped and the effect stays uncertain.
@@ -158,11 +162,9 @@ async fn a_health_read_back_runs_on_the_named_node_and_only_the_old_revision_is_
         hub.after("edge-2", 0).is_empty(),
         "never a node that is not on the link"
     );
-    assert_eq!(
-        state_and_cause(&h, &legacy).0,
-        "unknown",
-        "a skipped read, not a verdict"
-    );
+    for id in [&legacy, &nowhere] {
+        assert_eq!(state_and_cause(&h, id).0, "unknown", "a skipped read, not a verdict");
+    }
 
     // Only edge-1 may answer, once, with the nonce it was sent and the address it was asked.
     let probe = probe_for(&hub, "edge-1", &forbidden).unwrap();
@@ -233,21 +235,20 @@ async fn a_health_read_back_runs_on_the_named_node_and_only_the_old_revision_is_
     .unwrap();
     assert_eq!(state_and_cause(&h, &old).0, "absent");
 
-    // The node refuses a probe it may not make: nothing is learned of the address.
+    // The node refuses a probe it may not make: nothing is learned of the address, and its configuration may be
+    // fixed before the next read, so the read is skipped.
+    let refuse = |probe: &Value| {
+        json!({"probe_id": probe["probe_id"], "effect_id": probe["effect_id"],
+            "refused": "this node does not enroll that health address for its own probe"})
+    };
     let probe = probe_for(&hub, "edge-1", &declined).unwrap();
-    answer(
-        &h,
-        &probes,
-        "edge-1",
-        &json!({"probe_id": probe["probe_id"], "effect_id": declined,
-            "refused": "this node does not enroll that health address for its own probe"}),
-    )
-    .await
-    .unwrap();
+    answer(&h, &probes, "edge-1", &refuse(&probe)).await.unwrap();
     assert_eq!(
-        state_and_cause(&h, &declined),
-        ("unverifiable".into(), Some("node_unreachable".into()))
+        state_and_cause(&h, &declined).0,
+        "unknown",
+        "a refusal is a skipped read"
     );
+    let mut refused_id = probe["probe_id"].clone();
 
     // An unanswered probe lapses as a skipped read; the schedule goes on, a new probe goes out, and an answer to the
     // lapsed one is refused. edge-2 is still off the link.
@@ -276,18 +277,39 @@ async fn a_health_read_back_runs_on_the_named_node_and_only_the_old_revision_is_
         "an answer after its probe lapsed"
     );
     // The service sweeps every ten seconds through the schedule: edge-1 answers none of the later probes either, and
-    // edge-2 stays off the link. At the last read both end node_unreachable.
+    // edge-2 stays off the link, edge-1 refuses every probe of `declined`, and `nowhere` has no origin. At the last
+    // read each ends with the cause that says what to fix.
     for s in (ANSWER_WAIT.as_secs() + 10..=600 + 2 * ANSWER_WAIT.as_secs()).step_by(10) {
         hub.beat("edge-1", 1, at(s));
         sweep(&h, &grant, &mut due, &probes, Some(&hub), at(s)).await;
+        let probe = probe_for(&hub, "edge-1", &declined).unwrap();
+        if probe["probe_id"] != refused_id {
+            answer(&h, &probes, "edge-1", &refuse(&probe)).await.unwrap();
+            refused_id = probe["probe_id"].clone();
+        }
         if s < 600 {
-            assert_eq!(
-                state_and_cause(&h, &silent).0,
-                "unknown",
-                "skipped reads until the last ({s} s)"
-            );
+            for id in [&silent, &declined, &nowhere, &legacy] {
+                assert_eq!(
+                    state_and_cause(&h, id).0,
+                    "unknown",
+                    "skipped reads until the last ({s} s)"
+                );
+            }
         }
     }
+    assert_eq!(
+        state_and_cause(&h, &declined),
+        ("unverifiable".into(), Some("probe_refused".into()))
+    );
+    let action = primary_action(&doc(&h, &declined), &Origin::Node("edge-1".into())).unwrap();
+    assert_eq!(action["id"], "enroll_on_node");
+    assert_eq!(
+        state_and_cause(&h, &nowhere),
+        ("unverifiable".into(), Some("origin_unresolved".into()))
+    );
+    let action = primary_action(&doc(&h, &nowhere), &origin(&nowhere, NOWHERE)).unwrap();
+    assert_eq!(action["id"], "set_health_from");
+    assert_eq!(action["why"], "no enrolled environment has this health address");
     for id in [&silent, &legacy] {
         assert_eq!(
             state_and_cause(&h, id),
@@ -297,7 +319,7 @@ async fn a_health_read_back_runs_on_the_named_node_and_only_the_old_revision_is_
     }
     let action = primary_action(&doc(&h, &legacy), &Origin::Node("edge-2".into())).unwrap();
     assert_eq!(action["id"], "reconnect_node");
-    for id in [&forbidden, &refused, &legacy, &declined, &silent] {
+    for id in [&forbidden, &refused, &legacy, &declined, &silent, &nowhere] {
         assert_ne!(
             state_and_cause(&h, id).0,
             "absent",

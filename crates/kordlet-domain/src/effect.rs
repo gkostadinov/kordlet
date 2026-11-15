@@ -148,6 +148,9 @@ pub fn reconcile(expect: &Expect, seen: &Observation) -> Verdict {
         }
         // The node that may ask was never reached: nothing is known of the address, and the cause says so.
         (_, Observation::NodeUnreachable { .. }) => unverifiable("node_unreachable"),
+        // The node was reached and refused to ask; or no node may ask at all. Each has its own owner action.
+        (_, Observation::NodeRefused { .. }) => unverifiable("probe_refused"),
+        (_, Observation::OriginUnresolved { .. }) => unverifiable("origin_unresolved"),
         (Expect::Health { .. }, Observation::Unreachable { .. }) => unverifiable("address_not_allowlisted"),
         (_, Observation::Unreachable { .. }) => unverifiable("probe_unreachable"),
         _ => unverifiable("probe_kind_mismatch"),
@@ -287,6 +290,25 @@ mod tests {
                 }
             ),
             unverifiable("node_unreachable")
+        );
+        assert_eq!(
+            reconcile(
+                &expect,
+                &Observation::NodeRefused {
+                    node: "edge-1".into(),
+                    detail: "not enrolled".into()
+                }
+            ),
+            unverifiable("probe_refused")
+        );
+        assert_eq!(
+            reconcile(
+                &expect,
+                &Observation::OriginUnresolved {
+                    detail: "no enrolled environment".into()
+                }
+            ),
+            unverifiable("origin_unresolved")
         );
         assert_eq!(
             reconcile(

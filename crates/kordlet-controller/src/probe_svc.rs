@@ -20,12 +20,14 @@
 //!   which would replay the effect), so a v1 node is never sent a job for it;
 //! - `worker` (v1's, kept for imported environments): the node of the worker that ran the run's deploy step.
 //!
-//! A read the node cannot take (it is not on the link now, a link blip, a restart before its first beat) or does not
-//! answer within [`ANSWER_WAIT`] is skipped, and the schedule goes on. Only when the last read of the schedule is
-//! skipped is the effect observed as `node_unreachable`, whose primary action is to bring the node back onto the link
-//! and check again. A 403 or a refused connection that the node reports is read by the domain as
-//! `address_not_allowlisted`, never as the old revision serving; its primary action is "check from <the allowlisted
-//! origin>" ([`primary_action`]).
+//! A read the node cannot take (it is not on the link now, a link blip, a restart before its first beat), does not
+//! answer within [`ANSWER_WAIT`], or refuses (it enrolls no such address, or has no health probe: its configuration
+//! may be fixed before the next read) is skipped, and the schedule goes on; so is a read whose origin cannot be
+//! resolved. Only a skipped last read ends the effect `unverifiable`, with a cause that says what to fix
+//! ([`primary_action`]): `node_unreachable` (bring the node back onto the link), `probe_refused` (enroll the address on
+//! that node) or `origin_unresolved` (name where the environment's health is checked). A 403 or a refused connection
+//! that the node reports is read by the domain as `address_not_allowlisted`, never as the old revision serving; its
+//! primary action is "check from <the allowlisted origin>".
 //!
 //! **Residual trust.** The named node is trusted to report what the health address answered: it is the node the owner
 //! enrolled for that environment, the only one whose address the environment allows. A node that lied could make an
@@ -197,8 +199,9 @@ pub fn origin_of(view: &dyn View, config: &kordlet_domain::config::Config, doc: 
 }
 
 /// The primary action of an effect the read-back could not prove for a reason the owner can act on: a health address
-/// that refused the probing address (check from the allowlisted origin), or a node that could not be asked (bring it
-/// back onto the link, then check again). `None` for any other effect.
+/// that refused the probing address (check from the allowlisted origin), a node that could not be asked (bring it back
+/// onto the link), a node that refused to ask (enroll the address there), or no origin at all (name one); each then
+/// checks again. `None` for any other effect.
 pub fn primary_action(doc: &Value, origin: &Origin) -> Option<Value> {
     if doc.get("state").and_then(Value::as_str) != Some("unverifiable") {
         return None;
@@ -209,6 +212,15 @@ pub fn primary_action(doc: &Value, origin: &Origin) -> Option<Value> {
         Some("node_unreachable") => Some(json!({"id": "reconnect_node",
             "label": format!("Bring {} back onto the worker link, then check again", origin.label()),
             "origin": origin.label()})),
+        Some("probe_refused") => Some(json!({"id": "enroll_on_node",
+            "label": format!("Enroll this health address on {}, then check again", origin.label()),
+            "origin": origin.label()})),
+        Some("origin_unresolved") => Some(json!({"id": "set_health_from",
+        "label": "Name where this environment's health is checked (health_from), then check again",
+        "why": match origin {
+            Origin::Unresolved(why) => why.clone(),
+            _ => String::new(),
+        }})),
         _ => None,
     }
 }
@@ -296,8 +308,8 @@ impl Probes {
 
     /// Takes the pending probe of an answer from `worker`: the answer must carry a probe id this controller issued
     /// and still waits on, for that effect, sent to that worker, naming the address and the revision field that were
-    /// asked. Refused otherwise; an answered probe is gone.
-    pub fn take(&self, worker: &str, answer: &Value) -> Result<(), &'static str> {
+    /// asked. Refused otherwise; an answered probe is gone. Answers whether it was sent for the last read.
+    pub fn take(&self, worker: &str, answer: &Value) -> Result<bool, &'static str> {
         let text = |k: &str| answer.get(k).and_then(Value::as_str);
         let mut pending = self.lock();
         let probe_id = text("probe_id").unwrap_or_default();
@@ -313,8 +325,7 @@ impl Probes {
         {
             return Err("The answer is not of the address and revision field that were asked");
         }
-        pending.remove(probe_id);
-        Ok(())
+        Ok(pending.remove(probe_id).is_some_and(|p| p.last))
     }
 
     /// The probes not answered within [`ANSWER_WAIT`], removed: `(effect_id, node, last)`.
@@ -361,16 +372,23 @@ async fn observe(
 }
 
 /// A `probe_result` frame from `worker`: the observation (or the node's refusal, with why) of a probe this service
-/// sent to it ([`Probes::take`]), submitted as `effect.observe`. A node's refusal is `node_unreachable`: nothing was
-/// learned about the address.
+/// sent to it ([`Probes::take`]), submitted as `effect.observe`. A node's refusal teaches nothing about the address:
+/// it is a skipped read, and on the schedule's last read the effect is `probe_refused`.
 pub async fn answer(handle: &crate::Handle, probes: &Probes, worker: &str, body: &Value) -> Result<(), String> {
-    probes.take(worker, body).map_err(str::to_string)?;
+    let last = probes.take(worker, body).map_err(str::to_string)?;
     let effect_id = body.get("effect_id").and_then(Value::as_str).unwrap_or_default();
     let observation = match (body.get("observation"), body.get("refused").and_then(Value::as_str)) {
-        (_, Some(why)) => node_unreachable(worker, format!("node:{worker} refused the probe: {why}")),
+        (_, Some(_)) if !last => return Ok(()),
+        (_, Some(why)) => Observation::NodeRefused {
+            node: worker.to_string(),
+            detail: format!("node:{worker} refused the probe on the last read: {why}"),
+        },
         (Some(o), None) => match serde_json::from_value::<Observation>(o.clone()) {
-            // A node reports what the address answered; it does not speak for itself as unreachable.
-            Ok(Observation::NodeUnreachable { .. }) | Err(_) => return Err("The observation is not readable".into()),
+            // A node reports what the address answered; it does not speak for itself as unreachable or refusing, nor
+            // for where the probe should run.
+            Ok(Observation::NodeUnreachable { .. } | Observation::NodeRefused { .. })
+            | Ok(Observation::OriginUnresolved { .. })
+            | Err(_) => return Err("The observation is not readable".into()),
             Ok(o) => o,
         },
         (None, None) => return Err("A probe result carries an observation or a refusal".into()),
@@ -379,7 +397,8 @@ pub async fn answer(handle: &crate::Handle, probes: &Probes, worker: &str, body:
 }
 
 /// One sweep. A probe a node did not answer in time is a skipped read (or, on the last read, `node_unreachable`);
-/// then every due read runs where its origin says. A read a node cannot take now is skipped the same way.
+/// then every due read runs where its origin says. A read a node cannot take now, or whose origin cannot be resolved,
+/// is skipped the same way (on the last read, `node_unreachable` or `origin_unresolved`).
 pub async fn sweep(
     handle: &crate::Handle,
     grant: &kordlet_net::LiveGrant,
@@ -428,7 +447,7 @@ pub async fn sweep(
                 ),
                 None => continue,
             },
-            Origin::Unresolved(why) if read.last => node_unreachable("", why),
+            Origin::Unresolved(why) if read.last => Observation::OriginUnresolved { detail: why },
             Origin::Unresolved(_) => continue,
         };
         let _ = observe(handle, id, observation, "system").await;
@@ -553,7 +572,11 @@ mod tests {
         let mut other_field = reply(&first, "effect-1");
         other_field["revision_field"] = json!("version");
         assert!(probes.take("node-a", &other_field).is_err(), "another revision field");
-        assert!(probes.take("node-a", &reply(&first, "effect-1")).is_ok());
+        assert_eq!(
+            probes.take("node-a", &reply(&first, "effect-1")),
+            Ok(false),
+            "not the last read"
+        );
         assert!(
             probes.take("node-a", &reply(&first, "effect-1")).is_err(),
             "answered once"
@@ -583,7 +606,8 @@ mod tests {
     }
 
     // An effect refused for the probing address offers "check from <origin>"; a node that could not be asked offers
-    // to bring it back; any other effect offers nothing here.
+    // to bring it back; a node that refused, to enroll the address there; no origin, to name one; any other effect
+    // offers nothing here.
     #[test]
     fn the_primary_action_follows_the_cause() {
         let refused = json!({"state": "unverifiable", "cause": "address_not_allowlisted"});
@@ -604,6 +628,15 @@ mod tests {
                 .unwrap()
                 .starts_with("Bring node:edge-1 back onto the worker link")
         );
+        let declined = json!({"state": "unverifiable", "cause": "probe_refused"});
+        let action = primary_action(&declined, &Origin::Node("edge-1".into())).unwrap();
+        assert_eq!(action["id"], "enroll_on_node");
+        assert!(action["label"].as_str().unwrap().contains("on node:edge-1"));
+        let nowhere = json!({"state": "unverifiable", "cause": "origin_unresolved"});
+        let action = primary_action(&nowhere, &Origin::Unresolved("no enrolled environment".into())).unwrap();
+        assert_eq!(action["id"], "set_health_from");
+        assert_eq!(action["why"], "no enrolled environment");
+        assert!(!action["label"].as_str().unwrap().contains("  "), "no empty node name");
         assert!(
             primary_action(
                 &json!({"state": "unverifiable", "cause": "unexpected_revision"}),
