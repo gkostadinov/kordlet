@@ -398,6 +398,9 @@ pub struct WorkerHost {
     pub waiter: Arc<dyn Waiter>,
     pub exec: Arc<dyn CommandExec>,
     pub clock: Arc<dyn Clock>,
+    /// The clock the stall watchdog measures silence with (`Clock::continuous_us`); the host's clock unless a test
+    /// sets its own.
+    pub stall_clock: Arc<dyn Clock>,
     pub health: Arc<dyn HealthGet>,
     /// Values never written to a result (the worker token among them).
     pub secrets: Vec<String>,
@@ -460,6 +463,7 @@ impl WorkerHost {
             artifacts: parts.artifacts,
             waiter: Arc::new(RealWaiter),
             exec: parts.exec,
+            stall_clock: parts.clock.clone(),
             clock: parts.clock,
             health: parts.health,
             secrets: Vec::new(),
@@ -1205,6 +1209,7 @@ impl WorkerHost {
             call.steerable,
             call.private,
             call.harness,
+            call.stall.map(|t| (t, self.stall_clock.clone())),
         );
         run.permission_mode = effective;
         if let Some(secret) = &proxy_secret {
@@ -1503,6 +1508,7 @@ impl WorkerHost {
                     job: job_vars,
                     app_root: checkout.owner().map(Path::to_path_buf),
                     token_deltas: spec.get(TOKEN_DELTAS_KEY) == Some(&Value::Bool(true)),
+                    stall: job_stall(spec),
                 },
                 ctx,
             )
@@ -1578,6 +1584,8 @@ pub(crate) struct SessionCall<'a> {
     pub app_root: Option<PathBuf>,
     /// `TokenDeltas`: the claim asked for the session's token deltas ([`TOKEN_DELTAS_KEY`]).
     pub token_deltas: bool,
+    /// `StallWatchdog`: the thresholds of the session's stall watchdog ([`job_stall`]); `None` is v1's session.
+    pub stall: Option<crate::stall::Thresholds>,
 }
 
 /// The hosts a provider's CLI reaches by default, when its enrollment names none (`api_hosts`): its model API and the
@@ -1805,6 +1813,20 @@ pub const ACCOUNT_KEY: &str = "account_id";
 /// The claim reply key that asks for the session's token deltas (`TokenDeltas`,
 /// `kordlet_domain::claim::TOKEN_DELTAS_KEY`).
 pub const TOKEN_DELTAS_KEY: &str = "token_deltas";
+/// The claim reply key that turns the stall watchdog on for the job's sessions (`StallWatchdog`,
+/// `kordlet_domain::claim::STALL_WATCHDOG_KEY`): `true`, or an object of `stall_probe_s`, `stall_interrupt_s` and
+/// `stall_kill_s` ([`crate::stall::Thresholds::from_config`]).
+pub const STALL_WATCHDOG_KEY: &str = "stall_watchdog";
+
+/// The stall watchdog's thresholds a claim asks for ([`STALL_WATCHDOG_KEY`]); `None` without it: v1's sessions,
+/// never probed, interrupted or killed for silence.
+pub fn job_stall(spec: &Value) -> Option<crate::stall::Thresholds> {
+    match spec.get(STALL_WATCHDOG_KEY)? {
+        Value::Bool(true) => Some(crate::stall::Thresholds::default()),
+        v @ Value::Object(_) => Some(crate::stall::Thresholds::from_config(v)),
+        _ => None,
+    }
+}
 
 /// The routing decision the claimed job carries, for the session's start record:
 ///
@@ -2308,8 +2330,30 @@ fn start_json(start: &SessionStart) -> Value {
     serde_json::to_value(start).unwrap_or(Value::Null)
 }
 
+/// What the stall watchdog sees in one event: a tool entry that runs starts a tool call, one that settled ends it, and
+/// everything else is a sign of life of the stream.
+fn stall_progress(event: &ExecEvent) -> crate::stall::Progress {
+    use crate::stall::Progress;
+    match event {
+        ExecEvent::Entry(entry) if entry.kind == kordlet_exec::events::EntryKind::Tool => match entry.status {
+            Some(kordlet_exec::events::EntryStatus::Running) => Progress::ToolStarted { timeout: None },
+            _ => Progress::ToolEnded,
+        },
+        _ => Progress::Stream,
+    }
+}
+
 /// Runs one session to its terminal event: delivers steers, honours cancellation and the deadline, and publishes
 /// transcript entries.
+///
+/// `StallWatchdog` (`stall`: its thresholds and the clock it measures with, `Clock::continuous_us`): every event of
+/// the session moves the progress watermark (a running tool entry starts a tool call, which is judged by its own
+/// timeout). After the probe threshold of silence the session is probed: the silence is reported as a progress
+/// event, which the controller journals (`worker.progress`, `{"stall": "probe", "silence_s"}`); after the interrupt
+/// threshold its turn is interrupted and "continue" is sent into the same session; after the kill threshold its
+/// process tree is killed and the session fails with `transient.provider_stream_stalled` (a tool past its timeout:
+/// `transient.tool_timeout`), the code the step's recovery ladder reads. Without it the session is v1's.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn drive(
     exec: &mut dyn Executor,
     grant: &LiveGrant,
@@ -2318,6 +2362,7 @@ pub(crate) fn drive(
     steerable: bool,
     private: bool,
     harness: &str,
+    stall: Option<(crate::stall::Thresholds, Arc<dyn Clock>)>,
 ) -> AgentRun {
     let deadline = spec.deadline.unwrap_or(Duration::from_secs(1800));
     let secrets = spec.secrets.clone();
@@ -2339,6 +2384,10 @@ pub(crate) fn drive(
         let started = tokio::time::Instant::now();
         let mut announced = false;
         let mut pending: Option<SessionStart> = None;
+        let mut watchdog = stall
+            .as_ref()
+            .map(|(t, clock)| crate::stall::Watchdog::new(*t, true, clock.continuous_us()));
+        let mut continues = 0u32;
         loop {
             if ctx.cancelled() {
                 let _ = exec.interrupt(InterruptMode::Interrupt).await;
@@ -2368,11 +2417,52 @@ pub(crate) fn drive(
                     }
                 }
             }
+            if let (Some(w), Some((_, clock))) = (watchdog.as_mut(), stall.as_ref()) {
+                let now = clock.continuous_us();
+                if let Some(action) = w.tick(now) {
+                    let silence_s = w.silence(now).as_secs();
+                    match action {
+                        crate::stall::StallAction::Probe => {
+                            ctx.emit(
+                                "progress",
+                                json!({"harness": harness, "stall": "probe", "silence_s": silence_s}),
+                            );
+                        }
+                        crate::stall::StallAction::InterruptAndContinue => {
+                            ctx.emit(
+                                "progress",
+                                json!({"harness": harness, "stall": "interrupt", "silence_s": silence_s}),
+                            );
+                            continues += 1;
+                            let _ = exec.interrupt(InterruptMode::Interrupt).await;
+                            let input = TurnInput {
+                                id: format!("stall-continue-{continues}"),
+                                text: "continue".into(),
+                                mode: SteerMode::Queue,
+                            };
+                            let _ = exec.send(input).await;
+                        }
+                        crate::stall::StallAction::Kill { failure_code } => {
+                            ctx.emit(
+                                "progress",
+                                json!({"harness": harness, "stall": "kill", "silence_s": silence_s,
+                                    "failure_code": failure_code}),
+                            );
+                            exec.close(Close::Kill).await;
+                            run.failure = Some(failure_code.parse().unwrap_or_else(|_| FailureCode::unclassified()));
+                            return run;
+                        }
+                    }
+                }
+            }
             let event = match tokio::time::timeout(Duration::from_millis(200), stream.recv()).await {
                 Ok(Some(event)) => event,
                 Ok(None) => break,
                 Err(_) => continue,
             };
+            if let (Some(w), Some((_, clock))) = (watchdog.as_mut(), stall.as_ref()) {
+                w.observe(stall_progress(&event), clock.continuous_us());
+            }
             if !private && run.events_seen == 0 {
                 ctx.emit(
                     "progress",
@@ -2831,6 +2921,8 @@ pub(crate) mod tests {
         tx: ExecEventSender,
         rx: Option<ExecEventStream>,
         pub seen: Arc<Mutex<Vec<SessionSpec>>>,
+        /// What was asked of the session after it started: `interrupt`, `send:<text>`, `close:<how>`.
+        pub calls: Arc<Mutex<Vec<String>>>,
     }
 
     pub struct FakeDrivers {
@@ -2842,6 +2934,8 @@ pub(crate) mod tests {
         pub kit_args: Mutex<Vec<(Vec<String>, bool)>>,
         /// Whether each session was asked to stream token deltas (`ExecutorConfig::token_deltas`).
         pub token_deltas: Mutex<Vec<bool>>,
+        /// What was asked of every session after it started ([`FakeExec::calls`]).
+        pub calls: Arc<Mutex<Vec<String>>>,
     }
 
     impl FakeDrivers {
@@ -2853,6 +2947,7 @@ pub(crate) mod tests {
                 made: AtomicUsize::new(0),
                 kit_args: Mutex::default(),
                 token_deltas: Mutex::default(),
+                calls: Arc::default(),
             })
         }
     }
@@ -2892,6 +2987,7 @@ pub(crate) mod tests {
                 tx,
                 rx: Some(rx),
                 seen: self.seen.clone(),
+                calls: self.calls.clone(),
             }))
         }
     }
@@ -2971,6 +3067,7 @@ pub(crate) mod tests {
             })
         }
         fn send<'a>(&'a mut self, input: TurnInput) -> BoxFut<'a, Result<DeliveryAck, FailureCode>> {
+            self.calls.lock().unwrap().push(format!("send:{}", input.text));
             Box::pin(async move {
                 Ok(DeliveryAck {
                     id: input.id,
@@ -2980,6 +3077,7 @@ pub(crate) mod tests {
             })
         }
         fn interrupt<'a>(&'a mut self, _m: InterruptMode) -> BoxFut<'a, Result<(), FailureCode>> {
+            self.calls.lock().unwrap().push("interrupt".into());
             Box::pin(async { Ok(()) })
         }
         fn events(&mut self) -> ExecEventStream {
@@ -2988,7 +3086,8 @@ pub(crate) mod tests {
         fn usage<'a>(&'a mut self) -> BoxFut<'a, UsageReport> {
             Box::pin(async { UsageReport })
         }
-        fn close<'a>(&'a mut self, _how: Close) -> BoxFut<'a, SessionRecord> {
+        fn close<'a>(&'a mut self, how: Close) -> BoxFut<'a, SessionRecord> {
+            self.calls.lock().unwrap().push(format!("close:{how:?}"));
             Box::pin(async { closed() })
         }
     }
@@ -4090,6 +4189,81 @@ pub(crate) mod tests {
             profile.writable().unwrap().iter().all(|w| !root.starts_with(w)),
             "a confined session cannot write the kit"
         );
+    }
+
+    // P4-14: with `StallWatchdog` a silent session (the manual clock moving, no event) is probed, then interrupted
+    // with "continue" sent into the same session, then killed with `transient.provider_stream_stalled`; each step
+    // is reported as a progress event the controller journals. Without the flag the same silent session is v1's: it
+    // runs to its deadline and nothing is probed, interrupted or killed for silence.
+    #[test]
+    fn a_silent_session_is_probed_interrupted_then_killed_only_with_the_stall_watchdog() {
+        let silent = |extra: Value| {
+            // The watchdog's own clock: the run loop's manual waiters move the rig's clock as they wait.
+            let clock = ManualClock::at_secs(1_000_000);
+            let rig = {
+                let clock = clock.clone();
+                rig(
+                    Script {
+                        hang: true,
+                        ..Script::default()
+                    },
+                    move |host| host.stall_clock = clock,
+                )
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let ticker = {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        clock.advance(Duration::from_millis(500));
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                })
+            };
+            let result = rig.run(rig.job("implement", extra));
+            stop.store(true, Ordering::SeqCst);
+            ticker.join().unwrap();
+            let stalls: Vec<Value> = rig
+                .events("progress")
+                .into_iter()
+                .filter(|e| e.get("stall").is_some())
+                .collect();
+            let calls = rig.drivers.calls.lock().unwrap().clone();
+            (result, stalls, calls)
+        };
+        let (result, stalls, calls) = silent(json!({STALL_WATCHDOG_KEY: true}));
+        assert_eq!(result["ok"], false, "{result}");
+        // v1's reason of `transient.provider_stream_stalled`, which the step's recovery ladder reads back.
+        assert_eq!(result["error"], "incomplete_agent_stream", "{result}");
+        let steps: Vec<&str> = stalls.iter().map(|e| e["stall"].as_str().unwrap()).collect();
+        assert_eq!(steps, ["probe", "interrupt", "kill"], "{stalls:?}");
+        assert!(stalls[0]["silence_s"].as_u64().unwrap() >= 120);
+        assert!(stalls[1]["silence_s"].as_u64().unwrap() >= 300);
+        assert_eq!(stalls[2]["failure_code"], "transient.provider_stream_stalled");
+        let at = |c: &str| {
+            calls
+                .iter()
+                .position(|x| x == c)
+                .unwrap_or_else(|| panic!("{c} in {calls:?}"))
+        };
+        assert!(
+            at("interrupt") < at("send:continue") && at("send:continue") < at("close:Kill"),
+            "{calls:?}"
+        );
+
+        let (result, stalls, calls) = silent(json!({"limits": {"timeout_s": 1}}));
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["error"], "timeout", "{result}");
+        assert!(stalls.is_empty(), "{stalls:?}");
+        assert!(
+            !calls.iter().any(|c| c == "interrupt" || c == "send:continue"),
+            "{calls:?}"
+        );
+        assert_eq!(
+            job_stall(&json!({STALL_WATCHDOG_KEY: {"stall_probe_s": 30}})).map(|t| t.probe),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(job_stall(&json!({STALL_WATCHDOG_KEY: false})), None);
     }
 
     /// A rig whose controller serves `answer` for every kit.

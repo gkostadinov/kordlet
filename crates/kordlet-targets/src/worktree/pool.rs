@@ -11,13 +11,30 @@
 //! repository) or keeps its own. Trusted gates run in a clean checkout of exactly the checkpoint commit, never in the
 //! agent's working directory. Every use of a card worktree goes through the worktree lock (`wtlock`), which the
 //! caller holds.
+//!
+//! **Wiring** (`Workspace::prepare` with a claim that carries `warm_worktrees`). The project's bare mirror lives in
+//! the worker's state (`<state>/projects/<project>/mirror.git`, its `origin` the enrolled root) and its trees under
+//! `<worktrees>/.warm/<project>/`. An agent stage takes its card's worktree (the card is the run) under the card's
+//! worktree lock; a card worktree another attempt holds, or one holding uncommitted work (kept, retained and listed,
+//! never cleaned), sends the attempt to a worktree of its own. A trusted stage gets a gate checkout of its own. The
+//! attempt's branch is made in the mirror, as v1 makes it in the enrolled repository. A base the mirror cannot get
+//! falls back to v1's checkout. Every warm worktree is recorded (`warm-worktrees.json`); retention, the disk
+//! governor (`min_free_disk_gb` its floor) and the pool's refill run with the worker's checkout retention
+//! (`Workspace::gc`), which touches nothing while no warm worktree was ever made.
 
 use std::path::{Path, PathBuf};
 
 use kordlet_types::failure::FailureCode;
 
-use super::checkout::{checkout_failed, is_identifier, is_revision, path_arg};
+use super::checkout::{JobSpec, Workspace, checkout_failed, identifier, is_identifier, is_revision, path_arg};
+use super::governor::{Action, Candidate, DiskGovernor, TreeKind};
 use super::mirror::BareMirror;
+use super::registry::{APP_WORKTREES, Entry, WARM_WORKTREES};
+use super::retention::{GcPolicy, GcReport, Removal, is_agent_stage, retention_due};
+use super::wtlock::{Guard, Holder, WorktreeLock};
+
+/// The directory under the worker's worktree root that holds every project's warm trees.
+pub const WARM_DIR: &str = ".warm";
 
 /// A project's worktrees on one node.
 #[derive(Debug, Clone)]
@@ -142,6 +159,345 @@ impl Pool {
     pub fn remove(&self, dir: &Path) -> Result<(), FailureCode> {
         self.mirror.remove_worktree(dir)
     }
+}
+
+/// A warm worktree an attempt was given.
+#[derive(Debug)]
+pub(crate) struct WarmCheckout {
+    pub(crate) path: PathBuf,
+    pub(crate) branch: String,
+    /// The worktree lock of a card's or a gate's worktree.
+    pub(crate) guard: Option<Guard>,
+}
+
+impl Workspace {
+    /// The project's bare mirror, its `origin` the enrolled root.
+    fn warm_mirror(&self, project: &str, root: &Path) -> Result<BareMirror, FailureCode> {
+        let dir = self.cfg.state.join("projects").join(project);
+        kordlet_proc::private_dir(&self.cfg.state.join("projects")).map_err(|e| checkout_failed(&e.to_string()))?;
+        kordlet_proc::private_dir(&dir).map_err(|e| checkout_failed(&e.to_string()))?;
+        BareMirror::open(self.git.clone(), &dir.join("mirror.git"), &path_arg(root))
+    }
+
+    fn mirror_has(&self, mirror: &BareMirror, rev: &str) -> Result<bool, FailureCode> {
+        Ok(self
+            .git
+            .try_git(mirror.path(), &["cat-file", "-e", &format!("{rev}^{{commit}}")])?
+            .ok())
+    }
+
+    /// The project's warm trees' directory, made private (or with the owner's permissions under an owner-chosen root).
+    fn warm_root(&self, project: &str) -> Result<PathBuf, FailureCode> {
+        let base = self.cfg.worktrees.join(WARM_DIR);
+        let dir = base.join(project);
+        let made = if self.cfg.external_worktrees {
+            std::fs::create_dir_all(&dir)
+        } else {
+            kordlet_proc::private_dir(&base).and_then(|()| kordlet_proc::private_dir(&dir))
+        };
+        made.map_err(|e| checkout_failed(&e.to_string()))?;
+        Ok(dir)
+    }
+
+    /// The warm worktree of one attempt at `base`, or `None` when the mirror cannot get the base (the caller makes
+    /// v1's checkout). See the module's wiring.
+    pub(crate) fn warm_worktree(
+        &self,
+        job: &JobSpec,
+        root: &Path,
+        base: &str,
+        attempt: &str,
+    ) -> Result<Option<WarmCheckout>, FailureCode> {
+        let project = identifier(&job.project, "project")?;
+        let card = identifier(&job.run_id, "run id")?;
+        let mirror = self.warm_mirror(&project, root)?;
+        if !self.mirror_has(&mirror, base)? {
+            mirror.fetch()?;
+        }
+        if !self.mirror_has(&mirror, base)? {
+            let _ = self
+                .git
+                .try_git(mirror.path(), &["fetch", "-q", "--no-tags", "origin", base])?;
+        }
+        if !self.mirror_has(&mirror, base)? {
+            return Ok(None);
+        }
+        let warm_root = self.warm_root(&project)?;
+        let pool = Pool::new(mirror.clone(), &warm_root, self.cfg.warm_pool_size);
+        let holder = Holder::current(&job.id, job.attempt, job.fence);
+        let lock = |dir: &Path| WorktreeLock::acquire(dir, holder.clone()).ok();
+        let (path, guard) = if is_agent_stage(Some(&job.stage)) {
+            let card_dir = pool.card_dir(&card);
+            match lock(&card_dir) {
+                Some(guard) if !card_dir.exists() || !self.holds_work(&card_dir, None).unwrap_or(true) => {
+                    (pool.allocate(&card, base)?, Some(guard))
+                }
+                held => {
+                    // In use by another attempt, or holding work that must not be cleaned: kept as it is, and the
+                    // attempt gets a worktree of its own.
+                    if held.is_some() {
+                        self.registry
+                            .record(WARM_WORKTREES, &card_dir, |e| e.retained = Some(true))
+                            .map_err(|e| checkout_failed(&e.to_string()))?;
+                    }
+                    drop(held);
+                    let own = pool.card_dir(attempt);
+                    let guard = lock(&own).ok_or_else(|| checkout_failed("The attempt's warm worktree is held"))?;
+                    (pool.allocate(attempt, base)?, Some(guard))
+                }
+            }
+        } else {
+            let gate_dir = warm_root.join("gates").join(format!("{attempt}-{}", &base[..12]));
+            let guard = lock(&gate_dir).ok_or_else(|| checkout_failed("The gate checkout is held"))?;
+            (pool.gate_checkout(attempt, base)?, Some(guard))
+        };
+        let branch = self.branch_of(attempt);
+        self.git.git(&path, &["switch", "-q", "-C", &branch])?;
+        let now = kordlet_proc::clock::wall_us().0 as f64 / 1e6;
+        self.registry
+            .record(WARM_WORKTREES, &path, |e| {
+                e.job_id = Some(job.id.clone());
+                e.stage = Some(job.stage.clone());
+                e.created_at = Some(now);
+                e.finished_at = None;
+                e.retained = None;
+                e.extra.insert("project".into(), project.clone().into());
+                e.extra.insert("root".into(), path_arg(root).into());
+                e.extra.insert("base".into(), base.into());
+                e.extra.insert("branch".into(), branch.clone().into());
+            })
+            .map_err(|e| checkout_failed(&e.to_string()))?;
+        Ok(Some(WarmCheckout { path, branch, guard }))
+    }
+
+    /// Retention, the disk governor and the pools' refill of the warm trees; nothing at all while no warm worktree was
+    /// ever made. A finished, clean worktree past its retention (a gate at once; every finished one under pressure)
+    /// is removed under its lock; one holding work is retained and listed, never removed. When the trees pass their
+    /// budget or free space falls under the floor (`min_free_bytes`), the governor's plan evicts in its order, and what
+    /// it cannot free is `capacity.disk_low` with the numbers. With room above the floor, each project's pool is
+    /// refilled at its most recent base.
+    pub(crate) fn warm_gc(&self, policy: &GcPolicy, now_s: f64) -> GcReport {
+        let mut report = GcReport::default();
+        let entries = self.registry.load(WARM_WORKTREES);
+        if entries.is_empty() && !self.cfg.worktrees.join(WARM_DIR).exists() {
+            return report;
+        }
+        let mut live: Vec<(PathBuf, Entry)> = Vec::new();
+        for (text, entry) in entries {
+            if Path::new(&text).exists() {
+                live.push((PathBuf::from(text), entry));
+            } else {
+                let _ = self.registry.forget(WARM_WORKTREES, &text);
+            }
+        }
+        // Retention.
+        let mut kept: Vec<(PathBuf, Entry)> = Vec::new();
+        for (path, entry) in live {
+            let finished = entry.finished_at.is_some();
+            let retention = if policy.pressure || !is_agent_stage(entry.stage.as_deref()) {
+                0.0
+            } else {
+                policy.job_retention_s
+            };
+            if !finished || entry.retained == Some(true) || !retention_due(&entry, retention, now_s, now_s) {
+                kept.push((path, entry));
+                continue;
+            }
+            match self.warm_remove(&path) {
+                Some(true) => report.removed.push(path),
+                Some(false) => {
+                    let _ = self.registry.record(WARM_WORKTREES, &path, |e| e.retained = Some(true));
+                    report.retained.push(path.clone());
+                    kept.push((path, entry));
+                }
+                None => {
+                    report.deferred.push(path.clone());
+                    kept.push((path, entry));
+                }
+            }
+        }
+        // The disk governor.
+        let free = self.free_or_floor(self.cfg.min_free_bytes);
+        let bounded = self.cfg.warm_budget_bytes != u64::MAX;
+        if free < self.cfg.min_free_bytes || bounded {
+            let protected: Vec<PathBuf> = self
+                .registry
+                .load(APP_WORKTREES)
+                .values()
+                .filter_map(|e| e.owner.as_ref().map(PathBuf::from))
+                .collect();
+            let governor = DiskGovernor {
+                budget_bytes: self.cfg.warm_budget_bytes,
+                floor_bytes: self.cfg.min_free_bytes,
+                protected_paths: protected,
+            };
+            let mut candidates: Vec<Candidate> = kept
+                .iter()
+                .map(|(path, entry)| Candidate {
+                    path: path.clone(),
+                    kind: if entry.finished_at.is_some() {
+                        TreeKind::FinishedCard
+                    } else {
+                        TreeKind::InUse
+                    },
+                    bytes: dir_bytes(path),
+                    last_used: entry.finished_at.or(entry.created_at).unwrap_or(0.0) as i64,
+                    dirty: entry.retained == Some(true),
+                })
+                .collect();
+            for prepared in self.warm_pools() {
+                for extra in prepared.prepared() {
+                    candidates.push(Candidate {
+                        bytes: dir_bytes(&extra),
+                        path: extra,
+                        kind: TreeKind::PoolExtra,
+                        last_used: 0,
+                        dirty: false,
+                    });
+                }
+            }
+            let used = candidates.iter().map(|c| c.bytes).sum();
+            let plan = governor.plan(&candidates, used, free);
+            for action in plan.actions {
+                match action {
+                    Action::Delete(path) => {
+                        if self.warm_remove(&path) == Some(true) {
+                            report.removed.push(path);
+                        }
+                    }
+                    Action::BundleAndList(path) => {
+                        let _ = self.registry.record(WARM_WORKTREES, &path, |e| e.retained = Some(true));
+                        if !report.retained.contains(&path) {
+                            report.retained.push(path);
+                        }
+                    }
+                }
+            }
+            report.disk_low = plan.short;
+        }
+        // The pools' refill, with room above the floor only.
+        if self.free_or_floor(self.cfg.min_free_bytes) >= self.cfg.min_free_bytes && !policy.pressure {
+            for (pool, base) in self.warm_pools_with_base() {
+                let _ = pool.prepare(&base);
+            }
+        }
+        report
+    }
+
+    /// Puts a finished attempt's branch into the enrolled repository, as v1's checkout leaves it there: the step's
+    /// commits stay reachable in the owner's repository whatever becomes of the warm worktree. Objects and the one
+    /// branch only; nothing is checked out and no hook runs.
+    pub(crate) fn warm_publish_branch(&self, entry: &Entry) {
+        let text = |k: &str| {
+            entry
+                .extra
+                .get(k)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+        let (Some(project), Some(root), Some(branch)) = (text("project"), text("root"), text("branch")) else {
+            return;
+        };
+        let mirror = self.cfg.state.join("projects").join(&project).join("mirror.git");
+        if !mirror.join("HEAD").exists() || !branch.starts_with("codex/swarm-") {
+            return;
+        }
+        let _ = self.git.run_unchecked(
+            Path::new(&root),
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-write-fetch-head",
+                &path_arg(&mirror),
+                &format!("+refs/heads/{branch}:refs/heads/{branch}"),
+            ],
+            std::time::Duration::from_secs(300),
+        );
+    }
+
+    /// Removes one warm worktree under its lock: `Some(true)` removed, `Some(false)` it holds work (kept), `None` it
+    /// is in use or could not be removed now.
+    fn warm_remove(&self, path: &Path) -> Option<bool> {
+        let holder = Holder::current("warm-gc", 0, 0);
+        let guard = WorktreeLock::acquire(path, holder).ok()?;
+        if self.holds_work(path, None).unwrap_or(true) && !is_gate(path) {
+            return Some(false);
+        }
+        let removed = matches!(self.remove_worktree(path), Removal::Done);
+        drop(guard);
+        if removed {
+            let _ = self.registry.forget(WARM_WORKTREES, &path.to_string_lossy());
+            WorktreeLock::remove(path);
+        }
+        removed.then_some(true)
+    }
+
+    /// Each project's pool, from the warm entries' projects.
+    fn warm_pools(&self) -> Vec<Pool> {
+        self.warm_pools_with_base().into_iter().map(|(pool, _)| pool).collect()
+    }
+
+    /// Each project's pool with its most recent base.
+    fn warm_pools_with_base(&self) -> Vec<(Pool, String)> {
+        let mut latest: std::collections::BTreeMap<String, (f64, String, String)> = Default::default();
+        for entry in self.registry.load(WARM_WORKTREES).values() {
+            let text = |k: &str| {
+                entry
+                    .extra
+                    .get(k)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            };
+            let (Some(project), Some(root), Some(base)) = (text("project"), text("root"), text("base")) else {
+                continue;
+            };
+            let at = entry.created_at.unwrap_or(0.0);
+            if latest.get(&project).is_none_or(|(t, _, _)| at > *t) {
+                latest.insert(project, (at, root, base));
+            }
+        }
+        latest
+            .into_iter()
+            .filter_map(|(project, (_, root, base))| {
+                let mirror = self.state_mirror(&project, &root)?;
+                let dir = self.cfg.worktrees.join(WARM_DIR).join(&project);
+                Some((Pool::new(mirror, &dir, self.cfg.warm_pool_size), base))
+            })
+            .collect()
+    }
+
+    /// The mirror of a project that has one already; never makes one.
+    fn state_mirror(&self, project: &str, root: &str) -> Option<BareMirror> {
+        let path = self.cfg.state.join("projects").join(project).join("mirror.git");
+        path.join("HEAD")
+            .exists()
+            .then(|| BareMirror::open(self.git.clone(), &path, root).ok())
+            .flatten()
+    }
+}
+
+/// Whether a warm worktree is a gate checkout: it holds nothing of an agent's, so it is removed whatever its state.
+fn is_gate(path: &Path) -> bool {
+    path.parent().and_then(Path::file_name).is_some_and(|n| n == "gates")
+}
+
+/// The bytes of the files under `path`, links not followed; what cannot be read counts as nothing.
+fn dir_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 #[cfg(test)]

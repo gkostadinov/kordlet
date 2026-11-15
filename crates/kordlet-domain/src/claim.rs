@@ -46,6 +46,12 @@ pub const TOKEN_DELTAS_KEY: &str = "token_deltas";
 /// the repo atlas; `kordlet_worker::execute::command_stage::ATLAS_KEY` holds the same literal, and the result carries
 /// it as `data.atlas`).
 pub const ATLAS_KEY: &str = "atlas";
+/// The key of the claim reply that turns the stall watchdog on for the job's sessions (`StallWatchdog`;
+/// `kordlet_worker::execute::agent::STALL_WATCHDOG_KEY` holds the same literal).
+pub const STALL_WATCHDOG_KEY: &str = "stall_watchdog";
+/// The key of the claim reply that gives the attempt a warm worktree of the project's mirror (`WarmWorktrees`;
+/// `kordlet_targets::worktree::checkout::JobSpec::warm_worktrees` reads it).
+pub const WARM_WORKTREES_KEY: &str = "warm_worktrees";
 
 /// The project configuration a claimed step carries to its worker (`controller.py:871`).
 pub const PROJECT_CONFIG_KEYS: [&str; 16] = [
@@ -699,6 +705,18 @@ fn grant(
     claimed.remove(ATLAS_KEY);
     if work.ctx.flags.on(kordlet_types::Flag::MemoryBriefs) && step.stage() == "test" {
         claimed.insert(ATLAS_KEY.into(), Value::Bool(true));
+    }
+    // `StallWatchdog`: the worker probes, interrupts and at last kills a session that gives no sign of life, with the
+    // default thresholds (`kordlet_worker::stall::Thresholds`). Only in the reply; off, the claim is v1's.
+    claimed.remove(STALL_WATCHDOG_KEY);
+    if work.ctx.flags.on(kordlet_types::Flag::StallWatchdog) {
+        claimed.insert(STALL_WATCHDOG_KEY.into(), Value::Bool(true));
+    }
+    // `WarmWorktrees`: the worker takes the attempt's worktree from the project's warm pool. Only in the reply; off,
+    // the claim and the checkout are v1's.
+    claimed.remove(WARM_WORKTREES_KEY);
+    if work.ctx.flags.on(kordlet_types::Flag::WarmWorktrees) {
+        claimed.insert(WARM_WORKTREES_KEY.into(), Value::Bool(true));
     }
     let projects = work.with(|c| crate::config::effective_projects(c.view, c.config));
     let live = projects
@@ -1359,6 +1377,30 @@ mod tests {
         assert!(claim(true, "plan").get(ATLAS_KEY).is_none());
         let off = claim(false, "test");
         assert!(off.get(ATLAS_KEY).is_none(), "{off}");
+    }
+
+    // P4-13, P4-14: with `StallWatchdog` and `WarmWorktrees` the claim reply turns the worker's stall watchdog and warm
+    // worktrees on; the step document carries neither, and with the flags off the reply has no such key: it is v1's.
+    // The worker reads the same literals.
+    #[test]
+    fn the_stall_watchdog_and_warm_worktrees_ride_on_the_claim_reply_only() {
+        assert_eq!(STALL_WATCHDOG_KEY, "stall_watchdog");
+        assert_eq!(WARM_WORKTREES_KEY, "warm_worktrees");
+        let fake = Fake::default();
+        let mut w = world();
+        w.flags =
+            kordlet_types::Flags::from_iter([kordlet_types::Flag::StallWatchdog, kordlet_types::Flag::WarmWorktrees]);
+        queued(&mut w, "job-1", "plan", json!("codex"));
+        let granted = job_of(&take(&mut w, "worker-1", &fake)).expect("granted");
+        assert_eq!(granted[STALL_WATCHDOG_KEY], json!(true));
+        assert_eq!(granted[WARM_WORKTREES_KEY], json!(true));
+        let step = w.view.step("job-1").unwrap().to_v1();
+        assert!(step.get(STALL_WATCHDOG_KEY).is_none() && step.get(WARM_WORKTREES_KEY).is_none());
+        let mut off = world();
+        queued(&mut off, "job-1", "plan", json!("codex"));
+        let granted = job_of(&take(&mut off, "worker-1", &fake)).expect("granted");
+        assert!(granted.get(STALL_WATCHDOG_KEY).is_none(), "{granted}");
+        assert!(granted.get(WARM_WORKTREES_KEY).is_none(), "{granted}");
     }
 
     // The reply of a `QuotaDispatch` grant names the account it reserved the attempt on, for the worker's session

@@ -15,6 +15,8 @@ use serde_json::{Map, Value};
 pub const JOB_WORKTREES: &str = "job-worktrees.json";
 /// The registry of worktrees placed in an owner's checkout.
 pub const APP_WORKTREES: &str = "app-worktrees.json";
+/// The registry of warm worktrees (`WarmWorktrees`): card worktrees and gate checkouts of the projects' bare mirrors.
+pub const WARM_WORKTREES: &str = "warm-worktrees.json";
 
 /// What is recorded about one worktree. Unknown fields are kept so a newer or older writer loses nothing.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -19,7 +19,7 @@ use serde_json::json;
 
 use super::bundle::sha256_hex;
 use super::checkout::{DEPENDENCY_EXCLUDES, OWNER_WORKTREE_PREFIX, Workspace, WorkspaceConfig, fail, path_arg};
-use super::registry::{APP_WORKTREES, Entry, JOB_WORKTREES};
+use super::registry::{APP_WORKTREES, Entry, JOB_WORKTREES, WARM_WORKTREES};
 use super::wtlock::{Holder, WorktreeLock};
 
 /// Below this much free disk a fresh checkout and its dependencies would fail with `disk_full`, so the worker
@@ -63,6 +63,8 @@ pub struct GcReport {
     pub deferred: Vec<PathBuf>,
     /// A directory a process still holds open (`workspace.locked`), with the holder when it is known.
     pub locked: Vec<(PathBuf, Option<String>)>,
+    /// `WarmWorktrees`: the warm trees still do not fit after eviction: `capacity.disk_low` with the numbers.
+    pub disk_low: Option<String>,
 }
 
 impl GcReport {
@@ -71,6 +73,9 @@ impl GcReport {
         self.retained.extend(other.retained);
         self.deferred.extend(other.deferred);
         self.locked.extend(other.locked);
+        if other.disk_low.is_some() {
+            self.disk_low = other.disk_low;
+        }
     }
 }
 
@@ -78,7 +83,7 @@ impl GcReport {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DirtyCheckout {
     pub path: PathBuf,
-    /// Which registry holds it: `job` or `app`.
+    /// Which registry holds it: `job`, `app` or `warm`.
     pub registry: &'static str,
     pub job_id: Option<String>,
     pub stage: Option<String>,
@@ -95,14 +100,14 @@ fn seconds(now: TsUs) -> f64 {
 }
 
 /// Finished entries wait the retention window; unfinished ones a day longer.
-fn retention_due(entry: &Entry, retention_s: f64, now_s: f64, created: f64) -> bool {
+pub(crate) fn retention_due(entry: &Entry, retention_s: f64, now_s: f64, created: f64) -> bool {
     match entry.finished_at {
         Some(finished) => now_s - finished >= retention_s,
         None => now_s - entry.created_at.unwrap_or(created) >= retention_s + 86_400.0,
     }
 }
 
-fn is_agent_stage(stage: Option<&str>) -> bool {
+pub(crate) fn is_agent_stage(stage: Option<&str>) -> bool {
     stage.is_none_or(|s| AGENT_STAGES.contains(&s))
 }
 
@@ -113,7 +118,7 @@ fn is_link(path: &Path) -> bool {
 impl Workspace {
     /// Free bytes where checkouts are made; unknown reads as the floor, so nothing is removed early and claiming
     /// continues.
-    fn free_or_floor(&self, floor: u64) -> u64 {
+    pub(crate) fn free_or_floor(&self, floor: u64) -> u64 {
         let place = if self.cfg.worktrees.exists() {
             &self.cfg.worktrees
         } else {
@@ -126,13 +131,15 @@ impl Workspace {
     pub fn gc(&self, policy: &GcPolicy, now: TsUs) -> GcReport {
         let mut report = self.gc_job_worktrees(policy, seconds(now));
         report.merge(self.gc_owner_worktrees(policy, seconds(now)));
+        // `WarmWorktrees`: nothing at all while no warm worktree was ever made.
+        report.merge(self.warm_gc(policy, seconds(now)));
         report
     }
 
     /// Whether the checkout at `path` holds work that must not be removed: uncommitted changes (installed
     /// dependencies excluded), or a head that is not the attempt's own branch. `expected_head` is the branch to
     /// compare with, when the worktree has one.
-    fn holds_work(&self, path: &Path, expected_head: Option<&str>) -> Result<bool, FailureCode> {
+    pub(crate) fn holds_work(&self, path: &Path, expected_head: Option<&str>) -> Result<bool, FailureCode> {
         if let Some(expected) = expected_head {
             let head = self
                 .git
@@ -252,7 +259,7 @@ impl Workspace {
     /// `git worktree remove --force` from the repository the worktree belongs to. `--force` only drops installed
     /// dependencies, which the status check ignored. On Windows a failure falls back to a retrying removal; a
     /// directory a process still holds open is reported as locked and left for the next pass.
-    fn remove_worktree(&self, path: &Path) -> Removal {
+    pub(crate) fn remove_worktree(&self, path: &Path) -> Removal {
         let common = self
             .git
             .try_git(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -355,7 +362,7 @@ impl Workspace {
     /// The checkouts that hold uncommitted work: listed, never deleted by this crate.
     pub fn dispositions(&self) -> Vec<DirtyCheckout> {
         let mut found = Vec::new();
-        for (name, label) in [(JOB_WORKTREES, "job"), (APP_WORKTREES, "app")] {
+        for (name, label) in [(JOB_WORKTREES, "job"), (APP_WORKTREES, "app"), (WARM_WORKTREES, "warm")] {
             for (text, entry) in self.registry.load(name) {
                 if entry.retained == Some(true) && Path::new(&text).exists() {
                     found.push(DirtyCheckout {
@@ -412,6 +419,18 @@ impl Workspace {
                 cleanable.extend(mine.into_iter().map(|(path, _)| path));
             }
         }
+        // `WarmWorktrees`: the warm worktrees of the job start their retention clock; a gate checkout goes at once. Its
+        // ignored build output stays: it is what keeps the card's next attempt warm.
+        // The attempt's branch goes to the enrolled repository, as v1's checkout leaves it there; with a retention of
+        // zero the agent's worktree goes at once too.
+        if let Ok((true, mine)) = self.registry.finish_job(WARM_WORKTREES, job_id, seconds(now)) {
+            for (_, entry) in mine.iter().filter(|(_, e)| is_agent_stage(e.stage.as_deref())) {
+                self.warm_publish_branch(entry);
+            }
+            if self.cfg.job_retention_hours == 0.0 || mine.iter().any(|(_, e)| !is_agent_stage(e.stage.as_deref())) {
+                report.merge(self.warm_gc(&GcPolicy::from_config(&self.cfg, false), seconds(now)));
+            }
+        }
         for path in cleanable {
             let linked = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
                 && std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_file());
@@ -425,7 +444,7 @@ impl Workspace {
     }
 }
 
-enum Removal {
+pub(crate) enum Removal {
     Done,
     Deferred,
     Locked(Option<String>),

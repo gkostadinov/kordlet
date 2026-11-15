@@ -412,6 +412,10 @@ pub struct JobSpec {
     pub lease_token: String,
     #[serde(default)]
     pub workspace: WorkspaceSpec,
+    /// `WarmWorktrees` (the claim reply's `warm_worktrees`): the attempt takes a warm worktree of the project's bare
+    /// mirror ([`super::pool`]). Without it the checkout is v1's.
+    #[serde(default)]
+    pub warm_worktrees: bool,
 }
 
 fn first_attempt() -> u32 {
@@ -477,6 +481,11 @@ pub struct WorkspaceConfig {
     pub app_project_candidates: Vec<PathBuf>,
     /// Dependency installs are excluded from "unfinished work".
     pub dependency_enabled: bool,
+    /// `WarmWorktrees`: prepared worktrees each project's pool keeps.
+    pub warm_pool_size: usize,
+    /// `WarmWorktrees`: the bytes the warm trees may take on this node ([`super::governor::DiskGovernor`]); the floor is
+    /// `min_free_bytes`.
+    pub warm_budget_bytes: u64,
 }
 
 impl WorkspaceConfig {
@@ -493,6 +502,8 @@ impl WorkspaceConfig {
             app_projects: false,
             app_project_candidates: Vec::new(),
             dependency_enabled: true,
+            warm_pool_size: 2,
+            warm_budget_bytes: u64::MAX,
         }
     }
 }
@@ -533,6 +544,8 @@ pub struct Checkout {
     /// Whether this worktree was placed in the owner's checkout (v1 `_is_owner_worktree`).
     pub(crate) owner_worktree: bool,
     pub(crate) _guard: Guard,
+    /// The lock of a warm worktree (`WarmWorktrees`), held while the attempt runs in it.
+    pub(crate) _warm_guard: Option<Guard>,
 }
 
 impl Checkout {
@@ -598,7 +611,7 @@ impl Workspace {
         &self.registry
     }
 
-    fn branch_of(&self, attempt: &str) -> String {
+    pub(crate) fn branch_of(&self, attempt: &str) -> String {
         format!("codex/swarm-{}-{attempt}", self.cfg.worker_id)
     }
 
@@ -836,8 +849,15 @@ impl Workspace {
             }
         }
         let owner_worktree = owner.is_some() && placement.is_some();
-        let (path, branch) = match (&owner, &placement) {
-            (Some(owner), Some(_)) => (self.owner_worktree(job, owner, &root, &base, &attempt)?, None),
+        // `WarmWorktrees`: a warm worktree of the project's mirror, when the mirror has the base; else v1's checkout.
+        let warm = match (&owner, &placement) {
+            (Some(_), Some(_)) => None,
+            _ if job.warm_worktrees => self.warm_worktree(job, &root, &base, &attempt)?,
+            _ => None,
+        };
+        let (path, branch, warm_guard) = match (warm, &owner, &placement) {
+            (Some(w), _, _) => (w.path, Some(w.branch), w.guard),
+            (None, Some(owner), Some(_)) => (self.owner_worktree(job, owner, &root, &base, &attempt)?, None, None),
             _ => {
                 let branch = self.branch_of(&attempt);
                 self.registry
@@ -850,7 +870,7 @@ impl Workspace {
                     .map_err(|e| checkout_failed(&e.to_string()))?;
                 self.git
                     .git(&root, &["worktree", "add", "-b", &branch, &path_arg(&path), &base])?;
-                (path, Some(branch))
+                (path, Some(branch), None)
             }
         };
         let merge_resolution = self.import_bundles(job, &path, &base, artifacts)?;
@@ -876,6 +896,7 @@ impl Workspace {
             owner,
             owner_worktree,
             _guard: guard,
+            _warm_guard: warm_guard,
         })
     }
 
@@ -955,6 +976,7 @@ mod tests {
     use kordlet_testkit::fixture_repo::{FixtureRepo, RepoSpec};
 
     use super::super::bundle::fake::MemoryArtifacts;
+    use super::super::registry::WARM_WORKTREES;
     use super::super::retention::GcPolicy;
     use super::*;
     use kordlet_types::time::TsUs;
@@ -1035,6 +1057,14 @@ mod tests {
             fence: 1,
             lease_token: "lease".into(),
             workspace: WorkspaceSpec::default(),
+            warm_worktrees: false,
+        }
+    }
+
+    fn warm_job(id: &str, stage: &str, attempt: u32) -> JobSpec {
+        JobSpec {
+            warm_worktrees: true,
+            ..job(id, stage, attempt)
         }
     }
 
@@ -1304,6 +1334,185 @@ mod tests {
             )
             .unwrap();
         assert!(!branches.text().is_empty(), "the job's branch stays in the repository");
+    }
+
+    // P4-13: with `WarmWorktrees` an agent stage takes its card's worktree of the project's mirror, and the card's
+    // next attempt reuses it while it is clean; one holding work is kept and listed, and the attempt gets a worktree of
+    // its own. A trusted stage gets a gate checkout of its own, removed when it finishes. The attempt's branch is made
+    // in the mirror, not in the enrolled repository.
+    #[test]
+    fn a_warm_card_worktree_is_reused_while_clean_and_a_gate_never_shares_it() {
+        let rig = rig(false);
+        let warm = rig.dir.path().join("worktrees/.warm/demo");
+        let first = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(first.path(), warm.join("cards/run-1"));
+        assert_eq!(first.branch(), Some("codex/swarm-worker-1-j1-attempt-1"));
+        assert_eq!(first.head().unwrap(), rig.repo.head());
+        let in_repo = |branch: &str| {
+            !rig.ws
+                .git()
+                .git(rig.repo.path(), &["branch", "--list", branch])
+                .unwrap()
+                .text()
+                .is_empty()
+        };
+        assert!(
+            !in_repo("codex/swarm-*"),
+            "no branch in the enrolled repository while the attempt runs"
+        );
+        let mirror = rig.dir.path().join("state/projects/demo/mirror.git");
+        let in_mirror = rig
+            .ws
+            .git()
+            .git(&mirror, &["branch", "--list", "codex/swarm-worker-1-j1-attempt-1"])
+            .unwrap();
+        assert!(!in_mirror.text().is_empty(), "the attempt's branch is the mirror's");
+        // While the first attempt holds the card, another gets a worktree of its own.
+        let beside = rig
+            .ws
+            .prepare(&warm_job("j2", "review", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(beside.path(), warm.join("cards/j2-attempt-1"));
+        drop(beside);
+        let card = first.path().to_path_buf();
+        drop(first);
+        let now = kordlet_proc::clock::wall_us();
+        rig.ws.finish("j1", now);
+        assert!(
+            in_repo("codex/swarm-worker-1-j1-attempt-1"),
+            "a finished attempt's branch is in the enrolled repository, as v1 leaves it"
+        );
+        // Clean: the card's next attempt reuses it.
+        let again = rig
+            .ws
+            .prepare(&warm_job("j3", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(again.path(), card);
+        assert_eq!(again.branch(), Some("codex/swarm-worker-1-j3-attempt-1"));
+        std::fs::write(card.join("unsaved.txt"), "mine\n").unwrap();
+        drop(again);
+        rig.ws.finish("j3", now);
+        // Holding work: kept as it is, listed, and the next attempt gets its own.
+        let next = rig
+            .ws
+            .prepare(&warm_job("j4", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(next.path(), warm.join("cards/j4-attempt-1"));
+        assert_eq!(std::fs::read_to_string(card.join("unsaved.txt")).unwrap(), "mine\n");
+        let registry = rig.ws.registry().load(WARM_WORKTREES);
+        assert_eq!(registry[&card.to_string_lossy().into_owned()].retained, Some(true));
+        assert!(
+            rig.ws
+                .dispositions()
+                .iter()
+                .any(|d| d.path == card && d.registry == "warm"),
+            "listed for the owner"
+        );
+        drop(next);
+        // A trusted stage: a gate checkout of exactly the base, apart from every card, gone once it finished.
+        let gate = rig
+            .ws
+            .prepare(&warm_job("t1", "test", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let gate_path = gate.path().to_path_buf();
+        assert!(gate_path.starts_with(warm.join("gates")), "{gate_path:?}");
+        assert!(!gate_path.starts_with(&card) && !card.starts_with(&gate_path));
+        assert!(!gate_path.join("unsaved.txt").exists());
+        assert_eq!(gate.head().unwrap(), rig.repo.head());
+        drop(gate);
+        let report = rig.ws.finish("t1", now);
+        assert!(report.removed.contains(&gate_path), "{report:?}");
+        assert!(!gate_path.exists());
+        assert!(card.join("unsaved.txt").is_file(), "the card's work is never touched");
+    }
+
+    // P4-13: warm worktrees follow the checkout retention: a finished, clean card goes after the window, a dirty one
+    // stays listed; under the disk floor (`min_free_disk_gb`) the governor evicts finished trees and names the numbers
+    // when the node stays short; with room the pool is refilled. Without the flag nothing of it exists: the checkout,
+    // the state directory and the retention pass are v1's.
+    #[test]
+    fn warm_trees_follow_retention_and_the_disk_floor_and_without_the_flag_nothing_of_them_exists() {
+        let mut rig = rig(false);
+        let v1 = rig
+            .ws
+            .prepare(&job("v", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert!(v1.path().ends_with("demo/run-1/v-attempt-1"));
+        drop(v1);
+        let now = kordlet_proc::clock::wall_us();
+        let hours = |h: i64| TsUs(now.0 + h * 3_600_000_000);
+        let policy = GcPolicy::from_config(rig.ws.config(), false);
+        rig.ws.finish("v", now);
+        rig.ws.gc(&policy, hours(1));
+        let state = rig.dir.path().join("state");
+        assert!(!rig.dir.path().join("worktrees/.warm").exists());
+        assert!(!state.join("projects").exists());
+        assert!(!state.join(WARM_WORKTREES).exists());
+
+        let card = {
+            let c = rig
+                .ws
+                .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+                .unwrap();
+            c.path().to_path_buf()
+        };
+        rig.ws.finish("j1", now);
+        let report = rig.ws.gc(&policy, hours(1));
+        assert!(card.is_dir() && report.removed.is_empty(), "{report:?}");
+        let pool = rig.dir.path().join("worktrees/.warm/demo/pool");
+        let room = super::super::retention::free_bytes(rig.dir.path()).is_some_and(|f| f >= rig.ws.cfg.min_free_bytes);
+        if room {
+            assert_eq!(
+                std::fs::read_dir(&pool)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|e| e.path().join(".git").exists())
+                    .count(),
+                2,
+                "refilled"
+            );
+        }
+        let report = rig.ws.gc(&policy, hours(73));
+        assert!(report.removed.contains(&card), "{report:?}");
+        assert!(!card.exists());
+        assert!(
+            rig.ws
+                .registry()
+                .load(WARM_WORKTREES)
+                .keys()
+                .all(|k| *k != card.to_string_lossy())
+        );
+
+        // Under the floor: the finished card is evicted at once, a running one is not, and the shortfall is named.
+        let done = {
+            let c = rig
+                .ws
+                .prepare(&warm_job("j2", "implement", 1), &project(&rig), &rig.art)
+                .unwrap();
+            c.path().to_path_buf()
+        };
+        rig.ws.finish("j2", now);
+        let other_card = JobSpec {
+            run_id: "run-2".into(),
+            ..warm_job("j3", "review", 1)
+        };
+        let running = rig.ws.prepare(&other_card, &project(&rig), &rig.art).unwrap();
+        assert_ne!(running.path(), done);
+        rig.ws.cfg.min_free_bytes = u64::MAX / 4;
+        let report = rig.ws.gc(&GcPolicy::from_config(rig.ws.config(), false), hours(2));
+        assert!(report.removed.contains(&done), "{report:?}");
+        assert!(running.path().is_dir());
+        assert!(
+            report
+                .disk_low
+                .as_deref()
+                .is_some_and(|d| d.starts_with("capacity.disk_low")),
+            "{report:?}"
+        );
+        drop(running);
     }
 
     #[test]

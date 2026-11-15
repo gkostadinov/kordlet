@@ -180,6 +180,11 @@ impl Watchdog {
         }
     }
 
+    /// How long the session has given no sign of life at `now_us`.
+    pub fn silence(&self, now_us: u64) -> Duration {
+        Duration::from_micros(now_us.saturating_sub(self.watermark_us))
+    }
+
     /// What to do at `now_us`, at most once per threshold for one silence. Nothing while the flag is off.
     pub fn tick(&mut self, now_us: u64) -> Option<StallAction> {
         if !self.enabled || self.stage >= 3 {

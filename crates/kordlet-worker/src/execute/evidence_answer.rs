@@ -257,6 +257,7 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
             app_root: None,
             // An evidence answer streams nothing to the live view.
             token_deltas: false,
+            stall: crate::execute::agent::job_stall(spec),
         },
         ctx,
     );

@@ -2,4 +2,5 @@
 package = "P4-14"
 
 [added]
-kordlet-worker = 6
+kordlet-worker = 7
+kordlet-domain = 1
