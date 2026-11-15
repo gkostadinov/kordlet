@@ -9,10 +9,12 @@
 //! The model is the cheapest capable one ([`cheapest`]): an `api-loop` provider allowed the `consolidator` role,
 //! a local one before a metered one, driven through the API tool loop's own engine
 //! (`kordlet_exec::apiloop::engine::Loop`) with no tools, so the session can only `finish`; its summary is the JSON
-//! answer. The transport that carries a turn to the provider is a [`Transport`]: the controller has none in this
-//! build (no account custody hands it a key yet), so in production consolidation runs its deterministic steps only
-//! (preferences, check, reconcile, decay), says so in the log and in the card's `consolidations` row, and the card
-//! waits: once a model is there, a card consolidated without one is consolidated again.
+//! answer. The transport that carries a turn to the provider is a [`Transport`]: [`HttpTransport`] over the provider
+//! the owner configured in the `model_providers` section ([`configured_model`], `kordlet_exec::apiloop::transport`:
+//! its endpoint, model, roles and private `key_file`). Without a configured provider allowed the role, consolidation
+//! runs its deterministic steps only (preferences, check, reconcile, decay), says so in the log and in the card's
+//! `consolidations` row, and the card waits: once a model is there, a card consolidated without one is consolidated
+//! again.
 //!
 //! Decay also runs on its own schedule ([`DECAY_EVERY`]).
 
@@ -136,6 +138,66 @@ pub fn model_for(
             spec.id
         )),
     }
+}
+
+/// A [`Transport`] over HTTP to a provider the owner configured (`kordlet_exec::apiloop::transport`), with the
+/// provider's reported usage logged for each turn.
+pub struct HttpTransport {
+    model: kordlet_exec::apiloop::transport::HttpModel,
+}
+
+impl HttpTransport {
+    pub fn new(model: kordlet_exec::apiloop::transport::HttpModel) -> HttpTransport {
+        HttpTransport { model }
+    }
+}
+
+impl Transport for HttpTransport {
+    fn provider(&self) -> String {
+        self.model.provider().id.clone()
+    }
+
+    fn model(&self) -> String {
+        self.model.provider().model.clone()
+    }
+
+    fn turn(&self, system: &str, messages: &[Message], offered: &[ToolName]) -> Result<ModelTurn, String> {
+        let (turn, usage) =
+            self.model
+                .turn(system, messages, kordlet_exec::apiloop::transport::Tools::Loop(offered))?;
+        match usage {
+            Some(u) => tracing::info!(target: "kordlet::memory", provider = %self.model.provider().id,
+                input_tokens = u.input_tokens, output_tokens = u.output_tokens,
+                cost_usd = u.cost_usd.unwrap_or(0.0), "consolidation turn"),
+            None => tracing::info!(target: "kordlet::memory", provider = %self.model.provider().id,
+                "consolidation turn; the provider reported no usage"),
+        }
+        Ok(turn)
+    }
+}
+
+/// The consolidation model of a controller configuration: the cheapest configured `api-loop` provider allowed the
+/// `consolidator` role (`model_providers`, see `kordlet_exec::apiloop::transport`), over HTTP, its turns blocking on
+/// `runtime` from the consolidator's blocking task. Without such a provider, or with a section that does not parse,
+/// it is why there is none, and consolidation runs its deterministic steps only, as before.
+pub fn configured_model(
+    config: &kordlet_domain::config::Config,
+    grant: &kordlet_net::LiveGrant,
+    runtime: Option<tokio::runtime::Handle>,
+) -> Result<Arc<dyn Model>, String> {
+    use kordlet_exec::apiloop::transport::{ApiProviders, HttpModel, SECTION};
+    let providers = ApiProviders::from_section(config.get(SECTION))?;
+    model_for(&providers.registry, &|spec| {
+        let provider = providers.get(&spec.id)?.clone();
+        match HttpModel::new(provider, grant.clone(), runtime.clone()) {
+            Ok(model) => Some(Arc::new(HttpTransport::new(model)) as Arc<dyn Transport>),
+            Err(why) => {
+                tracing::warn!(target: "kordlet::memory", provider = %spec.id, reason = %why,
+                    "the consolidation model cannot start");
+                None
+            }
+        }
+    })
 }
 
 /// Where a card's sources come from.
@@ -504,5 +566,63 @@ mod tests {
             "the owner's chat turn"
         );
         assert_eq!(role_of(&json!({"role": "user", "source_run_id": "run-0"})), "system");
+    }
+
+    fn domain(section: Value) -> kordlet_domain::config::Config {
+        kordlet_domain::config::Config::from_v1(&json!({ "model_providers": section }))
+    }
+
+    // A provider the owner configured for the role consolidates a finished card over HTTP (a loopback server
+    // speaking the chat wire); with no section, or with a provider not allowed the role, the deterministic steps run
+    // as before; a section that does not parse says why.
+    #[test]
+    fn a_configured_provider_consolidates_over_http_and_none_keeps_the_deterministic_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = json!({"candidates": [
+            {"scope": "project:demo", "subject": "exporter", "statement": "the CSV exporter streams its rows",
+             "quote": "streams rows to the CSV file", "locator": "message:m2"}
+        ]});
+        let server = kordlet_testkit::fake_endpoint::ForgeServer::start(
+            &dir.path().join("provider"),
+            &json!({"script": [{"match": "POST /v1/chat/completions", "responses": [{"status": 200, "body": {
+                "choices": [{"finish_reason": "tool_calls", "message": {"content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "finish",
+                     "arguments": json!({"summary": answer.to_string()}).to_string()}}]}}],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 9}}}]}]}),
+        )
+        .unwrap();
+        let grant = kordlet_testkit::sut::test_grant();
+        let config = domain(
+            json!({"local": {"preset": "openai-compatible", "endpoint": server.url(),
+            "model": "small", "roles_allowed": ["consolidator"]}}),
+        );
+        let model = configured_model(&config, &grant, None).expect("the configured model");
+        assert_eq!(model.id(), "local/small");
+        let c = consolidator(dir.path(), Ok(model));
+        let report = c.on_card_finished("card-1").expect("consolidated");
+        assert_eq!(report.model.as_deref(), Some("local/small"));
+        assert_eq!(report.applied.added.len(), 1, "{report:?}");
+        let sent = server.requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body["model"], "small");
+        assert!(
+            sent[0].body["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[source message:m2 by assistant]")
+        );
+
+        let none = configured_model(&kordlet_domain::config::Config::default(), &grant, None).err();
+        assert_eq!(none.as_deref(), Some(kordlet_memory::consolidate::run::NO_MODEL));
+        let other_role = domain(
+            json!({"local": {"preset": "openai-compatible", "endpoint": server.url(),
+            "model": "small", "roles_allowed": ["judge"]}}),
+        );
+        assert_eq!(
+            configured_model(&other_role, &grant, None).err().as_deref(),
+            Some(kordlet_memory::consolidate::run::NO_MODEL)
+        );
+        let broken = configured_model(&domain(json!({"local": {"preset": "openai-compatible"}})), &grant, None);
+        assert!(broken.err().unwrap().contains("model_providers.local"));
     }
 }

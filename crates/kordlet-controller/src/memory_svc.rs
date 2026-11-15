@@ -232,8 +232,8 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 }
 
 /// Starts the consolidator (P6-03) beside the briefs on its own connection to `memory.db`; answers where finished
-/// cards go, or `None` when it does not run. The controller holds no model transport in this build, so the
-/// consolidator runs its deterministic steps only and says why.
+/// cards go, or `None` when it does not run. Its model is the cheapest `model_providers` entry allowed the
+/// `consolidator` role; without one it runs its deterministic steps only and says why.
 fn consolidation(
     deps: &crate::ServiceDeps,
     path: &std::path::Path,
@@ -248,7 +248,13 @@ fn consolidation(
             return None;
         }
     };
-    let model = crate::consolidator::model_for(&kordlet_exec::registry::Registry::builtin(), &|_| None);
+    // A provider the owner configured for the `consolidator` role (`model_providers`); without one, as before, the
+    // deterministic steps only. Its turns block on this runtime from the consolidator's blocking task.
+    let model = crate::consolidator::configured_model(
+        &deps.config.domain,
+        &deps.grant,
+        Some(tokio::runtime::Handle::current()),
+    );
     if let Err(why) = &model {
         tracing::info!(target: "kordlet::memory", reason = %why, "memory consolidation runs its deterministic steps only");
     }

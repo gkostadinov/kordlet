@@ -101,6 +101,55 @@ pub trait ImproverModel: Send + Sync {
     }
 }
 
+/// The improver's model over HTTP: a provider the eval configuration names (`improver`, one of its
+/// `model_providers`; `kordlet_exec::apiloop::transport`), its turns carrying the improver's own tool schemas, and
+/// the usage the provider reported for the last turn passed to the eval budget.
+pub struct HttpImprover {
+    model: kordlet_exec::apiloop::transport::HttpModel,
+    last: std::sync::Mutex<Option<Usage>>,
+}
+
+impl HttpImprover {
+    pub fn new(model: kordlet_exec::apiloop::transport::HttpModel) -> HttpImprover {
+        HttpImprover {
+            model,
+            last: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl ImproverModel for HttpImprover {
+    fn id(&self) -> String {
+        let provider = self.model.provider();
+        format!("{}/{}", provider.id, provider.model)
+    }
+
+    fn turn(&self, system: &str, messages: &[Message], tools: &[(&'static str, Value)]) -> Result<ModelTurn, String> {
+        let result = self
+            .model
+            .turn(system, messages, kordlet_exec::apiloop::transport::Tools::Named(tools));
+        let mut last = self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match result {
+            Ok((turn, usage)) => {
+                *last = usage.map(|u| Usage {
+                    input_tokens: u.input_tokens,
+                    output_tokens: u.output_tokens,
+                    cost_usd: u.cost_usd,
+                });
+                Ok(turn)
+            }
+            Err(why) => {
+                *last = None;
+                Err(why)
+            }
+        }
+    }
+
+    fn last_usage(&self) -> Option<Usage> {
+        *self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// What one model turn used, as the provider reported it.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Usage {
@@ -850,5 +899,56 @@ pub(crate) mod tests {
             improve(&s, "project:demo", Mode::Auto, Custody::Isolated, Some(&model), 1, 1).unwrap(),
             Run::NotAllowed
         );
+    }
+
+    // The improver's model over HTTP sends the improver's own tool schemas exactly, answers the turn, and passes the
+    // provider's reported usage to the budget; a turn whose answer reports none leaves the budget to estimate it.
+    #[test]
+    fn the_http_improver_sends_its_tools_and_passes_the_providers_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = kordlet_testkit::fake_endpoint::ForgeServer::start(
+            dir.path(),
+            &json!({"script": [{"match": "POST /v1/messages", "responses": [
+                {"status": 200, "body": {"content": [{"type": "tool_use", "id": "t1", "name": "trace_list",
+                    "input": {"path": "/corpus/dev"}}], "stop_reason": "tool_use",
+                    "usage": {"input_tokens": 100, "output_tokens": 12}}},
+                {"status": 200, "body": {"content": [{"type": "tool_use", "id": "t2", "name": "finish",
+                    "input": {"summary": "nothing to propose"}}], "stop_reason": "tool_use"}},
+            ]}]}),
+        )
+        .unwrap();
+        let providers = kordlet_exec::apiloop::transport::ApiProviders::from_section(Some(&json!({"local": {
+            "preset": "anthropic-api", "endpoint": server.url(), "model": "small", "roles_allowed": ["improver"]}})))
+        .unwrap();
+        let provider = providers.get("local").unwrap().clone();
+        let model =
+            kordlet_exec::apiloop::transport::HttpModel::new(provider, kordlet_testkit::sut::test_grant(), None)
+                .unwrap();
+        let improver = HttpImprover::new(model);
+        assert_eq!(improver.id(), "local/small");
+        let tools = tool_schemas();
+        let messages = [Message::User("improve".into())];
+        let turn = improver.turn("system", &messages, &tools).unwrap();
+        assert_eq!(turn.tool_calls[0].name, "trace_list");
+        assert_eq!(
+            improver.last_usage(),
+            Some(Usage {
+                input_tokens: 100,
+                output_tokens: 12,
+                cost_usd: None
+            })
+        );
+        let turn = improver.turn("system", &messages, &tools).unwrap();
+        assert_eq!(turn.tool_calls[0].name, "finish");
+        assert_eq!(improver.last_usage(), None, "no usage reported: the budget estimates");
+        let sent = server.requests();
+        let names: Vec<&str> = sent[0].body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        let expected: Vec<&str> = tools.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, expected);
     }
 }

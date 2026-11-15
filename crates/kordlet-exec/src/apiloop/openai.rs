@@ -11,20 +11,47 @@ use super::tools::ToolName;
 pub const ROUTE: &str = "/v1/chat/completions";
 
 fn tools(tools: &[ToolName]) -> Vec<Value> {
-    let mut out: Vec<Value> = tools
+    let mut named: Vec<(&'static str, Value)> = tools.iter().map(|t| (t.as_str(), t.schema())).collect();
+    named.push((
+        "finish",
+        json!({"type": "object", "properties": {"summary": {"type": "string"},
+        "commands": {"type": "array", "items": {"type": "string"}}}, "required": ["summary"]}),
+    ));
+    named_tools(&named)
+}
+
+fn named_tools(tools: &[(&'static str, Value)]) -> Vec<Value> {
+    tools
         .iter()
-        .map(|t| json!({"type": "function", "function": {"name": t.as_str(), "parameters": t.schema()}}))
-        .collect();
-    out.push(
-        json!({"type": "function", "function": {"name": "finish", "parameters": {"type": "object",
-        "properties": {"summary": {"type": "string"}, "commands": {"type": "array", "items": {"type": "string"}}},
-        "required": ["summary"]}}}),
-    );
-    out
+        .map(|(name, schema)| json!({"type": "function", "function": {"name": name, "parameters": schema}}))
+        .collect()
 }
 
 /// The request body for the conversation so far.
 pub fn request(model: &str, system: &str, messages: &[Message], offered: &[ToolName], max_tokens: u32) -> Value {
+    body(model, system, messages, tools(offered), max_tokens)
+}
+
+/// The request body for the conversation so far, offering exactly the named tools with their input schemas (a
+/// caller that needs `finish` lists it).
+pub fn request_with(
+    model: &str,
+    system: &str,
+    messages: &[Message],
+    tools: &[(&'static str, Value)],
+    max_tokens: u32,
+) -> Value {
+    body(model, system, messages, named_tools(tools), max_tokens)
+}
+
+/// Input and output tokens of a response (`usage.prompt_tokens`, `usage.completion_tokens`).
+pub fn usage(response: &Value) -> (u64, u64) {
+    let u = response.get("usage");
+    let n = |k: &str| u.and_then(|u| u.get(k)).and_then(Value::as_u64).unwrap_or(0);
+    (n("prompt_tokens"), n("completion_tokens"))
+}
+
+fn body(model: &str, system: &str, messages: &[Message], tools: Vec<Value>, max_tokens: u32) -> Value {
     let mut wire = vec![json!({"role": "system", "content": system})];
     for m in messages {
         wire.push(match m {
@@ -37,7 +64,7 @@ pub fn request(model: &str, system: &str, messages: &[Message], offered: &[ToolN
             }
         });
     }
-    json!({"model": model, "max_tokens": max_tokens, "messages": wire, "tools": tools(offered),
+    json!({"model": model, "max_tokens": max_tokens, "messages": wire, "tools": tools,
         "tool_choice": "required", "parallel_tool_calls": false})
 }
 

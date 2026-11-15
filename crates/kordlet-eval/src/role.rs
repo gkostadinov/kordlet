@@ -36,7 +36,8 @@
 //! rollout counts the live cards that finished on its candidate, graduates, settles or rolls back, a scope that left
 //! `auto` rolls back, and the sealed audit runs when due. A scope set to `off` is skipped. In a scope the journal set to `shadow` or `auto`, on a custody-isolated host, the role
 //! also runs the improver (`crate::improver`) at most every six hours ([`Observer::learning_mode`]): with a model
-//! ([`Observer::with_improver_model`]) its accepted proposals go to `eval.db`'s proposal store for the gate, and
+//! ([`Observer::with_improver_model`]; the configuration's `improver` names one of its `model_providers`, which
+//! [`improver_model`] carries over HTTP) its accepted proposals go to `eval.db`'s proposal store for the gate, and
 //! without one the step is skipped and counted (`skipped_model_steps`, and the loop fact `loop:improver:<scope>`).
 //! In `observe` and `off` the improver never runs. An improver session spends surplus only (`crate::budget`): the
 //! account of its provider with the most surplus that no production step waits for, metered dollars only as far as
@@ -94,6 +95,9 @@ pub struct EvalConfig {
     /// The controller's run directory, where its eval endpoint takes the loop's kit commands
     /// (`crate::kit_channel`). Without it the role journals nothing and drives no canary.
     pub controller_run_dir: Option<PathBuf>,
+    /// The improver's provider (`improver`, one of the configuration's `model_providers` allowed the `improver`
+    /// role; `kordlet_exec::apiloop::transport`). Without it the improver is skipped for want of a model.
+    pub improver: Option<kordlet_exec::apiloop::transport::ApiProvider>,
 }
 
 /// A project's oracle source: its mirror and the project's trusted checks (`{test_file}` in an argument runs the
@@ -137,6 +141,10 @@ struct RawConfig {
     metered_eval_usd: Option<f64>,
     #[serde(default)]
     controller_run_dir: Option<PathBuf>,
+    #[serde(default)]
+    model_providers: Option<toml::Table>,
+    #[serde(default)]
+    improver: Option<String>,
 }
 
 /// Parses the role's configuration file.
@@ -177,6 +185,7 @@ pub fn parse_config(text: &str) -> Result<EvalConfig, String> {
             ));
         }
     }
+    let improver = improver_of(raw.model_providers.as_ref(), raw.improver.as_deref())?;
     Ok(EvalConfig {
         eval_dir: raw.eval_dir,
         custody: Custody::parse(raw.custody.as_deref().unwrap_or("")),
@@ -187,7 +196,47 @@ pub fn parse_config(text: &str) -> Result<EvalConfig, String> {
         lane_dir: raw.lane_dir,
         metered_eval_usd,
         controller_run_dir: raw.controller_run_dir,
+        improver,
     })
+}
+
+/// The improver's provider: `improver` names one of `model_providers`, allowed the `improver` role. Every
+/// `key_file` must be an absolute path. Without `improver` there is none, whatever `model_providers` holds.
+fn improver_of(
+    providers: Option<&toml::Table>,
+    improver: Option<&str>,
+) -> Result<Option<kordlet_exec::apiloop::transport::ApiProvider>, String> {
+    use kordlet_exec::apiloop::transport::ApiProviders;
+    let section = providers
+        .map(|t| serde_json::to_value(t).map_err(|_| "model_providers cannot be read".to_string()))
+        .transpose()?;
+    let providers = ApiProviders::from_section(section.as_ref())?;
+    if let Some(p) = providers
+        .providers
+        .values()
+        .find(|p| p.key_file.as_deref().is_some_and(|k| !k.is_absolute()))
+    {
+        return Err(format!("model_providers.{}.key_file must be an absolute path", p.id));
+    }
+    let Some(id) = improver else {
+        return Ok(None);
+    };
+    providers.for_role(id, kordlet_exec::registry::Role::Improver)?;
+    Ok(providers.get(id).cloned())
+}
+
+/// The improver's model of a configuration: [`crate::improver::HttpImprover`] over its provider, on a runtime of
+/// its own (the serving loop is synchronous), or `None` when the configuration names no improver. The custody and
+/// learning-mode gates ([`Observer::learning_mode`]) still decide whether it ever runs.
+pub fn improver_model(
+    config: &EvalConfig,
+    grant: &LiveGrant,
+) -> Result<Option<Arc<dyn crate::improver::ImproverModel>>, String> {
+    let Some(provider) = config.improver.clone() else {
+        return Ok(None);
+    };
+    let model = kordlet_exec::apiloop::transport::HttpModel::new(provider, grant.clone(), None)?;
+    Ok(Some(Arc::new(crate::improver::HttpImprover::new(model))))
 }
 
 /// Whether the worker's user could read a path, from its owner and mode: a probe that needs no second process.
@@ -1569,6 +1618,14 @@ pub fn run_with_lane(grant: LiveGrant, config: &Path, lane: LaneFactory<'_>) -> 
     if let Some(run_dir) = parsed.controller_run_dir.as_deref() {
         observer = observer.with_kit_channel(Box::new(crate::kit_channel::ControllerKits::new(run_dir)));
     }
+    match improver_model(&parsed, &grant) {
+        Ok(Some(model)) => observer = observer.with_improver_model(model),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("kordlet eval: the improver's model cannot start: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     match lane(&parsed) {
         Ok(Some(l)) => observer = observer.with_oracle_lane(l),
         Ok(None) => {}
@@ -2699,5 +2756,52 @@ mod tests {
         let cases = o.store().cases("project:demo", crate::store::ALL_SPLITS).unwrap();
         assert!(cases.iter().any(|c| c.card == "r2"), "{cases:?}");
         assert!(o.store().is_retired("r2"));
+    }
+
+    const PROVIDERS: &str = "[model_providers.hosted]\npreset = \"anthropic-api\"\n\
+                             endpoint = \"https://api.example.com\"\nmodel = \"m\"\nkey_file = \"/keys/hosted.key\"\n\
+                             roles_allowed = [\"improver\"]\n\n[model_providers.local]\npreset = \"openai-compatible\"\n\
+                             endpoint = \"http://127.0.0.1:8080\"\nmodel = \"small\"\nroles_allowed = [\"consolidator\"]\n";
+
+    // The role picks up the improver's model when the configuration names a provider allowed the role, and starts
+    // without one otherwise; a name that is not a provider allowed the role, or a relative key file, is refused.
+    // The custody and learning-mode gates are untouched: a shared host still never runs the improver.
+    #[test]
+    fn the_role_picks_up_the_improver_model_its_configuration_names() {
+        let grant = kordlet_testkit::sut::test_grant();
+        let cfg = parse_config(&format!("eval_dir = \"/x\"\nimprover = \"hosted\"\n{PROVIDERS}")).unwrap();
+        let provider = cfg.improver.clone().expect("the improver's provider");
+        assert_eq!((provider.id.as_str(), provider.model.as_str()), ("hosted", "m"));
+        let model = improver_model(&cfg, &grant).unwrap().expect("a model");
+        assert_eq!(model.id(), "hosted/m");
+        let without = parse_config(&format!("eval_dir = \"/x\"\n{PROVIDERS}")).unwrap();
+        assert!(without.improver.is_none());
+        assert!(improver_model(&without, &grant).unwrap().is_none());
+        assert!(
+            parse_config(&format!("eval_dir = \"/x\"\nimprover = \"local\"\n{PROVIDERS}"))
+                .unwrap_err()
+                .contains("not allowed that role")
+        );
+        assert!(
+            parse_config(&format!("eval_dir = \"/x\"\nimprover = \"absent\"\n{PROVIDERS}"))
+                .unwrap_err()
+                .contains("no model provider")
+        );
+        let relative = PROVIDERS.replace("/keys/hosted.key", "keys/hosted.key");
+        assert!(
+            parse_config(&format!("eval_dir = \"/x\"\n{relative}"))
+                .unwrap_err()
+                .contains("absolute")
+        );
+        assert!(
+            parse_config("eval_dir = \"/x\"\n[model_providers.p]\npreset = \"anthropic-api\"\n")
+                .unwrap_err()
+                .contains("model_providers.p")
+        );
+        // A shared host keeps every scope in `observe` whatever model is configured.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let o = Observer::new(store, Custody::SharedUser).with_improver_model(model);
+        assert_eq!(o.learning_mode("project:demo"), Mode::Observe);
     }
 }

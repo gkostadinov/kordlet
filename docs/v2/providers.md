@@ -41,6 +41,67 @@ every six hours while idle, and after an `auth`, `model` or `env` failure. "Logg
   memory, limited to a model allowlist and a spend cap.
 - Endpoints must be HTTPS or loopback; plain HTTP to another host needs an explicit `allow_http` on that provider.
 
+## API-loop providers for background roles
+
+The controller's memory consolidator and the eval role's improver run as `api-loop` sessions. Each provider they may
+use is one entry of a `model_providers` table: in `kordlet.toml` under `[policy.model_providers.<id>]` for the
+controller, and in the eval configuration under `[model_providers.<id>]`. An entry becomes an `api-loop` provider
+of the registry with its roles and cost basis, so role selection sees it.
+
+| Key | Meaning |
+|---|---|
+| `preset` | `anthropic-api` (the Messages wire), `openrouter` or `openai-compatible` (the chat wire). Required |
+| `endpoint` | The base address; the wire's route (`/v1/messages` or `/v1/chat/completions`) is appended. Required |
+| `model` | The model asked for. Required |
+| `roles_allowed` | The roles the provider may hold, for example `["consolidator"]` or `["improver"]`. Required |
+| `key_file` | The file that holds the credential: a private regular file with one line. Required unless the endpoint is on loopback. Relative paths in `kordlet.toml` are resolved against its directory; the eval configuration takes absolute paths |
+| `allow_http` | `true` lets plain HTTP reach the endpoint's host when it is not loopback. Default `false` |
+| `cost_basis` | `local` or `metered`; the preset's when absent (`openai-compatible` is `local`, the others `metered`) |
+| `timeout_s` | The longest one turn may take, 1 to 600. Default 120 |
+| `max_tokens` | The model's output limit per turn, 1 to 65536. Default 4096 |
+
+The endpoint must be HTTPS, or HTTP on loopback, or HTTP to the host named with `allow_http`, without credentials,
+a query or a fragment. Redirects are never followed; a request is at most 4 MiB and an answer at most 4 MiB. The
+credential file is read for each turn and refused when others can read it; a refused file means no request is sent.
+The provider's reported usage (tokens, and the cost when it reports one) is logged for consolidation and goes to the
+eval budget for the improver.
+
+The consolidator uses the cheapest configured provider allowed the `consolidator` role, a local one before a metered
+one. Without one it runs its deterministic steps only, as it did before. The eval role uses the provider its
+configuration names with `improver = "<id>"`, which must be allowed the `improver` role. Without that key the
+improver is skipped for want of a model. Either way the improver runs only where it ran before: in a scope set to
+`shadow` or `auto`, on a custody-isolated host.
+
+```toml
+# kordlet.toml
+[policy.model_providers.local-small]
+preset = "openai-compatible"
+endpoint = "http://127.0.0.1:8080"
+model = "example-small-model"
+roles_allowed = ["consolidator"]
+
+[policy.model_providers.hosted]
+preset = "anthropic-api"
+endpoint = "https://api.example.com"
+model = "example-model"
+key_file = "keys/provider.key"
+roles_allowed = ["consolidator", "improver"]
+timeout_s = 120
+max_tokens = 4096
+```
+
+```toml
+# the eval configuration
+improver = "hosted"
+
+[model_providers.hosted]
+preset = "anthropic-api"
+endpoint = "https://api.example.com"
+model = "example-model"
+key_file = "/path/to/keys/provider.key"
+roles_allowed = ["improver"]
+```
+
 ## Accounts and quota
 
 Each account has quota windows (five-hour, seven-day, requests or tokens per minute, credits). Headroom is read

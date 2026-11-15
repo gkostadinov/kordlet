@@ -10,20 +10,41 @@ use super::tools::ToolName;
 pub const ROUTE: &str = "/v1/messages";
 
 fn tools(tools: &[ToolName]) -> Vec<Value> {
-    let mut out: Vec<Value> = tools
-        .iter()
-        .map(|t| json!({"name": t.as_str(), "input_schema": t.schema()}))
-        .collect();
-    out.push(
-        json!({"name": "finish", "input_schema": {"type": "object", "properties": {
+    let mut named: Vec<(&'static str, Value)> = tools.iter().map(|t| (t.as_str(), t.schema())).collect();
+    named.push((
+        "finish",
+        json!({"type": "object", "properties": {
         "summary": {"type": "string"}, "commands": {"type": "array", "items": {"type": "string"}}},
-        "required": ["summary"]}}),
-    );
-    out
+        "required": ["summary"]}),
+    ));
+    named_tools(&named)
+}
+
+fn named_tools(tools: &[(&'static str, Value)]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|(name, schema)| json!({"name": name, "input_schema": schema}))
+        .collect()
 }
 
 /// The request body for the conversation so far.
 pub fn request(model: &str, system: &str, messages: &[Message], offered: &[ToolName], max_tokens: u32) -> Value {
+    body(model, system, messages, tools(offered), max_tokens)
+}
+
+/// The request body for the conversation so far, offering exactly the named tools with their input schemas (a
+/// caller that needs `finish` lists it).
+pub fn request_with(
+    model: &str,
+    system: &str,
+    messages: &[Message],
+    tools: &[(&'static str, Value)],
+    max_tokens: u32,
+) -> Value {
+    body(model, system, messages, named_tools(tools), max_tokens)
+}
+
+fn body(model: &str, system: &str, messages: &[Message], tools: Vec<Value>, max_tokens: u32) -> Value {
     let wire: Vec<Value> = messages
         .iter()
         .map(|m| match m {
@@ -46,7 +67,7 @@ pub fn request(model: &str, system: &str, messages: &[Message], offered: &[ToolN
                 "content": output, "is_error": is_error}]}),
         })
         .collect();
-    json!({"model": model, "max_tokens": max_tokens, "system": system, "messages": wire, "tools": tools(offered),
+    json!({"model": model, "max_tokens": max_tokens, "system": system, "messages": wire, "tools": tools,
         "tool_choice": {"type": "any"}})
 }
 

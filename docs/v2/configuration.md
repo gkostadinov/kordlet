@@ -63,7 +63,9 @@ The keys are v1's project keys; the reference lists every one.
 
 `[policy]` holds the controller-wide keys the scheduler and services read (router, session history, hub intake,
 execution settings, ...), as v1 named them. `flags` turns on behaviours that differ from v1, one at a time; with no
-flags the controller behaves as v1 did.
+flags the controller behaves as v1 did. `[policy.model_providers.<id>]` is v2's own: the API-loop providers the
+controller's background roles (the memory consolidator) may use, with their endpoint, model, roles and credential
+file ([providers](providers.md#api-loop-providers-for-background-roles)).
 
 ## Workers
 

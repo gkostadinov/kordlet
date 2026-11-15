@@ -116,6 +116,7 @@ The v1 controller keys the scheduler and the services read, verbatim.
 | `hub_intake` | a table |
 | `jev` | a table |
 | `min_free_disk_gb` | a number |
+| `model_providers` | a table |
 | `private_history` | a table |
 | `project_management` | a table |
 | `release` | a value |

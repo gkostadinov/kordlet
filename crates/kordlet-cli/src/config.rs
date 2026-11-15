@@ -355,6 +355,7 @@ const POLICY: &[(&str, Kind)] = &[
     ("hub_intake", Kind::Table),
     ("jev", Kind::Table),
     ("min_free_disk_gb", Kind::Number),
+    ("model_providers", Kind::Table),
     ("private_history", Kind::Table),
     ("project_management", Kind::Table),
     ("release", Kind::Any),
@@ -985,6 +986,16 @@ impl Kordlet {
             if matches!(key.as_str(), "router" | "jev") {
                 resolve_key_files(base, &mut json);
             }
+            if key == "model_providers" {
+                if let Value::Object(providers) = &mut json {
+                    for provider in providers.values_mut() {
+                        resolve_key_files(base, provider);
+                    }
+                }
+                // Checked here, so a typo stops the controller at start rather than leaving it without its model.
+                kordlet_exec::apiloop::transport::ApiProviders::from_section(Some(&json))
+                    .map_err(|why| bad("policy.model_providers", why))?;
+            }
             v1.insert(key.clone(), json);
         }
         let mut passthrough = Vec::new();
@@ -1093,6 +1104,17 @@ impl Kordlet {
                     out.push(SecretRef {
                         key,
                         path,
+                        kind: SecretKind::Token,
+                    });
+                }
+            }
+        }
+        if let Some(Value::Object(providers)) = self.v1.get("model_providers") {
+            for (id, provider) in providers {
+                if let Some(Value::String(path)) = provider.get("key_file") {
+                    out.push(SecretRef {
+                        key: format!("policy.model_providers.{id}.key_file"),
+                        path: PathBuf::from(path),
                         kind: SecretKind::Token,
                     });
                 }
@@ -1591,6 +1613,36 @@ mod tests {
         );
     }
 
+    // `[policy.model_providers.<id>]` names the API-loop providers the controller's background roles use: each
+    // `key_file` is made absolute and listed for `doctor`, and an entry that does not parse stops the load with its
+    // place, never its value.
+    #[test]
+    fn model_providers_are_checked_their_key_files_absolute_and_listed() {
+        let c = parse(&format!(
+            "{}[policy.model_providers.hosted]\npreset = \"anthropic-api\"\nendpoint = \"https://api.example.com\"\n\
+             model = \"m\"\nkey_file = \"keys/hosted.key\"\nroles_allowed = [\"consolidator\"]\n",
+            minimal()
+        ))
+        .expect("parses");
+        let providers = c.domain_config().get("model_providers").cloned().expect("kept");
+        assert_eq!(
+            providers["hosted"]["key_file"],
+            json!(base().join("keys/hosted.key").to_string_lossy())
+        );
+        let keys: Vec<String> = c.secret_refs().into_iter().map(|r| r.key).collect();
+        assert!(
+            keys.contains(&"policy.model_providers.hosted.key_file".to_string()),
+            "{keys:?}"
+        );
+        let error = rejected(&format!(
+            "{}[policy.model_providers.hosted]\npreset = \"anthropic-api\"\nendpoint = \"http://api.example.com\"\n\
+             model = \"m\"\nkey_file = \"keys/hosted.key\"\nroles_allowed = [\"consolidator\"]\n",
+            minimal()
+        ));
+        assert_eq!(key_of(&error), "policy.model_providers");
+        assert!(!error.to_string().contains("api.example.com"), "{error}");
+    }
+
     #[test]
     fn policy_values_are_checked_for_their_kind_and_kept_verbatim() {
         let c = parse(&format!(
@@ -1825,9 +1877,17 @@ mod tests {
         assert_eq!(finish("x", Err(Failure("no".into()))), ExitCode::FAILURE);
     }
 
+    /// The `[policy]` keys v1's `controller.json` never had, so its translator (`kordlet_compat_v1::config_v1`)
+    /// carries none of them: `model_providers` (the API-loop providers, `kordlet_exec::apiloop::transport`).
+    const V2_POLICY: &[&str] = &["model_providers"];
+
     #[test]
     fn the_key_lists_agree_with_the_translator() {
-        let policy: Vec<&str> = POLICY.iter().map(|(k, _)| *k).collect();
+        let policy: Vec<&str> = POLICY
+            .iter()
+            .map(|(k, _)| *k)
+            .filter(|k| !V2_POLICY.contains(k))
+            .collect();
         assert_eq!(policy, kordlet_compat_v1::config_v1::POLICY_KEYS);
         assert_eq!(PROJECT_KEYS, kordlet_compat_v1::config_v1::PROJECT_KEYS);
         assert_eq!(SCHEMA, kordlet_compat_v1::config_v1::SCHEMA);
