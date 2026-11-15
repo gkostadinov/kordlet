@@ -22,8 +22,10 @@
 //! stopping for the owner) and is a stop otherwise, and a replan counts as one against the replan ceiling whatever
 //! ladder produced it. Every ladder therefore ends in success, a wait or a stop, inside v1's totals. Quota and
 //! capacity ladders ([`unbudgeted`]) spend none of v1's totals: their own limit and their wait bound them. A
-//! `park_until` wait has a deadline (a quota failure's reported reset, else a bounded backoff) after which the step
-//! is retried, so no park repeats until the elapsed limit ([`apply_with`]).
+//! `park_until` wait has a deadline (a quota failure's reported reset when it is in the future, else a bounded
+//! backoff; at least a minute, never past the elapsed limit) after which the step is retried, as an applied attempt
+//! within the ladder's limit; the limit counts the fingerprint's attempts across every code's ladder, and once it is
+//! spent the ladder only parks, with the longest backoff ([`apply_with`]).
 //!
 //! This file is a frozen safety surface (`frozen.d/`): the ceilings and the stop rule live here.
 
@@ -412,17 +414,54 @@ pub fn apply_on(
     history: &[serde_json::Value],
     failure_code: Option<&str>,
 ) -> bool {
-    apply_with(table, decision, history, failure_code, None)
+    apply_with(table, decision, history, failure_code, ParkHints::default())
+}
+
+/// What the caller knows that bounds a park: the time until the failure's reported reset (worker data, never trusted
+/// beyond the caps below) and the time left before the run's elapsed limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ParkHints {
+    pub reset_in_s: Option<f64>,
+    pub elapsed_left_s: Option<f64>,
 }
 
 /// How long a quota park lasts when the failure reports no reset time.
 pub const QUOTA_PARK_DEFAULT_S: f64 = 900.0;
-/// The longest park a reported reset time may ask for (a seven-day window, with a day to spare).
-pub const PARK_MAX_S: f64 = 8.0 * 86_400.0;
+/// The longest park a reported reset time may ask for: seven days, the longest real provider window.
+pub const QUOTA_PARK_MAX_S: f64 = 7.0 * 86_400.0;
+/// The shortest park, whatever the reset or backoff says, so no park loops fast.
+pub const PARK_MIN_S: f64 = 60.0;
 /// The first park of a lineage that is not a quota failure, doubled on each later park up to [`PARK_BACKOFF_MAX_S`].
 pub const PARK_BACKOFF_S: f64 = 60.0;
-/// The longest backoff park.
+/// The longest backoff park, and the park a spent ladder takes.
 pub const PARK_BACKOFF_MAX_S: f64 = 900.0;
+
+/// How long a `park_until` lasts: for quota the reported reset when it is in the future (capped at
+/// [`QUOTA_PARK_MAX_S`]), else [`QUOTA_PARK_DEFAULT_S`]; otherwise a backoff from [`PARK_BACKOFF_S`] doubling per
+/// earlier park of the lineage, or [`PARK_BACKOFF_MAX_S`] once the ladder's budget is spent. Never shorter than
+/// [`PARK_MIN_S`], and never past the run's elapsed limit.
+fn park_length(class: FailureClass, hints: ParkHints, parks_before: usize, spent: bool) -> f64 {
+    let base = if class == FailureClass::Quota {
+        hints
+            .reset_in_s
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map_or(QUOTA_PARK_DEFAULT_S, |s| s.min(QUOTA_PARK_MAX_S))
+    } else if spent {
+        PARK_BACKOFF_MAX_S
+    } else {
+        let doublings = i32::try_from(parks_before.min(16)).unwrap_or(16);
+        (PARK_BACKOFF_S * 2f64.powi(doublings)).min(PARK_BACKOFF_MAX_S)
+    };
+    cap_to_elapsed(base.max(PARK_MIN_S), hints)
+}
+
+/// `park` cut to the time left before the run's elapsed limit, so a waiting step is checked again before it.
+fn cap_to_elapsed(park: f64, hints: ParkHints) -> f64 {
+    match hints.elapsed_left_s.filter(|l| l.is_finite()) {
+        Some(left) => park.min(left.max(1.0)),
+        None => park,
+    }
+}
 
 /// Whether a ladder's decisions spend no v1 budget: quota has no retry budget and capacity is never a failure of the
 /// work (4.8), so waiting out a quota window, a busy or locked workspace or a full node never stops a card through
@@ -432,19 +471,18 @@ pub fn unbudgeted(class: FailureClass, code: &str) -> bool {
         || (class == FailureClass::Workspace && code == "locked")
 }
 
-/// [`apply_on`] with the time until the failure's reported reset (`reset_in_s`, for a quota failure: the provider's
-/// `reset_at` or `retry_after`). A `park_until` wait carries a deadline (`retry_after_s`): for quota the reported reset,
-/// clamped to [`PARK_MAX_S`], or [`QUOTA_PARK_DEFAULT_S`] without one; otherwise a backoff from [`PARK_BACKOFF_S`]
-/// doubling per earlier park of the lineage up to [`PARK_BACKOFF_MAX_S`]. Asked again about the same failure before
-/// the deadline, the ladder keeps the park for the time left; after it, the ladder takes its next rung, and where
-/// that would be the park again (the park is the last rung, or the budget is spent) it retries the step, so a park
-/// always ends and a new failure takes the next decision as usual.
+/// [`apply_on`] with what bounds a park ([`ParkHints`]). A `park_until` wait carries a deadline (`retry_after_s`,
+/// [`park_length`]). Asked again about the same failure before the deadline, the ladder keeps the park for the time
+/// left; after it, the ladder takes its next rung, and where that would be the park again (the park is the last rung)
+/// it retries the step. That retry is an applied attempt like any other: the ladder's limit counts the applied
+/// attempts of the fingerprint across every failure code's ladder, and once it is spent the ladder takes its last
+/// wait with the spent backoff (or stops when it has no wait) and never retries again. The rung stays per code.
 pub fn apply_with(
     table: &Table,
     decision: &mut super::decide::RecoveryDecision,
     history: &[serde_json::Value],
     failure_code: Option<&str>,
-    reset_in_s: Option<f64>,
+    hints: ParkHints,
 ) -> bool {
     if !decision.action.is_applied() {
         return false;
@@ -506,31 +544,35 @@ pub fn apply_with(
             .position(|r| *r == Remedy::ParkUntil)
             .unwrap_or(0);
         decision.action = RecoveryAction::Wait;
-        decision.retry_after_s = Some(super::classify::py::PyNum::Float(deadline - now));
+        decision.retry_after_s = Some(super::classify::py::PyNum::Float(cap_to_elapsed(deadline - now, hints)));
         label(decision, class, &code);
         decision.reason = format!("ladder:{}.{code}:{rung}", class.as_str());
         return true;
     }
-    // The budget counts applied attempts only; the rung counts every earlier ladder decision of the lineage, its waits
-    // included, so a ladder that starts with a wait waits once and then moves on.
-    let used = lineage
+    // The budget counts the applied attempts of the fingerprint, whichever failure code's ladder made them, so
+    // alternating codes never multiply it. The rung counts this code's earlier decisions (and v1's), its waits included,
+    // so a ladder that starts with a wait waits once and then moves on.
+    let applied = |e: &&serde_json::Value| {
+        text(e, "action")
+            .and_then(|a| RecoveryAction::parse(&a))
+            .is_some_and(RecoveryAction::is_applied)
+    };
+    let used = history
         .iter()
-        .filter(|e| {
-            text(e, "action")
-                .and_then(|a| RecoveryAction::parse(&a))
-                .is_some_and(RecoveryAction::is_applied)
-        })
+        .filter(|e| e.get("fingerprint").and_then(serde_json::Value::as_str) == Some(decision.fingerprint.as_str()))
+        .filter(applied)
         .count();
-    let waited = lineage.iter().filter(|e| ladder_wait(e)).count();
-    let next = step(ladder, used + waited);
+    let position = lineage.iter().filter(|e| applied(e)).count() + lineage.iter().filter(|e| ladder_wait(e)).count();
+    let spent = used as i64 >= limit;
+    let next = step(ladder, position);
     let mut action = next.action;
     let mut rung = next.rung;
     // A zero limit is zero attempts, for the builtin's ladders as for a kit's. A spent budget on a ladder that can wait
     // (a busy or locked workspace parks until the holder ends) takes its first wait instead of stopping for the owner:
     // the failure recovers by waiting, uncounted, still bounded by the elapsed limit and liveness. A ladder without a
     // wait stops.
-    if action.is_applied() && used as i64 >= limit {
-        match ladder.remedies.iter().position(|r| r.action() == RecoveryAction::Wait) {
+    if action.is_applied() && spent {
+        match ladder.remedies.iter().rposition(|r| r.action() == RecoveryAction::Wait) {
             Some(wait) => {
                 action = RecoveryAction::Wait;
                 rung = wait;
@@ -539,8 +581,9 @@ pub fn apply_with(
         }
     }
     let parking = action == RecoveryAction::Wait && ladder.remedies[rung] == Remedy::ParkUntil;
-    if parking && own_park.is_some() {
-        // The park this failure waited out has ended: retry the step rather than park it again.
+    if parking && own_park.is_some() && !spent {
+        // The park this failure waited out has ended: retry the step rather than park it again (an applied attempt,
+        // counted against the limit).
         action = RecoveryAction::Retry;
     }
     let replan_cap = ceiling("replan").unwrap_or(0);
@@ -554,14 +597,7 @@ pub fn apply_with(
     };
     decision.action = action;
     if action == RecoveryAction::Wait && ladder.remedies[rung] == Remedy::ParkUntil {
-        let park = if class == FailureClass::Quota {
-            reset_in_s
-                .filter(|s| s.is_finite())
-                .map_or(QUOTA_PARK_DEFAULT_S, |s| s.clamp(1.0, PARK_MAX_S))
-        } else {
-            let doublings = i32::try_from(parks_before.min(16)).unwrap_or(16);
-            (PARK_BACKOFF_S * 2f64.powi(doublings)).min(PARK_BACKOFF_MAX_S)
-        };
+        let park = park_length(class, hints, parks_before, spent);
         decision.retry_after_s = Some(super::classify::py::PyNum::Float(park));
     }
     label(decision, class, &code);
@@ -907,6 +943,120 @@ mod tests {
             history.push(serde_json::json!({"fingerprint": "fp", "action": d.action.as_str(), "reason": d.reason}));
         }
         taken
+    }
+
+    /// What the wrapper and the expiry loop do with a lineage of failures of `codes` (taken in turn) on one
+    /// fingerprint over 72 hours: each decision is recorded once per failure and action, a parked failure is asked
+    /// again when its park ends, and an applied attempt fails again a second later as a new failure. Answers the
+    /// applied attempts, the park lengths and whether the ladder stopped.
+    fn simulate(codes: &[&str], hints: ParkHints) -> (usize, Vec<f64>, bool) {
+        use super::super::classify::py::PyNum;
+        let (mut history, mut parks, mut applied, mut t) = (Vec::new(), Vec::new(), 0, 0.0);
+        for i in 0.. {
+            let (code, failure) = (codes[i % codes.len()], format!("f{i}"));
+            loop {
+                if t > 72.0 * 3600.0 {
+                    return (applied, parks, false);
+                }
+                let mut d = v1(RecoveryAction::Retry, "infrastructure", 0);
+                d.failure_id = failure.clone();
+                d.at = PyNum::Float(t);
+                assert!(apply_with(builtin(), &mut d, &history, Some(code), hints), "{code}");
+                let action = d.action.as_str();
+                if !history
+                    .iter()
+                    .any(|e: &serde_json::Value| e["failure_id"] == failure.as_str() && e["action"] == action)
+                {
+                    history.push(
+                        serde_json::json!({"fingerprint": "fp", "failure_id": failure, "action": action,
+                        "reason": d.reason, "at": t, "retry_after_s": d.retry_after_s.map(PyNum::as_f64)}),
+                    );
+                }
+                match d.action {
+                    RecoveryAction::Wait => {
+                        let park = d.retry_after_s.map_or(15.0, PyNum::as_f64);
+                        parks.push(park);
+                        t += park;
+                    }
+                    RecoveryAction::Stop => return (applied, parks, true),
+                    _ => {
+                        applied += 1;
+                        t += 1.0;
+                        break;
+                    }
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    // Every retry after an ended park is an applied attempt within the ladder's limit: once it is spent the ladder
+    // only parks, with the spent backoff, and never loops fast. A quota reset that is not in the future (in the past,
+    // zero) parks for the default; a tiny one for the minimum. Alternating codes on one fingerprint share one budget.
+    #[test]
+    fn retries_after_a_park_are_bounded_and_no_park_loops_fast() {
+        let hints = |reset: Option<f64>| ParkHints {
+            reset_in_s: reset,
+            elapsed_left_s: None,
+        };
+        for reset in [Some(-5.0), Some(0.0), Some(f64::NAN), None] {
+            let (applied, parks, stopped) = simulate(&["quota.window_exhausted"], hints(reset));
+            assert!(applied <= 8 && !stopped, "{reset:?}: {applied}");
+            assert!(parks.iter().all(|p| *p >= QUOTA_PARK_DEFAULT_S), "{reset:?}: {parks:?}");
+        }
+        let (_, parks, _) = simulate(&["quota.window_exhausted"], hints(Some(0.5)));
+        assert!(parks.iter().all(|p| *p >= PARK_MIN_S), "{parks:?}");
+        for codes in [
+            &["capacity.workspace_busy"][..],
+            &["workspace.locked"],
+            &["lease.expired"],
+            &["capacity.workspace_busy", "workspace.locked"],
+            &["capacity.workspace_busy", "workspace.locked", "quota.window_exhausted"],
+        ] {
+            let (applied, parks, _) = simulate(codes, hints(None));
+            assert!(applied <= 8, "{codes:?}: {applied} attempts");
+            assert!(parks.iter().all(|p| *p >= PARK_MIN_S), "{codes:?}: {parks:?}");
+            // Once spent, the parks are the spent backoff.
+            assert!(
+                parks.iter().rev().take(3).all(|p| *p >= PARK_BACKOFF_MAX_S),
+                "{codes:?}: {parks:?}"
+            );
+        }
+        // A park never outlasts the elapsed limit, whatever the reported reset says.
+        let mut d = v1(RecoveryAction::Retry, "infrastructure", 0);
+        let walked = applied(2, "retry");
+        let forged = ParkHints {
+            reset_in_s: Some(400.0 * 86_400.0),
+            elapsed_left_s: Some(100.0),
+        };
+        assert!(apply_with(
+            builtin(),
+            &mut d,
+            &walked,
+            Some("quota.window_exhausted"),
+            forged
+        ));
+        assert_eq!(d.action, RecoveryAction::Wait);
+        assert_eq!(
+            d.retry_after_s.map(super::super::classify::py::PyNum::as_f64),
+            Some(100.0)
+        );
+        let mut d = v1(RecoveryAction::Retry, "infrastructure", 0);
+        let week = ParkHints {
+            reset_in_s: Some(400.0 * 86_400.0),
+            elapsed_left_s: None,
+        };
+        assert!(apply_with(
+            builtin(),
+            &mut d,
+            &walked,
+            Some("quota.window_exhausted"),
+            week
+        ));
+        assert_eq!(
+            d.retry_after_s.map(super::super::classify::py::PyNum::as_f64),
+            Some(QUOTA_PARK_MAX_S)
+        );
     }
 
     // A ladder that starts with a wait waits once and then moves on: a busy workspace parks, then moves to another node

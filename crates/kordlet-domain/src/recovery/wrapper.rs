@@ -362,7 +362,8 @@ fn ladder_executor(job: &Value) -> &str {
 
 /// The seconds until the reset a failed step's result reports (a quota window's `reset_at`, as epoch seconds or an
 /// RFC 3339 time, or a `retry_after_s` / `retry_after` duration), looked up where workers report it: the failure, the
-/// result data, the result. `None` when none is reported.
+/// result data, the result. `None` when none is reported. Worker data, not authority: the ladder refuses a reset that
+/// is not in the future and caps the rest ([`ladders::ParkHints`]).
 fn reported_reset_in(job: &Value, now: f64) -> Option<f64> {
     let result = job.get("result")?;
     let data = result.get("data").unwrap_or(&Value::Null);
@@ -372,7 +373,8 @@ fn reported_reset_in(job: &Value, now: f64) -> Option<f64> {
         .unwrap_or(&Value::Null);
     let places = [failure, data, result];
     let at = places.iter().find_map(|p| match p.get("reset_at") {
-        Some(Value::Number(n)) => n.as_f64(),
+        // A value past 1e11 is epoch milliseconds (seconds that large are thousands of years away).
+        Some(Value::Number(n)) => n.as_f64().map(|v| if v > 1e11 { v / 1000.0 } else { v }),
         Some(Value::String(t)) => kordlet_types::parse_rfc3339(&t.replace('Z', "+00:00")).map(|ts| ts.0 as f64 / 1e6),
         _ => None,
     });
@@ -1235,8 +1237,15 @@ fn gather(
             Some((table, kit)) => (table, Some(kit)),
             None => (ladders::builtin(), None),
         };
-        let reset_in = reported_reset_in(job, now);
-        if ladders::apply_with(table, &mut decision, &state.history, code, reset_in)
+        let max_elapsed = policy
+            .get("max_elapsed_s")
+            .and_then(Value::as_f64)
+            .or_else(|| default_policy()["max_elapsed_s"].as_f64());
+        let hints = ladders::ParkHints {
+            reset_in_s: reported_reset_in(job, now),
+            elapsed_left_s: max_elapsed.map(|max| max - decision.elapsed_s.as_f64()),
+        };
+        if ladders::apply_with(table, &mut decision, &state.history, code, hints)
             && let Some(kit) = kit
         {
             let mut out = decision.to_v1();
@@ -2552,7 +2561,7 @@ mod tests {
 
     // Capacity is never a failure of the work (4.8): a file lock held on every node, met ten times on different
     // nodes, never stops the card for budget and spends none of v1's infrastructure total, so an unrelated provider
-    // stall afterwards still gets its retry.
+    // stall afterwards (a failure with its own fingerprint) still gets its retry.
     #[test]
     fn a_lock_on_every_node_never_spends_v1s_infrastructure_total() {
         let mut world = World::new();
@@ -2567,7 +2576,7 @@ mod tests {
         let mut actions = Vec::new();
         for attempt in 1..=10 {
             let worker = format!("worker-{attempt}");
-            let d = fail_coded(&mut world, attempt, &worker, "workspace.locked", "network", json!({}));
+            let d = fail_coded(&mut world, attempt, &worker, "workspace.locked", "runtime", json!({}));
             assert!(d["budget"].is_null(), "{d}");
             assert!(
                 d["reason"].as_str().unwrap().starts_with("ladder:workspace.locked:"),
@@ -2577,6 +2586,7 @@ mod tests {
         }
         assert!(actions.iter().all(|a| a != "stop"), "{actions:?}");
         assert!(actions.iter().any(|a| a == "retry" || a == "failover"), "{actions:?}");
+        let world_fingerprint = last_decision(&world, "run-1")["fingerprint"].clone();
         let stall = fail_coded(
             &mut world,
             11,
@@ -2585,6 +2595,7 @@ mod tests {
             "network",
             json!({}),
         );
+        assert_ne!(stall["fingerprint"], world_fingerprint, "a failure of its own");
         assert!(
             ["retry", "failover"].contains(&stall["action"].as_str().unwrap()),
             "{stall}"
@@ -2655,6 +2666,37 @@ mod tests {
                 "{}",
                 world.run()["recovery"]
             );
+        }
+    }
+
+    // A worker's reset time is data, not authority: a forged reset a month away parks only until the run's elapsed
+    // limit would be reached (so the step is checked again before it), a reset in epoch milliseconds is read as such,
+    // and a reset already past parks for the default.
+    #[test]
+    fn a_reported_reset_never_parks_past_the_elapsed_limit() {
+        let start = NOW.0 as f64 / 1e6;
+        let elapsed = 10.0; // the run was created ten seconds before NOW
+        for (reset, park) in [
+            (json!(start + 30.0 * 86_400.0), 72.0 * 3600.0 - elapsed),
+            (json!((start + 3_600.0) * 1000.0), 3_600.0),
+            (json!(start - 60.0), ladders::QUOTA_PARK_DEFAULT_S),
+        ] {
+            let mut world = World::new();
+            let extra = json!({ "reset_at": reset });
+            for attempt in 1..=2 {
+                fail_coded(
+                    &mut world,
+                    attempt,
+                    "worker-a",
+                    "quota.window_exhausted",
+                    "quota",
+                    extra.clone(),
+                );
+            }
+            let parked = fail_coded(&mut world, 3, "worker-a", "quota.window_exhausted", "quota", extra);
+            assert_eq!(parked["action"], json!("wait"), "{parked}");
+            assert_eq!(parked["evidence"]["elapsed_s"], json!(elapsed));
+            assert_eq!(parked["retry_after_s"], json!(park), "{reset}: {parked}");
         }
     }
 
