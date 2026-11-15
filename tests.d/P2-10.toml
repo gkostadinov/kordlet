@@ -2,5 +2,5 @@
 package = "P2-10"
 
 [added]
-kordlet-worker = 20
-kordlet-cli = 1
+kordlet-worker = 21
+kordlet-cli = 2

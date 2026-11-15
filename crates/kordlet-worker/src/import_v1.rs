@@ -103,10 +103,22 @@ where
 {
     let text =
         std::fs::read_to_string(v1_config).map_err(|e| format!("cannot read {}: {}", v1_config.display(), e.kind()))?;
-    let cfg = WorkerConfig::from_v1_json(&text).map_err(|e| e.0)?;
-    let object: serde_json::Map<String, Value> =
+    WorkerConfig::from_v1_json(&text).map_err(|e| e.0)?;
+    let mut object: serde_json::Map<String, Value> =
         serde_json::from_str(&text).map_err(|_| "the v1 configuration is not a JSON object".to_string())?;
     let base = v1_config.parent().unwrap_or(Path::new("."));
+    // v1 resolves these against the configuration's own directory; the translation names them absolutely, so the Rust
+    // worker finds the same files whatever its working directory.
+    let v1_dir = std::fs::canonicalize(v1_config)
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .ok_or_else(|| format!("cannot resolve the directory of {}", v1_config.display()))?;
+    v1_local_paths(
+        &mut object,
+        &v1_dir,
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+    );
+    let cfg = WorkerConfig::from_v1_json(&Value::Object(object.clone()).to_string()).map_err(|e| e.0)?;
     let dir = out_dir.map_or_else(|| base.join(OUT_DIR), Path::to_path_buf);
     let rendered = format!(
         "# Translated by `kordlet worker import-v1` from {}; the v1 file is not changed.\n{}",
@@ -144,6 +156,40 @@ where
         state: state_facts(&cfg.state_dir),
         env_not_forwarded: check.then(|| kordlet_proc::env::stripped_names(service_env)),
     })
+}
+
+/// The keys v1 resolves against its configuration file's directory (`swarmhub/config.py` `load`), `~` expanded.
+pub const V1_LOCAL_PATHS: [&str; 5] = ["data_dir", "state_dir", "worktree_dir", "token_file", "ca_file"];
+
+/// Rewrites [`V1_LOCAL_PATHS`] in a v1 configuration as v1 reads them: `~/` under `home`, a relative path under
+/// `config_dir`, and `.` and `..` folded away.
+pub fn v1_local_paths(object: &mut serde_json::Map<String, Value>, config_dir: &Path, home: Option<&Path>) {
+    for key in V1_LOCAL_PATHS {
+        let Some(text) = object.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        let child = match (text.strip_prefix("~/"), home) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ if text == "~" && home.is_some() => home.map(Path::to_path_buf).unwrap_or_default(),
+            _ => PathBuf::from(text),
+        };
+        let joined = if child.is_absolute() {
+            child
+        } else {
+            config_dir.join(child)
+        };
+        let mut clean = PathBuf::new();
+        for part in joined.components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    clean.pop();
+                }
+                other => clean.push(other),
+            }
+        }
+        object.insert(key.into(), Value::String(clean.display().to_string()));
+    }
 }
 
 /// The exit code of a confirmed handover trial.
@@ -214,6 +260,40 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    // The translation names v1's local paths absolutely, resolved as v1 resolves them: against the configuration's
+    // directory, `~` under the home directory; an absolute path stays, other keys are not touched.
+    #[test]
+    fn the_translation_names_v1s_local_paths_absolutely() {
+        let mut object = json!({"state_dir": "state", "token_file": "./keys/../keys/w.key", "worktree_dir": "../wt",
+            "ca_file": "~/ca.pem", "data_dir": "/abs/data", "id": "state"})
+        .as_object()
+        .cloned()
+        .unwrap();
+        v1_local_paths(&mut object, Path::new("/etc/kordlet"), Some(Path::new("/var/empty/h")));
+        assert_eq!(object["state_dir"], "/etc/kordlet/state");
+        assert_eq!(object["token_file"], "/etc/kordlet/keys/w.key");
+        assert_eq!(object["worktree_dir"], "/etc/wt");
+        assert_eq!(object["ca_file"], "/var/empty/h/ca.pem");
+        assert_eq!(object["data_dir"], "/abs/data");
+        assert_eq!(object["id"], "state");
+        // End to end: a v1 file with relative paths translates to a configuration that finds the same files from
+        // anywhere.
+        let dir = tempfile::tempdir().unwrap();
+        let config = v1(dir.path());
+        let mut v1_doc: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        v1_doc["state_dir"] = json!("state");
+        v1_doc["token_file"] = json!("worker.key");
+        std::fs::write(&config, v1_doc.to_string()).unwrap();
+        let report = import(&config, None, false, Vec::<(String, String)>::new()).unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        let loaded = WorkerConfig::load(&report.config).unwrap();
+        assert_eq!(
+            (loaded.state_dir, loaded.token_file),
+            (real.join("state"), real.join("worker.key"))
+        );
+        assert!(report.state.exists);
     }
 
     fn walk(dir: &Path) -> Vec<PathBuf> {

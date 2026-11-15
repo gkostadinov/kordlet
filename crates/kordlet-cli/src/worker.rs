@@ -268,7 +268,7 @@ fn handover_trial(path: &Path) -> Result<ExitCode, String> {
     )
     .map_err(|e| format!("cannot build the controller client: {e}"))?;
     let client = V1Client::new(Arc::new(transport), &cfg.id);
-    let trial = kordlet_worker::import_v1::handover_trial(&cfg, &client, env!("CARGO_PKG_VERSION"));
+    let trial = kordlet_worker::import_v1::handover_trial(&cfg, &client, this_version());
     println!("{}", serde_json::to_string(&trial).unwrap_or_default());
     Ok(if trial.confirmed() {
         ExitCode::from(kordlet_worker::import_v1::TRIAL_CONFIRMED)
@@ -540,6 +540,31 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
             eprintln!("kordlet worker: {}", e.0);
             ExitCode::FAILURE
         }
+    })
+}
+
+/// The version a worker registers with. The controller keeps a registration's `version` only in v1's shape (8 to 64
+/// lowercase hex characters, v1's code digest) and stores anything else as unknown. So: the launcher's slot version
+/// (`KORDLET_LAUNCHER_VERSION`) when it has that shape, else the SHA-256 of this binary (what is actually running),
+/// else the crate version (which the controller then shows as unknown).
+pub fn registered_version(launcher: Option<&str>, binary: Option<&Path>) -> String {
+    let hex =
+        |v: &str| (8..=64).contains(&v.len()) && v.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
+    if let Some(v) = launcher.filter(|v| hex(v)) {
+        return v.to_string();
+    }
+    binary
+        .and_then(|b| std::fs::read(b).ok())
+        .map(|bytes| kordlet_types::hash::sha256_hex(&bytes))
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
+/// [`registered_version`] of this process, read once.
+fn this_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        let launcher = std::env::var(crate::launcher::slots::VERSION_ENV).ok();
+        registered_version(launcher.as_deref(), std::env::current_exe().ok().as_deref())
     })
 }
 
@@ -1019,7 +1044,7 @@ mod live {
                 &self.cfg,
                 &self.available,
                 &self.evidence,
-                env!("CARGO_PKG_VERSION"),
+                super::this_version(),
                 hub_ready,
             );
             let projects: Vec<String> = self
@@ -1217,6 +1242,23 @@ fn retry_transient_with<T>(
 mod evidence_retry_tests {
     use super::*;
     use kordlet_worker::v1_client::ControllerError;
+
+    // A worker registers with a version the controller keeps (v1's hex shape): the launcher's when it has that
+    // shape, else its binary's digest; only without either the crate version.
+    #[test]
+    fn a_worker_registers_with_a_version_the_controller_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("kordlet");
+        std::fs::write(&binary, b"binary").unwrap();
+        assert_eq!(registered_version(Some("0123abcd"), Some(&binary)), "0123abcd");
+        let digest = kordlet_types::hash::sha256_hex(b"binary");
+        assert_eq!(registered_version(Some("2026.11.15"), Some(&binary)), digest);
+        assert_eq!(registered_version(None, Some(&binary)), digest);
+        assert_eq!(
+            registered_version(None, Some(&dir.path().join("gone"))),
+            env!("CARGO_PKG_VERSION")
+        );
+    }
 
     #[test]
     fn a_transient_failure_is_retried_within_its_patience_and_a_refusal_is_not() {
