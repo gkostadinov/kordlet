@@ -10,6 +10,16 @@
 //! A running eval yields the account the moment a production step waits for it: [`EvalRun::step`] between sessions,
 //! and [`Budgeted`] between the turns of one model session (the improver's), which ends the session with
 //! [`YIELDED`] as soon as its probe sees a production step ready for the same account.
+//!
+//! Every model session of the eval role runs under an [`EvalRun`] of its [`Budget`] ([`Budgeted`]): before each turn
+//! it counts what the session spent so far and ends it with [`BUDGET_STOP`] once that, with the next turn's input,
+//! reaches the budget: the account's surplus share (at most 30% of the window) on a subscription, the owner's dollar
+//! allowance per session on a metered account (never used at an allowance of zero). What a turn spent is what the
+//! model reports ([`crate::improver::Usage`]); without a report it is estimated from the turn's size
+//! ([`estimate_tokens`], priced pessimistically by [`EST_WINDOW_PCT_PER_MTOK`], [`EST_USD_PER_MTOK_IN`] and
+//! [`EST_USD_PER_MTOK_OUT`]). On a subscription a newer utilization reading of the budget's window, read from the
+//! journal between turns, counts instead when it shows more spent than the estimate. Between sessions,
+//! [`WindowSpend`] carries what earlier sessions in the same window spent until the window's readings show it.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +29,7 @@ use kordlet_domain::sched::quota::{BACKGROUND_CAP_PCT, Window, reserve_pct, surp
 use kordlet_exec::apiloop::engine::{Message, ModelTurn};
 use serde_json::Value;
 
-use crate::improver::ImproverModel;
+use crate::improver::{ImproverModel, Usage};
 
 /// What an eval run may spend on one account.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +41,10 @@ pub struct Budget {
     pub window: Option<String>,
     /// Metered dollars; zero unless the owner allowed more.
     pub metered_usd: f64,
+    /// When the bounding window resets (unix seconds), as read.
+    pub reset_at: Option<i64>,
+    /// The bounding window's utilization reading the budget was computed from.
+    pub window_pct: Option<f64>,
 }
 
 /// The eval budget of an account document at `now_s` (unix seconds). A metered account gets `metered_allowance_usd`
@@ -46,7 +60,13 @@ pub fn surplus(account: &Value, now_s: i64, metered_allowance_usd: f64) -> Budge
             account: id,
             pct: 0.0,
             window: None,
-            metered_usd: metered_allowance_usd.max(0.0),
+            metered_usd: if metered_allowance_usd.is_finite() {
+                metered_allowance_usd.max(0.0)
+            } else {
+                0.0
+            },
+            reset_at: None,
+            window_pct: None,
         };
     }
     let reserve = account.get("owner_reserve_pct").and_then(Value::as_f64).unwrap_or(15.0);
@@ -55,28 +75,138 @@ pub fn surplus(account: &Value, now_s: i64, metered_allowance_usd: f64) -> Budge
         .and_then(Value::as_object)
         .map(|w| w.keys().cloned().collect())
         .unwrap_or_default();
-    let mut best: Option<(f64, String)> = None;
+    let mut best: Option<(f64, Window)> = None;
     for name in names {
         // A reading whose reset has passed says nothing about the new window: unknown, so no surplus.
         let w = Window::of(account, &name).at(now_s);
         let s = surplus_pct(&w, reserve, now_s);
         if best.as_ref().is_none_or(|(b, _)| s < *b) {
-            best = Some((s, name));
+            best = Some((s, w));
         }
     }
-    let (pct, window) = best.map_or((0.0, None), |(p, n)| {
+    let (pct, window) = best.map_or((0.0, None), |(p, w)| {
         let p = if p.is_finite() {
             p.clamp(0.0, BACKGROUND_CAP_PCT)
         } else {
             0.0
         };
-        (p, Some(n))
+        (p, Some(w))
     });
     Budget {
         account: id,
         pct,
-        window,
+        reset_at: window.as_ref().and_then(|w| w.reset_at),
+        window_pct: window.as_ref().and_then(|w| w.utilization_pct),
+        window: window.map(|w| w.name),
         metered_usd: 0.0,
+    }
+}
+
+impl Budget {
+    /// Whether the budget is a metered account's dollars rather than a window share.
+    pub fn metered(&self) -> bool {
+        self.window.is_none()
+    }
+
+    /// The budget less what earlier eval sessions in the same window spent that its reading does not show yet: the
+    /// share their estimate says is gone beyond how far the window's reading rose since the first of them started.
+    pub fn less_unreflected(mut self, earlier: Option<&WindowSpend>) -> Budget {
+        let same = |e: &&WindowSpend| !self.metered() && e.window == self.window && e.reset_at == self.reset_at;
+        if let Some(e) = earlier.filter(same) {
+            let risen = match (self.window_pct, e.reading_at_start) {
+                (Some(now), Some(start)) => (now - start).max(0.0),
+                _ => 0.0,
+            };
+            self.pct = (self.pct - (e.estimated_pct - risen).max(0.0)).max(0.0);
+        }
+        self
+    }
+}
+
+/// What the eval sessions on one account spent in one window, as counted, and the window's reading when the first of
+/// them started: [`Budget::less_unreflected`] keeps a later session in the same window from spending again the share
+/// an earlier one spent before the readings show it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WindowSpend {
+    pub window: Option<String>,
+    pub reset_at: Option<i64>,
+    pub reading_at_start: Option<f64>,
+    pub estimated_pct: f64,
+}
+
+impl WindowSpend {
+    /// `earlier` with a session's spend under `budget` added; a new window starts the account over.
+    pub fn add(earlier: Option<WindowSpend>, budget: &Budget, spent_pct: f64) -> WindowSpend {
+        let mut e = earlier
+            .filter(|e| e.window == budget.window && e.reset_at == budget.reset_at)
+            .unwrap_or_else(|| WindowSpend {
+                window: budget.window.clone(),
+                reset_at: budget.reset_at,
+                reading_at_start: budget.window_pct,
+                estimated_pct: 0.0,
+            });
+        if spent_pct.is_finite() {
+            e.estimated_pct += spent_pct.max(0.0);
+        }
+        e
+    }
+}
+
+/// Characters per token when a model reports no usage.
+pub const CHARS_PER_TOKEN: f64 = 4.0;
+/// Percent of a subscription window one million tokens are taken to use: a deliberately pessimistic estimate (the
+/// window's own reading counts instead once it shows more).
+pub const EST_WINDOW_PCT_PER_MTOK: f64 = 20.0;
+/// Dollars per million input tokens on a metered account whose model reports no cost: deliberately pessimistic.
+pub const EST_USD_PER_MTOK_IN: f64 = 15.0;
+/// Dollars per million output tokens on a metered account whose model reports no cost: deliberately pessimistic.
+pub const EST_USD_PER_MTOK_OUT: f64 = 75.0;
+
+fn turn_chars(turn: &ModelTurn) -> usize {
+    turn.text.len()
+        + turn
+            .tool_calls
+            .iter()
+            .map(|c| c.id.len() + c.name.len() + c.input.to_string().len())
+            .sum::<usize>()
+}
+
+fn message_chars(m: &Message) -> usize {
+    match m {
+        Message::User(t) => t.len(),
+        Message::Assistant(turn) => turn_chars(turn),
+        Message::ToolResult { call_id, output, .. } => call_id.len() + output.len(),
+    }
+}
+
+fn tokens_of(chars: usize) -> u64 {
+    (chars as f64 / CHARS_PER_TOKEN).ceil() as u64
+}
+
+/// The input tokens of a turn estimated from its size: the system prompt, the whole conversation and the tool
+/// schemas, which every turn sends again.
+pub fn estimate_tokens(system: &str, messages: &[Message], tools: &[(&'static str, Value)]) -> u64 {
+    tokens_of(
+        system.len()
+            + messages.iter().map(message_chars).sum::<usize>()
+            + tools.iter().map(|(n, v)| n.len() + v.to_string().len()).sum::<usize>(),
+    )
+}
+
+/// What one turn spent under `budget`: window percent on a subscription, dollars on a metered account. A reported
+/// cost counts as reported; tokens without one are priced by the estimates above. A subscription's dollars never
+/// count (`kordlet_domain::sched::quota::cost_toward_caps`); its window share does.
+pub fn turn_cost(budget: &Budget, usage: &Usage) -> (f64, f64) {
+    let (input, output) = (usage.input_tokens as f64, usage.output_tokens as f64);
+    if budget.metered() {
+        let estimated = input * EST_USD_PER_MTOK_IN / 1e6 + output * EST_USD_PER_MTOK_OUT / 1e6;
+        let usd = usage
+            .cost_usd
+            .filter(|c| c.is_finite() && *c >= 0.0)
+            .unwrap_or(estimated);
+        (0.0, usd)
+    } else {
+        ((input + output) * EST_WINDOW_PCT_PER_MTOK / 1e6, 0.0)
     }
 }
 
@@ -111,12 +241,21 @@ impl EvalRun {
         if production_waiting {
             return Next::Yield(PRODUCTION_WAITS);
         }
-        let left = if self.budget.window.is_none() {
-            self.budget.metered_usd - self.spent_usd
+        if self.is_spent() {
+            Next::Yield(SPENT)
         } else {
-            self.budget.pct - self.spent_pct
-        };
-        if left > 0.0 { Next::Continue } else { Next::Yield(SPENT) }
+            Next::Continue
+        }
+    }
+
+    /// Whether the budget is spent: a metered account by its dollars, a subscription by its window share (and any
+    /// dollar a subscription session does charge, overage, spends it).
+    fn is_spent(&self) -> bool {
+        if self.budget.metered() {
+            self.spent_usd >= self.budget.metered_usd
+        } else {
+            self.spent_pct >= self.budget.pct || self.spent_usd > 0.0
+        }
     }
 
     /// Records one session's use and decides whether to go on. `production_waiting` is whether a production step is
@@ -129,14 +268,7 @@ impl EvalRun {
         if production_waiting {
             return Next::Yield(PRODUCTION_WAITS);
         }
-        // A metered account is bounded by dollars, a subscription by its window share.
-        let metered = self.budget.window.is_none();
-        let spent = if metered {
-            self.spent_usd >= self.budget.metered_usd
-        } else {
-            self.spent_pct >= self.budget.pct || self.spent_usd > 0.0
-        };
-        if spent {
+        if self.is_spent() {
             return Next::Yield(SPENT);
         }
         Next::Continue
@@ -149,6 +281,8 @@ pub const PRODUCTION_WAITS: &str = "a production step waits for this account";
 pub const SPENT: &str = "the eval budget is spent";
 /// The model error a [`Budgeted`] session ends with when it yields.
 pub const YIELDED: &str = "yielded: a production step waits for this account";
+/// The model error a [`Budgeted`] session ends with when its budget is spent.
+pub const BUDGET_STOP: &str = "stopped: the eval budget is spent";
 
 fn text<'v>(v: &'v Value, key: &str) -> &'v str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
@@ -194,7 +328,7 @@ pub fn pick<'a>(
     if free.is_empty() {
         return Err(format!("a production step waits for every account of {provider}"));
     }
-    let worth = |b: &Budget| if b.window.is_none() { b.metered_usd } else { b.pct };
+    let worth = |b: &Budget| if b.metered() { b.metered_usd } else { b.pct };
     free.into_iter()
         .map(|a| surplus(a, now_s, metered_allowance_usd))
         .filter(|b| worth(b) > 0.0)
@@ -202,26 +336,89 @@ pub fn pick<'a>(
         .ok_or_else(|| format!("no surplus on any account of {provider} now"))
 }
 
-/// A model session that yields its account: before every turn it asks `waiting` whether a production step is ready
-/// for the same account, and once one is it ends the session with the model error [`YIELDED`].
+/// What the account looks like between two turns of an eval session.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Probe {
+    /// A production step waits for the account.
+    pub production_waits: bool,
+    /// The latest utilization reading of the budget's window the journal holds, if any.
+    pub window_pct: Option<f64>,
+}
+
+impl Probe {
+    /// A probe that sees no reading, only whether a production step waits.
+    pub fn waits(production_waits: bool) -> Probe {
+        Probe {
+            production_waits,
+            window_pct: None,
+        }
+    }
+}
+
+struct Session<'a> {
+    probe: Box<dyn FnMut() -> Probe + Send + 'a>,
+    run: EvalRun,
+    /// What the session's turns spent in window percent, as reported or estimated.
+    estimated_pct: f64,
+    /// What the last turn spent (percent, dollars): the conversation only grows, so the next turn costs at least
+    /// as much.
+    last: (f64, f64),
+}
+
+/// A model session under an eval budget ([`EvalRun`]). Before every turn it asks its probe whether a production step
+/// is ready for the same account, and once one is it ends the session with the model error [`YIELDED`]; it ends the
+/// session with [`BUDGET_STOP`] once what the session spent, with the next turn's input, reaches the budget.
 pub struct Budgeted<'a> {
     inner: &'a dyn ImproverModel,
-    waiting: Mutex<Box<dyn FnMut() -> bool + Send + 'a>>,
+    session: Mutex<Session<'a>>,
     yielded: AtomicBool,
+    stopped: AtomicBool,
 }
 
 impl<'a> Budgeted<'a> {
-    pub fn new(inner: &'a dyn ImproverModel, waiting: impl FnMut() -> bool + Send + 'a) -> Budgeted<'a> {
+    /// `budget` is the one [`pick`] chose (less [`Budget::less_unreflected`]); `probe` reads the journal between
+    /// turns.
+    pub fn new(
+        inner: &'a dyn ImproverModel,
+        budget: Budget,
+        mut probe: impl FnMut() -> Probe + Send + 'a,
+    ) -> Budgeted<'a> {
+        let mut budget = budget;
+        // The reading the session counts from: the journal's newest, or the one the budget was computed from.
+        budget.window_pct = probe().window_pct.or(budget.window_pct);
         Budgeted {
             inner,
-            waiting: Mutex::new(Box::new(waiting)),
+            session: Mutex::new(Session {
+                probe: Box::new(probe),
+                run: EvalRun::new(budget),
+                estimated_pct: 0.0,
+                last: (0.0, 0.0),
+            }),
             yielded: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
         }
     }
 
     /// Whether the session gave its account back to production.
     pub fn yielded(&self) -> bool {
         self.yielded.load(Ordering::SeqCst)
+    }
+
+    /// Whether the session was ended because its budget was spent.
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// What the session spent: window percent and dollars.
+    pub fn spent(&self) -> (f64, f64) {
+        self.session
+            .lock()
+            .map_or((f64::INFINITY, f64::INFINITY), |s| (s.run.spent_pct, s.run.spent_usd))
+    }
+
+    fn stop(&self, flag: &AtomicBool, why: &str) -> Result<ModelTurn, String> {
+        flag.store(true, Ordering::SeqCst);
+        Err(why.to_string())
     }
 }
 
@@ -231,13 +428,55 @@ impl ImproverModel for Budgeted<'_> {
     }
 
     fn turn(&self, system: &str, messages: &[Message], tools: &[(&'static str, Value)]) -> Result<ModelTurn, String> {
-        // A probe that cannot answer (poisoned) cannot say the account is free: yield.
-        let waits = self.yielded() || self.waiting.lock().map_or(true, |mut probe| (*probe)());
-        if waits {
-            self.yielded.store(true, Ordering::SeqCst);
+        if self.yielded() {
             return Err(YIELDED.to_string());
         }
-        self.inner.turn(system, messages, tools)
+        if self.stopped() {
+            return Err(BUDGET_STOP.to_string());
+        }
+        // A session whose state cannot be read (poisoned) cannot say the account is free: yield.
+        let Ok(mut s) = self.session.lock() else {
+            return self.stop(&self.yielded, YIELDED);
+        };
+        let probe = (s.probe)();
+        if probe.production_waits {
+            return self.stop(&self.yielded, YIELDED);
+        }
+        // A newer reading of the window counts when it shows more spent than the estimate.
+        let risen = match (probe.window_pct, s.run.budget.window_pct) {
+            (Some(now), Some(start)) if !s.run.budget.metered() => (now - start).max(0.0),
+            _ => 0.0,
+        };
+        let counted = s.estimated_pct.max(risen);
+        let add = (counted - s.run.spent_pct).max(0.0);
+        s.run.spent_pct += add;
+        // The next turn's input is spent whatever the model answers, and costs at least what the last turn did: stop
+        // when it would reach the budget.
+        let next = Usage {
+            input_tokens: estimate_tokens(system, messages, tools),
+            output_tokens: 0,
+            cost_usd: None,
+        };
+        let (next_pct, next_usd) = turn_cost(&s.run.budget, &next);
+        let mut ahead = s.run.clone();
+        ahead.spent_pct += next_pct.max(s.last.0);
+        ahead.spent_usd += next_usd.max(s.last.1);
+        if s.run.may_start(false) != Next::Continue || ahead.may_start(false) != Next::Continue {
+            return self.stop(&self.stopped, BUDGET_STOP);
+        }
+        let result = self.inner.turn(system, messages, tools);
+        // What the turn spent: the model's report, or the turn's size (a failed turn still sent its input).
+        let usage = self.inner.last_usage().unwrap_or_else(|| Usage {
+            input_tokens: next.input_tokens,
+            output_tokens: result.as_ref().map_or(0, |t| tokens_of(turn_chars(t))),
+            cost_usd: None,
+        });
+        let (pct, usd) = turn_cost(&s.run.budget, &usage);
+        s.last = (pct, usd);
+        s.estimated_pct += pct;
+        let add = (s.estimated_pct.max(risen) - s.run.spent_pct).max(0.0);
+        s.run.step(add, usd, false);
+        result
     }
 }
 
@@ -267,6 +506,7 @@ mod tests {
         // Ten minutes before a reset with 40% used: most of the free capacity would expire, capped at 30%.
         let b = surplus(&account(40.0, 600, now), now, 0.0);
         assert!(b.pct > 0.0 && b.pct <= 30.0, "{b:?}");
+        assert_eq!((b.reset_at, b.window_pct), (Some(now + 600), Some(40.0)));
         // A fresh window has no surplus.
         assert_eq!(surplus(&account(40.0, 5 * 3600, now), now, 0.0).pct, 0.0);
         // An unknown reading has none either.
@@ -367,11 +607,13 @@ mod tests {
 
     #[test]
     fn an_eval_session_yields_the_account_when_a_production_step_becomes_ready() {
-        let account = lab("a", 20.0, 1_800_000_000);
+        let now = 1_800_000_000;
+        let account = lab("a", 20.0, now);
         let steps = std::sync::Mutex::new(Vec::<Value>::new());
         let model = Talky;
-        let budgeted = Budgeted::new(&model, || {
-            steps.lock().unwrap().iter().any(|s| production_waits(&account, s))
+        let budget = surplus(&account, now, 0.0);
+        let budgeted = Budgeted::new(&model, budget, || {
+            Probe::waits(steps.lock().unwrap().iter().any(|s| production_waits(&account, s)))
         });
         assert!(budgeted.turn("s", &[], &[]).is_ok());
         assert!(budgeted.turn("s", &[], &[]).is_ok());
@@ -386,5 +628,128 @@ mod tests {
         steps.lock().unwrap().clear();
         assert_eq!(budgeted.turn("s", &[], &[]), Err(YIELDED.to_string()));
         assert_eq!(budgeted.id(), "fake/talky");
+    }
+
+    /// A model that answers every turn, reporting `usage` for it when given one.
+    struct Metered {
+        usage: Option<Usage>,
+        turns: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ImproverModel for Metered {
+        fn id(&self) -> String {
+            "fake/metered".into()
+        }
+        fn turn(&self, _: &str, _: &[Message], _: &[(&'static str, Value)]) -> Result<ModelTurn, String> {
+            self.turns.fetch_add(1, Ordering::SeqCst);
+            Ok(ModelTurn {
+                text: "x".repeat(400),
+                tool_calls: Vec::new(),
+                truncated: false,
+            })
+        }
+        fn last_usage(&self) -> Option<Usage> {
+            self.usage
+        }
+    }
+
+    fn turns_until_stopped(b: &Budgeted<'_>, input: &str) -> usize {
+        let messages = vec![Message::User(input.to_string())];
+        let mut n = 0;
+        while n < 1_000 {
+            match b.turn("system", &messages, &[]) {
+                Ok(_) => n += 1,
+                Err(e) => {
+                    assert_eq!(e, BUDGET_STOP);
+                    return n;
+                }
+            }
+        }
+        panic!("the session was never stopped");
+    }
+
+    #[test]
+    fn a_session_stops_at_its_window_share_from_estimates_or_readings_and_a_metered_one_at_its_dollars() {
+        let now = 1_800_000_000;
+        // A subscription with a 1% share: turns of ~25k estimated tokens (0.5% each at the pessimistic rate) stop it
+        // before the second would cross the share, although the model reports nothing.
+        let mut budget = surplus(&lab("a", 20.0, now), now, 0.0);
+        budget.pct = 1.0;
+        let silent = Metered {
+            usage: None,
+            turns: Default::default(),
+        };
+        let b = Budgeted::new(&silent, budget.clone(), || Probe::waits(false));
+        let input = "y".repeat(100_000);
+        assert_eq!(turns_until_stopped(&b, &input), 1);
+        assert!(b.stopped() && !b.yielded());
+        assert!(b.spent().0 > 0.0 && b.spent().0 < 1.0, "{:?}", b.spent());
+        assert_eq!(b.turn("s", &[], &[]), Err(BUDGET_STOP.to_string()), "it stays stopped");
+
+        // The window's reading rose by the whole share between two turns: the reading counts and stops it.
+        let reading = std::sync::Mutex::new(Some(20.0));
+        let b = Budgeted::new(&silent, budget.clone(), || Probe {
+            production_waits: false,
+            window_pct: *reading.lock().unwrap(),
+        });
+        assert!(b.turn("s", &[], &[]).is_ok());
+        *reading.lock().unwrap() = Some(21.5);
+        assert_eq!(b.turn("s", &[], &[]), Err(BUDGET_STOP.to_string()));
+        assert!(b.spent().0 >= 1.5);
+
+        // A metered account with the owner's $5: reported costs of $1 a turn stop it before a turn would cross $5.
+        let api = json!({"id": "api", "provider": "fake", "cost_basis": "metered"});
+        let paid = Metered {
+            usage: Some(Usage {
+                input_tokens: 10,
+                output_tokens: 10,
+                cost_usd: Some(1.0),
+            }),
+            turns: Default::default(),
+        };
+        let b = Budgeted::new(&paid, surplus(&api, now, 5.0), || Probe::waits(false));
+        assert_eq!(turns_until_stopped(&b, "short"), 4);
+        assert!((b.spent().1 - 4.0).abs() < 1e-9, "{:?}", b.spent());
+        // Without a reported cost the turns are priced by their size.
+        let unpriced = Metered {
+            usage: Some(Usage {
+                input_tokens: 100_000,
+                output_tokens: 0,
+                cost_usd: None,
+            }),
+            turns: Default::default(),
+        };
+        let b = Budgeted::new(&unpriced, surplus(&api, now, 5.0), || Probe::waits(false));
+        assert_eq!(
+            turns_until_stopped(&b, "short"),
+            3,
+            "$1.50 a turn: a fourth would cross $5"
+        );
+        assert!(b.spent().1 <= 5.0);
+        // At an allowance of zero a metered account is never picked and never used.
+        let none = Budgeted::new(&paid, surplus(&api, now, 0.0), || Probe::waits(false));
+        assert_eq!(none.turn("s", &[], &[]), Err(BUDGET_STOP.to_string()));
+        assert!(pick([&api], &[], "fake", now, 0.0).unwrap_err().contains("no surplus"));
+        assert_eq!(pick([&api], &[], "fake", now, 5.0).unwrap().metered_usd, 5.0);
+    }
+
+    #[test]
+    fn a_later_session_in_the_same_window_gets_only_what_earlier_ones_left_until_the_readings_show_it() {
+        let now = 1_800_000_000;
+        let budget = surplus(&lab("a", 20.0, now), now, 0.0);
+        assert!(budget.pct > 10.0, "{budget:?}");
+        let spent = WindowSpend::add(None, &budget, 8.0);
+        let next = budget.clone().less_unreflected(Some(&spent));
+        assert!((budget.pct - next.pct - 8.0).abs() < 1e-9, "{next:?}");
+        // The reading has risen by 5 of the 8 since: only 3 are still unreflected.
+        let mut later = budget.clone();
+        later.window_pct = Some(25.0);
+        let next = later.clone().less_unreflected(Some(&spent));
+        assert!((later.pct - next.pct - 3.0).abs() < 1e-9, "{next:?}");
+        // A new window starts over.
+        let mut fresh = budget.clone();
+        fresh.reset_at = Some(now + 5 * 3600);
+        assert_eq!(fresh.clone().less_unreflected(Some(&spent)).pct, fresh.pct);
+        assert_eq!(WindowSpend::add(Some(spent), &fresh, 1.0).estimated_pct, 1.0);
     }
 }

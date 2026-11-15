@@ -6,6 +6,12 @@
 //! never the same one counted twice), and only a session that ran to the end is cached: an infrastructure failure is
 //! tried again next time. The cache lives in the eval directory as one JSON file per entry, named by the key's
 //! digest, written atomically. [`CachedSessions`] puts the replay runner's sessions through it.
+//!
+//! The model version in the key is the one the provider resolves the configured model to for the run
+//! (`crate::replay::runner::ReplayDeps::model_version`), never the configured name alone: an alias such as `latest`
+//! moves to a new version without changing its name. When the provider reports none, the key holds the alias with
+//! the UTC day the session runs on (`<alias>@<YYYY-MM-DD>`), so an alias upgrade can hit an old entry for a day at
+//! most. A session that reports running on another version than the key's is not cached.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -111,10 +117,31 @@ impl EvalCache {
     }
 }
 
-/// The key of a replay session: the provider and account class the caller runs on, the session's model, the brief
-/// as the prompt, and as the context tree the base commit with the memory cut-off (both decide what the session
-/// sees); the replicate is read from the session's label.
-pub fn session_key(spec: &SessionSpec, provider: &str, account_class: &str) -> CacheKey {
+/// The model version a key holds: `resolved`, the version the provider reports for the run, or else the configured
+/// alias with the UTC day of `now_us`.
+pub fn model_version_key(alias: &str, resolved: Option<&str>, now_us: i64) -> String {
+    match resolved.filter(|v| !v.is_empty()) {
+        Some(v) => v.to_string(),
+        None => {
+            let day = kordlet_types::rfc3339(kordlet_types::TsUs(now_us.div_euclid(DAY_US) * DAY_US));
+            format!("{alias}@{}", day.get(..10).unwrap_or(&day))
+        }
+    }
+}
+
+const DAY_US: i64 = 86_400_000_000;
+
+/// The key of a replay session: the provider and account class the caller runs on, the model version
+/// ([`model_version_key`]: the resolved version the provider reports for the run, else the alias and the day), the
+/// brief as the prompt, and as the context tree the base commit with the memory cut-off (both decide what the
+/// session sees); the replicate is read from the session's label.
+pub fn session_key(
+    spec: &SessionSpec,
+    provider: &str,
+    account_class: &str,
+    resolved: Option<&str>,
+    now_us: i64,
+) -> CacheKey {
     let sha = |s: &str| kordlet_types::hash::sha256_hex(s.as_bytes());
     let replicate = spec
         .label
@@ -125,7 +152,7 @@ pub fn session_key(spec: &SessionSpec, provider: &str, account_class: &str) -> C
     CacheKey {
         provider: provider.to_string(),
         account_class: account_class.to_string(),
-        model_version: spec.model.clone(),
+        model_version: model_version_key(&spec.model, resolved, now_us),
         prompt_sha256: sha(&spec.brief),
         context_tree_sha256: sha(&format!("{}\n{}", spec.base_commit, spec.memory_as_of_us)),
         kit_hash: spec.kit_hash.clone(),
@@ -144,6 +171,10 @@ pub struct CachedSessions<'a> {
     pub account_class: String,
     /// Dollars the sessions that ran spent.
     pub spent_usd: f64,
+    /// When the run is (unix microseconds): the day of a key whose model version the provider does not report.
+    pub now_us: i64,
+    /// Per configured model, the version the provider resolved it to for this run (asked once per run).
+    resolved: BTreeMap<String, Option<String>>,
 }
 
 impl<'a> CachedSessions<'a> {
@@ -153,28 +184,59 @@ impl<'a> CachedSessions<'a> {
         provider: &str,
         account_class: &str,
     ) -> CachedSessions<'a> {
+        let now_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
         CachedSessions {
             inner,
             cache,
             provider: provider.to_string(),
             account_class: account_class.to_string(),
             spent_usd: 0.0,
+            now_us,
+            resolved: BTreeMap::new(),
         }
+    }
+
+    /// The sessions as of `now_us` instead of the clock.
+    pub fn at(mut self, now_us: i64) -> CachedSessions<'a> {
+        self.now_us = now_us;
+        self
     }
 }
 
 impl ReplayDeps for CachedSessions<'_> {
     fn run_session(&mut self, spec: &SessionSpec) -> Result<SessionOutcome, String> {
-        let key = session_key(spec, &self.provider, &self.account_class);
+        let resolved = match self.resolved.get(&spec.model) {
+            Some(v) => v.clone(),
+            None => {
+                let v = self.inner.model_version(&spec.model).filter(|v| !v.is_empty());
+                self.resolved.insert(spec.model.clone(), v.clone());
+                v
+            }
+        };
+        let key = session_key(
+            spec,
+            &self.provider,
+            &self.account_class,
+            resolved.as_deref(),
+            self.now_us,
+        );
         let inner = &mut *self.inner;
         // A session that ran is answered as it ran (its own label, so the runner's ledger checks it); one that failed
-        // or broke a rule is not a sample to repeat, so it is passed through and not cached.
+        // or broke a rule is not a sample to repeat, so it is passed through and not cached, and neither is one that
+        // ran on another version than the key names.
         let mut ran: Option<SessionOutcome> = None;
         let answer = self.cache.get_or_run(&key, || {
             let outcome = inner.run_session(spec).map_err(|e| (e, 0.0))?;
             let cost = outcome.cost_usd;
-            let keep = outcome.failed.is_none() && outcome.violations.is_empty();
-            let output = serde_json::json!({"patch": outcome.patch, "wall_s": outcome.wall_s});
+            let same_model = match (&resolved, &outcome.model_version) {
+                (Some(want), Some(got)) => want == got,
+                _ => true,
+            };
+            let keep = outcome.failed.is_none() && outcome.violations.is_empty() && same_model;
+            let output = serde_json::json!({"patch": outcome.patch, "wall_s": outcome.wall_s,
+                "model_version": outcome.model_version.clone().or_else(|| resolved.clone())});
             ran = Some(outcome);
             if keep {
                 Ok(Cached { output, cost_usd: cost })
@@ -201,6 +263,7 @@ impl ReplayDeps for CachedSessions<'_> {
                     wall_s: output.get("wall_s").and_then(Value::as_f64).unwrap_or(0.0),
                     violations: Vec::new(),
                     failed: None,
+                    model_version: output.get("model_version").and_then(Value::as_str).map(str::to_string),
                 })
             }
             (Err((why, _)), None) => Err(why),
@@ -209,6 +272,10 @@ impl ReplayDeps for CachedSessions<'_> {
 
     fn verify(&mut self, case: &ReplayCase, input: &VerifyInput) -> Result<BTreeMap<String, CheckOutcome>, String> {
         self.inner.verify(case, input)
+    }
+
+    fn model_version(&mut self, model: &str) -> Option<String> {
+        self.inner.model_version(model)
     }
 }
 
@@ -307,11 +374,76 @@ mod tests {
                     Vec::new()
                 },
                 failed: (spec.brief == "fail").then(|| "provider error".to_string()),
+                model_version: None,
             })
         }
         fn verify(&mut self, _: &ReplayCase, _: &VerifyInput) -> Result<BTreeMap<String, CheckOutcome>, String> {
             Ok([("c".to_string(), CheckOutcome::Pass)].into())
         }
+    }
+
+    /// A provider that resolves the alias to `resolves` for the run and reports running on `runs_on`.
+    struct Aliased {
+        resolves: Option<String>,
+        runs_on: Option<String>,
+        ran: usize,
+    }
+
+    impl ReplayDeps for Aliased {
+        fn run_session(&mut self, spec: &SessionSpec) -> Result<SessionOutcome, String> {
+            self.ran += 1;
+            Ok(SessionOutcome {
+                label: spec.label.clone(),
+                patch: "diff".into(),
+                cost_usd: 0.25,
+                wall_s: 30.0,
+                model_version: self.runs_on.clone(),
+                ..SessionOutcome::default()
+            })
+        }
+        fn verify(&mut self, _: &ReplayCase, _: &VerifyInput) -> Result<BTreeMap<String, CheckOutcome>, String> {
+            Ok(BTreeMap::new())
+        }
+        fn model_version(&mut self, model: &str) -> Option<String> {
+            assert_eq!(model, "m-1");
+            self.resolves.clone()
+        }
+    }
+
+    #[test]
+    fn the_cache_keys_on_the_resolved_model_version_and_an_alias_alone_only_for_its_day() {
+        const NOW: i64 = 1_800_000_000_000_000;
+        const DAY: i64 = 86_400_000_000;
+        let mut cache = EvalCache::in_memory();
+        let run = |cache: &mut EvalCache, resolves: Option<&str>, runs_on: Option<&str>, now: i64| {
+            let mut inner = Aliased {
+                resolves: resolves.map(str::to_string),
+                runs_on: runs_on.map(str::to_string),
+                ran: 0,
+            };
+            let mut sessions = CachedSessions::new(&mut inner, cache, "fake", "subscription").at(now);
+            let out = sessions.run_session(&spec("add a total", 0)).unwrap();
+            drop(sessions);
+            (inner.ran, out.model_version)
+        };
+        // The alias resolves to an October version: it runs once and is answered from the cache after, with the
+        // version on the record.
+        let oct = Some("m-1-2026-10-01");
+        assert_eq!(run(&mut cache, oct, oct, NOW), (1, oct.map(str::to_string)));
+        assert_eq!(run(&mut cache, oct, oct, NOW + 9 * DAY), (0, oct.map(str::to_string)));
+        // The alias moved to a November version: the old entry is never hit.
+        let nov = Some("m-1-2026-11-01");
+        assert_eq!(run(&mut cache, nov, nov, NOW), (1, nov.map(str::to_string)));
+        // A session that ran on another version than the run resolved is not cached.
+        assert_eq!(run(&mut cache, Some("m-1-x"), nov, NOW).0, 1);
+        assert_eq!(run(&mut cache, Some("m-1-x"), nov, NOW).0, 1, "not cached");
+        // A provider that reports no version: the alias and the day; the next day runs again.
+        assert_eq!(run(&mut cache, None, None, NOW).0, 1);
+        assert_eq!(run(&mut cache, None, None, NOW + 60_000_000).0, 0, "the same day");
+        assert_eq!(run(&mut cache, None, None, NOW + DAY).0, 1, "the next day");
+        assert_eq!(model_version_key("latest", None, NOW), "latest@2027-01-15");
+        assert_eq!(model_version_key("latest", Some("m-9"), NOW), "m-9");
+        assert_eq!(model_version_key("latest", Some(""), NOW), "latest@2027-01-15");
     }
 
     fn spec(brief: &str, replicate: u32) -> SessionSpec {
@@ -350,6 +482,6 @@ mod tests {
         drop(sessions);
         assert_eq!(inner.ran, 5);
         assert_eq!((cache.hits, cache.misses), (1, 5));
-        assert_eq!(session_key(&spec("x", 3), "fake", "subscription").replicate, 3);
+        assert_eq!(session_key(&spec("x", 3), "fake", "subscription", None, 0).replicate, 3);
     }
 }

@@ -121,6 +121,8 @@ pub struct SessionOutcome {
     pub wall_s: f64,
     pub violations: Vec<String>,
     pub failed: Option<String>,
+    /// The model version the provider reported the session ran on (an alias resolved), when it reported one.
+    pub model_version: Option<String>,
 }
 
 /// One oracle check, keyed by an opaque id.
@@ -146,6 +148,13 @@ pub trait ReplayDeps {
     fn run_session(&mut self, spec: &SessionSpec) -> Result<SessionOutcome, String>;
     /// Runs the oracle on the patch; called only after the session has ended and its workspace is destroyed.
     fn verify(&mut self, case: &ReplayCase, input: &VerifyInput) -> Result<BTreeMap<String, CheckOutcome>, String>;
+    /// The model version the provider resolves the configured `model` to for this run, when it reports one (an
+    /// alias such as `latest` names different versions over time). The eval cache keys on it
+    /// (`crate::cache::session_key`).
+    fn model_version(&mut self, model: &str) -> Option<String> {
+        let _ = model;
+        None
+    }
 }
 
 /// Planned labels, each to be produced exactly once.
@@ -375,6 +384,7 @@ pub fn replay(
             record.cost_usd = outcome.cost_usd;
             record.wall_s = outcome.wall_s;
             record.violations = outcome.violations.clone();
+            record.model_version = outcome.model_version.clone().unwrap_or_default();
         }
         // The candidate's sandbox is destroyed before any oracle material exists.
         let destroyed = destroy(&workspace);
@@ -561,6 +571,7 @@ mod tests {
                 wall_s: 30.0,
                 violations: vec![],
                 failed: None,
+                model_version: None,
             })
         }
         fn verify(&mut self, _: &ReplayCase, input: &VerifyInput) -> Result<BTreeMap<String, CheckOutcome>, String> {

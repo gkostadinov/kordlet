@@ -594,6 +594,7 @@ mod tests {
                     vec![]
                 },
                 judge: "oracle-v1".into(),
+                model_version: String::new(),
             })
             .collect()
     }
@@ -719,6 +720,7 @@ mod tests {
                     wall_s: 600.0,
                     violations: vec![],
                     judge: "j".into(),
+                    model_version: String::new(),
                 })
                 .collect()
         };

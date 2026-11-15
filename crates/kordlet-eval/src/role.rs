@@ -432,44 +432,63 @@ impl Folded {
     }
 }
 
-/// Whether a production step waits for `account` now: the step documents folded so far with the step changes in the
-/// journal rows after `cursor` (read through the redacted view, and not folded: the next pass folds them) applied.
-/// A journal that cannot be read cannot show the account free, so the answer is then yes.
+/// What the journal says about `account` now, for an eval session under `budget`: whether a production step waits
+/// for it (the step documents folded so far with the step changes in the journal rows after `cursor`, read through
+/// the redacted view and not folded: the next pass folds them) and the newest utilization reading of the budget's
+/// window (none once the window has reset). A journal that cannot be read cannot show the account free, so a
+/// production step then waits.
 fn production_probe<'a>(
     source: &'a mut dyn JournalSource,
     cursor: i64,
     account: &Value,
+    budget: &crate::budget::Budget,
     steps: &BTreeMap<String, Map<String, Value>>,
-) -> impl FnMut() -> bool + Send + 'a {
+) -> impl FnMut() -> crate::budget::Probe + Send + 'a {
     let account = account.clone();
+    let id = budget.account.clone();
+    let window = budget.window.clone();
+    let reset_at = budget.reset_at;
     let steps = steps.clone();
     move || {
         let Ok(rows) = source.after(cursor, BATCH) else {
-            return true;
+            return crate::budget::Probe::waits(true);
         };
         let mut docs = steps.clone();
+        let mut acct = account.as_object().cloned().unwrap_or_default();
+        let apply = |doc: &mut Map<String, Value>, p: &Value| {
+            for (k, v) in p.get("set").and_then(Value::as_object).into_iter().flatten() {
+                doc.insert(k.clone(), v.clone());
+            }
+            for k in p.get("unset").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(k) = k.as_str() {
+                    doc.remove(k);
+                }
+            }
+        };
         for row in rows {
             for view in crate::views::events(&[(row.seq, row.kind, row.stream, row.payload)]) {
-                if view.kind.strip_suffix(kordlet_types::events::fields::SUFFIX) != Some("step") {
-                    continue;
-                }
+                let family = view.kind.strip_suffix(kordlet_types::events::fields::SUFFIX);
                 let p = &view.payload;
-                let Some(id) = p.get("id").and_then(Value::as_str) else {
+                let Some(doc_id) = p.get("id").and_then(Value::as_str) else {
                     continue;
                 };
-                let doc = docs.entry(id.to_string()).or_default();
-                for (k, v) in p.get("set").and_then(Value::as_object).into_iter().flatten() {
-                    doc.insert(k.clone(), v.clone());
-                }
-                for k in p.get("unset").and_then(Value::as_array).into_iter().flatten() {
-                    if let Some(k) = k.as_str() {
-                        doc.remove(k);
-                    }
+                match family {
+                    Some("step") => apply(docs.entry(doc_id.to_string()).or_default(), p),
+                    Some("account") if doc_id == id => apply(&mut acct, p),
+                    _ => {}
                 }
             }
         }
-        docs.into_values()
-            .any(|d| crate::budget::production_waits(&account, &Value::Object(d)))
+        let window_pct = window.as_deref().and_then(|name| {
+            let w = kordlet_domain::sched::quota::Window::of(&Value::Object(acct), name);
+            w.utilization_pct.filter(|_| w.reset_at == reset_at)
+        });
+        crate::budget::Probe {
+            production_waits: docs
+                .into_values()
+                .any(|d| crate::budget::production_waits(&account, &Value::Object(d))),
+            window_pct,
+        }
     }
 }
 
@@ -512,6 +531,8 @@ pub struct Observer {
     improver: Option<Arc<dyn crate::improver::ImproverModel>>,
     /// Dollars an improver session may spend on a metered account; zero unless the owner raised it.
     metered_eval_usd: f64,
+    /// Per account, what improver sessions spent in its current window (`crate::budget::WindowSpend`).
+    eval_spent: std::sync::Mutex<BTreeMap<String, crate::budget::WindowSpend>>,
 }
 
 /// Oracle runs of one card that may fail before the role stops retrying it (it stays pending, unscored, and held:
@@ -549,6 +570,7 @@ impl Observer {
             observed_all_us: None,
             improver: None,
             metered_eval_usd: 0.0,
+            eval_spent: Default::default(),
         }
     }
 
@@ -559,7 +581,8 @@ impl Observer {
     }
 
     /// The account an improver session on `provider` may spend now (`crate::budget::pick`), from the account and
-    /// step documents folded so far.
+    /// step documents folded so far, less what earlier sessions spent in the same window that its reading does not
+    /// show yet (`crate::budget::Budget::less_unreflected`).
     fn eval_budget(&self, provider: &str, now_us: i64) -> Result<(crate::budget::Budget, Value), String> {
         let accounts: Vec<Value> = self.folded.accounts.values().cloned().map(Value::Object).collect();
         let steps: Vec<Value> = self.folded.steps.values().cloned().map(Value::Object).collect();
@@ -571,6 +594,20 @@ impl Observer {
             now_us.div_euclid(1_000_000),
             self.metered_eval_usd,
         )?;
+        let budget = {
+            let spent = self
+                .eval_spent
+                .lock()
+                .map_err(|_| "the eval spend ledger is unreadable".to_string())?;
+            let earlier = spent.get(&budget.account).cloned();
+            budget.less_unreflected(earlier.as_ref())
+        };
+        if !budget.metered() && budget.pct <= 0.0 {
+            return Err(format!(
+                "earlier eval sessions spent the surplus of {} in this window",
+                budget.account
+            ));
+        }
         let account = accounts
             .into_iter()
             .find(|a| a.get("id").and_then(Value::as_str) == Some(budget.account.as_str()))
@@ -609,9 +646,11 @@ impl Observer {
     ///
     /// A session spends surplus only (`crate::budget`): it starts on the account of the model's provider with the
     /// most surplus that no production step waits for, and yields that account the moment one does, read from the
-    /// journal rows that arrive between its turns. Without such an account the step waits (`last` says why) and is
-    /// tried again when the scope is next observed; a yielded session is counted (`yielded`) and tried again the
-    /// same way.
+    /// journal rows that arrive between its turns. It runs under that account's budget (`crate::budget::Budgeted`):
+    /// it ends once its spend reaches the surplus share, or on a metered account the owner's `metered_eval_usd`, and
+    /// is counted (`budget_stops`) and tried again after the interval; `budget` holds the last session's budget and
+    /// spend. Without such an account the step waits (`last` says why) and is tried again when the scope is next
+    /// observed; a yielded session is counted (`yielded`) and tried again the same way.
     fn improve_scope(&self, scope: &str, now_us: i64, source: &mut dyn JournalSource) -> Result<bool, String> {
         use crate::improver::{IMPROVE_EVERY_US, Run, improve, seed_for};
         let mode = self.learning_mode(scope);
@@ -653,10 +692,33 @@ impl Observer {
                 };
                 let budgeted = crate::budget::Budgeted::new(
                     model,
-                    production_probe(source, self.cursor, &account, &self.folded.steps),
+                    budget.clone(),
+                    production_probe(source, self.cursor, &account, &budget, &self.folded.steps),
                 );
                 let run = improve(&self.store, scope, mode, self.custody, Some(&budgeted), seed, now_us);
+                let (spent_pct, spent_usd) = budgeted.spent();
+                if let Ok(mut ledger) = self.eval_spent.lock() {
+                    let earlier = ledger.remove(&budget.account);
+                    ledger.insert(
+                        budget.account.clone(),
+                        crate::budget::WindowSpend::add(earlier, &budget, spent_pct),
+                    );
+                }
                 fact.insert("account".into(), budget.account.clone().into());
+                fact.insert(
+                    "budget".into(),
+                    serde_json::json!({"pct": budget.pct, "usd": budget.metered_usd,
+                        "spent_pct": spent_pct, "spent_usd": spent_usd}),
+                );
+                if budgeted.stopped() {
+                    // The session ran out of budget: not tried again before the interval.
+                    bump(&mut fact, "budget_stops");
+                    fact.insert("at_us".into(), now_us.into());
+                    fact.insert("mode".into(), mode.as_str().into());
+                    fact.insert("last".into(), crate::budget::BUDGET_STOP.into());
+                    keep(fact)?;
+                    return Ok(false);
+                }
                 if budgeted.yielded() {
                     bump(&mut fact, "yielded");
                     fact.insert("mode".into(), mode.as_str().into());
@@ -1071,6 +1133,9 @@ impl Observer {
             .into_iter()
             .map(|w| (w.key, w.count as u64, w.cost, w.source_card));
         for (key, count, cost, source_card) in rows.into_iter().chain(live) {
+            // A total mined before keys were held to the code-like pattern is ranked as unclassified, a code defect.
+            let source_card = source_card || !crate::mine::is_code_like(&key);
+            let key = crate::mine::code_or_unclassified(&key);
             let e = by.entry(key.clone()).or_insert(WeaknessRow {
                 key,
                 count: 0,
@@ -1480,6 +1545,111 @@ mod tests {
                 truncated: false,
             })
         }
+    }
+
+    /// A model that reads the weaknesses every turn and reports ten million input tokens for it.
+    struct Hungry {
+        turns: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::improver::ImproverModel for Hungry {
+        fn id(&self) -> String {
+            "fake/hungry".into()
+        }
+        fn turn(
+            &self,
+            _: &str,
+            _: &[kordlet_exec::apiloop::engine::Message],
+            _: &[(&'static str, Value)],
+        ) -> Result<kordlet_exec::apiloop::engine::ModelTurn, String> {
+            let n = self.turns.fetch_add(1, Ordering::SeqCst);
+            Ok(kordlet_exec::apiloop::engine::ModelTurn {
+                text: String::new(),
+                tool_calls: vec![kordlet_exec::apiloop::engine::ToolCall {
+                    id: format!("c{n}"),
+                    name: "trace_list".into(),
+                    input: serde_json::json!({"path": "/weaknesses"}),
+                }],
+                truncated: false,
+            })
+        }
+        fn last_usage(&self) -> Option<crate::improver::Usage> {
+            Some(crate::improver::Usage {
+                input_tokens: 10_000_000,
+                output_tokens: 0,
+                cost_usd: None,
+            })
+        }
+    }
+
+    #[test]
+    fn an_improver_session_stops_at_its_surplus_share_and_a_second_scope_finds_it_spent() {
+        let now = 1_800_000_000_000_000;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::Isolated, IsolationLevel::OsUser).unwrap();
+        let mode = |seq: i64, scope: &str| JournalRow {
+            seq,
+            ts_us: seq,
+            kind: "eval.mode_set".into(),
+            stream: format!("eval:mode:{scope}"),
+            cause: None,
+            payload: serde_json::json!({"scope": scope, "mode": "shadow", "previous": "observe",
+                "custody": "isolated", "by": "owner", "at_us": seq}),
+        };
+        let failed = |seq: i64, run: &str, project: &str| {
+            vec![
+                fields(
+                    seq,
+                    "run",
+                    run,
+                    serde_json::json!({"project": project, "idea": "x", "status": "failed",
+                        "updated_at": 1_700_000_000}),
+                    None,
+                ),
+                fields(
+                    seq + 1,
+                    "step",
+                    &format!("{run}-s"),
+                    serde_json::json!({"run_id": run, "stage": "implement", "status": "failed",
+                        "result": {"ok": false, "error": "tests_failed"}}),
+                    None,
+                ),
+            ]
+        };
+        let mut rows = vec![
+            fields(1, "account", "lab", lab_account(now), None),
+            mode(2, "project:a"),
+            mode(3, "project:b"),
+        ];
+        rows.extend(failed(4, "r1", "a"));
+        rows.extend(failed(6, "r2", "b"));
+        let model = Arc::new(Hungry {
+            turns: Default::default(),
+        });
+        let mut o = Observer::new(store, Custody::Isolated).with_improver_model(model.clone());
+        o.pass(&mut Rows(rows), now).unwrap();
+        // One turn ran; it used far more than the share, so the session stopped before the next one.
+        assert_eq!(model.turns.load(Ordering::SeqCst), 1);
+        let fact = |scope: &str| -> Value {
+            serde_json::from_str(&o.store().meta(&format!("loop:improver:{scope}")).unwrap()).unwrap()
+        };
+        let a = fact("project:a");
+        assert_eq!(a["last"], crate::budget::BUDGET_STOP, "{a}");
+        assert_eq!(a["budget_stops"].as_u64(), Some(1));
+        assert!(a["at_us"].as_i64().is_some(), "not tried again before the interval");
+        let budget = a["budget"]["pct"].as_f64().unwrap();
+        assert!(budget > 0.0 && budget <= 30.0, "{a}");
+        assert!(a["budget"]["spent_pct"].as_f64().unwrap() >= budget, "{a}");
+        // The second scope's session would spend the same window, which the readings do not show spent yet: it waits.
+        let b = fact("project:b");
+        assert!(
+            b["last"]
+                .as_str()
+                .unwrap()
+                .contains("earlier eval sessions spent the surplus of lab"),
+            "{b}"
+        );
+        assert_eq!(o.store().proposal_count().unwrap(), 0);
     }
 
     #[test]

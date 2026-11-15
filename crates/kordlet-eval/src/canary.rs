@@ -38,7 +38,7 @@
 //! back on a trip or on leaving `auto`, runs the sealed audit when due and journals what it decided through a
 //! [`KitJournal`]; [`Rollout::catch_up`] repeats a command the journal missed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kordlet_domain::command::kit::{self as journal, Canary as Journaled, CanaryPhase, Cmd};
 use kordlet_types::events::eval::EvalEvent;
@@ -166,6 +166,10 @@ pub struct Rollout {
     monitors: Monitors,
     /// Cards that started while the rollout was open, with the kit they got (`None`: the less specific layers).
     started: BTreeMap<String, Option<String>>,
+    /// Cards whose finish this rollout observed: each card is counted at most once, also when a later pass hands it
+    /// over again.
+    #[serde(default)]
+    finished: BTreeSet<String>,
 }
 
 impl Rollout {
@@ -219,6 +223,7 @@ impl Rollout {
             tripped: None,
             monitors: Monitors::new(Baseline::from_outcomes(history)),
             started: BTreeMap::new(),
+            finished: BTreeSet::new(),
         };
         Ok((cmd, rollout))
     }
@@ -267,7 +272,7 @@ impl Rollout {
             Phase::RolledBack if self.is_champion(pointer) => self.baseline_kit.clone(),
             Phase::RolledBack | Phase::Settled | Phase::Superseded => pointer.champion.clone(),
         };
-        if self.open() {
+        if self.open() && !self.finished.contains(card_id) {
             self.started.insert(card_id.to_string(), kit.clone());
         }
         kit
@@ -289,9 +294,10 @@ impl Rollout {
     }
 
     /// Records that card `card_id` started on `kit`, the controller's choice read back from the journal
-    /// (`kordlet_domain::command::kit::kit_for_card`); a card already recorded keeps its first record.
+    /// (`kordlet_domain::command::kit::kit_for_card`); a card already recorded keeps its first record, and a card
+    /// whose finish was already observed is not recorded again.
     pub fn record_start(&mut self, card_id: &str, kit: Option<String>) {
-        if self.open() {
+        if self.open() && !self.finished.contains(card_id) {
             self.started.entry(card_id.to_string()).or_insert(kit);
         }
     }
@@ -320,7 +326,8 @@ impl Rollout {
     }
 
     /// A card finished with `outcome`. Only a card that ran on the candidate, while the candidate is the live
-    /// champion of `pointer`, feeds the monitors.
+    /// champion of `pointer`, feeds the monitors, and each card at most once: a card whose finish was observed
+    /// already is not counted again.
     pub fn observe(&mut self, card_id: &str, outcome: &CardOutcome, pointer: &Pointer, mode: Mode, now: TsUs) -> Step {
         if self.supersede_if_moved(pointer) {
             return Step::Superseded;
@@ -328,9 +335,13 @@ impl Rollout {
         if !mode.serves() {
             return Step::Inert;
         }
+        if self.finished.contains(card_id) {
+            return Step::Nothing;
+        }
         let Some(kit) = self.started.remove(card_id) else {
             return Step::Nothing;
         };
+        self.finished.insert(card_id.to_string());
         if !self.open() || kit.as_deref() != Some(self.candidate.as_str()) {
             return Step::Nothing;
         }
@@ -1412,6 +1423,52 @@ mod tests {
                 outcome,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_finished_card_handed_over_again_is_counted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = eval_store(dir.path());
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let mut live = live_with(&a);
+        let (decision, hist) = (pass(), history(11));
+        let gated = Gated {
+            candidate: &b,
+            decision: &decision,
+            history: &hist,
+        };
+        live.now = 2 * DAY;
+        drive(&store, &mut live, S, Mode::Auto, Some(gated), &[], &[], TsUs(2 * DAY)).unwrap();
+        let t0 = 2 * DAY + 1;
+        let mut done = finished(&ids("in", true, 3), t0, good());
+        done.extend(finished(&ids("out", false, 2), t0, good()));
+        // The same finished cards reach three passes (a re-read journal, a restart from the resume point): each
+        // candidate card is counted once, and none is held as in flight again.
+        for pass in 0..3 {
+            live.now = 3 * DAY + pass;
+            drive(&store, &mut live, S, Mode::Auto, None, &done, &[], TsUs(3 * DAY + pass)).unwrap();
+            let kept = Rollout::load(&store, S).unwrap();
+            assert_eq!(kept.canary_cards, 3, "pass {pass}");
+            assert_eq!(kept.in_flight(), 0, "pass {pass}");
+        }
+        let mut kept = Rollout::load(&store, S).unwrap();
+        assert_eq!(
+            kept.observe(
+                &done[0].card_id,
+                &good(),
+                &live.kits.pointer(S),
+                Mode::Auto,
+                TsUs(4 * DAY)
+            ),
+            Step::Nothing
+        );
+        kept.record_start(&done[0].card_id, Some(b.clone()));
+        assert_eq!(kept.in_flight(), 0);
+        // A rollout kept by an earlier release, without the counted cards, still loads.
+        let mut old = serde_json::to_value(&kept).unwrap();
+        old.as_object_mut().unwrap().remove("finished");
+        let old: Rollout = serde_json::from_value(old).unwrap();
+        assert_eq!(old.canary_cards, 3);
     }
 
     #[test]

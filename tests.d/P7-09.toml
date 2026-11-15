@@ -2,7 +2,7 @@
 package = "P7-09"
 
 [added]
-kordlet-eval = 7
+kordlet-eval = 11
 kordlet-api = 3
 kordlet-cli = 3
 kordlet-types = 1

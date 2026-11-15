@@ -41,6 +41,8 @@ pub struct RunRecord {
     pub violations: Vec<String>,
     /// The oracle's and the judge's identities: scores are never compared across them.
     pub judge: String,
+    /// The model version the provider reported the session ran on; empty when it reported none.
+    pub model_version: String,
 }
 
 /// A run's score.

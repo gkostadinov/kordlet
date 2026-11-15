@@ -16,7 +16,7 @@ use kordlet_domain::config::Config;
 use kordlet_domain::engine::{Actor, Command, Ctx, Rejection, Submission, decide};
 use kordlet_domain::prompts::{PromptKey, PromptVars, Prompts, Rendered};
 use kordlet_domain::view::{MemView, View};
-use kordlet_eval::budget::{Budgeted, pick};
+use kordlet_eval::budget::{Budgeted, Probe, pick};
 use kordlet_eval::cache::{CachedSessions, EvalCache};
 use kordlet_eval::canary::{EXPOSURE_LIMIT, Rollout, Step};
 use kordlet_eval::gate::{GateDecision, GateInput, gate};
@@ -157,6 +157,7 @@ impl ReplayDeps for Scripted<'_> {
             wall_s: 60.0,
             violations: vec![],
             failed: None,
+            model_version: None,
         })
     }
 
@@ -457,7 +458,7 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
         "surplus only, at most 30% of a window: {budget:?}"
     );
     let model = SeedImprover::new(&script);
-    let budgeted = Budgeted::new(&model, || false);
+    let budgeted = Budgeted::new(&model, budget.clone(), || Probe::waits(false));
     let run = improve(&eval, SCOPE, Mode::Shadow, Custody::Isolated, Some(&budgeted), 7, t0).unwrap();
     let Run::Ran {
         outcome,
@@ -473,6 +474,11 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
         outcome.rejections
     );
     assert!(!budgeted.yielded());
+    let (spent_pct, spent_usd) = budgeted.spent();
+    assert!(
+        !budgeted.stopped() && spent_pct > 0.0 && spent_pct < budget.pct && spent_usd == 0.0,
+        "the session's turns count against the window share: {spent_pct}"
+    );
     assert_eq!(eval.proposal_count().unwrap(), 1);
     let tree = layer_tree(&eval, &proposed);
     assert_eq!(
@@ -655,7 +661,19 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
         champion.hash,
         "back to the champion"
     );
-    assert_eq!(journal.events.len(), 2, "one journaled move each way");
+    // The promotion journals its pointer move and opens the canary (`kit.canary_set`) in one decision.
+    let pointer_moves = journal
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.event,
+                kordlet_types::Event::Kit(kordlet_types::events::kit::KitEvent::ChampionSet(_))
+            )
+        })
+        .count();
+    assert_eq!(pointer_moves, 2, "one journaled move each way");
+    assert_eq!(journal.events.len(), 3, "and the canary it opened");
 
     // 9. The report: one proposal, decided in 90 minutes, with the stored power curve and the cases it needs.
     let report = eval.report().unwrap();
