@@ -49,20 +49,44 @@ pub struct Delta {
     pub text: String,
 }
 
+/// The most bytes of delta text one worker may send in one second; what comes beyond it in that second is dropped
+/// (deltas are ephemeral, and the entries carry the whole text).
+pub const WORKER_BYTES_PER_SECOND: usize = 256 * 1024;
+
 /// The in-memory fan-out of ephemeral frames.
 #[derive(Debug)]
 pub struct DeltaHub {
     tx: broadcast::Sender<Delta>,
+    /// Each worker's bytes in its current one-second window.
+    rates: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, usize)>>,
 }
 
 impl Default for DeltaHub {
     fn default() -> DeltaHub {
         let (tx, _) = broadcast::channel(BACKLOG);
-        DeltaHub { tx }
+        DeltaHub {
+            tx,
+            rates: std::sync::Mutex::default(),
+        }
     }
 }
 
 impl DeltaHub {
+    /// Whether `worker` may send `bytes` more of delta text now ([`WORKER_BYTES_PER_SECOND`]); counts them when it may.
+    pub fn admit(&self, worker: &str, bytes: usize) -> bool {
+        let now = std::time::Instant::now();
+        let mut rates = self.rates.lock().unwrap_or_else(|p| p.into_inner());
+        let slot = rates.entry(worker.to_string()).or_insert((now, 0));
+        if now.duration_since(slot.0) >= Duration::from_secs(1) {
+            *slot = (now, 0);
+        }
+        if slot.1 + bytes > WORKER_BYTES_PER_SECOND {
+            return false;
+        }
+        slot.1 += bytes;
+        true
+    }
+
     /// Sends a delta to every subscriber; with none it is dropped.
     pub fn publish(&self, delta: Delta) -> usize {
         self.tx.send(delta).unwrap_or(0)
@@ -84,7 +108,11 @@ pub fn hub() -> Arc<DeltaHub> {
 /// Every text is redacted again as the live feed redacts what it shows (`kordlet_secrets::redact::redact`): the worker
 /// already redacted it with the session's secrets, a piece at a time and never a secret in halves.
 pub fn accept(worker: &str, body: &Value, runs: &dyn Fn(&str) -> bool) -> usize {
-    let hub = hub();
+    accept_into(&hub(), worker, body, runs)
+}
+
+/// [`accept`] into `hub`, within the worker's rate ([`DeltaHub::admit`]).
+pub fn accept_into(hub: &DeltaHub, worker: &str, body: &Value, runs: &dyn Fn(&str) -> bool) -> usize {
     let mut n = 0;
     for d in body
         .get("deltas")
@@ -96,6 +124,9 @@ pub fn accept(worker: &str, body: &Value, runs: &dyn Fn(&str) -> bool) -> usize 
         let s = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let text = s("text");
         if text.is_empty() || text.len() > 64 * 1024 || s("item_id").is_empty() || !runs(&s("step_id")) {
+            continue;
+        }
+        if !hub.admit(worker, text.len()) {
             continue;
         }
         let text = kordlet_secrets::redact::redact(&text).into_owned();
@@ -402,6 +433,8 @@ mod tests {
 
     #[test]
     fn a_deltas_body_is_bounded_and_empty_text_is_dropped() {
+        let hub = DeltaHub::default();
+        let accept = |worker: &str, body: &Value, runs: &dyn Fn(&str) -> bool| accept_into(&hub, worker, body, runs);
         let mine = |s: &str| s == "s";
         let n = accept(
             "w1",
@@ -412,7 +445,7 @@ mod tests {
         assert_eq!(n, 1, "only the worker's own running step");
         assert_eq!(accept("w1", &json!({}), &mine), 0);
         // What reaches a viewer is redacted again.
-        let mut rx = hub().subscribe();
+        let mut rx = hub.subscribe();
         let token = format!("ghp_{}", "a".repeat(36));
         let n = accept(
             "w1",
@@ -420,11 +453,20 @@ mod tests {
             &mine,
         );
         assert_eq!(n, 1);
-        let mut seen = rx.try_recv().unwrap();
-        while seen.worker != "w1" || seen.item_id != "i" || !seen.text.starts_with("push") {
-            seen = rx.try_recv().unwrap();
-        }
+        let seen = rx.try_recv().unwrap();
+        assert!(seen.text.starts_with("push"), "{}", seen.text);
         assert!(!seen.text.contains(&token), "{}", seen.text);
         assert!(seen.text.contains("[redacted]"), "{}", seen.text);
+        // A worker's deltas are bounded per second; another worker has its own bound.
+        let chunk = "x".repeat(60 * 1024);
+        let body = json!({"deltas": (0..8).map(|_| json!({"step_id": "s", "item_id": "i", "text": chunk})).collect::<Vec<_>>()});
+        let admitted = accept("w2", &body, &mine);
+        assert_eq!(
+            admitted,
+            WORKER_BYTES_PER_SECOND / chunk.len(),
+            "within the second's bound"
+        );
+        assert_eq!(accept("w2", &body, &mine), 0, "the second's bound is spent");
+        assert_eq!(accept("w3", &body, &mine), admitted, "per worker");
     }
 }

@@ -2286,6 +2286,7 @@ mod deltas_e2e_tests {
     use serde_json::json;
 
     const TOKEN: &str = "worker-1-token-of-the-deltas-test-0123456";
+    const LEASE: &str = "lease-token-of-the-deltas-test-0123";
 
     /// A controller serving the v2 routes on loopback with `flags`, with job-1 running on worker-1; its base URL, its
     /// handle and its journal.
@@ -2326,7 +2327,7 @@ mod deltas_e2e_tests {
         let lease = LeaseState {
             step: "job-1".into(),
             attempt: 1,
-            token_hash: vec![0; 32],
+            token_hash: kordlet_types::sha256(LEASE.as_bytes()).to_vec(),
             lease_until_us: u64::try_from(now + 600 * TsUs::SECOND).unwrap(),
             last_beat_us: u64::try_from(now).unwrap(),
         };
@@ -2406,7 +2407,7 @@ mod deltas_e2e_tests {
         let client = link(&rt, &base, &data.path().join("spool"));
         let mut viewer = kordlet_api::v2::stream::hub().subscribe();
         let head = || journal.readers().head().unwrap().map_or(0, |c| c.seq);
-        let feed = DeltaFeed::new("job-1");
+        let feed = DeltaFeed::new("job-1", 1, LEASE);
         let closing = AtomicBool::new(false);
         let code_host = format!("ghp_{}", "b".repeat(36));
         let seen = std::thread::scope(|scope| {
@@ -2437,6 +2438,7 @@ mod deltas_e2e_tests {
                 next(&format!("msg-e2e:{n}"));
             }
             closing.store(true, std::sync::atomic::Ordering::SeqCst);
+            feed.wake();
             (seen, latency, before)
         });
         let (delta, latency, before) = seen;
@@ -2444,12 +2446,24 @@ mod deltas_e2e_tests {
         assert_eq!(delta.step_id, "job-1");
         assert!(!delta.text.contains(&code_host), "{}", delta.text);
         assert!(delta.text.starts_with("pushed with [redacted]"), "{}", delta.text);
-        let rows = journal.readers().events_after(before, 1000).unwrap();
-        assert!(
-            rows.iter().all(|e| !e.payload.to_string().contains("msg-e2e")),
-            "no delta is journaled"
-        );
-        assert!(rows.is_empty(), "no row per delta: {}", rows.len());
+        // Rows the controller writes on its own (a timer, a beat) may come; none of them carries a delta.
+        let rows = journal.readers().events_after(before, 10_000).unwrap();
+        let delta_rows = rows
+            .iter()
+            .filter(|e| {
+                let text = e.payload.to_string();
+                text.contains("msg-e2e") || text.contains("more ") || e.kind.contains("delta")
+            })
+            .count();
+        assert_eq!(delta_rows, 0, "no row per delta");
+        // Another lease token, or a former attempt, is refused, and that feed stops.
+        for (attempt, lease) in [(1, "another-lease-token-of-the-test-0123"), (2, LEASE)] {
+            let feed = DeltaFeed::new("job-1", attempt, lease);
+            feed.push("msg-e2e:x", "refused ");
+            deliver_deltas(&feed, &client, &AtomicBool::new(true));
+            feed.push("msg-e2e:x", "again ");
+            assert_eq!(feed.take(true), None, "attempt {attempt}: the refusal closed the feed");
+        }
         rt.block_on(handle.shutdown());
 
         let off = tempfile::tempdir().unwrap();
@@ -2457,7 +2471,7 @@ mod deltas_e2e_tests {
         flags.set(kordlet_types::Flag::LinkV2, true);
         let (base, handle, _journal) = controller(&rt, off.path(), flags);
         let client = link(&rt, &base, &off.path().join("spool"));
-        let feed = DeltaFeed::new("job-1");
+        let feed = DeltaFeed::new("job-1", 1, LEASE);
         feed.push("msg-e2e:1", "never shown ");
         deliver_deltas(&feed, &client, &AtomicBool::new(false));
         feed.push("msg-e2e:1", "again ");

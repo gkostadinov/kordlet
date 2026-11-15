@@ -290,6 +290,11 @@ impl DeltaCoalescer {
         self.since_us.get_or_insert(now_us);
     }
 
+    /// Whether nothing waits to be sent.
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     /// The deltas body to post when the window passed, emptying the coalescer.
     pub fn take_due(&mut self, now_us: u64) -> Option<Value> {
         let since = self.since_us?;

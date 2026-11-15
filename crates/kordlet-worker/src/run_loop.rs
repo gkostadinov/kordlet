@@ -135,24 +135,39 @@ impl Emitter {
 }
 
 /// `TokenDeltas`: the token deltas of one running job, coalesced ([`crate::link::DeltaCoalescer`]) and posted to the
-/// controller over link v2 by [`deliver_deltas`]. A job gets one only when its claim asked for deltas
-/// (`kordlet_domain::claim::TOKEN_DELTAS_KEY`) and it runs over link v2; the texts are the drivers' redacted pieces,
-/// redacted again by the session ([`crate::execute::agent`]) before they get here.
+/// controller over link v2 by [`deliver_deltas`], each body naming the attempt and its lease token, which the
+/// controller checks as every lease route does. A job gets one only when its claim asked for deltas
+/// (`kordlet_domain::claim::TOKEN_DELTAS_KEY`), it runs over link v2, and its stage runs an agent session that streams
+/// ([`DELTA_STAGES`]); the texts are the drivers' redacted pieces, redacted again by the session
+/// ([`crate::execute::agent`]) before they get here.
 pub struct DeltaFeed {
     step_id: String,
+    attempt: u64,
+    lease_token: String,
     pending: Mutex<crate::link::DeltaCoalescer>,
+    /// Signalled when a delta arrives or the job's session ends: the delivery thread parks on it while idle.
+    ready: std::sync::Condvar,
     closed: AtomicBool,
 }
 
-/// How often [`deliver_deltas`] looks for deltas due: well inside the coalescing window, so a delta waits at most
-/// [`crate::link::COALESCE`] and this.
+/// The stages whose sessions stream token deltas; any other job (a command stage, a candidate replay, an evidence-only
+/// answer) gets no feed and no delivery thread.
+pub const DELTA_STAGES: [&str; 4] = ["plan", "brainstorm", "implement", "review"];
+
+/// How often [`deliver_deltas`] looks for deltas due while some are pending: well inside the coalescing window, so a
+/// delta waits at most [`crate::link::COALESCE`] and this.
 pub const DELTA_TICK: Duration = Duration::from_millis(10);
+/// The longest an idle delivery thread stays parked before it looks again.
+pub const DELTA_PARK: Duration = Duration::from_millis(500);
 
 impl DeltaFeed {
-    pub fn new(step_id: &str) -> DeltaFeed {
+    pub fn new(step_id: &str, attempt: u64, lease_token: &str) -> DeltaFeed {
         DeltaFeed {
             step_id: step_id.to_string(),
+            attempt,
+            lease_token: lease_token.to_string(),
             pending: Mutex::new(crate::link::DeltaCoalescer::default()),
+            ready: std::sync::Condvar::new(),
             closed: AtomicBool::new(false),
         }
     }
@@ -164,12 +179,29 @@ impl DeltaFeed {
         }
         let now = kordlet_proc::continuous_us();
         self.lock().push(&self.step_id, item_id, text, now);
+        self.ready.notify_all();
     }
 
-    /// The body to post now: what is due, or with `all` everything pending.
+    /// The body to post now, naming the attempt and its lease: what is due, or with `all` everything pending.
     pub fn take(&self, all: bool) -> Option<Value> {
         let now = if all { u64::MAX } else { kordlet_proc::continuous_us() };
-        self.lock().take_due(now)
+        let mut body = self.lock().take_due(now)?;
+        body["attempt"] = json!(self.attempt);
+        body["lease_token"] = json!(self.lease_token);
+        Some(body)
+    }
+
+    /// Parks the caller while nothing is pending, until a delta arrives, [`DeltaFeed::wake`] or `most` passed.
+    pub fn wait(&self, most: Duration) {
+        let guard = self.lock();
+        if guard.is_empty() {
+            let _ = self.ready.wait_timeout(guard, most);
+        }
+    }
+
+    /// Wakes a parked delivery thread (the job's session is over).
+    pub fn wake(&self) {
+        self.ready.notify_all();
     }
 
     /// Stops taking deltas: the controller refused them.
@@ -183,11 +215,14 @@ impl DeltaFeed {
     }
 }
 
-/// Posts a job's coalesced deltas until `closing` (the job's session is over), then what is left. A transport failure
-/// drops that post (deltas are ephemeral); a refusal (the controller has no deltas route, the flag is off, the lease
-/// is gone) stops the job's deltas for good.
+/// Posts a job's coalesced deltas until `closing` (the job's session is over), then what is left. Parked while nothing
+/// is pending. A transport failure drops that post (deltas are ephemeral); a refusal (the controller has no deltas
+/// route, the flag is off, the lease is gone) stops the job's deltas for good.
 pub fn deliver_deltas(feed: &DeltaFeed, client: &LinkClient, closing: &AtomicBool) {
     loop {
+        if !closing.load(Ordering::SeqCst) {
+            feed.wait(DELTA_PARK);
+        }
         let last = closing.load(Ordering::SeqCst);
         if let Some(body) = feed.take(last) {
             match client.post_deltas(&body) {
@@ -1072,8 +1107,12 @@ impl Supervisor {
         // `TokenDeltas`: only a job whose claim asked for deltas, over link v2, and never an evidence-only answer.
         let feed = (link.is_some()
             && job.spec.get(crate::execute::agent::TOKEN_DELTAS_KEY) == Some(&Value::Bool(true))
+            && DELTA_STAGES.contains(&job.stage.as_str())
             && !job.evidence_only())
-        .then(|| Arc::new(DeltaFeed::new(&job.id)));
+        .then(|| {
+            let attempt = job.spec.get("attempt").and_then(Value::as_u64).unwrap_or(1);
+            Arc::new(DeltaFeed::new(&job.id, attempt, &job.lease().lease_token))
+        });
         let emitter = Emitter {
             transcript: state.transcript.clone(),
             posting: state.posting_enabled.clone(),
@@ -1111,6 +1150,9 @@ impl Supervisor {
                 .unwrap_or_else(|_| JobResult::failure("The worker failed while running the job.", "runtime"));
             // v1 posts every event before the job completes; the reporter posts what is still queued first.
             closing.store(true, Ordering::SeqCst);
+            if let Some(feed) = &feed {
+                feed.wake();
+            }
             for _ in 0..10_000 {
                 if drained.load(Ordering::SeqCst) {
                     break;
@@ -2303,9 +2345,7 @@ pub(crate) mod tests {
                 json!({"offer_id": format!("offer-{n}"), "ttl_ms": 1_000_000_000u64}),
             );
             let mut job = far_job(id);
-            if *id == "j1" {
-                job[crate::execute::agent::TOKEN_DELTAS_KEY] = json!(true);
-            }
+            job[crate::execute::agent::TOKEN_DELTAS_KEY] = json!(*id == "j1");
             fake.answer("/claim", Ok(json!({ "job": job })));
         }
         let gate = Gate::default();
@@ -2337,6 +2377,10 @@ pub(crate) mod tests {
             [json!({"step_id": "j1", "item_id": "m-j1", "text": "Hello "})],
             "j2 asked for none"
         );
+        assert!(
+            net.bodies("/deltas").iter().all(|b| b["lease_token"] == "tok-j1"),
+            "each body names the attempt's lease"
+        );
         let frames: Vec<Value> = net
             .bodies("/frames")
             .iter()
@@ -2353,7 +2397,7 @@ pub(crate) mod tests {
         let net = Arc::new(crate::link::fake::FakeLink::new());
         let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1).unwrap();
         let client = LinkClient::new("worker-1", net.clone(), spool);
-        let feed = DeltaFeed::new("job-1");
+        let feed = DeltaFeed::new("job-1", 1, "lease-token-0123456789");
         let closing = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| deliver_deltas(&feed, &client, &closing));
@@ -2365,21 +2409,39 @@ pub(crate) mod tests {
             assert!(latency < Duration::from_millis(100), "{latency:?}");
             assert_eq!(
                 net.bodies("/deltas")[0],
-                json!({"deltas": [{"step_id": "job-1", "item_id": "m:0", "text": "Hello "}]})
+                json!({"attempt": 1, "lease_token": "lease-token-0123456789",
+                    "deltas": [{"step_id": "job-1", "item_id": "m:0", "text": "Hello "}]})
             );
             feed.push("m:0", "world ");
             closing.store(true, Ordering::SeqCst);
+            feed.wake();
         });
         let last = net.bodies("/deltas").pop().unwrap();
         assert_eq!(last["deltas"][0]["text"], "world ", "what was left went at the end");
 
         net.gone.store(true, Ordering::SeqCst);
-        let refused = DeltaFeed::new("job-2");
+        let refused = DeltaFeed::new("job-2", 1, "lease-token-0123456789");
         refused.push("m:0", "x ");
         let open = AtomicBool::new(false);
         deliver_deltas(&refused, &client, &open);
         refused.push("m:0", "y ");
         assert_eq!(refused.take(true), None, "closed for the job");
+
+        // Idle, the delivery thread is parked: it posts nothing and wakes for the end at once.
+        net.gone.store(false, Ordering::SeqCst);
+        let idle = DeltaFeed::new("job-3", 1, "lease-token-0123456789");
+        let closing = AtomicBool::new(false);
+        let before = net.log.lock().unwrap().len();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| deliver_deltas(&idle, &client, &closing));
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(net.log.lock().unwrap().len(), before, "nothing posted while idle");
+            let began = std::time::Instant::now();
+            closing.store(true, Ordering::SeqCst);
+            idle.wake();
+            worker.join().unwrap();
+            assert!(began.elapsed() < DELTA_PARK, "woken, not timed out");
+        });
     }
 
     fn held_in_beats(net: &crate::link::fake::FakeLink) -> usize {

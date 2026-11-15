@@ -1144,7 +1144,8 @@ impl WorkerHost {
         config.permission_envelope = call.permission.clone();
         // #17: the kit the claim recorded, installed for this session alone and removed when it ends (`kit_install`
         // is held until then). A job on the builtin kit alone installs nothing: its session is unchanged.
-        let kit_install = self.install_kit(&call)?;
+        let stage_settings = kordlet_exec::claude::argv::stage_settings(call.stage, sandbox.mode, sandbox.layer);
+        let kit_install = self.install_kit(&call, stage_settings.as_ref())?;
         let mut prompt = call.prompt.clone();
         if let Some(installed) = &kit_install {
             config.kit_args = installed.receipt.flags.clone();
@@ -1226,7 +1227,15 @@ impl WorkerHost {
     /// cannot be fetched, checked or installed refuses the session, as does one whose hooks this worker cannot
     /// enforce: the drivers have no point between turns to apply the receipt's `turn_hooks` yet, so a kit that carries
     /// any is refused rather than run with them ignored. Codex takes no kit flags; one that asked for any is refused.
-    fn install_kit(&self, call: &SessionCall<'_>) -> Result<Option<crate::kit_surface::Installed>, StageError> {
+    ///
+    /// The CLI reads one settings file: the stage's own inline settings (`stage_settings`, Kordlet's OS layer turning
+    /// the CLI's tool sandbox off) are merged into the kit's settings file here, once, at install
+    /// ([`merge_kit_settings`]); the driver only checks that the file holds them.
+    fn install_kit(
+        &self,
+        call: &SessionCall<'_>,
+        stage_settings: Option<&Value>,
+    ) -> Result<Option<crate::kit_surface::Installed>, StageError> {
         let Some(kit) = &call.kit else {
             return Ok(None);
         };
@@ -1259,6 +1268,11 @@ impl WorkerHost {
             }
             if call.harness != "claude" && !installed.receipt.flags.is_empty() {
                 return Err(refused("this provider's driver takes no kit arguments"));
+            }
+            if let (Some(settings), Some(root)) = (stage_settings, installed.receipt.root.as_deref())
+                && installed.receipt.flags.iter().any(|f| f == "--settings")
+            {
+                merge_kit_settings(root, settings).map_err(|e| refused(&e))?;
             }
         }
         Ok(installed)
@@ -1734,6 +1748,37 @@ pub fn job_kit(spec: &Value) -> Option<JobKit> {
     Some(JobKit {
         hash: hash.to_string(),
         layers,
+    })
+}
+
+/// Merges `stage` into the kit's `settings.json` under `root`, once, at install: the file is read without following a
+/// link (a link in its place is refused), and the merge is written to a new file made with `O_CREAT | O_EXCL` (never
+/// through a link, never over anything) and renamed over it. The kit's directory is under the worker's state, which no
+/// session may write ([`kordlet_proc::sandbox::profile::SandboxProfile::workspace_write`] confines writes to the
+/// worktree, its caches and its temporary directory).
+pub fn merge_kit_settings(root: &Path, stage: &Value) -> Result<(), String> {
+    use std::io::Write as _;
+    let file = root.join("settings.json");
+    let mut merged: Value = kordlet_proc::fs::read_regular(&file, 1 << 20)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(Value::is_object)
+        .ok_or("its settings file is not a regular file holding a JSON object")?;
+    kordlet_exec::claude::argv::merge_settings(&mut merged, stage);
+    let text = serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string())?;
+    let fresh = root.join(".settings.json.merged");
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&fresh)
+        .map_err(|e| format!("its merged settings could not be made: {e}"))?;
+    out.write_all(&text)
+        .and_then(|()| out.sync_all())
+        .map_err(|e| format!("its merged settings could not be written: {e}"))?;
+    drop(out);
+    std::fs::rename(&fresh, &file).map_err(|e| {
+        let _ = std::fs::remove_file(&fresh);
+        format!("its merged settings could not be put in place: {e}")
     })
 }
 
@@ -3861,7 +3906,11 @@ pub(crate) mod tests {
             },
             |_| {},
         );
-        let feed = Arc::new(crate::run_loop::DeltaFeed::new("job-1"));
+        let feed = Arc::new(crate::run_loop::DeltaFeed::new(
+            "job-1",
+            1,
+            "lease-token-0123456789abcdef",
+        ));
         let mut ctx = crate::run_loop::tests::job_ctx_with(Some(feed.clone()));
         ctx.runtime = rig.rt.handle().clone();
         let mut spec = rig.job("implement", json!({TOKEN_DELTAS_KEY: true}));
@@ -3997,6 +4046,50 @@ pub(crate) mod tests {
         assert_eq!(refusing.drivers.made.load(Ordering::SeqCst), 0, "no session started");
         assert_eq!(job_kit_checked(&json!({"kit_hash": null})).ok(), Some(None));
         assert!(job_kit_checked(&json!({"kit_hash": "C".repeat(64), "kit_layers": ["L0"]})).is_err());
+    }
+
+    // P5-06 review: the stage's settings are merged into the kit's settings file once, at install: read without
+    // following a link, written to a fresh file (never through a link) and renamed over it. The kit's directory is
+    // under the worker's state, which a confined session cannot write.
+    #[test]
+    fn the_kit_settings_are_merged_once_at_install_and_never_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state/kit-sessions/job-1-attempt-1/kit");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("settings.json");
+        std::fs::write(&file, r#"{"permissions": {"deny": ["Read(~/.ssh/**)"]}}"#).unwrap();
+        let stage = kordlet_exec::claude::argv::stage_settings(
+            "implement",
+            kordlet_exec::contract::SandboxMode::WorkspaceWrite,
+            SandboxLayer::KordletOs,
+        )
+        .expect("the OS layer turns the CLI's sandbox off");
+        merge_kit_settings(&root, &stage).unwrap();
+        let merged: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(merged["sandbox"]["enabled"], false);
+        assert_eq!(merged["permissions"]["deny"][0], "Read(~/.ssh/**)");
+        assert!(!root.join(".settings.json.merged").exists());
+        #[cfg(unix)]
+        {
+            // A link in the file's place, or planted where the merge is written, is refused and nothing is written
+            // through it.
+            let elsewhere = dir.path().join("elsewhere.json");
+            std::fs::write(&elsewhere, "{}").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, root.join(".settings.json.merged")).unwrap();
+            assert!(merge_kit_settings(&root, &stage).is_err());
+            assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "{}");
+            std::fs::remove_file(root.join(".settings.json.merged")).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+            assert!(merge_kit_settings(&root, &stage).is_err());
+            assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "{}");
+        }
+        let workspace = dir.path().join("worktrees/demo/run-1/job-1-attempt-1");
+        let profile = kordlet_proc::sandbox::profile::SandboxProfile::workspace_write(&workspace, vec![]);
+        assert!(
+            profile.writable().unwrap().iter().all(|w| !root.starts_with(w)),
+            "a confined session cannot write the kit"
+        );
     }
 
     /// A rig whose controller serves `answer` for every kit.

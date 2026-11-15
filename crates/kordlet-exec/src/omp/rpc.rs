@@ -47,8 +47,8 @@ use crate::contract::{
     SessionHandle, SessionRecord, SessionSpec, TurnInput, default_readiness,
 };
 use crate::events::{
-    Delta, EntryKind, EntryStatus, ExecEvent, ExecEventSender, ExecEventStream, PermissionRequest, TEXT_CHARS,
-    TranscriptState, TurnResult, UsageDelta, clip, result_chars, sum_usage,
+    Delta, EntryKind, EntryStatus, ExecEvent, ExecEventSender, ExecEventStream, LIVE_DELTA_US, LiveText,
+    PermissionRequest, TEXT_CHARS, TranscriptState, TurnResult, UsageDelta, clip, result_chars, sum_usage,
 };
 use crate::failure_map::{DriverSignal, FailureMap, V1FailureMap, diagnose};
 use crate::probe::{self, Env, ProbeRunner};
@@ -123,7 +123,14 @@ struct Core {
     stderr_diagnostic: Option<(String, String)>,
     /// An `abort_and_prompt` was written: the aborted run's end starts the replacement turn, not the session's end.
     replacing: bool,
+    /// `TokenDeltas`: the message's text and thinking are published as they are written; off, no delta is.
+    token_deltas: bool,
+    /// The live text of the entries being written, by entry id ([`LiveText`]: whole redacted pieces up to a safe end).
+    live: Vec<(String, LiveText)>,
 }
+
+/// The most entries whose live text is kept at once; the oldest goes first.
+const LIVE_ENTRIES: usize = 8;
 
 fn secs(us: i64) -> f64 {
     us as f64 / 1e6
@@ -494,14 +501,40 @@ impl Core {
         } else {
             entry_id
         };
-        let text = self.ts.clip(text, TEXT_CHARS, false);
-        self.out.push(ExecEvent::Delta(Delta { entry_id, kind, text }));
+        if !self.token_deltas {
+            return;
+        }
+        // Published as the other drivers publish: whole redacted pieces up to a safe end, so a secret split across
+        // two tokens never shows in halves.
+        let slot = match self.live.iter().position(|(id, _)| *id == entry_id) {
+            Some(slot) => slot,
+            None => {
+                if self.live.len() >= LIVE_ENTRIES {
+                    self.live.remove(0);
+                }
+                self.live.push((entry_id.clone(), LiveText::default()));
+                self.live.len() - 1
+            }
+        };
+        let now = self.clock.continuous_us();
+        let item = &mut self.live[slot].1;
+        item.push(text);
+        if !item.due(LIVE_DELTA_US, now) {
+            return;
+        }
+        let refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
+        if let Some(text) = self.live[slot].1.piece(&refs) {
+            self.out.push(ExecEvent::Delta(Delta { entry_id, kind, text }));
+        }
     }
 
     fn message_end(&mut self, message: &Value) {
         self.usage = sum_usage(&self.usage, &frames::usage_of(message));
         let text = frames::message_text(message);
         let id = self.message_entry.take().unwrap_or_else(|| self.ts.serial("message"));
+        // The whole message is its entry now: what was not published of it is dropped, never sent as a fragment.
+        let reasoning = format!("{id}-reasoning");
+        self.live.retain(|(k, _)| *k != id && *k != reasoning);
         if !text.trim().is_empty() {
             let mut entry = self.ts.entry(EntryKind::Message, &id);
             entry.status = Some(EntryStatus::Ok);
@@ -935,6 +968,8 @@ impl Executor for OmpRpc {
                 diagnostic: None,
                 stderr_diagnostic: None,
                 replacing: false,
+                token_deltas: cfg.token_deltas && stage != "evidence_answer",
+                live: Vec::new(),
             }));
             let ctx = Ctx {
                 runner: self.opts.runner.clone(),

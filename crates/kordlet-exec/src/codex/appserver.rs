@@ -30,7 +30,7 @@ use super::map::{USAGE_NAMES, app_item};
 use super::schema::{Class, pinned};
 use crate::events::{
     Delta, EntryKind, EntryStatus, ExecEvent, LIST_ITEMS, LIVE_DELTA_US, OUTPUT_CHARS, PermissionRequest, RateLimit,
-    TEXT_CHARS, entry_id, live_piece,
+    TEXT_CHARS, clip, entry_id, live_piece,
 };
 use crate::session_links::valid_session_id;
 use crate::steer::{Lead, Steer, steer_prompt};
@@ -649,9 +649,26 @@ impl AppServer {
         }
     }
 
+    /// The piece of a message that can be published now. With `TokenDeltas` it is [`live_piece`]'s; without it, exactly
+    /// what it was before the flag: the redacted text up to the last whitespace, minus what was published before.
     fn delta_text(&mut self, id: &str, secrets: &[&str]) -> Option<String> {
+        let live = self.params.token_deltas;
         let (_, buf) = self.deltas.iter_mut().find(|(k, _)| k.as_str() == id)?;
-        live_piece(&buf.acc, &mut buf.published, secrets)
+        if live {
+            return live_piece(&buf.acc, &mut buf.published, secrets);
+        }
+        let safe = buf
+            .acc
+            .char_indices()
+            .rfind(|(_, c)| c.is_whitespace())
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        if safe == 0 {
+            return None;
+        }
+        let red = clip(&buf.acc[..safe], TEXT_CHARS, secrets, false);
+        let piece = red.strip_prefix(buf.published.as_str()).map(str::to_string);
+        buf.published = red;
+        piece.filter(|p| !p.is_empty())
     }
 
     fn notification(&mut self, core: &mut CodexCore, method: &str, params: &Value) -> Vec<Value> {
@@ -1137,5 +1154,63 @@ mod tests {
         assert_eq!(server.delta_interval(), AGENT_DELTA_US);
         server.params.token_deltas = true;
         assert_eq!(server.delta_interval(), LIVE_DELTA_US);
+    }
+
+    // P5-06 review: with `TokenDeltas` off the app-server publishes exactly what it did before the flag (pieces cut
+    // after the last whitespace, redacted, minus what was published); on, a private key block is never published in
+    // part.
+    #[test]
+    fn with_token_deltas_off_the_published_pieces_are_unchanged() {
+        let server = |token_deltas: bool| {
+            AppServer::new(
+                AppParams {
+                    cwd: "/w".into(),
+                    prompt: "p".into(),
+                    sandbox: "read-only",
+                    model: None,
+                    effort: None,
+                    schema: None,
+                    label: String::new(),
+                    app_root: None,
+                    envelope: None,
+                    token_deltas,
+                },
+                0,
+            )
+        };
+        let pieces = [
+            "key:\n-----BEGIN PRIVATE KEY-----\n",
+            "MIIEvQIBADAN\n",
+            "-----END PRIVATE KEY-----\n done ",
+        ];
+        let run = |mut s: AppServer| -> Vec<String> {
+            let mut out = Vec::new();
+            for piece in pieces {
+                let id = s
+                    .buffer(&json!({"itemId": "m1", "delta": piece}), 20_000, false)
+                    .unwrap();
+                out.extend(s.delta_text(&id, &[]));
+            }
+            out
+        };
+        // What the pre-flag code published: every whitespace-cut prefix, redacted, as it grew.
+        let mut acc = String::new();
+        let mut published = String::new();
+        let mut before = Vec::new();
+        for piece in pieces {
+            acc.push_str(piece);
+            let safe = acc
+                .char_indices()
+                .rfind(|(_, c)| c.is_whitespace())
+                .map_or(0, |(i, c)| i + c.len_utf8());
+            let red = clip(&acc[..safe], TEXT_CHARS, &[], false);
+            if let Some(p) = red.strip_prefix(published.as_str()).filter(|p| !p.is_empty()) {
+                before.push(p.to_string());
+            }
+            published = red;
+        }
+        assert_eq!(run(server(false)), before);
+        let live = run(server(true));
+        assert!(live.iter().all(|p| !p.contains("MIIEvQ")), "{live:?}");
     }
 }

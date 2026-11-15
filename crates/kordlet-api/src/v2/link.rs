@@ -13,8 +13,10 @@
 //! * `POST .../frames` `{frames: [{boot, sequence, payload_sha256, kind, body}]}`: journaled frames from the spool,
 //!   each acknowledged with the v1 route's `answer`; idempotent on (worker, boot, sequence), except `probe_result`
 //!   (below). `POST .../report` is the same for one frame.
-//! * `POST .../deltas`: ephemeral frames (token deltas, progress); accepted and not journaled. With `TokenDeltas` only
-//!   (404 without it), and only for steps the worker runs now; each text is redacted again before any viewer sees it.
+//! * `POST .../deltas` `{attempt, lease_token, deltas: [{step_id, item_id, text}]}`: ephemeral frames (token deltas);
+//!   accepted and not journaled. With `TokenDeltas` only (404 without it), for the one step whose live lease the worker
+//!   holds with that token at that attempt, within a per-worker rate; each text is redacted again before any viewer
+//!   sees it.
 //! * `POST .../attempts/<step>/model-turn` `{attempt, lease_token, body}`: one model turn of a candidate replay session
 //!   the worker runs (P5-04, P7-03). The worker must hold the step's live lease with that token, the step must be a
 //!   replay attempt ([`REPLAY_STAGE`]) at that attempt, and the body is at most [`MAX_TURN_BYTES`]. The controller
@@ -342,22 +344,49 @@ async fn post_deltas(
     if !state.controller.config().flags.on(kordlet_types::Flag::TokenDeltas) {
         return Err(ApiError::NotFound);
     }
-    // Ephemeral: fanned out from memory, never journaled (`v2::stream`).
-    // Only deltas of steps this worker runs now: a worker cannot write into another card's live view.
-    let live = state.controller.live();
+    // Ephemeral: fanned out from memory, never journaled (`v2::stream`). One body is one attempt's: the worker holds
+    // that step's live lease with this token at this attempt, as every other lease route checks, so a worker cannot
+    // write into another card's live view, nor a former attempt's into the current one.
+    let attempt = body
+        .get("attempt")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| ApiError::BadRequest("attempt is required".into()))?;
+    let token = body
+        .get("lease_token")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| ApiError::BadRequest("lease_token is required".into()))?;
+    let deltas = body
+        .get("deltas")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let step = deltas
+        .first()
+        .and_then(|d| d.get("step_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_default();
+    if deltas
+        .iter()
+        .any(|d| d.get("step_id").and_then(Value::as_str) != Some(step.as_str()))
+    {
+        return Err(ApiError::BadRequest("A deltas body is one step's".into()));
+    }
+    let (live, now) = (state.controller.live(), state.auth.now());
     let worker = id.clone();
-    let accepted = tokio::task::spawn_blocking(move || {
-        let runs = |step: &str| {
-            kordlet_domain::view::View::step(&*live, step).is_some_and(|s| {
-                let row = s.to_v1();
-                row.get("status").and_then(Value::as_str) == Some("running")
-                    && row.get("worker_id").and_then(Value::as_str) == Some(worker.as_str())
-            })
-        };
-        super::stream::accept(&worker, &body, &runs)
+    let accepted = tokio::task::spawn_blocking(move || -> Result<usize, ApiError> {
+        if step.is_empty() {
+            return Ok(0);
+        }
+        let held = kordlet_domain::lease::check(&*live, &worker, &step, &token, now, false)?;
+        if held.attempt() != attempt {
+            return Err(ApiError::Conflict("The attempt is not the step's current one".into()));
+        }
+        Ok(super::stream::accept(&worker, &body, &|s| s == step))
     })
     .await
-    .map_err(|_| ApiError::Internal)?;
+    .map_err(|_| ApiError::Internal)??;
     Ok(json_reply(
         StatusCode::ACCEPTED,
         &json!({"ok": true, "accepted": accepted}),

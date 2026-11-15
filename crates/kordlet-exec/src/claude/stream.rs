@@ -314,20 +314,32 @@ struct Core {
     envelope: Option<kordlet_kit::hooks::Envelope>,
     /// The session's working directory (a command runs there).
     cwd: String,
-    /// `TokenDeltas`: the message being streamed and its entries' live text; `None` when the flag is off.
-    live: Option<LiveMessage>,
+    /// `TokenDeltas`: the messages being streamed and their entries' live text; `None` when the flag is off.
+    live: Option<LiveMessages>,
 }
 
-/// The message a stream-json session is writing, read from its partial messages (`stream_event` lines): its id, the
-/// kind of each content block by index, and the live text of each block, keyed as the transcript keys the block's
-/// entry (`<message id>:<block index>`), so the entry the whole block becomes replaces what the deltas showed.
+/// The messages a stream-json session is writing, read from its partial messages (`stream_event` lines). The session
+/// and each of its subagents (`parent_tool_use_id`) write one message at a time, and their messages interleave, so a
+/// message is kept per writer: its id, and the live text of each text or thinking block by index, keyed as the
+/// transcript keys the block's entry (`<message id>:<block index>`) so the entry the whole block becomes replaces what
+/// the deltas showed. No writer's events touch another's message.
 #[derive(Debug, Default)]
-struct LiveMessage {
-    message: Option<String>,
-    blocks: Vec<(u64, EntryKind)>,
-    items: Vec<(String, LiveText)>,
+struct LiveMessages {
+    writers: Vec<LiveMessage>,
 }
 
+/// The message one writer (the session, or one subagent) is writing.
+#[derive(Debug)]
+struct LiveMessage {
+    parent: Option<String>,
+    message: String,
+    /// Each block by index: its kind and its live text; `None` once its events came out of order, after which nothing
+    /// more of it is published (the whole block arrives as its entry).
+    blocks: Vec<(u64, EntryKind, Option<LiveText>)>,
+}
+
+/// The most writers whose message is kept at once; the oldest goes first.
+const LIVE_WRITERS: usize = 16;
 /// The most content blocks of one message whose live text is kept.
 const LIVE_BLOCKS: usize = 64;
 
@@ -726,7 +738,11 @@ impl Core {
         if kind == "stream_event" && self.live.is_some() {
             // A partial message: live text for the viewers, never a transcript entry, a sign of progress or a turn's
             // end. The whole block arrives after it as an `assistant` event.
-            self.stream_event(event.get("event").unwrap_or(&Value::Null));
+            let parent = event
+                .get("parent_tool_use_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            self.stream_event(event.get("event").unwrap_or(&Value::Null), parent);
             return;
         }
         self.events_seen += 1;
@@ -845,21 +861,38 @@ impl Core {
         }
     }
 
-    /// One event of a partial message (`TokenDeltas`): a text or thinking delta grows its block's live text, published
-    /// every [`LIVE_DELTA_US`] as a redacted piece ([`LiveText::piece`]).
-    fn stream_event(&mut self, event: &Value) {
+    /// One event of a partial message of `parent`'s writer (`TokenDeltas`; `None` is the session itself): a text or
+    /// thinking delta grows its block's live text, published every [`LIVE_DELTA_US`] as a redacted piece
+    /// ([`LiveText::piece`]). Events out of their order (a delta of a block that did not start, a block that starts
+    /// twice, a delta of another kind than its block) drop that block's buffer instead of publishing a fragment of it.
+    fn stream_event(&mut self, event: &Value, parent: Option<String>) {
         let now = self.clock.continuous_us();
         let Some(live) = self.live.as_mut() else {
             return;
         };
-        let index = || event.get("index").and_then(Value::as_u64);
+        let index = event.get("index").and_then(Value::as_u64);
+        let writer = live.writers.iter().position(|w| w.parent == parent);
         match event.get("type").and_then(Value::as_str) {
             Some("message_start") => {
-                live.message = event.get("message").and_then(|m| m.get("id")).and_then(entry_id);
-                live.blocks.clear();
-                live.items.clear();
+                // A writer starts one message at a time: a message it did not stop is dropped with its buffers.
+                if let Some(w) = writer {
+                    live.writers.remove(w);
+                }
+                if let Some(message) = event.get("message").and_then(|m| m.get("id")).and_then(entry_id) {
+                    if live.writers.len() >= LIVE_WRITERS {
+                        live.writers.remove(0);
+                    }
+                    live.writers.push(LiveMessage {
+                        parent,
+                        message,
+                        blocks: Vec::new(),
+                    });
+                }
             }
             Some("content_block_start") => {
+                let (Some(w), Some(i)) = (writer, index) else {
+                    return;
+                };
                 let kind = match event
                     .get("content_block")
                     .and_then(|b| b.get("type"))
@@ -869,37 +902,38 @@ impl Core {
                     Some("thinking") => EntryKind::Reasoning,
                     _ => return,
                 };
-                if let Some(i) = index()
-                    && live.blocks.len() < LIVE_BLOCKS
-                {
-                    live.blocks.push((i, kind));
+                let blocks = &mut live.writers[w].blocks;
+                match blocks.iter().position(|(b, _, _)| *b == i) {
+                    // A block that starts twice: its buffer is dropped, and nothing more of it is published.
+                    Some(at) => blocks[at].2 = None,
+                    None if blocks.len() < LIVE_BLOCKS => blocks.push((i, kind, Some(LiveText::default()))),
+                    None => {}
                 }
             }
             Some("content_block_delta") => {
-                let (Some(i), Some(message)) = (index(), live.message.clone()) else {
+                let (Some(w), Some(i)) = (writer, index) else {
                     return;
                 };
-                let Some(kind) = live.blocks.iter().find(|(b, _)| *b == i).map(|(_, k)| *k) else {
+                let message = live.writers[w].message.clone();
+                let Some(block) = live.writers[w].blocks.iter_mut().find(|(b, _, _)| *b == i) else {
                     return;
                 };
+                let kind = block.1;
                 let delta = event.get("delta");
                 let text = match (kind, delta.and_then(|d| d.get("type")).and_then(Value::as_str)) {
                     (EntryKind::Message, Some("text_delta")) => delta.and_then(|d| d.get("text")),
                     (EntryKind::Reasoning, Some("thinking_delta")) => delta.and_then(|d| d.get("thinking")),
+                    (_, Some("signature_delta")) => return,
                     _ => None,
                 };
                 let (Some(text), Some(id)) = (text.and_then(Value::as_str), entry_id_str(&format!("{message}:{i}")))
                 else {
+                    block.2 = None;
                     return;
                 };
-                let slot = match live.items.iter().position(|(k, _)| *k == id) {
-                    Some(slot) => slot,
-                    None => {
-                        live.items.push((id.clone(), LiveText::default()));
-                        live.items.len() - 1
-                    }
+                let Some(item) = block.2.as_mut() else {
+                    return;
                 };
-                let item = &mut live.items[slot].1;
                 item.push(text);
                 if !item.due(LIVE_DELTA_US, now) {
                     return;
@@ -914,13 +948,14 @@ impl Core {
                 }
             }
             Some("content_block_stop") => {
-                if let (Some(i), Some(message)) = (index(), live.message.as_deref()) {
-                    let id = entry_id_str(&format!("{message}:{i}"));
-                    live.items.retain(|(k, _)| Some(k) != id.as_ref());
+                if let (Some(w), Some(i)) = (writer, index) {
+                    live.writers[w].blocks.retain(|(b, _, _)| *b != i);
                 }
             }
             Some("message_stop") => {
-                *live = LiveMessage::default();
+                if let Some(w) = writer {
+                    live.writers.remove(w);
+                }
             }
             _ => {}
         }
@@ -1465,7 +1500,7 @@ impl Executor for ClaudeCli {
                 events_seen: 0,
                 evidence_violation: false,
                 last_exit: None,
-                live: (cfg.token_deltas && stage != "evidence_answer").then(LiveMessage::default),
+                live: (cfg.token_deltas && stage != "evidence_answer").then(LiveMessages::default),
             };
             let core = Arc::new(Mutex::new(core));
             let tx = self
@@ -1637,9 +1672,10 @@ impl Executor for ClaudeCli {
 /// A kit's arguments are exactly `--settings <kit>/settings.json --add-dir <kit>`: absolute paths, the settings file in
 /// the kit's directory. They are the worker's own, written from the install receipt, so they are checked for that form
 /// here instead of against the enrollment's rules (`argv::check_enrollment_args`), which refuse both flags; anything
-/// else is refused. The CLI reads one settings file: when the stage's own flags carry inline settings (Kordlet's OS
-/// layer turns the CLI's tool sandbox off), they are merged into the kit's file, theirs winning, and the session gets
-/// the kit's `--settings` alone.
+/// else is refused. The CLI reads one settings file: the worker merged the stage's inline settings
+/// ([`argv::stage_settings`]) into the kit's file when it installed the kit, so here the file is only read, never
+/// written (a link in its place is refused), and the session gets the kit's `--settings` alone. A kit file that does
+/// not hold the stage's settings refuses the session rather than run it without them.
 fn with_kit_args(mut argv: Vec<String>, kit: &[String]) -> Result<Vec<String>, String> {
     if kit.is_empty() {
         return Ok(argv);
@@ -1665,36 +1701,22 @@ fn with_kit_args(mut argv: Vec<String>, kit: &[String]) -> Result<Vec<String>, S
             .and_then(|v| serde_json::from_str(v).ok())
             .filter(Value::is_object)
             .ok_or("the stage's settings are not a JSON object")?;
-        let mut merged: Value = std::fs::read(file)
+        let held: Value = kordlet_proc::fs::read_regular(file, KIT_SETTINGS_MAX)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .filter(Value::is_object)
-            .ok_or("the kit's settings file is not a JSON object")?;
-        merge_settings(&mut merged, &inline);
-        let text = serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string())?;
-        std::fs::write(file, text).map_err(|e| format!("the kit's settings could not be written: {e}"))?;
+            .ok_or("the kit's settings file is not a regular file holding a JSON object")?;
+        if !argv::holds_settings(&held, &inline) {
+            return Err("the kit's settings file does not hold the stage's settings".into());
+        }
         argv.drain(at..at + 2);
     }
     argv.extend(kit.iter().cloned());
     Ok(argv)
 }
 
-/// Merges `from` into `into`: objects key by key, anything else replaced by `from`'s value.
-fn merge_settings(into: &mut Value, from: &Value) {
-    match (into, from) {
-        (Value::Object(into), Value::Object(from)) => {
-            for (key, value) in from {
-                match into.get_mut(key) {
-                    Some(slot) => merge_settings(slot, value),
-                    None => {
-                        into.insert(key.clone(), value.clone());
-                    }
-                }
-            }
-        }
-        (slot, value) => *slot = value.clone(),
-    }
-}
+/// The largest kit settings file a session reads.
+const KIT_SETTINGS_MAX: u64 = 1 << 20;
 
 fn argv_spec<'a>(ctx: &'a Ctx, session_id: Option<&'a str>, resume: Option<&'a str>) -> ArgvSpec<'a> {
     ArgvSpec {
@@ -1940,17 +1962,17 @@ mod kit_args_tests {
         .unwrap()
     }
 
-    // #17 review: a kit session under Kordlet's OS layer gets one `--settings`, the kit's file, holding the kit's deny
-    // rules and the stage's `sandbox.enabled = false`; under the CLI's own sandbox the kit's file is passed unchanged.
-    // Arguments of any other form are refused.
+    // #17 review: a kit session under Kordlet's OS layer gets one `--settings`, the kit's file, which the worker made
+    // hold the stage's `sandbox.enabled = false` at install; the driver only reads it (never writes it, never through
+    // a link) and refuses a file without the stage's settings. Under the CLI's own sandbox the kit's file is passed
+    // as it is. Arguments of any other form are refused.
     #[test]
-    fn a_kit_session_gets_one_settings_file_with_the_stages_settings_merged_in() {
+    fn a_kit_session_gets_one_settings_file_that_holds_the_stages_settings() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("kit");
         std::fs::create_dir(&root).unwrap();
         let file = root.join("settings.json");
         let deny = json!({"permissions": {"deny": ["Read(~/.ssh/**)"]}});
-        std::fs::write(&file, deny.to_string()).unwrap();
         let kit = vec![
             "--settings".to_string(),
             file.display().to_string(),
@@ -1959,12 +1981,28 @@ mod kit_args_tests {
         ];
         let os = built(SandboxLayer::KordletOs);
         assert_eq!(os.iter().filter(|a| *a == "--settings").count(), 1, "the stage's own");
-        let argv = with_kit_args(os, &kit).unwrap();
+        std::fs::write(&file, deny.to_string()).unwrap();
+        assert!(
+            with_kit_args(os.clone(), &kit).is_err(),
+            "a kit file without the stage's settings"
+        );
+        let mut merged = deny.clone();
+        argv::merge_settings(&mut merged, &json!({"sandbox": {"enabled": false}}));
+        std::fs::write(&file, merged.to_string()).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let argv = with_kit_args(os.clone(), &kit).unwrap();
         assert_eq!(argv.iter().filter(|a| *a == "--settings").count(), 1, "{argv:?}");
         assert!(argv.ends_with(&kit), "{argv:?}");
-        let merged: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        assert_eq!(merged["permissions"], deny["permissions"]);
-        assert_eq!(merged["sandbox"]["enabled"], false);
+        assert_eq!(std::fs::read(&file).unwrap(), before, "read, never written");
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("elsewhere.json");
+            std::fs::write(&real, merged.to_string()).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(&real, &file).unwrap();
+            assert!(with_kit_args(os, &kit).is_err(), "a link in the file's place");
+            std::fs::remove_file(&file).unwrap();
+        }
 
         std::fs::write(&file, deny.to_string()).unwrap();
         let tool = built(SandboxLayer::ProviderTool);

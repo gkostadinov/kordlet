@@ -146,6 +146,38 @@ pub struct ArgvSpec<'a> {
     pub partial_messages: bool,
 }
 
+/// The settings a stage passes the CLI inline (`--settings <json>`), when it passes any: under Kordlet's OS layer the
+/// CLI's own tool sandbox is turned off, so the two profiles do not stack. A session on a kit gets them merged into
+/// the kit's settings file instead ([`merge_settings`]), at install, so the CLI reads one settings file.
+pub fn stage_settings(stage: &str, sandbox: SandboxMode, layer: SandboxLayer) -> Option<Value> {
+    (layer == SandboxLayer::KordletOs && effective_mode(stage, sandbox) != SandboxMode::Bypass)
+        .then(|| serde_json::json!({"sandbox": {"enabled": false}}))
+}
+
+/// Merges `from` into `into`: objects key by key, anything else replaced by `from`'s value.
+pub fn merge_settings(into: &mut Value, from: &Value) {
+    match (into, from) {
+        (Value::Object(into), Value::Object(from)) => {
+            for (key, value) in from {
+                match into.get_mut(key) {
+                    Some(slot) => merge_settings(slot, value),
+                    None => {
+                        into.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (slot, value) => *slot = value.clone(),
+    }
+}
+
+/// Whether `outer` already holds every setting of `inner` ([`merge_settings`] of `inner` into it changes nothing).
+pub fn holds_settings(outer: &Value, inner: &Value) -> bool {
+    let mut merged = outer.clone();
+    merge_settings(&mut merged, inner);
+    &merged == outer
+}
+
 /// The flags that follow the program (`claude`), in v1's order.
 pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
     let stage = spec.stage;
@@ -380,6 +412,34 @@ mod tests {
         let mut s = spec("implement");
         s.resume = Some("abc");
         assert!(build(&s).unwrap().windows(2).any(|w| w == ["--resume", "abc"]));
+    }
+
+    // The inline settings `build` passes are exactly `stage_settings`, and a kit's file that holds them is recognised.
+    #[test]
+    fn the_stage_settings_are_the_inline_ones_and_merge_into_a_kits() {
+        for layer in [SandboxLayer::KordletOs, SandboxLayer::ProviderTool, SandboxLayer::None] {
+            let spec = ArgvSpec {
+                layer,
+                sandbox: SandboxMode::WorkspaceWrite,
+                ..spec("implement")
+            };
+            let argv = build(&spec).unwrap();
+            let inline = argv
+                .windows(2)
+                .find(|w| w[0] == "--settings")
+                .map(|w| serde_json::from_str::<Value>(&w[1]).unwrap());
+            assert_eq!(
+                inline,
+                stage_settings("implement", SandboxMode::WorkspaceWrite, layer),
+                "{layer:?}"
+            );
+        }
+        let mut kit = serde_json::json!({"permissions": {"deny": ["Read(~/.ssh/**)"]}, "sandbox": {"x": 1}});
+        let stage = stage_settings("implement", SandboxMode::WorkspaceWrite, SandboxLayer::KordletOs).unwrap();
+        assert!(!holds_settings(&kit, &stage));
+        merge_settings(&mut kit, &stage);
+        assert_eq!(kit["sandbox"], serde_json::json!({"x": 1, "enabled": false}));
+        assert!(holds_settings(&kit, &stage));
     }
 
     // P5-06: `TokenDeltas` adds the partial messages to a session's output, never to an evidence-only answer; off, the

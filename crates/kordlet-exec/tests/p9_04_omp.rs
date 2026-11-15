@@ -116,6 +116,66 @@ fn turn(text: &str) -> Vec<serde_json::Value> {
     ]
 }
 
+/// A clock whose continuous time moves 30 ms at every look, so every token of a scripted stream is due.
+struct Ticking(std::sync::atomic::AtomicU64);
+
+impl kordlet_types::Clock for Ticking {
+    fn now(&self) -> kordlet_types::TsUs {
+        kordlet_types::TsUs(1_700_000_000_000_000)
+    }
+    fn monotonic_us(&self) -> u64 {
+        self.continuous_us()
+    }
+    fn continuous_us(&self) -> u64 {
+        self.0.fetch_add(30_000, std::sync::atomic::Ordering::SeqCst) + 30_000
+    }
+}
+
+// P5-06 review: with `TokenDeltas` the agent's tokens are published as whole redacted pieces up to a safe end, so a
+// secret written across several tokens never shows in part, even with every token due on its own.
+#[tokio::test]
+async fn omp_token_deltas_never_publish_a_secret_split_across_tokens() {
+    let bin = bin_dir();
+    // Assembled, so the source holds no key-shaped literal.
+    let secret = ["sk-ant", "api03", "abcdefghijklmnopqrstuvwxyz0123"].join("-");
+    let mut frames = turn("Done");
+    let at = frames.iter().position(|f| f["type"] == "message_update").unwrap();
+    frames.remove(at);
+    let tokens = [
+        "The key is sk-",
+        "ant-api03-abcdefgh",
+        "ijklmnopqrstuvwxyz",
+        "0123 and that is all ",
+    ];
+    for (n, token) in tokens.iter().enumerate() {
+        frames.insert(
+            at + n,
+            json!({"type": "message_update", "message": {"role": "assistant"},
+                   "assistantMessageEvent": {"type": "text_delta", "delta": token, "contentIndex": 0}}),
+        );
+    }
+    let runner = Arc::new(ScriptedRunner::new([scripted(&frames, 0)]));
+    let mut opts = options(bin.path(), runner, Approvals::Kordlet);
+    opts.config.token_deltas = true;
+    opts.clock = Arc::new(Ticking(std::sync::atomic::AtomicU64::new(0)));
+    let mut exec = OmpRpc::new(opts);
+    let events = run_to_end(&mut exec, implement()).await;
+    let published: String = events
+        .iter()
+        .filter_map(|e| match e {
+            ExecEvent::Delta(d) => Some(d.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(published, "The key is [redacted] and that is all ", "{events:?}");
+    for part in tokens {
+        let part = part.trim();
+        if secret.contains(part) && part.len() > 3 {
+            assert!(!published.contains(part), "{part}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_turn_maps_to_canonical_events_with_usage_and_the_session_id() {
     let bin = bin_dir();
@@ -124,9 +184,8 @@ async fn a_turn_maps_to_canonical_events_with_usage_and_the_session_id() {
     let events = run_to_end(&mut exec, implement()).await;
     assert!(matches!(events.first(), Some(ExecEvent::SessionStarted(s)) if s.provider.is_known()));
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, ExecEvent::Delta(d) if d.text == "Working"))
+        !events.iter().any(|e| matches!(e, ExecEvent::Delta(_))),
+        "without `TokenDeltas` no delta is published"
     );
     let tool = events.iter().rev().find_map(|e| match e {
         ExecEvent::Entry(en) if en.kind == EntryKind::Tool => Some(en.clone()),

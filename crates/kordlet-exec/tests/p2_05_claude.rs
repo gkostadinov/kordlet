@@ -226,6 +226,83 @@ fn partial_turn() -> Vec<String> {
     ]
 }
 
+// P5-06 review: the session and its subagents write messages that interleave. Each writer's message keeps its own
+// buffers: another writer's start never clears them, a secret split across one writer's deltas is published whole
+// and redacted, and a delta out of order (a block that never started, a block started twice) drops that block's
+// buffer instead of publishing a fragment.
+#[tokio::test]
+async fn interleaved_subagent_messages_keep_their_own_buffers_and_never_publish_a_split_secret() {
+    let bin = bin_dir();
+    let event = |parent: Option<&str>, e: Value| {
+        serde_json::json!({"type": "stream_event", "event": e, "session_id": "s1", "parent_tool_use_id": parent})
+            .to_string()
+    };
+    let start = |parent, id: &str| {
+        event(
+            parent,
+            serde_json::json!({"type": "message_start", "message": {"id": id}}),
+        )
+    };
+    let block = |parent, i: u64| {
+        event(
+            parent,
+            serde_json::json!({"type": "content_block_start", "index": i, "content_block": {"type": "text"}}),
+        )
+    };
+    let delta = |parent, i: u64, text: &str| {
+        event(
+            parent,
+            serde_json::json!({"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": text}}),
+        )
+    };
+    let lines = vec![
+        start(None, "msg_a"),
+        block(None, 0),
+        delta(None, 0, "A says sk-ant-api03-abcdefgh"),
+        // A subagent starts its own message in the middle of A's secret.
+        start(Some("toolu_1"), "msg_b"),
+        block(Some("toolu_1"), 0),
+        delta(Some("toolu_1"), 0, "B says hi "),
+        delta(None, 0, "ijklmnopqrstuvwxyz0123 done "),
+        delta(Some("toolu_1"), 0, "and bye "),
+        // Out of order: a delta of a block that never started, and a block started twice mid-secret.
+        delta(Some("toolu_1"), 5, "orphan sk-ant-api03-zzzz "),
+        delta(None, 0, "then sk-ant-api03-qqqq"),
+        block(None, 0),
+        delta(None, 0, "rstuvwxyzabcdefgh tail "),
+        r#"{"type":"result","subtype":"success","result":"done","session_id":"s1"}"#.into(),
+    ];
+    let runner = Arc::new(ScriptedRunner::new([scripted(&lines, 0)]));
+    let mut cfg = config();
+    cfg.token_deltas = true;
+    let mut opts = options(bin.path(), runner, cfg);
+    opts.clock = Arc::new(Ticking(std::sync::atomic::AtomicU64::new(0)));
+    let mut exec = ClaudeCli::new(opts);
+    let events = run_to_end(&mut exec, SessionSpec::new("implement", std::env::temp_dir(), "go")).await;
+    let text = |id: &str| -> String {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                ExecEvent::Delta(d) if d.entry_id == id => Some(d.text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let a = text("msg_a:0");
+    assert_eq!(a, "A says [redacted] done then ", "{events:?}");
+    assert_eq!(text("msg_b:0"), "B says hi and bye ");
+    let all: String = events
+        .iter()
+        .filter_map(|e| match e {
+            ExecEvent::Delta(d) => Some(d.text.clone()),
+            _ => None,
+        })
+        .collect();
+    for fragment in ["sk-ant", "ijklmnop", "zzzz", "qqqq", "rstuvwxyz", "tail", "orphan"] {
+        assert!(!all.contains(fragment), "{fragment} in {all}");
+    }
+}
+
 // P5-06: with `TokenDeltas` the CLI is asked for its partial messages and the driver turns their text and thinking
 // deltas into `Delta` events, redacted and keyed as the entry the whole block becomes; the partial lines make no
 // transcript entry. Without it the argv is v1's and the same lines make no delta.
