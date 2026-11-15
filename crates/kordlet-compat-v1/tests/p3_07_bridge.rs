@@ -262,8 +262,33 @@ fn a_bridge_is_offered_only_to_workers_the_owner_selects_from_its_pins() {
     let j = p1_13_support::journal(dir.path());
     let enrolled = |w: &str| w == "worker-1" || w == "worker-2";
     let op = |req: Value| bridge::admin_op(&j, &enrolled, &req);
-    let root = repo().to_string_lossy().to_string();
-    let build = |workers: Value| json!({"op": "build", "workers": workers, "v1_root": root});
+    let build = |workers: Value| json!({"op": "build", "workers": workers});
+    // Only the flip's pinned tree, and only with the digest recorded when it was pinned.
+    let data = j.dir().to_path_buf();
+    let refused = op(build(json!(["worker-1"])));
+    assert!(refused["error"].as_str().unwrap().contains("no digest"), "{refused}");
+    kordlet_compat_v1::flip::pin_v1_tree(&repo(), &data).unwrap();
+    bridge::record_pinned_digest(&data).unwrap();
+    let elsewhere = op(json!({"op": "build", "workers": ["worker-1"], "v1_root": repo().to_string_lossy()}));
+    assert!(
+        elsewhere["error"]
+            .as_str()
+            .unwrap()
+            .contains("only from the flip's pinned"),
+        "a request names no tree: {elsewhere}"
+    );
+    let readme = bridge::default_root(&data).join("pyproject.toml");
+    let original = std::fs::read(&readme).unwrap();
+    std::fs::write(&readme, b"[project]\nname = \"changed\"\n").unwrap();
+    let changed = op(build(json!(["worker-1"])));
+    assert!(
+        changed["error"]
+            .as_str()
+            .unwrap()
+            .contains("changed since it was pinned"),
+        "{changed}"
+    );
+    std::fs::write(&readme, original).unwrap();
     let refused = op(build(json!(["worker-1"])));
     assert_eq!(refused["ok"], false);
     assert!(

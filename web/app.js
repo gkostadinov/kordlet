@@ -79,6 +79,12 @@ export function createApp(o = {}) {
       base: o.base,
       after: seq,
       onFrame: (f) => {
+        if (f.event === "session.ended") {
+          // The session was revoked or expired: the stream will not reconnect; the shell shows the sign-in.
+          unfollow = null;
+          store.emit("signed-out", "*");
+          return;
+        }
         store.apply(f);
         if (f.event === "resync") void reload();
       },

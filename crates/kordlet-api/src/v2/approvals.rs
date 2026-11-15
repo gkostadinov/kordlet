@@ -108,7 +108,7 @@ async fn submit_decision(
 /// the exact configured `Origin` and an `Idempotency-Key` of 8–128 plain characters; from a bearer client, an
 /// `Origin` it sends must be exact and a key it sends must be valid.
 pub(crate) fn require_mutation_headers(state: &AppState, headers: &HeaderMap) -> Result<(), V2Error> {
-    let browser = !headers.contains_key(http::header::AUTHORIZATION);
+    let browser = !crate::auth::identity::bearer_client(headers);
     if browser || headers.contains_key(http::header::ORIGIN) {
         state.auth.require_exact_origin(headers)?;
     }

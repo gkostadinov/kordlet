@@ -181,12 +181,36 @@ async fn every_v2_mutation_route_refuses_a_missing_origin_or_key() {
             StatusCode::FORBIDDEN,
             "{method} {route}: a browser's request without Origin: {answer}"
         );
+        // An empty Authorization header is no bearer credential: still a browser's request.
+        let (status, answer) = send(
+            &router,
+            &method,
+            &path,
+            &[
+                ("authorization", ""),
+                ("cookie", &cookie),
+                ("idempotency-key", "key-0004"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{method} {route}: an empty Authorization without Origin: {answer}"
+        );
         let (status, answer) = send(&router, &method, &path, &[("cookie", &cookie), ("origin", ORIGIN)]).await;
         if kordlet_api::server::KEYLESS.iter().any(|k| route.starts_with(k)) {
-            // v1's page subscribes without a key, from the exact origin only.
-            assert_ne!(
-                answer["error"]["code"], "idempotency_key_required",
-                "{method} {route}: keyless"
+            // v1's page subscribes without a key, from the exact origin only: the request reaches the route, which
+            // answers the empty body (or the unknown subscription) itself.
+            let want = if method == Method::DELETE {
+                (StatusCode::NOT_FOUND, Some("not_found"))
+            } else {
+                (StatusCode::UNPROCESSABLE_ENTITY, Some("unprocessable"))
+            };
+            assert_eq!(
+                (status, answer["error"]["code"].as_str()),
+                want,
+                "{method} {route}: keyless: {answer}"
             );
             let (status, _) = send(
                 &router,

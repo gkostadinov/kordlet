@@ -86,14 +86,23 @@ async fn stream_ends_after(r: &Rig, end: impl AsyncFnOnce(&Rig, &str)) {
     let response = open(&router, &cookie).await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut body = response.into_body();
-    // While the session lives, patches arrive.
+    // While the session lives, patches arrive: every event of the commit, up to the journal's head.
     commit(&state, 1).await;
-    let (text, ended) = read_until(&mut body, |t| t.contains("id: ")).await;
-    assert!(!ended && text.contains("id: "), "{text}");
+    let head = state
+        .controller
+        .journal()
+        .readers()
+        .head()
+        .unwrap()
+        .map_or(0, |c| c.seq);
+    let last = format!("id: {head}\n");
+    let (text, ended) = read_until(&mut body, |t| t.contains(&last)).await;
+    assert!(!ended && text.contains(&last), "{text}");
     end(r, &cookie).await;
-    // The next patch is not sent: the stream says why and ends.
-    commit(&state, 2).await;
+    // Idle, with no patch to send, the stream still notices within its look interval: it says why and ends, and a
+    // patch committed after that is never sent.
     let (text, ended) = read_until(&mut body, |_| false).await;
+    commit(&state, 2).await;
     assert!(ended, "the stream ended: {text}");
     assert!(text.contains("event: session.ended"), "{text}");
     assert!(text.contains("\"code\":\"session_ended\""), "{text}");
@@ -104,6 +113,28 @@ async fn stream_ends_after(r: &Rig, end: impl AsyncFnOnce(&Rig, &str)) {
     );
     // A reconnect is refused.
     assert_eq!(open(&router, &cookie).await.status(), StatusCode::FORBIDDEN);
+}
+
+// The stream's looks read the stored session without refreshing it: a session idle for minutes keeps the last_seen
+// of its last request, however long its stream stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_streams_looks_never_refresh_last_seen() {
+    let r = rig();
+    let state = r.state();
+    let router = app(state.clone(), Vec::new());
+    let cookie = session(&r).await;
+    let seen = || async { r.auth.devices(&cookie).await.unwrap()["sessions"][0]["last_seen"].clone() };
+    let before = seen().await;
+    let response = open(&router, &cookie).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    r.clock.advance_secs(120);
+    // Several looks (one a second), and a patch.
+    tokio::time::sleep(kordlet_api::v2::stream::RECHECK * 3).await;
+    commit(&state, 1).await;
+    let (text, ended) = read_until(&mut body, |t| t.contains("id: ")).await;
+    assert!(!ended && text.contains("id: "), "the session lives: {text}");
+    assert_eq!(seen().await, before, "the stream refreshed nothing");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -236,6 +236,9 @@ fn run_flip(matches: &ArgMatches) -> Result<Value, Failure> {
     if let Some(root) = matches.get_one::<String>("pin") {
         flip::pin_v1_tree(&cwd.join(root), &target.data_dir)
             .map_err(|e| Failure(format!("cannot pin the v1 tree: {e}")))?;
+        // What the handover socket compares with before it builds a bridge from the pinned tree.
+        kordlet_compat_v1::bridge::record_pinned_digest(&target.data_dir)
+            .map_err(|e| Failure(format!("cannot record the pinned v1 tree's digest: {e}")))?;
     }
     let live = controller::open_journal(&target.data_dir, clock.clone(), head_key.clone(), floor)?;
     // A dry run works on a copy of the journal and of the v1 database, and keeps nothing.

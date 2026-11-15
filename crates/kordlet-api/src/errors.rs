@@ -60,6 +60,20 @@ impl ApiError {
         }
     }
 
+    /// The stable v2 code of this cause (`docs/v2/api.md`), carried on its response as [`ErrorCode`].
+    pub fn code(&self) -> &'static str {
+        match self {
+            ApiError::BadRequest(_) => "bad_request",
+            ApiError::Auth(_) => "auth",
+            ApiError::Forbidden(_) => "forbidden",
+            ApiError::Conflict(_) => "conflict",
+            ApiError::NotFound | ApiError::NotFoundText(_) => "not_found",
+            ApiError::UnknownRoute => "unknown_route",
+            ApiError::RateLimited(_) => "rate_limited",
+            ApiError::Internal => "internal",
+        }
+    }
+
     /// The `error` text of the body.
     pub fn message(&self) -> String {
         match self {
@@ -81,9 +95,15 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+/// The v2 code of an error response written in v1's shape, so the `/api/v2` error envelope names the cause rather than
+/// only its status (`server::app`). Never part of the body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorCode(pub &'static str);
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut response = json_reply(self.status(), &serde_json::json!({"error": self.message()}));
+        response.extensions_mut().insert(ErrorCode(self.code()));
         if matches!(self, ApiError::RateLimited(_)) {
             response
                 .headers_mut()
@@ -330,19 +350,7 @@ impl V2Error {
 
     /// The stable code: the one given, else the status's.
     pub fn code(&self) -> &'static str {
-        if let Some(code) = self.code {
-            return code;
-        }
-        match self.cause {
-            ApiError::BadRequest(_) => "bad_request",
-            ApiError::Auth(_) => "auth",
-            ApiError::Forbidden(_) => "forbidden",
-            ApiError::Conflict(_) => "conflict",
-            ApiError::NotFound | ApiError::NotFoundText(_) => "not_found",
-            ApiError::UnknownRoute => "unknown_route",
-            ApiError::RateLimited(_) => "rate_limited",
-            ApiError::Internal => "internal",
-        }
+        self.code.unwrap_or_else(|| self.cause.code())
     }
 }
 

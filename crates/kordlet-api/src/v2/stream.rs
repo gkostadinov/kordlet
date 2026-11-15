@@ -9,8 +9,10 @@
 //! read through its own route). An event with no patch still sends its `id`, so the client's cursor moves. A client
 //! that falls too far behind gets `resync` with the last sequence it saw and the stream ends; it reconnects with that
 //! as `Last-Event-ID`. The owner only, checked when the stream opens and again before every patch and at least every
-//! [`RECHECK`] while deltas or keep-alives flow: once the credentials it opened with no longer name the owner (the
-//! session was revoked, logged out or expired), the stream sends `session.ended` and ends, and a reconnect is refused.
+//! [`RECHECK`], idle or not: once the credentials it opened with no longer name the owner (the session was revoked,
+//! logged out or expired), the stream sends `session.ended` and ends, and a reconnect is refused. A session's expiry is
+//! checked locally on every look; the stored sessions are read at most once per [`RECHECK`], without refreshing the
+//! session's `last_seen`. A storage error is retried, and only [`TRANSIENT_LIMIT`] failures in a row end the stream.
 //!
 //! **Ephemeral frames.** Token deltas (`delta`) fan out from memory and carry no `id`: they are never replayed.
 //! Drivers emit deltas; the worker coalesces them every 30 to 50 ms and posts them to `/api/v2/workers/<id>/deltas`;
@@ -199,33 +201,93 @@ fn resume_after(state: &AppState, headers: &http::HeaderMap) -> Result<i64, ApiE
 enum Source {
     Patch(kordlet_controller::bus::StreamItem),
     Delta(Option<String>),
+    /// A look at the viewer, every [`RECHECK`].
+    Tick,
     /// The bus ended: so does the response, and the client reconnects.
     End,
 }
 
-/// How long a stream sends deltas and keep-alives between two checks of its viewer. Every patch is checked.
+/// The longest a stream goes between two looks at its viewer, and the most often it reads the stored sessions.
 pub const RECHECK: Duration = Duration::from_secs(1);
+/// Storage errors in a row after which a stream ends rather than go on unchecked.
+pub const TRANSIENT_LIMIT: u32 = 30;
 
 /// Who a stream is for, checked again while it runs: the credentials it opened with must still name the owner.
 struct Viewer {
     live: kordlet_controller::Handle,
     auth: crate::auth::identity::Auth,
     headers: http::HeaderMap,
-    checked: std::time::Instant,
+    /// A browser's session cookie: its expiry is known locally, its revocation from the stored sessions.
+    cookie: Option<String>,
+    expires_us: Option<i64>,
+    read_at: Option<std::time::Instant>,
+    failures: u32,
 }
 
 impl Viewer {
-    /// The request's credentials again, as the stream opened with them: a session revoked, logged out or expired
-    /// since, or a node credential revoked, ends the stream.
+    fn new(state: &AppState, headers: http::HeaderMap) -> Viewer {
+        let bearer = crate::auth::identity::bearer_client(&headers);
+        let cookie = (!bearer)
+            .then(|| {
+                headers
+                    .get(http::header::COOKIE)
+                    .and_then(|c| c.to_str().ok())
+                    .map(str::to_string)
+            })
+            .flatten();
+        Viewer {
+            live: state.controller.clone(),
+            auth: state.auth.clone(),
+            headers,
+            cookie,
+            expires_us: None,
+            read_at: None,
+            failures: 0,
+        }
+    }
+
+    /// Whether the credentials the stream opened with still name the owner. `Err` with why when they no longer do;
+    /// `Ok` also while storage fails, up to [`TRANSIENT_LIMIT`] looks in a row.
     async fn recheck(&mut self) -> Result<(), String> {
-        let caller = self
-            .auth
-            .identify(&self.headers)
-            .await
-            .map_err(|e| ApiError::from(e).to_string())?;
-        require_owner(&caller).map_err(|e| e.to_string())?;
-        self.checked = std::time::Instant::now();
-        Ok(())
+        if self.expires_us.is_some_and(|t| self.auth.now().0 >= t) {
+            return Err("The session has expired".into());
+        }
+        if self.read_at.is_some_and(|t| t.elapsed() < RECHECK) {
+            return Ok(());
+        }
+        self.read_at = Some(std::time::Instant::now());
+        let looked = match &self.cookie {
+            // The stored session itself, read without refreshing its `last_seen`.
+            Some(cookie) => match self.auth.session(cookie).await {
+                Ok(Some(row)) => {
+                    self.expires_us = Some(row.expires_us);
+                    Ok(())
+                }
+                Ok(None) => Err(Some("The session was revoked, logged out or has expired".to_string())),
+                Err(crate::auth::identity::AuthError::Internal) => Err(None),
+                Err(e) => Err(Some(ApiError::from(e).to_string())),
+            },
+            None => match self.auth.identify(&self.headers).await {
+                Ok(caller) => require_owner(&caller).map_err(|e| Some(e.to_string())),
+                Err(crate::auth::identity::AuthError::Internal) => Err(None),
+                Err(e) => Err(Some(ApiError::from(e).to_string())),
+            },
+        };
+        match looked {
+            Ok(()) => {
+                self.failures = 0;
+                Ok(())
+            }
+            Err(Some(why)) => Err(why),
+            Err(None) => {
+                self.failures += 1;
+                if self.failures >= TRANSIENT_LIMIT {
+                    Err("The session could not be checked".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 }
 
@@ -246,22 +308,25 @@ async fn get_stream(
         let done = text.is_none();
         (!done).then_some((Source::Delta(text), rx))
     });
-    let merged = Box::pin(futures_util::stream::select(patches, deltas));
-    let watch = Viewer {
-        live: state.controller.clone(),
-        auth: state.auth.clone(),
-        headers,
-        checked: std::time::Instant::now(),
-    };
+    let ticks = futures_util::stream::unfold(tokio::time::interval(RECHECK), |mut every| async move {
+        every.tick().await;
+        Some((Source::Tick, every))
+    });
+    let merged = Box::pin(futures_util::stream::select(
+        futures_util::stream::select(patches, deltas),
+        ticks,
+    ));
+    let mut watch = Viewer::new(&state, headers);
+    // The look the stream opened with: it records the session's expiry.
+    if let Err(why) = watch.recheck().await {
+        return Err(ApiError::Forbidden(why));
+    }
     let stream = futures_util::stream::unfold((merged, watch, false), |(mut merged, mut watch, ended)| async move {
         if ended {
             return None;
         }
         let item = futures_util::StreamExt::next(&mut merged).await?;
-        let patch = matches!(item, Source::Patch(_));
-        if (patch || watch.checked.elapsed() >= RECHECK)
-            && let Err(why) = watch.recheck().await
-        {
+        if let Err(why) = watch.recheck().await {
             let frame = format!(
                 "event: session.ended\ndata: {}\n\n",
                 json!({"code": "session_ended", "message": why})
@@ -279,6 +344,7 @@ async fn get_stream(
                 true,
             ),
             Source::Delta(text) => (text.unwrap_or_default(), false),
+            Source::Tick => (String::new(), false),
             Source::End => return None,
         };
         Some((Ok::<_, std::io::Error>(text), (merged, watch, end)))

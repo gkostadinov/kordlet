@@ -495,7 +495,7 @@ impl Auth {
             None => "",
             Some(v) => v.to_str().map_err(|_| required())?,
         };
-        if authorization.is_empty() {
+        if !bearer_client(headers) {
             let cookie = headers
                 .get(http::header::COOKIE)
                 .and_then(|c| c.to_str().ok())
@@ -581,6 +581,15 @@ impl Auth {
             })
             .map(|n| n.id))
     }
+}
+
+/// Whether a request comes from a bearer client: it carries a non-empty `Authorization` header. An empty one is no
+/// credential, so the request is a browser's (its session cookie), for [`Auth::identify`] and for the v2 mutation
+/// headers alike.
+pub fn bearer_client(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::AUTHORIZATION)
+        .is_some_and(|v| !v.as_bytes().is_empty())
 }
 
 impl FromRequestParts<AppState> for Identity {

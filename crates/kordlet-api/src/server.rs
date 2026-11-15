@@ -95,7 +95,7 @@ fn keyless_headers(state: &AppState, headers: &http::HeaderMap) -> Result<(), cr
     if headers.contains_key(kordlet_types::api::common::IDEMPOTENCY_HEADER) {
         return crate::v2::approvals::require_mutation_headers(state, headers);
     }
-    if !headers.contains_key(http::header::AUTHORIZATION) || headers.contains_key(http::header::ORIGIN) {
+    if !crate::auth::identity::bearer_client(headers) || headers.contains_key(http::header::ORIGIN) {
         state.auth.require_exact_origin(headers)?;
     }
     Ok(())
@@ -105,6 +105,7 @@ fn keyless_headers(state: &AppState, headers: &http::HeaderMap) -> Result<(), cr
 fn v2_code(status: http::StatusCode, message: &str) -> &'static str {
     match status.as_u16() {
         400 => "bad_request",
+        401 => "unauthorized",
         403 => "forbidden",
         404 if message == "Unknown route" => "unknown_route",
         404 => "not_found",
@@ -131,10 +132,14 @@ async fn v2_errors(request: Request, next: Next) -> Response {
     if !v2 || !(response.status().is_client_error() || response.status().is_server_error()) {
         return response;
     }
-    let (mut parts, body) = response.into_parts();
+    let (parts, body) = response.into_parts();
+    // The cause's own code when it was an `ApiError`; else one from the status.
+    let known = parts.extensions.get::<crate::errors::ErrorCode>().map(|c| c.0);
     let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
-        let envelope = crate::errors::V2Error::from(ApiError::Internal);
-        return envelope.into_response();
+        // A body too large or unreadable to rewrite: keep its status, with a generic message.
+        let message = parts.status.canonical_reason().unwrap_or("Error").to_string();
+        let code = known.unwrap_or_else(|| v2_code(parts.status, &message));
+        return envelope_response(parts, code, message);
     };
     let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
     // Only exactly v1's body (one `error` text) is rewritten: any other JSON answer keeps every field it has.
@@ -151,7 +156,13 @@ async fn v2_errors(request: Request, next: Next) -> Response {
     } else {
         message
     };
-    let envelope = kordlet_types::api::common::ErrorEnvelope::new(v2_code(parts.status, &message), message);
+    let code = known.unwrap_or_else(|| v2_code(parts.status, &message));
+    envelope_response(parts, code, message)
+}
+
+/// A response with these parts (status and headers kept) and the v2 envelope as its body.
+fn envelope_response(mut parts: http::response::Parts, code: &str, message: String) -> Response {
+    let envelope = kordlet_types::api::common::ErrorEnvelope::new(code, message);
     let body = crate::errors::py_json(&serde_json::to_value(&envelope).unwrap_or(Value::Null));
     parts.headers.remove(http::header::CONTENT_LENGTH);
     parts.headers.insert(
@@ -363,5 +374,59 @@ mod tests {
         );
         assert_eq!(content_type(&headers(&[])), "text/plain");
         assert_eq!(content_type(&headers(&[("content-type", "garbage")])), "text/plain");
+    }
+
+    // The v2 error envelope takes its code from the cause where the cause is known, keeps every status (a body too
+    // large to rewrite keeps its own, with a generic message) and never touches /api/v1.
+    #[tokio::test]
+    async fn the_v2_envelope_keeps_the_status_and_names_the_cause() {
+        use axum::routing::get;
+        use http_body_util::BodyExt as _;
+        use tower::ServiceExt as _;
+        let app = Router::new()
+            .route(
+                "/api/v2/auth",
+                get(|| async { ApiError::Auth("passkey ceremony failed".into()) }),
+            )
+            .route(
+                "/api/v2/unauthorized",
+                get(|| async { (http::StatusCode::UNAUTHORIZED, "sign in").into_response() }),
+            )
+            .route(
+                "/api/v2/huge",
+                get(|| async { (http::StatusCode::PAYLOAD_TOO_LARGE, "x".repeat(200 * 1024)).into_response() }),
+            )
+            .route(
+                "/api/v1/auth",
+                get(|| async { ApiError::Auth("passkey ceremony failed".into()) }),
+            )
+            .layer(middleware::from_fn(v2_errors));
+        let get = |path: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(http::Request::get(path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+        let (status, body) = get("/api/v2/auth").await;
+        assert_eq!(status, http::StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "auth", "the cause's code, not the status's");
+        assert_eq!(body["error"]["message"], "passkey ceremony failed");
+        let (status, body) = get("/api/v2/unauthorized").await;
+        assert_eq!(
+            (status.as_u16(), body["error"]["code"].as_str()),
+            (401, Some("unauthorized"))
+        );
+        let (status, body) = get("/api/v2/huge").await;
+        assert_eq!(status, http::StatusCode::PAYLOAD_TOO_LARGE, "never turned into a 500");
+        assert_eq!(body["error"]["code"], "payload_too_large");
+        assert_eq!(body["error"]["message"], "Payload Too Large");
+        let (_, body) = get("/api/v1/auth").await;
+        assert_eq!(body, serde_json::json!({"error": "passkey ceremony failed"}));
     }
 }

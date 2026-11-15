@@ -120,6 +120,16 @@ export function createLive(connection: StreamConnection, fetchImpl: typeof fetch
       after: store.seq,
       onFrame: (f) => {
         if (stopped) return;
+        if (f.event === "session.ended") {
+          // The controller no longer accepts this access key as the owner's: a reconnect would be refused. Stop
+          // following for good and let the screens ask for a new key.
+          stopped = true;
+          wanted = false;
+          stopFollowing();
+          store.emit("stream", "stopped");
+          store.emit("signed-out", "*");
+          return;
+        }
         store.apply(f);
         if (f.event === "resync") {
           stopFollowing();

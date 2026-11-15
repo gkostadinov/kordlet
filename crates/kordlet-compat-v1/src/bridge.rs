@@ -21,12 +21,15 @@
 //! | Request | Response |
 //! |---|---|
 //! | `{"op": "status"}` | `{"ok": true, "bridge", "pins", "selected"}` |
-//! | `{"op": "build", "workers": [...], "channel"?, "v1_root"?}` | `{"ok": true, "bridge", "pins"}` |
+//! | `{"op": "build", "workers": [...], "channel"?}` | `{"ok": true, "bridge", "pins"}` |
 //! | `{"op": "select", "workers": [...]}` | `{"ok": true, "selected"}` |
 //! | `{"op": "clear"}` | `{"ok": true, "selected": []}` |
 //!
 //! `build` pins the channel's current signed release (`fleet` by default) for the named workers, which must be
-//! enrolled, builds the bridge from the pinned v1 tree of the flip (or `v1_root`) and publishes it. Publishing offers
+//! enrolled, builds the bridge from the pinned v1 tree of the flip and publishes it. A request names no tree: the
+//! socket builds only from `<data dir>/v1-handback/source`, and only while that tree still has the digest recorded
+//! when it was pinned ([`record_pinned_digest`]). A bridge from another tree is built offline
+//! (`kordlet admin handover build --v1-root`), never published through the socket. Publishing offers
 //! it to nobody and withdraws any earlier offer: a worker gets a bridge only once the owner selects it, and only a
 //! worker the published pins name can be selected. Nothing else in Kordlet calls [`select`].
 
@@ -277,41 +280,52 @@ pub fn selected(journal: &Journal) -> Vec<String> {
 /// Chooses the workers that get the bridge (an empty list stops offering it). Every worker named must be one the
 /// published bridge's pins list: a bridge whose pins do not name a worker would update its tree for nothing.
 pub fn select(journal: &Journal, workers: &[String]) -> Result<(), BridgeError> {
-    if !workers.is_empty() {
-        let pinned = published_pins(journal)
-            .ok_or_else(|| BridgeError::Invalid("no bridge is published: build one first".into()))?
-            .workers;
-        if let Some(w) = workers.iter().find(|w| !pinned.contains(w)) {
-            return Err(BridgeError::Invalid(format!(
-                "the published bridge does not pin worker {w}; build one that does"
-            )));
-        }
-    }
     let value = serde_json::to_value(workers).map_err(|e| BridgeError::Invalid(e.to_string()))?;
+    let names = workers.to_vec();
+    // The pins are checked in the writer's transaction, so a bridge published meanwhile is the one checked.
     journal
         .writer()
-        .submit(move |tx| tx.put_setting(SELECTED_KEY, &value))
+        .submit(move |tx| {
+            if !names.is_empty() {
+                let pins: Option<Pins> = tx.setting(PINS_KEY)?.and_then(|v| serde_json::from_value(v).ok());
+                let Some(pins) = pins else {
+                    return Ok(Err("no bridge is published: build one first".to_string()));
+                };
+                if let Some(w) = names.iter().find(|w| !pins.workers.contains(w)) {
+                    return Ok(Err(format!(
+                        "the published bridge does not pin worker {w}; build one that does"
+                    )));
+                }
+            }
+            tx.put_setting(SELECTED_KEY, &value)?;
+            Ok(Ok(()))
+        })
         .wait()
-        .map(|_| ())
-        .map_err(|e| BridgeError::Io(e.to_string()))
+        .map_err(|e| BridgeError::Io(e.to_string()))?
+        .value
+        .map_err(BridgeError::Invalid)
 }
 
-/// The bridge a worker is offered: the published one when the worker is selected.
+/// The bridge a worker is offered: the published one when the worker is selected. Both settings are read in one
+/// read transaction, so a bridge published between the two reads is never offered under an older selection.
 pub fn offer(journal: &Journal, worker: &str) -> Option<BridgeInfo> {
-    let read = journal.readers();
-    let selected: Vec<String> = read
-        .setting(SELECTED_KEY)
-        .ok()
-        .flatten()
+    let (selected, bridge) = journal
+        .readers()
+        .with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let selected = kordlet_journal::settings::get(&tx, SELECTED_KEY)?;
+            let bridge = kordlet_journal::settings::get(&tx, BRIDGE_KEY)?;
+            tx.finish()?;
+            Ok((selected, bridge))
+        })
+        .ok()?;
+    let selected: Vec<String> = selected
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
     if !selected.iter().any(|w| w == worker) {
         return None;
     }
-    read.setting(BRIDGE_KEY)
-        .ok()
-        .flatten()
-        .and_then(|v| serde_json::from_value(v).ok())
+    bridge.and_then(|v| serde_json::from_value(v).ok())
 }
 
 /// The bundle bytes of an offered bridge.
@@ -323,6 +337,39 @@ pub fn bundle_bytes(journal: &Journal, info: &BridgeInfo) -> Option<Vec<u8>> {
 /// Where a bridge build reads the v1 tree from by default: the pinned copy of the flip.
 pub fn default_root(data_dir: &Path) -> PathBuf {
     data_dir.join(crate::flip::PINNED_SOURCE)
+}
+
+/// Where the digest of the pinned tree is recorded, beside it.
+pub fn pinned_digest_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(format!("{}.digest", crate::flip::PINNED_SOURCE))
+}
+
+/// Records the v1 digest of the pinned tree (`compute_version` of what it holds), as `kordlet admin flip --pin` does
+/// right after pinning. Answers the digest.
+pub fn record_pinned_digest(data_dir: &Path) -> Result<String, BridgeError> {
+    let digest = compute_version(&tree_files(&default_root(data_dir))?);
+    kordlet_proc::atomic_write(&pinned_digest_path(data_dir), digest.as_bytes(), true)
+        .map_err(|e| BridgeError::Io(e.to_string()))?;
+    Ok(digest)
+}
+
+/// The pinned tree, when it still has the digest recorded when it was pinned.
+pub fn checked_pinned_root(data_dir: &Path) -> Result<PathBuf, BridgeError> {
+    let root = default_root(data_dir);
+    let recorded = std::fs::read_to_string(pinned_digest_path(data_dir)).map_err(|_| {
+        BridgeError::Invalid(
+            "no digest of the pinned v1 tree was recorded when it was pinned: check the tree, then record it with \
+             `kordlet admin handover record-pin`"
+                .into(),
+        )
+    })?;
+    let now = compute_version(&tree_files(&root)?);
+    if recorded.trim() != now {
+        return Err(BridgeError::Invalid(
+            "the pinned v1 tree changed since it was pinned; no bridge is built from it".into(),
+        ));
+    }
+    Ok(root)
 }
 
 /// The pins of a bridge for `workers`: the channel's current signed release, its version and one binary per target.
@@ -395,13 +442,12 @@ pub fn admin_op(journal: &Journal, enrolled: &dyn Fn(&str) -> bool, req: &serde_
                 .get("channel")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("fleet");
-            let root = req
-                .get("v1_root")
-                .and_then(serde_json::Value::as_str)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| default_root(journal.dir()));
-            let built = pins_from_release(journal, &workers, channel)
-                .and_then(|pins| build(&root, &pins))
+            if req.get("v1_root").is_some() {
+                return fail(&"the handover socket builds only from the flip's pinned v1 tree");
+            }
+            let built = checked_pinned_root(journal.dir())
+                .and_then(|root| pins_from_release(journal, &workers, channel).map(|pins| (root, pins)))
+                .and_then(|(root, pins)| build(&root, &pins))
                 .and_then(|bridge| publish(journal, &bridge).map(|()| bridge));
             match built {
                 Ok(_) => state(journal),

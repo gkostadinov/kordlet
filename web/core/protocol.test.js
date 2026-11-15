@@ -67,6 +67,22 @@ test("a dropped stream reconnects after the last sequence it saw, and a resync a
   assert.deepEqual(ids.slice(0, 3), [3, 4, "resync"]);
 });
 
+test("a session.ended frame stops the stream for good instead of reconnecting", async () => {
+  const encoder = new TextEncoder();
+  const body = (text) => new ReadableStream({ start(c) { c.enqueue(encoder.encode(text)); c.close(); } });
+  const f = fakeFetch(() =>
+    new Response(body('id: 3\n\nevent: session.ended\ndata: {"code": "session_ended", "message": "revoked"}\n\n'), { status: 200 }),
+  );
+  const seen = [];
+  const states = [];
+  follow({ fetch: f.fn, after: 2, retryMs: 1, onFrame: (fr) => seen.push(fr.event ?? fr.id), onState: (s) => states.push(s) });
+  for (let i = 0; i < 100 && !states.includes("stopped"); i++) await new Promise((r) => setTimeout(r, 5));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(f.calls.length, 1, "no reconnect");
+  assert.deepEqual(seen, ["seq", "session.ended"]);
+  assert.deepEqual(states, ["open", "stopped"]);
+});
+
 test("markdown is escaped first, then a safe subset is rendered", () => {
   const html = renderMarkdown("# Plan\n\nUse **bold** and `<b>code</b>` and [a link](https://example.com).\n\n- one\n- two\n\n<script>x</script>");
   assert.match(html, /<h3>Plan<\/h3>/);

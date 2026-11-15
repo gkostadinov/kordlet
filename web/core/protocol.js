@@ -161,7 +161,8 @@ export function parseFrames(text) {
 
 /**
  * Follows `/api/v2/stream` from `after` (a journal sequence; `null` for live from now), calling `onFrame` for every
- * frame in order. Reconnects after a drop from the last sequence seen; on `resync`, from its `last_seq`. Returns a
+ * frame in order. Reconnects after a drop from the last sequence seen; on `resync`, from its `last_seq`. On
+ * `session.ended` it passes the frame on and stops for good: the caller asks the user to sign in. Returns a
  * function that stops it.
  * @param {{base?: string, fetch?: typeof fetch, headers?: Record<string, string>, after?: number | null,
  *   onFrame: (f: StreamFrame) => void, onState?: (s: "open" | "retrying" | "stopped") => void,
@@ -196,6 +197,13 @@ export function follow(o) {
       const { frames, rest } = parseFrames(buffer);
       buffer = rest;
       for (const f of frames) {
+        if (f.event === "session.ended") {
+          // The server ended the stream because the session no longer names the owner: a reconnect would be
+          // refused, so stop here and let the page ask to sign in.
+          o.onFrame(f);
+          stopped = true;
+          return;
+        }
         if (f.event === "resync") {
           // The patch stream ended: resume from the server's last sequence (`delta.resync` is only about deltas
           // and passes through as an ordinary frame).

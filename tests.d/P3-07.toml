@@ -5,5 +5,5 @@ package = "P3-07"
 [added]
 kordlet-compat-v1 = 6
 kordlet-worker = 2
-# `kordlet admin handover`: 3 tests, one of them Unix-only.
+# `kordlet admin handover`: 4 tests, 2 of them Unix-only, so 2 on the lowest platform.
 kordlet-cli = 2

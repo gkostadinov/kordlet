@@ -8,7 +8,15 @@
 //! - `clear` offers it to nobody; `status` shows the bridge, its pins and who it is offered to.
 //!
 //! Each is one request to the controller's handover socket (`kordlet_compat_v1::bridge`), which the controller serves
-//! in its private run directory to a peer running as its own OS user only; nothing else selects a worker.
+//! in its private run directory to a peer running as its own OS user only; nothing else selects a worker. The socket
+//! builds only from the flip's pinned v1 tree, while it still has the digest recorded when it was pinned.
+//!
+//! Two subcommands never reach the controller:
+//!
+//! - `build --v1-root <dir> --pins <file> --out <file>` builds a bridge from another tree offline and writes the
+//!   bundle; it is not published.
+//! - `record-pin` records the digest of the pinned tree, for a data directory pinned before `admin flip --pin`
+//!   recorded it. Check the tree first: the digest is what every later bridge build is compared with.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -51,10 +59,6 @@ pub fn request(matches: &ArgMatches) -> Result<Value, Failure> {
             if let Some(channel) = m.get_one::<String>("channel") {
                 req["channel"] = json!(channel);
             }
-            if let Some(root) = m.get_one::<String>("v1-root") {
-                let root = std::path::absolute(root).map_err(|e| Failure(format!("--v1-root: {e}")))?;
-                req["v1_root"] = json!(root.to_string_lossy());
-            }
             Ok(req)
         }
         _ => Err(Failure("name a subcommand: status, build, select or clear".into())),
@@ -77,7 +81,8 @@ pub fn command() -> Command {
                     Arg::new("worker")
                         .long("worker")
                         .value_name("ID")
-                        .required(true)
+                        .required_unless_present("v1-root")
+                        .conflicts_with("v1-root")
                         .action(ArgAction::Append)
                         .help("A worker the bridge pins (repeat for more)"),
                 )
@@ -92,8 +97,27 @@ pub fn command() -> Command {
                     Arg::new("v1-root")
                         .long("v1-root")
                         .value_name("DIR")
-                        .help("The v1 tree to build from (default: the pinned copy of the flip)"),
+                        .requires_all(["pins", "out"])
+                        .help("Build offline from this v1 tree and write the bundle; nothing is published"),
+                )
+                .arg(
+                    Arg::new("pins")
+                        .long("pins")
+                        .value_name("FILE")
+                        .requires("v1-root")
+                        .help("Offline: the pins (JSON: workers, version, binaries, channel)"),
+                )
+                .arg(
+                    Arg::new("out")
+                        .long("out")
+                        .value_name("FILE")
+                        .requires("v1-root")
+                        .help("Offline: where the bundle is written"),
                 ),
+        )
+        .subcommand(
+            target(Command::new("record-pin"))
+                .about("Record the digest of the flip's pinned v1 tree, after checking the tree (offline)"),
         )
         .subcommand(
             target(Command::new("select"))
@@ -103,10 +127,36 @@ pub fn command() -> Command {
         .subcommand(target(Command::new("clear")).about("Offer the bridge to nobody"))
 }
 
+/// Builds a bridge offline from `--v1-root` with `--pins`, writes the bundle to `--out` and answers its description.
+fn build_offline(m: &ArgMatches) -> Result<Value, Failure> {
+    let arg = |id: &str| {
+        m.get_one::<String>(id)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default()
+    };
+    let pins: kordlet_compat_v1::bridge::Pins =
+        serde_json::from_slice(&std::fs::read(arg("pins")).map_err(|e| Failure(format!("--pins: {e}")))?)
+            .map_err(|e| Failure(format!("--pins: {e}")))?;
+    let bridge = kordlet_compat_v1::bridge::build(&arg("v1-root"), &pins).map_err(|e| Failure(e.to_string()))?;
+    std::fs::write(arg("out"), &bridge.bytes).map_err(|e| Failure(format!("--out: {e}")))?;
+    Ok(json!({"ok": true, "bridge": bridge.info, "pins": bridge.pins, "published": false}))
+}
+
 fn handover(matches: &ArgMatches) -> Result<(), Failure> {
     let sub = matches.subcommand().map(|(_, m)| m).unwrap_or(matches);
-    let target = config::target(sub)?;
-    let answer = call(&target.run_dir, &request(matches)?)?;
+    let answer = match matches.subcommand() {
+        Some(("build", m)) if m.get_one::<String>("v1-root").is_some() => build_offline(m)?,
+        Some(("record-pin", m)) => {
+            let target = config::target(m)?;
+            let digest = kordlet_compat_v1::bridge::record_pinned_digest(&target.data_dir)
+                .map_err(|e| Failure(format!("cannot record the pinned tree's digest: {e}")))?;
+            json!({"ok": true, "pinned_digest": digest})
+        }
+        _ => {
+            let target = config::target(sub)?;
+            call(&target.run_dir, &request(matches)?)?
+        }
+    };
     println!("{}", serde_json::to_string_pretty(&answer)?);
     Ok(())
 }
@@ -199,19 +249,25 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let run_dir = dir.path().join("run");
         let data = dir.path().join("data");
+        // The flip pinned the v1 tree and recorded its digest: the socket builds from it, never from a named tree.
+        kordlet_proc::private_dir(&data).expect("data dir");
+        kordlet_compat_v1::flip::pin_v1_tree(Path::new(&repo()), &data).expect("pinned");
+        let digest = kordlet_compat_v1::bridge::record_pinned_digest(&data).expect("recorded");
         let handle = start(&data, &run_dir);
         let status = ask(&run_dir, &["status"]).await.expect("status");
         assert_eq!(status["bridge"], Value::Null);
         assert_eq!(status["selected"], json!([]));
-        let refused = ask(&run_dir, &["build", "--worker", "worker-9", "--v1-root", &repo()])
-            .await
-            .unwrap_err();
+        let refused = ask(&run_dir, &["build", "--worker", "worker-9"]).await.unwrap_err();
         assert!(refused.0.contains("not an enrolled worker"), "{}", refused.0);
         let refused = ask(&run_dir, &["select", "worker-1"]).await.unwrap_err();
         assert!(refused.0.contains("no bridge is published"), "{}", refused.0);
-        let built = ask(&run_dir, &["build", "--worker", "worker-1", "--v1-root", &repo()])
-            .await
-            .expect("built");
+        let built = ask(&run_dir, &["build", "--worker", "worker-1"]).await.expect("built");
+        assert_eq!(built["bridge"]["version"].as_str().map(str::len), Some(64));
+        assert_ne!(
+            built["bridge"]["version"],
+            json!(digest),
+            "the pins file changes the digest"
+        );
         assert_eq!(built["selected"], json!([]), "publishing offers it to nobody");
         assert_eq!(built["pins"]["workers"], json!(["worker-1"]));
         assert_eq!(built["pins"]["version"], "2.1.0", "the fleet release is pinned");
@@ -228,7 +284,7 @@ mod tests {
         let offered = kordlet_compat_v1::bridge::offer(&journal, "worker-1").expect("offered");
         assert_eq!(offered, serde_json::from_value(built["bridge"].clone()).unwrap());
         // A new bridge is offered to nobody until the owner selects again.
-        ask(&run_dir, &["build", "--worker", "worker-1", "--v1-root", &repo()])
+        ask(&run_dir, &["build", "--worker", "worker-1"])
             .await
             .expect("rebuilt");
         assert_eq!(kordlet_compat_v1::bridge::offer(&journal, "worker-1"), None);
@@ -237,6 +293,61 @@ mod tests {
         assert_eq!(cleared["selected"], json!([]));
         assert_eq!(kordlet_compat_v1::bridge::offer(&journal, "worker-1"), None);
         handle.shutdown().await;
+    }
+
+    // An offline build from another tree writes the bundle and publishes nothing; it never reaches a controller.
+    #[cfg(unix)]
+    #[test]
+    fn an_offline_build_writes_the_bundle_and_publishes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pins = dir.path().join("pins.json");
+        std::fs::write(
+            &pins,
+            json!({"workers": ["worker-1"], "version": "2.1.0",
+                "binaries": {"x86_64-unknown-linux-musl": {"sha256": "ab".repeat(32), "size": 7}}})
+            .to_string(),
+        )
+        .unwrap();
+        let out = dir.path().join("bridge.tar.gz");
+        let m = matches(&[
+            "build",
+            "--v1-root",
+            &repo(),
+            "--pins",
+            &pins.to_string_lossy(),
+            "--out",
+            &out.to_string_lossy(),
+        ]);
+        let (_, sub) = m.subcommand().unwrap();
+        let answer = build_offline(sub).expect("built");
+        assert_eq!(answer["published"], false);
+        assert_eq!(
+            std::fs::metadata(&out).unwrap().len(),
+            answer["bridge"]["size"].as_u64().unwrap()
+        );
+        assert!(
+            command()
+                .try_get_matches_from(["handover", "build", "--v1-root", "x"])
+                .is_err(),
+            "an offline build names its pins and its output"
+        );
+        assert!(
+            command()
+                .try_get_matches_from([
+                    "handover",
+                    "build",
+                    "--worker",
+                    "w",
+                    "--v1-root",
+                    "x",
+                    "--pins",
+                    "p",
+                    "--out",
+                    "o"
+                ])
+                .is_err(),
+            "and is never a published build"
+        );
     }
 
     #[test]
