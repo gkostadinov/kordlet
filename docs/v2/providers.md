@@ -40,6 +40,7 @@ every six hours while idle, and after an `auth`, `model` or `env` failure. "Logg
 - Metered keys for worker sessions go through a broker in the custody process: released per session, held in
   memory, limited to a model allowlist and a spend cap.
 - Endpoints must be HTTPS or loopback; plain HTTP to another host needs an explicit `allow_http` on that provider.
+  A key sent that way crosses the network in cleartext; `kordlet doctor` warns about it.
 
 ## API-loop providers for background roles
 
@@ -54,15 +55,32 @@ of the registry with its roles and cost basis, so role selection sees it.
 | `endpoint` | The base address; the wire's route (`/v1/messages` or `/v1/chat/completions`) is appended. Required |
 | `model` | The model asked for. Required |
 | `roles_allowed` | The roles the provider may hold, for example `["consolidator"]` or `["improver"]`. Required |
-| `key_file` | The file that holds the credential: a private regular file with one line. Required unless the endpoint is on loopback. Relative paths in `kordlet.toml` are resolved against its directory; the eval configuration takes absolute paths |
+| `key_file` | The file that holds the credential: a private regular file with one line, owned by the user Kordlet runs as, on a path without symlinks. Required unless `loopback_unauthenticated` is set. Relative paths in `kordlet.toml` are resolved against its directory; the eval configuration takes absolute paths |
+| `loopback_unauthenticated` | `true` lets a provider on a literal loopback address (`127.0.0.1` or `[::1]`) run without a `key_file`. Default `false` |
 | `allow_http` | `true` lets plain HTTP reach the endpoint's host when it is not loopback. Default `false` |
+| `account` | The controller account a metered improver's spend is charged to. Required for a metered provider named by `improver`; a local one needs none |
 | `cost_basis` | `local` or `metered`; the preset's when absent (`openai-compatible` is `local`, the others `metered`) |
 | `timeout_s` | The longest one turn may take, 1 to 600. Default 120 |
 | `max_tokens` | The model's output limit per turn, 1 to 65536. Default 4096 |
 
 The endpoint must be HTTPS, or HTTP on loopback, or HTTP to the host named with `allow_http`, without credentials,
-a query or a fragment. Redirects are never followed; a request is at most 4 MiB and an answer at most 4 MiB. The
-credential file is read for each turn and refused when others can read it; a refused file means no request is sent.
+a query or a fragment. Only the literal addresses `127.0.0.1` and `[::1]` count as loopback: `localhost` or another
+name is resolved like any host, so over plain HTTP it needs `allow_http`. The port is pinned, the scheme's default
+when the endpoint names none. Redirects are never followed; a request is at most 4 MiB and an answer at most 4 MiB. The
+credential file is read for each turn and refused when others can read it, when another user owns it, or when its
+path passes through a symlink (name its real path); a refused file means no request is sent. With `allow_http` the
+key is sent in cleartext: that is allowed for a network the owner trusts, and `kordlet doctor` warns about each such
+provider.
+
+**Loopback without a key.** Any process on the host can open a loopback port, so an unauthenticated local server
+answers whoever reaches it, and whatever listens on that port answers the controller. A loopback endpoint therefore
+needs a `key_file` like any other, or the owner's explicit `loopback_unauthenticated = true`, which accepts that any
+local process could serve or read these turns. Use it only on a host where every local user is trusted.
+
+**Which account pays.** A local provider (`cost_basis = "local"`) costs no account and runs the improver without an
+eval budget. A metered improver must name its controller account with `account`; its usage is charged to that
+account's eval budget alone, never to another account the controller holds, and a metered provider without one is
+refused when the configuration is read.
 The provider's reported usage (tokens, and the cost when it reports one) is logged for consolidation and goes to the
 eval budget for the improver.
 
@@ -79,6 +97,7 @@ preset = "openai-compatible"
 endpoint = "http://127.0.0.1:8080"
 model = "example-small-model"
 roles_allowed = ["consolidator"]
+loopback_unauthenticated = true
 
 [policy.model_providers.hosted]
 preset = "anthropic-api"
@@ -100,6 +119,7 @@ endpoint = "https://api.example.com"
 model = "example-model"
 key_file = "/path/to/keys/provider.key"
 roles_allowed = ["improver"]
+account = "example-account"
 ```
 
 ## Accounts and quota

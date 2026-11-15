@@ -594,7 +594,7 @@ mod tests {
         let grant = kordlet_testkit::sut::test_grant();
         let config = domain(
             json!({"local": {"preset": "openai-compatible", "endpoint": server.url(),
-            "model": "small", "roles_allowed": ["consolidator"]}}),
+            "model": "small", "roles_allowed": ["consolidator"], "loopback_unauthenticated": true}}),
         );
         let model = configured_model(&config, &grant, None).expect("the configured model");
         assert_eq!(model.id(), "local/small");
@@ -616,7 +616,7 @@ mod tests {
         assert_eq!(none.as_deref(), Some(kordlet_memory::consolidate::run::NO_MODEL));
         let other_role = domain(
             json!({"local": {"preset": "openai-compatible", "endpoint": server.url(),
-            "model": "small", "roles_allowed": ["judge"]}}),
+            "model": "small", "roles_allowed": ["judge"], "loopback_unauthenticated": true}}),
         );
         assert_eq!(
             configured_model(&other_role, &grant, None).err().as_deref(),

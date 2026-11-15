@@ -9,9 +9,11 @@
 //! | `endpoint` | The base address; the wire's route (`/v1/messages`, `/v1/chat/completions`) is appended |
 //! | `model` | The model asked for |
 //! | `roles_allowed` | The roles the provider may hold (`consolidator`, `improver`, ...) |
-//! | `key_file` | The file that holds the credential; a private regular file. Not needed on loopback |
+//! | `key_file` | The file that holds the credential: an absolute path to a private regular file the controller's user owns, reached through no symlink |
+//! | `loopback_unauthenticated` | `true` lets a loopback endpoint run without `key_file` (default `false`) |
 //! | `allow_http` | Plain HTTP to the endpoint's host when it is not loopback (default `false`) |
 //! | `cost_basis` | `local` or `metered`; the preset's when absent (`openai-compatible` is local) |
+//! | `account` | The controller account a metered provider's eval spend is charged to (the eval role needs it) |
 //! | `timeout_s` | The longest one turn may take, 1 to 600 (default 120) |
 //! | `max_tokens` | The model's output limit per turn, 1 to 65536 (default 4096) |
 //!
@@ -20,11 +22,17 @@
 //! a message names a value of the section.
 //!
 //! **Endpoint rules.** HTTPS, or HTTP on loopback, or HTTP to the host the owner named with `allow_http`; no
-//! credentials, query or fragment in the address. A provider that is not on loopback needs a `key_file`.
+//! credentials, query or fragment in the address. Loopback is the literal `127.0.0.1` or `[::1]` only: a name such as
+//! `localhost` goes through name resolution and counts as any other host. Every provider needs a `key_file`, except
+//! a loopback one the owner marked `loopback_unauthenticated`: any local process (an agent on a worker that shares
+//! the machine) can bind the port of a stopped local server and read what is sent to it, so an unauthenticated
+//! loopback endpoint is the owner's explicit choice. A key file together with `allow_http` sends the key in clear
+//! text; it is allowed (a model server on the owner's network) and `kordlet doctor` warns about it.
 //!
-//! **A turn.** The credential is read from `key_file` for each turn, through `kordlet_secrets::file::read_file`,
-//! which refuses a file that is not a private regular file (a file others can read, a symlink); a refused file is a
-//! refused turn and no request is sent. The request goes through `kordlet_net::Client` (the only crate that opens
+//! **A turn.** The credential is read from `key_file` for each turn: the path must be absolute and reach no symlink,
+//! the file must be owned by this process's user, and `kordlet_secrets::file::read_file` refuses a file that is not a
+//! private regular file (a file others can read, a symlink); a refused file is a refused turn and no request is sent.
+//! The request goes through `kordlet_net::Client` (the only crate that opens
 //! sockets) under a policy that allows plain HTTP only to the named host; redirects are never followed; the request
 //! body is at most [`MAX_REQUEST_BYTES`], the answer at most [`MAX_RESPONSE_BYTES`], and the turn has its timeout.
 //! The provider's reported usage (tokens, and the cost when it reports one) comes back with the turn. An error says
@@ -59,17 +67,25 @@ pub const MAX_MAX_TOKENS: u32 = 65_536;
 /// The Messages API version sent with every Anthropic request.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
-const KEYS: [&str; 9] = [
+const KEYS: [&str; 11] = [
     "preset",
     "endpoint",
     "model",
     "roles_allowed",
     "key_file",
+    "loopback_unauthenticated",
     "allow_http",
     "cost_basis",
+    "account",
     "timeout_s",
     "max_tokens",
 ];
+
+/// Whether a host is loopback by its literal address: `127.0.0.1` or `::1`. A name (`localhost`) is not: it goes
+/// through name resolution, which this check cannot vouch for.
+fn literal_loopback(host: Option<&str>) -> bool {
+    matches!(host, Some("127.0.0.1" | "[::1]"))
+}
 
 /// The wire format of a provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,12 +113,16 @@ pub struct ApiProvider {
     /// The address each turn is posted to: the endpoint with the wire's route.
     pub url: String,
     pub model: String,
-    /// The credential file; `None` on loopback without one.
+    /// The credential file; `None` only on a loopback endpoint marked `loopback_unauthenticated`.
     pub key_file: Option<PathBuf>,
-    /// The host (and port) plain HTTP may reach, when the owner allowed it for a host that is not loopback.
+    /// The host and port plain HTTP may reach, when the owner allowed it for a host that is not loopback.
     pub allow_http: Option<(String, Option<u16>)>,
     pub timeout: Duration,
     pub max_tokens: u32,
+    /// `local` or `metered`, as the registry has it.
+    pub cost_basis: CostBasis,
+    /// The controller account a metered provider's eval spend is charged to.
+    pub account: Option<String>,
 }
 
 impl ApiProvider {
@@ -237,7 +257,7 @@ fn provider_of(id: &str, entry: &Value) -> Result<(toml::Table, ApiProvider), St
     let request = Request::post(endpoint).map_err(|_| bad_endpoint())?;
     let url = &request.url;
     let host = url.host();
-    let loopback = host.as_ref().is_some_and(kordlet_net::policy::is_loopback_host);
+    let loopback = literal_loopback(url.host_str());
     if !matches!(url.scheme(), "http" | "https")
         || host.is_none()
         || !url.username().is_empty()
@@ -248,14 +268,36 @@ fn provider_of(id: &str, entry: &Value) -> Result<(toml::Table, ApiProvider), St
     {
         return Err(bad_endpoint());
     }
-    let allow_http =
-        (url.scheme() == "http" && !loopback).then(|| (url.host_str().unwrap_or_default().to_string(), url.port()));
+    // The port is pinned also when the address leaves it to the scheme's default.
+    let allow_http = (url.scheme() == "http" && !loopback).then(|| {
+        (
+            url.host_str().unwrap_or_default().to_string(),
+            url.port_or_known_default(),
+        )
+    });
     let key_file = str_key(id, entry, "key_file")?.map(PathBuf::from);
-    if key_file.is_none() && !loopback {
+    if key_file.as_deref().is_some_and(|k| !k.is_absolute()) {
+        return Err(format!("{SECTION}.{id}.key_file must be an absolute path"));
+    }
+    let unauthenticated = match entry.get("loopback_unauthenticated") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(format!("{SECTION}.{id}.loopback_unauthenticated must be true or false"));
+        }
+    };
+    if unauthenticated && !loopback {
         return Err(format!(
-            "{SECTION}.{id}.key_file is required for an endpoint that is not on loopback"
+            "{SECTION}.{id}.loopback_unauthenticated applies only to a 127.0.0.1 or [::1] endpoint"
         ));
     }
+    if key_file.is_none() && !unauthenticated {
+        return Err(format!(
+            "{SECTION}.{id}.key_file is required (a loopback endpoint without one needs \
+             loopback_unauthenticated = true)"
+        ));
+    }
+    let account = str_key(id, entry, "account")?.map(str::to_string);
     let roles: Vec<Role> = match entry.get("roles_allowed") {
         Some(Value::Array(items)) if !items.is_empty() => {
             let mut roles = Vec::new();
@@ -313,8 +355,36 @@ fn provider_of(id: &str, entry: &Value) -> Result<(toml::Table, ApiProvider), St
         allow_http,
         timeout: Duration::from_secs(timeout_s),
         max_tokens,
+        cost_basis,
+        account,
     };
     Ok((table, provider))
+}
+
+/// Where a key file may be: an absolute path that reaches it through no symlink (a folder on the way, or the file),
+/// owned by this process's user. `kordlet_secrets::file::read_file` then checks that it is a private regular file.
+pub fn key_file_placed(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("the provider's key_file must be an absolute path".into());
+    }
+    match kordlet_proc::fs::symlink_ancestor(std::path::Path::new("/"), path) {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return Err(
+                "the provider's key_file is refused: its path passes through a symlink; name its real path".into(),
+            );
+        }
+        Err(_) => return Err("the provider's key_file cannot be inspected".into()),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).map_err(|_| "the provider's key_file cannot be read".to_string())?;
+        if meta.uid() != kordlet_proc::peer::current_uid() {
+            return Err("the provider's key_file is refused: another user owns it".into());
+        }
+    }
+    Ok(())
 }
 
 /// What one turn used, as the provider reported it.
@@ -442,6 +512,7 @@ impl HttpModel {
             .timeout(self.provider.timeout)
             .max_body(MAX_RESPONSE_BYTES);
         if let Some(path) = &self.provider.key_file {
+            key_file_placed(path)?;
             let secret = kordlet_secrets::file::read_file(&self.grant, path).map_err(|_| {
                 "the provider's key_file is refused: it must be a private regular file holding one line".to_string()
             })?;
@@ -517,7 +588,15 @@ mod tests {
     }
 
     const LOCAL: &str = "[local]\npreset = \"openai-compatible\"\nendpoint = \"http://127.0.0.1:8080\"\nmodel = \"small\"\n\
-                         roles_allowed = [\"consolidator\"]\n";
+                         roles_allowed = [\"consolidator\"]\nloopback_unauthenticated = true\n";
+
+    /// Marks a test entry on `127.0.0.1:1` as an unauthenticated loopback endpoint.
+    fn opted_in(text: &str) -> String {
+        text.replace(
+            "endpoint = \"http://127.0.0.1:1\"\n",
+            "endpoint = \"http://127.0.0.1:1\"\nloopback_unauthenticated = true\n",
+        )
+    }
     const HOSTED: &str = "[hosted]\npreset = \"anthropic-api\"\nendpoint = \"https://api.example.com\"\nmodel = \"m\"\n\
                           key_file = \"/keys/hosted.key\"\nroles_allowed = [\"consolidator\", \"improver\"]\n\
                           timeout_s = 30\nmax_tokens = 2048\n";
@@ -595,7 +674,54 @@ mod tests {
                 .unwrap_err()
                 .contains("key_file is required")
         );
-        assert!(with("http://[::1]:9000", "").is_ok(), "loopback needs no key");
+        // Loopback needs a key too, unless the owner opts in; the opt-in is for a literal loopback address only.
+        assert!(
+            with("http://[::1]:9000", "")
+                .unwrap_err()
+                .contains("loopback_unauthenticated")
+        );
+        for literal in ["http://[::1]:9000", "http://127.0.0.1:9000"] {
+            let ok = with(literal, "loopback_unauthenticated = true\n").unwrap();
+            assert_eq!(ok.get("p").unwrap().key_file, None);
+            assert_eq!(ok.get("p").unwrap().allow_http, None, "{literal}");
+        }
+        assert!(with("http://127.0.0.1:9000", "key_file = \"/k\"\n").is_ok());
+        assert!(
+            with(
+                "https://api.example.com",
+                "key_file = \"/k\"\nloopback_unauthenticated = true\n"
+            )
+            .is_err()
+        );
+        // A name is not loopback: `localhost` resolves through the name service, so it is any other host.
+        assert!(with("http://localhost:8080", "loopback_unauthenticated = true\n").is_err());
+        assert!(
+            with("http://localhost:8080", "key_file = \"/k\"\n").is_err(),
+            "plain HTTP off loopback"
+        );
+        let named = with("http://localhost:8080", "key_file = \"/k\"\nallow_http = true\n").unwrap();
+        assert_eq!(
+            named.get("p").unwrap().allow_http,
+            Some(("localhost".to_string(), Some(8080)))
+        );
+        // The default port is pinned too.
+        let default_port = with("http://models.example.net", "key_file = \"/k\"\nallow_http = true\n").unwrap();
+        assert_eq!(
+            default_port.get("p").unwrap().allow_http,
+            Some(("models.example.net".to_string(), Some(80)))
+        );
+        assert!(
+            with("https://api.example.com", "key_file = \"keys/k\"\n")
+                .unwrap_err()
+                .contains("absolute")
+        );
+        let metered = with(
+            "https://api.example.com",
+            "key_file = \"/k\"\ncost_basis = \"metered\"\naccount = \"acct\"\n",
+        )
+        .unwrap();
+        let p = metered.get("p").unwrap();
+        assert_eq!((p.cost_basis, p.account.as_deref()), (CostBasis::Metered, Some("acct")));
     }
 
     // Every malformed entry is refused with the provider and key it concerns.
@@ -648,15 +774,15 @@ mod tests {
             ),
         ];
         for (text, needle) in cases {
-            let error = providers(text).unwrap_err();
+            let error = providers(&opted_in(text)).unwrap_err();
             assert!(error.contains(needle), "{needle}: {error}");
         }
         // A built-in id cannot be redefined.
         let builtin = crate::registry::claude_code().id;
-        let twice = providers(&format!(
+        let twice = providers(&opted_in(&format!(
             "[{builtin}]\npreset = \"openai-compatible\"\nendpoint = \"http://127.0.0.1:1\"\nmodel = \"m\"\n\
              roles_allowed = [\"consolidator\"]\n"
-        ))
+        )))
         .unwrap_err();
         assert!(twice.contains("defined twice"), "{twice}");
         assert!(ApiProviders::from_section(Some(&json!("x"))).is_err());
@@ -675,8 +801,10 @@ mod tests {
     #[test]
     fn the_key_file_must_be_private_and_lands_in_the_wires_header() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let key = dir.path().join("provider.key");
+        let tmp = tempfile::tempdir().unwrap();
+        // The real path: a temporary directory may itself be reached through a symlink (`/var` on macOS).
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        let key = dir.join("provider.key");
         std::fs::write(&key, "sk-test-0123456789abcdefghij\n").unwrap();
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
         let anthropic = model_for(&format!(
@@ -698,10 +826,41 @@ mod tests {
         let request = chat.request(&json!({})).unwrap();
         assert!(request.headers.get("authorization").unwrap().is_sensitive());
         assert_eq!(request.url.as_str(), "https://api.example.com/api/v1/chat/completions");
+        // A key file reached through a symlink, or through a symlinked folder, is refused before it is read.
+        let linked = dir.join("linked.key");
+        std::os::unix::fs::symlink(&key, &linked).unwrap();
+        let folder = dir.join("folder-link");
+        std::os::unix::fs::symlink(&dir, &folder).unwrap();
+        for path in [linked.clone(), folder.join("provider.key")] {
+            let through = model_for(&format!(
+                "[o]\npreset = \"openrouter\"\nendpoint = \"https://api.example.com/api\"\nmodel = \"m\"\n\
+                 key_file = \"{}\"\nroles_allowed = [\"consolidator\"]\n",
+                path.display()
+            ));
+            let refused = through.request(&json!({})).unwrap_err();
+            assert!(refused.contains("symlink"), "{}: {refused}", path.display());
+        }
+        assert!(
+            key_file_placed(&key).is_ok(),
+            "owned by this user, no symlink on the way"
+        );
+        assert!(key_file_placed(std::path::Path::new("keys/k")).is_err());
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
         let refused = chat.request(&json!({})).unwrap_err();
         assert!(refused.contains("key_file is refused"), "{refused}");
         assert!(!refused.contains("sk-test"));
+    }
+
+    // A key file another user owns is refused: `/etc/hosts` belongs to the administrator on every Unix test host.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_another_user_owns_is_refused() {
+        if kordlet_proc::peer::current_uid() == 0 {
+            return;
+        }
+        let real = std::fs::canonicalize("/etc/hosts").unwrap();
+        let refused = key_file_placed(&real).unwrap_err();
+        assert!(refused.contains("another user owns it"), "{refused}");
     }
 
     fn forge(dir: &std::path::Path, script: Value) -> kordlet_testkit::fake_endpoint::ForgeServer {
@@ -711,8 +870,44 @@ mod tests {
     fn local(url: &str, preset: &str) -> HttpModel {
         model_for(&format!(
             "[p]\npreset = \"{preset}\"\nendpoint = \"{url}\"\nmodel = \"small\"\ncost_basis = \"local\"\n\
-             roles_allowed = [\"consolidator\"]\ntimeout_s = 20\n"
+             roles_allowed = [\"consolidator\"]\ntimeout_s = 20\nloopback_unauthenticated = true\n"
         ))
+    }
+
+    // An answer larger than a turn may read and an answer that comes too late both end the turn with what failed.
+    #[test]
+    fn an_oversized_or_late_answer_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = "x".repeat(MAX_RESPONSE_BYTES + 1024);
+        let server = forge(
+            dir.path(),
+            json!([{"match": "POST /v1/chat/completions", "responses": [{"status": 200, "body": big}]}]),
+        );
+        let messages = [Message::User("x".into())];
+        let oversized = local(&server.url(), "openai-compatible")
+            .turn("s", &messages, Tools::Loop(&[]))
+            .unwrap_err();
+        assert!(oversized.contains("larger than a turn may read"), "{oversized}");
+        let slow = kordlet_testkit::fake_router::RouterServer::start(
+            &dir.path().join("slow"),
+            &[kordlet_testkit::fake_router::RouterScript {
+                answer: "delay".into(),
+                choice: 0,
+                probability: None,
+                model: None,
+                status: None,
+                delay_ms: Some(4_000),
+            }],
+        )
+        .unwrap();
+        let base = slow.url().trim_end_matches("/v1/route").to_string();
+        let late = model_for(&format!(
+            "[p]\npreset = \"openai-compatible\"\nendpoint = \"{base}\"\nmodel = \"small\"\n\
+             roles_allowed = [\"consolidator\"]\ntimeout_s = 1\nloopback_unauthenticated = true\n"
+        ))
+        .turn("s", &messages, Tools::Loop(&[]))
+        .unwrap_err();
+        assert!(late.contains("did not answer in time"), "{late}");
     }
 
     // Both wire formats over a loopback server: the request carries the model, the system prompt and the tools, and

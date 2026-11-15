@@ -3,7 +3,8 @@
 //! `kordlet doctor --config kordlet.toml` reads the configuration under the strict schema and then looks at the
 //! machine: the data directory (local disk, free space against the floor), the admin socket path, the listeners, every
 //! secret file the configuration refers to (a regular file, private, one line of 20 to 8,192 characters), passkeys, the
-//! enrolled projects and the tools workers use (`git`, `codex`, `claude`). It changes nothing and binds nothing.
+//! enrolled projects, the model providers that would send a key over plain HTTP, and the tools workers use (`git`,
+//! `codex`, `claude`). It changes nothing and binds nothing.
 //!
 //! Each check is `ok`, `warn` or `fail`. A thing that is simply not set up yet (a secret file that does not exist, a
 //! data directory that is not created, a tool that is not installed) is a warning, so the command can be run before an
@@ -196,6 +197,21 @@ pub fn diagnose(path: &Path, machine: &Machine) -> Vec<Check> {
                 config.unknown_flags.join(", ")
             ),
         ));
+    }
+    // A key sent over plain HTTP crosses the wire readable; the schema allows it (`allow_http`) for a trusted
+    // network, so it is a warning, not a failure.
+    if let Ok(providers) =
+        kordlet_exec::apiloop::transport::ApiProviders::from_section(config.domain_config().get("model_providers"))
+    {
+        for (id, provider) in &providers.providers {
+            if provider.key_file.is_some() && provider.allow_http.is_some() {
+                out.push(check(
+                    format!("model provider {id}"),
+                    Status::Warn,
+                    "sends its key in cleartext over plain HTTP (allow_http with a key_file)",
+                ));
+            }
+        }
     }
     let data = &config.server.data_dir;
     out.push(match (machine.fs_kind)(data) {
@@ -549,6 +565,31 @@ mod tests {
         if !cfg!(windows) {
             assert_eq!(status_of(&checks, "admin socket"), Status::Warn);
         }
+    }
+
+    // A key file with allow_http sends the key over plain HTTP: allowed, but doctor warns, naming only the provider.
+    #[test]
+    fn a_key_sent_over_plain_http_is_a_warning() {
+        let provider = |id: &str, endpoint: &str, extra: &str| {
+            format!(
+                "[policy.model_providers.{id}]\npreset = \"openai-compatible\"\nendpoint = \"{endpoint}\"\n\
+                 model = \"m\"\nkey_file = \"/keys/{id}.key\"\nroles_allowed = [\"consolidator\"]\n{extra}"
+            )
+        };
+        let (_dir, path) = setup(&format!(
+            "[secrets]\nadmin_token_file = \"a\"\n{}{}",
+            provider("plain", "http://models.example.net:8000", "allow_http = true\n"),
+            provider("tls", "https://models.example.net", "")
+        ));
+        let checks = diagnose(&path, &machine(100_000));
+        assert_eq!(status_of(&checks, "config"), Status::Ok, "{checks:?}");
+        let plain = checks
+            .iter()
+            .find(|c| c.name == "model provider plain")
+            .expect("warned");
+        assert_eq!(plain.status, Status::Warn);
+        assert!(!plain.detail.contains("example.net"), "{plain:?}");
+        assert!(checks.iter().all(|c| c.name != "model provider tls"), "{checks:?}");
     }
 
     #[test]

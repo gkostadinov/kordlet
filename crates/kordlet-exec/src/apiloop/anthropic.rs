@@ -82,10 +82,25 @@ pub fn parse(response: &Value) -> Result<ModelTurn, String> {
     for block in content {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => text.push_str(block.get("text").and_then(Value::as_str).unwrap_or("")),
+            // A call without its id, name or input cannot be answered: the turn is malformed, never echoed back.
             Some("tool_use") => tool_calls.push(ToolCall {
-                id: block.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
-                name: block.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-                input: block.get("input").cloned().unwrap_or(Value::Null),
+                id: block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("a tool call has no id")?
+                    .to_string(),
+                name: block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("a tool call has no name")?
+                    .to_string(),
+                input: block
+                    .get("input")
+                    .filter(|i| i.is_object())
+                    .cloned()
+                    .ok_or("a tool call has no input")?,
             }),
             _ => {}
         }
@@ -129,5 +144,15 @@ mod tests {
         let cut = parse(&json!({"content": [], "stop_reason": "max_tokens"})).unwrap();
         assert!(cut.truncated);
         assert!(parse(&json!({})).is_err());
+        // A tool call without its id, name or input is malformed: refused, never answered with null or "".
+        for block in [
+            json!({"type": "tool_use", "name": "read", "input": {}}),
+            json!({"type": "tool_use", "id": "", "name": "read", "input": {}}),
+            json!({"type": "tool_use", "id": "t", "input": {}}),
+            json!({"type": "tool_use", "id": "t", "name": "read"}),
+            json!({"type": "tool_use", "id": "t", "name": "read", "input": null}),
+        ] {
+            assert!(parse(&json!({"content": [block]})).is_err(), "{block}");
+        }
     }
 }

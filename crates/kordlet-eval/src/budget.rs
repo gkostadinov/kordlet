@@ -327,6 +327,32 @@ pub fn pick<'a>(
     metered_allowance_usd: f64,
 ) -> Result<Budget, String> {
     let mine: Vec<&Value> = accounts.into_iter().filter(|a| of_provider(a, provider)).collect();
+    pick_among(mine, steps, provider, now_s, metered_allowance_usd)
+}
+
+/// [`pick`] for the one controller account the owner named for a provider (`account` in its `model_providers`
+/// entry): never another account, so a provider id that happens to equal an account's id is never charged to it.
+pub fn pick_account<'a>(
+    accounts: impl IntoIterator<Item = &'a Value>,
+    steps: &[&Value],
+    account: &str,
+    now_s: i64,
+    metered_allowance_usd: f64,
+) -> Result<Budget, String> {
+    let named: Vec<&Value> = accounts
+        .into_iter()
+        .filter(|a| !account.is_empty() && text(a, "id") == account)
+        .collect();
+    pick_among(named, steps, account, now_s, metered_allowance_usd)
+}
+
+fn pick_among(
+    mine: Vec<&Value>,
+    steps: &[&Value],
+    provider: &str,
+    now_s: i64,
+    metered_allowance_usd: f64,
+) -> Result<Budget, String> {
     if mine.is_empty() {
         return Err(format!(
             "no account of {provider} is known, and evals spend only an account's surplus"

@@ -222,7 +222,17 @@ fn improver_of(
         return Ok(None);
     };
     providers.for_role(id, kordlet_exec::registry::Role::Improver)?;
-    Ok(providers.get(id).cloned())
+    let provider = providers.get(id).cloned();
+    // A metered provider's spend is charged to the account the owner names, never one found by the provider's id.
+    if let Some(p) = &provider
+        && p.cost_basis == kordlet_exec::registry::CostBasis::Metered
+        && p.account.is_none()
+    {
+        return Err(format!(
+            "model_providers.{id}.account must name the controller account a metered improver is charged to"
+        ));
+    }
+    Ok(provider)
 }
 
 /// The improver's model of a configuration: [`crate::improver::HttpImprover`] over its provider, on a runtime of
@@ -736,17 +746,28 @@ impl Observer {
     /// The account an improver session on `provider` may spend now (`crate::budget::pick`), from the account and
     /// step documents folded so far, less what earlier sessions spent in the same window that its reading does not
     /// show yet (`crate::budget::Budget::less_unreflected`).
-    fn eval_budget(&self, provider: &str, now_us: i64) -> Result<(crate::budget::Budget, Value), String> {
+    fn eval_budget(
+        &self,
+        charged: &crate::improver::ModelAccount,
+        now_us: i64,
+    ) -> Result<(crate::budget::Budget, Value), String> {
+        use crate::improver::ModelAccount;
         let accounts: Vec<Value> = self.folded.accounts.values().cloned().map(Value::Object).collect();
         let steps: Vec<Value> = self.folded.steps.values().cloned().map(Value::Object).collect();
         let steps: Vec<&Value> = steps.iter().collect();
-        let budget = crate::budget::pick(
-            &accounts,
-            &steps,
-            provider,
-            now_us.div_euclid(1_000_000),
-            self.metered_eval_usd,
-        )?;
+        let now_s = now_us.div_euclid(1_000_000);
+        let budget = match charged {
+            ModelAccount::Provider(provider) => {
+                crate::budget::pick(&accounts, &steps, provider, now_s, self.metered_eval_usd)?
+            }
+            ModelAccount::Named(account) if account.is_empty() => {
+                return Err("the improver's metered provider names no controller account".into());
+            }
+            ModelAccount::Named(account) => {
+                crate::budget::pick_account(&accounts, &steps, account, now_s, self.metered_eval_usd)?
+            }
+            ModelAccount::Local => return Err("a local model has no account to budget".into()),
+        };
         let budget = {
             let spent = self
                 .eval_spent
@@ -832,9 +853,13 @@ impl Observer {
         let seed = seed_for(scope, now_us);
         let run = match self.improver.as_deref() {
             None => improve(&self.store, scope, mode, self.custody, None, seed, now_us),
+            // A local model spends no metered allowance and no subscription window: no account, no budget to keep.
+            Some(model) if model.account() == crate::improver::ModelAccount::Local => {
+                fact.insert("account".into(), Value::Null);
+                improve(&self.store, scope, mode, self.custody, Some(model), seed, now_us)
+            }
             Some(model) => {
-                let provider = model.id().split('/').next().unwrap_or_default().to_string();
-                let (budget, account) = match self.eval_budget(&provider, now_us) {
+                let (budget, account) = match self.eval_budget(&model.account(), now_us) {
                     Ok(b) => b,
                     Err(why) => {
                         fact.insert("mode".into(), mode.as_str().into());
@@ -2760,8 +2785,9 @@ mod tests {
 
     const PROVIDERS: &str = "[model_providers.hosted]\npreset = \"anthropic-api\"\n\
                              endpoint = \"https://api.example.com\"\nmodel = \"m\"\nkey_file = \"/keys/hosted.key\"\n\
-                             roles_allowed = [\"improver\"]\n\n[model_providers.local]\npreset = \"openai-compatible\"\n\
-                             endpoint = \"http://127.0.0.1:8080\"\nmodel = \"small\"\nroles_allowed = [\"consolidator\"]\n";
+                             account = \"lab\"\nroles_allowed = [\"improver\"]\n\n[model_providers.local]\n\
+                             preset = \"openai-compatible\"\nendpoint = \"http://127.0.0.1:8080\"\nmodel = \"small\"\n\
+                             loopback_unauthenticated = true\nroles_allowed = [\"consolidator\", \"improver\"]\n";
 
     // The role picks up the improver's model when the configuration names a provider allowed the role, and starts
     // without one otherwise; a name that is not a provider allowed the role, or a relative key file, is refused.
@@ -2777,11 +2803,23 @@ mod tests {
         let without = parse_config(&format!("eval_dir = \"/x\"\n{PROVIDERS}")).unwrap();
         assert!(without.improver.is_none());
         assert!(improver_model(&without, &grant).unwrap().is_none());
+        let consolidator_only = PROVIDERS.replace("[\"consolidator\", \"improver\"]", "[\"consolidator\"]");
         assert!(
-            parse_config(&format!("eval_dir = \"/x\"\nimprover = \"local\"\n{PROVIDERS}"))
+            parse_config(&format!("eval_dir = \"/x\"\nimprover = \"local\"\n{consolidator_only}"))
                 .unwrap_err()
                 .contains("not allowed that role")
         );
+        // A metered improver names the account its spend is charged to; a local one needs none.
+        assert_eq!(model.account(), crate::improver::ModelAccount::Named("lab".into()));
+        let unnamed = PROVIDERS.replace("account = \"lab\"\n", "");
+        assert!(
+            parse_config(&format!("eval_dir = \"/x\"\nimprover = \"hosted\"\n{unnamed}"))
+                .unwrap_err()
+                .contains("model_providers.hosted.account")
+        );
+        let local = parse_config(&format!("eval_dir = \"/x\"\nimprover = \"local\"\n{PROVIDERS}")).unwrap();
+        let local_model = improver_model(&local, &grant).unwrap().unwrap();
+        assert_eq!(local_model.account(), crate::improver::ModelAccount::Local);
         assert!(
             parse_config(&format!("eval_dir = \"/x\"\nimprover = \"absent\"\n{PROVIDERS}"))
                 .unwrap_err()
@@ -2798,10 +2836,58 @@ mod tests {
                 .unwrap_err()
                 .contains("model_providers.p")
         );
-        // A shared host keeps every scope in `observe` whatever model is configured.
+        // The custody gate is untouched: with the scope set to `shadow`, a shared host keeps it in `observe` whatever
+        // model is configured, and an isolated host lets the improver act in `shadow`.
+        let shadow = JournalRow {
+            seq: 1,
+            ts_us: 1,
+            kind: "eval.mode_set".into(),
+            stream: "eval:mode:project:demo".into(),
+            cause: None,
+            payload: serde_json::json!({"scope": "project:demo", "mode": "shadow", "previous": "observe",
+                "custody": "isolated", "by": "owner", "at_us": 1}),
+        };
+        let now = 1_800_000_000_000_000;
+        for (custody, level, expected) in [
+            (Custody::SharedUser, IsolationLevel::SandboxOnly, Mode::Observe),
+            (Custody::Isolated, IsolationLevel::OsUser, Mode::Shadow),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = EvalStore::open(tmp.path(), custody, level).unwrap();
+            let mut o = Observer::new(store, custody).with_improver_model(local_model.clone());
+            o.pass(&mut Rows(vec![shadow.clone()]), now).unwrap();
+            assert_eq!(o.learning_mode("project:demo"), expected, "{custody:?}");
+        }
+    }
+
+    // The account an improver session is charged to: a named account only, never another one that happens to share
+    // the provider's id; a local model is not budgeted at all.
+    #[test]
+    fn the_improvers_spend_goes_to_the_named_account_only() {
+        let now = 1_800_000_000_000_000;
         let tmp = tempfile::tempdir().unwrap();
-        let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
-        let o = Observer::new(store, Custody::SharedUser).with_improver_model(model);
-        assert_eq!(o.learning_mode("project:demo"), Mode::Observe);
+        let store = EvalStore::open(tmp.path(), Custody::Isolated, IsolationLevel::OsUser).unwrap();
+        let mut o = Observer::new(store, Custody::Isolated);
+        // An account whose id equals a provider's id, and the account the owner named.
+        let mut hosted = lab_account(now);
+        hosted["id"] = serde_json::json!("hosted");
+        o.pass(
+            &mut Rows(vec![
+                fields(1, "account", "hosted", hosted, None),
+                fields(2, "account", "lab", lab_account(now), None),
+            ]),
+            now,
+        )
+        .unwrap();
+        use crate::improver::ModelAccount;
+        let (named, _) = o.eval_budget(&ModelAccount::Named("lab".into()), now).unwrap();
+        assert_eq!(named.account, "lab");
+        let missing = o.eval_budget(&ModelAccount::Named("nowhere".into()), now).unwrap_err();
+        assert!(missing.contains("no account of nowhere"), "{missing}");
+        assert!(o.eval_budget(&ModelAccount::Named(String::new()), now).is_err());
+        assert!(
+            o.eval_budget(&ModelAccount::Local, now).is_err(),
+            "a local model is never budgeted"
+        );
     }
 }

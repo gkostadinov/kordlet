@@ -99,6 +99,22 @@ pub trait ImproverModel: Send + Sync {
     fn last_usage(&self) -> Option<Usage> {
         None
     }
+    /// Which controller account a session's spend is charged to. The default reads the provider from
+    /// [`ImproverModel::id`] and looks for an account of that provider.
+    fn account(&self) -> ModelAccount {
+        ModelAccount::Provider(self.id().split('/').next().unwrap_or_default().to_string())
+    }
+}
+
+/// Where an improver session's spend is charged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelAccount {
+    /// The accounts of this provider, by its id.
+    Provider(String),
+    /// None: a local model spends no metered allowance and no subscription window, so it needs no account.
+    Local,
+    /// The one controller account the owner named for the provider.
+    Named(String),
 }
 
 /// The improver's model over HTTP: a provider the eval configuration names (`improver`, one of its
@@ -147,6 +163,17 @@ impl ImproverModel for HttpImprover {
 
     fn last_usage(&self) -> Option<Usage> {
         *self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// By the provider's cost basis: a local provider needs no account; a metered one is charged to the account its
+    /// entry names (the eval configuration refuses a metered improver without one).
+    fn account(&self) -> ModelAccount {
+        let provider = self.model.provider();
+        match (provider.cost_basis, &provider.account) {
+            (kordlet_exec::registry::CostBasis::Local, _) => ModelAccount::Local,
+            (_, Some(account)) => ModelAccount::Named(account.clone()),
+            (_, None) => ModelAccount::Named(String::new()),
+        }
     }
 }
 
@@ -918,7 +945,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let providers = kordlet_exec::apiloop::transport::ApiProviders::from_section(Some(&json!({"local": {
-            "preset": "anthropic-api", "endpoint": server.url(), "model": "small", "roles_allowed": ["improver"]}})))
+            "preset": "anthropic-api", "endpoint": server.url(), "model": "small", "roles_allowed": ["improver"], "loopback_unauthenticated": true}})))
         .unwrap();
         let provider = providers.get("local").unwrap().clone();
         let model =
