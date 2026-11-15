@@ -555,13 +555,22 @@ impl FxSessions {
     /// Opens `attempt`'s session now unless it is open: only for a running replay step at that attempt whose
     /// document holds lease terms, clamped to its provider's bounds, with what remains of the attempt's cap (also
     /// across a controller restart: the journaled spend counts). The new session is journaled at its whole cap before
-    /// it is opened, and the open names the custody process's start checked first. The relay of a turn calls it first.
+    /// it is opened, and the open names the custody process's start checked first.
     pub fn ensure(&self, attempt: &AttemptRef) -> Result<(), String> {
+        self.ensure_for(attempt, None)
+    }
+
+    /// [`FxSessions::ensure`] for a turn of `replicate`, which the relay of a turn calls first: refused once that
+    /// replicate's session was ended ([`FxSessions::end_replicate`]), checked under the lock its end takes, so a turn
+    /// racing the end never reopens a session for it.
+    pub fn ensure_for(&self, attempt: &AttemptRef, replicate: Option<u32>) -> Result<(), String> {
+        let ended = |a: &AttemptAccount| replicate.is_some_and(|r| a.replicates.contains_key(&r));
         let boot_id = self.check_boot().ok_or("the custody process could not be reached")?;
         self.load(attempt);
         let spent = {
             let accounts = self.accounts();
             match accounts.attempts.get(attempt) {
+                Some(a) if ended(a) => return Err("the replicate's session has ended".into()),
                 Some(a) if a.open_cap_usd.is_some() => return Ok(()),
                 Some(a) => a.spent_usd,
                 None => 0.0,
@@ -592,6 +601,9 @@ impl FxSessions {
         let opening = {
             let mut accounts = self.accounts();
             let account = accounts.attempts.entry(attempt.clone()).or_default();
+            if ended(account) {
+                return Err("the replicate's session has ended".into());
+            }
             if account.open_cap_usd.is_some() {
                 return Ok(());
             }
@@ -650,16 +662,18 @@ impl FxSessions {
     /// Ends `attempt`'s open session now, as its worker reported that `replicate`'s session ended (the next replicate
     /// is leased what remains of the cap when its first turn comes), and keeps what it settled at as that replicate's
     /// usage: answers it (`null` when its usage is unknown or no session was open). A replicate whose usage is known
-    /// already is answered as kept.
+    /// already is answered as kept. The replicate is marked ended under the lock before its session is ended, so a turn
+    /// of it that races the end is refused ([`FxSessions::ensure_for`]).
     pub fn end_replicate(&self, attempt: &AttemptRef, replicate: u32) -> Value {
         self.load(attempt);
         let open = {
-            let accounts = self.accounts();
-            match accounts.attempts.get(attempt) {
-                Some(a) if a.replicates.contains_key(&replicate) => return a.replicates[&replicate].clone(),
-                Some(a) => a.open_cap_usd.is_some(),
-                None => false,
+            let mut accounts = self.accounts();
+            let account = accounts.attempts.entry(attempt.clone()).or_default();
+            if let Some(kept) = account.replicates.get(&replicate) {
+                return kept.clone();
             }
+            account.replicates.insert(replicate, Value::Null);
+            account.open_cap_usd.is_some()
         };
         let ended = if open { Some(end(&self.config, attempt)) } else { None };
         let now = self.now_us();
@@ -1403,7 +1417,10 @@ mod tests {
             "kept, not ended twice"
         );
         assert_eq!(rig.fx.ops("end").len(), 1);
-        rig.sessions.ensure(&attempt()).unwrap();
+        let e = rig.sessions.ensure_for(&attempt(), Some(0)).unwrap_err();
+        assert!(e.contains("ended"), "an ended replicate's turn reopens nothing: {e}");
+        assert_eq!(rig.fx.ops("open").len(), 1);
+        rig.sessions.ensure_for(&attempt(), Some(1)).unwrap();
         assert!((rig.lease(1).spend_cap_usd - 0.4).abs() < 1e-9);
         *rig.fx.end.lock().unwrap() = json!({"ok": true, "usage": {"requests": 1, "cost_usd": 0.05}});
         assert_eq!(rig.sessions.end_replicate(&attempt(), 1)["cost_usd"], 0.05);

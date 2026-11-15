@@ -10,7 +10,8 @@
 //! egress proxy with only the provider's API hosts, and only on a node that attests `egress_enforced` and holds a
 //! fresh canary pass (so never on Windows). Candidate sessions are model sessions: without a configured model they
 //! are skipped and counted, never run on some default. When the session has ended the runner destroys its workspace,
-//! and only then hands the patch to the verifier lane: the oracle and the candidate never coexist.
+//! and only once every replicate's session has ended and its workspace is gone does it hand the patches to the
+//! verifier lane: the oracle and a candidate never coexist, also across replicates.
 //!
 //! The runner plans every label before it starts ([`Ledger::plan`]) and checks at the end that each planned label
 //! was produced exactly once; a stage reports the label it wrote under, so a duplicate label (one stage overwrote
@@ -305,7 +306,22 @@ fn prepare(git: &Git, case: &ReplayCase, env: &ReplayEnv, slot: &Path) -> Result
     Ok((workspace, base_repo))
 }
 
+/// One replicate between its session and its verification: its record so far, the session's outcome, its slot, its
+/// base copy, and whether its workspace was destroyed.
+struct Ran {
+    record: RunRecord,
+    session: Result<SessionOutcome, String>,
+    slot: PathBuf,
+    workspace: PathBuf,
+    base_repo: PathBuf,
+    destroyed: bool,
+}
+
 /// Replays `case` with the kit `kit_hash`, `replicates` times, on `node`; answers one record per replicate that ran.
+///
+/// Every replicate's session runs, and its workspace is destroyed, before any replicate is verified: no candidate
+/// session runs while any oracle material exists, also across replicates. A replicate's session is denied the other
+/// replicates' slots.
 pub fn replay(
     case: &ReplayCase,
     kit_hash: &str,
@@ -325,16 +341,32 @@ pub fn replay(
     let mut ledger = Ledger::plan(
         (0..replicates).flat_map(|r| ["session", "verify"].map(|stage| label(&case.case_id, kit_hash, r, stage))),
     );
-    let mut out = ReplayRun::default();
+    let slots: Vec<PathBuf> = (0..replicates)
+        .map(|r| {
+            let session_label = label(&case.case_id, kit_hash, r, "session");
+            env.work_root.join(format!(
+                "replay-{}",
+                &kordlet_types::hash::sha256_hex(session_label.as_bytes())[..16]
+            ))
+        })
+        .collect();
+    let destroy_all = |ran: &[Ran]| {
+        for r in ran {
+            destroy(&r.slot);
+        }
+    };
+    let mut ran: Vec<Ran> = Vec::new();
+    // Phase one: every replicate's session, its workspace destroyed as soon as it ended.
     for r in 0..replicates {
         // The node's facts can change during a long run (a canary going stale): checked before every replicate.
-        eligible(node)?;
+        if let Err(e) = eligible(node) {
+            destroy_all(&ran);
+            return Err(e.into());
+        }
         let session_label = label(&case.case_id, kit_hash, r, "session");
-        let slot = env.work_root.join(format!(
-            "replay-{}",
-            &kordlet_types::hash::sha256_hex(session_label.as_bytes())[..16]
-        ));
+        let slot = slots[r as usize].clone();
         if std::fs::symlink_metadata(&slot).is_ok() {
+            destroy_all(&ran);
             return Err(ReplayError::NotFresh);
         }
         let prepared = prepare(&git, case, env, &slot);
@@ -342,17 +374,21 @@ pub fn replay(
             Ok(p) => p,
             Err(e) => {
                 destroy(&slot);
+                destroy_all(&ran);
                 return Err(e);
             }
         };
         let scratch = slot.join("scratch");
         let mut deny: Vec<&Path> = vec![&base_repo, &scratch, &env.lane_dir];
         deny.extend(env.checkouts.iter().map(PathBuf::as_path));
+        // The other replicates' slots: their base copies and whatever their sessions left.
+        deny.extend(slots.iter().filter(|s| **s != slot).map(PathBuf::as_path));
         let profile = replay_profile(&workspace, &env.mirror, &env.eval_dir, &deny);
         // A workspace inside a denied path (a work root under a checkout or the lane) is not a confined session.
         let inside_denied = profile.deny_paths.iter().any(|d| workspace.starts_with(d));
         if profile.is_bypass() || profile.writable() != Some(vec![workspace.clone()]) || inside_denied {
             destroy(&slot);
+            destroy_all(&ran);
             return Err(ReplayError::Unconfined);
         }
         let spec = SessionSpec {
@@ -388,6 +424,29 @@ pub fn replay(
         }
         // The candidate's sandbox is destroyed before any oracle material exists.
         let destroyed = destroy(&workspace);
+        ran.push(Ran {
+            record,
+            session,
+            slot,
+            workspace,
+            base_repo,
+            destroyed,
+        });
+    }
+    // Phase two: every replicate verified, once no session runs and every workspace is gone.
+    let mut out = ReplayRun::default();
+    for (
+        r,
+        Ran {
+            mut record,
+            session,
+            slot,
+            workspace,
+            base_repo,
+            destroyed,
+        },
+    ) in ran.into_iter().enumerate()
+    {
         let checks = match &session {
             _ if !destroyed => Err("the candidate's workspace could not be destroyed".to_string()),
             Ok(outcome) if outcome.failed.is_none() => deps.verify(
@@ -401,7 +460,7 @@ pub fn replay(
             Ok(outcome) => Err(outcome.failed.clone().unwrap_or_default()),
             Err(e) => Err(e.clone()),
         };
-        ledger.produce(&label(&case.case_id, kit_hash, r, "verify"));
+        ledger.produce(&label(&case.case_id, kit_hash, r as u32, "verify"));
         record.oracle_passed = match checks {
             Ok(results) if !results.is_empty() && !results.values().any(|c| *c == CheckOutcome::Unscored) => {
                 Some(results.values().all(|c| *c == CheckOutcome::Pass))
@@ -576,6 +635,11 @@ mod tests {
         }
         fn verify(&mut self, _: &ReplayCase, input: &VerifyInput) -> Result<BTreeMap<String, CheckOutcome>, String> {
             assert!(!input.candidate_sandbox.exists(), "the candidate's workspace is gone");
+            // Every replicate's session ran, and every workspace is gone, before any oracle runs.
+            assert!(
+                self.specs.iter().all(|s| !s.workspace.exists()),
+                "no candidate workspace exists"
+            );
             assert!(input.base_repo.join("lib.py").exists());
             self.verified.push(input.clone());
             self.oracle.clone()
@@ -639,6 +703,10 @@ mod tests {
         assert_eq!(run.records.len(), 2);
         assert_eq!(run.skipped_sessions, 0);
         assert_eq!(run.records[0].oracle_passed, Some(true));
+        // Both sessions ran before the first verification, and each was denied the other replicate's slot.
+        assert_eq!((fake.specs.len(), fake.verified.len()), (2, 2));
+        let other_slot = fake.specs[1].workspace.parent().unwrap().to_path_buf();
+        assert!(fake.specs[0].profile.deny_paths.contains(&other_slot));
         let spec = &fake.specs[0];
         assert_eq!(spec.layer, SandboxLayer::KordletOs);
         assert_eq!(spec.model, "fake-model");

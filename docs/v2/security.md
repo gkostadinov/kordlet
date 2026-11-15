@@ -91,14 +91,21 @@ owner's approval. Under this topology:
   in its content store, apart from the step: the step, the board, the timeline and the v1 mirror name only the blob.
   The worker that holds the attempt's lease gets what the session needs of the case, and each replicate's oracle only
   after it reported that the replicate's session ended and its workspace was destroyed, once. A replicate reported
-  ended takes no more model turns.
+  ended takes no more model turns. These marks are journaled on the step and decided in the one writer, so neither a
+  race nor a controller restart releases an oracle twice.
 
 **Candidate replays.** A replay runs only on a worker whose beat, at most a minute old, attests all of the following,
 and only while custody is `isolated`:
 
 - macOS or Linux, the same system its registration names;
-- egress enforcement and a canary pass less than a day old;
-- that it runs as a dedicated OS user with no keychain items, SSH agent or other credentials.
+- egress enforcement, checked under the replay profile itself, and a canary pass less than a day old;
+- that it runs as a dedicated OS user with no keychain items, SSH agent or other credentials: its configuration names
+  its uid for it alone, and no SSH agent is in its environment, asked again for every beat;
+- its uid, which must not be the owner's login uid on its host as the controller itself records it (the
+  `replay_owner_uids` setting, never taken from a worker); a host without that record runs no replay.
+
+Every replicate's session runs before any replicate is verified, and from the first oracle given out no session of the
+attempt takes a turn.
 
 Dispatch checks this, and so does the model-turn route for every turn, which also caps a turn at the lease's own
 deadline. The replay's tools run with no network at all: no loopback port and no Unix socket. They start programs only
@@ -112,8 +119,8 @@ system's credential and Kordlet places, or the worker's own token, state and oth
 ## Residual risks
 
 - **Replay attestation is the worker's own word.** Whoever holds a worker's token can claim egress enforcement, a
-  fresh canary and a dedicated user. Replays therefore trust enrolled workers: enroll a replay worker only on a
-  machine and OS user you set up for it.
+  fresh canary, a dedicated user and any uid. Only the owner's uid per host is the controller's own record. Replays
+  therefore trust enrolled workers: enroll a replay worker only on a machine and OS user you set up for it.
 - **Replay reads on Linux.** Landlock cannot deny below an allowed directory, so on Linux a replay's tools may read
   everything outside the denied places. The dedicated replay user is what keeps other material out of reach there.
 - **Replay programs on Linux.** Landlock's execute right governs `execve` only. The dynamic loader (`ld.so`, in the
@@ -121,9 +128,6 @@ system's credential and Kordlet places, or the worker's own token, state and oth
   lies, so on Linux a replay's tools can run a program from any place they can read, not only from the toolchain, the
   workspace and the temporary directory. Landlock cannot allow the loader only as an interpreter. The denied places and
   the dedicated replay user bound what such a program can reach; it still has no network.
-- **A replay's oracle across a controller restart.** The controller keeps which replicates of a running replay ended,
-  and which oracles it gave out, in memory. After a restart the worker can ask for a replicate's oracle again once it
-  reports that replicate's end again. The worker is trusted for this, as for its attestation.
 
 - **Subscription logins.** An agent CLI on a subscription login keeps its token where a process running as the
   same OS user can read it. Kordlet's OS profile cannot close this, because the CLI must read its own login and its

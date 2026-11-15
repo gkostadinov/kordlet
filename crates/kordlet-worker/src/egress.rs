@@ -16,6 +16,7 @@
 //! This file is a frozen safety surface (`frozen.d/`).
 
 use std::ffi::OsString;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use kordlet_net::LiveGrant;
@@ -170,11 +171,66 @@ pub fn canary_using(
     })
 }
 
+/// Whether this node enforces a candidate replay's profile (`SandboxProfile::replay`, no network at all), the profile
+/// replay sessions really run under: under it, with this binary's directory added to its toolchain so the probe can
+/// start there, a direct connection to a public address and a connection to a loopback port both fail, while both
+/// answer outside the sandbox. A probe that does not run at all under the profile is no pass.
+pub fn replay_canary(profile: &SandboxProfile, grant: &LiveGrant) -> bool {
+    let mut profile = profile.clone();
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    {
+        profile.toolchain.push(dir);
+    }
+    replay_canary_using(&profile, grant, PUBLIC_TARGET, &helper_probe_said).unwrap_or(false)
+}
+
+/// [`replay_canary`] with a given probe: `probe(profile, url)` answers whether anything answered, or `None` when the
+/// probe did not run. `None` when the canary cannot run here at all (Windows, a profile that is not the replay's
+/// no-network one or that this machine cannot apply, a loopback listener that does not start).
+pub fn replay_canary_using(
+    profile: &SandboxProfile,
+    grant: &LiveGrant,
+    public_target: &str,
+    probe: &dyn Fn(&SandboxProfile, &str) -> Option<bool>,
+) -> Option<bool> {
+    if cfg!(windows) || profile.net != NetPolicy::None || profile.is_bypass() {
+        return None;
+    }
+    support(profile).ok()?;
+    let listener = kordlet_net::listen::tcp(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        kordlet_net::NetPolicy::new(),
+    )
+    .ok()?;
+    let handle = proxy::serve(listener, Allowlist::new(), grant).ok()?;
+    let loopback = format!("{}/", handle.url());
+    let open = SandboxProfile::bypass();
+    if probe(&open, public_target) != Some(true) || probe(&open, &loopback) != Some(true) {
+        // No baseline (an offline node): never a pass.
+        return Some(false);
+    }
+    Some(probe(profile, public_target) == Some(false) && probe(profile, &loopback) == Some(false))
+}
+
+/// [`helper_probe`] telling a probe that answered `closed` from one that did not run.
+fn helper_probe_said(profile: &SandboxProfile, url: &str) -> Option<bool> {
+    match helper_probe_output(profile, url).as_deref() {
+        Some("open") => Some(true),
+        Some("closed") => Some(false),
+        _ => None,
+    }
+}
+
 /// Starts `kordlet sandbox-exec --probe <url>` under the profile and reads whether it got an answer.
 fn helper_probe(profile: &SandboxProfile, url: &str) -> bool {
-    let Ok(helper) = std::env::current_exe() else {
-        return false;
-    };
+    helper_probe_output(profile, url).as_deref() == Some("open")
+}
+
+/// What `kordlet sandbox-exec --probe <url>` printed under the profile (`open` or `closed`), if it ran.
+fn helper_probe_output(profile: &SandboxProfile, url: &str) -> Option<String> {
+    let helper = std::env::current_exe().ok()?;
     let probe: Vec<OsString> = vec![
         helper.clone().into_os_string(),
         HELPER_SUBCOMMAND.into(),
@@ -185,19 +241,18 @@ fn helper_probe(profile: &SandboxProfile, url: &str) -> bool {
     let argv = if profile.is_bypass() {
         probe
     } else {
-        let Ok(file) = ProfileFile::write(profile) else {
-            return false;
-        };
+        let file = ProfileFile::write(profile).ok()?;
         let argv = helper_argv(&helper, file.path(), &probe);
         _file = Some(file);
         argv
     };
-    Command::new(&argv[0])
+    let out = Command::new(&argv[0])
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "open")
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 #[cfg(test)]
@@ -301,6 +356,40 @@ mod tests {
         };
         canary_using(&profile, &grant, PUBLIC_TARGET, &record).unwrap();
         assert!(seen.borrow().iter().skip(1).all(|ports| ports.len() == 1));
+    }
+
+    // The replay canary runs under the replay profile itself: it passes only when, under it, the public address and a
+    // loopback port are both out of reach while both answer outside the sandbox, and never when the probe could not run
+    // under the profile, the node is offline, or the profile is not the replay's.
+    #[test]
+    fn the_replay_canary_passes_only_when_the_replay_profile_reaches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = SandboxProfile::replay(dir.path());
+        let grant = test_grant();
+        let sealed = |p: &SandboxProfile, _: &str| Some(p.is_bypass());
+        let Some(pass) = replay_canary_using(&profile, &grant, PUBLIC_TARGET, &sealed) else {
+            // A machine that cannot apply the replay profile: no replay runs here.
+            assert!(!replay_canary(&profile, &grant));
+            return;
+        };
+        assert!(pass);
+        let loopback_open = |p: &SandboxProfile, url: &str| Some(p.is_bypass() || url.starts_with("http://127.0.0.1:"));
+        assert_eq!(
+            replay_canary_using(&profile, &grant, PUBLIC_TARGET, &loopback_open),
+            Some(false)
+        );
+        let did_not_run = |p: &SandboxProfile, _: &str| p.is_bypass().then_some(true);
+        assert_eq!(
+            replay_canary_using(&profile, &grant, PUBLIC_TARGET, &did_not_run),
+            Some(false)
+        );
+        let offline = |p: &SandboxProfile, url: &str| Some(p.is_bypass() && url.starts_with("http://127.0.0.1:"));
+        assert_eq!(
+            replay_canary_using(&profile, &grant, PUBLIC_TARGET, &offline),
+            Some(false)
+        );
+        let loopback = SandboxProfile::workspace_write(dir.path(), vec![]);
+        assert_eq!(replay_canary_using(&loopback, &grant, PUBLIC_TARGET, &sealed), None);
     }
 
     #[test]

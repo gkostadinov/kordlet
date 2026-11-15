@@ -31,7 +31,7 @@
 //! * `POST .../attempts/<step>/session-ended` `{attempt, lease_token, replicate, workspace_destroyed}`: a replicate's
 //!   session ended (its custody session is ended at once and its settled usage kept), and then its workspace is gone.
 //! * `POST .../attempts/<step>/oracle` `{attempt, lease_token, replicate}`: the replicate's oracle, once, only after
-//!   the worker reported its session ended and its workspace destroyed (`kordlet_controller::admin_sock::ReplayGates`).
+//!   the worker reported its session ended and its workspace destroyed (the marks journaled on the step, `system::Cmd::RecordReplayGate`).
 //!
 //!   Each of these routes checks what the model-turn route checks: the live lease and its token, a replay step at
 //!   that attempt, the lease's own deadline, and the worker's attestation on isolated custody.
@@ -407,13 +407,26 @@ fn attempt_request(req: &Value) -> Result<(i64, String, u32), ApiError> {
     Ok((attempt, token, replicate))
 }
 
-fn gate_error(refusal: kordlet_controller::admin_sock::GateRefusal) -> ApiError {
-    use kordlet_controller::admin_sock::GateRefusal;
-    match refusal {
-        GateRefusal::Replicate => ApiError::BadRequest(refusal.to_string()),
-        GateRefusal::NotDestroyed | GateRefusal::Released | GateRefusal::Ended => {
-            ApiError::Conflict(refusal.to_string())
-        }
+/// Journals a mark on `replicate` of the replay attempt (`system::Cmd::RecordReplayGate`, as the controller's custody
+/// actor): the domain decides it in the one writer, so an oracle is released once whatever races or restarts.
+async fn record_gate(
+    state: &AppState,
+    step: &str,
+    attempt: i64,
+    replicate: u32,
+    mark: kordlet_domain::command::system::GateMark,
+) -> Result<(), ApiError> {
+    use kordlet_domain::command::system::{CUSTODY_ACTOR, Cmd};
+    let cmd = Cmd::RecordReplayGate {
+        step_id: step.to_string(),
+        attempt,
+        replicate,
+        mark,
+    };
+    let sub = Submission::new(Command::System(cmd), Actor::new(CUSTODY_ACTOR));
+    match state.controller.submit(sub).await? {
+        Reply::RejectedAfterCommit(r) => Err(r.into()),
+        _ => Ok(()),
     }
 }
 
@@ -439,18 +452,45 @@ async fn post_model_turn(
         .cloned()
         .ok_or_else(|| ApiError::BadRequest("body is required".into()))?;
     let (live, now, wait) = (state.controller.live(), state.auth.now(), turns.wait);
-    let gates = state.controller.replay_gates();
+    let checked = {
+        let (live, id, step, token, ready) = (
+            live.clone(),
+            id.clone(),
+            step.clone(),
+            token.clone(),
+            turns.ready.clone(),
+        );
+        tokio::task::spawn_blocking(move || -> Result<bool, ApiError> {
+            // The custody fact is read from the journal, here off the async threads.
+            if !ready() {
+                return Err(ApiError::NotFound);
+            }
+            let (held, _) = held_replay(&live, &id, &step, &token, attempt, now)?;
+            // The replicate's journaled marks: in order, one at a time, not once ended, and none once an oracle of
+            // the attempt is out.
+            let doc = held.to_v1();
+            let marks = kordlet_domain::command::system::GateMarks::of(&doc, attempt);
+            marks.turn_allowed(replicate, kordlet_domain::command::system::replicates_of(&doc))?;
+            Ok(!marks.started.contains(&replicate))
+        })
+    };
+    let starts = checked.await.map_err(|_| ApiError::Internal)??;
+    if starts {
+        // The replicate's first turn: journaled (and decided again in the writer) before anything is relayed.
+        record_gate(
+            &state,
+            &step,
+            attempt,
+            replicate,
+            kordlet_domain::command::system::GateMark::Started,
+        )
+        .await?;
+    }
     let relayed = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        // The custody fact is read from the journal, here off the async threads.
-        if !(turns.ready)() {
-            return Err(ApiError::NotFound);
-        }
         let (held, deadline) = held_replay(&live, &id, &step, &token, attempt, now)?;
-        // A replicate whose session the worker reported ended takes no more turns.
-        let replicates = kordlet_controller::admin_sock::replicates_of(&held.to_v1());
-        gates
-            .turn_allowed(&step, attempt, replicate, replicates)
-            .map_err(gate_error)?;
+        let doc = held.to_v1();
+        kordlet_domain::command::system::GateMarks::of(&doc, attempt)
+            .turn_allowed(replicate, kordlet_domain::command::system::replicates_of(&doc))?;
         // The relay gives up at the lease's own deadline at the latest.
         let left = Duration::from_micros(u64::try_from(deadline - now.0).unwrap_or(0));
         let wait = wait.min(left);
@@ -461,7 +501,7 @@ async fn post_model_turn(
             Busy::Worker => ApiError::RateLimited("The worker has as many model turns in flight as it may".into()),
         })?;
         let attempt = kordlet_types::link::AttemptRef { step_id: step, attempt };
-        (turns.relay)(&attempt, &turn, wait)
+        (turns.relay)(&attempt, replicate, &turn, wait)
             .map_err(|_| ApiError::Conflict("The model turn could not be relayed".into()))
     });
     let answer = tokio::time::timeout(wait + Duration::from_secs(5), relayed)
@@ -470,7 +510,6 @@ async fn post_model_turn(
         .map_err(|_| ApiError::Internal)??;
     Ok(json_reply(StatusCode::OK, &answer))
 }
-
 /// The custody sessions of this controller, when it has a custody process.
 fn fx_sessions(state: &AppState) -> Option<Arc<kordlet_controller::fx_sessions::FxSessions>> {
     state
@@ -524,28 +563,26 @@ async fn post_session_ended(
     let (attempt, token, replicate) = attempt_request(&req)?;
     let destroyed = req.get("workspace_destroyed").and_then(Value::as_bool).unwrap_or(false);
     let (live, now) = (state.controller.live(), state.auth.now());
-    let gates = state.controller.replay_gates();
-    let sessions = fx_sessions(&state);
-    let answer = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        let (held, _) = held_replay(&live, &id, &step, &token, attempt, now)?;
-        let replicates = kordlet_controller::admin_sock::replicates_of(&held.to_v1());
-        let running = |job: &str| {
-            kordlet_domain::view::View::step(&*live, job)
-                .is_some_and(|s| s.to_v1().get("status").and_then(Value::as_str) == Some("running"))
-        };
-        gates
-            .ended(&step, attempt, replicate, replicates, destroyed, &running)
-            .map_err(gate_error)?;
-        // Ended once, also when the report is sent again: the custody process keeps the replicate's usage.
-        if let Some(sessions) = sessions {
-            let attempt = kordlet_types::link::AttemptRef { step_id: step, attempt };
-            sessions.end_replicate(&attempt, replicate);
-        }
-        Ok(json!({"ok": true}))
-    })
-    .await
-    .map_err(|_| ApiError::Internal)??;
-    Ok(json_reply(StatusCode::OK, &answer))
+    let checked = {
+        let (id, step, token) = (id.clone(), step.clone(), token.clone());
+        tokio::task::spawn_blocking(move || held_replay(&live, &id, &step, &token, attempt, now).map(|_| ()))
+    };
+    checked.await.map_err(|_| ApiError::Internal)??;
+    use kordlet_domain::command::system::GateMark;
+    let mark = if destroyed {
+        GateMark::Destroyed
+    } else {
+        GateMark::Ended
+    };
+    record_gate(&state, &step, attempt, replicate, mark).await?;
+    // Ended once, also when the report is sent again: the custody process keeps the replicate's usage.
+    if let Some(sessions) = fx_sessions(&state) {
+        let attempt = kordlet_types::link::AttemptRef { step_id: step, attempt };
+        tokio::task::spawn_blocking(move || sessions.end_replicate(&attempt, replicate))
+            .await
+            .map_err(|_| ApiError::Internal)?;
+    }
+    Ok(json_reply(StatusCode::OK, &json!({"ok": true})))
 }
 
 /// `POST .../attempts/<step>/oracle` `{attempt, lease_token, replicate}`: the replicate's oracle
@@ -561,21 +598,32 @@ async fn post_oracle(
     hub(&state)?;
     let (attempt, token, replicate) = attempt_request(&req)?;
     let (live, now) = (state.controller.live(), state.auth.now());
-    let gates = state.controller.replay_gates();
     let cas = state.controller.journal().cas();
-    let answer = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        let (held, _) = held_replay(&live, &id, &step, &token, attempt, now)?;
-        let doc = held.to_v1();
-        let hidden = kordlet_controller::admin_sock::hidden_of(&cas, &doc)
-            .map_err(|_| ApiError::Conflict("The controller does not hold the replay's oracle".into()))?;
-        let replicates = kordlet_controller::admin_sock::replicates_of(&doc);
-        gates.take(&step, attempt, replicate, replicates).map_err(gate_error)?;
-        Ok(json!({"ok": true, "oracle": hidden.oracle.to_json()}))
-    })
-    .await
-    .map_err(|_| ApiError::Internal)??;
-    Ok(json_reply(StatusCode::OK, &answer))
+    let read = {
+        let (id, step, token) = (id.clone(), step.clone(), token.clone());
+        tokio::task::spawn_blocking(move || -> Result<kordlet_types::link::ReplayOracle, ApiError> {
+            let (held, _) = held_replay(&live, &id, &step, &token, attempt, now)?;
+            let hidden = kordlet_controller::admin_sock::hidden_of(&cas, &held.to_v1())
+                .map_err(|_| ApiError::Conflict("The controller does not hold the replay's oracle".into()))?;
+            Ok(hidden.oracle)
+        })
+    };
+    let oracle = read.await.map_err(|_| ApiError::Internal)??;
+    // Released in the journal before it is answered: a second ask, also after a restart, is refused (409).
+    record_gate(
+        &state,
+        &step,
+        attempt,
+        replicate,
+        kordlet_domain::command::system::GateMark::Released,
+    )
+    .await?;
+    Ok(json_reply(
+        StatusCode::OK,
+        &json!({"ok": true, "oracle": oracle.to_json()}),
+    ))
 }
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()

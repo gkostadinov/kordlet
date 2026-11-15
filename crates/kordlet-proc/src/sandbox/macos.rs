@@ -386,6 +386,43 @@ mod tests {
             let _ = server.wait();
         }
 
+        // A replay's tools read the hardware's and the kernel's own settings, never another process's (its arguments,
+        // its environment, the process table): Python counts the CPUs inside the sandbox (`hw.*`), while `ps` reading
+        // `kern.proc` and `kern.procargs2` fails there and succeeds outside it.
+        #[test]
+        fn no_network_reads_no_other_process_through_sysctl() {
+            let dir = tempfile::tempdir().unwrap();
+            let (replay, ws, path) = replay(dir.path());
+            let hw = sh(
+                &replay,
+                &format!(
+                    "cd '{}' && PATH='{path}' python3 -c 'import os; print(os.cpu_count())'",
+                    ws.display()
+                ),
+            );
+            assert!(
+                hw.status.success() && String::from_utf8_lossy(&hw.stdout).trim().parse::<u32>().is_ok(),
+                "the control: {hw:?}"
+            );
+            let procs = "/bin/ps -o pid= -p 1 >/dev/null";
+            let control = std::process::Command::new("/bin/sh")
+                .args(["-c", procs])
+                .output()
+                .unwrap();
+            assert!(
+                control.status.success(),
+                "the control reads the process table: {control:?}"
+            );
+            let out = sh(&replay, procs);
+            assert!(!out.status.success(), "kern.proc was read: {out:?}");
+            let args = "/bin/ps -o command= -p 1";
+            let out = sh(&replay, args);
+            assert!(
+                !out.status.success() || String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+                "another process's arguments were read: {out:?}"
+            );
+        }
+
         // A replay's tools cannot start a program outside the toolchain, the workspace and the temporary directory.
         #[test]
         fn no_network_starts_no_program_outside_the_toolchain() {

@@ -53,6 +53,29 @@ pub enum Cmd {
         attempt: i64,
         account: Value,
     },
+    /// A mark on one replicate of a replay attempt (P7-03, P7-04): its session ended, its workspace was destroyed, or
+    /// its oracle was given out. Decided by [`record_replay_gate`]; only the actor [`CUSTODY_ACTOR`] submits it (the
+    /// controller, on its worker's report and before it answers with an oracle).
+    RecordReplayGate {
+        step_id: String,
+        attempt: i64,
+        replicate: u32,
+        mark: GateMark,
+    },
+}
+
+/// A mark on a replicate of a replay attempt ([`Cmd::RecordReplayGate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateMark {
+    /// The replicate's session took its first model turn: replicates start in order, one at a time, and none once an
+    /// oracle of the attempt is out.
+    Started,
+    /// The replicate's session ended: it takes no more model turns.
+    Ended,
+    /// Its workspace was destroyed (and its session ended).
+    Destroyed,
+    /// Its oracle was given out: only once, and only after [`GateMark::Destroyed`].
+    Released,
 }
 
 /// The run kind of an archive import; its one step has stage `archive`.
@@ -139,6 +162,12 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             attempt,
             account,
         } => record_replay_spend(ctx, &step_id, attempt, &account),
+        Cmd::RecordReplayGate {
+            step_id,
+            attempt,
+            replicate,
+            mark,
+        } => record_replay_gate(ctx, &step_id, attempt, replicate, mark),
     }
 }
 
@@ -394,6 +423,35 @@ pub fn replay_case(case: &Value) -> Result<Value, Rejection> {
     }))
 }
 
+/// Whether a replay of `project` may be queued now: custody is isolated, the project is enrolled, and fewer than
+/// [`REPLAY_MAX_PER_PROJECT`] replays of it and [`REPLAY_MAX_TOTAL`] in all are queued or running. The controller asks
+/// this before it stores a replay's hidden material, and [`queue_replay`] asks it again in the writer.
+pub fn replay_admits(view: &dyn View, config: &Config, project: &str) -> Result<(), Rejection> {
+    if !crate::sched::eligible::custody_isolated(view) {
+        return Err(Rejection::Forbidden(
+            "Replays are queued only while custody is isolated".into(),
+        ));
+    }
+    crate::pipeline::project_policy(view, config, project)?;
+    let replays: Vec<Value> = view
+        .queued_steps()
+        .into_iter()
+        .chain(view.running_steps())
+        .filter(|s| s.stage() == crate::entities::step::REPLAY_STAGE)
+        .map(|s| crate::entities::run::V1Entity::to_v1(&s))
+        .collect();
+    let of_project = replays
+        .iter()
+        .filter(|s| s.get("project").and_then(Value::as_str) == Some(project))
+        .count();
+    if replays.len() >= REPLAY_MAX_TOTAL || of_project >= REPLAY_MAX_PER_PROJECT {
+        return Err(Rejection::Conflict(
+            "As many replays are queued as may be; wait for some to finish".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// [`Cmd::QueueReplay`]: the eval role queues one candidate replay (`kordlet_eval::replay::runner::replay` run on a
 /// worker) as a run of kind [`REPLAY_RUN_KIND`] with one queued step of stage `replay` in the `background` lane, one
 /// attempt, on `project`. `body` is:
@@ -423,34 +481,12 @@ pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
             "A replay takes project, hidden_sha256, kit_hash, replicates, model and terms only",
         ));
     }
-    if !crate::sched::eligible::custody_isolated(ctx.view) {
-        return Err(Rejection::Forbidden(
-            "Replays are queued only while custody is isolated".into(),
-        ));
-    }
     let project = body
         .get("project")
         .and_then(Value::as_str)
         .ok_or_else(|| bad("A replay names its project"))?
         .to_string();
-    crate::pipeline::project_policy(ctx.view, ctx.config, &project)?;
-    let replays: Vec<Value> = ctx
-        .view
-        .queued_steps()
-        .into_iter()
-        .chain(ctx.view.running_steps())
-        .filter(|s| s.stage() == crate::entities::step::REPLAY_STAGE)
-        .map(|s| s.to_v1())
-        .collect();
-    let of_project = replays
-        .iter()
-        .filter(|s| s.get("project").and_then(Value::as_str) == Some(project.as_str()))
-        .count();
-    if replays.len() >= REPLAY_MAX_TOTAL || of_project >= REPLAY_MAX_PER_PROJECT {
-        return Err(Rejection::Conflict(
-            "As many replays are queued as may be; wait for some to finish".into(),
-        ));
-    }
+    replay_admits(ctx.view, ctx.config, &project)?;
     let hidden = body
         .get("hidden_sha256")
         .and_then(Value::as_str)
@@ -566,6 +602,182 @@ pub fn record_replay_spend(
     spend.insert(attempt.to_string(), account.clone());
     let mut set = Map::new();
     set.insert(CUSTODY_SPEND_FIELD.into(), Value::Object(spend));
+    Ok(Decision::events(vec![crate::view::fields_set(
+        crate::entities::step::KIND,
+        step_id,
+        set,
+        vec![],
+    )]))
+}
+
+/// The field of a replay step that holds its replicates' marks per attempt ([`Cmd::RecordReplayGate`]):
+/// `{"<attempt>": {"started": [r...], "ended": [r...], "destroyed": [r...], "released": [r...]}}`.
+pub const REPLAY_GATES_FIELD: &str = "replay_gates";
+
+/// The marks of one replay attempt's replicates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GateMarks {
+    pub started: std::collections::BTreeSet<u32>,
+    pub ended: std::collections::BTreeSet<u32>,
+    pub destroyed: std::collections::BTreeSet<u32>,
+    pub released: std::collections::BTreeSet<u32>,
+}
+
+impl GateMarks {
+    /// The marks of `attempt` on the replay step `doc` (its v1 document).
+    pub fn of(doc: &Value, attempt: i64) -> GateMarks {
+        let entry = doc.get(REPLAY_GATES_FIELD).and_then(|g| g.get(attempt.to_string()));
+        let set = |k: &str| {
+            entry
+                .and_then(|e| e.get(k))
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_u64)
+                        .filter_map(|r| u32::try_from(r).ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        GateMarks {
+            started: set("started"),
+            ended: set("ended"),
+            destroyed: set("destroyed"),
+            released: set("released"),
+        }
+    }
+
+    /// Whether a model turn of `replicate` may be relayed: the replay has it, no oracle of the attempt is out, it has
+    /// not ended, and, when it has not started yet, it may start now ([`GateMarks::may_start`]).
+    pub fn turn_allowed(&self, replicate: u32, replicates: u32) -> Result<(), Rejection> {
+        if replicate >= replicates {
+            return Err(bad("The replicate is not one of the replay's"));
+        }
+        if !self.released.is_empty() {
+            return Err(Rejection::Conflict(
+                "An oracle of the attempt is out: its sessions take no more turns".into(),
+            ));
+        }
+        if self.ended.contains(&replicate) {
+            return Err(Rejection::Conflict("The replicate's session has ended".into()));
+        }
+        if self.started.contains(&replicate) {
+            return Ok(());
+        }
+        self.may_start(replicate)
+    }
+
+    /// Whether `replicate` may start: replicates start in order (a later one than every started), one at a time
+    /// (every started one has ended), and none once an oracle of the attempt is out.
+    fn may_start(&self, replicate: u32) -> Result<(), Rejection> {
+        if !self.released.is_empty() {
+            return Err(Rejection::Conflict(
+                "An oracle of the attempt is out: no replicate starts any more".into(),
+            ));
+        }
+        if self.started.iter().any(|s| *s >= replicate) {
+            return Err(Rejection::Conflict("Replicates start in order".into()));
+        }
+        if self.started.iter().any(|s| !self.ended.contains(s)) {
+            return Err(Rejection::Conflict("Another replicate's session is running".into()));
+        }
+        Ok(())
+    }
+
+    fn to_json(&self) -> Value {
+        serde_json::json!({"started": self.started, "ended": self.ended, "destroyed": self.destroyed,
+            "released": self.released})
+    }
+}
+
+/// The replicates of a replay step (its v1 document): `replay_job.replicates`, 0 when it names none.
+pub fn replicates_of(doc: &Value) -> u32 {
+    doc.get("replay_job")
+        .and_then(|j| j.get("replicates"))
+        .and_then(Value::as_u64)
+        .and_then(|r| u32::try_from(r).ok())
+        .unwrap_or(0)
+}
+
+/// [`Cmd::RecordReplayGate`]: marks `replicate` of the replay step's current `attempt`, decided here in the one writer
+/// so neither a race nor a restart gets around it:
+///
+/// - `Started` (the replicate's first model turn): only as [`GateMarks::turn_allowed`] says: in order, one at a time,
+///   and none once an oracle of the attempt is out;
+/// - `Ended` and `Destroyed` (`Destroyed` marks the session ended too): only for a replicate that started (the
+///   controller saw its turns); kept however often they are reported;
+/// - `Released` (its oracle given out): only once, after its workspace was reported destroyed, and only while no
+///   session of the attempt runs. From then on no session of the attempt takes a turn: every session ran before any
+///   oracle went out.
+///
+/// A replicate the replay does not have, or an attempt that is not the step's current one, is refused.
+pub fn record_replay_gate(
+    ctx: &mut Ctx<'_>,
+    step_id: &str,
+    attempt: i64,
+    replicate: u32,
+    mark: GateMark,
+) -> Result<Decision, Rejection> {
+    let step = ctx.view.step(step_id).ok_or(Rejection::NotFound)?;
+    if step.stage() != crate::entities::step::REPLAY_STAGE {
+        return Err(bad("Only a replay step records a replicate's marks"));
+    }
+    if step.attempt() != attempt {
+        return Err(Rejection::Conflict("The attempt is not the step's current one".into()));
+    }
+    let doc = step.to_v1();
+    let replicates = replicates_of(&doc);
+    if replicate >= replicates {
+        return Err(bad("The replicate is not one of the replay's"));
+    }
+    let before = GateMarks::of(&doc, attempt);
+    let mut marks = before.clone();
+    let not_started = || Rejection::Conflict("The controller saw no turn of that replicate's session".into());
+    match mark {
+        GateMark::Started => {
+            marks.turn_allowed(replicate, replicates)?;
+            marks.started.insert(replicate);
+        }
+        GateMark::Ended => {
+            if !marks.started.contains(&replicate) {
+                return Err(not_started());
+            }
+            marks.ended.insert(replicate);
+        }
+        GateMark::Destroyed => {
+            if !marks.started.contains(&replicate) {
+                return Err(not_started());
+            }
+            marks.ended.insert(replicate);
+            marks.destroyed.insert(replicate);
+        }
+        GateMark::Released => {
+            if !marks.destroyed.contains(&replicate) {
+                return Err(Rejection::Conflict(
+                    "The replicate's workspace has not been reported destroyed".into(),
+                ));
+            }
+            if marks.started.iter().any(|s| !marks.ended.contains(s)) {
+                return Err(Rejection::Conflict("A session of the attempt is still running".into()));
+            }
+            if !marks.released.insert(replicate) {
+                return Err(Rejection::Conflict(
+                    "The replicate's oracle was given out already".into(),
+                ));
+            }
+        }
+    }
+    if marks == before {
+        return Ok(Decision::empty());
+    }
+    let mut gates = doc
+        .get(REPLAY_GATES_FIELD)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    gates.insert(attempt.to_string(), marks.to_json());
+    let mut set = Map::new();
+    set.insert(REPLAY_GATES_FIELD.into(), Value::Object(gates));
     Ok(Decision::events(vec![crate::view::fields_set(
         crate::entities::step::KIND,
         step_id,
@@ -901,8 +1113,10 @@ mod tests {
                 crate::command::link::REPLAY_ATTESTED.into(),
             ),
             json!({"os": "linux", "egress_enforced": true, "canary_at_us": w.now.0 - 1, "dedicated_user": true,
-                "at": w.now.0}),
+                "uid": 501, "at": w.now.0}),
         );
+        w.view
+            .put_setting(crate::sched::eligible::REPLAY_OWNER_UIDS, json!({"host-a": 502}));
         let claimed = crate::claim::claim(&mut w.ctx(), "worker-1", false, None).unwrap();
         w.commit(&claimed);
         let AnyReply::Claim { job: Some(job) } = &claimed.reply else {
@@ -1004,5 +1218,107 @@ mod tests {
             w.commit(&d);
         }
         assert!(matches!(queue(&mut w, EVAL_ACTOR), Err(Rejection::Conflict(_))));
+    }
+
+    // A replicate's marks are journaled on its step by the controller only: replicates start in order and one at a
+    // time, end only once their turns were seen, and an oracle is released once, only after the workspace was reported
+    // destroyed and while no session runs; from then on no session takes a turn. A second release is refused whatever
+    // reads the step afterwards (a restarted controller reads the same document). Reports sent again change nothing.
+    #[test]
+    fn a_replicates_oracle_is_released_once_after_its_workspace_is_destroyed_through_the_journal() {
+        use crate::engine::{Actor, Command, Submission, decide};
+        use crate::lease::testing::{World, body};
+        let mut w = World::new();
+        isolated(&mut w);
+        let d = decide(
+            &mut w.ctx(),
+            Submission::new(
+                Command::System(Cmd::QueueReplay {
+                    body: body(replay_body()),
+                }),
+                Actor::new(EVAL_ACTOR),
+            ),
+        )
+        .unwrap();
+        w.commit(&d);
+        let AnyReply::V1(reply) = &d.reply else { panic!() };
+        let job_id = reply["job_id"].as_str().unwrap().to_string();
+        let gate = |w: &mut World, actor: &str, replicate: u32, mark: GateMark| {
+            let cmd = Cmd::RecordReplayGate {
+                step_id: job_id.clone(),
+                attempt: 0,
+                replicate,
+                mark,
+            };
+            let d = decide(&mut w.ctx(), Submission::new(Command::System(cmd), Actor::new(actor)))?;
+            w.commit(&d);
+            Ok::<usize, Rejection>(d.events.len())
+        };
+        let conflict = |r: Result<usize, Rejection>| matches!(r, Err(Rejection::Conflict(_)));
+        assert!(matches!(
+            gate(&mut w, "node:worker-1", 0, GateMark::Started),
+            Err(Rejection::Forbidden(_))
+        ));
+        assert!(conflict(gate(&mut w, CUSTODY_ACTOR, 0, GateMark::Released)));
+        assert!(
+            conflict(gate(&mut w, CUSTODY_ACTOR, 0, GateMark::Ended)),
+            "no turn of it was seen"
+        );
+        assert_eq!(gate(&mut w, CUSTODY_ACTOR, 0, GateMark::Started), Ok(1));
+        assert_eq!(gate(&mut w, CUSTODY_ACTOR, 0, GateMark::Started), Ok(0), "nothing new");
+        assert!(
+            conflict(gate(&mut w, CUSTODY_ACTOR, 1, GateMark::Started)),
+            "one session at a time"
+        );
+        assert_eq!(gate(&mut w, CUSTODY_ACTOR, 0, GateMark::Ended), Ok(1));
+        assert_eq!(gate(&mut w, CUSTODY_ACTOR, 0, GateMark::Ended), Ok(0), "nothing new");
+        assert!(
+            conflict(gate(&mut w, CUSTODY_ACTOR, 0, GateMark::Released)),
+            "not destroyed"
+        );
+        assert_eq!(gate(&mut w, CUSTODY_ACTOR, 0, GateMark::Destroyed), Ok(1));
+        assert_eq!(gate(&mut w, CUSTODY_ACTOR, 1, GateMark::Started), Ok(1));
+        assert!(
+            conflict(gate(&mut w, CUSTODY_ACTOR, 0, GateMark::Released)),
+            "a session of the attempt still runs"
+        );
+        assert_eq!(gate(&mut w, CUSTODY_ACTOR, 1, GateMark::Destroyed), Ok(1));
+        assert_eq!(gate(&mut w, CUSTODY_ACTOR, 0, GateMark::Released), Ok(1));
+        assert!(conflict(gate(&mut w, CUSTODY_ACTOR, 0, GateMark::Released)), "once");
+        assert!(matches!(
+            gate(&mut w, CUSTODY_ACTOR, 2, GateMark::Ended),
+            Err(Rejection::BadRequest(_))
+        ));
+        let step = w.view.step(&job_id).unwrap().to_v1();
+        let marks = GateMarks::of(&step, 0);
+        assert_eq!(
+            (
+                marks.started.len(),
+                marks.ended.len(),
+                marks.destroyed.len(),
+                marks.released.len()
+            ),
+            (2, 2, 2, 1)
+        );
+        // Once an oracle is out, no session of the attempt takes a turn, not even a replicate never started.
+        assert!(matches!(marks.turn_allowed(1, 2), Err(Rejection::Conflict(_))));
+        let fresh = GateMarks {
+            released: [0].into(),
+            ..GateMarks::default()
+        };
+        assert!(matches!(fresh.turn_allowed(1, 2), Err(Rejection::Conflict(_))));
+        // The spend record writes no mark.
+        let d = decide(
+            &mut w.ctx(),
+            Submission::new(
+                Command::System(Cmd::RecordReplaySpend {
+                    step_id: job_id.clone(),
+                    attempt: 0,
+                    account: json!({"spent_usd": 0.1}),
+                }),
+                Actor::new(CUSTODY_ACTOR),
+            ),
+        );
+        assert!(d.is_err(), "attempt 0 is not a spend attempt");
     }
 }

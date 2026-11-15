@@ -63,11 +63,13 @@ pub struct Services {
     pub model_turns: Option<ModelTurns>,
 }
 
-/// One relayed turn: the attempt, the turn's body and how long the custody process may take in, the broker's answer
-/// out. The relay itself gives up at that wait, so a turn the route stopped waiting for does not hold the custody
-/// process's connection longer.
-pub type RelayTurn =
-    dyn Fn(&AttemptRef, &serde_json::Value, std::time::Duration) -> Result<serde_json::Value, String> + Send + Sync;
+/// One relayed turn: the attempt, the replicate whose session it is, the turn's body and how long the custody process
+/// may take in, the broker's answer out. The relay itself gives up at that wait, so a turn the route stopped waiting
+/// for does not hold the custody process's connection longer. A relay that opens custody sessions refuses a turn of a
+/// replicate whose session it ended (`kordlet_controller::fx_sessions::FxSessions::ensure`).
+pub type RelayTurn = dyn Fn(&AttemptRef, u32, &serde_json::Value, std::time::Duration) -> Result<serde_json::Value, String>
+    + Send
+    + Sync;
 
 /// Whether the relay may be used now (the controller's custody is isolated); while it answers `false` the route
 /// answers that it is unavailable.

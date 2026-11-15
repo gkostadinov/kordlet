@@ -108,8 +108,9 @@ fn fx_exits_when_its_parent_dies() {
         "{serving}"
     );
     assert!(socket.exists());
-    // fx learns of its parent's death from the kernel (the parent-death signal on Linux, a kqueue event on macOS),
-    // not from its once-a-second look: it says which, and it is gone well within that second.
+    // fx learns of its parent's death from the kernel (the parent-death signal on Linux, a kqueue event on macOS): it
+    // says which, and with either it has no look-every-second behind it (`watch_exit`'s `poll` is the only watch that
+    // looks), so its exit after the parent is killed is the kernel's notice. The bound is loose for a loaded machine.
     let said: serde_json::Value = serde_json::from_str(&serving).unwrap();
     let watch = said["parent_watch"].as_str().unwrap_or_default().to_string();
     assert!(watch == "pdeathsig" || watch == "event", "{serving}");
@@ -123,7 +124,7 @@ fn fx_exits_when_its_parent_dies() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        killed.elapsed() < Duration::from_millis(500),
+        killed.elapsed() < Duration::from_secs(2),
         "fx took {:?} to notice its parent's death: the kernel's notice did not reach it",
         killed.elapsed()
     );

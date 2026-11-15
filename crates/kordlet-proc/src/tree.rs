@@ -218,6 +218,23 @@ impl ExitWatch {
         }
     }
 
+    /// Blocks until the kernel event says the process has exited, or the event fails (taken as gone, never looked at
+    /// every second instead); a [`ExitWatch::Poll`] still looks every second.
+    pub fn wait_without_fallback(self) {
+        match self {
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            ExitWatch::Event(event, _) => {
+                let _ = event.wait();
+            }
+            other => other.wait(),
+        }
+    }
+
     /// Blocks until the process has exited.
     pub fn wait(self) {
         let id = match self {
@@ -676,6 +693,29 @@ mod tests {
         assert!(!in_tree(99, &root, &rows));
         let reused = ProcIdentity { pid: 10, start: 7 };
         assert!(!in_tree(11, &reused, &rows));
+    }
+
+    // On macOS a process's exit is watched by a kernel event (`event`, so no look every second is behind it), which
+    // answers once the process is killed; a process gone already is `gone`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_exit_is_watched_by_the_kernels_event() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let id = identity(child.id()).unwrap();
+        let watch = watch_exit(&id);
+        assert_eq!(watch.kind(), "event");
+        let waiting = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            watch.wait_without_fallback();
+            started
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let killed = std::time::Instant::now();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _ = waiting.join().unwrap();
+        assert!(killed.elapsed() < Duration::from_secs(5), "{:?}", killed.elapsed());
+        assert_eq!(watch_exit(&id).kind(), "gone");
     }
 
     #[test]

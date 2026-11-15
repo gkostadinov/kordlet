@@ -262,13 +262,13 @@ fn model_turns(
     let socket = custody.fx_socket.clone()?;
     let controller = controller.clone();
     let relay = Arc::new(
-        move |attempt: &kordlet_types::link::AttemptRef, body: &Value, wait: std::time::Duration| {
+        move |attempt: &kordlet_types::link::AttemptRef, replicate: u32, body: &Value, wait: std::time::Duration| {
             use kordlet_exec::apiloop::transport::TurnRelay as _;
             if let Some(sessions) = controller
                 .service_state("fx_sessions")
                 .and_then(|s| s.downcast::<kordlet_controller::fx_sessions::FxSessions>().ok())
             {
-                sessions.ensure(attempt)?;
+                sessions.ensure_for(attempt, Some(replicate))?;
             }
             kordlet_exec::apiloop::transport::FxTurns {
                 endpoint: kordlet_net::ipc::Endpoint::Unix(socket.clone()),

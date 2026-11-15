@@ -133,16 +133,17 @@ pub const MAX_TELEMETRY: usize = 4096;
 pub const REPLAY_ATTESTED: &str = "replay_attested";
 
 /// What a beat's telemetry attests for candidate replays, `{"replay": {"os", "egress_enforced", "canary_at_us",
-/// "dedicated_user"}}`, as kept with the time of the beat; `None` when the beat attests nothing well-formed.
+/// "dedicated_user", "uid"}}`, as kept with the time of the beat; `None` when the beat attests nothing well-formed.
 fn replay_attestation(telemetry: &Value, now: TsUs) -> Option<Value> {
     let r = telemetry.get("replay")?;
     let os = r.get("os").and_then(Value::as_str).filter(|s| s.len() <= 16)?;
     let egress = r.get("egress_enforced").and_then(Value::as_bool)?;
     let canary = r.get("canary_at_us").and_then(Value::as_i64);
     let dedicated = r.get("dedicated_user").and_then(Value::as_bool).unwrap_or(false);
+    let uid = r.get("uid").and_then(Value::as_u64);
     Some(
         json!({"os": os, "egress_enforced": egress, "canary_at_us": canary, "dedicated_user": dedicated,
-        "at": now.0}),
+        "uid": uid, "at": now.0}),
     )
 }
 
@@ -473,12 +474,12 @@ mod tests {
                 .value
         };
         let r = json!({"replay": {"os": "linux", "egress_enforced": true, "canary_at_us": NOW - 5,
-            "dedicated_user": true}});
+            "dedicated_user": true, "uid": 501}});
         assert_eq!(
             attested(r),
             Some(
                 json!({"os": "linux", "egress_enforced": true, "canary_at_us": NOW - 5, "dedicated_user": true,
-                "at": NOW})
+                "uid": 501, "at": NOW})
             )
         );
         let unsaid = json!({"replay": {"os": "linux", "egress_enforced": true}});

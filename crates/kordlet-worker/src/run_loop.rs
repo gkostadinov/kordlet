@@ -291,14 +291,16 @@ pub struct LinkDeps {
 pub const ATTEST_EVERY_US: i64 = 23 * 3_600 * 1_000_000;
 
 /// What a worker attests for candidate replays (P7-03), sent in every link beat as `{"replay": {os,
-/// egress_enforced, canary_at_us, dedicated_user}}` (`kordlet_domain::command::link`), which the controller's dispatch
-/// and its model-turn route read (`kordlet_domain::sched::eligible::replay_allows`). The known-answer canary
+/// egress_enforced, canary_at_us, dedicated_user, uid}}` (`kordlet_domain::command::link`), which the controller's
+/// dispatch and its model-turn route read (`kordlet_domain::sched::eligible::replay_allows`). The known-answer canary
 /// (`crate::canary`) and the egress canary (`crate::egress::canary`) run at start and again every
-/// [`ATTEST_EVERY_US`], off the beat's thread; `canary_at_us` is sent only for a pass. `dedicated_user` is the
-/// configuration's account checked against this process (`crate::config::ReplaySettings::dedicated_user`).
+/// [`ATTEST_EVERY_US`], off the beat's thread; `canary_at_us` is sent only for a pass. `dedicated_user` is asked
+/// again for every beat (the configuration's account checked against this process and its environment now,
+/// `crate::config::ReplaySettings::dedicated_user`), and `uid` is this process's, which the controller compares with
+/// its own record of the host owner's. All of it is the worker's own word: the controller trusts an enrolled worker.
 pub struct ReplayAttester {
     pub os: String,
-    pub dedicated_user: bool,
+    dedicated_user: Box<dyn Fn() -> bool + Send + Sync>,
     run_canary: Box<dyn Fn(i64) -> crate::canary::CanaryResult + Send + Sync>,
     run_egress: Box<dyn Fn() -> bool + Send + Sync>,
     state: Mutex<AttestState>,
@@ -313,9 +315,10 @@ struct AttestState {
 }
 
 impl ReplayAttester {
-    /// An attester for this system (`std::env::consts::OS`) that runs `canary` and `egress` when due.
+    /// An attester for this system (`std::env::consts::OS`) that runs `canary` and `egress` when due and asks
+    /// `dedicated_user` for every beat.
     pub fn new(
-        dedicated_user: bool,
+        dedicated_user: Box<dyn Fn() -> bool + Send + Sync>,
         canary: Box<dyn Fn(i64) -> crate::canary::CanaryResult + Send + Sync>,
         egress: Box<dyn Fn() -> bool + Send + Sync>,
     ) -> Arc<ReplayAttester> {
@@ -377,10 +380,11 @@ impl ReplayAttester {
 
     /// The beat telemetry's `replay` value.
     pub fn telemetry(&self) -> Value {
+        let dedicated = (self.dedicated_user)();
         let s = self.state();
         let canary_at_us = s.canary.as_ref().filter(|c| c.passed).map(|c| c.at_us);
         json!({"os": self.os, "egress_enforced": s.egress_enforced, "canary_at_us": canary_at_us,
-            "dedicated_user": self.dedicated_user})
+            "dedicated_user": dedicated, "uid": kordlet_proc::peer::current_uid()})
     }
 }
 
@@ -1495,15 +1499,16 @@ pub(crate) mod tests {
     }
 
     // The attestation runs both canaries at start and again once a day, off the beat's thread; it sends the canary's
-    // time only for a pass, and egress enforcement and the dedicated user as found.
+    // time only for a pass, egress enforcement as found, its uid, and the dedicated user as asked for every beat.
     #[test]
     fn the_replay_attestation_runs_its_canaries_daily_and_reports_a_pass_only() {
         let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let passing = Arc::new(AtomicBool::new(true));
+        let dedicated = Arc::new(AtomicBool::new(false));
         let attester = {
-            let (runs, passing) = (runs.clone(), passing.clone());
+            let (runs, passing, dedicated) = (runs.clone(), passing.clone(), dedicated.clone());
             ReplayAttester::new(
-                false,
+                Box::new(move || dedicated.load(Ordering::SeqCst)),
                 Box::new(move |now| {
                     runs.fetch_add(1, Ordering::SeqCst);
                     crate::canary::CanaryResult {
@@ -1523,7 +1528,13 @@ pub(crate) mod tests {
         assert_eq!(
             t,
             json!({"os": std::env::consts::OS, "egress_enforced": true, "canary_at_us": 1_000,
-                "dedicated_user": false})
+                "dedicated_user": false, "uid": kordlet_proc::peer::current_uid()})
+        );
+        dedicated.store(true, Ordering::SeqCst);
+        assert_eq!(
+            attester.telemetry()["dedicated_user"],
+            true,
+            "asked again for every beat"
         );
         attester.refresh_if_due(1_000 + ATTEST_EVERY_US - 1);
         assert_eq!(runs.load(Ordering::SeqCst), 1, "not due yet");
@@ -1621,6 +1632,25 @@ pub(crate) mod tests {
     pub fn runtime() -> &'static tokio::runtime::Runtime {
         static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
         RT.get_or_init(|| tokio::runtime::Builder::new_current_thread().build().unwrap())
+    }
+
+    /// A job context for a stage module's tests: a lease far in the future, events dropped, no steering.
+    pub(crate) fn job_ctx() -> JobCtx {
+        let (events, _) = sync_channel(PROGRESS_QUEUE);
+        JobCtx {
+            runtime: runtime().handle().clone(),
+            cancel: CancelSignal::new(
+                Arc::new(kordlet_proc::clock::SystemClock),
+                9.0e9,
+                Arc::new(AtomicBool::new(false)),
+            ),
+            emitter: Emitter {
+                transcript: Arc::new(TranscriptBuffer::default()),
+                posting: Arc::new(AtomicBool::new(false)),
+                events,
+            },
+            steering: None,
+        }
     }
 
     fn job(id: &str, stage: &str) -> Value {

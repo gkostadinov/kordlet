@@ -36,21 +36,23 @@ type Gate = Arc<(Mutex<bool>, std::sync::Condvar)>;
 /// turn with the session's usage; a turn of the model `slow` waits for `gate`.
 fn relay(seen: Seen, gate: Gate, wait: Duration) -> ModelTurns {
     ModelTurns::new(
-        Arc::new(move |attempt: &AttemptRef, body: &Value, wait: Duration| {
-            seen.lock().unwrap().push((attempt.clone(), body.clone(), wait));
-            if body["model"] == "unreachable" {
-                return Err("the custody process could not be reached at /private/path".into());
-            }
-            if body["model"] == "slow" {
-                let (open, cv) = &*gate;
-                let mut open = open.lock().unwrap();
-                while !*open {
-                    open = cv.wait(open).unwrap();
+        Arc::new(
+            move |attempt: &AttemptRef, _replicate: u32, body: &Value, wait: Duration| {
+                seen.lock().unwrap().push((attempt.clone(), body.clone(), wait));
+                if body["model"] == "unreachable" {
+                    return Err("the custody process could not be reached at /private/path".into());
                 }
-            }
-            Ok(json!({"ok": true, "response": {"choices": []},
+                if body["model"] == "slow" {
+                    let (open, cv) = &*gate;
+                    let mut open = open.lock().unwrap();
+                    while !*open {
+                        open = cv.wait(open).unwrap();
+                    }
+                }
+                Ok(json!({"ok": true, "response": {"choices": []},
                 "usage": {"requests": 1, "input_tokens": 7, "output_tokens": 3, "cost_usd": 0.001}}))
-        }),
+            },
+        ),
         wait,
     )
 }
@@ -67,11 +69,13 @@ fn hidden() -> kordlet_controller::admin_sock::Hidden {
     }
 }
 
-/// The content-store digest of [`hidden`], as `kordlet_controller::admin_sock::put_hidden` writes it.
+/// The salt the tests store [`hidden`] with (`put_hidden` draws a random one).
+const SALT: &[u8] = b"a fixed test salt";
+
+/// The content-store digest of [`hidden`] stored with [`SALT`].
 fn hidden_digest() -> String {
-    let h = hidden();
-    let bytes = json!({"case": h.case, "oracle": h.oracle.to_json()}).to_string();
-    kordlet_journal::cas::Sha256::of(bytes.as_bytes()).hex()
+    let bytes = kordlet_controller::admin_sock::hidden_bytes(&hidden(), SALT);
+    kordlet_journal::cas::Sha256::of(&bytes).hex()
 }
 
 /// A replay step `id` held by worker-1 with [`TOKEN`] at attempt 1, live for `live_s` seconds after the clock, with a
@@ -143,7 +147,7 @@ async fn attest(s: &Server, attested: bool) {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
     let replay = json!({"os": "linux", "egress_enforced": true, "canary_at_us": NOW_S * TsUs::SECOND - 1,
-        "dedicated_user": attested});
+        "dedicated_user": attested, "uid": 501});
     let beat = s
         .post(
             "/api/v2/workers/worker-1/beat",
@@ -159,7 +163,11 @@ async fn server(setup: Setup, seen: &Seen, gate: &Gate) -> Server {
         json!({"id": "run-1", "project": "demo", "status": "implementing", "cycle": 1, "kind": "task",
         "created_at": "2027-01-15T07:59:00+00:00", "summary": "s", "idea": "do it"}),
     );
-    let mut docs = vec![demo_project(), run];
+    let mut docs = vec![
+        demo_project(),
+        run,
+        setting("replay_owner_uids", json!({"host-a": 502})),
+    ];
     let mut leases = Vec::new();
     for id in setup.steps {
         let (step, lease) = replay_step(id, setup.stage, setup.live_s, setup.grace_s);
@@ -481,15 +489,20 @@ fn turn_of(replicate: u32) -> Value {
 }
 
 // P7-03, P7-04: the worker holding the replay attempt gets what the session needs of the hidden case (never its id
-// or card), and each replicate's oracle only after it reported that replicate's session ended and its workspace
-// destroyed, once. A replicate reported ended takes no more turns; the next replicate does. Another token gets
-// nothing.
+// or card). Replicates run in order, one at a time, and every session runs before any oracle goes out: a replicate's
+// oracle is given once, only after its session ended and its workspace was reported destroyed and while no session
+// runs, and from then on no session of the attempt takes a turn. An end is refused for a replicate whose turns the
+// controller never saw. Another token gets nothing. The marks are journaled on the step.
 #[tokio::test]
-async fn the_case_and_each_oracle_go_only_to_the_lease_holder_after_the_workspace_is_destroyed() {
+async fn the_case_and_each_oracle_go_only_to_the_lease_holder_after_every_session_ran() {
     let (seen, gate): (Seen, Gate) = Default::default();
     let s = server(REPLAY, &seen, &gate).await;
-    let digest = kordlet_controller::admin_sock::put_hidden(&s.journal.cas(), &hidden()).unwrap();
-    assert_eq!(digest, hidden_digest());
+    let stored = s
+        .journal
+        .cas()
+        .put(&kordlet_controller::admin_sock::hidden_bytes(&hidden(), SALT))
+        .unwrap();
+    assert_eq!(stored.hex(), hidden_digest());
     let base = "/api/v2/workers/worker-1/attempts/job-1";
     let case = s
         .post(&format!("{base}/replay-case"), attempt_req(TOKEN, 0), WORKER_1)
@@ -508,60 +521,78 @@ async fn the_case_and_each_oracle_go_only_to_the_lease_holder_after_the_workspac
     }
     let oracle_path = format!("{base}/oracle");
     let ended_path = format!("{base}/session-ended");
+    let oracle = |replicate: u32| s.post(&oracle_path, attempt_req(TOKEN, replicate), WORKER_1);
+    let end = |replicate: u32, destroyed: bool| {
+        s.post(
+            &ended_path,
+            json!({"attempt": 1, "lease_token": TOKEN, "replicate": replicate, "workspace_destroyed": destroyed}),
+            WORKER_1,
+        )
+    };
+    assert_eq!(oracle(0).await.status, StatusCode::CONFLICT, "not reported");
     assert_eq!(
-        s.post(&oracle_path, attempt_req(TOKEN, 0), WORKER_1).await.status,
+        end(0, false).await.status,
         StatusCode::CONFLICT,
-        "not reported"
+        "no turn of it was seen"
     );
     assert_eq!(s.post(PATH, turn_of(0), WORKER_1).await.status, StatusCode::OK);
-    let ended = s
-        .post(
-            &ended_path,
-            json!({"attempt": 1, "lease_token": TOKEN, "replicate": 0, "workspace_destroyed": false}),
-            WORKER_1,
-        )
-        .await;
-    assert_eq!(ended.status, StatusCode::OK, "{}", text(&ended));
-    let refused = s.post(PATH, turn_of(0), WORKER_1).await;
-    assert_eq!(refused.status, StatusCode::CONFLICT, "an ended replicate takes no turn");
     assert_eq!(
-        s.post(&oracle_path, attempt_req(TOKEN, 0), WORKER_1).await.status,
+        s.post(PATH, turn_of(1), WORKER_1).await.status,
         StatusCode::CONFLICT,
-        "the workspace is not destroyed yet"
+        "one session at a time"
     );
-    let destroyed = s
-        .post(
-            &ended_path,
-            json!({"attempt": 1, "lease_token": TOKEN, "replicate": 0, "workspace_destroyed": true}),
-            WORKER_1,
-        )
-        .await;
-    assert_eq!(destroyed.status, StatusCode::OK);
-    let given = s.post(&oracle_path, attempt_req(TOKEN, 0), WORKER_1).await;
+    assert_eq!(end(0, false).await.status, StatusCode::OK);
+    assert_eq!(
+        s.post(PATH, turn_of(0), WORKER_1).await.status,
+        StatusCode::CONFLICT,
+        "an ended replicate takes no turn"
+    );
+    assert_eq!(oracle(0).await.status, StatusCode::CONFLICT, "not destroyed yet");
+    assert_eq!(end(0, true).await.status, StatusCode::OK);
+    assert_eq!(
+        s.post(PATH, turn_of(1), WORKER_1).await.status,
+        StatusCode::OK,
+        "the next replicate"
+    );
+    assert_eq!(oracle(0).await.status, StatusCode::CONFLICT, "a session still runs");
+    assert_eq!(end(1, true).await.status, StatusCode::OK);
+    let given = oracle(0).await;
     assert_eq!(given.status, StatusCode::OK, "{}", text(&given));
     let wire = json_of(&given)["oracle"].clone();
     assert_eq!(
         kordlet_types::link::ReplayOracle::from_json(&wire).unwrap(),
         hidden().oracle
     );
-    assert_eq!(
-        s.post(&oracle_path, attempt_req(TOKEN, 0), WORKER_1).await.status,
-        StatusCode::CONFLICT,
-        "once"
-    );
+    assert_eq!(oracle(0).await.status, StatusCode::CONFLICT, "once");
+    assert_eq!(oracle(1).await.status, StatusCode::OK);
     assert_eq!(
         s.post(PATH, turn_of(1), WORKER_1).await.status,
-        StatusCode::OK,
-        "the next replicate"
+        StatusCode::CONFLICT,
+        "no turn once an oracle is out"
     );
     assert_eq!(
-        s.post(&oracle_path, attempt_req(TOKEN, 1), WORKER_1).await.status,
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        s.post(&oracle_path, attempt_req(TOKEN, 2), WORKER_1).await.status,
+        oracle(2).await.status,
         StatusCode::BAD_REQUEST,
         "not one of the replay's"
+    );
+    // The marks are journaled on the step, which a restarted controller reads back: it releases no oracle twice.
+    let journaled = s
+        .journal
+        .readers()
+        .entity(kordlet_domain::entities::step::KIND, "job-1")
+        .unwrap()
+        .unwrap();
+    let marks = kordlet_domain::command::system::GateMarks::of(&journaled.doc, 1);
+    assert_eq!(
+        (
+            marks.started.len(),
+            marks.ended.len(),
+            marks.destroyed.len(),
+            marks.released.len()
+        ),
+        (2, 2, 2, 2),
+        "{}",
+        journaled.doc
     );
     s.stop().await;
 }

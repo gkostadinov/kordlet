@@ -1161,4 +1161,73 @@ mod tests {
         let why = refused.turn(&body, Duration::from_secs(5)).unwrap_err();
         assert_eq!(why, "the controller refused to relay the turn (403)");
     }
+
+    /// A composition that records what it was given and answers one record.
+    struct Recorder {
+        seen: std::sync::Mutex<Vec<(ReplayJob, SessionCase, String)>>,
+    }
+
+    impl RunReplay for Recorder {
+        fn run(
+            &self,
+            job: &ReplayJob,
+            case: &SessionCase,
+            link: &AttemptLink,
+            cancel: &CancelToken,
+        ) -> Result<Value, String> {
+            assert!(!cancel.is_cancelled());
+            self.seen
+                .lock()
+                .unwrap()
+                .push((job.clone(), case.clone(), link.lease_token.clone()));
+            Ok(json!({"records": [{"replicate": 0, "oracle_passed": true}]}))
+        }
+    }
+
+    // The `replay` stage runs nothing without the hook; the hook is installed once; a malformed step is refused; a
+    // claimed step gets its case from the controller under its lease and runs through the hook, its records the job's
+    // result data.
+    #[test]
+    fn the_replay_stage_runs_through_the_hook_installed_once() {
+        use crate::run_loop::Job;
+        let spec = json!({"id": "job-1", "stage": "replay", "attempt": 1, "project": "demo",
+            "lease_token": "lease-token-0123456789abcdef", "lease_until": 9.0e9,
+            "replay_job": {"hidden_sha256": "c".repeat(64), "kit_hash": "kit-1", "replicates": 1,
+                "model": {"wire": "openai", "model": "small", "max_tokens": 100, "turn_timeout_s": 60}}});
+        let job = Job::from_claim(spec.clone()).unwrap();
+        let mut ctx = crate::run_loop::tests::job_ctx();
+        let none = run_job(&job, &mut ctx);
+        assert!(!none.ok && none.extra["error"] == "replay_unavailable", "{none:?}");
+        let link = Arc::new(Link {
+            posts: Default::default(),
+            answer: Ok(
+                json!({"ok": true, "case": {"case_id": "job-1", "brief": "Fix it", "base_commit": "a".repeat(40),
+                "accepted_commit": "b".repeat(40), "base_time_us": 5}}),
+            ),
+        });
+        let recorder = Arc::new(Recorder {
+            seen: Default::default(),
+        });
+        let hook = |runner: Arc<Recorder>| ReplayJobs {
+            transport: link.clone(),
+            worker_id: "worker-1".into(),
+            runner,
+        };
+        assert!(install(hook(recorder.clone())), "installed");
+        assert!(!install(hook(recorder.clone())), "once");
+        let mut bad = spec.clone();
+        bad["replay_job"]["model"]["wire"] = json!("grpc");
+        let refused = run_job(&Job::from_claim(bad).unwrap(), &mut ctx);
+        assert!(!refused.ok && refused.extra["error"] == "replay_invalid", "{refused:?}");
+        let done = run_job(&job, &mut ctx);
+        assert!(done.ok, "{done:?}");
+        assert_eq!(done.extra["data"]["records"][0]["oracle_passed"], true);
+        let seen = recorder.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!((seen[0].0.replicates, seen[0].1.brief.as_str()), (1, "Fix it"));
+        assert_eq!(seen[0].2, "lease-token-0123456789abcdef");
+        let posts = link.posts.lock().unwrap();
+        assert_eq!(posts[0].0, "/api/v2/workers/worker-1/attempts/job-1/replay-case");
+        assert_eq!(posts[0].1["lease_token"], "lease-token-0123456789abcdef");
+    }
 }

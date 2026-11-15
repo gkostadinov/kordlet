@@ -242,19 +242,24 @@ fn serve_custody(
     // Once the parent has gone fx exits, so the controller that starts the next one finds the socket free. How it
     // learns of that is printed (`parent_watch`): the kernel's parent-death signal on Linux, a kqueue event on macOS,
     // and only where neither is had, a look every second.
-    let watch = kordlet_proc::tree::watch_exit(&parent);
+    // On Linux the parent-death signal (set by `tie_to_parent`) is the only watch: no thread looks. Elsewhere a kqueue
+    // event, with no look-every-second behind it; only where no event can be registered does fx look every second
+    // (`poll`).
     let parent_watch = if cfg!(any(target_os = "linux", target_os = "android")) {
+        drop(stopper);
         "pdeathsig"
     } else {
-        watch.kind()
+        let watch = kordlet_proc::tree::watch_exit(&parent);
+        let kind = watch.kind();
+        std::thread::Builder::new()
+            .name("kordlet-fx-parent".into())
+            .spawn(move || {
+                watch.wait_without_fallback();
+                stopper.stop();
+            })
+            .map_err(|e| e.to_string())?;
+        kind
     };
-    std::thread::Builder::new()
-        .name("kordlet-fx-parent".into())
-        .spawn(move || {
-            watch.wait();
-            stopper.stop();
-        })
-        .map_err(|e| e.to_string())?;
     println!(
         "{}",
         serde_json::json!({"custody": "serving", "epoch": epoch, "seal_key": seal_key.to_hex(),

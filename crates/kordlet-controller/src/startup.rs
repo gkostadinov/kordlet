@@ -190,8 +190,6 @@ pub struct Core {
     stopped: AtomicBool,
     reloading: Arc<AtomicBool>,
     services: Mutex<HashMap<&'static str, Arc<dyn Any + Send + Sync>>>,
-    /// When the worker of a replay attempt gets each replicate's oracle (`crate::admin_sock::ReplayGates`).
-    replay_gates: Arc<crate::admin_sock::ReplayGates>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     post_commit: Mutex<Option<JoinHandle<()>>>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -369,11 +367,6 @@ impl Handle {
     /// In-memory frames that are never written to the database.
     pub fn ephemeral(&self) -> EphemeralBus {
         self.core.ephemeral.clone()
-    }
-
-    /// When the worker of a replay attempt gets each replicate's oracle.
-    pub fn replay_gates(&self) -> Arc<crate::admin_sock::ReplayGates> {
-        self.core.replay_gates.clone()
     }
 
     /// A service's shared state by name.
@@ -605,7 +598,6 @@ pub fn try_start_with(
         stopped: AtomicBool::new(false),
         reloading: Arc::new(AtomicBool::new(false)),
         services: Mutex::new(HashMap::new()),
-        replay_gates: Arc::default(),
         tasks: Mutex::new(Vec::new()),
         post_commit: Mutex::new(None),
         threads: Mutex::new(vec![ingress_thread]),

@@ -324,22 +324,30 @@ fn install_replay(
         .collect();
     let mut must_deny = vec![cfg.token_file.clone(), state.to_path_buf(), worktrees.to_path_buf()];
     must_deny.extend(roots.values().cloned());
-    let dedicated = settings.dedicated_user(
-        &cfg.id,
-        kordlet_proc::peer::current_uid(),
-        std::env::var_os("SSH_AUTH_SOCK").is_some(),
-    );
-    let egress_root = settings.work_root.clone();
+    // Asked again for every beat: an SSH agent that appears in the environment later is noticed.
+    let (account, id) = (settings.clone(), cfg.id.clone());
+    let dedicated = move || {
+        account.dedicated_user(
+            &id,
+            kordlet_proc::peer::current_uid(),
+            std::env::var_os("SSH_AUTH_SOCK").is_some(),
+        )
+    };
+    // The egress canary runs under the profile replay sessions really use, in a workspace of its own.
+    let canary_ws = settings.work_root.join("egress-canary");
+    let canary_tmp = settings.work_root.join("egress-canary-tmp");
+    let mut canary_profile = SandboxProfile::replay(&canary_ws).with_temp(&canary_tmp);
+    for d in &must_deny {
+        canary_profile = canary_profile.deny(d.clone());
+    }
     let egress_grant = grant.clone();
     let attester = run_loop::ReplayAttester::new(
-        dedicated,
+        Box::new(dedicated),
         Box::new(kordlet_worker::canary::run),
         Box::new(move || {
-            let _ = std::fs::create_dir_all(&egress_root);
-            kordlet_worker::egress::canary(
-                &SandboxProfile::workspace_write(&egress_root, Vec::new()),
-                &egress_grant,
-            )
+            let _ = std::fs::create_dir_all(&canary_ws);
+            let _ = std::fs::create_dir_all(&canary_tmp);
+            kordlet_worker::egress::replay_canary(&canary_profile, &egress_grant)
         }),
     );
     let mut lane_deny = must_deny.clone();
@@ -359,11 +367,14 @@ fn install_replay(
         attester: attester.clone(),
         one_at_a_time: std::sync::Mutex::new(()),
     };
-    replay_session::install(ReplayJobs {
+    let installed = replay_session::install(ReplayJobs {
         transport: http,
         worker_id: cfg.id.clone(),
         runner: Arc::new(composition),
     });
+    if !installed {
+        return Err("the replay stage's hook is installed already".into());
+    }
     Ok(attester)
 }
 
@@ -1409,28 +1420,43 @@ pub(crate) mod replay {
         lane: verifier_lane::Lane,
         cancel: &'a CancelToken,
         next: u32,
-        /// The replicate whose session ended last, with its workspace, until its destruction is reported.
-        ended: Option<(u32, PathBuf)>,
+        /// Each replicate whose session ended, by its workspace, until that workspace's destruction is reported.
+        ended: BTreeMap<PathBuf, u32>,
+        /// The replicates whose destruction the controller took, by their workspace.
+        destroyed: BTreeMap<PathBuf, u32>,
     }
 
     impl Deps<'_> {
-        /// Reports the last ended replicate's workspace destroyed, once the runner has removed it.
-        fn report_destroyed(&mut self) -> Result<Option<u32>, String> {
-            let Some((replicate, workspace)) = self.ended.take() else {
-                return Ok(None);
-            };
-            if std::fs::symlink_metadata(&workspace).is_ok() {
-                return Err("the candidate's workspace still exists".into());
+        /// Reports every ended replicate whose workspace the runner has removed as destroyed. A report the controller
+        /// refuses (it saw no turn of that replicate) is logged: that replicate gets no oracle.
+        fn report_destroyed(&mut self) {
+            let gone: Vec<PathBuf> = self
+                .ended
+                .keys()
+                .filter(|w| std::fs::symlink_metadata(w).is_err())
+                .cloned()
+                .collect();
+            for workspace in gone {
+                let Some(replicate) = self.ended.remove(&workspace) else {
+                    continue;
+                };
+                match self.link.ended(replicate, true) {
+                    Ok(()) => {
+                        self.destroyed.insert(workspace, replicate);
+                    }
+                    Err(why) => {
+                        tracing::warn!(target: "kordlet::replay", %why, replicate,
+                            "the destruction of a replay workspace could not be reported");
+                    }
+                }
             }
-            self.link.ended(replicate, true)?;
-            Ok(Some(replicate))
         }
     }
 
     impl ReplayDeps for Deps<'_> {
         fn run_session(&mut self, spec: &SessionSpec) -> Result<SessionOutcome, String> {
-            // The previous replicate's workspace is gone by now: the runner destroys it before the next starts.
-            let _ = self.report_destroyed();
+            // The previous replicates' workspaces are gone by now: the runner destroys each as its session ends.
+            self.report_destroyed();
             let replicate = self.next;
             self.next += 1;
             let slot = spec.workspace.parent().ok_or("the workspace has no slot")?;
@@ -1448,11 +1474,17 @@ pub(crate) mod replay {
             };
             let out = (self.comp.session)(&rspec, Arc::new(self.link.relay(replicate)), self.cancel);
             let _ = std::fs::remove_dir_all(&temp);
-            // Said at once: the controller ends the custody session and refuses any further turn of this replicate.
-            if let Err(why) = self.link.ended(replicate, false) {
-                tracing::warn!(target: "kordlet::replay", %why, "the end of a replay session could not be reported");
+            // Said at once: the controller ends the custody session and refuses any further turn of this replicate. A
+            // session that never took a turn is refused here, and gets no oracle.
+            match self.link.ended(replicate, false) {
+                Ok(()) => {
+                    self.ended.insert(spec.workspace.clone(), replicate);
+                }
+                Err(why) => {
+                    tracing::warn!(target: "kordlet::replay", %why, replicate,
+                        "the end of a replay session could not be reported");
+                }
             }
-            self.ended = Some((replicate, spec.workspace.clone()));
             Ok(SessionOutcome {
                 label: spec.label.clone(),
                 patch: out.patch,
@@ -1469,7 +1501,12 @@ pub(crate) mod replay {
             if std::fs::symlink_metadata(&input.candidate_sandbox).is_ok() {
                 return Err("the candidate's workspace still exists".into());
             }
-            let replicate = self.report_destroyed()?.ok_or("no session ended before the oracle")?;
+            // The runner verifies only once every session has ended: every destruction is reported first.
+            self.report_destroyed();
+            let replicate = *self
+                .destroyed
+                .get(&input.candidate_sandbox)
+                .ok_or("the controller took no report of this replicate's end")?;
             let oracle = self.link.oracle(replicate)?;
             let results = verifier_lane::verify(
                 &self.lane,
@@ -1552,10 +1589,11 @@ pub(crate) mod replay {
                 },
                 cancel,
                 next: 0,
-                ended: None,
+                ended: BTreeMap::new(),
+                destroyed: BTreeMap::new(),
             };
             let ran = runner::replay(&replay_case, &job.kit_hash, job.replicates, &node, &env, &mut deps);
-            let _ = deps.report_destroyed();
+            deps.report_destroyed();
             let _ = std::fs::remove_dir_all(&work_root);
             let run = ran.map_err(|e| e.to_string())?;
             let records: Vec<Value> = run
@@ -1649,6 +1687,8 @@ mod replay_e2e_tests {
 
     use kordlet_api::auth::identity::{Auth, AuthConfig, AuthSettings, Tokens};
     use kordlet_api::state::{ApiConfig, AppState, ModelTurns, Services};
+    use kordlet_domain::View as _;
+    use kordlet_domain::entities::run::V1Entity as _;
     use kordlet_net::NetPolicy;
     use kordlet_secrets::Secret;
     use kordlet_types::link::AttemptRef;
@@ -1717,6 +1757,14 @@ mod replay_e2e_tests {
         opts.reserve_bytes = 4096;
         opts.indexes = kordlet_domain::indexes();
         let journal = kordlet_journal::Journal::open(data.path(), opts).unwrap();
+        // The controller's record of the host owner's login uid: never the worker's.
+        let owners = kordlet_domain::entities::settings::Setting::new(
+            kordlet_domain::sched::eligible::REPLAY_OWNER_UIDS,
+            json!({"host-a": kordlet_proc::peer::current_uid() + 1}),
+        )
+        .to_doc(kordlet_domain::sched::eligible::REPLAY_OWNER_UIDS, 1);
+        rt.block_on(journal.writer().submit(move |tx| tx.put_entity(&owners)))
+            .unwrap();
         let mut flags = kordlet_types::Flags::none();
         flags.set(kordlet_types::Flag::LinkV2, true);
         let config = kordlet_controller::Config {
@@ -1730,6 +1778,8 @@ mod replay_e2e_tests {
         let answers = Arc::new(Mutex::new(vec![
             call("edit", json!({"path": "lib.txt", "old": "one", "new": "two"})),
             call("finish", json!({"summary": "fixed"})),
+            call("edit", json!({"path": "lib.txt", "old": "one", "new": "two"})),
+            call("finish", json!({"summary": "fixed again"})),
         ]));
         let (base_url, handle) = {
             let _in = rt.enter();
@@ -1748,7 +1798,7 @@ mod replay_e2e_tests {
             let auth = Auth::new(journal.clone(), clock.clone(), settings, tokens, Vec::new());
             let (seen, answers) = (turns.clone(), answers.clone());
             let relay = ModelTurns::new(
-                Arc::new(move |attempt: &AttemptRef, body: &Value, _: Duration| {
+                Arc::new(move |attempt: &AttemptRef, _: u32, body: &Value, _: Duration| {
                     seen.lock().unwrap().push((attempt.clone(), body.clone()));
                     let mut answers = answers.lock().unwrap();
                     if answers.is_empty() {
@@ -1784,7 +1834,7 @@ mod replay_e2e_tests {
         kordlet_controller::release::record_custody(&journal, isolated, kordlet_types::TsUs(now)).unwrap();
 
         // The eval role queues the replay with its hidden case and oracle.
-        let replay = json!({"project": "demo", "kit_hash": "kit-1", "replicates": 1,
+        let replay = json!({"project": "demo", "kit_hash": "kit-1", "replicates": 2,
             "case": {"case_id": "case-hidden-7", "card_id": "card-7", "base_commit": base,
                 "accepted_commit": accepted, "brief": "Change one to two in lib.txt.", "base_time_us": 5},
             "oracle": {"files": [{"path": "tests/check.sh", "hex": hex::encode(check)}],
@@ -1811,7 +1861,7 @@ mod replay_e2e_tests {
         )
         .unwrap();
         let attester = kordlet_worker::run_loop::ReplayAttester::new(
-            true,
+            Box::new(|| true),
             Box::new(kordlet_worker::canary::run),
             Box::new(|| true),
         );
@@ -1869,26 +1919,40 @@ mod replay_e2e_tests {
             .run(&job, &case, &link, &kordlet_proc::CancelToken::new())
             .unwrap();
         let records = data["records"].as_array().unwrap();
-        assert_eq!(records.len(), 1, "{data}");
-        assert_eq!(records[0]["oracle_passed"], true, "{data}");
+        assert_eq!(records.len(), 2, "{data}");
+        assert!(records.iter().all(|r| r["oracle_passed"] == true), "{data}");
+        assert_eq!(
+            (records[0]["replicate"].clone(), records[1]["replicate"].clone()),
+            (json!(0), json!(1))
+        );
         assert!(
             !replay_dirs.path().join("work").join(&job_id).exists(),
             "the replay's directory is gone"
         );
         // Every turn went to this attempt with no key; the oracle went out once.
         let seen = turns.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 4);
         assert!(
             seen.iter()
                 .all(|(a, b)| a.step_id == job_id && b["model"] == "small" && b.get("key").is_none())
         );
-        assert!(link.oracle(0).is_err(), "the oracle went out once");
+        assert!(
+            link.oracle(0).is_err() && link.oracle(1).is_err(),
+            "each oracle went out once"
+        );
+        // Both sessions ran before any oracle went out: the journaled marks say so, and no turn is taken now.
+        let marks = kordlet_domain::command::system::GateMarks::of(
+            &kordlet_domain::entities::run::V1Entity::to_v1(&handle.live().step(&job_id).unwrap()),
+            job.attempt,
+        );
+        assert_eq!((marks.started.len(), marks.released.len()), (2, 2));
+        assert!(marks.turn_allowed(1, 2).is_err());
 
         // The result goes back to the eval role.
         http.post(
             "/api/v1/workers/worker-1/complete",
             &json!({"job_id": job_id, "lease_token": link.lease_token, "result": {"ok": true,
-                "summary": "Replayed 1 of 1 replicates.", "data": data}}),
+                "summary": "Replayed 2 of 2 replicates.", "data": data}}),
         )
         .unwrap();
         let read = kordlet_controller::admin_sock::handle_eval_request(

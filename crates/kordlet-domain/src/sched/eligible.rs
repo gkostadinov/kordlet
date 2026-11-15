@@ -151,12 +151,17 @@ pub const REPLAY_ATTESTATION_MAX_AGE_US: i64 = 60 * 1_000_000;
 /// (`kordlet_eval::replay::runner::REPLAY_OS`).
 pub const REPLAY_OS: &[&str] = &["macos", "linux"];
 
+/// The setting the owner's login uid per host is kept in: `{"<machine>": uid}`, the controller's own record of each
+/// enrolled host, never taken from a worker. A replay worker must attest a uid other than its host's owner's.
+pub const REPLAY_OWNER_UIDS: &str = "replay_owner_uids";
+
 /// Whether `worker_id` may take a candidate replay step at `now`: only while the controller's custody is isolated
 /// (nothing runs where custody is `shared_user`, nor before the fact is known), and only on a worker whose last beat,
 /// at most a minute old, attested a replay system that its registration names too (an `os:<name>` capability),
 /// egress enforcement, a canary pass that is still fresh, and that it runs as a dedicated OS user with no credential
-/// of its own. The model-turn route checks this again for every turn. The worker attests this itself: a holder of a
-/// worker's token could attest falsely, so replays trust enrolled workers (`docs/v2/security.md`).
+/// of its own, whose uid is not the owner's login user's on its host as the controller records it
+/// ([`REPLAY_OWNER_UIDS`]). The model-turn route checks this again for every turn. The worker attests this itself: a
+/// holder of a worker's token could attest falsely, so replays trust enrolled workers (`docs/v2/security.md`).
 pub fn replay_allows(view: &dyn View, worker_id: &str, now: TsUs) -> Result<(), String> {
     if !custody_isolated(view) {
         return Err("replays run only while custody is isolated".to_string());
@@ -186,6 +191,20 @@ pub fn replay_allows(view: &dyn View, worker_id: &str, now: TsUs) -> Result<(), 
     }
     if attested.get("dedicated_user") != Some(&Value::Bool(true)) {
         return Err("the worker does not run as a dedicated user".to_string());
+    }
+    // The owner's own login user is never a replay's, whatever the worker's configuration says: the controller keeps
+    // the owner's uid per host itself ([`REPLAY_OWNER_UIDS`]), and a host it has none for runs no replay.
+    let uid = attested
+        .get("uid")
+        .and_then(Value::as_u64)
+        .ok_or("the worker attests no OS user")?;
+    let machine = registered.get("machine").and_then(Value::as_str).unwrap_or_default();
+    let owner = view
+        .setting(REPLAY_OWNER_UIDS)
+        .and_then(|s| s.get(machine).and_then(Value::as_u64))
+        .ok_or("the controller has no record of the owner's user on the worker's host")?;
+    if uid == owner {
+        return Err("the worker runs as the owner's login user".to_string());
     }
     if attested.get("egress_enforced") != Some(&Value::Bool(true)) {
         return Err("the worker does not attest egress enforcement".to_string());
@@ -1409,7 +1428,7 @@ mod tests {
         let now = fixture::now().0;
         let attest = |os: &str, egress: bool, canary_ago_s: i64, beat_ago_s: i64| {
             json!({"os": os, "egress_enforced": egress, "canary_at_us": now - canary_ago_s * 1_000_000,
-                "dedicated_user": true, "at": now - beat_ago_s * 1_000_000})
+                "dedicated_user": true, "uid": 501, "at": now - beat_ago_s * 1_000_000})
         };
         let workers = [
             "w-ok",
@@ -1420,6 +1439,9 @@ mod tests {
             "w-silent",
             "w-shared-user",
             "w-other-os",
+            "w-owner",
+            "w-unrecorded",
+            "w-no-uid",
         ];
         let j = job("job-1", crate::entities::step::REPLAY_STAGE, None);
         let registered = |w: &&str| {
@@ -1432,7 +1454,14 @@ mod tests {
             }
             doc
         };
-        let s = state(vec![j.clone()], workers.iter().map(registered).collect());
+        let mut s = state(vec![j.clone()], workers.iter().map(registered).collect());
+        // The controller's record of each host's owner uid; w-unrecorded's host has none.
+        let owners: serde_json::Map<String, Value> = workers
+            .iter()
+            .filter(|w| **w != "w-unrecorded")
+            .map(|w| (format!("{w}-host"), json!(if *w == "w-owner" { 501 } else { 502 })))
+            .collect();
+        s["settings"] = json!({REPLAY_OWNER_UIDS: owners});
         let mut view = fixture::view(&s);
         let custody = (
             CUSTODY_KIND.as_str().to_string(),
@@ -1453,6 +1482,13 @@ mod tests {
                 a
             }),
             ("w-other-os", attest("macos", true, 3_600, 5)),
+            ("w-owner", attest("macos", true, 3_600, 5)),
+            ("w-unrecorded", attest("macos", true, 3_600, 5)),
+            ("w-no-uid", {
+                let mut a = attest("macos", true, 3_600, 5);
+                a.as_object_mut().unwrap().remove("uid");
+                a
+            }),
         ] {
             view.volatile.insert(
                 ("link".into(), w.into(), crate::command::link::REPLAY_ATTESTED.into()),
@@ -1468,6 +1504,9 @@ mod tests {
             ("w-silent", "attests nothing"),
             ("w-shared-user", "dedicated user"),
             ("w-other-os", "registration does not name"),
+            ("w-owner", "owner's login user"),
+            ("w-unrecorded", "no record of the owner"),
+            ("w-no-uid", "attests no OS user"),
         ] {
             let e = replay_allows(&view, w, fixture::now()).unwrap_err();
             assert!(e.contains(why), "{w}: {e}");

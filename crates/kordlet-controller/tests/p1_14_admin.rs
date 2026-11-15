@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use kordlet_controller::admin_sock;
 use kordlet_controller::startup::Extensions;
 use kordlet_domain::View;
+use kordlet_domain::entities::run::V1Entity as _;
 use p1_14_support::*;
 use serde_json::{Value, json};
 
@@ -470,6 +471,63 @@ async fn the_eval_channel_queues_a_replay_and_reads_it_back() {
     );
     // The worker attests its replay needs in a link beat.
     cfg.flags.set(kordlet_types::Flag::LinkV2, true);
+    // A custody process that opens any lease and settles each session at 0.07 dollars, and the custody store's key.
+    let fx_dir = tempfile::Builder::new().prefix("kfxa").tempdir_in("/tmp").unwrap();
+    let fx_socket = fx_dir.path().join("fx.sock");
+    let listener = kordlet_net::ipc::bind(&kordlet_net::ipc::Endpoint::Unix(fx_socket.clone())).unwrap();
+    let fx_stopper = listener.stopper();
+    let fx_seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let seen = fx_seen.clone();
+    std::thread::spawn(move || {
+        kordlet_net::ipc::serve(
+            listener,
+            kordlet_net::ipc::PeerRule::same_user(),
+            move |_: &kordlet_proc::PeerCred, req: Value| {
+                let op = req["op"].as_str().unwrap_or_default().to_string();
+                seen.lock().unwrap().push(op.clone());
+                match op.as_str() {
+                    "boot" => json!({"ok": true, "boot": "boot-1"}),
+                    "open" => json!({"ok": true, "session": "s"}),
+                    "end" => json!({"ok": true, "usage": {"requests": 3, "input_tokens": 30, "output_tokens": 9,
+                        "cost_usd": 0.07}}),
+                    _ => json!({"ok": false, "error": "unknown"}),
+                }
+            },
+        )
+    });
+    let store_dir = fx_dir.path().join("store");
+    kordlet_secrets::SecretStore::write(
+        &kordlet_secrets::file::FileStore::new(&store_dir),
+        &kordlet_testkit::sut::test_grant(),
+        &"metered/p".parse().unwrap(),
+        &kordlet_secrets::Secret::from_string("sk-test-key-of-the-admin-test-0123".into()),
+    )
+    .unwrap();
+    cfg.custody = Some(kordlet_controller::fx_sessions::CustodyConfig {
+        fx_socket,
+        fx_seal_key: kordlet_secrets::seal::OpenKey::generate(&mut kordlet_secrets::sign::OsEntropy).seal_key(),
+        store_dir,
+        providers: [(
+            "p".to_string(),
+            kordlet_controller::fx_sessions::ProviderTerms {
+                slot: "metered/p".into(),
+                price: kordlet_exec::broker::Price {
+                    usd_per_mtok_in: 0.1,
+                    usd_per_mtok_out: 0.2,
+                },
+                max_spend_cap_usd: 1.0,
+                models: vec!["small".into()],
+            },
+        )]
+        .into(),
+    });
+    // The controller's record of the owner's login uid on the worker's host.
+    let owners = kordlet_domain::entities::settings::Setting::new(
+        kordlet_domain::sched::eligible::REPLAY_OWNER_UIDS,
+        json!({"host-a": 502}),
+    )
+    .to_doc(kordlet_domain::sched::eligible::REPLAY_OWNER_UIDS, 1);
+    journal.writer().submit(move |tx| tx.put_entity(&owners)).await.unwrap();
     let h = start(journal.clone(), clock, cfg, Extensions::default());
     let dir = run.path().to_path_buf();
     let replay = json!({"project": "demo", "kit_hash": "k1", "replicates": 1,
@@ -542,7 +600,7 @@ async fn the_eval_channel_queues_a_replay_and_reads_it_back() {
         boot: 1,
         sequence: 1,
         telemetry: json!({"replay": {"os": "linux", "egress_enforced": true, "canary_at_us": T0 - 1,
-            "dedicated_user": true}}),
+            "dedicated_user": true, "uid": 501}}),
         held: Vec::new(),
     };
     as_actor(&h, Command::Link(beat), "node:worker-1").await;
@@ -556,26 +614,44 @@ async fn the_eval_channel_queues_a_replay_and_reads_it_back() {
         panic!("the attested worker claims the replay");
     };
     let attempt = job["attempt"].as_i64().unwrap();
-    let account = json!({"open_cap_usd": null, "spent_usd": 0.07, "requests": 3, "input_tokens": 30,
-        "output_tokens": 9, "capped": false, "sessions": 1, "ended_at_us": T0,
-        "replicates": {"0": {"cost_usd": 0.07, "requests": 3}}});
     let record = system::Cmd::RecordReplaySpend {
         step_id: job_id.clone(),
         attempt,
-        account: account.clone(),
+        account: json!({"spent_usd": 0.0}),
     };
     let refused = h
         .submit(kordlet_domain::Submission::new(
-            Command::System(record.clone()),
+            Command::System(record),
             kordlet_domain::Actor::new("eval"),
         ))
         .await;
     assert!(refused.is_err(), "only the custody sessions record spending");
-    as_actor(&h, Command::System(record), system::CUSTODY_ACTOR).await;
+    // The controller's custody sessions open the running attempt's session in the custody process on their sweep.
+    let opened = async {
+        while !fx_seen.lock().unwrap().iter().any(|op| op == "open") {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), opened)
+        .await
+        .expect("the custody sessions opened the attempt's session");
+    // The worker reports the replicate's session ended (as its route does): the custody session ends, settled.
+    let sessions = h
+        .service_state("fx_sessions")
+        .and_then(|s| s.downcast::<kordlet_controller::fx_sessions::FxSessions>().ok())
+        .expect("the custody sessions run");
+    let at = kordlet_types::link::AttemptRef {
+        step_id: job_id.clone(),
+        attempt,
+    };
+    let usage = tokio::task::spawn_blocking(move || sessions.end_replicate(&at, 0))
+        .await
+        .unwrap();
+    assert_eq!(usage["cost_usd"], 0.07, "{usage}");
     let complete = worker::Cmd::Complete {
         worker_id: "worker-1".into(),
         body: json!({"job_id": job_id, "lease_token": job["lease_token"], "result": {"ok": true,
-            "summary": "1 replicate", "data": {"records": [{"case_id": job_id, "cost_usd": 9.99,
+            "summary": "1 replicate", "data": {"records": [{"case_id": job_id, "replicate": 0, "cost_usd": 9.99,
             "oracle_passed": true}]}}})
         .as_object()
         .cloned()
@@ -583,6 +659,7 @@ async fn the_eval_channel_queues_a_replay_and_reads_it_back() {
     };
     as_actor(&h, Command::Worker(complete), "node:worker-1").await;
     let read = eval_call(dir.clone(), json!({"op": "replay-result", "job_id": job_id})).await;
+    fx_stopper.stop();
     assert_eq!(read["status"], "succeeded", "{read}");
     assert_eq!(read["settled"]["cost_usd"], 0.07, "{read}");
     assert_eq!(read["settled"]["sessions"], 1);

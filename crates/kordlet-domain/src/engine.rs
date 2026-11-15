@@ -489,24 +489,36 @@ fn refuse_replay_fields(queues_replay: bool, events: &[NewEvent]) -> Result<(), 
     Ok(())
 }
 
-/// The step fields only the controller's custody sessions (`command::system::Cmd::RecordReplaySpend`) write: what a
-/// replay attempt spent. Any other decision that sets one is refused here, so no other path lowers what an attempt
-/// counts as spent.
-pub const CUSTODY_ONLY_FIELDS: [&str; 1] = [command::system::CUSTODY_SPEND_FIELD];
+/// The step fields only the controller's custody records write: what a replay attempt spent
+/// (`command::system::Cmd::RecordReplaySpend`) and its replicates' marks (`Cmd::RecordReplayGate`). Any other decision
+/// that sets one is refused here, so no other path lowers what an attempt counts as spent or releases an oracle again.
+pub const CUSTODY_ONLY_FIELDS: [&str; 2] = [
+    command::system::CUSTODY_SPEND_FIELD,
+    command::system::REPLAY_GATES_FIELD,
+];
 
-fn refuse_custody_fields(records_spend: bool, events: &[NewEvent]) -> Result<(), Rejection> {
-    if records_spend {
-        return Ok(());
+/// The one custody-only field `command` may write, if any.
+fn custody_field_of(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::System(command::system::Cmd::RecordReplaySpend { .. }) => Some(command::system::CUSTODY_SPEND_FIELD),
+        Command::System(command::system::Cmd::RecordReplayGate { .. }) => Some(command::system::REPLAY_GATES_FIELD),
+        _ => None,
     }
+}
+
+fn refuse_custody_fields(allowed: Option<&str>, events: &[NewEvent]) -> Result<(), Rejection> {
     let sets = events.iter().any(|e| match &e.event {
         Event::Fields(fields) => {
-            fields.kind == entities::step::KIND && CUSTODY_ONLY_FIELDS.iter().any(|f| fields.set.contains_key(*f))
+            fields.kind == entities::step::KIND
+                && CUSTODY_ONLY_FIELDS
+                    .iter()
+                    .any(|f| Some(*f) != allowed && fields.set.contains_key(*f))
         }
         _ => false,
     });
     if sets {
         return Err(Rejection::BadRequest(
-            "only the controller's custody sessions record a replay's spending".to_string(),
+            "only the controller's custody records write a replay's spending and its replicates' marks".to_string(),
         ));
     }
     Ok(())
@@ -521,6 +533,9 @@ fn refuse_wrong_actor(command: &Command, actor: &str) -> Result<(), Rejection> {
         Command::System(Cmd::RecordReplaySpend { .. }) => {
             (CUSTODY_ACTOR, "Only the custody sessions record a replay's spending")
         }
+        Command::System(Cmd::RecordReplayGate { .. }) => {
+            (CUSTODY_ACTOR, "Only the controller records a replicate's marks")
+        }
         _ => return Ok(()),
     };
     if actor == only {
@@ -534,14 +549,11 @@ fn decide_with(ctx: &mut Ctx<'_>, sub: Submission, spans: &mut SpansFn<'_>) -> R
     let actor = sub.actor.id;
     refuse_wrong_actor(&sub.command, &actor)?;
     let queues_replay = matches!(&sub.command, Command::System(command::system::Cmd::QueueReplay { .. }));
-    let records_spend = matches!(
-        &sub.command,
-        Command::System(command::system::Cmd::RecordReplaySpend { .. })
-    );
+    let custody_field = custody_field_of(&sub.command);
     let mut decision = dispatch(ctx, sub.command)?;
     refuse_plaintext_tokens(&decision.events)?;
     refuse_replay_fields(queues_replay, &decision.events)?;
-    refuse_custody_fields(records_spend, &decision.events)?;
+    refuse_custody_fields(custody_field, &decision.events)?;
     fill_actor(&mut decision.events, &actor);
     let mut after = Overlay::new(ctx.view);
     after.apply_events(&decision.events);
@@ -1038,6 +1050,48 @@ mod tests {
             crate::entities::settings::put("other", json!({"replay_terms": "not a step"})),
         ];
         assert_eq!(refuse_replay_fields(false, &other), Ok(()));
+    }
+
+    // A replay's spend record and its replicates' marks are written only by their own command: any other decision,
+    // and the other custody command, is refused when it sets one.
+    #[test]
+    fn only_its_custody_command_writes_a_replays_spend_or_marks() {
+        use crate::command::system::{CUSTODY_SPEND_FIELD, Cmd, GateMark, REPLAY_GATES_FIELD};
+        let step = crate::entities::step::KIND;
+        let spend_cmd = Command::System(Cmd::RecordReplaySpend {
+            step_id: "job-1".into(),
+            attempt: 1,
+            account: json!({}),
+        });
+        let gate_cmd = Command::System(Cmd::RecordReplayGate {
+            step_id: "job-1".into(),
+            attempt: 1,
+            replicate: 0,
+            mark: GateMark::Started,
+        });
+        for (field, own, other) in [
+            (CUSTODY_SPEND_FIELD, &spend_cmd, &gate_cmd),
+            (REPLAY_GATES_FIELD, &gate_cmd, &spend_cmd),
+        ] {
+            let set = vec![fields_set(
+                step.clone(),
+                "job-1",
+                obj(json!({field: {"1": {}}})),
+                vec![],
+            )];
+            assert_eq!(refuse_custody_fields(custody_field_of(own), &set), Ok(()), "{field}");
+            for allowed in [custody_field_of(other), None] {
+                assert!(
+                    matches!(refuse_custody_fields(allowed, &set), Err(Rejection::BadRequest(_))),
+                    "{field}"
+                );
+            }
+        }
+        let elsewhere = vec![crate::entities::settings::put(
+            "other",
+            json!({REPLAY_GATES_FIELD: "not a step"}),
+        )];
+        assert_eq!(refuse_custody_fields(None, &elsewhere), Ok(()));
     }
 
     #[test]
