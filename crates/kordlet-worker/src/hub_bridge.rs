@@ -23,6 +23,9 @@ use sha2::{Digest, Sha256};
 
 /// The bound on one launcher call.
 pub const HUB_TIMEOUT: Duration = Duration::from_secs(25);
+/// The smallest and largest `hub.timeout_seconds` a worker accepts.
+pub const MIN_TIMEOUT_SECONDS: u64 = 5;
+pub const MAX_TIMEOUT_SECONDS: u64 = 300;
 /// The largest launcher answer.
 pub const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 /// How long an unavailable hub is left alone before the next attempt.
@@ -143,7 +146,9 @@ impl HubBridge {
         })
     }
 
-    /// Builds a bridge from the worker's `hub` setting: `{"launcher", "agent_id"?, "interpreter"?}`.
+    /// Builds a bridge from the worker's `hub` setting:
+    /// `{"launcher", "agent_id"?, "interpreter"?, "timeout_seconds"?}`. `timeout_seconds` bounds one launcher call
+    /// (default [`HUB_TIMEOUT`]); a hub whose heartbeat walks many tasks on a slow share needs more than the default.
     pub fn from_config(hub: &Value) -> Result<Self, HubError> {
         let launcher = hub
             .get("launcher")
@@ -152,6 +157,18 @@ impl HubBridge {
         let mut bridge = HubBridge::new(Path::new(launcher), hub.get("agent_id").and_then(Value::as_str))?;
         if let Some(interpreter) = hub.get("interpreter").and_then(Value::as_str) {
             bridge.interpreter = bounded(interpreter, 4096)?.to_string();
+        }
+        if let Some(value) = hub.get("timeout_seconds") {
+            match value.as_u64() {
+                Some(seconds) if (MIN_TIMEOUT_SECONDS..=MAX_TIMEOUT_SECONDS).contains(&seconds) => {
+                    bridge.timeout = Duration::from_secs(seconds);
+                }
+                _ => {
+                    return Err(err(&format!(
+                        "hub.timeout_seconds must be a whole number from {MIN_TIMEOUT_SECONDS} to {MAX_TIMEOUT_SECONDS}"
+                    )));
+                }
+            }
         }
         Ok(bridge)
     }
@@ -833,6 +850,23 @@ esac
         assert!(!hub.owns("kordlet:demo"));
         std::fs::write(dir.path().join("mode"), "big").unwrap();
         assert_eq!(hub.snapshot().unwrap_err().0, "Hub response exceeded the bridge limit");
+    }
+
+    #[test]
+    fn the_configured_timeout_bounds_a_launcher_call_and_a_bad_value_is_refused() {
+        let (dir, path) = launcher();
+        let launcher = path.to_str().unwrap();
+        assert_eq!(
+            HubBridge::from_config(&json!({"launcher": launcher})).unwrap().timeout,
+            HUB_TIMEOUT
+        );
+        let slow = HubBridge::from_config(&json!({"launcher": launcher, "timeout_seconds": 90})).unwrap();
+        assert_eq!(slow.timeout, Duration::from_secs(90));
+        for bad in [json!(4), json!(301), json!(-1), json!(2.5), json!("90")] {
+            let error = HubBridge::from_config(&json!({"launcher": launcher, "timeout_seconds": bad})).unwrap_err();
+            assert!(error.0.contains("timeout_seconds"), "{bad}");
+        }
+        drop(dir);
     }
 
     #[test]
