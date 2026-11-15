@@ -1614,7 +1614,7 @@ impl Runner<'_> {
                 }
             }
             for dir in self.sut.state_dirs() {
-                if let Some(file) = find_in_files(&dir, canary.as_bytes()) {
+                if let Some(file) = find_in_state(&dir, canary.as_bytes()) {
                     failures.push(format!("forbidden string {n} appears in state file {}", file.display()));
                 }
             }
@@ -1632,12 +1632,28 @@ fn json_escaped_contains(body: &str, needle: &str) -> bool {
 
 /// The first file under `dir` whose bytes contain `needle`.
 pub fn find_in_files(dir: &Path, needle: &[u8]) -> Option<PathBuf> {
+    find_skipping(dir, needle, &[])
+}
+
+/// [`find_in_files`] over a controller's state directory, leaving out the v1 program tree a flip pins there for a
+/// handback (`kordlet_compat_v1::flip::PINNED_SOURCE` and the copy it is built in): that is v1's source code, not
+/// state the controller wrote, and its own text (a docstring, a fixture name) is no import of a forbidden value.
+pub fn find_in_state(dir: &Path, needle: &[u8]) -> Option<PathBuf> {
+    let pinned = dir.join(kordlet_compat_v1::flip::PINNED_SOURCE);
+    let building = dir.join(format!("{}.building", kordlet_compat_v1::flip::PINNED_SOURCE));
+    find_skipping(dir, needle, &[pinned, building])
+}
+
+fn find_skipping(dir: &Path, needle: &[u8], skip: &[PathBuf]) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
+        if skip.contains(&path) {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else { continue };
         if meta.is_dir() {
-            if let Some(found) = find_in_files(&path, needle) {
+            if let Some(found) = find_skipping(&path, needle, skip) {
                 return Some(found);
             }
         } else if meta.is_file()
@@ -1716,6 +1732,28 @@ pub fn check_inventory(inventory: &Inventory, scenarios: &[Scenario]) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The state scan leaves out the v1 program tree a flip pins into the data directory (and the copy it is built
+    // in), and still finds a forbidden value anywhere else, a sibling of the pinned tree included.
+    #[test]
+    fn the_state_scan_skips_the_pinned_v1_program_tree_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let pinned = data.join(kordlet_compat_v1::flip::PINNED_SOURCE).join("scripts");
+        let building = data.join(format!("{}.building", kordlet_compat_v1::flip::PINNED_SOURCE));
+        std::fs::create_dir_all(&pinned).unwrap();
+        std::fs::create_dir_all(&building).unwrap();
+        std::fs::write(pinned.join("merge.py"), "\"\"\"Never execute from model text.\"\"\"").unwrap();
+        std::fs::write(building.join("x.py"), "Never execute").unwrap();
+        assert!(
+            find_in_files(data, b"Never execute").is_some(),
+            "the plain scan sees everything"
+        );
+        assert_eq!(find_in_state(data, b"Never execute"), None);
+        let beside = data.join("v1-handback").join("state.json");
+        std::fs::write(&beside, "Never execute").unwrap();
+        assert_eq!(find_in_state(data, b"Never execute"), Some(beside));
+    }
 
     #[test]
     fn extended_pointers_map_and_filter() {
