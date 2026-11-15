@@ -6,11 +6,17 @@
 //! assignment is made once, at the card's first step, and recorded, so a promotion, a graduation or a rollback never
 //! switches a card mid-flight.
 //!
-//! The canary graduates to every new card after [`CANARY_CARDS`] candidate cards or [`CANARY_DAYS`] days without a
-//! monitor trip, and then stays on probation for [`PROBATION_CARDS`] more candidate cards with the monitors still
-//! armed against the pre-promotion baseline (`crate::monitor`). A trip at any point before it settles rolls the
-//! pointer back in one journaled move (`crate::rollback`). A scope whose promotions are paused (the sealed audit
-//! failed) starts no canary.
+//! The canary graduates to every new card after [`CANARY_CARDS`] candidate cards, or after [`CANARY_DAYS`] days with
+//! at least [`CANARY_MIN_CARDS`] of them, without a monitor trip, and then stays on probation for [`PROBATION_CARDS`]
+//! more candidate cards with the monitors still armed against the pre-promotion baseline (`crate::monitor`). Time
+//! alone is no evidence: a canary with fewer cards keeps running on its slice, and one that still has too few after
+//! [`CANARY_MAX_DAYS`] days rolls back. A trip at any point before it settles rolls the pointer back in one journaled
+//! move (`crate::rollback`). A scope whose promotions are paused (the sealed audit failed) starts no canary, and a
+//! scope runs one rollout at a time.
+//!
+//! The live champion pointer is the truth: every step takes it, and a rollout whose candidate is no longer the
+//! champion (the owner's undo, the audit's revert, a rollback journaled just before a crash) is over at once: no new
+//! card gets the candidate, nothing more is counted, and the caller saves it closed ([`Phase::Superseded`]).
 //!
 //! Everything here but the rollback acts only in `auto` (`crate::modes::serving`): in `off`, `observe` and `shadow`
 //! no canary starts, no card is assigned to a candidate, no outcome is counted and nothing graduates. A scope that
@@ -39,8 +45,12 @@ use crate::store::{EvalStore, StoreError};
 pub const CANARY_PCT: u32 = 20;
 /// Candidate cards without a trip after which the canary graduates.
 pub const CANARY_CARDS: u32 = 15;
-/// Days without a trip after which the canary graduates.
+/// Days without a trip after which the canary graduates, given [`CANARY_MIN_CARDS`].
 pub const CANARY_DAYS: f64 = 7.0;
+/// The fewest counted candidate cards a canary graduates on after [`CANARY_DAYS`].
+pub const CANARY_MIN_CARDS: u32 = 5;
+/// Days after which a canary still short of [`CANARY_MIN_CARDS`] rolls back: too few cards to judge.
+pub const CANARY_MAX_DAYS: f64 = 30.0;
 /// Candidate cards on probation after graduation.
 pub const PROBATION_CARDS: u32 = 20;
 /// The most candidate cards a planted regression (first-pass failures up by half the cards) may reach before its
@@ -86,8 +96,11 @@ pub enum Phase {
     Probation,
     /// Done: the candidate is the champion.
     Settled,
-    /// A monitor tripped; the pointer moves back.
+    /// A monitor tripped, the scope left `auto`, or too few cards came to judge: the pointer moves back.
     RolledBack,
+    /// The candidate stopped being the live champion while the rollout was open (the owner's undo, the audit's
+    /// revert, a rollback journaled before the rollout was saved): over, and nothing to move.
+    Superseded,
 }
 
 /// What one step of a rollout did.
@@ -103,6 +116,10 @@ pub enum Step {
     Settled,
     /// A monitor tripped: roll back ([`Rollout::rollback`]).
     Tripped(Trip),
+    /// The canary ran [`CANARY_MAX_DAYS`] days with too few cards to judge: roll back ([`Rollout::rollback`]).
+    TooFewCards,
+    /// The candidate is no longer the live champion: the rollout is over (save it).
+    Superseded,
 }
 
 /// Why a canary did not start.
@@ -132,7 +149,7 @@ pub struct Rollout {
     pub phase: Phase,
     pub canary_cards: u32,
     pub probation_cards: u32,
-    /// What rolled it back, in plain words: a monitor trip, or the scope leaving `auto`.
+    /// What rolled it back, in plain words: a monitor trip, the scope leaving `auto`, or too few cards to judge.
     pub tripped: Option<String>,
     monitors: Monitors,
     /// Cards that started while the rollout was open, with the kit they got (`None`: the less specific layers).
@@ -142,9 +159,13 @@ pub struct Rollout {
 impl Rollout {
     /// Starts the canary of `candidate`, which the gate passed: answers the promotion to journal (one pointer move,
     /// guarded by the time of the scope's latest move) and the rollout to keep. `history` is the champion's recent
-    /// cards, the baseline its monitors test against.
+    /// cards, the baseline its monitors test against. `current` is the scope's kept rollout ([`Rollout::load`]):
+    /// while it is open and its candidate is still the champion, no second canary starts, so a baseline is never an
+    /// unproven candidate and a kept rollout is never overwritten.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         pointer: &Pointer,
+        current: Option<&Rollout>,
         candidate: &str,
         decision: &GateDecision,
         history: &[CardOutcome],
@@ -159,6 +180,9 @@ impl Rollout {
         if paused {
             return Err(NotStarted::Paused);
         }
+        if current.is_some_and(|r| r.scope == pointer.scope && r.open() && r.is_champion(pointer)) {
+            return Err(NotStarted::Running);
+        }
         if pointer.champion.as_deref() == Some(candidate) {
             return Err(NotStarted::AlreadyChampion);
         }
@@ -167,7 +191,7 @@ impl Rollout {
             variant: Some(candidate.to_string()),
             reason: "promoted".into(),
             cause: Some(format!(
-                "passed the gate; serves {CANARY_PCT}% of new cards until {CANARY_CARDS} of them or {CANARY_DAYS:.0} days pass without a monitor trip"
+                "passed the gate; serves {CANARY_PCT}% of new cards until {CANARY_CARDS} of them, or {CANARY_DAYS:.0} days with at least {CANARY_MIN_CARDS}, pass without a monitor trip"
             )),
             by: ACTOR.into(),
             expect_latest_us: pointer.latest().map(|m| m.at_us),
@@ -192,18 +216,38 @@ impl Rollout {
         matches!(self.phase, Phase::Canary | Phase::Probation)
     }
 
-    /// The kit card `card_id` runs on (`None`: the less specific layers). A card that started under this rollout
-    /// keeps what it got. A new card gets the candidate in the canary slice, the baseline outside it, and the
-    /// candidate once graduated; after a rollback, the baseline. Outside `auto` a new card is never put on the
-    /// candidate during the canary.
-    pub fn kit_for(&mut self, card_id: &str, mode: Mode) -> Option<String> {
+    fn is_champion(&self, pointer: &Pointer) -> bool {
+        pointer.champion.as_deref() == Some(self.candidate.as_str())
+    }
+
+    /// Ends an open rollout whose candidate is no longer the live champion of `pointer` ([`Phase::Superseded`]);
+    /// answers whether it ended now, so the caller saves it closed. Every step below makes this check first.
+    pub fn supersede_if_moved(&mut self, pointer: &Pointer) -> bool {
+        debug_assert_eq!(pointer.scope, self.scope, "the pointer of the rollout's own scope");
+        if self.open() && !self.is_champion(pointer) {
+            self.phase = Phase::Superseded;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The kit card `card_id` runs on (`None`: the less specific layers), given the live champion `pointer`. A card
+    /// that started under this rollout keeps what it got. A new card gets the candidate in the canary slice, the
+    /// baseline outside it, and the candidate once graduated. Outside `auto` a new card is never put on the
+    /// candidate during the canary. Once the rollout is over a new card gets the live champion, except the baseline
+    /// while a rollback is still to be journaled.
+    pub fn kit_for(&mut self, card_id: &str, pointer: &Pointer, mode: Mode) -> Option<String> {
         if let Some(kit) = self.started.get(card_id) {
             return kit.clone();
         }
+        self.supersede_if_moved(pointer);
         let kit = match self.phase {
             Phase::Canary if mode.serves() && in_slice(card_id, &self.scope) => Some(self.candidate.clone()),
-            Phase::Canary | Phase::RolledBack => self.baseline_kit.clone(),
-            Phase::Probation | Phase::Settled => Some(self.candidate.clone()),
+            Phase::Canary => self.baseline_kit.clone(),
+            Phase::Probation => Some(self.candidate.clone()),
+            Phase::RolledBack if self.is_champion(pointer) => self.baseline_kit.clone(),
+            Phase::RolledBack | Phase::Settled | Phase::Superseded => pointer.champion.clone(),
         };
         if self.open() {
             self.started.insert(card_id.to_string(), kit.clone());
@@ -216,8 +260,12 @@ impl Rollout {
         self.started.len()
     }
 
-    /// A card finished with `outcome`. Only a card that ran on the candidate feeds the monitors.
-    pub fn observe(&mut self, card_id: &str, outcome: &CardOutcome, mode: Mode, now: TsUs) -> Step {
+    /// A card finished with `outcome`. Only a card that ran on the candidate, while the candidate is the live
+    /// champion of `pointer`, feeds the monitors.
+    pub fn observe(&mut self, card_id: &str, outcome: &CardOutcome, pointer: &Pointer, mode: Mode, now: TsUs) -> Step {
+        if self.supersede_if_moved(pointer) {
+            return Step::Superseded;
+        }
         if !mode.serves() {
             return Step::Inert;
         }
@@ -257,8 +305,12 @@ impl Rollout {
         }
     }
 
-    /// The clock moved: a canary that ran [`CANARY_DAYS`] without a trip graduates.
-    pub fn tick(&mut self, mode: Mode, now: TsUs) -> Step {
+    /// The clock moved: a canary that ran [`CANARY_DAYS`] with at least [`CANARY_MIN_CARDS`] candidate cards and
+    /// without a trip graduates; one still short of them after [`CANARY_MAX_DAYS`] rolls back.
+    pub fn tick(&mut self, pointer: &Pointer, mode: Mode, now: TsUs) -> Step {
+        if self.supersede_if_moved(pointer) {
+            return Step::Superseded;
+        }
         if !mode.serves() {
             return Step::Inert;
         }
@@ -266,10 +318,20 @@ impl Rollout {
     }
 
     fn graduate_if_due(&mut self, now: TsUs) -> Step {
+        if self.phase != Phase::Canary {
+            return Step::Nothing;
+        }
         let days = (now.0 - self.started_us) as f64 / DAY_US;
-        if self.phase == Phase::Canary && promote(self.canary_cards, days, false) {
+        if promote(self.canary_cards, days, false) {
             self.phase = Phase::Probation;
             Step::Graduated
+        } else if days >= CANARY_MAX_DAYS && self.canary_cards < CANARY_MIN_CARDS {
+            self.phase = Phase::RolledBack;
+            self.tripped = Some(format!(
+                "because there were too few cards to judge: {} candidate cards in {days:.0} days, {CANARY_MIN_CARDS} needed",
+                self.canary_cards
+            ));
+            Step::TooFewCards
         } else {
             Step::Nothing
         }
@@ -394,6 +456,7 @@ mod tests {
         .unwrap();
         let (cmd, rollout) = Rollout::start(
             &kits.pointer("project:demo"),
+            None,
             &"b".repeat(64),
             &pass(),
             &history(11),
@@ -417,7 +480,7 @@ mod tests {
         let mut step = Step::Nothing;
         for n in 0..400 {
             let id = format!("card-{n}");
-            let kit = r.kit_for(&id, Mode::Auto);
+            let kit = r.kit_for(&id, &kits.pointer("project:demo"), Mode::Auto);
             // The regressing kit fails its first pass 70% of the time; the champion 20%.
             let fail = if kit.as_deref() == Some(b.as_str()) {
                 exposed += 1;
@@ -425,7 +488,13 @@ mod tests {
             } else {
                 0.2
             };
-            step = r.observe(&id, &card(&mut rng, fail), Mode::Auto, TsUs(2 * DAY + n * 600_000_000));
+            step = r.observe(
+                &id,
+                &card(&mut rng, fail),
+                &kits.pointer("project:demo"),
+                Mode::Auto,
+                TsUs(2 * DAY + n * 600_000_000),
+            );
             if matches!(step, Step::Tripped(_)) {
                 break;
             }
@@ -453,7 +522,28 @@ mod tests {
             "{cause}"
         );
         // New cards get the champion back.
-        assert_eq!(r.kit_for("after-rollback", Mode::Auto), a);
+        assert_eq!(
+            r.kit_for("after-rollback", &kits.pointer("project:demo"), Mode::Auto),
+            a
+        );
+    }
+
+    /// `n` candidate cards of the canary slice finish without a problem on day 3.
+    fn healthy(r: &mut Rollout, kits: &Kits, n: u32) {
+        let pointer = kits.pointer("project:demo");
+        let ids: Vec<String> = (0..2000)
+            .map(|i| format!("healthy-{}-{i}", r.canary_cards))
+            .filter(|id| in_slice(id, "project:demo"))
+            .take(n as usize)
+            .collect();
+        for id in ids {
+            assert_eq!(
+                r.kit_for(&id, &pointer, Mode::Auto).as_deref(),
+                Some(r.candidate.as_str())
+            );
+            let step = r.observe(&id, &CardOutcome::default(), &pointer, Mode::Auto, TsUs(3 * DAY));
+            assert!(matches!(step, Step::Nothing | Step::Graduated), "{step:?}");
+        }
     }
 
     #[test]
@@ -471,33 +561,44 @@ mod tests {
             .find(|id| !in_slice(id, "project:demo"))
             .unwrap();
         for id in &on_candidate {
-            assert_eq!(r.kit_for(id, Mode::Auto), b);
+            assert_eq!(r.kit_for(id, &kits.pointer("project:demo"), Mode::Auto), b);
         }
-        assert_eq!(r.kit_for(&on_champion, Mode::Auto), a);
-        // Seven days pass: the canary graduates; in-flight cards keep their kits, new cards get the candidate.
-        assert_eq!(r.tick(Mode::Auto, TsUs(9 * DAY + 1)), Step::Graduated);
+        assert_eq!(r.kit_for(&on_champion, &kits.pointer("project:demo"), Mode::Auto), a);
+        // Seven days pass with enough candidate cards: the canary graduates; in-flight cards keep their kits, new
+        // cards get the candidate.
+        healthy(&mut r, &kits, CANARY_MIN_CARDS);
         assert_eq!(
-            r.kit_for(&on_champion, Mode::Auto),
+            r.tick(&kits.pointer("project:demo"), Mode::Auto, TsUs(9 * DAY + 1)),
+            Step::Graduated
+        );
+        assert_eq!(
+            r.kit_for(&on_champion, &kits.pointer("project:demo"), Mode::Auto),
             a,
             "started on the champion, stays there"
         );
-        assert_eq!(r.kit_for("brand-new", Mode::Auto), b);
+        assert_eq!(r.kit_for("brand-new", &kits.pointer("project:demo"), Mode::Auto), b);
         // A critical violation on probation: the rollout trips; the in-flight candidate cards keep the candidate.
         let critical = CardOutcome {
             critical_violation: true,
             ..CardOutcome::default()
         };
         assert!(matches!(
-            r.observe(&on_candidate[0], &critical, Mode::Auto, TsUs(10 * DAY)),
+            r.observe(
+                &on_candidate[0],
+                &critical,
+                &kits.pointer("project:demo"),
+                Mode::Auto,
+                TsUs(10 * DAY)
+            ),
             Step::Tripped(_)
         ));
         assert_eq!(r.phase, Phase::RolledBack);
         assert_eq!(
-            r.kit_for(&on_candidate[1], Mode::Auto),
+            r.kit_for(&on_candidate[1], &kits.pointer("project:demo"), Mode::Auto),
             b,
             "mid-flight, it keeps the candidate"
         );
-        assert_eq!(r.kit_for("after", Mode::Auto), a);
+        assert_eq!(r.kit_for("after", &kits.pointer("project:demo"), Mode::Auto), a);
         assert!(
             r.rollback(&kits.pointer("project:demo"))
                 .is_ok_and(|c| matches!(c, Cmd::SetChampion { ref variant, .. } if *variant == a))
@@ -509,8 +610,14 @@ mod tests {
         let mut steps = Vec::new();
         for n in 0..2000 {
             let id = format!("h-{n}");
-            r.kit_for(&id, Mode::Auto);
-            match r.observe(&id, &card(&mut rng, 0.1), Mode::Auto, TsUs(2 * DAY + n)) {
+            r.kit_for(&id, &kits.pointer("project:demo"), Mode::Auto);
+            match r.observe(
+                &id,
+                &card(&mut rng, 0.1),
+                &kits.pointer("project:demo"),
+                Mode::Auto,
+                TsUs(2 * DAY + n),
+            ) {
                 Step::Nothing => {}
                 s => steps.push(s),
             }
@@ -543,7 +650,7 @@ mod tests {
         let b = "b".repeat(64);
         for mode in [Mode::Off, Mode::Observe, Mode::Shadow] {
             assert!(matches!(
-                Rollout::start(&pointer, &b, &pass(), &[], mode, false, TsUs(DAY)),
+                Rollout::start(&pointer, None, &b, &pass(), &[], mode, false, TsUs(DAY)),
                 Err(NotStarted::Inert(_))
             ));
         }
@@ -551,6 +658,7 @@ mod tests {
         assert_eq!(
             Rollout::start(
                 &pointer,
+                None,
                 &b,
                 &GateDecision::Inconclusive { reasons: vec![] },
                 &[],
@@ -561,7 +669,7 @@ mod tests {
             Err(NotStarted::NotPassed)
         );
         assert_eq!(
-            Rollout::start(&pointer, &b, &pass(), &[], Mode::Auto, true, TsUs(DAY)),
+            Rollout::start(&pointer, None, &b, &pass(), &[], Mode::Auto, true, TsUs(DAY)),
             Err(NotStarted::Paused)
         );
         // A canary started in auto, then the scope falls back to observe (the host lost isolation).
@@ -570,7 +678,7 @@ mod tests {
         let frozen = r.clone();
         let a = Some("a".repeat(64));
         assert!(
-            (0..200).all(|n| r.kit_for(&format!("o-{n}"), Mode::Observe) == a),
+            (0..200).all(|n| r.kit_for(&format!("o-{n}"), &kits.pointer("project:demo"), Mode::Observe) == a),
             "no new card is canaried"
         );
         let critical = CardOutcome {
@@ -582,13 +690,22 @@ mod tests {
             .find(|id| in_slice(id, "project:demo"))
             .unwrap();
         let mut r = frozen.clone();
-        r.kit_for(&in_slice_card, Mode::Auto);
+        r.kit_for(&in_slice_card, &kits.pointer("project:demo"), Mode::Auto);
         let held = r.clone();
         assert_eq!(
-            r.observe(&in_slice_card, &critical, Mode::Observe, TsUs(3 * DAY)),
+            r.observe(
+                &in_slice_card,
+                &critical,
+                &kits.pointer("project:demo"),
+                Mode::Observe,
+                TsUs(3 * DAY)
+            ),
             Step::Inert
         );
-        assert_eq!(r.tick(Mode::Observe, TsUs(30 * DAY)), Step::Inert);
+        assert_eq!(
+            r.tick(&kits.pointer("project:demo"), Mode::Observe, TsUs(30 * DAY)),
+            Step::Inert
+        );
         assert_eq!(r, held, "nothing counted, nothing graduated");
         assert_eq!(
             r.rollback(&kits.pointer("project:demo")),
@@ -598,7 +715,13 @@ mod tests {
         // A trip seen in auto is still rolled back after the scope left auto: a rollback is a safety action.
         let mut tripped = held.clone();
         assert!(matches!(
-            tripped.observe(&in_slice_card, &critical, Mode::Auto, TsUs(3 * DAY)),
+            tripped.observe(
+                &in_slice_card,
+                &critical,
+                &kits.pointer("project:demo"),
+                Mode::Auto,
+                TsUs(3 * DAY)
+            ),
             Step::Tripped(_)
         ));
         assert!(
@@ -627,7 +750,11 @@ mod tests {
                 .map(|n| format!("r-{n}"))
                 .find(|id| in_slice(id, "project:demo"))
                 .unwrap();
-            assert_eq!(r.kit_for(&running, Mode::Auto), b, "started on the candidate");
+            assert_eq!(
+                r.kit_for(&running, &kits.pointer("project:demo"), Mode::Auto),
+                b,
+                "started on the candidate"
+            );
             assert_eq!(
                 r.left_auto(&kits.pointer("project:demo"), Mode::Auto),
                 None,
@@ -656,18 +783,30 @@ mod tests {
                 Err(Refused::Moved(_))
             ));
             // The running card finishes on the kit it started with; new cards get the restored champion.
-            assert_eq!(r.kit_for(&running, mode), b);
-            assert!((0..200).all(|n| r.kit_for(&format!("n-{n}"), mode) == a));
+            assert_eq!(r.kit_for(&running, &kits.pointer("project:demo"), mode), b);
+            assert!((0..200).all(|n| r.kit_for(&format!("n-{n}"), &kits.pointer("project:demo"), mode) == a));
             assert!(
-                (0..200).all(|n| r.kit_for(&format!("m-{n}"), Mode::Auto) == a),
+                (0..200).all(|n| r.kit_for(&format!("m-{n}"), &kits.pointer("project:demo"), Mode::Auto) == a),
                 "the canary never resumes"
             );
             // Outside auto nothing else is promoted, canaried, graduated or reverted.
-            assert_eq!(r.tick(mode, TsUs(30 * DAY)), Step::Inert);
-            assert_eq!(r.tick(Mode::Auto, TsUs(30 * DAY)), Step::Nothing);
+            assert_eq!(r.tick(&kits.pointer("project:demo"), mode, TsUs(30 * DAY)), Step::Inert);
+            assert_eq!(
+                r.tick(&kits.pointer("project:demo"), Mode::Auto, TsUs(30 * DAY)),
+                Step::Nothing
+            );
             let candidate = "b".repeat(64);
             assert!(matches!(
-                Rollout::start(&pointer, &candidate, &pass(), &history(11), mode, false, TsUs(3 * DAY)),
+                Rollout::start(
+                    &pointer,
+                    None,
+                    &candidate,
+                    &pass(),
+                    &history(11),
+                    mode,
+                    false,
+                    TsUs(3 * DAY)
+                ),
                 Err(NotStarted::Inert(_))
             ));
             assert!(matches!(
@@ -682,7 +821,11 @@ mod tests {
     fn a_scope_that_leaves_auto_on_probation_rolls_back_and_a_settled_one_does_not() {
         let mut kits = Kits::new();
         let mut r = started(&mut kits);
-        assert_eq!(r.tick(Mode::Auto, TsUs(9 * DAY + 1)), Step::Graduated);
+        healthy(&mut r, &kits, CANARY_MIN_CARDS);
+        assert_eq!(
+            r.tick(&kits.pointer("project:demo"), Mode::Auto, TsUs(9 * DAY + 1)),
+            Step::Graduated
+        );
         let cmd = r
             .left_auto(&kits.pointer("project:demo"), Mode::Observe)
             .unwrap()
@@ -707,7 +850,7 @@ mod tests {
             .map(|n| format!("u-{n}"))
             .find(|id| in_slice(id, "project:demo"))
             .unwrap();
-        assert_eq!(r.kit_for(&running, Mode::Auto), b);
+        assert_eq!(r.kit_for(&running, &kits.pointer("project:demo"), Mode::Auto), b);
         // The owner undoes the promotion to a kit of their own, then sets the scope to observe.
         let c = "c".repeat(64);
         kits.submit(
@@ -733,7 +876,182 @@ mod tests {
         assert_eq!(kits.pointer("project:demo").champion, Some(c));
         assert!(!r.open(), "the rollout ended all the same");
         assert_eq!(r.left_auto(&pointer, Mode::Observe), None, "and is not retried");
-        assert_eq!(r.kit_for(&running, Mode::Observe), b, "the running card keeps its kit");
+        assert_eq!(
+            r.kit_for(&running, &kits.pointer("project:demo"), Mode::Observe),
+            b,
+            "the running card keeps its kit"
+        );
+    }
+
+    fn owner_sets(kits: &mut Kits, variant: Option<String>, now: i64) {
+        kits.submit(
+            Cmd::SetChampion {
+                scope: "project:demo".into(),
+                variant,
+                reason: "owner".into(),
+                cause: None,
+                by: "owner".into(),
+                expect_latest_us: None,
+            },
+            now,
+        )
+        .unwrap();
+    }
+
+    fn slice_card(prefix: &str) -> String {
+        (0..500)
+            .map(|n| format!("{prefix}-{n}"))
+            .find(|id| in_slice(id, "project:demo"))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_rollout_whose_candidate_is_no_longer_the_champion_serves_it_to_no_new_card() {
+        let (a, b, c) = (Some("a".repeat(64)), Some("b".repeat(64)), Some("c".repeat(64)));
+        // In the canary: the owner undoes the promotion.
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        let running = slice_card("run");
+        assert_eq!(r.kit_for(&running, &kits.pointer("project:demo"), Mode::Auto), b);
+        owner_sets(&mut kits, a.clone(), 3 * DAY);
+        let pointer = kits.pointer("project:demo");
+        assert!(
+            (0..300).all(|n| r.kit_for(&format!("new-{n}"), &pointer, Mode::Auto) == a),
+            "no new card gets the candidate, in the slice or not"
+        );
+        assert_eq!(r.phase, Phase::Superseded);
+        assert!(!r.open());
+        assert_eq!(
+            r.kit_for(&running, &pointer, Mode::Auto),
+            b,
+            "the running card keeps its kit"
+        );
+        let critical = CardOutcome {
+            critical_violation: true,
+            ..CardOutcome::default()
+        };
+        assert_eq!(
+            r.observe(&running, &critical, &pointer, Mode::Auto, TsUs(4 * DAY)),
+            Step::Nothing,
+            "nothing more is counted or rolled back"
+        );
+        assert_eq!(r.rollback(&pointer), Err(Refused::NoCause));
+        // On probation: the sealed audit reverts the scope to another kit; the first step to see it ends the rollout.
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        healthy(&mut r, &kits, CANARY_MIN_CARDS);
+        assert_eq!(
+            r.tick(&kits.pointer("project:demo"), Mode::Auto, TsUs(9 * DAY + 1)),
+            Step::Graduated
+        );
+        owner_sets(&mut kits, c.clone(), 10 * DAY);
+        let pointer = kits.pointer("project:demo");
+        assert_eq!(r.tick(&pointer, Mode::Auto, TsUs(10 * DAY)), Step::Superseded);
+        assert_eq!(r.tick(&pointer, Mode::Auto, TsUs(11 * DAY)), Step::Nothing, "once");
+        assert!((0..100).all(|n| r.kit_for(&format!("p-{n}"), &pointer, Mode::Auto) == c));
+        // A crash after the rollback was journaled and before the rollout was saved: the kept rollout still says
+        // canary; on restart the first step ends it and it is saved closed.
+        let dir = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(
+            dir.path(),
+            crate::modes::Custody::SharedUser,
+            crate::isolation::IsolationLevel::SandboxOnly,
+        )
+        .unwrap();
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        let card = slice_card("crash");
+        r.kit_for(&card, &kits.pointer("project:demo"), Mode::Auto);
+        r.save(&store).unwrap();
+        assert!(matches!(
+            r.observe(
+                &card,
+                &critical,
+                &kits.pointer("project:demo"),
+                Mode::Auto,
+                TsUs(3 * DAY)
+            ),
+            Step::Tripped(_)
+        ));
+        kits.submit(r.rollback(&kits.pointer("project:demo")).unwrap(), 3 * DAY)
+            .unwrap();
+        // (crash: the tripped rollout was never saved)
+        let mut resumed = Rollout::load(&store, "project:demo").unwrap();
+        assert_eq!(resumed.phase, Phase::Canary);
+        let pointer = kits.pointer("project:demo");
+        assert_eq!(resumed.kit_for(&slice_card("after"), &pointer, Mode::Auto), a);
+        assert_eq!(resumed.phase, Phase::Superseded);
+        resumed.save(&store).unwrap();
+        assert_eq!(Rollout::load(&store, "project:demo").unwrap().phase, Phase::Superseded);
+    }
+
+    #[test]
+    fn a_second_canary_does_not_start_while_one_is_open_in_the_scope() {
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        let c = "c".repeat(64);
+        let try_c = |kits: &Kits, current: &Rollout| {
+            Rollout::start(
+                &kits.pointer("project:demo"),
+                Some(current),
+                &c,
+                &pass(),
+                &history(11),
+                Mode::Auto,
+                false,
+                TsUs(4 * DAY),
+            )
+        };
+        assert_eq!(try_c(&kits, &r).map(|_| ()), Err(NotStarted::Running));
+        healthy(&mut r, &kits, CANARY_MIN_CARDS);
+        r.tick(&kits.pointer("project:demo"), Mode::Auto, TsUs(9 * DAY + 1));
+        assert_eq!(r.phase, Phase::Probation);
+        assert_eq!(
+            try_c(&kits, &r).map(|_| ()),
+            Err(NotStarted::Running),
+            "on probation too"
+        );
+        // Once it settled, the next canary starts, and its baseline is the proven kit.
+        r.phase = Phase::Settled;
+        let (_, next) = try_c(&kits, &r).unwrap();
+        assert_eq!(next.baseline_kit, Some("b".repeat(64)));
+        // A kept rollout whose candidate the owner already undid does not hold the scope.
+        let mut kits = Kits::new();
+        let r = started(&mut kits);
+        owner_sets(&mut kits, Some("a".repeat(64)), 3 * DAY);
+        let (_, next) = try_c(&kits, &r).unwrap();
+        assert_eq!(next.baseline_kit, Some("a".repeat(64)));
+    }
+
+    #[test]
+    fn time_alone_never_graduates_a_canary_and_too_few_cards_roll_it_back() {
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        let pointer = kits.pointer("project:demo");
+        let b = Some("b".repeat(64));
+        // Seven days and more pass with no candidate card: the canary keeps running on its slice.
+        assert_eq!(r.tick(&pointer, Mode::Auto, TsUs(10 * DAY)), Step::Nothing);
+        assert_eq!(r.phase, Phase::Canary);
+        assert_eq!(r.kit_for(&slice_card("still"), &pointer, Mode::Auto), b);
+        healthy(&mut r, &kits, CANARY_MIN_CARDS - 1);
+        assert_eq!(r.tick(&pointer, Mode::Auto, TsUs(31 * DAY)), Step::Nothing);
+        // Thirty days after the promotion it still has too few cards to judge: it rolls back.
+        assert_eq!(r.tick(&pointer, Mode::Auto, TsUs(32 * DAY)), Step::TooFewCards);
+        assert_eq!(r.phase, Phase::RolledBack);
+        kits.submit(r.rollback(&pointer).unwrap(), 32 * DAY).unwrap();
+        let after = kits.pointer("project:demo");
+        assert_eq!(after.champion, Some("a".repeat(64)));
+        assert_eq!(after.latest().unwrap().reason, "rolled_back");
+        let cause = third_cause(&kits);
+        assert!(cause.contains("too few cards to judge"), "{cause}");
+        // With the minimum it graduates after seven days.
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        healthy(&mut r, &kits, CANARY_MIN_CARDS);
+        assert_eq!(
+            r.tick(&kits.pointer("project:demo"), Mode::Auto, TsUs(9 * DAY)),
+            Step::Graduated
+        );
     }
 
     #[test]
@@ -751,7 +1069,7 @@ mod tests {
             .map(|n| format!("p-{n}"))
             .find(|id| in_slice(id, "project:demo"))
             .unwrap();
-        r.kit_for(&card, Mode::Auto);
+        r.kit_for(&card, &kits.pointer("project:demo"), Mode::Auto);
         r.save(&store).unwrap();
         assert_eq!(Rollout::load(&store, "project:demo"), Some(r.clone()));
         assert_eq!(Rollout::load(&store, "project:demo/executor:x"), None);

@@ -331,9 +331,11 @@ impl Monitors {
     }
 }
 
-/// Whether a canary is promoted: 15 live cards or 7 days without a trip.
+/// Whether a canary is promoted: without a trip, 15 live cards, or 7 days with at least 5 of them. Time alone is no
+/// evidence.
 pub fn promote(cards: u32, days: f64, tripped: bool) -> bool {
-    !tripped && (cards >= crate::canary::CANARY_CARDS || days >= crate::canary::CANARY_DAYS)
+    use crate::canary::{CANARY_CARDS, CANARY_DAYS, CANARY_MIN_CARDS};
+    !tripped && (cards >= CANARY_CARDS || (days >= CANARY_DAYS && cards >= CANARY_MIN_CARDS))
 }
 
 /// Registration point: the projections this module contributes.
@@ -412,7 +414,11 @@ mod tests {
             })
             .is_none()
         }));
-        assert!(promote(15, 1.0, false) && promote(3, 7.0, false) && !promote(30, 30.0, true));
+        assert!(promote(15, 1.0, false) && promote(5, 7.0, false) && !promote(30, 30.0, true));
+        assert!(
+            !promote(4, 7.0, false) && !promote(0, 60.0, false),
+            "days without enough cards are no evidence"
+        );
     }
 
     #[test]

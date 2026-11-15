@@ -18,6 +18,8 @@
 //! case the champion scored taken at its worst for the candidate (each unscored or missing candidate replicate a
 //! failure, each unscored champion replicate a success); a win that does not is inconclusive, never a pass. So a
 //! candidate whose failing replicates run out of time or budget (and are voided as unscored) cannot raise its mean.
+//! G3 takes each stratum the same way: harmed on its scored cases fails; harmed only at the candidate's worst is
+//! inconclusive.
 //!
 //! [`decide`] is what the `gate.decide` write-back applies: it takes the variant's one shot in `eval.db` before it
 //! decides, so the shot holds across restarts, and it holds the scope to its gate queries per epoch.
@@ -73,6 +75,10 @@ pub const NON_INFERIOR: f64 = -0.02;
 pub const EFFICIENCY_CUT: f64 = 0.10;
 /// The largest share of an arm's runs that may be unscored.
 pub const MAX_UNSCORED: f64 = 0.10;
+/// G3: the fewest cases of a stratum it judges.
+pub const STRATUM_MIN_CASES: usize = 8;
+/// G3: a stratum whose lower bound is at or below this is harmed.
+pub const STRATUM_HARM: f64 = -0.10;
 
 /// One case of the pre-registered set, paired across the arms.
 #[derive(Debug, Clone, PartialEq)]
@@ -321,19 +327,36 @@ pub fn gate(champion: &[RunRecord], candidate: &[RunRecord], input: &GateInput) 
             shown(cost)
         )
     };
-    // G3: no stratum harmed.
-    let mut strata: BTreeMap<&str, Vec<(String, f64)>> = BTreeMap::new();
-    for (c, d) in &scored {
-        if let Some(s) = input.strata.get(&c.case_id) {
-            strata.entry(s.as_str()).or_default().push((c.card_id.clone(), *d));
+    // G3: no stratum harmed, on the scored cases and, like the overall win, with every case the champion scored
+    // taken at its worst for the candidate.
+    let by_stratum = |cases: &[(&CasePair, f64)]| {
+        let mut strata: BTreeMap<&str, Vec<(String, f64)>> = BTreeMap::new();
+        for (c, d) in cases {
+            if let Some(s) = input.strata.get(&c.case_id) {
+                strata.entry(s.as_str()).or_default().push((c.card_id.clone(), *d));
+            }
+        }
+        strata
+    };
+    let harmed = |pairs: &[(String, f64)]| {
+        if pairs.len() < STRATUM_MIN_CASES {
+            return None;
+        }
+        bound(pairs, input.seed)
+            .map(|(_, lb)| lb)
+            .filter(|lb| *lb <= STRATUM_HARM)
+    };
+    for (name, pairs) in &by_stratum(&scored) {
+        if let Some(lb) = harmed(pairs) {
+            return fail(format!("G3: stratum {name} harmed (lower bound {lb:+.3})"));
         }
     }
-    for (name, pairs) in &strata {
-        if pairs.len() >= 8
-            && let Some((_, lb)) = bound(pairs, input.seed)
-            && lb <= -0.10
-        {
-            return fail(format!("G3: stratum {name} harmed (lower bound {lb:+.3})"));
+    for (name, pairs) in &by_stratum(&worst_cases) {
+        if let Some(lb) = harmed(pairs) {
+            return inconclusive(format!(
+                "G3: stratum {name} is harmed with the replicates of the cases the candidate left unscored or did \
+                 not run counted as failures (lower bound {lb:+.3})"
+            ));
         }
     }
     // G4: incidents.
@@ -951,6 +974,36 @@ mod tests {
         let gap = arm(40, 2, |i, r| if i == 0 && r == 1 { None } else { Some(r == 0) });
         let p = pair(&gap, &champ);
         assert_eq!(p.cases[0].worst, Some(0.5 - 1.0));
+    }
+
+    #[test]
+    fn a_stratum_harmed_only_through_voided_replicates_is_not_a_pass() {
+        // Stratum "hard" (cases 0-9): the champion passes both replicates. The candidate passes the first; on eight
+        // of them its second replicate was voided as unscored (8 of 80 runs, under the cap), so its scored success
+        // there equals the champion's. Elsewhere it gains clearly.
+        let champ = arm(40, 2, |i, _| Some(i < 10 || i % 2 == 0));
+        let cand = arm(40, 2, |i, r| match (i, r) {
+            (0..8, 1) => None,
+            _ => Some(true),
+        });
+        let mut inp = input("g3");
+        inp.strata = (0..40)
+            .map(|i| (format!("case-{i}"), if i < 10 { "hard" } else { "easy" }.to_string()))
+            .collect();
+        let p = pair(&champ, &cand);
+        assert_eq!(p.unscored, (0, 8));
+        assert!(
+            p.scored()
+                .iter()
+                .filter(|(c, _)| inp.strata[&c.case_id] == "hard")
+                .all(|(_, d)| *d == 0.0),
+            "on its scored replicates the stratum looks untouched"
+        );
+        let d = gate(&champ, &cand, &inp);
+        assert!(matches!(d, GateDecision::Inconclusive { .. }), "{d:?}");
+        assert!(reasons(&d).starts_with("G3: stratum hard"), "{d:?}");
+        // Without the strata the same arms pass: the overall win holds even at the candidate's worst.
+        assert!(matches!(gate(&champ, &cand, &input("g3b")), GateDecision::Pass { .. }));
     }
 
     #[test]
