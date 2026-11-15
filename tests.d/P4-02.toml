@@ -2,5 +2,5 @@
 package = "P4-02"
 
 [added]
-kordlet-domain = 6
+kordlet-domain = 8
 kordlet-compat-v1 = 2

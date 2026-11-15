@@ -9,8 +9,8 @@
 //! that ends in an owner decision names the default taken after a bounded wait.
 //!
 //! [`step`] walks a ladder from the first remedy not yet used for the failure's lineage and maps it to the v1 recovery
-//! action the wrapper already performs. Waits consume no budget. [`renew`] is the one policy renewal of a budget
-//! while progress is being made.
+//! action the wrapper already performs. A wait takes a rung but consumes no budget. [`renew`] is the one policy
+//! renewal of a budget while progress is being made.
 //!
 //! A kit never makes recovery longer or less bounded than the builtin. A variant's table is the builtin's with the
 //! variant's entries laid over it (budgets by class, ladders by code, class defaults by class), and every ladder it
@@ -330,8 +330,9 @@ pub struct Step {
     pub rung: usize,
 }
 
-/// The next remedy for a failure lineage that has already used `used` rungs (applied remedies; waits are not
-/// counted). Past the end of the ladder, its last rung holds (an owner stop, or a wait that keeps waiting).
+/// The next remedy for a failure lineage that has already taken `used` rungs ([`apply_on`] counts every earlier
+/// ladder decision of the lineage, waits included). Past the end of the ladder, its last rung holds (an owner stop, a
+/// wait that keeps waiting, or an applied remedy until the budget is spent).
 pub fn step(ladder: &Ladder, used: usize) -> Step {
     let rung = used.min(ladder.remedies.len() - 1);
     let remedy = ladder.remedies[rung];
@@ -431,17 +432,27 @@ pub fn apply_on(
     if admissible(ladder, base).is_err() {
         return false;
     }
-    let used = history
+    let lineage: Vec<&serde_json::Value> = history
         .iter()
         .filter(|e| e.get("fingerprint").and_then(serde_json::Value::as_str) == Some(decision.fingerprint.as_str()))
+        .collect();
+    let text = |e: &serde_json::Value, key: &str| e.get(key).and_then(serde_json::Value::as_str).map(str::to_string);
+    // The budget counts applied attempts only; the rung counts every earlier ladder decision of the lineage, its waits
+    // included, so a ladder that starts with a wait waits once and then moves on.
+    let used = lineage
+        .iter()
         .filter(|e| {
-            e.get("action")
-                .and_then(serde_json::Value::as_str)
-                .and_then(RecoveryAction::parse)
+            text(e, "action")
+                .and_then(|a| RecoveryAction::parse(&a))
                 .is_some_and(RecoveryAction::is_applied)
         })
         .count();
-    let next = step(ladder, used);
+    let waited = lineage
+        .iter()
+        .filter(|e| text(e, "action").as_deref() == Some("wait"))
+        .filter(|e| text(e, "reason").is_some_and(|r| r.starts_with("ladder:")))
+        .count();
+    let next = step(ladder, used + waited);
     let mut action = next.action;
     let mut rung = next.rung;
     // A zero limit is zero attempts, for the builtin's ladders as for a kit's. A spent budget on a ladder that can wait
@@ -467,9 +478,13 @@ pub fn apply_on(
         other => other,
     };
     decision.action = action;
-    // v1's label stays, so v1's own totals count the decision; a replan counts as a replan whatever produced it.
+    // v1's label stays, so v1's own totals count the decision; a replan counts as a replan whatever produced it. A quota
+    // ladder's decision carries no v1 label: quota has no retry budget (4.8), so switching account or provider never
+    // spends v1's totals; the ladder bounds it (its moves, then its park, within its own limit).
     if action == RecoveryAction::Replan {
         decision.budget = Some("replan".to_string());
+    } else if class == FailureClass::Quota {
+        decision.budget = None;
     }
     decision.reason = format!("ladder:{}.{code}:{rung}", class.as_str());
     true
@@ -783,6 +798,61 @@ mod tests {
         }
     }
 
+    /// The remedies a lineage of `n` failures of `code` takes on the builtin table, each decision recorded in the
+    /// history as the wrapper records it (with its fingerprint, action and reason).
+    fn walk(code: &str, n: usize) -> Vec<Remedy> {
+        let table = builtin();
+        let (class, name) = code_of(Some(code), "");
+        let ladder = table.ladder_for(class, &name).unwrap();
+        let mut history = Vec::new();
+        let mut taken = Vec::new();
+        for _ in 0..n {
+            let mut d = v1(RecoveryAction::Retry, "infrastructure", 0);
+            assert!(apply_on(table, &mut d, &history, Some(code)));
+            let rung: usize = d.reason.rsplit_once(':').unwrap().1.parse().unwrap();
+            taken.push(if d.action == RecoveryAction::Stop {
+                Remedy::OwnerItem(StopClass::Budget)
+            } else {
+                ladder.remedies[rung]
+            });
+            history.push(serde_json::json!({"fingerprint": "fp", "action": d.action.as_str(), "reason": d.reason}));
+        }
+        taken
+    }
+
+    // A ladder that starts with a wait waits once and then moves on: a busy workspace parks, then moves to another node
+    // up to its budget of 8, then parks again until the holder ends (never an owner stop). A lease that expired parks,
+    // starts a new session from the checkpoint, moves nodes within the same budget, then parks.
+    #[test]
+    fn a_ladder_that_starts_with_a_wait_moves_past_it() {
+        use Remedy::*;
+        for code in ["capacity.workspace_busy", "workspace.locked"] {
+            let mut expected = vec![ParkUntil];
+            expected.extend([OtherNode; 8]);
+            expected.extend([ParkUntil; 3]);
+            assert_eq!(walk(code, 12), expected, "{code}");
+        }
+        let mut expected = vec![ParkUntil, NewSessionFromCheckpoint];
+        expected.extend([OtherNode; 7]);
+        expected.extend([ParkUntil; 3]);
+        assert_eq!(walk("lease.expired", 12), expected);
+        // A low disk evicts, moves once, then stops for the owner.
+        assert_eq!(
+            walk("capacity.disk_low", 4),
+            [
+                EvictDisk,
+                OtherNode,
+                OwnerItem(StopClass::Budget),
+                OwnerItem(StopClass::Budget)
+            ]
+        );
+        // Quota switches account, then provider, then parks for the reset, and never spends v1's budget.
+        assert_eq!(
+            walk("quota.window_exhausted", 5),
+            [ResumeOtherAccount, OtherProvider, ParkUntil, ParkUntil, ParkUntil]
+        );
+    }
+
     // With the flag on, every builtin ladder ends in success, a wait or a stop, inside v1's totals: it is admissible
     // against itself (a ladder without a budget holds only waits and stops), every ladder with an applied remedy has a
     // budget that stops it, the decision keeps v1's label so v1 counts it, and an escalation is a replan, one at most.
@@ -804,7 +874,8 @@ mod tests {
                 "{name}: {:?}",
                 d.action
             );
-            assert_eq!(d.budget.as_deref(), Some("infrastructure"), "{name}: v1's label");
+            let label = (*class != FailureClass::Quota).then_some("infrastructure");
+            assert_eq!(d.budget.as_deref(), label, "{name}: v1's label, none for quota");
         }
         // The cases the review named. A busy workspace or a locked one, and a capacity failure in general, no longer
         // move nodes without end: other_node is bounded by the infrastructure budget, then a stop.

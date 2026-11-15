@@ -650,6 +650,12 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
             "Waiting for current workflow jobs before automatic recovery.".to_string()
         } else if reason.contains("reconciliation") {
             format!("Waiting to reconcile the previous {stage_title} outcome before retrying.")
+        } else if let Some((code, _)) = reason.strip_prefix("ladder:").and_then(|r| r.rsplit_once(':')) {
+            // A recovery ladder's wait names the failure it waits out, not a missing worker.
+            format!(
+                "Waiting out {} before retrying {stage_title}.",
+                code.replace(['.', '_'], " ")
+            )
         } else {
             format!("Waiting for an eligible worker for {stage_title}.")
         }
@@ -2434,6 +2440,64 @@ mod tests {
             assert!(!d["reason"].as_str().unwrap_or_default().starts_with("ladder:"), "{d}");
             assert!(d.get("kit_hash").is_none(), "{d}");
         }
+    }
+
+    // Quota has no retry budget (4.8): with the ladders on, a card that hits quota window after window never spends v1's
+    // infrastructure total, so a later provider stall still gets its retry, and a repeated quota hit parks for the
+    // reset instead of stopping.
+    #[test]
+    fn quota_never_spends_v1s_infrastructure_total() {
+        let mut world = World::new();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let fail = |world: &mut World, attempt: i64, code: &str, category: &str| {
+            let mut review = world.step("job-review");
+            review["attempt"] = json!(attempt);
+            review["status"] = json!("failed");
+            review["worker_id"] = json!("worker-a");
+            review["result"] = json!({"ok": false, "summary": "the provider refused",
+                "data": {"failure_code": code, "failure": {"category": category},
+                    "git": {"base_commit": a, "head": b}}});
+            world.view.put(&Step::from_v1(&review).unwrap());
+            world
+                .recover_on("run-1", "job-review", &FAKES, &ladders_on(), &EchoKit)
+                .unwrap();
+            last_decision(world, "run-1")
+        };
+        // Five quota windows: an account switch, a provider switch, then parks for the reset; none carries v1's label.
+        let mut actions = Vec::new();
+        for attempt in 1..=5 {
+            let d = fail(&mut world, attempt, "quota.window_exhausted", "quota");
+            assert!(d["budget"].is_null(), "{d}");
+            assert!(
+                d["reason"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("ladder:quota.window_exhausted:"),
+                "{d}"
+            );
+            actions.push(d["action"].as_str().unwrap().to_string());
+        }
+        assert!(["retry", "failover"].contains(&actions[0].as_str()), "{actions:?}");
+        assert!(["retry", "failover"].contains(&actions[1].as_str()), "{actions:?}");
+        assert_eq!(
+            world.run()["recovery"]["summary"],
+            json!("Waiting out quota window exhausted before retrying Review."),
+            "the wait names the ladder's reason, not a missing worker"
+        );
+        assert_eq!(
+            actions.last().map(String::as_str),
+            Some("wait"),
+            "the fifth window parks: {actions:?}"
+        );
+        assert!(actions.iter().all(|a| a != "stop"), "{actions:?}");
+        // A later provider stall still gets its infrastructure retry: v1's total is untouched.
+        let stall = fail(&mut world, 6, "transient.provider_stream_stalled", "network");
+        assert!(
+            ["retry", "failover"].contains(&stall["action"].as_str().unwrap()),
+            "{stall}"
+        );
+        assert_eq!(stall["budget"], json!("infrastructure"));
+        assert_eq!(stall["evidence"]["counts"]["infrastructure"], json!(0), "{stall}");
     }
 
     // Without a champion pointer every recovery decision, step document and claim is byte-identical whatever the kit
