@@ -197,9 +197,23 @@ pub fn routing_replay(store: &kordlet_eval::store::EvalStore) -> serde_json::Map
         .collect()
 }
 
+/// Per scope with an open rollout, the canary monitors it runs without (`kordlet_eval::role::disarmed`): a baseline
+/// with no time to done arms no time-to-done monitor, and the view says so.
+pub fn disarmed(store: &kordlet_eval::store::EvalStore) -> serde_json::Map<String, Value> {
+    store
+        .facts("loop:rollout:")
+        .into_iter()
+        .filter_map(|(key, _)| {
+            let scope = key.strip_prefix("loop:rollout:")?.to_string();
+            let off = kordlet_eval::role::disarmed(store, &scope)?;
+            Some((scope, serde_json::json!(off)))
+        })
+        .collect()
+}
+
 /// What the scopes view answers for an eval directory: `available` false with the reason when there is none or it
 /// cannot be read. `decisions` holds each scope's [`DecisionReport`], `routing_replay` each scope's
-/// [`routing_replay`].
+/// [`routing_replay`], `disarmed` each open rollout's disarmed monitors ([`disarmed`]).
 pub fn scopes_answer(dir: Option<&std::path::Path>) -> Value {
     let unavailable = |why: &str| serde_json::json!({"available": false, "reason": why});
     let Some(dir) = dir else {
@@ -222,6 +236,7 @@ pub fn scopes_answer(dir: Option<&std::path::Path>) -> Value {
             "decisions": rows.iter().map(decision_report).collect::<Vec<_>>(),
             "scopes": rows,
             "routing_replay": routing_replay(&store),
+            "disarmed": disarmed(&store),
         }),
         Err(_) => unavailable("The eval records could not be read."),
     }
@@ -279,6 +294,30 @@ mod tests {
             answer["routing_replay"]["project:demo"]["builtin"]["verdict"], "estimated",
             "the routing replay is shown per scope"
         );
+        assert_eq!(answer["disarmed"], json!({}), "no rollout, nothing disarmed");
+        // An open rollout whose baseline had no time to done runs without the time-to-done monitor, visibly.
+        {
+            let store = kordlet_eval::store::EvalStore::open(
+                dir.path(),
+                kordlet_eval::modes::Custody::SharedUser,
+                kordlet_eval::isolation::IsolationLevel::SandboxOnly,
+            )
+            .unwrap();
+            store
+                .record_fact(
+                    "loop:rollout:project:demo",
+                    r#"{"phase": "Canary", "monitors": {"baseline": {"slow_s": null}}}"#,
+                )
+                .unwrap();
+            store
+                .record_fact(
+                    "loop:rollout:project:other",
+                    r#"{"phase": "Settled", "monitors": {"baseline": {"slow_s": null}}}"#,
+                )
+                .unwrap();
+        }
+        let answer = scopes_answer(Some(dir.path()));
+        assert_eq!(answer["disarmed"], json!({"project:demo": ["time_to_done"]}));
     }
 
     #[test]

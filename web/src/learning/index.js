@@ -112,6 +112,19 @@ export function custodyNotice(answer) {
   );
 }
 
+/**
+ * What a scope's open canary runs without, in words: a monitor whose baseline had nothing to compare with is off,
+ * and the page says so instead of leaving it silent.
+ * @param {string[] | null | undefined} off the scope's disarmed monitors
+ */
+export function disarmedText(off) {
+  if (!off?.length) return "";
+  if (off.includes("time_to_done")) {
+    return "The canary does not watch how long cards take: the cards it compares with recorded no finish times.";
+  }
+  return `The canary runs without these checks: ${off.join(", ")}.`;
+}
+
 /** Every line said under a scope about what the eval role observed. @param {any} o */
 export function observedLines(o) {
   if (!o) return ["Nothing observed yet."];
@@ -159,7 +172,9 @@ export function register(app) {
                   el(
                     "ul",
                     { class: "scope-observed", "aria-label": "What learning sees in this scope" },
-                    observedLines(r.observed).map((line) => el("li", { text: line })),
+                    [...observedLines(r.observed), disarmedText(answer.disarmed?.[r.scope])]
+                      .filter(Boolean)
+                      .map((line) => el("li", { text: line })),
                   ),
                 ]),
               ),

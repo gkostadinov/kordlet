@@ -180,6 +180,7 @@ pub const EVAL_VARIANT_BYTES: u64 = 64 * 1024 * 1024;
 /// The blobs are written before the journal records the variant (the record must never claim content the store
 /// does not hold), so a writer that times out after the blobs leaves unrecorded blobs behind; putting the same
 /// variant again records them. Collecting unrecorded blobs is a pass over the content store that is not built yet.
+/// Puts are serialized from the cap check to the record, so the caps hold under concurrent connections.
 fn kit_put(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Value {
     use kordlet_domain::command::kit::{Cmd, Reply as KitReply, scope_layer};
     use kordlet_kit::format::{KitFile, KitTree, Layer};
@@ -219,6 +220,10 @@ fn kit_put(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Value {
     if kordlet_kit::hash::tree_hash(&tree) != variant {
         return error("the files do not hash to the variant named");
     }
+    // The eval endpoint serves connections concurrently: the caps are checked and the variant recorded under one
+    // lock, so two puts cannot both pass a cap that only one of them fits.
+    static PUTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = PUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let held = handle.live().docs_of(&kordlet_types::EntityKind::new(
         kordlet_domain::command::kit::VARIANT_KIND,
     ));

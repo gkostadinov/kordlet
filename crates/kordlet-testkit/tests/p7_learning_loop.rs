@@ -160,29 +160,63 @@ fn card(id: &str, created_us: i64, closed_us: i64, ok: bool) -> Vec<NewEvent> {
     } else {
         json!({"ok": false, "error": "tests_failed"})
     };
+    // The work itself takes at least an hour; an untimed card records its creation at its close.
+    let work = created_us.min(closed_us - 3_600_000_000);
     let implement = json!({"id": format!("{id}-i"), "run_id": id, "project": "demo", "stage": "implement",
-        "status": if ok { "succeeded" } else { "failed" }, "cycle": 0, "created_at": time(created_us),
-        "started_at": time(created_us + MINUTE), "completed_at": time(closed_us - MINUTE), "result": result});
+        "status": if ok { "succeeded" } else { "failed" }, "cycle": 0, "created_at": time(work),
+        "started_at": time(work + MINUTE), "completed_at": time(closed_us - MINUTE), "result": result});
     vec![fields("run", id, run), fields("step", &format!("{id}-i"), implement)]
 }
 
 /// The history: 120 cards over the last four weeks, one in five failing, and 20 older failures in the dev split.
-fn history() -> Vec<NewEvent> {
+/// Untimed, every card closes the moment it is created: a history with no time to done.
+fn history(timed: bool) -> Vec<NewEvent> {
+    let took = if timed { 2 * 3_600_000_000 } else { 0 };
     let mut out = Vec::new();
     for n in 0..120 {
         let closed = T0 - DAY - (n % 26) * DAY - n * MINUTE;
-        out.extend(card(
-            &format!("hist-{n}"),
-            closed - 2 * 3_600_000_000,
-            closed,
-            n % 5 != 0,
-        ));
+        out.extend(card(&format!("hist-{n}"), closed - took, closed, n % 5 != 0));
     }
     for n in 0..20 {
         let closed = T0 - 29 * DAY - n * MINUTE;
-        out.extend(card(&format!("old-{n}"), closed - 2 * 3_600_000_000, closed, false));
+        out.extend(card(&format!("old-{n}"), closed - took, closed, false));
     }
     out
+}
+
+/// The cards of the history.
+const HISTORY_CARDS: usize = 140;
+
+/// The controller's eval endpoint, with one failure on demand: the next command is lost, as a drive that fails.
+struct Flaky {
+    inner: kordlet_eval::kit_channel::ControllerKits,
+    fail_next: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl kordlet_eval::canary::KitJournal for Flaky {
+    fn doc(&self, scope: &str) -> Option<Value> {
+        self.inner.doc(scope)
+    }
+    fn submit(&mut self, cmd: kordlet_domain::command::kit::Cmd) -> Result<(), String> {
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            return Err("the channel lost the command".into());
+        }
+        self.inner.submit(cmd)
+    }
+}
+
+impl kordlet_eval::kit_channel::KitChannel for Flaky {
+    fn refresh(&mut self, scope: &str) -> Result<(), String> {
+        self.inner.refresh(scope)
+    }
+    fn put_kit(&mut self, scope: &str, variant: &str, tree: &kordlet_kit::format::KitTree) -> Result<(), String> {
+        self.inner.put_kit(scope, variant, tree)
+    }
+}
+
+/// How many cards each kit's history holds in the scope.
+fn histories(o: &Observer) -> kordlet_eval::role::KitHistories {
+    kordlet_eval::role::KitHistories::load(o.store(), SCOPE)
 }
 
 /// The project `demo`, as the owner enrolled it: a settings document the controller reads at start.
@@ -307,7 +341,7 @@ struct World {
     _dirs: Vec<tempfile::TempDir>,
 }
 
-fn world(auto: bool) -> (World, Journal) {
+fn world(auto: bool, timed: bool) -> (World, Journal) {
     let dirs: Vec<tempfile::TempDir> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
     let clock = Arc::new(ManualClock(AtomicI64::new(T0)));
     let journal = open_journal(dirs[0].path(), clock.clone());
@@ -317,7 +351,7 @@ fn world(auto: bool) -> (World, Journal) {
         .submit(move |tx| tx.put_entity(&project))
         .wait()
         .expect("the project");
-    let mut seed = history();
+    let mut seed = history(timed);
     if auto {
         seed.push(auto_mode(T0 - DAY));
     }
@@ -334,14 +368,32 @@ fn world(auto: bool) -> (World, Journal) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_learning_loop_proposes_promotes_serves_and_rolls_back_a_variant_end_to_end() {
-    let (w, journal) = world(true);
+    learning_loop(true).await;
+}
+
+/// A champion whose history has no time to done: its rollout is saved without a slow threshold, loads again, says
+/// that the time-to-done monitor is off, and still rolls back on the other monitors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_baseline_without_finish_times_still_rolls_back_end_to_end() {
+    learning_loop(false).await;
+}
+
+async fn learning_loop(timed: bool) {
+    let (w, journal) = world(true, timed);
     let forge_dir = tempfile::tempdir().unwrap();
     let forge = provider(forge_dir.path());
     let h = start(journal, w.clock.clone(), &w.run);
     let store = EvalStore::open(&w.eval, Custody::Isolated, IsolationLevel::OsUser).unwrap();
+    let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let channel = || {
+        Box::new(Flaky {
+            inner: kordlet_eval::kit_channel::ControllerKits::new(&w.run),
+            fail_next: fail_next.clone(),
+        })
+    };
     let mut o = Observer::new(store, Custody::Isolated)
         .with_improver_model(improver(&forge.url()))
-        .with_kit_channel(Box::new(kordlet_eval::kit_channel::ControllerKits::new(&w.run)));
+        .with_kit_channel(channel());
 
     // 1. The role admits the cards, serves `auto` at their volume and the improver proposes over the transport.
     o = pass(o, &w.data, T0);
@@ -398,6 +450,23 @@ async fn the_learning_loop_proposes_promotes_serves_and_rolls_back_a_variant_end
             .unwrap()
             .is_some()
     );
+    // The monitors' baseline is the builtin's history: every finished card once, under the kit that served it.
+    assert_eq!(histories(&o).of(None).len(), HISTORY_CARDS);
+    let rollout = fact(&o, &format!("loop:rollout:{SCOPE}"));
+    assert_eq!(rollout["phase"], "Canary", "{rollout}");
+    let baseline = &rollout["monitors"]["baseline"];
+    assert!(baseline["first_pass_failure"].as_f64().unwrap() > 0.0, "{baseline}");
+    if timed {
+        assert!(baseline["slow_s"].is_number(), "{baseline}");
+        assert_eq!(kordlet_eval::role::disarmed(o.store(), SCOPE), None);
+    } else {
+        assert!(baseline["slow_s"].is_null(), "{baseline}");
+        assert_eq!(
+            kordlet_eval::role::disarmed(o.store(), SCOPE),
+            Some(vec!["time_to_done"]),
+            "said, not silent"
+        );
+    }
 
     // 3. Cards submitted now: those in the canary's slice are planned from the variant, the others from the builtin.
     w.clock.advance(MINUTE);
@@ -485,17 +554,17 @@ async fn the_learning_loop_proposes_promotes_serves_and_rolls_back_a_variant_end
     append(&journal, regressed, w.clock.us());
     let h = start(journal, w.clock.clone(), &w.run);
     w.clock.advance(3 * 3_600_000_000);
+    // The rollback's command is lost once: the drive fails and the cards wait, counted nowhere yet.
+    fail_next.store(true, Ordering::SeqCst);
     o = pass(o, &w.data, w.clock.us());
     let kits = fact(&o, &format!("loop:kits:{SCOPE}"));
+    assert!(kits["error"].is_string(), "{kits}");
+    assert!(histories(&o).of(Some(&candidate)).is_empty());
+    assert_eq!(kit_doc(&h)["champion"], json!(candidate));
+    // The next pass repeats it.
+    o = pass(o, &w.data, w.clock.us() + 1);
+    let kits = fact(&o, &format!("loop:kits:{SCOPE}"));
     assert_eq!(kits["counted"], 10, "{kits}");
-    assert!(
-        kits["actions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a.as_str().unwrap().contains("rolls back in its canary")),
-        "{kits}"
-    );
     let doc = kit_doc(&h);
     let moves: Vec<&str> = doc["history"]
         .as_array()
@@ -505,15 +574,31 @@ async fn the_learning_loop_proposes_promotes_serves_and_rolls_back_a_variant_end
         .collect();
     assert_eq!(moves, ["promoted", "rolled_back"], "{doc}");
     assert_eq!(doc["champion"], Value::Null);
+    let cause = doc["history"][1]["cause"].as_str().unwrap();
     assert!(
-        doc["history"][1]["cause"]
-            .as_str()
-            .unwrap()
-            .starts_with("Rolled back kit"),
+        cause.starts_with("Rolled back kit") && cause.contains("in its canary"),
         "{doc}"
     );
     let last = h.journal().readers().event(h.live().last_seq()).unwrap().unwrap();
     assert_eq!(last.actor, "eval");
+    // Each card counted once, under the kit that served it, the failed drive notwithstanding; the builtin's history
+    // is whole after the rollback.
+    assert_eq!(histories(&o).of(Some(&candidate)).len(), 10);
+    assert_eq!(histories(&o).of(None).len(), HISTORY_CARDS);
+    // A restart over the same eval directory queues no held card again and counts none twice.
+    release(o);
+    let store = EvalStore::open(&w.eval, Custody::Isolated, IsolationLevel::OsUser).unwrap();
+    let mut o = Observer::new(store, Custody::Isolated)
+        .with_improver_model(improver(&forge.url()))
+        .with_kit_channel(channel());
+    o = pass(o, &w.data, w.clock.us() + 2);
+    assert_eq!(histories(&o).of(Some(&candidate)).len(), 10);
+    assert_eq!(histories(&o).of(None).len(), HISTORY_CARDS);
+    assert_eq!(
+        kit_doc(&h)["history"].as_array().unwrap().len(),
+        2,
+        "nothing journaled again"
+    );
 
     // 5. After the rollback every new card, the old slice's too, is planned from the builtin again.
     w.clock.advance(MINUTE);
@@ -536,7 +621,7 @@ async fn the_learning_loop_proposes_promotes_serves_and_rolls_back_a_variant_end
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_observe_the_loop_only_counts() {
-    let (w, journal) = world(false);
+    let (w, journal) = world(false, true);
     let forge_dir = tempfile::tempdir().unwrap();
     let forge = provider(forge_dir.path());
     let h = start(journal, w.clock.clone(), &w.run);

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { casesText, custodyNotice, durationText, isolationText, observedLines, powerText, refusalText, volumeText } from "./index.js";
+import { casesText, custodyNotice, disarmedText, durationText, isolationText, observedLines, powerText, refusalText, volumeText } from "./index.js";
 
 test("power curves and isolation are said in words", () => {
   assert.equal(powerText([[20, 0.4], [40, 0.8]]), "20 cases: 40% · 40 cases: 80%");
@@ -64,4 +64,10 @@ test("without custody isolation the page says learning only observes, and why", 
   assert.match(custodyNotice({ custody: "shared_user" }), /only observes[\s\S]*no custody isolation[\s\S]*shadow and auto are refused/);
   assert.equal(custodyNotice({ custody: "isolated" }), "");
   assert.equal(custodyNotice({}), "");
+});
+
+test("a canary monitor that cannot compare is said to be off", () => {
+  assert.match(disarmedText(["time_to_done"]), /does not watch how long cards take/);
+  assert.equal(disarmedText([]), "");
+  assert.equal(disarmedText(undefined), "");
 });
