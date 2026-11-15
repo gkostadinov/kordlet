@@ -84,9 +84,14 @@ impl Probe for HealthProbe {
 /// The health probe as a node runs it for the controller (a `probe` frame on the worker link): one bounded request
 /// to the expectation's health address through `get` (`crate::deploy::NetHealth` reaches only that address, follows
 /// no redirect), read as the controller's [`HealthProbe`] reads it. A 403 is reported with its status and a refused
-/// or failed connection as unreachable, so the verdict is `health_unverified`, never "the old revision serves".
-/// `None` for an expectation that is not a health address.
-pub fn observe_health(get: &dyn crate::deploy::HealthGet, expect: &Expect) -> Option<Observation> {
+/// or failed connection as unreachable, so the verdict is `health_unverified`, never "the old revision serves". The
+/// revision is read from `revision_field` when the environment enrols one (as the deploy check reads it), otherwise
+/// from the usual keys ([`REVISION_KEYS`]). `None` for an expectation that is not a health address.
+pub fn observe_health(
+    get: &dyn crate::deploy::HealthGet,
+    expect: &Expect,
+    revision_field: Option<&str>,
+) -> Option<Observation> {
     let Expect::Health { url, .. } = expect else {
         return None;
     };
@@ -94,7 +99,12 @@ pub fn observe_health(get: &dyn crate::deploy::HealthGet, expect: &Expect) -> Op
         Ok(reply) => Observation::Health {
             status: reply.status,
             revision: if (200..300).contains(&reply.status) {
-                revision_of(&reply.body)
+                match revision_field {
+                    Some(field) => serde_json::from_slice::<Value>(&reply.body)
+                        .ok()
+                        .and_then(|d| d.get(field).and_then(Value::as_str).map(str::to_string)),
+                    None => revision_of(&reply.body),
+                }
             } else {
                 None
             },
@@ -195,21 +205,33 @@ mod tests {
             }))
         };
         assert_eq!(
-            observe_health(&reply(200, r#"{"revision": "abc"}"#), &expect),
+            observe_health(&reply(200, r#"{"revision": "abc"}"#), &expect, None),
             Some(Observation::Health {
                 status: 200,
                 revision: Some("abc".into())
             })
         );
+        // The enrolled revision field is the one read.
         assert_eq!(
-            observe_health(&reply(403, r#"{"revision": "abc"}"#), &expect),
+            observe_health(
+                &reply(200, r#"{"revision": "abc", "build": "def"}"#),
+                &expect,
+                Some("build")
+            ),
+            Some(Observation::Health {
+                status: 200,
+                revision: Some("def".into())
+            })
+        );
+        assert_eq!(
+            observe_health(&reply(403, r#"{"revision": "abc"}"#), &expect, None),
             Some(Observation::Health {
                 status: 403,
                 revision: None
             })
         );
         assert!(matches!(
-            observe_health(&Answer(Err(ProbeError::Refused)), &expect),
+            observe_health(&Answer(Err(ProbeError::Refused)), &expect, None),
             Some(Observation::Unreachable { detail }) if detail.contains("refused")
         ));
         let other = Expect::Pr {
@@ -217,7 +239,7 @@ mod tests {
             number: 1,
             merge_commit: "c".repeat(40),
         };
-        assert_eq!(observe_health(&reply(200, "{}"), &other), None);
+        assert_eq!(observe_health(&reply(200, "{}"), &other, None), None);
     }
 
     #[test]

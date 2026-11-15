@@ -454,9 +454,18 @@ impl Linked {
                 .to_string()
         };
         let (probe_id, effect_id) = (text("probe_id"), text("effect_id"));
+        let field = frame
+            .data
+            .get("revision_field")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let url = frame.data.pointer("/expect/url").cloned().unwrap_or(Value::Null);
+        // The answer names what was asked (the address and the revision field), so the controller can match it.
         let answer = |mut body: Value| {
             body["probe_id"] = json!(probe_id);
             body["effect_id"] = json!(effect_id);
+            body["url"] = url.clone();
+            body["revision_field"] = json!(field);
             body
         };
         let request = probe_request(&self.projects, &self.node, &frame.data).and_then(|expect| {
@@ -476,7 +485,7 @@ impl Linked {
                 let body = answer(json!({}));
                 std::thread::spawn(move || {
                     let mut body = body;
-                    match kordlet_targets::probe::observe_health(health.as_ref(), &expect) {
+                    match kordlet_targets::probe::observe_health(health.as_ref(), &expect, field.as_deref()) {
                         Some(o) => body["observation"] = serde_json::to_value(o).unwrap_or(Value::Null),
                         None => body["refused"] = json!("a node probes health addresses only"),
                     }

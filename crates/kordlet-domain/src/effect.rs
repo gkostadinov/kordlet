@@ -146,6 +146,8 @@ pub fn reconcile(expect: &Expect, seen: &Observation) -> Verdict {
                 _ => unverifiable("unexpected_revision"),
             }
         }
+        // The node that may ask was never reached: nothing is known of the address, and the cause says so.
+        (_, Observation::NodeUnreachable { .. }) => unverifiable("node_unreachable"),
         (Expect::Health { .. }, Observation::Unreachable { .. }) => unverifiable("address_not_allowlisted"),
         (_, Observation::Unreachable { .. }) => unverifiable("probe_unreachable"),
         _ => unverifiable("probe_kind_mismatch"),
@@ -274,6 +276,17 @@ mod tests {
                 }
             ),
             unverifiable("address_not_allowlisted")
+        );
+        // A node that could not be asked is not an address that refused it.
+        assert_eq!(
+            reconcile(
+                &expect,
+                &Observation::NodeUnreachable {
+                    node: "edge-1".into(),
+                    detail: "not on the link".into()
+                }
+            ),
+            unverifiable("node_unreachable")
         );
         assert_eq!(
             reconcile(

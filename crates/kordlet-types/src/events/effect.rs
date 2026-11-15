@@ -146,6 +146,12 @@ pub enum Observation {
     Unreachable {
         detail: String,
     },
+    /// The node the probe must run on could not be asked: it was not on the worker link, or it never answered, for
+    /// the whole read-back schedule. Nothing was learned about the address.
+    NodeUnreachable {
+        node: String,
+        detail: String,
+    },
 }
 
 #[cfg(test)]

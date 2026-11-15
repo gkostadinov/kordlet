@@ -11,8 +11,8 @@
 //! * `POST .../accept` `{offer_id}`: takes a standing offer; the worker then claims through the v1 claim route, so
 //!   routing, fencing and the token vault are v1's. A lapsed or unknown offer is refused (410).
 //! * `POST .../frames` `{frames: [{boot, sequence, payload_sha256, kind, body}]}`: journaled frames from the spool,
-//!   each acknowledged with the v1 route's `answer`; idempotent on (worker, boot, sequence). `POST .../report` is
-//!   the same for one frame.
+//!   each acknowledged with the v1 route's `answer`; idempotent on (worker, boot, sequence), except `probe_result`
+//!   (below). `POST .../report` is the same for one frame.
 //! * `POST .../deltas`: ephemeral frames (token deltas, progress); accepted and not journaled.
 //! * `POST .../attempts/<step>/model-turn` `{attempt, lease_token, body}`: one model turn of a candidate replay session
 //!   the worker runs (P5-04, P7-03). The worker must hold the step's live lease with that token, the step must be a
@@ -25,6 +25,8 @@
 //!   egress to the provider.
 //! * A `probe_result` frame answers a `probe` the probe service sent this worker (`kordlet_controller::probe_svc`):
 //!   it is taken from that worker only, once, and submitted as `effect.observe`; its acknowledgement says whether.
+//!   It is not kept under the (worker, boot, sequence) receipt: what makes it once is the probe's own nonce, which
+//!   an answer uses up, so the same frame sent again is acknowledged as refused and changes nothing.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

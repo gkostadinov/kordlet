@@ -139,8 +139,8 @@ async fn a_node_probe_goes_down_the_named_nodes_link_and_its_403_comes_back_as_u
             .is_none_or(|f| f.iter().all(|f| f["kind"] != "probe")),
         "never another worker's link"
     );
-    let result = json!({"probe_id": probe["probe_id"], "effect_id": effect_id,
-        "observation": {"kind": "health", "status": 403, "revision": null}});
+    let result = json!({"probe_id": probe["probe_id"], "effect_id": effect_id, "url": EDGE,
+        "revision_field": probe["revision_field"], "observation": {"kind": "health", "status": 403, "revision": null}});
     // Another worker cannot answer it.
     let other = server
         .post(

@@ -1,14 +1,14 @@
 //! P4-03: the node-side health probe. A health read-back runs where the environment's `health_from` says: a probe
-//! frame to the named node, answered only by that node; a node not on the link, a probe it does not answer, a 403
-//! and a refused connection all end `unverifiable` with the allowlist cause, never `absent`, and the primary action
-//! names the node to check from.
+//! frame to the named node, answered only by that node, for the probe nonce it was sent and the address it asked. A
+//! 403 or a refused connection is `unverifiable` with the allowlist cause; a node that cannot be asked is a skipped
+//! read until the schedule's last, then `node_unreachable`; only the old revision answering 2xx is `absent`.
 
 mod p1_14_support;
 
 use std::time::{Duration, Instant};
 
 use kordlet_controller::link_svc::LinkHub;
-use kordlet_controller::probe_svc::{ANSWER_WAIT, Due, Origin, Probes, origin_of, primary_action, sweep};
+use kordlet_controller::probe_svc::{ANSWER_WAIT, Due, Origin, Probes, answer, origin_of, primary_action, sweep};
 use kordlet_controller::startup::{Extensions, Handle};
 use kordlet_domain::command::effect::{Cmd, Intent, Reply as EffectReply};
 use kordlet_domain::effect::EffectState;
@@ -71,16 +71,31 @@ fn doc(h: &Handle, id: &str) -> Value {
         .unwrap()
 }
 
-fn probe_frames(hub: &LinkHub, node: &str) -> Vec<Value> {
+fn state_and_cause(h: &Handle, id: &str) -> (String, Option<String>) {
+    let d = doc(h, id);
+    (
+        d["state"].as_str().unwrap_or_default().to_string(),
+        d["cause"].as_str().map(str::to_string),
+    )
+}
+
+/// The probe frames sent to `node`, by effect.
+fn probe_for(hub: &LinkHub, node: &str, effect_id: &str) -> Option<Value> {
     hub.after(node, 0)
         .into_iter()
-        .filter(|d| d.kind == "probe")
+        .rev()
+        .find(|d| d.kind == "probe" && d.data["effect_id"] == json!(effect_id))
         .map(|d| d.data)
-        .collect()
+}
+
+/// A node's answer to `probe`, echoing what it was asked.
+fn reply(probe: &Value, observation: Value) -> Value {
+    json!({"probe_id": probe["probe_id"], "effect_id": probe["effect_id"], "url": probe["expect"]["url"],
+        "revision_field": probe["revision_field"], "observation": observation})
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_health_read_back_runs_on_the_named_node_and_a_refusal_is_never_absent() {
+async fn a_health_read_back_runs_on_the_named_node_and_only_the_old_revision_is_absent() {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::at(T0);
     let journal = open_journal(dir.path(), clock.clone());
@@ -92,7 +107,7 @@ async fn a_health_read_back_runs_on_the_named_node_and_a_refusal_is_never_absent
         cmd(
             "test:set:managed_projects",
             json!({"demo": {"managed": true, "name": "Demo", "environments": {
-                "edge": {"health_url": EDGE, "health_from": "node:edge-1"},
+                "edge": {"health_url": EDGE, "health_from": "node:edge-1", "health_commit_field": "revision"},
                 "legacy": {"health_url": LEGACY}}}}),
         ),
     )
@@ -111,101 +126,116 @@ async fn a_health_read_back_runs_on_the_named_node_and_a_refusal_is_never_absent
     let probes = Probes::new();
     let mut due = Due::default();
     let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
     hub.beat("edge-1", 1, t0);
 
-    // Where each read runs.
     let forbidden = unknown_effect(&h, "k-403", EDGE, None).await;
-    let origin = {
-        let live = h.live();
-        origin_of(&*live, &h.config().domain, &doc(&h, &forbidden), &health(EDGE))
-    };
-    assert_eq!(origin, Origin::Node("edge-1".into()));
+    let refused = unknown_effect(&h, "k-refused", EDGE, None).await;
+    let old = unknown_effect(&h, "k-old", EDGE, None).await;
+    let declined = unknown_effect(&h, "k-declined", EDGE, None).await;
+    let silent = unknown_effect(&h, "k-silent", EDGE, None).await;
     let legacy = unknown_effect(&h, "k-legacy", LEGACY, Some("run-9")).await;
-    let legacy_origin = {
+    let origin = |id: &str, url: &str| {
         let live = h.live();
-        origin_of(&*live, &h.config().domain, &doc(&h, &legacy), &health(LEGACY))
+        origin_of(&*live, &h.config().domain, &doc(&h, id), &health(url))
     };
-    assert_eq!(legacy_origin, Origin::Node("edge-2".into()), "the node that deployed");
+    assert_eq!(origin(&forbidden, EDGE), Origin::Node("edge-1".into()));
+    assert_eq!(
+        origin(&legacy, LEGACY),
+        Origin::Node("edge-2".into()),
+        "the node that deployed"
+    );
 
-    // The first sweep: a probe frame to edge-1 only; edge-2 is not on the link, so its read names it to check from.
-    sweep(&h, &grant, &mut due, &probes, Some(&hub), t0).await;
-    let sent = probe_frames(&hub, "edge-1");
-    assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!(sent[0]["effect_id"], json!(forbidden));
-    assert_eq!(sent[0]["from"], "node:edge-1");
+    // The first read: one probe per effect down edge-1's link, with the enrolled revision field; edge-2 is not on
+    // the link, so its read is skipped and the effect stays uncertain.
+    sweep(&h, &grant, &mut due, &probes, Some(&hub), at(0)).await;
+    for id in [&forbidden, &refused, &old, &declined, &silent] {
+        let probe = probe_for(&hub, "edge-1", id).expect("a probe down edge-1's link");
+        assert_eq!(probe["from"], "node:edge-1");
+        assert_eq!(probe["revision_field"], "revision");
+    }
     assert!(
-        probe_frames(&hub, "edge-2").is_empty(),
+        hub.after("edge-2", 0).is_empty(),
         "never a node that is not on the link"
     );
-    assert_eq!(doc(&h, &forbidden)["state"], "unknown", "waiting for the node");
-    let legacy_doc = doc(&h, &legacy);
-    assert_eq!(legacy_doc["state"], "unverifiable");
-    assert_eq!(legacy_doc["cause"], "address_not_allowlisted");
-    assert!(
-        legacy_doc["last_observation"]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("check from node:edge-2"),
-        "{legacy_doc}"
+    assert_eq!(
+        state_and_cause(&h, &legacy).0,
+        "unknown",
+        "a skipped read, not a verdict"
     );
 
-    // Only edge-1 may answer, once. A 403 is unverifiable with the allowlist cause, never absent.
-    let answer = |probe: &Value, observation: Value| json!({"probe_id": probe["probe_id"], "effect_id": probe["effect_id"], "observation": observation});
-    let forbidden_answer = answer(&sent[0], json!({"kind": "health", "status": 403, "revision": null}));
+    // Only edge-1 may answer, once, with the nonce it was sent and the address it was asked.
+    let probe = probe_for(&hub, "edge-1", &forbidden).unwrap();
+    let forbidden_reply = reply(&probe, json!({"kind": "health", "status": 403, "revision": null}));
     assert!(
-        kordlet_controller::probe_svc::answer(&h, &probes, "edge-2", &forbidden_answer)
-            .await
-            .is_err(),
-        "another node's answer is refused"
+        answer(&h, &probes, "edge-2", &forbidden_reply).await.is_err(),
+        "another node"
     );
-    assert_eq!(doc(&h, &forbidden)["state"], "unknown");
-    kordlet_controller::probe_svc::answer(&h, &probes, "edge-1", &forbidden_answer)
-        .await
-        .unwrap();
-    let d = doc(&h, &forbidden);
+    let mut stale = forbidden_reply.clone();
+    stale["probe_id"] = json!("probe-1");
+    assert!(
+        answer(&h, &probes, "edge-1", &stale).await.is_err(),
+        "an id this controller never issued"
+    );
+    let mut elsewhere = forbidden_reply.clone();
+    elsewhere["url"] = json!("https://elsewhere.example.com/health");
+    assert!(
+        answer(&h, &probes, "edge-1", &elsewhere).await.is_err(),
+        "another address"
+    );
+    assert!(
+        answer(&h, &Probes::new(), "edge-1", &forbidden_reply).await.is_err(),
+        "a controller restarted since the probe was sent knows no such probe"
+    );
+    assert_eq!(state_and_cause(&h, &forbidden).0, "unknown");
+    answer(&h, &probes, "edge-1", &forbidden_reply).await.unwrap();
     assert_eq!(
-        (d["state"].as_str(), d["cause"].as_str()),
-        (Some("unverifiable"), Some("address_not_allowlisted"))
+        state_and_cause(&h, &forbidden),
+        ("unverifiable".into(), Some("address_not_allowlisted".into()))
     );
-    let action = primary_action(&d, &origin).unwrap();
+    let action = primary_action(&doc(&h, &forbidden), &Origin::Node("edge-1".into())).unwrap();
     assert_eq!(action["label"], "Check from node:edge-1");
     assert!(
-        kordlet_controller::probe_svc::answer(&h, &probes, "edge-1", &forbidden_answer)
-            .await
-            .is_err(),
+        answer(&h, &probes, "edge-1", &forbidden_reply).await.is_err(),
         "answered once"
     );
 
-    // A refused connection on the node: the same, never absent.
-    let refused = unknown_effect(&h, "k-refused", EDGE, None).await;
-    sweep(&h, &grant, &mut due, &probes, Some(&hub), t0 + Duration::from_secs(1)).await;
-    let sent = probe_frames(&hub, "edge-1");
-    let probe = sent.iter().find(|p| p["effect_id"] == json!(refused)).unwrap();
-    kordlet_controller::probe_svc::answer(
+    // A refused connection on the node: the same allowlist cause, never absent.
+    let probe = probe_for(&hub, "edge-1", &refused).unwrap();
+    answer(
         &h,
         &probes,
         "edge-1",
-        &answer(
-            probe,
+        &reply(
+            &probe,
             json!({"kind": "unreachable", "detail": "the connection was refused"}),
         ),
     )
     .await
     .unwrap();
-    let d = doc(&h, &refused);
     assert_eq!(
-        (d["state"].as_str(), d["cause"].as_str()),
-        (Some("unverifiable"), Some("address_not_allowlisted"))
+        state_and_cause(&h, &refused),
+        ("unverifiable".into(), Some("address_not_allowlisted".into()))
     );
 
-    // A node's refusal of a probe it may not make, and a probe never answered, both end unverifiable naming the node.
-    let declined = unknown_effect(&h, "k-declined", EDGE, None).await;
-    let silent = unknown_effect(&h, "k-silent", EDGE, None).await;
-    let t1 = t0 + Duration::from_secs(2);
-    sweep(&h, &grant, &mut due, &probes, Some(&hub), t1).await;
-    let sent = probe_frames(&hub, "edge-1");
-    let probe = sent.iter().find(|p| p["effect_id"] == json!(declined)).unwrap();
-    kordlet_controller::probe_svc::answer(
+    // The old revision answering 2xx is proof the deploy did not land: absent, which permits a new key.
+    let probe = probe_for(&hub, "edge-1", &old).unwrap();
+    answer(
+        &h,
+        &probes,
+        "edge-1",
+        &reply(
+            &probe,
+            json!({"kind": "health", "status": 200, "revision": "a".repeat(40)}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state_and_cause(&h, &old).0, "absent");
+
+    // The node refuses a probe it may not make: nothing is learned of the address.
+    let probe = probe_for(&hub, "edge-1", &declined).unwrap();
+    answer(
         &h,
         &probes,
         "edge-1",
@@ -214,26 +244,65 @@ async fn a_health_read_back_runs_on_the_named_node_and_a_refusal_is_never_absent
     )
     .await
     .unwrap();
-    let d = doc(&h, &declined);
-    assert_eq!(d["state"], "unverifiable");
-    assert!(
-        d["last_observation"]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("node:edge-1 refused the probe")
+    assert_eq!(
+        state_and_cause(&h, &declined),
+        ("unverifiable".into(), Some("node_unreachable".into()))
     );
-    hub.beat("edge-1", 1, t1 + ANSWER_WAIT);
-    sweep(&h, &grant, &mut due, &probes, Some(&hub), t1 + ANSWER_WAIT).await;
-    let d = doc(&h, &silent);
-    assert_eq!(d["state"], "unverifiable", "{d}");
-    assert!(
-        d["last_observation"]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("did not answer")
+
+    // An unanswered probe lapses as a skipped read; the schedule goes on, a new probe goes out, and an answer to the
+    // lapsed one is refused. edge-2 is still off the link.
+    let lapsed = probe_for(&hub, "edge-1", &silent).unwrap();
+    hub.beat("edge-1", 1, at(ANSWER_WAIT.as_secs()));
+    sweep(&h, &grant, &mut due, &probes, Some(&hub), at(ANSWER_WAIT.as_secs())).await;
+    assert_eq!(state_and_cause(&h, &silent).0, "unknown", "a link blip ends nothing");
+    assert_eq!(state_and_cause(&h, &legacy).0, "unknown");
+    let renewed = probe_for(&hub, "edge-1", &silent).unwrap();
+    assert_ne!(
+        renewed["probe_id"], lapsed["probe_id"],
+        "the next read sends a new probe"
     );
+    assert!(
+        answer(
+            &h,
+            &probes,
+            "edge-1",
+            &reply(
+                &lapsed,
+                json!({"kind": "health", "status": 200, "revision": "a".repeat(40)})
+            )
+        )
+        .await
+        .is_err(),
+        "an answer after its probe lapsed"
+    );
+    // The service sweeps every ten seconds through the schedule: edge-1 answers none of the later probes either, and
+    // edge-2 stays off the link. At the last read both end node_unreachable.
+    for s in (ANSWER_WAIT.as_secs() + 10..=600 + 2 * ANSWER_WAIT.as_secs()).step_by(10) {
+        hub.beat("edge-1", 1, at(s));
+        sweep(&h, &grant, &mut due, &probes, Some(&hub), at(s)).await;
+        if s < 600 {
+            assert_eq!(
+                state_and_cause(&h, &silent).0,
+                "unknown",
+                "skipped reads until the last ({s} s)"
+            );
+        }
+    }
+    for id in [&silent, &legacy] {
+        assert_eq!(
+            state_and_cause(&h, id),
+            ("unverifiable".into(), Some("node_unreachable".into())),
+            "{id}"
+        );
+    }
+    let action = primary_action(&doc(&h, &legacy), &Origin::Node("edge-2".into())).unwrap();
+    assert_eq!(action["id"], "reconnect_node");
     for id in [&forbidden, &refused, &legacy, &declined, &silent] {
-        assert_ne!(doc(&h, id)["state"], "absent", "a refusal is never proof of absence");
+        assert_ne!(
+            state_and_cause(&h, id).0,
+            "absent",
+            "a refusal is never proof of absence"
+        );
     }
     h.shutdown().await;
 }
