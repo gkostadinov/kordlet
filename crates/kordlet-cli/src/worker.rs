@@ -629,7 +629,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     let live = live::Live::new(&cfg, host.clone(), client.clone(), &state, &worktrees);
     // The hub is tried before the first registration, so the worker advertises what it can really do.
     live.hub_heartbeat("active", false);
-    let register_body = live.advertise();
+    let register_body = live.startup_body();
     let busy = Arc::new(AtomicUsize::new(0));
     if let Some(release) = cfg.release.clone() {
         start_updater(Updater {
@@ -783,6 +783,27 @@ mod live {
     const SYNC_EVERY: Duration = Duration::from_secs(30);
     /// The hub hears from the worker at least this often.
     const HUB_EVERY: Duration = Duration::from_secs(180);
+    /// A failed advertisement of a changed hub readiness is tried again at most this often.
+    const READVERTISE_EVERY: Duration = Duration::from_secs(60);
+
+    /// Whether a registration body says the hub is ready.
+    pub(crate) fn advertised_ready(body: &Value) -> bool {
+        body["capabilities"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|x| x == "hub-ready"))
+    }
+
+    /// Whether the worker should advertise again: the heartbeat saw the hub's readiness change, or the readiness
+    /// differs from what the controller holds (unknown counts as different) and no advertisement was tried within
+    /// [`READVERTISE_EVERY`].
+    pub(crate) fn hub_readvertise_due(
+        changed: bool,
+        held: Option<bool>,
+        ready: bool,
+        since_try: Option<Duration>,
+    ) -> bool {
+        changed || (held != Some(ready) && since_try.is_none_or(|t| t >= READVERTISE_EVERY))
+    }
 
     fn truthy(value: Option<&Value>) -> bool {
         match value {
@@ -1146,6 +1167,11 @@ mod live {
         statics: BTreeMap<String, Value>,
         managed: Managed,
         last_hub: Mutex<Option<Instant>>,
+        /// The hub readiness the controller last accepted from this worker, and when an advertisement was last
+        /// tried. The worker advertises again whenever its readiness differs from what the controller holds, so a
+        /// hub that came back through any call (not only a heartbeat), or an advertisement the controller did not
+        /// take, never leaves managed projects withheld.
+        advertised_hub: Mutex<(Option<bool>, Option<Instant>)>,
     }
 
     impl Live {
@@ -1181,6 +1207,7 @@ mod live {
                 statics: cfg.projects.clone(),
                 managed: Managed::new(cfg, state, worktrees),
                 last_hub: Mutex::new(None),
+                advertised_hub: Mutex::new((None, None)),
             })
         }
 
@@ -1271,8 +1298,34 @@ mod live {
                     .unwrap_or_else(|p| p.into_inner())
                     .heartbeat(status, kordlet_proc::continuous_us(), &nonce);
             *self.last_hub.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-            if changed && advertise {
-                let _ = self.client.register(&self.advertise());
+            if advertise {
+                self.advertise_if_hub_changed(changed);
+            }
+        }
+
+        /// The registration body the run loop registers at start; the controller then holds its hub readiness.
+        pub fn startup_body(&self) -> Value {
+            let body = self.advertise();
+            self.advertised_hub.lock().unwrap_or_else(|p| p.into_inner()).0 = Some(advertised_ready(&body));
+            body
+        }
+
+        /// Registers the current advertisement; on success the controller holds its hub readiness.
+        fn register(&self) {
+            let body = self.advertise();
+            let ready = advertised_ready(&body);
+            self.advertised_hub.lock().unwrap_or_else(|p| p.into_inner()).1 = Some(Instant::now());
+            if self.client.register(&body).is_ok() {
+                self.advertised_hub.lock().unwrap_or_else(|p| p.into_inner()).0 = Some(ready);
+            }
+        }
+
+        /// Advertises again when the hub's readiness differs from what the controller holds (or the heartbeat saw
+        /// it change); a failed advertisement is retried at most once a minute.
+        fn advertise_if_hub_changed(&self, changed: bool) {
+            let (held, tried) = *self.advertised_hub.lock().unwrap_or_else(|p| p.into_inner());
+            if hub_readvertise_due(changed, held, self.hub_ready(), tried.map(|t| t.elapsed())) {
+                self.register();
             }
         }
 
@@ -1287,6 +1340,8 @@ mod live {
                 .is_none_or(|t| t.elapsed() > HUB_EVERY);
             if due && self.host.hub.is_some() {
                 self.hub_heartbeat("active", true);
+            } else if self.host.hub.is_some() {
+                self.advertise_if_hub_changed(false);
             }
         }
 
@@ -1394,7 +1449,7 @@ mod live {
             }
             self.host.set_projects(self.managed.publish(&self.statics));
             self.managed.save();
-            let _ = self.client.register(&self.advertise());
+            self.register();
         }
     }
 }
@@ -1729,6 +1784,28 @@ pub(crate) mod replay {
 mod evidence_retry_tests {
     use super::*;
     use kordlet_worker::v1_client::ControllerError;
+
+    // A hub that came back through any call, or an advertisement the controller did not take, is advertised again
+    // until the controller holds the worker's real readiness; a failed try waits a minute.
+    #[test]
+    fn a_hub_readiness_the_controller_does_not_hold_is_advertised_again() {
+        use std::time::Duration;
+        let due = live::hub_readvertise_due;
+        assert!(due(true, Some(true), true, Some(Duration::ZERO)));
+        assert!(due(false, Some(false), true, None));
+        assert!(due(false, None, false, None));
+        assert!(due(false, Some(false), true, Some(Duration::from_secs(61))));
+        assert!(!due(false, Some(false), true, Some(Duration::from_secs(5))));
+        assert!(!due(false, Some(true), true, None));
+        assert!(!due(false, Some(false), false, Some(Duration::from_secs(600))));
+        assert!(live::advertised_ready(
+            &serde_json::json!({"capabilities": ["hub-ready"]})
+        ));
+        assert!(!live::advertised_ready(
+            &serde_json::json!({"capabilities": ["hub-unavailable"]})
+        ));
+        assert!(!live::advertised_ready(&serde_json::json!({})));
+    }
 
     // A worker registers with a version the controller keeps (v1's hex shape): the launcher's when it has that
     // shape, else its binary's digest; only without either the crate version.
