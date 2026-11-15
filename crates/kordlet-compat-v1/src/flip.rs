@@ -121,7 +121,8 @@ pub struct FlipOpts {
     pub import: ImportOpts,
     /// Who takes authority.
     pub holder: String,
-    /// The time the authority event is journaled at.
+    /// When the command started. The pause may wait its bound after it, so the acquire step journals the authority
+    /// event at this time plus the flip's own elapsed time ([`Hooks::now_ms`]), never at this time itself.
     pub now: TsUs,
 }
 
@@ -354,6 +355,7 @@ pub fn make_read_only(v1_db: &Path) -> std::io::Result<()> {
 
 /// Runs the flip, or resumes it from its record.
 pub fn run(owned: Journal, opts: &FlipOpts, hooks: &mut dyn Hooks) -> Result<FlipReport, FlipError> {
+    let started_ms = hooks.now_ms();
     let journal = &owned;
     let data_dir = journal.dir().to_path_buf();
     let mut state = if opts.dry_run {
@@ -541,13 +543,16 @@ pub fn run(owned: Journal, opts: &FlipOpts, hooks: &mut dyn Hooks) -> Result<Fli
         .0
         .snapshot_sha256;
         let holder = opts.holder.clone();
-        let now = opts.now;
+        // Now, not when the command started: the pause waited up to its bound since then.
+        let elapsed_us = (hooks.now_ms().saturating_sub(started_ms) as i64).saturating_mul(1000);
+        let now = TsUs(opts.now.0.saturating_add(elapsed_us));
         let note = format!("v1 cursor {cursor}; v1 database {digest}");
         let carried = state.carried.clone();
-        // A carried job's transport failure is the swap's until its lease could have run out after the acquire and
-        // the swap budget with it.
-        let window_us = (crate::import::jobs::LEASE_S as i64 + opts.swap_budget.as_secs() as i64) * 1_000_000;
-        let until = TsUs(now.0.saturating_add(window_us));
+        // A carried job's transport failure is the swap's until well after the acquire: the bind, the Rust
+        // controller's start and the v1 worker's retry backoff all come after it.
+        let window_s = kordlet_domain::failure_routing::CARRIED_WINDOW_S
+            .max(crate::import::jobs::LEASE_S as i64 + opts.swap_budget.as_secs() as i64);
+        let until = TsUs(now.0.saturating_add(window_s.saturating_mul(1_000_000)));
         let epoch = journal
             .writer()
             .submit(move |tx| {
@@ -568,7 +573,17 @@ pub fn run(owned: Journal, opts: &FlipOpts, hooks: &mut dyn Hooks) -> Result<Fli
                     }],
                     now,
                 )?;
-                let mut record = kordlet_domain::failure_routing::carried_event(epoch, now, until, &carried);
+                // Each carried job with the attempt it carried, as the import wrote it: only a failure of that attempt
+                // is the swap's.
+                let mut attempts = Vec::new();
+                for id in &carried {
+                    let attempt = tx
+                        .entity(kordlet_domain::entities::step::KIND, id)?
+                        .and_then(|d| d.doc.get("attempt").and_then(serde_json::Value::as_i64))
+                        .unwrap_or(0);
+                    attempts.push((id.clone(), attempt));
+                }
+                let mut record = kordlet_domain::failure_routing::carried_event(epoch, now, until, &attempts);
                 record.actor = "admin:flip".to_string();
                 let folded = record.event.clone();
                 tx.append(vec![record], now)?;

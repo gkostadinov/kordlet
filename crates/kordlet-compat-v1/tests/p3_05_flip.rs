@@ -155,11 +155,11 @@ fn a_flip_runs_every_step_takes_authority_and_leaves_the_original_read_only() {
         .expect("the carried record");
     assert_eq!(record.doc["jobs"], serde_json::json!([running]));
     assert_eq!(record.doc["epoch"], serde_json::json!(1));
-    assert_eq!(record.doc["acquired_at_us"], serde_json::json!(T0 + 5_000_000));
-    assert_eq!(
-        record.doc["until_us"],
-        serde_json::json!(T0 + 5_000_000 + (90 + 45) * 1_000_000)
-    );
+    // Taken when authority was, after the pause waited its bound, not when the command started.
+    let acquired = T0 + 5_000_000 + hooks.clock_ms as i64 * 1000;
+    assert_eq!(record.doc["acquired_at_us"], serde_json::json!(acquired));
+    assert_eq!(record.doc["until_us"], serde_json::json!(acquired + 300 * 1_000_000));
+    assert!(record.doc["attempts"][&running].is_i64(), "the attempt it carried");
     // The mirror equals the original, which was never written.
     let mirror = db::open(&report.mirror, Mode::ReadOnly, pragmas()).unwrap();
     let original = manifest::build(&v1.conn()).unwrap().0;
@@ -179,6 +179,52 @@ fn a_flip_runs_every_step_takes_authority_and_leaves_the_original_read_only() {
     let again = flip::run(j.clone(), &opts(&v1), &mut Script::default()).unwrap();
     assert_eq!(again.state.epoch, Some(1));
     assert_eq!(j.readers().epoch().unwrap(), 1);
+    let _ = dir;
+}
+
+// A pause that waits longer than the carried window still leaves the window open after the acquire: its start is
+// read when authority is taken, not when the command started, and the authority event carries the same time.
+#[test]
+fn a_long_pause_still_opens_the_carried_window_at_the_acquire() {
+    let (v1, dir, j) = setup();
+    let running = v1.info["running_job"].as_str().unwrap().to_string();
+    let mut hooks = Script {
+        jobs: vec![RunningJob {
+            id: running.clone(),
+            stage: "implement".into(),
+            critical: false,
+        }],
+        ..Script::default()
+    };
+    let long = FlipOpts {
+        wait_bound: Duration::from_secs(600),
+        ..opts(&v1)
+    };
+    let report = flip::run(j.clone(), &long, &mut hooks).unwrap();
+    assert_eq!(report.state.carried, std::slice::from_ref(&running));
+    assert!(hooks.clock_ms >= 600_000, "the pause waited its bound");
+    let record = j
+        .readers()
+        .entity(
+            kordlet_domain::failure_routing::FLIP_KIND,
+            kordlet_domain::failure_routing::CARRIED_ID,
+        )
+        .unwrap()
+        .expect("the carried record");
+    let acquired = record.doc["acquired_at_us"].as_i64().unwrap();
+    assert!(acquired >= T0 + 5_000_000 + 600 * 1_000_000, "{acquired}");
+    assert!(record.doc["until_us"].as_i64().unwrap() > acquired + 299 * 1_000_000);
+    let authority = j
+        .readers()
+        .events_after(0, 100_000)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "system.authority_acquired")
+        .expect("the authority event");
+    assert_eq!(
+        authority.ts.0, acquired,
+        "the authority event is journaled at the acquire too"
+    );
     let _ = dir;
 }
 

@@ -50,41 +50,72 @@ pub const TRANSPORT: [&str; 6] = [
     "network",
 ];
 
+/// How long after the acquire a carried job's transport failure is still the swap's, at least: the bind, the Rust
+/// controller's start and the v1 worker's retry backoff all come after the acquire. The flip uses the longer of this
+/// and v1's lease plus the swap budget.
+pub const CARRIED_WINDOW_S: i64 = 300;
+
 /// The flip's record of the jobs it carried across (`kordlet_compat_v1::flip`, journaled with
-/// `system.authority_acquired`): the epoch it took, when, until when a carried job's transport failure is the swap's
-/// (`until`: the acquire plus v1's lease and the swap budget), and the carried job ids.
-pub fn carried_event(epoch: i64, acquired: TsUs, until: TsUs, jobs: &[String]) -> NewEvent {
+/// `system.authority_acquired`): the epoch it took, when, until when a carried job's transport failure is the swap's,
+/// and each carried job id with the attempt it carried (`attempts`).
+pub fn carried_event(epoch: i64, acquired: TsUs, until: TsUs, jobs: &[(String, i64)]) -> NewEvent {
     let mut set = Map::new();
     set.insert("epoch".into(), json!(epoch));
     set.insert("acquired_at_us".into(), json!(acquired.0));
     set.insert("until_us".into(), json!(until.0));
-    set.insert("jobs".into(), json!(jobs));
+    set.insert("jobs".into(), json!(jobs.iter().map(|(id, _)| id).collect::<Vec<_>>()));
+    let attempts: Map<String, Value> = jobs.iter().map(|(id, n)| (id.clone(), json!(n))).collect();
+    set.insert("attempts".into(), Value::Object(attempts));
     crate::view::fields_set(FLIP_KIND, CARRIED_ID, set, Vec::new())
 }
 
-/// A step the last flip carried across with its lease, failed because its worker could not reach a controller
-/// (category `network`, a [`TRANSPORT`] reason) while authority moved: within the record's window, and once per step,
-/// it goes back to the queue instead of failing (its checkpoint, dependencies and harness kept, its lease cleared, the
-/// attempt recorded in `attempt_history` with the reason `requeued_after_flip`, and [`REQUEUED_AFTER_FLIP`] set). The
-/// next claim gives it the attempt number v1's next claim would. `None` for every other failure, which is routed as
-/// v1 routes it.
+/// A step the last flip carried across with its lease, whose carried attempt failed because its worker could not
+/// reach a controller (category `network`, a [`TRANSPORT`] reason) while authority moved: within the record's window,
+/// and once per step, it goes back to the queue instead of failing. Its checkpoint, dependencies and harness are
+/// kept; its lease and dispatch block are cleared; the attempt is recorded in `attempt_history` with the reason
+/// `requeued_after_flip`, [`REQUEUED_AFTER_FLIP`] is set, and `job.failover_queued` shows it on the timeline.
+///
+/// The requeued attempt does not count against `max_attempts`: it never ran to an outcome of its own, so
+/// `max_attempts` rises by one. Its number is not reused: the next claim takes the next number, as v1's would, since a
+/// v1 worker names the attempt's worktree branch by it and a reused number collides with the branch the carried
+/// attempt left. The history entry keeps the number it was carried with. A run whose work is blocked blocks the step
+/// and the run, as v1's `_retry` does. `None` for every other failure (another attempt, another reason, past the
+/// window), which is routed as v1 routes it.
 ///
 /// No flag guards it: only a flip writes the record, v1 never sees one, and without a flip nothing changes. The
 /// handback has no counterpart: after it v1 runs, and v1 fails such a step as it does after its own crash.
-pub fn requeue_after_flip(ctx: &Ctx<'_>, run: &mut Row, job: &mut Row) -> Option<Vec<NewEvent>> {
+pub fn requeue_after_flip(ctx: &mut Ctx<'_>, run: &mut Row, job: &mut Row) -> Option<Vec<NewEvent>> {
     let record = ctx.view.entity(FLIP_KIND, CARRIED_ID)?;
+    let attempt = int_or(&job.cur, "attempt", 0);
     let carried = record
-        .get("jobs")
-        .and_then(Value::as_array)
-        .is_some_and(|jobs| jobs.iter().any(|j| j.as_str() == Some(job.id())));
+        .get("attempts")
+        .and_then(|a| a.get(job.id()))
+        .and_then(Value::as_i64)
+        == Some(attempt);
     let until = record.get("until_us").and_then(Value::as_i64).unwrap_or(0);
     if !carried || job.truthy(REQUEUED_AFTER_FLIP) || ctx.now.0 > until {
         return None;
     }
     let failure = obj_at(&job.value(), &["result", "data", "failure"]);
-    let transport = text(g(&failure, "category")) == "network" && TRANSPORT.contains(&text(g(&failure, "reason")));
-    if !transport {
+    let reason = text(g(&failure, "reason")).to_string();
+    if text(g(&failure, "category")) != "network" || !TRANSPORT.contains(&reason.as_str()) {
         return None;
+    }
+    let mut out = Vec::new();
+    if let Some(blocked) = work_block_reason(ctx.view, ctx.config, &run.cur, ctx.now) {
+        job.set("status", json!("blocked"));
+        job.put(&mut out);
+        if job.str("stage") != "answer" {
+            finish(
+                ctx,
+                &mut out,
+                run,
+                RunStatus::Blocked,
+                &blocked,
+                Some(BlockCause::WorkBlocked),
+            );
+        }
+        return Some(out);
     }
     let prior = job.get("result").as_object().cloned().unwrap_or_default();
     let mut previous = Map::new();
@@ -98,8 +129,11 @@ pub fn requeue_after_flip(ctx: &Ctx<'_>, run: &mut Row, job: &mut Row) -> Option
     previous.insert("checkpoint".into(), checkpoint.unwrap_or(json!({})));
     previous.insert("result".into(), Value::Object(prior));
     let mut history = job.get("attempt_history").as_array().cloned().unwrap_or_default();
-    history.push(Value::Object(previous));
+    history.push(Value::Object(previous.clone()));
     job.set("attempt_history", Value::Array(history));
+    if let Some(max) = job.get("max_attempts").as_i64() {
+        job.set("max_attempts", json!(max + 1));
+    }
     job.pop("result_hash");
     job.set("status", json!("queued"));
     job.set("worker_id", Value::Null);
@@ -109,15 +143,21 @@ pub fn requeue_after_flip(ctx: &Ctx<'_>, run: &mut Row, job: &mut Row) -> Option
     }
     job.set("lease_until", Value::Null);
     job.set("routing", json!({}));
-    for key in ["started_at", "completed_at", "routing_pending"] {
+    for key in [
+        "started_at",
+        "completed_at",
+        "routing_pending",
+        "dispatch_blocked",
+        "dispatch_reason",
+        "dispatch_message",
+    ] {
         job.pop(key);
     }
     job.set(
         REQUEUED_AFTER_FLIP,
         json!({"epoch": record.get("epoch").cloned().unwrap_or(Value::Null), "at": v1_now(ctx.now),
-               "reason": text(g(&failure, "reason"))}),
+               "attempt": attempt, "reason": reason}),
     );
-    let mut out = Vec::new();
     job.put(&mut out);
     let stage = job.str("stage").to_string();
     if stage != "answer" {
@@ -128,13 +168,23 @@ pub fn requeue_after_flip(ctx: &Ctx<'_>, run: &mut Row, job: &mut Row) -> Option
         run.set("updated_at", json!(v1_now(ctx.now)));
         run.put(&mut out);
     }
+    event(
+        &mut out,
+        "job.failover_queued",
+        json!({"job_id": job.id(), "previous": previous, "next_harness": job.get("harness")}),
+        Some(run.id()),
+    );
     Some(out)
 }
 
 /// v1 `_failure` (`controller.py:2033-2123`). The view must already hold the step's failure.
 ///
-/// `RoleRouting`: a routed step's outcome is recorded last (`routing_policy::outcome_event`).
+/// `RoleRouting`: a routed step's outcome is recorded last (`routing_policy::outcome_event`), except for a carried
+/// step requeued after a flip ([`requeue_after_flip`]): the flip, not the route, failed that attempt.
 pub fn on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
+    if let Some(events) = requeue_after_flip(ctx, &mut Row::of_run(run), &mut Row::of_step(step)) {
+        return events;
+    }
     let mut events = try_on_failure(ctx, run, step).unwrap_or_default();
     crate::routing_policy::append_outcome(ctx, step, &mut events);
     events
@@ -416,117 +466,187 @@ mod tests {
     use crate::pipeline::testing::*;
     use crate::view::View;
 
-    /// A run whose test step the last flip carried across, the flip having taken authority `ago` before now.
-    fn carried_test(world: &mut World, ago_s: i64) -> (String, Step) {
+    /// A run at its test step, and a worker that may take it.
+    fn at_test(world: &mut World) -> (String, String) {
         let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
         world.plan(&run_id, one_task());
         let code = world.step_of(&run_id, "implement");
         world.finish(code.id(), json!({"ok": true, "summary": "Implemented"}));
+        let doc = json!({"id": "alpha", "machine": "host-a", "harnesses": ["codex", "claude"], "projects": ["demo"],
+            "capacity": 1, "registered_at": "2023-11-14T22:00:00+00:00"});
+        world.view.put(&crate::entities::worker::Worker::from_v1(&doc).unwrap());
+        world.view.seen.insert("alpha".to_string(), world.now);
         let test = world.step_of(&run_id, "test");
+        (run_id, test.id().to_string())
+    }
+
+    /// The worker claims through the claim command; answers the claimed job (its lease token included).
+    fn claim(world: &mut World) -> Value {
+        let cmd = crate::command::worker::Cmd::Claim {
+            worker_id: "alpha".into(),
+            interactive: false,
+            ticket: None,
+        };
+        let decision = world.decide(crate::engine::Command::Worker(cmd)).expect("claim");
+        match decision.reply {
+            crate::reply::Reply::Claim { job: Some(job) } => job,
+            other => panic!("no job claimed: {other:?}"),
+        }
+    }
+
+    /// The worker reports `result` for its claimed `job` through the completion command.
+    fn complete(world: &mut World, job: &Value, result: Value) -> Vec<NewEvent> {
+        let body = json!({"job_id": job["id"], "lease_token": job["lease_token"], "result": result});
+        let cmd = crate::command::worker::Cmd::Complete {
+            worker_id: "alpha".into(),
+            body: body.as_object().cloned().unwrap(),
+        };
+        world
+            .decide(crate::engine::Command::Worker(cmd))
+            .expect("complete")
+            .events
+    }
+
+    /// The flip's record: `step` carried at `attempt`, authority taken `ago_s` before now, the window `window_s` long.
+    fn carried(world: &mut World, step: &str, attempt: i64, ago_s: i64, window_s: i64) {
         let acquired = TsUs(world.now.0 - ago_s * 1_000_000);
-        let until = TsUs(acquired.0 + (90 + 45) * 1_000_000);
-        world.apply(&[carried_event(3, acquired, until, &[test.id().to_string()])]);
-        (run_id, test)
+        let until = TsUs(acquired.0 + window_s * 1_000_000);
+        world.apply(&[carried_event(3, acquired, until, &[(step.to_string(), attempt)])]);
     }
 
     fn transport_failure() -> Value {
         json!({"ok": false, "summary": "Controller transport is unavailable",
-               "data": {"failure": {"category": "network", "reason": "transport_unavailable"}}})
+               "data": {"failure": {"category": "network", "reason": "transport_unavailable"},
+                        "git": {"base_commit": A40, "head": A40}}})
     }
 
-    // A step the flip carried, whose worker could not reach a controller during the swap, goes back to the queue once:
-    // its attempt (the next claim gives the one v1's would), checkpoint, dependencies and harness kept, its lease
-    // cleared, the reason recorded. A second transport failure of the same step is routed as v1 routes it.
+    fn flip_requeues(world: &World, step: &str) -> usize {
+        let doc = world.view.step(step).unwrap().to_v1();
+        doc["attempt_history"]
+            .as_array()
+            .map(|h| h.iter().filter(|e| e["reason"] == json!(REQUEUED_AFTER_FLIP)).count())
+            .unwrap_or(0)
+    }
+
+    // A claimed attempt the flip carried, whose worker reports through the real completion that it could not reach a
+    // controller during the swap, goes back to the queue once: the lease cleared, the dispatch unblocked, the
+    // requeue on the timeline, and the attempt not used up (the next claim runs it again under the same number). A
+    // second transport failure of that step is routed as v1 routes it.
     #[test]
-    fn a_carried_step_that_lost_the_controller_during_the_flip_is_requeued_once() {
+    fn a_carried_attempt_that_lost_the_controller_during_the_flip_is_requeued_once() {
         let mut world = World::new();
-        let (run_id, test) = carried_test(&mut world, 10);
-        let events = world.finish(test.id(), transport_failure());
+        let (run_id, test) = at_test(&mut world);
+        let job = claim(&mut world);
+        assert_eq!(
+            (job["id"].as_str(), job["attempt"].clone()),
+            (Some(test.as_str()), json!(1))
+        );
         assert!(
-            !kinds(&events).contains(&"run.failed".to_string()),
+            job["lease_token"].as_str().is_some_and(|t| !t.is_empty()),
+            "the claim leased it"
+        );
+        carried(&mut world, &test, 1, 10, CARRIED_WINDOW_S);
+        let mut doc = world.view.step(&test).unwrap().to_v1();
+        doc["dispatch_blocked"] = json!(false);
+        world.view.put(&Step::from_v1(&doc).unwrap());
+        let events = complete(&mut world, &job, transport_failure());
+        assert!(
+            kinds(&events).contains(&"job.failover_queued".to_string()),
             "{:?}",
             kinds(&events)
         );
-        let requeued = world.view.step(test.id()).unwrap().to_v1();
+        let requeued = world.view.step(&test).unwrap().to_v1();
         assert_eq!(requeued["status"], json!("queued"));
+        assert_eq!(requeued["attempt"], json!(1));
         assert_eq!(
-            requeued["attempt"],
-            json!(1),
-            "the next claim makes it attempt 2, as v1's would"
+            requeued["max_attempts"].as_i64(),
+            job["max_attempts"].as_i64().map(|m| m + 1),
+            "the carried attempt does not count"
         );
         assert_eq!(
-            (requeued["worker_id"].clone(), requeued["lease_until"].clone()),
-            (Value::Null, Value::Null)
+            (
+                requeued["worker_id"].clone(),
+                requeued["lease_until"].clone(),
+                requeued["lease_token"].clone()
+            ),
+            (Value::Null, Value::Null, Value::Null)
         );
-        assert_eq!(requeued["depends_on"], test.to_v1()["depends_on"]);
-        assert_eq!(requeued[REQUEUED_AFTER_FLIP]["epoch"], json!(3));
+        assert!(requeued.get("dispatch_blocked").is_none());
+        assert_eq!(requeued[REQUEUED_AFTER_FLIP]["attempt"], json!(1));
         assert_eq!(requeued[REQUEUED_AFTER_FLIP]["reason"], json!("transport_unavailable"));
-        let history = requeued["attempt_history"].as_array().unwrap();
-        assert_eq!(history.last().unwrap()["reason"], json!(REQUEUED_AFTER_FLIP));
-        assert_eq!(history.last().unwrap()["checkpoint"]["head"], json!(A40));
-        assert_ne!(world.run(&run_id).status(), Some(RunStatus::Failed));
-        // Once only: the same step failing on transport again is routed as v1 routes it.
-        world.finish(test.id(), transport_failure());
-        let again = world.view.step(test.id()).unwrap().to_v1();
-        let history = again["attempt_history"].as_array().cloned().unwrap_or_default();
+        let last = requeued["attempt_history"].as_array().unwrap().last().unwrap().clone();
         assert_eq!(
-            history
-                .iter()
-                .filter(|h| h["reason"] == json!(REQUEUED_AFTER_FLIP))
-                .count(),
-            1
+            (last["reason"].clone(), last["attempt"].clone()),
+            (json!(REQUEUED_AFTER_FLIP), json!(1))
         );
+        assert_ne!(world.run(&run_id).status(), Some(RunStatus::Failed));
+        // The next claim runs it again under the next number, never reusing the carried one.
+        let again = claim(&mut world);
+        assert_eq!(
+            (again["id"].as_str(), again["attempt"].clone()),
+            (Some(test.as_str()), json!(2))
+        );
+        complete(&mut world, &again, transport_failure());
+        assert_eq!(flip_requeues(&world, &test), 1, "once only");
     }
 
-    /// What v1 alone makes of a failure of the test step: the step's and the run's status in the same world without a
-    /// flip.
+    /// What v1 alone makes of a failure of the claimed test step: the step's and the run's status without a flip.
     fn v1_outcome(failure: Value) -> (Value, Value) {
         let mut world = World::new();
-        let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
-        world.plan(&run_id, one_task());
-        let code = world.step_of(&run_id, "implement");
-        world.finish(code.id(), json!({"ok": true, "summary": "Implemented"}));
-        let test = world.step_of(&run_id, "test");
-        world.finish(test.id(), failure);
-        let step = world.view.step(test.id()).unwrap().to_v1();
+        let (run_id, test) = at_test(&mut world);
+        let job = claim(&mut world);
+        complete(&mut world, &job, failure);
+        let step = world.view.step(&test).unwrap().to_v1();
         (step["status"].clone(), world.run(&run_id).to_v1()["status"].clone())
     }
 
-    // Only a carried step, only a transport failure, and only inside the window: everything else is v1's routing.
+    // Only the carried attempt, only a transport failure, and only inside the window: a later attempt of a carried
+    // step, another reason, a failure past the window and a step the flip did not carry are all v1's routing.
     #[test]
-    fn only_a_carried_steps_transport_failure_inside_the_window_is_requeued() {
-        let outcome = |world: &World, run_id: &str, step: &str| {
-            let doc = world.view.step(step).unwrap().to_v1();
-            assert!(doc.get(REQUEUED_AFTER_FLIP).is_none(), "{doc}");
-            (doc["status"].clone(), world.run(run_id).to_v1()["status"].clone())
-        };
-        // Past the window (the acquire, v1's lease and the swap budget).
+    fn only_the_carried_attempts_transport_failure_inside_the_window_is_requeued() {
+        let cases: [(i64, i64, &str, Value); 4] = [
+            (2, 10, "a later attempt", transport_failure()),
+            (1, CARRIED_WINDOW_S + 60, "past the window", transport_failure()),
+            (
+                1,
+                10,
+                "another reason",
+                json!({"ok": false, "summary": "Pretend tests failed",
+                       "data": {"failure": {"category": "network", "reason": "provider_overloaded"}}}),
+            ),
+            (0, 10, "not carried", transport_failure()),
+        ];
+        for (attempt, ago, what, failure) in cases {
+            let mut world = World::new();
+            let (run_id, test) = at_test(&mut world);
+            let job = claim(&mut world);
+            let step = if what == "not carried" {
+                "job-other"
+            } else {
+                test.as_str()
+            };
+            carried(&mut world, step, attempt, ago, CARRIED_WINDOW_S);
+            complete(&mut world, &job, failure.clone());
+            let doc = world.view.step(&test).unwrap().to_v1();
+            assert!(doc.get(REQUEUED_AFTER_FLIP).is_none(), "{what}: {doc}");
+            let outcome = (doc["status"].clone(), world.run(&run_id).to_v1()["status"].clone());
+            assert_eq!(outcome, v1_outcome(failure), "{what}");
+        }
+    }
+
+    // A run whose work is blocked is not requeued into: the step and the run block, as v1's `_retry` does.
+    #[test]
+    fn a_carried_step_of_a_blocked_run_blocks_instead_of_requeueing() {
         let mut world = World::new();
-        let (run_id, test) = carried_test(&mut world, 200);
-        world.finish(test.id(), transport_failure());
-        assert_eq!(outcome(&world, &run_id, test.id()), v1_outcome(transport_failure()));
-        // Another reason.
-        let other = json!({"ok": false, "summary": "Pretend tests failed",
-                           "data": {"failure": {"category": "network", "reason": "provider_overloaded"}}});
-        let mut world = World::new();
-        let (run_id, test) = carried_test(&mut world, 10);
-        world.finish(test.id(), other.clone());
-        assert_eq!(outcome(&world, &run_id, test.id()), v1_outcome(other));
-        // A step the flip did not carry.
-        let mut world = World::new();
-        let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
-        world.plan(&run_id, one_task());
-        let code = world.step_of(&run_id, "implement");
-        world.finish(code.id(), json!({"ok": true, "summary": "Implemented"}));
-        let test = world.step_of(&run_id, "test");
-        world.apply(&[carried_event(
-            3,
-            world.now,
-            TsUs(world.now.0 + 1_000_000),
-            &["job-other".to_string()],
-        )]);
-        world.finish(test.id(), transport_failure());
-        assert_eq!(outcome(&world, &run_id, test.id()), v1_outcome(transport_failure()));
+        let (run_id, test) = at_test(&mut world);
+        let job = claim(&mut world);
+        carried(&mut world, &test, 1, 10, CARRIED_WINDOW_S);
+        let mut run = world.run(&run_id).to_v1();
+        run["task_deleted"] = json!(true);
+        world.view.put(&Run::from_v1(&run).unwrap());
+        complete(&mut world, &job, transport_failure());
+        assert_eq!(world.view.step(&test).unwrap().to_v1()["status"], json!("blocked"));
+        assert_eq!(world.run(&run_id).status(), Some(RunStatus::Blocked));
     }
 
     fn run_to_review(world: &mut World) -> (String, Step) {
