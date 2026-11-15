@@ -14,8 +14,13 @@
 //! When a card completes, the service hands it to the consolidator (P6-03, `crate::consolidator`), which runs in the
 //! background lane on its own connection and never holds up or fails the card.
 //!
+//! The service also writes the episodes (P6-01) and the repo atlas (P6-04) from the journal ([`write_episodes`]): an
+//! episode per closed step, run and card, with references and no text, scoped to its project; and the atlas from the
+//! repository structure a worker observed at a step's head (`data.atlas`), summarised structurally, so no provider
+//! reads a project's material for it and the project's privacy list is never crossed.
+//!
 //! With the flag off, or when `memory.db` does not open, the service does not run, [`attach_brief`] changes nothing,
-//! nothing is consolidated and every prompt is exactly what it was.
+//! nothing is consolidated, no episode or atlas entry is written and every prompt is exactly what it was.
 
 use std::sync::{Arc, Mutex};
 
@@ -270,6 +275,124 @@ fn consolidation(
     Some(tx)
 }
 
+/// The most events one episode batch holds, and how long the writer waits for more before it writes one.
+const EPISODE_BATCH: usize = 256;
+/// See [`EPISODE_BATCH`].
+const EPISODE_LINGER: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The project of what a journal event closes, from the live state: the run's for a step or a run, the card's for a
+/// card. `None` when that run or card is unknown.
+pub fn project_of(view: &dyn View, what: &kordlet_memory::episodes::Closes) -> Option<String> {
+    use kordlet_memory::episodes::Closes;
+    let doc = match what {
+        Closes::Step { run_id, .. } | Closes::Run { run_id } => {
+            view.entity(kordlet_domain::entities::run::KIND, run_id)
+        }
+        Closes::Card { card_id, .. } => view.entity(kordlet_domain::entities::card::KIND, card_id),
+    }?;
+    doc.get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+}
+
+/// Writes one batch: the episodes it closes and the writer's watermark (`kordlet_memory::episodes::ingest`), then the
+/// atlas observations of the steps it saw succeed (`kordlet_memory::atlas::observe`, structural summaries only: no
+/// provider reads the project's material here). Answers the episodes written. Blocking.
+pub fn write_batch(memory: &Memory, view: &dyn View, batch: &[kordlet_types::Envelope]) -> usize {
+    let written = match kordlet_memory::episodes::ingest(memory.conn(), batch, &|what| project_of(view, what)) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(target: "kordlet::memory", error = %e, "episodes could not be written; the batch is read again");
+            return 0;
+        }
+    };
+    for e in batch.iter().filter(|e| e.kind == "job.succeeded") {
+        let Some(step_id) = e
+            .payload
+            .get("data")
+            .and_then(|d| d.get("job_id"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Some(step) = view.entity(kordlet_domain::entities::step::KIND, step_id) else {
+            continue;
+        };
+        let project = text(step.as_object().unwrap_or(&Map::new()), "project").to_string();
+        let seen = step
+            .get("result")
+            .and_then(|r| r.get("data"))
+            .and_then(|d| d.get("atlas"))
+            .and_then(kordlet_memory::atlas::observation);
+        if let (false, Some(seen)) = (project.is_empty(), seen)
+            && let Err(e) = kordlet_memory::atlas::observe(memory.conn(), &project, &seen, None, e.ts.0)
+        {
+            tracing::warn!(target: "kordlet::memory", error = %e, "an atlas observation could not be written");
+        }
+    }
+    written
+}
+
+/// The episode writer (P6-01) and the atlas's (P6-04): follows the journal from the watermark kept in `memory.db`, so a
+/// restart resumes where it stopped and nothing written meanwhile is missed, and writes in batches on its own
+/// connection. A lagging subscription is opened again from the watermark, never skipped ahead.
+async fn write_episodes(handle: crate::Handle, path: std::path::PathBuf) {
+    let opened = tokio::task::spawn_blocking(move || kordlet_memory::schema::open(&path)).await;
+    let conn = match opened {
+        Ok(Ok(conn)) => Arc::new(Mutex::new(Memory::new(conn))),
+        Ok(Err(e)) => {
+            tracing::warn!(target: "kordlet::memory", error = %e, "episodes are off: memory.db does not open");
+            return;
+        }
+        Err(_) => return,
+    };
+    let flush = |batch: Vec<kordlet_types::Envelope>| {
+        let (conn, live) = (conn.clone(), handle.live());
+        async move {
+            if batch.is_empty() {
+                return;
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                let conn = conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                write_batch(&conn, &*live, &batch)
+            })
+            .await;
+        }
+    };
+    loop {
+        let from = {
+            let conn = conn.clone();
+            tokio::task::spawn_blocking(move || {
+                let conn = conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                kordlet_memory::episodes::watermark(conn.conn())
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(0)
+        };
+        let mut stream = handle.subscribe(from);
+        let mut batch: Vec<kordlet_types::Envelope> = Vec::new();
+        loop {
+            match tokio::time::timeout(EPISODE_LINGER, stream.next()).await {
+                Ok(Some(StreamItem::Event(e))) => {
+                    batch.push((*e).clone());
+                    if batch.len() >= EPISODE_BATCH {
+                        flush(std::mem::take(&mut batch)).await;
+                    }
+                }
+                Err(_) => flush(std::mem::take(&mut batch)).await,
+                Ok(_) => {
+                    flush(std::mem::take(&mut batch)).await;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
 /// Registration point: starts this module's service, or returns `None` when it has nothing to run.
 pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
     if !deps.config.flags.on(Flag::MemoryBriefs) {
@@ -291,6 +414,7 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
     let handle = deps.handle.clone();
     let state = briefs.clone();
     let cards = consolidation(deps, &path);
+    tokio::spawn(write_episodes(deps.handle.clone(), path.clone()));
     let task = tokio::spawn(async move {
         let mut after = handle.live().last_seq();
         loop {
@@ -521,5 +645,88 @@ mod tests {
         let carded = principal_of(j.as_object().unwrap(), Some("card-9")).unwrap();
         assert!(matches!(carded, Principal::Session { task, .. } if task == "card-9"));
         assert!(query_of(j.as_object().unwrap()).starts_with("plan\nCSV export\nMake"));
+    }
+
+    fn envelope(seq: i64, kind: &str, run_id: Option<&str>, data: Value) -> kordlet_types::Envelope {
+        kordlet_types::Envelope {
+            seq,
+            v1_cursor: Some(seq),
+            id: format!("e{seq}"),
+            ts: TsUs(seq * 1_000_000),
+            stream: "run:run-1".into(),
+            stream_rev: seq,
+            kind: kind.into(),
+            ver: 1,
+            actor: "system".into(),
+            cause: None,
+            corr: None,
+            epoch: 1,
+            payload: json!({"run_id": run_id, "data": data}),
+            payload_sha256: [0; 32],
+            prev_hash: [0; 32],
+            hash: [0; 32],
+        }
+    }
+
+    #[test]
+    fn the_journals_closed_phases_become_scoped_episodes_and_a_workers_observation_populates_the_atlas_once() {
+        use kordlet_domain::entities::{card, run, step};
+        let dir = tempfile::tempdir().unwrap();
+        let memory = Memory::new(kordlet_memory::schema::open(&dir.path().join("memory.db")).unwrap());
+        let mut view = kordlet_domain::view::MemView::new();
+        view.put(&run::Run::from_v1(&json!({"id": "run-1", "project": "demo", "status": "completed"})).unwrap());
+        view.put(&card::Card::from_v1(&json!({"id": "card-1", "project": "demo", "lane": "done"})).unwrap());
+        let (root, src) = ("a".repeat(40), "b".repeat(40));
+        view.put(
+            &step::Step::from_v1(
+                &json!({"id": "s1", "run_id": "run-1", "project": "demo", "stage": "test",
+                "status": "succeeded", "result": {"ok": true, "summary": "private test output",
+                    "data": {"atlas": {"head": "1".repeat(40), "subtrees": [
+                        {"path": ".", "tree": root, "entries": ["src/", "README.md"]},
+                        {"path": "src", "tree": src, "entries": ["lib.rs"]}]}}}}),
+            )
+            .unwrap(),
+        );
+        let batch = vec![
+            envelope(
+                10,
+                "job.succeeded",
+                Some("run-1"),
+                json!({"job_id": "s1", "stage": "test", "summary": "private"}),
+            ),
+            envelope(
+                11,
+                "run.completed",
+                Some("run-1"),
+                json!({"summary": "private run summary"}),
+            ),
+            envelope(12, "card.completed", Some("run-1"), json!({"card_id": "card-1"})),
+            envelope(13, "run.failed", Some("run-unknown"), json!({})),
+        ];
+        assert_eq!(write_batch(&memory, &view, &batch), 3);
+        assert_eq!(
+            write_batch(&memory, &view, &batch),
+            0,
+            "a batch read again writes nothing twice"
+        );
+        let conn = memory.conn();
+        let (n, texts): (i64, String) = conn
+            .query_row(
+                "SELECT count(*), group_concat(summary || refs) FROM episodes WHERE project = 'demo'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(n, 3);
+        assert!(!texts.contains("private"), "{texts}");
+        assert_eq!(kordlet_memory::episodes::watermark(conn).unwrap(), 13);
+        assert_eq!(
+            kordlet_memory::atlas::lookup(conn, "demo", "src", &src).as_deref(),
+            Some("src: files lib.rs")
+        );
+        assert_eq!(
+            kordlet_memory::atlas::lookup(conn, "demo", ".", &root).as_deref(),
+            Some(".: directories src/; files README.md")
+        );
     }
 }

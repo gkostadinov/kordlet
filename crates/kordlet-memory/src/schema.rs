@@ -1,7 +1,9 @@
 //! The schema of `memory.db` (`ARCHITECTURE.md` 6, P6-01).
 //!
 //! Tables: `episodes`, `facts`, `fact_evidence`, `procedures`, `procedure_evidence`, `entities`, `retrievals`,
-//! `atlas`, `notes` (what a session asked memory to remember: input to consolidation, never a fact), and `memory_fts` (FTS5 over fact statements). Every timestamp is integer microseconds (`*_us`). Facts
+//! `atlas`, `notes` (what a session asked memory to remember: input to consolidation, never a fact), `memory_fts`
+//! (FTS5 over fact statements) and `memory_cursors` (how far a reader of the journal has written, by name: the episode
+//! writer's watermark). Every timestamp is integer microseconds (`*_us`). Facts
 //! are bi-temporal: `system_from_us`/`system_to_us` say when Kordlet believed them, `world_from_us`/`world_to_us`
 //! when they held. The database is opened through `kordlet_journal::db` (the one helper that opens a database and
 //! sets its pragmas) on local private storage.
@@ -45,6 +47,7 @@ CREATE TABLE IF NOT EXISTS notes(
   at_us INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS notes_scope ON notes(scope, at_us);
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(fact_id UNINDEXED, statement);
+CREATE TABLE IF NOT EXISTS memory_cursors(name TEXT PRIMARY KEY, seq INTEGER NOT NULL);
 ";
 
 /// Opens (and creates) `memory.db` at `path` with the journal's pragmas.

@@ -299,7 +299,50 @@ impl Git {
             .try_git(root, &["merge-base", "--is-ancestor", ancestor, descendant])?
             .ok())
     }
+
+    /// The repository structure at `commit`, for the repo atlas (P6-04): the root and each top-level directory with
+    /// its Git tree hash and the names directly in it (a directory's name ends with `/`), as a step result's
+    /// `data.atlas`: `{"head", "subtrees": [{"path", "tree", "entries"}]}`. Read from Git alone (`rev-parse`,
+    /// `ls-tree`), never from an agent; at most [`ATLAS_SUBTREES`] subtrees of [`ATLAS_ENTRIES`] names each.
+    pub fn atlas(&self, root: &Path, commit: &str) -> Result<serde_json::Value, FailureCode> {
+        let commit = revision(commit)?;
+        let head = self.git(root, &["rev-parse", "--verify", &format!("{commit}^{{commit}}")])?;
+        let tree = self.git(root, &["rev-parse", "--verify", &format!("{commit}^{{tree}}")])?;
+        let listing = |treeish: &str| -> Result<Vec<(bool, String, String)>, FailureCode> {
+            let out = self.git(root, &["ls-tree", "-z", treeish])?;
+            Ok(out
+                .stdout
+                .split('\0')
+                .filter_map(|line| {
+                    let (meta, name) = line.split_once('\t')?;
+                    let mut parts = meta.split_whitespace();
+                    let (_, kind, sha) = (parts.next()?, parts.next()?, parts.next()?);
+                    Some((kind == "tree", sha.to_string(), name.to_string()))
+                })
+                .collect())
+        };
+        let names = |entries: &[(bool, String, String)]| -> Vec<String> {
+            entries
+                .iter()
+                .take(ATLAS_ENTRIES)
+                .map(|(dir, _, name)| if *dir { format!("{name}/") } else { name.clone() })
+                .collect()
+        };
+        let top = listing(tree.text())?;
+        let mut subtrees = vec![serde_json::json!({"path": ".", "tree": tree.text(), "entries": names(&top)})];
+        for (_, sha, name) in top.iter().filter(|(dir, ..)| *dir).take(ATLAS_SUBTREES - 1) {
+            let inner = listing(sha)?;
+            subtrees.push(serde_json::json!({"path": name, "tree": sha, "entries": names(&inner)}));
+        }
+        Ok(serde_json::json!({"head": head.text(), "subtrees": subtrees}))
+    }
 }
+
+/// The most subtrees, and names per subtree, [`Git::atlas`] reports (the controller's bounds,
+/// `kordlet_memory::atlas::MAX_SUBTREES` and `MAX_ENTRIES`).
+pub const ATLAS_SUBTREES: usize = 200;
+/// See [`ATLAS_SUBTREES`].
+pub const ATLAS_ENTRIES: usize = 50;
 
 // ------------------------------------------------------------------------------------------------------ job and project
 
@@ -1332,5 +1375,28 @@ mod tests {
         assert!(rig.ws.prepare(&plain, &project(&rig), &rig.art).is_err());
         assert!(rig.ws.prepare(&job("s6", "plan", 1), &enrolled, &rig.art).is_err());
         drop(planner);
+    }
+
+    #[test]
+    fn the_atlas_observation_lists_the_root_and_each_top_level_directory_with_its_tree_hash() {
+        let rig = rig(false);
+        let root = rig.repo.path();
+        let git = rig.ws.git();
+        std::fs::create_dir_all(root.join("src/export")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(root.join("src/export/csv.rs"), "\n").unwrap();
+        git.git(root, &["add", "-A"]).unwrap();
+        git.git(root, &["commit", "-q", "-m", "src"]).unwrap();
+        let head = git.git(root, &["rev-parse", "HEAD"]).unwrap().text().to_string();
+        let seen = git.atlas(root, &head).unwrap();
+        assert_eq!(seen["head"], head);
+        let subtrees = seen["subtrees"].as_array().unwrap();
+        assert_eq!(subtrees[0]["path"], ".");
+        assert_eq!(subtrees[0]["entries"], serde_json::json!(["README.md", "src/"]));
+        assert_eq!(subtrees[1]["path"], "src");
+        assert_eq!(subtrees[1]["entries"], serde_json::json!(["export/", "lib.rs"]));
+        let src_tree = git.git(root, &["rev-parse", "HEAD:src"]).unwrap().text().to_string();
+        assert_eq!(subtrees[1]["tree"], src_tree);
+        assert!(git.atlas(root, "HEAD").is_err(), "a revision, never a name");
     }
 }
