@@ -721,6 +721,8 @@ pub struct Drill {
     workers: DrillWorkers,
     /// The Rust process workers, when [`DrillWorkers::Rust`].
     rust_workers: BTreeMap<String, Child>,
+    /// The scenario's fake CLI directory (`<workdir>/bin`).
+    bin_dir: PathBuf,
 }
 
 /// Which worker a drill's process workers run.
@@ -799,6 +801,7 @@ impl Drill {
             rust: RustControllerSut::new(repo_root),
             workers: DrillWorkers::Python,
             rust_workers: BTreeMap::new(),
+            bin_dir: PathBuf::new(),
         }
     }
 
@@ -1230,6 +1233,7 @@ impl Sut for Drill {
                 "a drill runs the flip's hooks through /bin/sh".into(),
             ));
         }
+        self.bin_dir = fx.runtime.workdir.join("bin");
         let python_fx = fixture_for(fx, "python");
         let rust_fx = fixture_for(fx, "rust");
         let rust_workers = self.workers == DrillWorkers::Rust;
@@ -1326,6 +1330,16 @@ impl Sut for Drill {
             DrillKind::Flip => self.flip(index),
             DrillKind::Handback => self.handback(index),
         });
+        if moved.is_ok() && self.moved_at.is_some() {
+            // The controller that now holds authority starts with an empty branch-list cache, so it may read the
+            // cached GitHub observations once more.
+            let rearmed = crate::fake_cli::claude::rearm_cached_observations(&self.bin_dir);
+            if rearmed > 0 {
+                self.notes.push(format!(
+                    "{rearmed} cached GitHub reads were given back to the new controller"
+                ));
+            }
+        }
         moved.map_err(|e| {
             SutError::Protocol(format!(
                 "the {} drill {}: {e}",

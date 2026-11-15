@@ -133,6 +133,69 @@ pub fn violations(turn: &ProviderScript, argv: &[String], stdin: &str) -> Vec<St
     out
 }
 
+/// Whether a turn answers one of the GitHub reads a controller caches in its own memory: a read-only `gh` stage (it
+/// forbids `--method`, so it can only answer a `gh api` GET) for a repository's branch list
+/// (`repos/<owner>/<repo>/branches?per_page=…`) or the repository itself (`repos/<owner>/<repo>`, its default branch).
+/// v1 keeps both for 30 s in `BoardManager.branches` (`swarmhub/board.py`), and so does the Rust controller
+/// (`GitHubService::branches`). Every other read (a branch's head, a compare, the pull requests) is made afresh each
+/// time, so its turns stay in their scripted order.
+pub fn cached_observation(turn: &ProviderScript) -> bool {
+    let repo_or_list = |a: &String| {
+        a.contains("/branches?per_page=")
+            || (a.starts_with("repos/") && a.matches('/').count() == 2 && !a.contains('?'))
+    };
+    turn.stage.as_deref() == Some("gh")
+        && turn.forbid_argv.iter().any(|a| a == "--method")
+        && turn.when_argv.iter().any(repo_or_list)
+}
+
+/// Gives the fake CLIs in `dir` one more use of every cached GitHub observation ([`cached_observation`]) already
+/// used, as a copy appended after every scripted turn. A scenario scripts those reads `times = 1` for one controller,
+/// whose cache answers the repeats; when authority moves to another controller process, that one starts with an empty
+/// cache and reads each once more. The copy comes last, so a turn scripted for a later read still answers first: the
+/// replay matches arguments by substring, and `repos/<owner>/<repo>` also matches a branch head read. Every other
+/// turn is left as it was. Answers how many copies were appended.
+pub fn rearm_cached_observations(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut rearmed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_suffix(".script.json") else {
+            continue;
+        };
+        let Some(mut script) = std::fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|t| serde_json::from_str::<Script>(&t).ok())
+        else {
+            continue;
+        };
+        let state = dir.join(format!("{stem}.state.json"));
+        let used: BTreeMap<String, u32> = std::fs::read_to_string(&state)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let copies: Vec<ProviderScript> = script
+            .turns
+            .iter()
+            .enumerate()
+            .filter(|(i, turn)| cached_observation(turn) && used.get(&i.to_string()).is_some_and(|n| *n > 0))
+            .map(|(_, turn)| ProviderScript {
+                times: 1,
+                ..turn.clone()
+            })
+            .collect();
+        if copies.is_empty() {
+            continue;
+        }
+        rearmed += copies.len();
+        script.turns.extend(copies);
+        let _ = std::fs::write(entry.path(), serde_json::to_vec(&script).unwrap_or_default());
+    }
+    rearmed
+}
+
 /// Picks the first turn that matches and still has uses left, and records the use.
 pub fn pick(script: &Script, state: &Path, argv: &[String], stdin: &str) -> Option<usize> {
     let mut used: BTreeMap<String, u32> = std::fs::read_to_string(state)
@@ -290,6 +353,70 @@ mod tests {
             times: 1,
             delay_ms: 0,
         }
+    }
+
+    // At an authority move only the reads a controller caches in memory (the branch list and the repository's
+    // default branch) get their uses back. A branch head read stays in its scripted order (its second turn is the
+    // branch after it moved), and a write through `gh` or an agent turn never runs twice.
+    #[test]
+    fn a_move_gives_back_only_the_cached_github_reads() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let gh = |when: &str, read_only: bool| ProviderScript {
+            cli: "codex".into(),
+            stage: Some("gh".into()),
+            when_argv: vec![when.into()],
+            when_stdin: vec![],
+            forbid_argv: if read_only {
+                vec!["--method".into(), "--input".into()]
+            } else {
+                vec![]
+            },
+            ..turn("")
+        };
+        let (list, repo, head, write) = (
+            "repos/owner/repo/branches?per_page=100&page=1",
+            "repos/owner/repo",
+            "repos/owner/repo/branches/release",
+            "repos/owner/repo/pulls",
+        );
+        let script = Script {
+            cli: "codex".into(),
+            turns: vec![
+                gh(list, true),
+                gh(repo, true),
+                gh(head, true),
+                gh(head, true),
+                gh(write, false),
+                turn("Implement"),
+            ],
+        };
+        std::fs::write(
+            dir.path().join("codex.script.json"),
+            serde_json::to_vec(&script).unwrap(),
+        )
+        .unwrap();
+        let state = dir.path().join("codex.state.json");
+        std::fs::write(&state, r#"{"0":1,"1":1,"2":1,"4":1,"5":1}"#).unwrap();
+        assert_eq!(
+            pick(&script, &state, &[list.to_string()], ""),
+            None,
+            "used up before the move"
+        );
+        assert_eq!(rearm_cached_observations(dir.path()), 2);
+        // The fake reads its script on every run, so the copies are what the next runs see.
+        let script: Script =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("codex.script.json")).unwrap()).unwrap();
+        let read = |argv: &str| pick(&script, &state, &[argv.to_string()], "");
+        assert_eq!(
+            read(head),
+            Some(3),
+            "a head read takes its next scripted state, never a copy whose arguments it contains"
+        );
+        assert_eq!(read(list), Some(6), "the new controller reads the list once");
+        assert_eq!(read(repo), Some(7));
+        assert_eq!(read(list), None, "and only once");
+        assert_eq!(read(write), None, "a write is never given back");
+        assert_eq!(pick(&script, &state, &[], "Implement"), None, "nor is an agent turn");
     }
 
     #[test]
