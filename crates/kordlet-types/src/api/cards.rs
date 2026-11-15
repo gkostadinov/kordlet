@@ -15,8 +15,13 @@ pub struct CardView {
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
-    /// `backlog`, `plan`, `implement`, `test`, `review` or `done`.
+    /// `backlog`, `plan`, `implement`, `test`, `review` or `done`; `held` for a card held as a likely duplicate
+    /// (`PlanDedupe`), which the owner starts anyway by moving it to `plan`.
     pub lane: String,
+    /// `PlanDedupe`: the duplicate check's explain record (`kind: "plan.dedupe"`, `checked_head`, `searched`,
+    /// `overlaps`, `verdict`, `owner_actions`), when the card was checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe: Option<serde_json::Value>,
     /// The run that carries the card now, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,

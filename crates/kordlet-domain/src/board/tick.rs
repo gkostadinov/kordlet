@@ -167,7 +167,12 @@ pub(crate) fn tick_with(seams: &dyn Seams, ctx: &mut Ctx<'_>) -> Decision {
             .volatile(card_entity::KIND, &id, AUTO_CHECKED)
             .and_then(|v| v.as_i64())
             .is_some_and(|stamp| now.0 - stamp < THROTTLE_US);
-        if truthy_at(&card, "managed_externally") || !truthy_at(&card, "autopilot") || throttled {
+        // A card held as a likely duplicate (`PlanDedupe`) waits for the owner whatever its autopilot says.
+        if truthy_at(&card, "managed_externally")
+            || !truthy_at(&card, "autopilot")
+            || throttled
+            || text(&card, "lane") == Some(crate::dedupe::HELD_LANE)
+        {
             continue;
         }
         let Ok(public) = public_pure_on(work.ctx.view, work.ctx.config, now, card.clone()) else {
@@ -527,5 +532,41 @@ mod tests {
         assert!(run_of(&w, &fine).is_some());
         assert_eq!(w.view.card(&broken).unwrap().to_v1()["run_id"], serde_json::Value::Null);
         let _ = now_text(w.now);
+    }
+
+    #[test]
+    fn a_held_card_is_never_started_by_the_tick_and_autopilot_cannot_be_switched_on_until_the_owner_starts_it() {
+        let mut w = World::new();
+        let id = todo(&mut w, json!({"description": "Add CSV export"}));
+        // Held as a likely duplicate (`PlanDedupe`), here even with autopilot left on: defence in depth.
+        w.patch(
+            card_entity::KIND,
+            &id,
+            json!({"lane": crate::dedupe::HELD_LANE, "autopilot": true,
+                "dedupe": {"kind": "plan.dedupe", "verdict": "hold", "autopilot_requested": true}}),
+        );
+        w.tick();
+        assert!(run_of(&w, &id).is_none(), "the tick skips the held lane");
+        w.patch(card_entity::KIND, &id, json!({"autopilot": false}));
+        let refused = w.update(&id, json!({"autopilot": true}));
+        assert!(
+            matches!(&refused, Err(Rejection::BadRequest(t)) if t == crate::dedupe::HELD_AUTOPILOT),
+            "{refused:?}"
+        );
+        assert!(
+            w.update(&id, json!({"autopilot": false})).is_ok(),
+            "switching it off is fine"
+        );
+        w.advance(31);
+        w.tick();
+        assert!(run_of(&w, &id).is_none());
+        // The owner starts it anyway: it leaves the hold with its autopilot back, and runs.
+        w.mv(&id, "plan").unwrap();
+        let card = w.card(&id);
+        assert_eq!(
+            (card["lane"].clone(), card["autopilot"].clone()),
+            (json!("plan"), json!(true))
+        );
+        assert!(run_of(&w, &id).is_some());
     }
 }

@@ -855,7 +855,15 @@ pub fn commit_brainstorm(
             "approved_plan_task": Value::Object(task.clone()), "depends_on_cards": depends_on,
         }));
         if let Some((head, searched)) = &dedupe {
-            crate::dedupe::hold_if_duplicate(work.ctx.view, &mut card, head, searched.clone(), work.ctx.now);
+            // Against the cards already made in this commit too: two tasks of one plan can repeat each other.
+            let seen = work.view();
+            crate::dedupe::hold_if_duplicate(
+                &seen,
+                &mut card,
+                head.as_deref().map_err(|r| *r),
+                searched.clone(),
+                work.ctx.now,
+            );
         }
         work.put_card(card.clone());
         cards.push(Value::Object(card));
@@ -871,11 +879,20 @@ pub fn commit_brainstorm(
 
 /// `PlanDedupe`: the head a brainstorm's plan was made at (its run's base commit, which the read-only rounds never
 /// move) and what the main brain said it searched (its last reply, clipped).
-fn brainstorm_search(view: &dyn View, draft: &Map<String, Value>) -> (String, Vec<String>) {
-    let head = text(draft, "brain_run_id")
+/// When the brainstorm's run is gone, or never recorded its base, the head is unknown and the reason says why.
+fn brainstorm_search(view: &dyn View, draft: &Map<String, Value>) -> (Result<String, &'static str>, Vec<String>) {
+    let head = match text(draft, "brain_run_id")
+        .filter(|id| !id.is_empty())
         .and_then(|id| view.run(id))
-        .and_then(|run| run.base_commit.get().cloned())
-        .unwrap_or_default();
+    {
+        None => Err("the brainstorm's run is missing, so the head its plan was made at is unknown"),
+        Some(run) => run
+            .base_commit
+            .get()
+            .filter(|b| !b.is_empty())
+            .cloned()
+            .ok_or("the brainstorm's run recorded no base commit"),
+    };
     let said = draft
         .get("messages")
         .and_then(Value::as_array)
@@ -928,6 +945,11 @@ pub fn update(ctx: &mut Ctx<'_>, card_id: &str, body: &Map<String, Value>) -> Re
     let policy = project_policy(ctx.view, ctx.config, &project)?;
     if policy.get("history_only").is_some_and(truthy) && body.get("autopilot").is_some_and(truthy) {
         return bad("Connect source and verification checks before enabling automatic work");
+    }
+    // `PlanDedupe`: a card held as a likely duplicate leaves the hold only by the owner's move to Plan (start anyway),
+    // which also gives it back its autopilot; switching autopilot on would let the board tick start it instead.
+    if text(&card, "lane") == Some(crate::dedupe::HELD_LANE) && body.get("autopilot").is_some_and(truthy) {
+        return bad(crate::dedupe::HELD_AUTOPILOT);
     }
     let run_id = text(&card, "run_id").filter(|id| !id.is_empty()).map(str::to_string);
     let jobs = run_id
@@ -1597,8 +1619,14 @@ pub fn board_listing(
         .map(draft_summary)
         .collect();
     let shown: Vec<Value> = current.into_iter().chain(page).map(Value::Object).collect();
+    // `PlanDedupe`: a board that holds a card held as a likely duplicate shows the held lane too, so the owner sees it.
+    // A board without one (every board with the flag off) is v1's.
+    let held = shown
+        .iter()
+        .any(|c| c.get("lane").and_then(Value::as_str) == Some(crate::dedupe::HELD_LANE));
+    let lanes: &[&str] = if held { &crate::dedupe::BOARD_LANES } else { &LANES };
     Ok(
-        json!({"cards": shown, "brainstorms": drafts, "lanes": LANES, "total": total,
+        json!({"cards": shown, "brainstorms": drafts, "lanes": lanes, "total": total,
         "history_total": history_total, "next_cursor": next_cursor}),
     )
 }
@@ -3070,6 +3098,63 @@ mod tests {
         let stored = obj(w.view.entity(card_entity::KIND, &id).unwrap());
         assert_eq!(stored["autopilot"], true);
         assert!(stored[crate::dedupe::RECORD]["started_anyway_at"].is_string());
+    }
+
+    #[test]
+    fn plan_dedupe_checks_a_commits_cards_against_each_other_redacts_its_record_and_shows_the_held_lane() {
+        let mut w = World::new();
+        w.flags.set(kordlet_types::Flag::PlanDedupe, true);
+        w.set_policy("default_branch", json!("main"));
+        assert_eq!(
+            listing(&w, &BoardQuery::default()).unwrap()["lanes"],
+            json!(LANES),
+            "no held card, v1's lanes"
+        );
+        let twice = obj(json!({"summary": "S", "tasks": [
+            {"id": "a", "title": "Add CSV export to reports", "prompt": "Do it", "depends_on": [], "acceptance_criteria": []},
+            {"id": "b", "title": "Add CSV export to the reports", "prompt": "Do it again", "depends_on": [], "acceptance_criteria": []}]}));
+        // A provider-key-shaped canary, assembled here so the repository holds no such literal.
+        let canary = format!("{}-{}-{}", "sk", "ant-api03", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let said = json!([{"role": "assistant", "text": format!("Searched with token={canary} and git log")}]);
+        // No brainstorm run is recorded for this draft: the head is unknown, and the record says why.
+        let draft = draft(json!({"autopilot": true, "messages": said}));
+        let decision = w
+            .run(|_, ctx| commit_brainstorm(ctx, &draft, &twice, &crate::command::run::ActionContext::owner()))
+            .unwrap();
+        let Reply::V1(value) = decision.reply else {
+            panic!("a reply")
+        };
+        let cards: Vec<Doc> = value["cards"].as_array().unwrap().iter().cloned().map(doc_of).collect();
+        assert_eq!(cards[0]["lane"], "backlog", "the first has nothing to repeat");
+        assert_eq!(
+            cards[1]["lane"],
+            crate::dedupe::HELD_LANE,
+            "the second repeats the first of the same commit"
+        );
+        assert_eq!(
+            cards[1][crate::dedupe::RECORD]["overlaps"][0]["card_id"],
+            cards[0]["id"]
+        );
+        let record = &cards[0][crate::dedupe::RECORD];
+        assert!(record["checked_head"].is_null());
+        assert!(
+            record["checked_head_reason"]
+                .as_str()
+                .unwrap()
+                .contains("run is missing")
+        );
+        let searched = record["searched"].as_array().unwrap();
+        assert!(searched.len() <= crate::dedupe::SEARCHED_ITEMS);
+        assert!(
+            searched
+                .iter()
+                .all(|s| s.as_str().unwrap().chars().count() <= crate::dedupe::SEARCHED_CHARS)
+        );
+        let said = searched[0].as_str().unwrap();
+        assert!(!said.contains(&canary) && said.contains("[redacted]"), "{said}");
+        // The board shows the held lane while it holds a card.
+        let board = listing(&w, &BoardQuery::default()).unwrap();
+        assert_eq!(board["lanes"], json!(crate::dedupe::BOARD_LANES));
     }
 
     #[test]

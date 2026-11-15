@@ -56,6 +56,9 @@
           "created_at": {
             "type": "string"
           },
+          "dedupe": {
+            "description": "`PlanDedupe`: the duplicate check's explain record (`kind: \"plan.dedupe\"`, `checked_head`, `searched`,\n`overlaps`, `verdict`, `owner_actions`), when the card was checked."
+          },
           "depends_on": {
             "items": {
               "type": "string"
@@ -69,7 +72,7 @@
             "type": "string"
           },
           "lane": {
-            "description": "`backlog`, `plan`, `implement`, `test`, `review` or `done`.",
+            "description": "`backlog`, `plan`, `implement`, `test`, `review` or `done`; `held` for a card held as a likely duplicate\n(`PlanDedupe`), which the owner starts anyway by moving it to `plan`.",
             "type": "string"
           },
           "project": {

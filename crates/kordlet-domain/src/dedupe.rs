@@ -125,18 +125,47 @@ pub fn decide(proposal: &Proposal, overlaps: &[Overlap]) -> (Verdict, Value) {
     } else {
         Verdict::Start
     };
-    let explain = json!({"kind": "plan.dedupe", "checked_head": proposal.checked_head, "searched": proposal.searched,
+    // The free text (what was searched, as the proposer said it) is redacted as v1 redacts agent text and bounded.
+    let searched: Vec<String> = proposal
+        .searched
+        .iter()
+        .take(SEARCHED_ITEMS)
+        .map(|s| crate::plan::py::clip(&crate::pipeline::redact_text(s), SEARCHED_CHARS).to_string())
+        .collect();
+    let head = if proposal.checked_head.is_empty() {
+        Value::Null
+    } else {
+        json!(proposal.checked_head)
+    };
+    let mut explain = json!({"kind": "plan.dedupe", "checked_head": head, "searched": searched,
         "overlaps": overlaps.iter().map(|o| json!({"card_id": o.card_id, "title_similarity": o.title_similarity,
             "shared_files": o.shared_files})).collect::<Vec<_>>(),
         "verdict": if verdict == Verdict::Hold { "hold" } else { "start" },
         "owner_actions": if verdict == Verdict::Hold { json!(["start_anyway", "discard"]) } else { json!([]) }});
+    if proposal.checked_head.is_empty() {
+        explain["checked_head_reason"] = json!(NO_HEAD);
+    }
     (verdict, explain)
 }
+
+/// The most `searched` entries an explain record keeps, and the characters of each.
+pub const SEARCHED_ITEMS: usize = 8;
+/// See [`SEARCHED_ITEMS`].
+pub const SEARCHED_CHARS: usize = 500;
+/// Why an explain record has no `checked_head`, unless its caller says more ([`hold_if_duplicate`]).
+pub const NO_HEAD: &str = "no destination head was recorded for this proposal";
 
 /// The lane of a card created held as a likely duplicate. It is not one of v1's lanes: the board tick never starts it
 /// (autopilot is off), the owner starts it anyway by moving it to Plan or discards it by deleting it, and the v1
 /// mirror shows it as a backlog card without autopilot (`kordlet_compat_v1::mirror_map::dedupe`).
 pub const HELD_LANE: &str = "held";
+
+/// Why a held card refuses `autopilot: true`: only the owner's start-anyway takes it out of the hold.
+pub const HELD_AUTOPILOT: &str =
+    "This card is held as a likely duplicate; start it anyway by moving it to Plan, or delete it";
+
+/// The lanes the board shows with `PlanDedupe` on: v1's, with the held lane first.
+pub const BOARD_LANES: [&str; 7] = [HELD_LANE, "backlog", "plan", "implement", "test", "review", "done"];
 
 /// The card and run field that holds the explain record.
 pub const RECORD: &str = "dedupe";
@@ -199,20 +228,27 @@ fn s_map<'v>(m: &'v serde_json::Map<String, Value>, key: &str) -> &'v str {
 /// Checks a card about to be created and writes the outcome onto it: the explain record under [`RECORD`] either way,
 /// and for a likely duplicate the [`HELD_LANE`] with autopilot off, the autopilot asked for kept in the record.
 /// Answers the verdict. The card itself is never dropped.
+///
+/// `checked_head` is the head the proposal was made at, or why it is not known; the record then has `checked_head:
+/// null` and that reason.
 pub fn hold_if_duplicate(
     view: &dyn View,
     card: &mut serde_json::Map<String, Value>,
-    checked_head: &str,
+    checked_head: Result<&str, &str>,
     searched: Vec<String>,
     now: kordlet_types::TsUs,
 ) -> Verdict {
-    let proposal = card_proposal(card, checked_head, searched);
+    let proposal = card_proposal(card, checked_head.unwrap_or_default(), searched);
     let own = s_map(card, "id").to_string();
     let overlaps: Vec<Overlap> = check(view, &proposal, now)
         .into_iter()
         .filter(|o| o.card_id != own)
         .collect();
     let (verdict, mut explain) = decide(&proposal, &overlaps);
+    if let Err(reason) = checked_head {
+        explain["checked_head"] = Value::Null;
+        explain["checked_head_reason"] = json!(reason);
+    }
     if verdict == Verdict::Hold {
         explain["autopilot_requested"] = card.get("autopilot").cloned().unwrap_or(Value::Null);
         card.insert("lane".into(), json!(HELD_LANE));

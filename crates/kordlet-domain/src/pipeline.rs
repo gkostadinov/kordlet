@@ -1538,6 +1538,11 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
         }
         _ => {}
     }
+    // `ParallelGates`: a failed review left waiting on a test that has since gone is routed now. Nothing to do (no
+    // event) without parallel reviews.
+    let current = on_top(ctx, &out, |ctx| ctx.view.run(run.id())).unwrap_or_else(|| run.clone());
+    let orphans = on_top(ctx, &out, |ctx| release_orphans(ctx, &current))?;
+    out.extend(orphans);
     Ok(out)
 }
 
@@ -1757,10 +1762,22 @@ pub fn parallel_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Option<Res
             {
                 return None;
             }
-            let test = ctx.view.step(lead::joined_test(gate))?;
+            let Some(test) = ctx.view.step(lead::joined_test(gate)) else {
+                return Some(release(ctx, run, step));
+            };
             match lead::Sibling::of(test.status().map_or("", |s| s.as_str())) {
-                lead::Sibling::Pending | lead::Sibling::Succeeded | lead::Sibling::Failed => Some(Ok(Vec::new())),
-                lead::Sibling::Gone => None,
+                lead::Sibling::Pending | lead::Sibling::Failed => Some(Ok(Vec::new())),
+                // The test's outcome is known: settle now rather than wait for its advance, which a CI-recovery hold
+                // may keep back (the test then records the join and its resumed advance queues nothing).
+                lead::Sibling::Succeeded => Some((|| {
+                    let mut out = Vec::new();
+                    let mut run_row = Row::of_run(run);
+                    let p = project_policy(ctx.view, ctx.config, run_row.str("project"))?;
+                    let allowed = plan::allowed_harnesses(&p);
+                    settle(ctx, &mut out, run, &mut run_row, &p, &allowed, &test, step)?;
+                    Ok(out)
+                })()),
+                lead::Sibling::Gone => Some(release(ctx, run, step)),
             }
         }
         "test" => {
@@ -1783,6 +1800,52 @@ pub fn parallel_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Option<Res
         }
         _ => None,
     }
+}
+
+/// `ParallelGates`: routes a failed parallel review whose test is gone (cancelled, superseded or missing): it loses its
+/// gate record, so it is v1's failed review from then on and is never routed twice, and is routed as v1 routes it.
+fn release(ctx: &mut Ctx<'_>, run: &Run, review: &Step) -> Result<Vec<NewEvent>, Rejection> {
+    let mut out = Vec::new();
+    let mut row = Row::of_step(review);
+    row.pop(lead::PARALLEL_GATE);
+    row.put(&mut out);
+    let released = row.step();
+    let routed = on_top(ctx, &out, |ctx| {
+        crate::failure_routing::try_on_failure(ctx, run, &released)
+    })?;
+    out.extend(routed);
+    Ok(out)
+}
+
+/// `ParallelGates`: the re-check of a running run's advance. A failed parallel review that waited for its test is routed
+/// when that test has since gone (cancelled or superseded without an outcome), so no failure waits on a test that will
+/// never finish. A stale review's failure stays dropped.
+fn release_orphans(ctx: &mut Ctx<'_>, run: &Run) -> Result<Vec<NewEvent>, Rejection> {
+    let mut out = Vec::new();
+    if run::is_terminal_text(run.status().map(|s| s.as_str())) {
+        return Ok(out);
+    }
+    let orphans: Vec<Step> =
+        ctx.view
+            .steps_of_run(run.id())
+            .into_iter()
+            .filter(|s| s.stage() == "review" && s.status() == Some(step::StepStatus::Failed))
+            .filter(|s| {
+                let doc = s.to_v1();
+                doc.as_object().and_then(lead::parallel_gate).is_some_and(|gate| {
+                    !lead::is_stale(gate)
+                        && ctx.view.step(lead::joined_test(gate)).is_none_or(|t| {
+                            lead::Sibling::of(t.status().map_or("", |s| s.as_str())) == lead::Sibling::Gone
+                        })
+                })
+            })
+            .collect();
+    for orphan in orphans {
+        let current = on_top(ctx, &out, |ctx| ctx.view.run(run.id())).unwrap_or_else(|| run.clone());
+        let more = on_top(ctx, &out, |ctx| release(ctx, &current, &orphan))?;
+        out.extend(more);
+    }
+    Ok(out)
 }
 
 /// The kit file holding the blocking review standard.
@@ -4165,6 +4228,56 @@ mod tests {
         let again = try_advance(&mut world.ctx(), &run, &joined).unwrap();
         assert!(again.is_empty(), "{:?}", kinds(&again));
         assert_eq!(stages(&world, &run_id), ["plan", "implement", "test", "review"]);
+    }
+
+    #[test]
+    fn a_review_failure_left_waiting_on_a_test_that_is_then_cancelled_is_routed_by_the_runs_next_advance() {
+        let mut world = World::new();
+        let run_id = implemented(&mut world, true);
+        let (test, review) = (world.step_of(&run_id, "test"), world.step_of(&run_id, "review"));
+        let rejected = json!({"ok": false, "summary": "Blocking finding"});
+        assert!(world.finish(review.id(), rejected).is_empty(), "waits for the test");
+        let mut row = Row::of_step(&world.view.step(test.id()).unwrap());
+        row.set("status", json!("cancelled"));
+        let mut out = Vec::new();
+        row.put(&mut out);
+        world.apply(&out);
+        // Any advance of the run re-checks: the implementation's, here.
+        let code = world.step_of(&run_id, "implement");
+        let run = world.run(&run_id);
+        let events = try_advance(&mut world.ctx(), &run, &code).unwrap();
+        world.apply(&events);
+        assert!(
+            kinds(&events).contains(&"repair.queued".to_string()),
+            "{:?}",
+            kinds(&events)
+        );
+        let released = world.view.step(review.id()).unwrap();
+        assert!(lead::parallel_gate(released.to_v1().as_object().unwrap()).is_none());
+        // Routed once: the next advance finds nothing more to route.
+        let run = world.run(&run_id);
+        let again = try_advance(&mut world.ctx(), &run, &code).unwrap();
+        assert!(!kinds(&again).contains(&"repair.queued".to_string()));
+        assert_eq!(repairs(&world, &run_id), 1);
+    }
+
+    #[test]
+    fn a_review_failing_after_its_test_succeeded_but_before_the_tests_advance_is_settled_at_once() {
+        // A CI-recovery hold keeps the test's advance back; the review's failure does not wait for it.
+        let mut world = World::new();
+        let run_id = implemented(&mut world, true);
+        let (test, review) = (world.step_of(&run_id, "test"), world.step_of(&run_id, "review"));
+        world.record(test.id(), tests_ok());
+        let routed = world.finish(review.id(), json!({"ok": false, "summary": "Blocking finding"}));
+        assert!(kinds(&routed).contains(&"repair.queued".to_string()));
+        let tested = world.view.step(test.id()).unwrap();
+        assert_eq!(Row::of_step(&tested).str(lead::PARALLEL_JOINED), review.id());
+        let run = world.run(&run_id);
+        assert!(
+            try_advance(&mut world.ctx(), &run, &tested).unwrap().is_empty(),
+            "the resumed advance"
+        );
+        assert_eq!(repairs(&world, &run_id), 1);
     }
 
     #[test]

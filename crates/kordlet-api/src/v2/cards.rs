@@ -52,6 +52,10 @@ pub fn card_view(view: &dyn View, doc: &Value) -> CardView {
         title: text(doc, "title").to_string(),
         description: text(doc, "description").to_string(),
         lane: opt(doc, "lane").unwrap_or_else(|| "backlog".into()),
+        dedupe: doc
+            .get(kordlet_domain::dedupe::RECORD)
+            .filter(|r| r.is_object())
+            .cloned(),
         run_id,
         run_status,
         target_branch: opt(doc, "target_branch"),

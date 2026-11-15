@@ -2,7 +2,11 @@
 .new-card { display: grid; grid-template-columns: 1fr 2fr; gap: var(--space-2); max-width: 900px; margin-bottom: var(--space-5); }
 .new-card textarea { grid-column: 1 / -1; }
 .new-card button { justify-self: start; }
-.lanes { display: grid; grid-template-columns: repeat(6, minmax(180px, 1fr)); gap: var(--space-3); overflow-x: auto; }
+.lanes { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(180px, 1fr); gap: var(--space-3); overflow-x: auto; }
+.lane[hidden] { display: none; }
+/* A card held as a likely duplicate: what the check found, and the owner's "Start anyway". */
+.held-evidence { margin: 0; padding-left: var(--space-3); font-size: var(--font-size-sm); color: var(--muted); }
+.card button { justify-self: start; }
 .lane h3 { margin: 0 0 var(--space-2); font-size: var(--font-size-md); color: var(--muted); }
 .lane-cards { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2); }
 .card { padding: var(--space-3); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md);

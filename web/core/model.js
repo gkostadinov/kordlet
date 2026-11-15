@@ -7,8 +7,15 @@
 /** The board's lanes, in order. */
 export const LANES = /** @type {const} */ (["backlog", "plan", "implement", "test", "review", "done"]);
 
+/**
+ * The board's lanes with the held lane first: a card held as a likely duplicate (`PlanDedupe`) waits there for the
+ * owner, who starts it anyway by moving it to Plan, or deletes it. The board shows the lane only while it holds a card.
+ */
+export const BOARD_LANES = /** @type {const} */ (["held", ...LANES]);
+
 /** @type {Record<string, string>} */
 const LANE_NAMES = {
+  held: "Held: possible duplicate",
   backlog: "Backlog",
   plan: "Plan",
   implement: "Implement",
@@ -57,6 +64,29 @@ export function currentStep(steps) {
   const running = steps.filter((s) => s.status === "running");
   if (running.length) return running[running.length - 1];
   return steps.length ? steps[steps.length - 1] : null;
+}
+
+/**
+ * What a held card's duplicate check found, in the words a card face shows: the cards it overlaps (how close the titles
+ * are, and the files they share), what was searched, and the head it was checked at. `null` for a card not held.
+ * @param {CardView} card
+ * @returns {{overlaps: string[], searched: string[], head: string} | null}
+ */
+export function heldEvidence(card) {
+  if (card.lane !== "held") return null;
+  /** @type {any} */
+  const record = card.dedupe ?? {};
+  const overlaps = Array.isArray(record.overlaps) ? record.overlaps : [];
+  const searched = Array.isArray(record.searched) ? record.searched : [];
+  return {
+    overlaps: overlaps.map((/** @type {any} */ o) => {
+      const same = Math.round(Number(o.title_similarity ?? 0) * 100);
+      const files = Array.isArray(o.shared_files) && o.shared_files.length ? `, shares ${o.shared_files.join(", ")}` : "";
+      return `${String(o.card_id ?? "?")} (${same}% same title${files})`;
+    }),
+    searched: searched.map(String),
+    head: typeof record.checked_head === "string" && record.checked_head ? record.checked_head.slice(0, 12) : "unknown",
+  };
 }
 
 /** @param {StepView} step */

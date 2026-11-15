@@ -102,6 +102,8 @@ export function createClient(options = {}) {
     getCard: (id) => call("GET", `/api/v2/cards/${encodeURIComponent(id)}`),
     /** @param {CardCreate} body @param {string} [key] @returns {Promise<CardView>} */
     createCard: (body, key) => call("POST", "/api/v2/cards", { body, key }),
+    /** Moves card `id` to `lane` (owner only); a held card moved to `plan` starts anyway. @param {string} id @param {string} lane @param {string} [key] @returns {Promise<CardView>} */
+    moveCard: (id, lane, key) => call("POST", `/api/v2/cards/${encodeURIComponent(id)}/move`, { body: { lane }, key }),
     /** @param {string} id @returns {Promise<RunViewPage>} */
     cardRuns: (id) => call("GET", `/api/v2/cards/${encodeURIComponent(id)}/runs`),
     /** @param {string} id @returns {Promise<RunView>} */

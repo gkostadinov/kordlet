@@ -20,10 +20,18 @@ export interface CardMove {
 /** A card as the board and the card page show it. */
 export interface CardView {
   created_at: string;
+  /**
+   * `PlanDedupe`: the duplicate check's explain record (`kind: "plan.dedupe"`, `checked_head`, `searched`,
+   * `overlaps`, `verdict`, `owner_actions`), when the card was checked.
+   */
+  dedupe?: unknown;
   depends_on?: string[];
   description?: string;
   id: string;
-  /** `backlog`, `plan`, `implement`, `test`, `review` or `done`. */
+  /**
+   * `backlog`, `plan`, `implement`, `test`, `review` or `done`; `held` for a card held as a likely duplicate
+   * (`PlanDedupe`), which the owner starts anyway by moving it to `plan`.
+   */
   lane: string;
   project: string;
   /** The card's revision; every change raises it. */
