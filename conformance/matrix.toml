@@ -284,3 +284,13 @@ reason = "the check reads v1's layout and job-worktrees.json: the dirty card wor
 scenario = "unresolved-conflict-markers-fail-the-step-and-the-retry-gets-its-own-checkout"
 flag = "warm_worktrees"
 reason = "the check looks for <job>-attempt-1 and <job>-attempt-2 under <worktrees>/<project>/<run>: the conflicted first attempt keeps the card's worktree untouched (retained) and the retry gets <worktrees>/.warm/<project>/cards/<job>-attempt-2"
+
+[[flag-difference]]
+scenario = "a-finished-agent-checkout-keeps-its-source-but-drops-ignored-build-output"
+flag = "warm_worktrees"
+reason = "the check reads v1's layout (<state>/worktrees/<project>/<run>/<job>-attempt-1) and expects ignored build output dropped at job end: the agent's worktree is a card worktree under <worktrees>/.warm kept for its retention window with its source change, and its ignored build output stays on purpose, to keep the card's next attempt warm"
+
+[[flag-difference]]
+scenario = "relocated-worktrees-leave-the-private-state-directory-private"
+flag = "warm_worktrees"
+reason = "the check looks for the implementation checkout at <worktrees>/<project>/<run>/<job>-attempt-1: it is a card worktree under <worktrees>/.warm/<project>/cards in the same relocated directory, the trusted test runs in a gate checkout below it, and the private state holds the project's mirror but no worktree"
