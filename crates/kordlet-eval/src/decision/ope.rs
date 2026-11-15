@@ -237,6 +237,9 @@ pub fn routed_entry(step: &str, doc: &Map<String, Value>, touches: usize, fallba
         return skip(RouteSkip::Infrastructure);
     };
     let repairs = counted.iter().filter(|o| **o == "failed").count();
+    // The card's owner touches are not attributed to a step, so they are charged only to a route that itself failed
+    // an attempt: a retry after an infrastructure loss, or a repair on another role's step, is not this route's cost.
+    let touches = if repairs > 0 { touches } else { 0 };
     let utility = RouteUtility {
         succeeded: matches!(*last, "succeeded" | "findings"),
         repairs: u32::try_from(repairs).unwrap_or(u32::MAX),
@@ -383,6 +386,7 @@ pub fn replay(decisions: &[RoutedDecision], policy: &RoutingPolicy) -> Replay {
     let n = dr_terms.len();
     let (sw, sw2) = weights.iter().fold((0.0, 0.0), |(s, s2), w| (s + w, s2 + w * w));
     let ess = if sw2 > 0.0 { sw * sw / sw2 } else { 0.0 };
+    let finite = ess.is_finite() && ips_terms.iter().chain(&dr_terms).all(|t| t.is_finite());
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
     let reason = if n == 0 {
         Some("no routed decision with logged propensities".to_string())
@@ -390,6 +394,8 @@ pub fn replay(decisions: &[RoutedDecision], policy: &RoutingPolicy) -> Replay {
         Some(format!(
             "missing support: on {unsupported} decisions the table weighs a route that was never a logged option"
         ))
+    } else if !finite {
+        Some("the importance weights are not finite (a logged propensity is too small)".to_string())
     } else if ess < MIN_ESS {
         Some(format!("effective sample size {ess:.1} is below {MIN_ESS}"))
     } else {
@@ -426,12 +432,13 @@ pub const LOG_LIMIT: usize = 2_000;
 /// Merges `entries` into a scope's replay log (keyed by step, the newest [`LOG_LIMIT`] kept); answers whether it
 /// changed.
 pub fn merge_log(log: &mut BTreeMap<String, RoutedEntry>, entries: Vec<RoutedEntry>) -> bool {
-    let mut changed = false;
+    if entries.iter().all(|e| log.get(&e.step) == Some(e)) {
+        return false;
+    }
+    // Compared as a whole: an old entry that is inserted and evicted again at the cap changes nothing.
+    let before = log.clone();
     for e in entries {
-        if log.get(&e.step) != Some(&e) {
-            log.insert(e.step.clone(), e);
-            changed = true;
-        }
+        log.insert(e.step.clone(), e);
     }
     if log.len() > LOG_LIMIT {
         let mut by_time: Vec<(i64, String)> = log.values().map(|e| (e.at_us, e.step.clone())).collect();
@@ -439,9 +446,8 @@ pub fn merge_log(log: &mut BTreeMap<String, RoutedEntry>, entries: Vec<RoutedEnt
         for (_, step) in by_time.into_iter().take(log.len() - LOG_LIMIT) {
             log.remove(&step);
         }
-        changed = true;
     }
-    changed
+    *log != before
 }
 
 /// What the loop fact `loop:routing_replay:<scope>` records: the builtin table's replay on a scope's log, with the
@@ -647,6 +653,9 @@ mod tests {
             },
             "neither the lost attempt nor the attempt off the route counts against it"
         );
+        // The card's owner touches (a retry after the loss) are not charged to a route that failed nothing.
+        let touched = routed_entry("s2", &after_loss, 2, 0).unwrap().decision.unwrap();
+        assert_eq!(touched.utility.touches, 0);
         let pinned = step_doc("implement", "lead", json!([attempt(0, "succeeded", "claude")]), true);
         assert_eq!(routed_entry("s3", &pinned, 0, 0).unwrap().skip, Some(RouteSkip::Pinned));
         let mut unrouted = pinned.clone();
@@ -658,6 +667,23 @@ mod tests {
             .filter_map(|(id, doc)| routed_entry(id, doc, 0, 0))
             .collect();
         assert!(merge_log(&mut log, entries));
+        // At the cap, an entry older than every kept one is inserted and evicted again: nothing changed.
+        let mut full: BTreeMap<String, RoutedEntry> = (0..LOG_LIMIT as i64)
+            .map(|i| {
+                let mut e = log.values().next().unwrap().clone();
+                e.step = format!("k{i}");
+                e.at_us = 1_000 + i;
+                (e.step.clone(), e)
+            })
+            .collect();
+        let mut old = log.values().next().unwrap().clone();
+        old.step = "ancient".into();
+        old.at_us = 1;
+        assert!(
+            !merge_log(&mut full, vec![old]),
+            "an old entry evicted again is no change"
+        );
+        assert_eq!(full.len(), LOG_LIMIT);
         let fact = replay_fact(&log, kordlet_domain::routing_policy::builtin(), 7);
         assert_eq!(fact["decisions"], 1);
         assert_eq!(fact["skipped"], json!({"pinned": 1, "infrastructure": 1}));
