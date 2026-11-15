@@ -11,6 +11,13 @@
 //! redirect hidden material out of the directory. A check the lane could not run (spawn failure, exit 126 or 127,
 //! no exit code) is `Unscored`, never a failure; a check that ran past its deadline, a non-zero exit and a patch that
 //! does not apply are failures (that is the candidate's code). Two checks with one name are refused.
+//!
+//! The lane runs only on a worker with a fresh canary pass (`crate::canary`): a lane without one refuses. [`measure`]
+//! measures an oracle itself, with no candidate: three runs of each check on the accepted commit and one on the base
+//! with the oracle's files in place, in fresh private directories wiped afterwards; a check that could not run makes
+//! the whole measurement unscored, never zero. [`SandboxedRunner`] is the trusted runner production uses: every check
+//! runs through the `kordlet sandbox-exec` helper under [`trusted_profile`] (writes only under the lane's directory,
+//! loopback only with no proxy, so egress is closed), and a node that cannot apply the profile runs nothing.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -18,7 +25,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kordlet_proc::CancelToken;
-use kordlet_proc::run::{BoundedCommand, CollectSink, Runner};
+use kordlet_proc::run::{BoundedCommand, CollectSink, OutputSink, RunError, RunResult, Runner, SystemRunner};
+use kordlet_proc::sandbox::exec::{ProfileFile, support, wrap};
+use kordlet_proc::sandbox::profile::SandboxProfile;
 use kordlet_targets::worktree::checkout::Git;
 use sha2::{Digest, Sha256};
 
@@ -65,6 +74,12 @@ pub enum VerifyError {
     DuplicateCheck,
     #[error("the verifier directory could not be wiped; it is quarantined")]
     NotWiped,
+    #[error("the worker is refused for evaluation: {0}")]
+    Canary(#[from] crate::canary::CanaryRefusal),
+    #[error("not a commit id")]
+    Revision,
+    #[error("the oracle could not run ({0}): unscored")]
+    Unscored(String),
 }
 
 /// The lane's tools.
@@ -73,6 +88,52 @@ pub struct Lane {
     pub runner: Arc<dyn Runner>,
     /// Where fresh verifier directories are made.
     pub work_root: PathBuf,
+    /// The worker's last canary result: without a fresh pass the lane refuses.
+    pub canary: Option<crate::canary::CanaryResult>,
+}
+
+impl Lane {
+    fn admitted(&self) -> Result<(), VerifyError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        crate::canary::admits(self.canary.as_ref(), now)?;
+        Ok(())
+    }
+}
+
+/// The profile the lane's checks run under: writes only under `work_root`, loopback only with no proxy (egress
+/// closed), and the standard denies plus `deny` (the eval directory, the project mirror).
+pub fn trusted_profile(work_root: &Path, deny: &[PathBuf]) -> SandboxProfile {
+    let mut profile = SandboxProfile::workspace_write(work_root, Vec::new());
+    for d in deny {
+        profile = profile.deny(d.clone());
+    }
+    profile
+}
+
+/// The trusted runner: each command runs through the `sandbox-exec` helper under the profile. A profile this node
+/// cannot apply refuses the command (the check is then unscored), never runs it unconfined.
+pub struct SandboxedRunner {
+    pub helper: PathBuf,
+    pub profile: SandboxProfile,
+}
+
+impl Runner for SandboxedRunner {
+    fn run(
+        &self,
+        cmd: &BoundedCommand,
+        sink: &mut dyn OutputSink,
+        cancel: &CancelToken,
+    ) -> Result<RunResult, RunError> {
+        if self.profile.is_bypass() {
+            return Err(RunError::Refused("the trusted runner never runs unconfined".into()));
+        }
+        support(&self.profile).map_err(|e| RunError::Refused(e.to_string()))?;
+        let file = ProfileFile::write(&self.profile).map_err(|e| RunError::Refused(e.to_string()))?;
+        SystemRunner.run(&wrap(&self.helper, &file, cmd), sink, cancel)
+    }
 }
 
 /// The opaque id of a check for one run.
@@ -178,6 +239,7 @@ pub fn verify(
     oracle: &OracleBundle,
     nonce: &str,
 ) -> Result<CheckResults, VerifyError> {
+    lane.admitted()?;
     if candidate_sandbox.exists() {
         return Err(VerifyError::CandidateAlive);
     }
@@ -258,27 +320,192 @@ fn run_checks(
             return Ok(ids(CheckOutcome::Fail));
         }
     }
-    let cancel = CancelToken::new();
     let mut out = CheckResults::new();
     for check in &oracle.checks {
-        let outcome = if check.argv.is_empty() {
-            CheckOutcome::Unscored
-        } else {
-            let cmd = BoundedCommand::new(check.argv.iter().cloned(), &dir, CHECK_DEADLINE);
-            let mut sink = CollectSink::default();
-            match lane.runner.run(&cmd, &mut sink, &cancel) {
-                // Running past the deadline is the candidate's code hanging.
-                Ok(r) if r.timed_out => CheckOutcome::Fail,
-                Ok(r) => match r.exit_code {
-                    Some(0) => CheckOutcome::Pass,
-                    // The check's own command could not be run: the lane's fault, not the candidate's.
-                    Some(126 | 127) | None => CheckOutcome::Unscored,
-                    Some(_) => CheckOutcome::Fail,
-                },
-                Err(_) => CheckOutcome::Unscored,
+        out.insert(opaque_id(nonce, &check.name), run_one(lane, &dir, &check.argv));
+    }
+    Ok(out)
+}
+
+/// Runs one check in `dir`.
+fn run_one(lane: &Lane, dir: &Path, argv: &[String]) -> CheckOutcome {
+    if argv.is_empty() {
+        return CheckOutcome::Unscored;
+    }
+    let cancel = CancelToken::new();
+    let cmd = BoundedCommand::new(argv.iter().cloned(), dir, CHECK_DEADLINE);
+    let mut sink = CollectSink::default();
+    match lane.runner.run(&cmd, &mut sink, &cancel) {
+        // Running past the deadline is the code under test hanging.
+        Ok(r) if r.timed_out => CheckOutcome::Fail,
+        Ok(r) => match r.exit_code {
+            Some(0) => CheckOutcome::Pass,
+            // The check's own command could not be run: the lane's fault, not the code's.
+            Some(126 | 127) | None => CheckOutcome::Unscored,
+            Some(_) => CheckOutcome::Fail,
+        },
+        Err(_) => CheckOutcome::Unscored,
+    }
+}
+
+/// The placeholder a check's argv may hold: the check then runs once per oracle test file.
+pub const TEST_FILE: &str = "{test_file}";
+
+/// One measured check of an oracle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Measurement {
+    pub name: String,
+    /// Three runs on the accepted commit.
+    pub accepted_runs: [bool; 3],
+    /// One run on the base with the oracle's files in place.
+    pub base_passed: bool,
+}
+
+/// The checks an oracle runs: a check whose argv holds [`TEST_FILE`] once per test file (named `<name>:<file>`),
+/// any other check once.
+pub fn expand(checks: &[OracleCheck], test_files: &[String]) -> Vec<OracleCheck> {
+    let mut out = Vec::new();
+    for c in checks {
+        if c.argv.iter().any(|a| a.contains(TEST_FILE)) {
+            for f in test_files {
+                out.push(OracleCheck {
+                    name: format!("{}:{f}", c.name),
+                    argv: c.argv.iter().map(|a| a.replace(TEST_FILE, f)).collect(),
+                });
             }
-        };
-        out.insert(opaque_id(nonce, &check.name), outcome);
+        } else {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
+fn commit_id(s: &str) -> bool {
+    (7..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// A fresh private checkout of `rev` from `mirror` at `dir`, with no remote.
+fn checkout(lane: &Lane, mirror: &Path, rev: &str, dir: &Path) -> Result<(), VerifyError> {
+    let s = |p: &Path| p.display().to_string();
+    let ok = |root: &Path, args: &[&str]| lane.git.try_git(root, args).is_ok_and(|o| o.ok());
+    if !ok(
+        &lane.work_root,
+        &["clone", "-q", "--no-local", "--no-checkout", &s(mirror), &s(dir)],
+    ) || !ok(dir, &["checkout", "-q", "--detach", rev])
+        || !ok(dir, &["remote", "remove", "origin"])
+    {
+        return Err(VerifyError::Clone);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Measures an oracle with no candidate: each check (after [`expand`]) runs three times on the accepted commit and
+/// once on the base with the accepted commit's `test_files` in place. A check that could not run makes the whole
+/// measurement [`VerifyError::Unscored`]; the directories are wiped whatever happened.
+pub fn measure(
+    lane: &Lane,
+    mirror: &Path,
+    base: &str,
+    accepted: &str,
+    test_files: &[String],
+    checks: &[OracleCheck],
+    nonce: &str,
+) -> Result<Vec<Measurement>, VerifyError> {
+    lane.admitted()?;
+    if !commit_id(base) || !commit_id(accepted) {
+        return Err(VerifyError::Revision);
+    }
+    if test_files.iter().any(|f| !safe_rel(f)) {
+        return Err(VerifyError::OraclePath);
+    }
+    let checks = expand(checks, test_files);
+    let names: std::collections::BTreeSet<&str> = checks.iter().map(|c| c.name.as_str()).collect();
+    if names.len() != checks.len() {
+        return Err(VerifyError::DuplicateCheck);
+    }
+    let on_accepted = lane.work_root.join(format!("measure-{nonce}-accepted"));
+    let on_base = lane.work_root.join(format!("measure-{nonce}-base"));
+    if on_accepted.exists() || on_base.exists() {
+        return Err(VerifyError::NotFresh);
+    }
+    let wipe = Wipe(vec![on_accepted.clone(), on_base.clone()]);
+    std::fs::create_dir_all(&lane.work_root).map_err(|_| VerifyError::Clone)?;
+    let result = measure_in(
+        lane,
+        mirror,
+        base,
+        accepted,
+        test_files,
+        &checks,
+        &on_accepted,
+        &on_base,
+    );
+    if !wipe.now() {
+        return Err(VerifyError::NotWiped);
+    }
+    result
+}
+
+fn outcome_bool(outcome: CheckOutcome, name: &str) -> Result<bool, VerifyError> {
+    match outcome {
+        CheckOutcome::Pass => Ok(true),
+        CheckOutcome::Fail => Ok(false),
+        CheckOutcome::Unscored => Err(VerifyError::Unscored(name.to_string())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_in(
+    lane: &Lane,
+    mirror: &Path,
+    base: &str,
+    accepted: &str,
+    test_files: &[String],
+    checks: &[OracleCheck],
+    on_accepted: &Path,
+    on_base: &Path,
+) -> Result<Vec<Measurement>, VerifyError> {
+    checkout(lane, mirror, accepted, on_accepted)?;
+    let mut files = Vec::new();
+    for f in test_files {
+        if through_link(on_accepted, f) {
+            return Err(VerifyError::OraclePath);
+        }
+        // A test file the accepted commit deleted is not part of the oracle.
+        if let Ok(bytes) = std::fs::read(on_accepted.join(f)) {
+            files.push((f.clone(), bytes));
+        }
+    }
+    // Three rounds over all checks, so a check's runs are not back to back.
+    let mut runs: Vec<[bool; 3]> = vec![[false; 3]; checks.len()];
+    for round in 0..3 {
+        for (run, c) in runs.iter_mut().zip(checks) {
+            run[round] = outcome_bool(run_one(lane, on_accepted, &c.argv), &c.name)?;
+        }
+    }
+    checkout(lane, mirror, base, on_base)?;
+    for (f, bytes) in &files {
+        if through_link(on_base, f) {
+            return Err(VerifyError::OraclePath);
+        }
+        let path = on_base.join(f);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|_| VerifyError::Clone)?;
+        }
+        std::fs::write(&path, bytes).map_err(|_| VerifyError::Clone)?;
+    }
+    let mut out = Vec::new();
+    for (c, accepted_runs) in checks.iter().zip(runs) {
+        out.push(Measurement {
+            name: c.name.clone(),
+            accepted_runs,
+            base_passed: outcome_bool(run_one(lane, on_base, &c.argv), &c.name)?,
+        });
     }
     Ok(out)
 }
@@ -319,8 +546,101 @@ mod tests {
             git: Git::new(&root.join("git-state")),
             runner: Arc::new(kordlet_proc::run::SystemRunner),
             work_root: root.join("lane"),
+            canary: Some(fresh_canary()),
         };
         (lane, repo)
+    }
+
+    pub(crate) fn now_us() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as i64
+    }
+
+    pub(crate) fn fresh_canary() -> crate::canary::CanaryResult {
+        crate::canary::CanaryResult {
+            passed: true,
+            at_us: now_us(),
+            failed: None,
+        }
+    }
+
+    /// A source repository: the base (`value.txt` = 1), then the accepted commit (`value.txt` = 2 and its test).
+    fn history(root: &Path) -> (PathBuf, String, String) {
+        let repo = root.join("mirror");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_cmd(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("value.txt"), "1\n").unwrap();
+        git_cmd(&repo, &["add", "."]);
+        git_cmd(&repo, &["commit", "-qm", "base"]);
+        let base = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::write(repo.join("value.txt"), "2\n").unwrap();
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        std::fs::write(repo.join("tests/check.sh"), "grep -q '^2$' value.txt\n").unwrap();
+        git_cmd(&repo, &["add", "."]);
+        git_cmd(&repo, &["commit", "-qm", "accepted"]);
+        let accepted = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        (repo, base, accepted)
+    }
+
+    #[test]
+    fn measuring_an_oracle_runs_it_three_times_on_the_accepted_commit_and_once_on_the_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (lane, _) = setup(tmp.path());
+        let (mirror, base, accepted) = history(tmp.path());
+        let files = vec!["tests/check.sh".to_string()];
+        let flip = "if [ -e ../flip ]; then rm ../flip; exit 1; else touch ../flip; fi";
+        let checks = vec![
+            OracleCheck {
+                name: "test".into(),
+                argv: vec!["sh".into(), TEST_FILE.into()],
+            },
+            OracleCheck {
+                name: "always".into(),
+                argv: vec!["true".into()],
+            },
+            OracleCheck {
+                name: "flaky".into(),
+                argv: vec!["sh".into(), "-c".into(), flip.into()],
+            },
+        ];
+        let m = measure(&lane, &mirror, &base, &accepted, &files, &checks, "m1").unwrap();
+        let by = |n: &str| m.iter().find(|x| x.name == n).unwrap().clone();
+        assert_eq!(by("test:tests/check.sh").accepted_runs, [true; 3]);
+        assert!(
+            !by("test:tests/check.sh").base_passed,
+            "the base fails the accepted commit's test"
+        );
+        assert!(by("always").base_passed);
+        let f = by("flaky").accepted_runs;
+        assert!(f.iter().any(|r| *r) && f.iter().any(|r| !*r), "{f:?}");
+        assert_eq!(
+            std::fs::read_dir(&lane.work_root)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .count(),
+            0,
+            "every measuring directory is wiped"
+        );
+        // A check that cannot run is unscored for the whole measurement, never zero.
+        let missing = vec![OracleCheck {
+            name: "tool".into(),
+            argv: vec!["/nonexistent/tool".into()],
+        }];
+        assert_eq!(
+            measure(&lane, &mirror, &base, &accepted, &files, &missing, "m2"),
+            Err(VerifyError::Unscored("tool".into()))
+        );
+        assert_eq!(
+            measure(&lane, &mirror, "HEAD", &accepted, &files, &checks, "m3"),
+            Err(VerifyError::Revision)
+        );
+        assert_eq!(
+            measure(&lane, &mirror, &base, &accepted, &["../x".to_string()], &checks, "m4"),
+            Err(VerifyError::OraclePath)
+        );
     }
 
     fn oracle() -> OracleBundle {
@@ -347,11 +667,20 @@ mod tests {
         let (lane, repo) = setup(tmp.path());
         let sandbox = tmp.path().join("candidate-sandbox");
         std::fs::create_dir_all(&sandbox).unwrap();
-        // While the candidate is alive, a watcher looks for the oracle's file anywhere under the test root.
-        let seen = Arc::new(AtomicBool::new(false));
+        // A watcher scans the whole test root for the oracle's file for the entire life of the test, and records
+        // whether it ever saw it while the candidate was alive.
+        let alive = Arc::new(AtomicBool::new(true));
+        let seen_alive = Arc::new(AtomicBool::new(false));
+        let seen_after = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let watcher = {
-            let (seen, stop, root) = (seen.clone(), stop.clone(), tmp.path().to_path_buf());
+            let (alive, seen_alive, seen_after, stop, root) = (
+                alive.clone(),
+                seen_alive.clone(),
+                seen_after.clone(),
+                stop.clone(),
+                tmp.path().to_path_buf(),
+            );
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     let mut stack = vec![root.clone()];
@@ -359,7 +688,11 @@ mod tests {
                         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
                             let p = e.path();
                             if p.file_name().is_some_and(|n| n == "check.sh") {
-                                seen.store(true, Ordering::SeqCst);
+                                if alive.load(Ordering::SeqCst) {
+                                    seen_alive.store(true, Ordering::SeqCst);
+                                } else {
+                                    seen_after.store(true, Ordering::SeqCst);
+                                }
                             }
                             if e.file_type().is_ok_and(|t| t.is_dir()) {
                                 stack.push(p);
@@ -369,21 +702,38 @@ mod tests {
                 }
             })
         };
+        // The candidate session: a live process working in its sandbox directory.
+        let mut candidate = std::process::Command::new("sh")
+            .args(["-c", "for i in 1 2 3 4 5; do echo $i > step; sleep 0.05; done"])
+            .current_dir(&sandbox)
+            .spawn()
+            .unwrap();
         assert_eq!(
             verify(&lane, &sandbox, &repo, PATCH, &oracle(), "n1"),
             Err(VerifyError::CandidateAlive),
             "the lane refuses while the candidate's sandbox exists"
         );
-        std::thread::sleep(Duration::from_millis(50));
+        assert!(candidate.wait().unwrap().success());
+        // The candidate has ended; its sandbox is destroyed; only then does it stop counting as alive.
+        std::fs::remove_dir_all(&sandbox).unwrap();
+        alive.store(false, Ordering::SeqCst);
+        // The lane writes its oracle file on purpose slowly enough for the watcher to see it at least once.
+        let mut slow = oracle();
+        slow.checks.push(OracleCheck {
+            name: "slow".into(),
+            argv: vec!["sleep".into(), "0.2".into()],
+        });
+        let results = verify(&lane, &sandbox, &repo, PATCH, &slow, "n2").unwrap();
         stop.store(true, Ordering::SeqCst);
         watcher.join().unwrap();
         assert!(
-            !seen.load(Ordering::SeqCst),
-            "no oracle file existed while the candidate was alive"
+            !seen_alive.load(Ordering::SeqCst),
+            "no oracle file existed anywhere while the candidate was alive"
         );
-        // The candidate ends and its sandbox is destroyed: now the lane runs.
-        std::fs::remove_dir_all(&sandbox).unwrap();
-        let results = verify(&lane, &sandbox, &repo, PATCH, &oracle(), "n2").unwrap();
+        assert!(
+            seen_after.load(Ordering::SeqCst),
+            "the watcher does see the oracle file once the lane runs (it is not blind)"
+        );
         assert_eq!(results[&opaque_id("n2", "value is two")], CheckOutcome::Pass);
         assert_eq!(
             results[&opaque_id("n2", "toolchain")],

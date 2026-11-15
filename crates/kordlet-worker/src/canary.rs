@@ -118,4 +118,65 @@ mod tests {
         let bad_hash = run_with(1_000, &|| "0".repeat(64), &|| fixture(200_000));
         assert_eq!(bad_hash.failed, Some("computation"));
     }
+
+    #[test]
+    fn a_worker_with_a_failing_canary_is_refused_by_the_verifier_lane() {
+        use crate::verifier_lane::{Lane, OracleBundle, OracleCheck, VerifyError, measure, verify};
+        let tmp = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as i64;
+        let faulty = run_with(now, &|| chain(200_000), &|| (0, 0));
+        let lane = |canary: Option<CanaryResult>| Lane {
+            git: kordlet_targets::worktree::checkout::Git::new(&tmp.path().join("git-state")),
+            runner: std::sync::Arc::new(kordlet_proc::run::SystemRunner),
+            work_root: tmp.path().join("lane"),
+            canary,
+        };
+        let oracle = OracleBundle {
+            files: vec![],
+            checks: vec![OracleCheck {
+                name: "c".into(),
+                argv: vec!["true".into()],
+            }],
+        };
+        let gone = tmp.path().join("gone");
+        let refused = |l: &Lane| verify(l, &gone, &tmp.path().join("repo"), "", &oracle, "x");
+        assert_eq!(
+            refused(&lane(Some(faulty))),
+            Err(VerifyError::Canary(CanaryRefusal::Failed))
+        );
+        assert_eq!(refused(&lane(None)), Err(VerifyError::Canary(CanaryRefusal::Never)));
+        let stale = CanaryResult {
+            passed: true,
+            at_us: now - FRESH_US - 1_000_000,
+            failed: None,
+        };
+        assert_eq!(
+            refused(&lane(Some(stale))),
+            Err(VerifyError::Canary(CanaryRefusal::Stale))
+        );
+        assert_eq!(
+            measure(
+                &lane(Some(faulty_now(now))),
+                tmp.path(),
+                "abc1234",
+                "abc1235",
+                &[],
+                &oracle.checks,
+                "m"
+            ),
+            Err(VerifyError::Canary(CanaryRefusal::Failed))
+        );
+        assert!(!tmp.path().join("lane").exists(), "nothing ran");
+    }
+
+    fn faulty_now(now: i64) -> CanaryResult {
+        CanaryResult {
+            passed: false,
+            at_us: now,
+            failed: Some("fixture"),
+        }
+    }
 }

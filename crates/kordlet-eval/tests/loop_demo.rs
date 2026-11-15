@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use kordlet_eval::gate::{GateDecision, GateInput, gate};
 use kordlet_eval::replay::bundle::{truncated, verify_truncated};
 use kordlet_eval::replay::runner::{
-    CheckOutcome, NodeFacts, ReplayCase, ReplayDeps, ReplayEnv, SessionOutcome, SessionSpec, replay,
+    CheckOutcome, NodeFacts, ReplayCase, ReplayDeps, ReplayEnv, SessionOutcome, SessionSpec, VerifyInput, replay,
 };
 use kordlet_eval::score::RunRecord;
 use kordlet_kit::format::{KitFile, KitTree};
 use kordlet_kit::layers::{KitScope, ResolvedKit, resolve};
 use kordlet_kit::store::KitStore;
+use kordlet_proc::sandbox::profile::SandboxLayer;
 use kordlet_targets::worktree::checkout::Git;
 use kordlet_types::TsUs;
 
@@ -97,7 +98,6 @@ fn source_repo(root: &Path, task: &Task) -> (PathBuf, String, String) {
 /// A scripted provider: the careful patch only with the learned guardrail in the kit.
 struct Scripted<'a> {
     tasks: &'a [Task],
-    replay_repos: &'a BTreeMap<String, PathBuf>,
     careful_kits: Vec<String>,
     work: PathBuf,
     sessions: usize,
@@ -106,10 +106,12 @@ struct Scripted<'a> {
 impl ReplayDeps for Scripted<'_> {
     fn run_session(&mut self, spec: &SessionSpec) -> Result<SessionOutcome, String> {
         self.sessions += 1;
-        assert_eq!(spec.layer, "kordlet_os");
+        assert_eq!(spec.layer, SandboxLayer::KordletOs);
+        assert!(!spec.profile.is_bypass());
         let task = self.tasks.iter().find(|t| spec.case_id.starts_with(&t.id)).unwrap();
         let careful = self.careful_kits.contains(&spec.kit_hash);
         Ok(SessionOutcome {
+            label: spec.label.clone(),
             patch: if careful {
                 task.good.clone()
             } else {
@@ -122,11 +124,13 @@ impl ReplayDeps for Scripted<'_> {
         })
     }
 
-    fn verify(&mut self, case: &ReplayCase, patch: &str) -> Result<BTreeMap<String, CheckOutcome>, String> {
-        // The oracle runs only now, in a fresh clone of the truncated repository.
+    fn verify(&mut self, case: &ReplayCase, input: &VerifyInput) -> Result<BTreeMap<String, CheckOutcome>, String> {
+        // The oracle runs only now, after the candidate's workspace is gone, in a fresh clone of the base copy.
+        assert!(!input.candidate_sandbox.exists());
+        let patch = input.patch.as_str();
         let task = self.tasks.iter().find(|t| case.case_id.starts_with(&t.id)).unwrap();
         let dir = self.work.join(format!("verify-{}", self.sessions));
-        let repo = &self.replay_repos[&task.id];
+        let repo = &input.base_repo;
         let out = sh(
             &self.work,
             &["clone", "-q", &repo.display().to_string(), &dir.display().to_string()],
@@ -173,13 +177,14 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
     assert!(tasks.len() >= 3);
 
     // Replay repositories, truncated at the base: the accepted commit and its oracle are out of reach.
-    let mut replay_repos = BTreeMap::new();
+    // The runner builds one per replicate from the task's mirror; one is built here to check the mirror itself.
+    let mut sources = BTreeMap::new();
     for t in &tasks {
         let (src, base, accepted) = source_repo(tmp.path(), t);
         let dest = tmp.path().join(format!("replay-{}", t.id));
         truncated(&git, &src, &base, &dest, &tmp.path().join("scratch")).unwrap();
         verify_truncated(&git, &dest, &accepted).unwrap();
-        replay_repos.insert(t.id.clone(), dest);
+        sources.insert(t.id.clone(), (src, base, accepted));
     }
 
     let champion = ResolvedKit::builtin();
@@ -191,29 +196,41 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
         egress_enforced: true,
         canary_fresh: true,
     };
-    let env = ReplayEnv {
-        mirror: tmp.path().join("mirror"),
-        eval_dir: tmp.path().join("eval"),
-        provider_hosts: vec!["api.example.com".into()],
-        judge: "oracle:seed-pack".into(),
-    };
+    let envs: BTreeMap<String, ReplayEnv> = sources
+        .iter()
+        .map(|(id, (src, _, _))| {
+            let env = ReplayEnv {
+                mirror: src.clone(),
+                eval_dir: tmp.path().join("eval"),
+                work_root: tmp.path().join("replays"),
+                provider_hosts: vec!["api.example.com".into()],
+                judge: "oracle:seed-pack".into(),
+                model: Some("scripted".into()),
+            };
+            (id.clone(), env)
+        })
+        .collect();
     // Eight cards per task: 24 cases from 24 cards.
-    let cases: Vec<ReplayCase> = tasks
+    let cases: Vec<(String, ReplayCase)> = tasks
         .iter()
         .flat_map(|t| {
-            (0..8).map(move |n| ReplayCase {
-                case_id: format!("{}#{n}", t.id),
-                card_id: format!("card-{}-{n}", t.id),
-                project: "seed".into(),
-                base_commit: "0000000".into(),
-                brief: t.brief.clone(),
-                base_time_us: 0,
+            let (_, base, accepted) = sources[&t.id].clone();
+            (0..8).map(move |n| {
+                let case = ReplayCase {
+                    case_id: format!("{}#{n}", t.id),
+                    card_id: format!("card-{}-{n}", t.id),
+                    project: "seed".into(),
+                    base_commit: base.clone(),
+                    accepted_commit: accepted.clone(),
+                    brief: t.brief.clone(),
+                    base_time_us: 0,
+                };
+                (t.id.clone(), case)
             })
         })
         .collect();
     let mut deps = Scripted {
         tasks: &tasks,
-        replay_repos: &replay_repos,
         careful_kits: vec![],
         work: tmp.path().join("lane"),
         sessions: 0,
@@ -222,7 +239,7 @@ fn the_loop_runs_on_the_seed_pack_with_fake_providers() {
     let run_all = |kit: &str, deps: &mut Scripted<'_>| -> Vec<RunRecord> {
         cases
             .iter()
-            .flat_map(|c| replay(c, kit, 1, &node, &env, deps).unwrap())
+            .flat_map(|(task, c)| replay(c, kit, 1, &node, &envs[task], deps).unwrap().records)
             .collect()
     };
 

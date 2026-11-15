@@ -20,7 +20,11 @@
 //! Every scope runs in `observe` here: the role never proposes, never gates, never touches a kit and never writes
 //! to the journal. A scope set to `off` is skipped. A scope the journal set to `shadow` or `auto` is refused on a
 //! host without custody isolation (and stays `observe`, recorded as refused); on an isolated host it is recorded as
-//! not served yet, since the replay runner and the gate (P7-04, P7-05) are not wired into this loop. A model-backed
+//! not served yet, since candidate replays and the gate (P7-04, P7-05) are not wired into this loop. With a verifier
+//! lane ([`Observer::with_oracle_lane`], built by the binary from the `[[oracle]]` sources of the configuration) the
+//! loop measures each pending replay case's oracle against its accepted commit, with no candidate session, and moves
+//! the case to admitted, regression-only, `flaky` or refused by the corpus rules; a failed oracle run leaves it
+//! pending as unscored, never zero, and is retried a bounded number of times. A model-backed
 //! step (a plain-language description of a weakness) is skipped and counted when no model is configured; no model
 //! is configurable yet. On an `os_user` host the journal belongs to another user: the IPC source over
 //! `kordlet_net::ipc` that replaces [`JournalFile`] there is not built yet.
@@ -35,11 +39,12 @@ use std::time::Duration;
 use kordlet_net::LiveGrant;
 use serde_json::{Map, Value};
 
-use crate::corpus::oracle::{CardRecord, CaseKind, assess, build_cases, bundle, min_cases, scope_of};
+use crate::corpus::oracle::{CardRecord, CaseKind, CaseState, assess, build_cases, bundle, min_cases, scope_of};
 use crate::corpus::split::{GATE_DAYS, Split, assign_split};
 use crate::corpus::v1::{IMPORT_CAUSE, V1_BUILTIN, card_record, is_terminal};
 use crate::isolation::{IsolationLevel, ReadProbe, attest};
 use crate::modes::{Custody, Mode};
+use crate::replay::runner::{Measured, OracleLane, measure_oracle, state_after_measuring};
 use crate::store::{CaseRow, EvalStore, Observed, WeaknessRow};
 
 /// The role's configuration.
@@ -51,6 +56,28 @@ pub struct EvalConfig {
     /// The controller's journal directory (holding `journal.db`), read only.
     pub journal_dir: Option<PathBuf>,
     pub poll: Duration,
+    /// Per project, where the verifier lane measures oracles from and which trusted checks it runs.
+    pub oracles: Vec<OracleSource>,
+    /// Where the verifier lane makes its fresh directories (outside the eval directory, which its profile denies).
+    pub lane_dir: Option<PathBuf>,
+}
+
+/// A project's oracle source: its mirror and the project's trusted checks (`{test_file}` in an argument runs the
+/// check once per test file of the accepted commit).
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OracleSource {
+    pub project: String,
+    pub mirror: PathBuf,
+    pub checks: Vec<OracleCheckSpec>,
+}
+
+/// One trusted check of a project.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OracleCheckSpec {
+    pub name: String,
+    pub argv: Vec<String>,
 }
 
 /// The default time between passes once the role has caught up with the journal.
@@ -68,6 +95,10 @@ struct RawConfig {
     journal_dir: Option<PathBuf>,
     #[serde(default)]
     poll_ms: Option<u64>,
+    #[serde(default)]
+    oracle: Vec<OracleSource>,
+    #[serde(default)]
+    lane_dir: Option<PathBuf>,
 }
 
 /// Parses the role's configuration file.
@@ -79,12 +110,36 @@ pub fn parse_config(text: &str) -> Result<EvalConfig, String> {
     if raw.journal_dir.as_deref().is_some_and(|p| !p.is_absolute()) {
         return Err("journal_dir must be an absolute path".into());
     }
+    if raw
+        .lane_dir
+        .as_deref()
+        .is_some_and(|lane| !lane.is_absolute() || lane.starts_with(&raw.eval_dir))
+    {
+        return Err("lane_dir must be an absolute path outside eval_dir".into());
+    }
+    let mut projects = BTreeSet::new();
+    for o in &raw.oracle {
+        if !o.mirror.is_absolute() {
+            return Err("an oracle mirror must be an absolute path".into());
+        }
+        if !projects.insert(o.project.as_str()) {
+            return Err(format!("two oracle sources for project {}", o.project));
+        }
+        if o.checks.is_empty() || o.checks.iter().any(|c| c.argv.is_empty() || c.name.is_empty()) {
+            return Err(format!(
+                "the oracle checks of project {} need a name and a command",
+                o.project
+            ));
+        }
+    }
     Ok(EvalConfig {
         eval_dir: raw.eval_dir,
         custody: Custody::parse(raw.custody.as_deref().unwrap_or("")),
         worker_uid: raw.worker_uid,
         journal_dir: raw.journal_dir,
         poll: Duration::from_millis(raw.poll_ms.unwrap_or(DEFAULT_POLL_MS).clamp(50, 600_000)),
+        oracles: raw.oracle,
+        lane_dir: raw.lane_dir,
     })
 }
 
@@ -335,7 +390,14 @@ pub struct Observer {
     folded: Folded,
     cards: BTreeMap<String, (CardRecord, Split)>,
     cursor: i64,
+    /// The verifier lane that measures pending oracles; without one they stay pending.
+    lane: Option<Box<dyn OracleLane + Send>>,
+    /// Failed oracle runs per card, and the last reason: unscored, retried up to [`MAX_ORACLE_ATTEMPTS`] times.
+    unscored: BTreeMap<String, (u32, String)>,
 }
+
+/// Oracle runs of one card that may fail before the role stops retrying it (it stays pending, unscored).
+pub const MAX_ORACLE_ATTEMPTS: u32 = 3;
 
 impl Observer {
     pub fn new(store: EvalStore, custody: Custody) -> Observer {
@@ -345,7 +407,52 @@ impl Observer {
             folded: Folded::default(),
             cards: BTreeMap::new(),
             cursor: 0,
+            lane: None,
+            unscored: BTreeMap::new(),
         }
+    }
+
+    /// The observer with a verifier lane: each pending replay case's oracle is measured against its accepted
+    /// commit, moving the case to admitted, regression-only, `flaky` or refused.
+    pub fn with_oracle_lane(mut self, lane: Box<dyn OracleLane + Send>) -> Observer {
+        self.lane = Some(lane);
+        self
+    }
+
+    /// Fills `card.checks` from the verifier lane when one of its replay cases awaits it; answers why the oracle
+    /// is unscored when its run failed.
+    fn measure(&mut self, card: &mut CardRecord) -> Option<String> {
+        if !card.checks.is_empty() {
+            return None;
+        }
+        let lane = self.lane.as_mut()?;
+        if let Some((_, reason)) = self
+            .unscored
+            .get(&card.run_id)
+            .filter(|(n, _)| *n >= MAX_ORACLE_ATTEMPTS)
+        {
+            return Some(reason.clone());
+        }
+        for case in build_cases(card) {
+            if !matches!(assess(&case, card), CaseState::Pending(_)) {
+                continue;
+            }
+            match measure_oracle(lane.as_mut(), &case, card) {
+                Measured::Checks(checks) => {
+                    card.checks = checks;
+                    self.unscored.remove(&card.run_id);
+                    return None;
+                }
+                Measured::Unscored(reason) => {
+                    let entry = self.unscored.entry(card.run_id.clone()).or_insert((0, String::new()));
+                    entry.0 += 1;
+                    entry.1 = reason.clone();
+                    return Some(reason);
+                }
+                Measured::Nothing => {}
+            }
+        }
+        None
     }
 
     pub fn store(&self) -> &EvalStore {
@@ -394,16 +501,35 @@ impl Observer {
         }
         let dirty = std::mem::take(&mut self.folded.dirty);
         let mut touched_scopes = BTreeSet::new();
-        for run in dirty {
-            let Some(card) = self.folded.record(&run) else {
+        // A card whose oracle run failed is retried on later passes, up to the attempt cap.
+        let retry: Vec<String> = self
+            .cards
+            .iter()
+            .filter(|(run, (c, _))| {
+                c.checks.is_empty() && self.unscored.get(*run).is_some_and(|(n, _)| *n < MAX_ORACLE_ATTEMPTS)
+            })
+            .map(|(run, _)| run.clone())
+            .collect();
+        let mut work: BTreeSet<String> = dirty;
+        work.extend(retry);
+        for run in work {
+            let Some(mut card) = self.folded.record(&run) else {
                 continue;
             };
             let scope = scope_of(&card);
             if self.effective_mode(&scope).0 == Mode::Off {
                 continue;
             }
+            match self.cards.get(&run) {
+                // Measured before: the measurements stay with the card.
+                Some((known, _)) if card.checks.is_empty() && !known.checks.is_empty() => {
+                    card.checks = known.checks.clone();
+                }
+                _ => {}
+            }
+            let unscored = self.measure(&mut card);
             let split = assign_split(&card.card_id, card.closed_us, now_us);
-            report.cases += self.record_card(&card, split, now_us)?;
+            report.cases += self.record_card(&card, split, now_us, unscored.as_deref())?;
             report.cards += 1;
             touched_scopes.insert(scope);
             self.cards.insert(run, (card, split));
@@ -418,7 +544,8 @@ impl Observer {
         for run in aged {
             if let Some((card, _)) = self.cards.get(&run).cloned() {
                 let split = assign_split(&card.card_id, card.closed_us, now_us);
-                self.record_card(&card, split, now_us)?;
+                let unscored = self.unscored.get(&run).map(|(_, r)| r.clone());
+                self.record_card(&card, split, now_us, unscored.as_deref())?;
                 touched_scopes.insert(scope_of(&card));
                 self.cards.insert(run, (card, split));
             }
@@ -438,14 +565,24 @@ impl Observer {
         Ok(report)
     }
 
-    fn record_card(&self, card: &CardRecord, split: Split, now_us: i64) -> Result<usize, String> {
+    fn record_card(
+        &self,
+        card: &CardRecord,
+        split: Split,
+        now_us: i64,
+        unscored: Option<&str>,
+    ) -> Result<usize, String> {
         let split_name = split_str(split);
         let cases = build_cases(card);
         for case in &cases {
-            let state = assess(case, card);
+            let (state, mut reason) = state_after_measuring(case, card);
+            if let Some(why) = unscored.filter(|_| state == "pending") {
+                // A failed oracle run is unscored, never zero: the case waits for the lane.
+                reason = Some(format!("unscored: {why}"));
+            }
             let mut doc = serde_json::to_value(case).unwrap_or(Value::Null);
             if let Some(o) = doc.as_object_mut() {
-                o.insert("state".into(), Value::String(state.as_str().into()));
+                o.insert("state".into(), Value::String(state.into()));
             }
             let row = CaseRow {
                 id: case.id.clone(),
@@ -453,14 +590,14 @@ impl Observer {
                 card: card.card_id.clone(),
                 kind: case.kind.as_str().into(),
                 split: split_name.into(),
-                state: state.as_str().into(),
-                reason: state.reason().map(str::to_string),
+                state: state.into(),
+                reason,
                 kit: card.kit.clone(),
                 closed_us: card.closed_us,
                 doc,
             };
             self.store.record_case(&row, now_us).map_err(|e| e.to_string())?;
-            if matches!(state, crate::corpus::oracle::CaseState::Refused(_)) {
+            if matches!(state, "refused" | "flaky") {
                 continue;
             }
             if let Some(b) = bundle(case, card) {
@@ -661,8 +798,17 @@ fn stop_on_signal(flag: Arc<AtomicBool>) {
     });
 }
 
-/// Runs the eval role with a grant issued by the binary.
+/// Builds the verifier lane the role measures oracles with, from its configuration; `None` leaves oracles pending.
+pub type LaneFactory<'a> = &'a dyn Fn(&EvalConfig) -> Result<Option<Box<dyn OracleLane + Send>>, String>;
+
+/// Runs the eval role with a grant issued by the binary, without a verifier lane.
 pub fn run(grant: LiveGrant, config: &Path) -> ExitCode {
+    run_with_lane(grant, config, &|_| Ok(None))
+}
+
+/// Runs the eval role with a grant issued by the binary; `lane` builds the verifier lane (the binary wires the
+/// worker's, which this crate cannot depend on).
+pub fn run_with_lane(grant: LiveGrant, config: &Path, lane: LaneFactory<'_>) -> ExitCode {
     let _ = grant.reason();
     let text = match std::fs::read_to_string(config) {
         Ok(t) => t,
@@ -699,6 +845,14 @@ pub fn run(grant: LiveGrant, config: &Path) -> ExitCode {
     let stop = Arc::new(AtomicBool::new(false));
     stop_on_signal(stop.clone());
     let mut observer = Observer::new(store, parsed.custody);
+    match lane(&parsed) {
+        Ok(Some(l)) => observer = observer.with_oracle_lane(l),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("kordlet eval: the verifier lane cannot start: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     match serve(&mut observer, &mut source, &wall_us, parsed.poll, &stop) {
         Ok(r) => {
             println!(
@@ -745,6 +899,16 @@ mod tests {
         let c = parse_config("eval_dir = \"/x\"\njournal_dir = \"/j\"\npoll_ms = 1\n").unwrap();
         assert_eq!(c.poll, Duration::from_millis(50), "the poll is clamped");
         assert_eq!(c.journal_dir.as_deref(), Some(Path::new("/j")));
+        let with_oracle = "eval_dir = \"/e\"\nlane_dir = \"/l\"\n[[oracle]]\nproject = \"demo\"\nmirror = \"/m\"\n\
+                           checks = [{ name = \"unit\", argv = [\"sh\", \"{test_file}\"] }]\n";
+        let c = parse_config(with_oracle).unwrap();
+        assert_eq!(c.oracles[0].checks[0].argv, ["sh", "{test_file}"]);
+        assert!(
+            parse_config(&with_oracle.replace("/l", "/e/lane")).is_err(),
+            "the lane is outside eval_dir"
+        );
+        assert!(parse_config(&with_oracle.replace("\"/m\"", "\"m\"")).is_err());
+        assert!(parse_config(&with_oracle.replace("\"sh\", \"{test_file}\"", "")).is_err());
     }
 
     #[cfg(unix)]
@@ -839,5 +1003,156 @@ mod tests {
         );
         assert!(!tmp.path().join("gate").exists() && !tmp.path().join("sealed").exists());
         assert_eq!(o.store().proposal_count().unwrap(), 0);
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A stand-in for the worker's verifier lane (this crate cannot depend on it): measures the oracle on the
+    /// synthetic mirror with git and `sh`, three runs on the accepted commit and one on the base with the test file in
+    /// place. The first `fail` measurements fail, as a missing toolchain would.
+    struct SyntheticLane {
+        mirror: PathBuf,
+        work: PathBuf,
+        fail: u32,
+        calls: u32,
+    }
+
+    impl OracleLane for SyntheticLane {
+        fn measure(
+            &mut self,
+            r: &crate::replay::runner::OracleRequest,
+        ) -> Result<Vec<crate::corpus::admit::CheckResult>, String> {
+            self.calls += 1;
+            if self.calls <= self.fail {
+                return Err("the toolchain is missing".into());
+            }
+            let run = |dir: &Path, f: &str| {
+                std::process::Command::new("sh")
+                    .arg(f)
+                    .current_dir(dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            };
+            let checkout = |rev: &str, name: &str| {
+                let dir = self.work.join(format!("{name}-{}", self.calls));
+                git(
+                    &self.work,
+                    &[
+                        "clone",
+                        "-q",
+                        &self.mirror.display().to_string(),
+                        &dir.display().to_string(),
+                    ],
+                );
+                git(&dir, &["checkout", "-q", "--detach", rev]);
+                dir
+            };
+            let accepted = checkout(&r.accepted, "accepted");
+            let base = checkout(&r.base, "base");
+            let mut out = Vec::new();
+            for f in &r.test_files {
+                let runs = [run(&accepted, f), run(&accepted, f), run(&accepted, f)];
+                std::fs::create_dir_all(base.join(f).parent().unwrap()).unwrap();
+                std::fs::copy(accepted.join(f), base.join(f)).unwrap();
+                let base_passed = run(&base, f);
+                out.push(crate::corpus::admit::CheckResult {
+                    name: f.clone(),
+                    fail_to_pass: !base_passed,
+                    accepted_runs: runs,
+                    base_passed,
+                });
+            }
+            std::fs::remove_dir_all(&accepted).unwrap();
+            std::fs::remove_dir_all(&base).unwrap();
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn the_observe_loop_moves_a_pending_case_to_admitted_after_measuring_its_oracle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path().join("mirror");
+        std::fs::create_dir_all(&mirror).unwrap();
+        git(&mirror, &["init", "-q"]);
+        std::fs::write(mirror.join("value.txt"), "1\n").unwrap();
+        git(&mirror, &["add", "."]);
+        git(&mirror, &["commit", "-qm", "base"]);
+        let base = git(&mirror, &["rev-parse", "HEAD"]);
+        std::fs::write(mirror.join("value.txt"), "2\n").unwrap();
+        std::fs::create_dir_all(mirror.join("tests")).unwrap();
+        std::fs::write(mirror.join("tests/check.sh"), "grep -q '^2$' value.txt\n").unwrap();
+        git(&mirror, &["add", "."]);
+        git(&mirror, &["commit", "-qm", "accepted"]);
+        let accepted = git(&mirror, &["rev-parse", "HEAD"]);
+        let work = tmp.path().join("lane");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let now = 1_794_700_800_000_000_i64;
+        let closed = (now - 40 * 86_400_000_000) as f64 / 1e6;
+        let run = serde_json::json!({"project": "demo", "idea": "Make the value two", "status": "completed",
+            "created_at": closed - 7200.0, "completed_at": closed});
+        let step = serde_json::json!({"run_id": "r1", "stage": "implement", "status": "succeeded", "cycle": 0,
+            "started_at": closed - 3600.0, "completed_at": closed - 1800.0,
+            "result": {"ok": true, "data": {"git": {"base_commit": base, "head": accepted,
+                "changed_files": ["value.txt", "tests/check.sh"]}}}});
+        let mut rows = Rows(vec![
+            fields(1, "run", "r1", run, None),
+            fields(2, "step", "s1", step, None),
+        ]);
+        let replay_state = |o: &Observer| {
+            let c = o.store().cases("project:demo").unwrap();
+            let c = c.iter().find(|c| c.kind == "replay.implement").unwrap();
+            (c.state.clone(), c.reason.clone())
+        };
+
+        // Without a lane the case is pending.
+        let dir = tmp.path().join("eval-a");
+        let store = EvalStore::open(&dir, Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let mut plain = Observer::new(store, Custody::SharedUser);
+        plain.pass(&mut rows, now).unwrap();
+        assert_eq!(replay_state(&plain).0, "pending");
+
+        // With a lane whose first oracle run fails: unscored and still pending, then admitted on the retry.
+        let dir = tmp.path().join("eval-b");
+        let store = EvalStore::open(&dir, Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let lane = SyntheticLane {
+            mirror: mirror.clone(),
+            work: work.clone(),
+            fail: 1,
+            calls: 0,
+        };
+        let mut o = Observer::new(store, Custody::SharedUser).with_oracle_lane(Box::new(lane));
+        o.pass(&mut rows, now).unwrap();
+        let (state, reason) = replay_state(&o);
+        assert_eq!(state, "pending", "a failed oracle run is unscored, never zero");
+        assert!(reason.unwrap().starts_with("unscored: the toolchain is missing"));
+        o.pass(&mut rows, now + 1).unwrap();
+        assert_eq!(replay_state(&o), ("admitted".to_string(), None));
+        // Measured once: a later pass does not run the oracle again.
+        o.pass(&mut rows, now + 2).unwrap();
+        assert_eq!(replay_state(&o).0, "admitted");
     }
 }

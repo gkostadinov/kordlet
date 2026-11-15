@@ -2,5 +2,5 @@
 package = "P7-04"
 
 [added]
-kordlet-eval = 4
-kordlet-worker = 2
+kordlet-eval = 9
+kordlet-worker = 4
