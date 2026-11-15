@@ -1415,7 +1415,7 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
             if !matches!(&review, Value::String(h) if allowed.contains(h)) {
                 review = planner;
             }
-            let vars = review_brief(ctx.view, &run_row.cur);
+            let vars = review_brief_on_kit(ctx, &run_row.cur, review.as_str().unwrap_or_default());
             let prompt = crate::prompts::render_step(
                 ctx,
                 &run_row.cur,
@@ -1462,6 +1462,39 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
         _ => {}
     }
     Ok(out)
+}
+
+/// The kit file holding the blocking review standard.
+pub const RUBRIC_PATH: &str = "review/rubric.md";
+/// The kit file holding the review texts composed around the rubric (`[destination_update] addition`).
+pub const STANDARDS_PATH: &str = "review/standards.toml";
+
+/// [`review_brief`] for a review of `run` that runs on `executor`, with the review texts from the kit the card runs
+/// on (P7-01, P7-07): the blocking standard from its `review/rubric.md` and the destination-update addition from its
+/// `review/standards.toml`, read through the same layers the brief is rendered from
+/// ([`crate::prompts::step_data`]). A layer that does not resolve reads the builtin files, which hold v1's texts.
+/// Without a layer above L0 nothing is read and the brief is exactly [`review_brief`]'s.
+pub fn review_brief_on_kit(ctx: &Ctx<'_>, run: &Map<String, Value>, executor: &str) -> ReviewBriefVars {
+    let mut vars = review_brief(ctx.view, run);
+    if crate::command::kit::step_layers(ctx.view, run, executor, ctx.now).is_empty() {
+        return vars;
+    }
+    if let Some(rubric) = crate::prompts::step_data(ctx, run, executor, RUBRIC_PATH) {
+        vars.standard = rubric.into_owned();
+    }
+    if !vars.destination_update.is_empty()
+        && let Some(addition) = crate::prompts::step_data(ctx, run, executor, STANDARDS_PATH)
+            .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
+            .and_then(|t| {
+                t.get("destination_update")?
+                    .get("addition")?
+                    .as_str()
+                    .map(str::to_string)
+            })
+    {
+        vars.destination_update = addition;
+    }
+    vars
 }
 
 /// The review brief's variables (`_review_brief`, `controller.py:1551-1571`): the blocking standard, the

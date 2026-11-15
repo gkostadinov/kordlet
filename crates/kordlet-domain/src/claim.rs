@@ -631,16 +631,14 @@ fn grant(
         let profile = work.with(|c| seams.effective_profile(c.view, c.config, worker_id, &harness))?;
         job.insert("harness_profile".into(), profile);
     }
-    // The kit the attempt runs on (P7-01, P7-07): the card's kit as of its start, the one its prompt was rendered
-    // from, recorded on the step for the worker's session record and the eval's attribution. The builtin kit alone
-    // records nothing, so the claim stays v1's.
+    // The kit the attempt runs on (P7-01, P7-07): the card's kit as of its start (a workspace answer's: the project's
+    // as of the step's creation), the one its prompt was rendered from, recorded on the step for the worker's session
+    // record and the eval's attribution. The builtin kit alone records nothing, so the claim stays v1's.
     let kit = job
         .get("harness")
         .filter(|h| truthy(h))
         .and_then(Value::as_str)
-        .and_then(|harness| {
-            work.with(|c| crate::prompts::step_kit(c.view, c.prompts, &run_doc, step.stage(), harness))
-        });
+        .and_then(|harness| work.with(|c| crate::prompts::step_kit(c.view, c.prompts, &run_doc, &job, harness)));
     match kit {
         Some(kit) => {
             job.insert("kit_hash".into(), Value::from(kit.hash));

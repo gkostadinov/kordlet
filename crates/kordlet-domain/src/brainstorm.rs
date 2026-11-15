@@ -1586,7 +1586,11 @@ fn queue_round(
         conversation,
         instructions: ROUND_INSTRUCTIONS.to_string(),
     });
-    let prompt = ctx.prompts.render(PromptKey::BrainstormRound, &vars).text;
+    // From the kit the run's card runs on, on the brain's executor (P7-01, P7-07); the claim records it.
+    let prompt = match run.to_v1().as_object() {
+        Some(doc) => crate::prompts::render_step(ctx, doc, s(draft, "brain_harness"), &vars).text,
+        None => ctx.prompts.render(PromptKey::BrainstormRound, &vars).text,
+    };
     let now = ctx.now;
     put_run(
         events,

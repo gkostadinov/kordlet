@@ -44,6 +44,28 @@ pub struct Briefs {
     memory: Mutex<Memory>,
     settings: Settings,
     clock: Arc<dyn Clock>,
+    /// The engine's prompts, for the memory settings of a job on a kit above the builtin ([`Briefs::settings_for`]).
+    prompts: Option<Arc<dyn kordlet_domain::Prompts + Send + Sync>>,
+}
+
+/// The layers above L0 a claimed job's attempt records (`kit_layers`: `L0`, then `L<n>:<variant>`), or `None` when
+/// it records none (the builtin kit alone) or anything malformed.
+pub fn job_layers(job: &Map<String, Value>) -> Option<Vec<(u8, String)>> {
+    let layers = job.get("kit_layers")?.as_array()?;
+    let mut out = Vec::new();
+    for label in layers {
+        let label = label.as_str()?;
+        if label == "L0" {
+            continue;
+        }
+        let (layer, variant) = label.split_once(':')?;
+        let n: u8 = layer.strip_prefix('L')?.parse().ok()?;
+        if !(1..=4).contains(&n) || variant.is_empty() {
+            return None;
+        }
+        out.push((n, variant.to_string()));
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn text<'a>(job: &'a Map<String, Value>, key: &str) -> &'a str {
@@ -95,6 +117,37 @@ impl Briefs {
             memory: Mutex::new(memory),
             settings,
             clock,
+            prompts: None,
+        }
+    }
+
+    /// Reads a job's memory settings from the kit its attempt runs on through `prompts` (P7-01, P7-07).
+    pub fn with_prompts(mut self, prompts: Arc<dyn kordlet_domain::Prompts + Send + Sync>) -> Briefs {
+        self.prompts = Some(prompts);
+        self
+    }
+
+    /// The memory settings of a claimed job: `retrieval.toml` and `memory/core.toml` of the kit its attempt records
+    /// (`kit_layers`), read through the same layers as its prompt (`Prompts::data_layered`, which falls back to the
+    /// builtin files). A job on the builtin kit alone, or whose kit's files do not parse, uses the service's settings.
+    pub fn settings_for(&self, job: &Map<String, Value>) -> std::borrow::Cow<'_, Settings> {
+        let layered = self
+            .prompts
+            .as_ref()
+            .zip(job_layers(job))
+            .and_then(|(prompts, layers)| {
+                let mut tree = kordlet_kit::format::KitTree::new();
+                for path in [Settings::RETRIEVAL, Settings::CORE] {
+                    tree.insert(
+                        path,
+                        kordlet_kit::format::KitFile::text(prompts.data_layered(&layers, path)?.into_owned()),
+                    );
+                }
+                Settings::from_tree(&tree).ok()
+            });
+        match layered {
+            Some(settings) => std::borrow::Cow::Owned(settings),
+            None => std::borrow::Cow::Borrowed(&self.settings),
         }
     }
 
@@ -114,10 +167,11 @@ impl Briefs {
         };
         let step = text(map, "id").to_string();
         let attempt = map.get("attempt").and_then(Value::as_i64).unwrap_or(0);
+        let settings = self.settings_for(map);
         let compiled = compile(
             &self.memory(),
             &principal,
-            &self.settings,
+            &settings,
             &query_of(map),
             AsOf::now(self.clock.now().0),
             &credit::session_key(&step, attempt),
@@ -227,7 +281,7 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
         tracing::warn!(target: "kordlet::memory", error = %e, "the kit's memory settings do not parse; using defaults");
         Settings::builtin()
     });
-    let briefs = Arc::new(Briefs::new(memory, settings, deps.clock.clone()));
+    let briefs = Arc::new(Briefs::new(memory, settings, deps.clock.clone()).with_prompts(deps.prompts.clone()));
     let handle = deps.handle.clone();
     let state = briefs.clone();
     let cards = consolidation(deps, &path);
@@ -362,6 +416,65 @@ mod tests {
             .query_row("SELECT sum(helpful) FROM facts", [], |r| r.get(0))
             .unwrap();
         assert!(helpful > 0.0);
+    }
+
+    // P7-01, P7-07: a job on a kit above the builtin compiles its brief with that kit's memory settings, read through
+    // the layers its attempt records; a job on the builtin kit alone, or with malformed layers, uses the service's.
+    #[test]
+    fn a_job_on_a_promoted_kit_reads_its_memory_settings_from_that_kit() {
+        use kordlet_domain::prompts::{Layers, PromptKey, PromptVars, Rendered};
+        struct Layered(kordlet_kit::Kit);
+        impl kordlet_domain::Prompts for Layered {
+            fn render(&self, key: PromptKey, vars: &PromptVars) -> Rendered {
+                self.0.render(key, vars)
+            }
+            fn data(&self, path: &str) -> Option<&str> {
+                self.0.data(path)
+            }
+            fn data_paths(&self, prefix: &str) -> Vec<&str> {
+                self.0.data_paths(prefix)
+            }
+            fn data_layered(&self, layers: &Layers, path: &str) -> Option<std::borrow::Cow<'_, str>> {
+                let text = self.0.data(path)?;
+                Some(match path {
+                    Settings::RETRIEVAL if layers == [(3, "v".repeat(64))] => {
+                        std::borrow::Cow::Owned(text.replace("search_limit = 64", "search_limit = 3"))
+                    }
+                    _ => std::borrow::Cow::Borrowed(text),
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let b = briefs(dir.path()).with_prompts(Arc::new(Layered(kordlet_kit::Kit::load_embedded())));
+        let builtin = Settings::builtin();
+        let plain = job("implement");
+        assert_eq!(*b.settings_for(plain.as_object().unwrap()), builtin);
+        assert!(matches!(
+            b.settings_for(plain.as_object().unwrap()),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let mut on_kit = job("implement");
+        on_kit["kit_layers"] = json!(["L0", format!("L3:{}", "v".repeat(64))]);
+        let settings = b.settings_for(on_kit.as_object().unwrap());
+        assert_eq!(settings.search_limit, 3);
+        assert_eq!(
+            Settings {
+                search_limit: builtin.search_limit,
+                ..settings.into_owned()
+            },
+            builtin
+        );
+        for bad in [
+            json!(["L0"]),
+            json!(["L0", "L9:x"]),
+            json!(["L3"]),
+            json!("L3:x"),
+            json!([3]),
+        ] {
+            let mut j = job("implement");
+            j["kit_layers"] = bad.clone();
+            assert_eq!(*b.settings_for(j.as_object().unwrap()), builtin, "{bad}");
+        }
     }
 
     #[test]

@@ -348,7 +348,7 @@ fn moved_in(
         gs(&moved, "target_head").unwrap_or_default(),
     );
     let vars = PromptVars::DestinationUpdate(vars);
-    let prompt = work.ctx.prompts.render(vars.key(), &vars).text;
+    let prompt = crate::ci_recovery::render(work.ctx, &run, &harness, vars);
     let title = format!("Bring the verified change up to date with {target}");
     let plan = one_task_plan(&title, "integrate-results", &title, &prompt, &harness);
     let deploy = is_true(g(g(&run, "terminal_permissions"), "deploy"));

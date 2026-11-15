@@ -961,13 +961,28 @@ fn message_inner(
     let facts_text = Json::Obj(run_obj).dumps(false);
     let recent_text = Json::Arr(recent_items).dumps(true);
     let conversation = format!("\nConversation:\n{recent_text}");
+    let mut harness = run.brain_harness.get().cloned().unwrap_or_else(|| "codex".to_string());
+    let policies = effective_projects(ctx.view, ctx.config);
+    let project = policies.get(run.project()).cloned().unwrap_or(json!({}));
+    let permitted: Vec<String> = match project.get("allowed_harnesses").and_then(Value::as_array) {
+        Some(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        None => vec!["codex".to_string(), "claude".to_string()],
+    };
+    if !permitted.contains(&harness) && !permitted.is_empty() {
+        harness = permitted[0].clone();
+    }
+    // From the kit the run's card runs on, on the answering executor; an answer in a project's workspace
+    // conversation has no card and uses the project's kit (`command::kit::step_layers`). The claim records it.
     let render = |ctx: &Ctx<'_>, context_text: &str| -> String {
         let vars = PromptVars::EvidenceAnswer(EvidenceAnswerVars {
             question: text.clone(),
             context: context_text.to_string(),
             facts: facts_text.clone(),
         });
-        ctx.prompts.render(PromptKey::EvidenceAnswer, &vars).text
+        match run_doc.as_object() {
+            Some(doc) => crate::prompts::render_step(ctx, doc, &harness, &vars).text,
+            None => ctx.prompts.render(PromptKey::EvidenceAnswer, &vars).text,
+        }
     };
     let budget = 29500usize.saturating_sub(
         render(ctx, &conversation)
@@ -991,16 +1006,6 @@ fn message_inner(
         evidence_items.remove(0);
     }
     let prompt = render(ctx, &format!("{}{conversation}", encode(&evidence_items)));
-    let mut harness = run.brain_harness.get().cloned().unwrap_or_else(|| "codex".to_string());
-    let policies = effective_projects(ctx.view, ctx.config);
-    let project = policies.get(run.project()).cloned().unwrap_or(json!({}));
-    let permitted: Vec<String> = match project.get("allowed_harnesses").and_then(Value::as_array) {
-        Some(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
-        None => vec!["codex".to_string(), "claude".to_string()],
-    };
-    if !permitted.contains(&harness) && !permitted.is_empty() {
-        harness = permitted[0].clone();
-    }
     let probe = json!({"stage": "answer", "status": "queued", "harness": harness, "project": run.project(), "requirements": {}});
     let dispatch = answer_dispatch(host, ctx, &probe, &run);
     let configured_workers = ctx.config.get("evidence_answer_workers").is_some_and(truthy);

@@ -1682,8 +1682,14 @@ pub fn failure_signature(job_id: &Value, attempt: &Value, failure: &Value) -> St
     sha256_hex(&py_dumps(&value, true))
 }
 
-fn render(ctx: &Ctx<'_>, vars: crate::prompts::PromptVars) -> String {
-    ctx.prompts.render(vars.key(), &vars).text
+/// Renders the text of an integration (a CI repair, a destination update) of `run` that runs on `harness`, from the
+/// kit `run`'s card runs on: the integration continues that card (`command::kit::card_of_run`), so its implement
+/// attempt records the same kit (P7-01, P7-07).
+pub(crate) fn render(ctx: &Ctx<'_>, run: &Value, harness: &Value, vars: crate::prompts::PromptVars) -> String {
+    match run.as_object() {
+        Some(doc) => crate::prompts::render_step(ctx, doc, harness.as_str().unwrap_or_default(), &vars).text,
+        None => ctx.prompts.render(vars.key(), &vars).text,
+    }
 }
 
 /// v1 `handle_failure` (`ci_recovery.py:214-288`), inside the completion: a validated, known CI receipt of a merge
@@ -1806,7 +1812,10 @@ pub fn handle_failure_with(
         g(&failure, "checks"),
         &diagnostic,
     );
-    let prompt = clip(&render(work.ctx, crate::prompts::PromptVars::CiRepair(vars)), 12_000);
+    let prompt = clip(
+        &render(work.ctx, &run_doc, &harness, crate::prompts::PromptVars::CiRepair(vars)),
+        12_000,
+    );
     let plan = one_task_plan(
         "Repair failed CI on the current target branch",
         "repair-ci",
@@ -3084,6 +3093,99 @@ mod tests {
         );
         // The same failure seen again is idempotent.
         assert!(fail(&mut world).is_empty());
+    }
+
+    // P7-01, P7-07: the repair text is rendered from the kit the failed card runs on, and the integration that runs it
+    // continues that card, so its implement attempt records the same kit. Without a champion nothing changes.
+    #[test]
+    fn the_repair_text_is_on_the_failed_cards_kit_and_its_integration_continues_that_card() {
+        use crate::prompts::{KitRecord, Layers, PromptKey, PromptVars, Prompts, Rendered};
+        use kordlet_types::events::kit::{ChampionSet, KitEvent};
+        struct Layered;
+        impl Prompts for Layered {
+            fn render(&self, key: PromptKey, vars: &PromptVars) -> Rendered {
+                V1Kit.render(key, vars)
+            }
+            fn data(&self, _: &str) -> Option<&str> {
+                None
+            }
+            fn data_paths(&self, _: &str) -> Vec<&str> {
+                Vec::new()
+            }
+            fn render_layered(&self, layers: &Layers, key: PromptKey, vars: &PromptVars) -> Rendered {
+                let mut r = V1Kit.render(key, vars);
+                r.text = format!("[{layers:?}] {}", r.text);
+                r
+            }
+            fn resolved(&self, layers: &Layers) -> Option<KitRecord> {
+                Some(KitRecord {
+                    hash: "k".repeat(64),
+                    layers: layers.iter().map(|(n, v)| format!("L{n}:{v}")).collect(),
+                })
+            }
+        }
+        let started = NOW.0 - 3_600_000_000;
+        let build = || {
+            let mut world = World::new();
+            world.patch("run", "run-root", json!({"created_at": rfc3339(TsUs(started))}));
+            with_failure(&mut world, ci_failure(NOW_S));
+            world
+        };
+        let fail_on = |world: &mut World, prompts: &dyn Prompts| {
+            let run = world.typed_run("run-root");
+            let step = world.typed_step("job-merge");
+            let mut ctx = Ctx {
+                view: &world.view,
+                now: world.now,
+                config: &world.config,
+                flags: &world.flags,
+                prompts,
+                entropy: &mut world.entropy,
+            };
+            let events = handle_failure_with(&mut ctx, &run, &step, &FAKE).expect("handled");
+            world.apply(&events);
+            events
+        };
+        // No champion: the layered kit is never asked.
+        let (mut plain, mut layered) = (build(), build());
+        assert_eq!(fail_on(&mut plain, &V1Kit), fail_on(&mut layered, &Layered));
+        // A champion for the project from before the card started.
+        let variant = "a".repeat(64);
+        let mut world = build();
+        world.apply(&[NewEvent {
+            stream: "kit:project:demo".into(),
+            event: kordlet_types::Event::Kit(KitEvent::ChampionSet(ChampionSet {
+                scope: "project:demo".into(),
+                variant: Some(variant.clone()),
+                previous: None,
+                reason: "promoted".into(),
+                at_us: started - 1,
+                cause: None,
+            })),
+            actor: "eval".into(),
+            cause: None,
+            corr: None,
+        }]);
+        fail_on(&mut world, &Layered);
+        let child_id = world.state("run-root")["active_run_id"].as_str().unwrap().to_string();
+        let implement = world
+            .steps(&child_id)
+            .into_iter()
+            .find(|j| j["stage"] == json!("implement"))
+            .unwrap();
+        let prompt = implement["prompt"].as_str().unwrap();
+        assert!(
+            prompt.starts_with(&format!("[[(3, \"{variant}\")]] Repair the known CI regression")),
+            "{prompt}"
+        );
+        let root = world.run("run-root");
+        let child = world.run(&child_id);
+        let (root, child) = (root.as_object().unwrap(), child.as_object().unwrap());
+        let card = crate::command::kit::card_of_run(&world.view, root);
+        assert_eq!(card, Some(("card-root".to_string(), TsUs(started))));
+        assert_eq!(crate::command::kit::card_of_run(&world.view, child), card);
+        let kit = crate::prompts::step_kit(&world.view, &Layered, child, implement.as_object().unwrap(), "codex");
+        assert_eq!(kit.map(|k| k.layers), Some(vec![format!("L3:{variant}")]));
     }
 
     #[test]

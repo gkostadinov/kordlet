@@ -229,10 +229,53 @@ pub fn layer_keys(executor: &str, project: &str) -> [(u8, String); 4] {
     ]
 }
 
+/// The most continuation links [`card_of_run`] follows back to the card an integration continues.
+pub const LINEAGE_DEPTH: usize = 16;
+
+/// Whether `run` is a project's workspace conversation (`kind: workspace`): a question about the whole project, not
+/// about a card.
+pub fn is_workspace(run: &Map<String, Value>) -> bool {
+    run.get("kind").and_then(Value::as_str) == Some("workspace")
+}
+
 /// The card a run belongs to and when that card started. The card is the run's board card (`card_id`), or the run
 /// itself when it has none; it started when its first run was created (the card's earlier runs, `run_id` and
-/// `run_history`, and this one), so a retried card keeps its start. `None` when no creation time parses.
+/// `run_history`, and this one), so a retried card keeps its start. An integration created from a verified run (a CI
+/// repair or a destination update: `continuation.seed_mode` `integration`, `continuation.source_run_id`) continues
+/// that run's card, so it runs on the kit of the work it carries on, and the text its parent rendered for it agrees
+/// with what its attempts record. A snapshot follow-up is new work and its own card. The lineage is followed at most
+/// [`LINEAGE_DEPTH`] links and never into a workspace conversation. `None` when no creation time parses.
 pub fn card_of_run(view: &dyn View, run: &Map<String, Value>) -> Option<(String, TsUs)> {
+    let mut current = run.clone();
+    let mut seen = vec![
+        current
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    ];
+    for _ in 0..LINEAGE_DEPTH {
+        let continuation = current.get("continuation");
+        let source = continuation
+            .filter(|c| c.get("seed_mode").and_then(Value::as_str) == Some("integration"))
+            .and_then(|c| c.get("source_run_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && !seen.iter().any(|s| s == id));
+        let Some(parent) = source
+            .and_then(|id| view.run(id))
+            .and_then(|r| crate::entities::run::V1Entity::to_v1(&r).as_object().cloned())
+            .filter(|p| !is_workspace(p))
+        else {
+            break;
+        };
+        seen.push(parent.get("id").and_then(Value::as_str).unwrap_or_default().to_string());
+        current = parent;
+    }
+    own_card(view, &current)
+}
+
+/// [`card_of_run`] of the run itself, without following a continuation.
+fn own_card(view: &dyn View, run: &Map<String, Value>) -> Option<(String, TsUs)> {
     let created = |r: &Map<String, Value>| {
         r.get("created_at")
             .and_then(Value::as_str)
@@ -264,15 +307,35 @@ pub fn card_of_run(view: &dyn View, run: &Map<String, Value>) -> Option<(String,
     Some((card_id.unwrap_or(run_id).to_string(), started?))
 }
 
+/// The kit a step without a card runs on in `scope` as of `at`: the champion, or during a canary the baseline, since
+/// only cards are in a slice.
+pub fn kit_without_card(view: &dyn View, scope: &str, at: TsUs) -> Option<String> {
+    let d = doc(view, scope)?;
+    let champion = champion_at(&d, at.0);
+    match canary_at(&d, at.0) {
+        Some(c) if c.phase == CanaryPhase::Canary && champion.as_deref() == Some(c.candidate.as_str()) => c.baseline,
+        _ => champion,
+    }
+}
+
 /// The variant of each layer above L0 a step of `run` that runs on `executor` uses, least specific first, as
 /// `(layer number, variant)`: [`kit_for_card`] for each of [`layer_keys`] as of the card's start ([`card_of_run`]).
-/// Empty means the builtin kit alone, which is every installation without a champion pointer.
-pub fn step_layers(view: &dyn View, run: &Map<String, Value>, executor: &str) -> Vec<(u8, String)> {
+/// A step without a card, an evidence answer in a project's workspace conversation ([`is_workspace`]), uses the
+/// project's kit as of `at`, the step's creation ([`kit_without_card`]): no card is chosen, sliced or recorded for it,
+/// only the kit. `at` is not read for any other run. Empty means the builtin kit alone, which is every installation
+/// without a champion pointer.
+pub fn step_layers(view: &dyn View, run: &Map<String, Value>, executor: &str, at: TsUs) -> Vec<(u8, String)> {
     let project = run.get("project").and_then(Value::as_str).unwrap_or_default();
     let keys = layer_keys(executor, project);
     // Without a kit document in scope there is nothing to choose: the common case answers before reading the card.
     if keys.iter().all(|(_, key)| doc(view, key).is_none()) {
         return Vec::new();
+    }
+    if is_workspace(run) {
+        return keys
+            .into_iter()
+            .filter_map(|(layer, key)| kit_without_card(view, &key, at).map(|v| (layer, v)))
+            .collect();
     }
     let Some((card, started)) = card_of_run(view, run) else {
         return Vec::new();
@@ -1248,11 +1311,24 @@ mod dispatch_tests {
         fn render(&self, key: PromptKey, vars: &PromptVars) -> Rendered {
             NoKit.render(key, vars)
         }
-        fn data(&self, _: &str) -> Option<&str> {
-            None
+        fn data(&self, path: &str) -> Option<&str> {
+            (path == crate::pipeline::RUBRIC_PATH).then_some("the builtin rubric")
         }
         fn data_paths(&self, _: &str) -> Vec<&str> {
             Vec::new()
+        }
+        fn data_layered(&self, layers: &Layers, path: &str) -> Option<std::borrow::Cow<'_, str>> {
+            let from: Vec<String> = layers.iter().map(|(n, v)| format!("L{n}:{}", &v[..4])).collect();
+            let text = match path {
+                crate::pipeline::STANDARDS_PATH => {
+                    format!(
+                        "[destination_update]\naddition = \" integrate from {}\"\n",
+                        from.join(",")
+                    )
+                }
+                _ => format!("{path} from {}", from.join(",")),
+            };
+            Some(std::borrow::Cow::Owned(text))
         }
         fn render_layered(&self, layers: &Layers, key: PromptKey, _: &PromptVars) -> Rendered {
             let from: Vec<String> = layers.iter().map(|(n, v)| format!("L{n}:{}", &v[..4])).collect();
@@ -1427,6 +1503,149 @@ mod dispatch_tests {
         }
     }
 
+    /// Every prompt key, with empty variables.
+    fn every_prompt() -> Vec<PromptVars> {
+        use crate::prompts::*;
+        vec![
+            PromptVars::PlanBrief(PlanBriefVars::default()),
+            PromptVars::ImplementTask(ImplementTaskVars::default()),
+            PromptVars::RepairPrefix(RepairPrefixVars::default()),
+            PromptVars::ReviewBrief(ReviewBriefVars::default()),
+            PromptVars::EvidenceAnswer(EvidenceAnswerVars::default()),
+            PromptVars::BrainstormRound(BrainstormRoundVars::default()),
+            PromptVars::CombineParallel(CombineParallelVars::default()),
+            PromptVars::DestinationUpdate(DestinationUpdateVars::default()),
+            PromptVars::CiRepair(CiRepairVars::default()),
+        ]
+    }
+
+    fn with_ctx<T>(w: &mut World, prompts: &dyn Prompts, f: impl FnOnce(&Ctx<'_>) -> T) -> T {
+        let ctx = Ctx {
+            view: &w.view,
+            now: w.now,
+            config: &w.config,
+            flags: &w.flags,
+            prompts,
+            entropy: &mut w.entropy,
+        };
+        f(&ctx)
+    }
+
+    /// The world of [`world`] with its queued step at `stage`, in a workspace conversation when `workspace`.
+    fn staged(card: Option<&str>, stage: &str, workspace: bool) -> World {
+        let mut w = world(card, T0 - 10 * MIN, None);
+        let mut step = w.view.step("job-1").unwrap().to_v1();
+        step["stage"] = json!(stage);
+        if stage == "answer" {
+            // An evidence answer is routed by policy at once; an agent answer waits on the router.
+            step["evidence_only"] = json!(true);
+        }
+        step["created_at"] = json!(crate::lease::v1_now(w.now));
+        w.put_step(step);
+        if workspace {
+            let mut run = w.view.run("run-1").unwrap().to_v1();
+            run["kind"] = json!("workspace");
+            w.put_run(run);
+        }
+        w
+    }
+
+    // The paths this follow-up moved onto the card's kit (a brainstorm round, an answer, a workspace answer, the text
+    // of a CI repair or a destination update, the review rubric) are byte-identical without a champion: the overlay
+    // is never asked, and every claim is exactly the plain kit's (an implement or a review claim waits on the
+    // router; the earlier test and `step_kit` cover those stages).
+    #[test]
+    fn without_a_champion_every_prompt_data_file_and_claim_is_exactly_the_plain_kits() {
+        for (card, stage, workspace) in [
+            (Some(slice_card(true)), "brainstorm", false),
+            (Some(slice_card(false)), "answer", false),
+            (None, "answer", true),
+        ] {
+            let build = || {
+                let mut w = staged(card.as_deref(), stage, workspace);
+                w.view
+                    .apply_events(&[moved_in("project:other", &"a".repeat(64), T0 - 120 * MIN)]);
+                w
+            };
+            let (mut plain, mut layered) = (build(), build());
+            let a = claim(&mut plain, &NoKit);
+            let b = claim(&mut layered, &Overlay);
+            assert!(a == b, "{stage}: {a:?} != {b:?}");
+            let granted = job(&b);
+            assert!(granted.get("kit_hash").is_none() && granted.get("kit_layers").is_none());
+            assert_eq!(
+                serde_json::to_string(&job(&a)).unwrap(),
+                serde_json::to_string(&granted).unwrap()
+            );
+            let run = layered.view.run("run-1").unwrap().to_v1();
+            let run = run.as_object().unwrap();
+            for vars in every_prompt() {
+                let ours = with_ctx(&mut layered, &Overlay, |c| {
+                    crate::prompts::render_step(c, run, "codex", &vars)
+                });
+                assert_eq!(ours, NoKit.render(vars.key(), &vars), "{stage} {:?}", vars.key());
+            }
+            with_ctx(&mut layered, &Overlay, |c| {
+                for path in [crate::pipeline::RUBRIC_PATH, crate::pipeline::STANDARDS_PATH] {
+                    assert_eq!(
+                        crate::prompts::step_data(c, run, "codex", path).as_deref(),
+                        Overlay.data(path)
+                    );
+                }
+                let mut update = run.clone();
+                update.insert("recovery_kind".into(), json!("destination_update"));
+                for r in [run, &update] {
+                    assert_eq!(
+                        crate::pipeline::review_brief_on_kit(c, r, "codex"),
+                        crate::pipeline::review_brief(c.view, r)
+                    );
+                }
+            });
+        }
+    }
+
+    // With a champion, a brainstorm round, an answer (a workspace one too) and a review read the card's kit, and the
+    // attempt records it (an implement or a review claim waits on the router; `step_kit` covers those stages).
+    #[test]
+    fn with_a_champion_the_new_paths_render_and_read_from_the_cards_kit_and_record_it() {
+        let a = "a".repeat(64);
+        let card = slice_card(true);
+        for (stage, workspace) in [
+            ("brainstorm", false),
+            ("answer", false),
+            ("answer", true),
+            ("plan", false),
+        ] {
+            let mut w = staged(Some(&card), stage, workspace);
+            w.view.apply_events(&[moved(&a, T0 - 120 * MIN)]);
+            let run = w.view.run("run-1").unwrap().to_v1();
+            let run = run.as_object().unwrap().clone();
+            for vars in every_prompt() {
+                let ours = with_ctx(&mut w, &Overlay, |c| {
+                    crate::prompts::render_step(c, &run, "codex", &vars)
+                });
+                assert_eq!(ours.text, format!("{} from L3:aaaa", vars.key().name()));
+            }
+            with_ctx(&mut w, &Overlay, |c| {
+                let plain = crate::pipeline::review_brief(c.view, &run);
+                let brief = crate::pipeline::review_brief_on_kit(c, &run, "codex");
+                assert_eq!(brief.standard, "review/rubric.md from L3:aaaa");
+                assert_eq!(brief.destination_update, "", "no destination update, no addition");
+                assert_eq!((brief.repair_rounds, brief.idea), (plain.repair_rounds, plain.idea));
+                let mut update = run.clone();
+                update.insert("recovery_kind".into(), json!("destination_update"));
+                assert_eq!(
+                    crate::pipeline::review_brief_on_kit(c, &update, "codex").destination_update,
+                    " integrate from L3:aaaa"
+                );
+            });
+            let granted = job(&claim(&mut w, &Overlay));
+            assert_eq!(granted["kit_layers"], json!(["L0", format!("L3:{a}")]), "{stage}");
+            let step = w.view.step("job-1").unwrap().to_v1();
+            assert_eq!(step["kit_hash"], granted["kit_hash"]);
+        }
+    }
+
     #[test]
     fn a_card_in_the_canary_slice_gets_the_candidates_prompt_and_its_attempt_records_that_kit() {
         let (a, b) = ("a".repeat(64), "b".repeat(64));
@@ -1499,15 +1718,106 @@ mod dispatch_tests {
             card_of_run(&w.view, run),
             Some(("run-1".to_string(), TsUs(T0 - 10 * MIN)))
         );
-        assert_eq!(step_layers(&w.view, run, "codex"), vec![(3, "a".repeat(64))]);
-        // Only the stages rendered from the card's kit record it; an answer or a brainstorm round still renders
-        // from the builtin kit, so its attempt records none.
+        assert_eq!(step_layers(&w.view, run, "codex", TsUs(T0)), vec![(3, "a".repeat(64))]);
+        // Every stage whose prompt is rendered from the card's kit records it, a brainstorm round and an answer
+        // included; a stage that renders no prompt records none.
         use crate::prompts::step_kit;
-        assert!(step_kit(&w.view, &Overlay, run, "plan", "codex").is_some());
-        assert!(step_kit(&w.view, &Overlay, run, "answer", "codex").is_none());
-        assert!(step_kit(&w.view, &Overlay, run, "brainstorm", "codex").is_none());
+        let step = |stage: &str| {
+            json!({"stage": stage, "created_at": iso(T0)})
+                .as_object()
+                .cloned()
+                .unwrap()
+        };
+        for stage in ["plan", "implement", "review", "brainstorm", "answer"] {
+            assert!(
+                step_kit(&w.view, &Overlay, run, &step(stage), "codex").is_some(),
+                "{stage}"
+            );
+        }
+        for stage in ["test", "merge", "deploy", ""] {
+            assert!(
+                step_kit(&w.view, &Overlay, run, &step(stage), "codex").is_none(),
+                "{stage}"
+            );
+        }
         let mut bad = run.clone();
         bad.insert("created_at".into(), json!("yesterday"));
-        assert!(step_layers(&w.view, &bad, "codex").is_empty());
+        assert!(step_layers(&w.view, &bad, "codex", TsUs(T0)).is_empty());
+    }
+
+    // An answer in a project's workspace conversation has no card: it runs on the project's kit as of the step's
+    // creation, never on a canary candidate, and the conversation's own age does not freeze it.
+    #[test]
+    fn a_workspace_answer_runs_on_the_projects_kit_as_of_the_step_and_its_attempt_records_it() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let promoted = T0 - 30 * MIN;
+        let mut w = world(None, T0 - 600 * MIN, None);
+        let mut run = w.view.run("run-1").unwrap().to_v1();
+        run["kind"] = json!("workspace");
+        w.put_run(run.clone());
+        let run = run.as_object().unwrap();
+        w.view.apply_events(&[moved(&a, T0 - 120 * MIN)]);
+        // Created long before the champion moved in, a card would be on the builtin kit; the workspace is not.
+        assert_eq!(step_layers(&w.view, run, "codex", TsUs(T0)), vec![(3, a.clone())]);
+        assert!(step_layers(&w.view, run, "codex", TsUs(T0 - 121 * MIN)).is_empty());
+        // During a canary of b the workspace stays on the baseline; once it graduates it follows the champion.
+        w.view
+            .apply_events(&[moved(&b, promoted), canary(&b, &a, "canary", promoted)]);
+        assert_eq!(step_layers(&w.view, run, "codex", TsUs(T0)), vec![(3, a.clone())]);
+        w.view.apply_events(&[canary(&b, &a, "probation", T0 - 5 * MIN)]);
+        assert_eq!(step_layers(&w.view, run, "codex", TsUs(T0)), vec![(3, b.clone())]);
+        assert_eq!(
+            step_layers(&w.view, run, "codex", TsUs(T0 - 10 * MIN)),
+            vec![(3, a.clone())]
+        );
+        // The claim records the kit as of the step's creation, which is when its prompt was rendered.
+        use crate::prompts::step_kit;
+        let step = |at: i64| {
+            json!({"stage": "answer", "created_at": iso(at)})
+                .as_object()
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(
+            step_kit(&w.view, &Overlay, run, &step(T0 - 10 * MIN), "codex").map(|k| k.layers),
+            Some(vec!["L0".to_string(), format!("L3:{a}")])
+        );
+        assert_eq!(
+            step_kit(&w.view, &Overlay, run, &step(T0), "codex").map(|k| k.layers),
+            Some(vec!["L0".to_string(), format!("L3:{b}")])
+        );
+    }
+
+    // A CI repair or a destination update continues the card whose work it carries on: the text its parent rendered
+    // and its own attempts are on that card's kit. A snapshot follow-up is new work, its own card.
+    #[test]
+    fn an_integration_continues_its_source_card_and_a_snapshot_follow_up_is_its_own_card() {
+        let card = slice_card(true);
+        let mut w = world(Some(&card), T0 - 60 * MIN, None);
+        let child = |id: &str, source: &str, seed: &str, created: i64| {
+            json!({"id": id, "project": "demo", "status": "planning", "cycle": 0, "created_at": iso(created),
+                "summary": "s", "card_id": format!("card-{id}"),
+                "continuation": {"source_run_id": source, "seed_mode": seed}})
+        };
+        w.put_run(child("run-2", "run-1", "integration", T0 - 5 * MIN));
+        w.put_run(child("run-3", "run-2", "integration", T0 - 2 * MIN));
+        w.put_run(child("run-4", "run-1", "snapshot", T0 - 1 * MIN));
+        w.put_run(child("run-5", "run-5", "integration", T0 - 1 * MIN));
+        let of = |w: &World, id: &str| card_of_run(&w.view, w.view.run(id).unwrap().to_v1().as_object().unwrap());
+        let root = Some((card.clone(), TsUs(T0 - 60 * MIN)));
+        assert_eq!(of(&w, "run-1"), root);
+        assert_eq!(of(&w, "run-2"), root, "a CI repair continues the card");
+        assert_eq!(of(&w, "run-3"), root, "a repair of a repair too");
+        assert_eq!(of(&w, "run-4"), Some(("card-run-4".to_string(), TsUs(T0 - MIN))));
+        assert_eq!(
+            of(&w, "run-5"),
+            Some(("card-run-5".to_string(), TsUs(T0 - MIN))),
+            "a loop ends"
+        );
+        // Never into a workspace conversation: a follow-up of one is its own card.
+        let mut ws = w.view.run("run-1").unwrap().to_v1();
+        ws["kind"] = json!("workspace");
+        w.put_run(ws);
+        assert_eq!(of(&w, "run-2"), Some(("card-run-2".to_string(), TsUs(T0 - 5 * MIN))));
     }
 }

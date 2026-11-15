@@ -274,6 +274,20 @@ impl Prompts for LayeredPrompts {
             .unwrap_or_else(|| self.builtin.render(key, vars))
     }
 
+    /// A data file of the kit `layers` resolve to (the same resolution, cache and checks as
+    /// [`Prompts::render_layered`]), or the builtin file when they do not resolve, so what reads it agrees with what
+    /// the attempt records.
+    fn data_layered(&self, layers: &Layers, path: &str) -> Option<std::borrow::Cow<'_, str>> {
+        match self.resolve(layers) {
+            Some(kit) => kit
+                .tree
+                .get(path)
+                .and_then(KitFile::as_str)
+                .map(|t| std::borrow::Cow::Owned(t.to_string())),
+            None => self.builtin.data(path).map(std::borrow::Cow::Borrowed),
+        }
+    }
+
     fn resolved(&self, layers: &Layers) -> Option<KitRecord> {
         let kit = self.resolve(layers)?;
         Some(KitRecord {
@@ -454,8 +468,29 @@ mod tests {
             builtin.render(PromptKey::PlanBrief, &plan).text,
             "a template the variant does not replace is the builtin's"
         );
-        // A variant missing from the store, or named for the wrong layer, renders from the builtin kit and records
-        // nothing, so the attempt says what rendered its prompt.
+        // Data files overlay through the same layers: the variant's rubric, the builtin's for what it leaves alone,
+        // and without layers exactly the builtin file.
+        let rubric = "review/rubric.md";
+        for path in [rubric, "recovery.toml", "review/standards.toml", "missing.toml"] {
+            assert_eq!(prompts.data_layered(&[], path).as_deref(), builtin.data(path), "{path}");
+        }
+        assert_eq!(
+            prompts.data_layered(&layers, rubric).as_deref(),
+            Some("Check the tests.")
+        );
+        assert_ne!(builtin.data(rubric), Some("Check the tests."));
+        // A TOML file is merged key by key through the layers, so the variant's copy is the builtin's table.
+        let table = |t: Option<&str>| toml::from_str::<toml::Table>(t.unwrap()).unwrap();
+        for path in ["recovery.toml", "review/standards.toml"] {
+            assert_eq!(
+                table(prompts.data_layered(&layers, path).as_deref()),
+                table(builtin.data(path)),
+                "{path}"
+            );
+        }
+        assert_eq!(prompts.data_layered(&layers, "missing.toml"), None);
+        // A variant missing from the store, or named for the wrong layer, renders from the builtin kit, reads the
+        // builtin files and records nothing, so the attempt says what rendered its prompt.
         for bad in [
             vec![(3u8, "d".repeat(64))],
             vec![(2u8, v.clone())],
@@ -466,7 +501,22 @@ mod tests {
                 prompts.render_layered(&bad, PromptKey::ImplementTask, &task),
                 builtin.render(PromptKey::ImplementTask, &task)
             );
+            assert_eq!(prompts.data_layered(&bad, rubric).as_deref(), builtin.data(rubric));
         }
+    }
+
+    // The review texts the domain reads through a card's layers (`pipeline::review_brief_on_kit`) are v1's in the
+    // builtin files, so a variant that leaves them alone reviews by exactly v1's standard.
+    #[test]
+    fn the_builtin_review_files_hold_the_domains_review_texts() {
+        use kordlet_domain::pipeline::{DESTINATION_UPDATE_STANDARD, REVIEW_STANDARD, RUBRIC_PATH, STANDARDS_PATH};
+        let builtin = Kit::load_embedded();
+        assert_eq!(builtin.data(RUBRIC_PATH), Some(REVIEW_STANDARD));
+        let standards: toml::Table = toml::from_str(builtin.data(STANDARDS_PATH).unwrap()).unwrap();
+        assert_eq!(
+            standards["destination_update"]["addition"].as_str(),
+            Some(DESTINATION_UPDATE_STANDARD)
+        );
     }
 
     #[test]

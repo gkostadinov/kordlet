@@ -111,6 +111,9 @@ pub struct ServiceDeps {
     pub clock: Arc<dyn Clock>,
     pub grant: LiveGrant,
     pub kit: Arc<Kit>,
+    /// The engine's prompts: the builtin kit overlaid per step with the card's layers, so a service reads a step's
+    /// kit data files from the kit its attempt records (`Prompts::data_layered`).
+    pub prompts: Arc<dyn Prompts + Send + Sync>,
 }
 
 /// Starts a service, or returns `None` when it has nothing to run.
@@ -483,6 +486,7 @@ pub fn try_start_with(
         Some(p) => p,
         None => Arc::new(kordlet_kit::store::LayeredPrompts::new(kit.clone(), journal.cas())),
     };
+    let service_prompts = prompts.clone();
     let engine = Arc::new(Engine {
         cfg: cfg.clone(),
         prompts,
@@ -566,6 +570,7 @@ pub fn try_start_with(
         clock,
         grant,
         kit,
+        prompts: service_prompts,
     };
     for service in start_services(&deps, &ext.services) {
         if let Some(state) = service.state {

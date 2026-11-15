@@ -191,9 +191,24 @@ pub trait Prompts {
         let _ = layers;
         None
     }
+    /// A data file of the builtin kit overlaid with `layers`, resolved exactly as [`Prompts::render_layered`]
+    /// resolves them. A kit that cannot overlay them (this default, or a variant that does not resolve) answers the
+    /// builtin file: exactly [`Prompts::data`]. A resolved kit answers its own file, `None` when it has none.
+    fn data_layered(&self, layers: &Layers, path: &str) -> Option<std::borrow::Cow<'_, str>> {
+        let _ = layers;
+        self.data(path).map(std::borrow::Cow::Borrowed)
+    }
 }
 
-/// Renders one prompt of a step of `run` that runs on `executor`, from the kit the run's card runs on
+/// When a stored step was created (its `created_at`, v1's text).
+fn created(step: &serde_json::Map<String, serde_json::Value>) -> Option<kordlet_types::TsUs> {
+    step.get("created_at")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|t| kordlet_types::parse_rfc3339(&t.replace('Z', "+00:00")))
+}
+
+/// Renders one prompt of a step of `run` that runs on `executor`, from the kit the run's card runs on, or for an
+/// answer in a project's workspace conversation (no card) the project's kit as of now, the step's creation
 /// ([`crate::command::kit::step_layers`]). Without a layer above L0 (every installation without a champion) this is
 /// exactly `ctx.prompts.render`.
 pub fn render_step(
@@ -202,31 +217,52 @@ pub fn render_step(
     executor: &str,
     vars: &PromptVars,
 ) -> Rendered {
-    let layers = crate::command::kit::step_layers(ctx.view, run, executor);
+    let layers = crate::command::kit::step_layers(ctx.view, run, executor, ctx.now);
     if layers.is_empty() {
         return ctx.prompts.render(vars.key(), vars);
     }
     ctx.prompts.render_layered(&layers, vars.key(), vars)
 }
 
-/// The stages whose prompts are rendered with [`render_step`] (the plan brief, a plan task with its repair prefix or
-/// the combine prompt, the review brief). A brainstorm round, a follow-up answer and the text of a CI repair or a
-/// destination update are still rendered from the builtin kit, so their attempts record no kit.
-pub const KIT_STAGES: [&str; 3] = ["plan", "implement", "review"];
+/// A kit data file a step of `run` that runs on `executor` uses, from the kit [`render_step`] renders its prompt
+/// from, with the same fallback. Without a layer above L0 this is exactly `ctx.prompts.data`.
+pub fn step_data<'a>(
+    ctx: &crate::engine::Ctx<'a>,
+    run: &serde_json::Map<String, serde_json::Value>,
+    executor: &str,
+    path: &str,
+) -> Option<std::borrow::Cow<'a, str>> {
+    let layers = crate::command::kit::step_layers(ctx.view, run, executor, ctx.now);
+    if layers.is_empty() {
+        return ctx.prompts.data(path).map(std::borrow::Cow::Borrowed);
+    }
+    ctx.prompts.data_layered(&layers, path)
+}
 
-/// The kit a `stage` step of `run` that runs on `executor` is granted with, for its attempt and the claim reply;
+/// The stages whose prompts are rendered with [`render_step`]: the plan brief; a plan task, with its repair prefix
+/// or the combine prompt, and the text of a CI repair or a destination update, which runs as its integration's
+/// implement task; the review brief with its rubric; a brainstorm round; a follow-up answer.
+pub const KIT_STAGES: [&str; 5] = ["plan", "implement", "review", "brainstorm", "answer"];
+
+/// The kit the stored step `step` of `run` that runs on `executor` is granted with, for its attempt and the claim
+/// reply: the one [`render_step`] rendered its prompt from (for a workspace answer, as of the step's `created_at`).
 /// `None` for the builtin kit alone, whose claim stays exactly v1's, and for a stage outside [`KIT_STAGES`].
 pub fn step_kit(
     view: &dyn crate::view::View,
     prompts: &dyn Prompts,
     run: &serde_json::Map<String, serde_json::Value>,
-    stage: &str,
+    step: &serde_json::Map<String, serde_json::Value>,
     executor: &str,
 ) -> Option<KitRecord> {
+    let stage = step
+        .get("stage")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
     if !KIT_STAGES.contains(&stage) {
         return None;
     }
-    let layers = crate::command::kit::step_layers(view, run, executor);
+    let at = created(step).unwrap_or(kordlet_types::TsUs(0));
+    let layers = crate::command::kit::step_layers(view, run, executor, at);
     if layers.is_empty() {
         return None;
     }
