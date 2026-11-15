@@ -544,3 +544,50 @@ fn a_handback_drops_the_routing_ticket_of_a_claim_it_cut_short() {
         (json!("queued"), json!(0))
     );
 }
+
+#[test]
+fn a_parallel_review_started_while_the_flag_was_on_reaches_v1_cancelled_after_the_flag_is_turned_off() {
+    // The rollback path: `ParallelGates` is turned off first and authority handed back after. The open parallel review
+    // that has not started must not reach v1 as a queued review that v1 would run beside its own.
+    let (v1, _dir, j, epoch) = flagged();
+    let run_id = v1.info["run_id"].as_str().unwrap().to_string();
+    let review = |id: &str, gate: Value| {
+        let doc = json!({"id": id, "run_id": run_id, "project": "demo", "stage": "review", "title": "Review",
+            "prompt": "p", "harness": "claude", "status": "queued", "depends_on": [], "attempt": 0, "max_attempts": 2,
+            "cycle": 0, "created_at": "2026-01-01T00:00:00+00:00", "parallel_gate": gate});
+        kordlet_domain::entities::step::Step::from_v1(&doc)
+            .unwrap()
+            .to_doc(id, 1)
+    };
+    let gate = json!({"test_job_id": "job-test-open", "head": "b".repeat(40), "bundle": null});
+    let docs = vec![review("job-parallel", gate), review("job-plain", Value::Null)];
+    j.writer()
+        .submit(move |tx| {
+            for d in &docs {
+                tx.put_entity(d)?;
+            }
+            Ok(())
+        })
+        .wait()
+        .unwrap();
+    let mut off = flags();
+    off.set(Flag::ParallelGates, false);
+    let report = handback::handback(&j, &HandbackOpts { flags: off, ..opts() }).unwrap();
+    assert_eq!(report.released_epoch, Some(epoch));
+    let conn = db::open(&report.mirror.path, Mode::ReadOnly, pragmas()).unwrap();
+    let status = |id: &str| -> (String, Value) {
+        let column: String = conn
+            .query_row("SELECT status FROM jobs WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap();
+        (
+            column,
+            data_of(&conn, "SELECT data FROM jobs WHERE id = ?1", id)["status"].clone(),
+        )
+    };
+    assert_eq!(status("job-parallel"), ("cancelled".to_string(), json!("cancelled")));
+    assert_eq!(
+        status("job-plain"),
+        ("queued".to_string(), json!("queued")),
+        "a v1 review is left alone"
+    );
+}

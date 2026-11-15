@@ -1489,64 +1489,30 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
                 }
             }
         }
+        // `ParallelGates`: a test advanced again after its parallel join (a CI-recovery resume, a re-evaluation) has
+        // its review already.
+        "test" if job_row.truthy(lead::PARALLEL_JOINED) => {}
         "test" => match parallel_review_of(ctx.view, run_row.id(), job_row.id()) {
-            // `ParallelGates`: the review started beside this test; the later of the two continues the run.
-            Some(review) => {
-                let mut review_row = Row::of_step(&review);
-                let same = lead::parallel_gate(&review_row.cur).is_some_and(|gate| lead::same_head(gate, &job_row.cur));
-                match lead::Sibling::of(review_row.str("status")) {
-                    lead::Sibling::Pending => {}
-                    // The review's failure waited for this test, so its repair starts from the tested bundle.
-                    lead::Sibling::Failed if same => {
-                        join(&mut out, &mut review_row, job_row.id());
-                        let joined = review_row.step();
-                        let routed = on_top(ctx, &out, |ctx| {
-                            crate::failure_routing::try_on_failure(ctx, run, &joined)
-                        })?;
-                        out.extend(routed);
-                    }
-                    lead::Sibling::Succeeded if same => {
-                        join(&mut out, &mut review_row, job_row.id());
-                        let reviewed = obj_at(&review_row.value(), &["result"]);
-                        on_top_mut(ctx, &mut out, |ctx, out| {
-                            after_review(ctx, out, &mut run_row, &p, review_row.id(), &reviewed)
-                        })?;
-                    }
-                    // The test checked out another head than the one reviewed, or the review is gone: v1's review of
-                    // the tested head.
-                    lead::Sibling::Failed | lead::Sibling::Succeeded | lead::Sibling::Gone => {
-                        let depends_on = vec![job_row.id().to_string()];
-                        queue_review(ctx, &mut out, &mut run_row, &p, &allowed, depends_on, None)?;
-                    }
-                }
-            }
+            // `ParallelGates`: the review started beside this test is settled now (`settle`).
+            Some(review) => settle(ctx, &mut out, run, &mut run_row, &p, &allowed, step, &review)?,
             None => {
                 let depends_on = vec![job_row.id().to_string()];
                 queue_review(ctx, &mut out, &mut run_row, &p, &allowed, depends_on, None)?;
             }
         },
         "review" => match lead::parallel_gate(&job_row.cur) {
-            // `ParallelGates`: a review started beside its test continues the run once the test succeeded on the
-            // reviewed head; a failed test, whose routing waited for this review, is routed now.
+            // `ParallelGates`: a review that finished before its test waits for the test's advance, which settles it;
+            // a stale review's outcome is dropped, and a failed test was routed when it failed.
             Some(gate) => {
-                let Some(test) = ctx.view.step(lead::joined_test(gate)) else {
-                    return Ok(out);
-                };
-                let test_row = Row::of_step(&test);
-                match lead::Sibling::of(test_row.str("status")) {
-                    lead::Sibling::Succeeded if lead::same_head(gate, &test_row.cur) => {
-                        let mut review_row = Row::of_step(step);
-                        join(&mut out, &mut review_row, test_row.id());
-                        on_top_mut(ctx, &mut out, |ctx, out| {
-                            after_review(ctx, out, &mut run_row, &p, review_row.id(), &result)
-                        })?;
-                    }
-                    lead::Sibling::Succeeded => {
-                        let depends_on = vec![test_row.id().to_string()];
-                        queue_review(ctx, &mut out, &mut run_row, &p, &allowed, depends_on, None)?;
-                    }
-                    lead::Sibling::Failed => return crate::failure_routing::try_on_failure(ctx, run, &test),
-                    lead::Sibling::Pending | lead::Sibling::Gone => {}
+                let test = ctx.view.step(lead::joined_test(gate));
+                let tested = test.as_ref().is_some_and(|t| {
+                    t.status() == Some(step::StepStatus::Succeeded) && !Row::of_step(t).truthy(lead::PARALLEL_JOINED)
+                });
+                if !lead::is_stale(gate)
+                    && tested
+                    && let Some(test) = test
+                {
+                    settle(ctx, &mut out, run, &mut run_row, &p, &allowed, &test, step)?;
                 }
             }
             None => after_review(ctx, &mut out, &mut run_row, &p, job_row.id(), &result)?,
@@ -1642,6 +1608,76 @@ fn join(out: &mut Vec<NewEvent>, review: &mut Row, test_id: &str) {
     review.put(out);
 }
 
+/// `ParallelGates`: records on a test the review its join settled on ([`lead::PARALLEL_JOINED`]).
+fn mark_joined(out: &mut Vec<NewEvent>, test: &Step, review_id: &str) {
+    let mut row = Row::of_step(test);
+    row.set(lead::PARALLEL_JOINED, json!(review_id));
+    row.put(out);
+}
+
+/// `ParallelGates`: settles a parallel review once its test succeeded, whichever of the two finished first. On the
+/// reviewed head the review is joined ([`join`]) and continues as v1's would: still running, it is now v1's review of
+/// the tested head; succeeded, the run goes on ([`after_review`]); failed, its failure is routed, its repair starting
+/// from the tested bundle. On another head, or with the review gone, the review is stale: its outcome is dropped
+/// (cancelled when it has not started) and a fresh review of the tested head is queued. The test records the review it
+/// settled on, so a test advanced again queues nothing more.
+#[allow(clippy::too_many_arguments)]
+fn settle(
+    ctx: &mut Ctx<'_>,
+    out: &mut Vec<NewEvent>,
+    run: &Run,
+    run_row: &mut Row,
+    p: &Value,
+    allowed: &[String],
+    test: &Step,
+    review: &Step,
+) -> Result<(), Rejection> {
+    let test_doc = test.to_v1().as_object().cloned().unwrap_or_default();
+    let mut review_row = Row::of_step(review);
+    let state = lead::Sibling::of(review_row.str("status"));
+    let joins = lead::parallel_gate(&review_row.cur)
+        .is_some_and(|gate| !lead::is_stale(gate) && lead::same_head(gate, &test_doc))
+        && state != lead::Sibling::Gone;
+    if !joins {
+        if let Value::Object(mut gate) = review_row.get(lead::PARALLEL_GATE).clone() {
+            gate.insert("stale".into(), Value::Bool(true));
+            review_row.set(lead::PARALLEL_GATE, Value::Object(gate));
+        }
+        if matches!(
+            review.status(),
+            Some(step::StepStatus::Queued | step::StepStatus::Blocked)
+        ) {
+            review_row.set("status", json!("cancelled"));
+        }
+        review_row.put(out);
+        let depends_on = vec![test.id().to_string()];
+        let fresh = on_top_mut(ctx, out, |ctx, out| {
+            queue_review(ctx, out, run_row, p, allowed, depends_on, None)
+        })?;
+        mark_joined(out, test, fresh.id());
+        return Ok(());
+    }
+    join(out, &mut review_row, test.id());
+    mark_joined(out, test, review_row.id());
+    match state {
+        lead::Sibling::Succeeded => {
+            let reviewed = obj_at(&review_row.value(), &["result"]);
+            on_top_mut(ctx, out, |ctx, out| {
+                after_review(ctx, out, run_row, p, review_row.id(), &reviewed)
+            })?;
+        }
+        lead::Sibling::Failed => {
+            let joined = review_row.step();
+            let routed = on_top(ctx, out, |ctx| {
+                crate::failure_routing::try_on_failure(ctx, run, &joined)
+            })?;
+            out.extend(routed);
+        }
+        lead::Sibling::Pending | lead::Sibling::Gone => {}
+    }
+    Ok(())
+}
+
 /// `ParallelGates`: the review started beside `test_id` (the newest, when several name it), if any.
 pub fn parallel_review_of(view: &dyn View, run_id: &str, test_id: &str) -> Option<Step> {
     view.steps_of_run(run_id).into_iter().rfind(|s| {
@@ -1653,55 +1689,57 @@ pub fn parallel_review_of(view: &dyn View, run_id: &str, test_id: &str) -> Optio
     })
 }
 
-/// `ParallelGates`: what a failed gate's routing does while its sibling gate is still out. A failed review waits for
-/// its test, so a repair starts from the tested bundle (`failure_routing::repair`) and never from an older cycle's; a
-/// failed test cancels a review that has not started and is routed, and waits for a running one. When the test
-/// failed too, the test's failure is the one routed, as in v1's sequence, where the review never ran. `None`: route
-/// `step` as v1 does.
+/// `ParallelGates`: what the routing of a failed gate does about its sibling, after the availability retries and the
+/// recovery engine's transient recoveries had their turn (`failure_routing::try_on_failure`). `None`: route `step` as
+/// v1 does.
+///
+/// * A failed test is routed at once, as v1 routes it; a review that has not started is cancelled first. A review
+///   still running finishes, and its outcome is dropped: the test's failure decided the cycle, as in v1's sequence,
+///   where the review never ran. So a failed test never waits.
+/// * A failed review of a stale gate (its test checked out another head) is dropped: it never counts against
+///   `max_repairs`, and a fresh review of the tested head runs instead.
+/// * A failed review whose test is still out, or succeeded but not yet advanced, waits for the test's advance, which
+///   settles it (`settle`): its repair then starts from the tested bundle, and is dropped if the test checked out
+///   another head. Whose test failed, it is dropped. Whose test is gone (cancelled, superseded), it is routed now.
 pub fn parallel_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Option<Result<Vec<NewEvent>, Rejection>> {
     match step.stage() {
         "review" => {
             let job = step.to_v1();
             let gate = job.as_object().and_then(lead::parallel_gate)?;
+            if lead::is_stale(gate) {
+                return Some(Ok(Vec::new()));
+            }
+            // An unavailable agent or a transient failure is retried at once, as v1 retries it: it is no verdict on
+            // the source, so it does not wait for the test.
+            let failure = obj_at(&job, &["result", "data", "failure"]);
+            if crate::failure_routing::AVAILABILITY.contains(&text(g(&failure, "category")))
+                || g(&failure, "transient") == &Value::Bool(true)
+            {
+                return None;
+            }
             let test = ctx.view.step(lead::joined_test(gate))?;
-            let test_doc = test.to_v1();
-            let same = test_doc.as_object().is_some_and(|t| lead::same_head(gate, t));
             match lead::Sibling::of(test.status().map_or("", |s| s.as_str())) {
-                lead::Sibling::Pending => Some(Ok(Vec::new())),
-                lead::Sibling::Failed => Some(crate::failure_routing::try_on_failure(ctx, run, &test)),
-                lead::Sibling::Succeeded if same => {
-                    let mut out = Vec::new();
-                    let mut review = Row::of_step(step);
-                    join(&mut out, &mut review, test.id());
-                    let joined = review.step();
-                    let routed = on_top(ctx, &out, |ctx| {
-                        crate::failure_routing::try_on_failure(ctx, run, &joined)
-                    });
-                    Some(routed.map(|more| {
-                        out.extend(more);
-                        out
-                    }))
-                }
-                lead::Sibling::Succeeded | lead::Sibling::Gone => None,
+                lead::Sibling::Pending | lead::Sibling::Succeeded | lead::Sibling::Failed => Some(Ok(Vec::new())),
+                lead::Sibling::Gone => None,
             }
         }
         "test" => {
             let review = parallel_review_of(ctx.view, run.id(), step.id())?;
-            match review.status() {
-                Some(step::StepStatus::Queued | step::StepStatus::Blocked) => {
-                    let mut out = Vec::new();
-                    let mut row = Row::of_step(&review);
-                    row.set("status", json!("cancelled"));
-                    row.put(&mut out);
-                    let routed = on_top(ctx, &out, |ctx| crate::failure_routing::try_on_failure(ctx, run, step));
-                    Some(routed.map(|more| {
-                        out.extend(more);
-                        out
-                    }))
-                }
-                Some(step::StepStatus::Running | step::StepStatus::Parked) => Some(Ok(Vec::new())),
-                _ => None,
+            if !matches!(
+                review.status(),
+                Some(step::StepStatus::Queued | step::StepStatus::Blocked)
+            ) {
+                return None;
             }
+            let mut out = Vec::new();
+            let mut row = Row::of_step(&review);
+            row.set("status", json!("cancelled"));
+            row.put(&mut out);
+            let routed = on_top(ctx, &out, |ctx| crate::failure_routing::try_on_failure(ctx, run, step));
+            Some(routed.map(|more| {
+                out.extend(more);
+                out
+            }))
         }
         _ => None,
     }
@@ -3954,5 +3992,150 @@ mod tests {
             expected_commit(&world.view, again.to_v1().as_object().unwrap()),
             json!(B40)
         );
+    }
+
+    /// Marks a step running, as a claim does.
+    fn running(world: &mut World, step_id: &str) {
+        let mut row = Row::of_step(&world.view.step(step_id).unwrap());
+        row.set("status", json!("running"));
+        let mut out = Vec::new();
+        row.put(&mut out);
+        world.apply(&out);
+    }
+
+    fn moved_head() -> Value {
+        json!({"ok": true, "summary": "Tests pass", "data": {"git": {"base_commit": A40, "head": B40},
+            "commands": [{"argv": ["python3", "-m", "unittest"], "returncode": 0}]}})
+    }
+
+    fn repairs(world: &World, run_id: &str) -> usize {
+        world
+            .steps(run_id)
+            .iter()
+            .filter(|s| s.stage() == "implement" && s.to_v1()["cycle"] == json!(1))
+            .count()
+    }
+
+    #[test]
+    fn a_test_failing_while_its_review_runs_is_routed_at_once_and_the_reviews_later_outcome_is_dropped() {
+        for review_ok in [true, false] {
+            let mut world = World::new();
+            let run_id = implemented(&mut world, true);
+            let (test, review) = (world.step_of(&run_id, "test"), world.step_of(&run_id, "review"));
+            running(&mut world, review.id());
+            let routed = world.finish(test.id(), json!({"ok": false, "summary": "1 failed"}));
+            assert!(kinds(&routed).contains(&"repair.queued".to_string()), "never waits");
+            let outcome = if review_ok {
+                approved()
+            } else {
+                json!({"ok": false, "summary": "Blocking finding"})
+            };
+            assert!(world.finish(review.id(), outcome).is_empty(), "review_ok={review_ok}");
+            assert_eq!(repairs(&world, &run_id), 1, "one repair, the test's");
+            assert_eq!(world.run(&run_id).status(), Some(RunStatus::Running));
+        }
+    }
+
+    #[test]
+    fn when_both_gates_fail_the_test_is_routed_once_in_either_order() {
+        let rejected = || json!({"ok": false, "summary": "Blocking finding"});
+        let failed = || json!({"ok": false, "summary": "1 failed"});
+        // The review first: it waits, and the test's failure decides the cycle.
+        let mut world = World::new();
+        let run_id = implemented(&mut world, true);
+        let (test, review) = (world.step_of(&run_id, "test"), world.step_of(&run_id, "review"));
+        assert!(world.finish(review.id(), rejected()).is_empty());
+        let routed = world.finish(test.id(), failed());
+        assert!(kinds(&routed).contains(&"repair.queued".to_string()));
+        assert_eq!(repairs(&world, &run_id), 1);
+        assert!(
+            world
+                .step_of(&run_id, "implement")
+                .prompt
+                .get()
+                .unwrap()
+                .contains("1 failed")
+        );
+        // The test first, the review running: the review's failure is dropped.
+        let mut world = World::new();
+        let run_id = implemented(&mut world, true);
+        let (test, review) = (world.step_of(&run_id, "test"), world.step_of(&run_id, "review"));
+        running(&mut world, review.id());
+        world.finish(test.id(), failed());
+        assert!(world.finish(review.id(), rejected()).is_empty());
+        assert_eq!(repairs(&world, &run_id), 1);
+        assert!(
+            world
+                .step_of(&run_id, "implement")
+                .prompt
+                .get()
+                .unwrap()
+                .contains("1 failed")
+        );
+    }
+
+    #[test]
+    fn a_stale_reviews_failure_is_dropped_and_never_counts_in_either_order() {
+        let rejected = || json!({"ok": false, "summary": "Blocking finding"});
+        // The review fails first and waits; the test then shows another head.
+        let mut world = World::new();
+        let run_id = implemented(&mut world, true);
+        let (test, review) = (world.step_of(&run_id, "test"), world.step_of(&run_id, "review"));
+        assert!(world.finish(review.id(), rejected()).is_empty());
+        world.finish(test.id(), moved_head());
+        let fresh = world.step_of(&run_id, "review");
+        assert_ne!(fresh.id(), review.id());
+        assert_eq!(fresh.depends_on.get().cloned(), Some(vec![test.id().to_string()]));
+        assert_eq!(
+            (world.run(&run_id).cycle.get().copied(), repairs(&world, &run_id)),
+            (Some(0), 0)
+        );
+        // The test shows another head while the review runs; the review then fails.
+        let mut world = World::new();
+        let run_id = implemented(&mut world, true);
+        let (test, review) = (world.step_of(&run_id, "test"), world.step_of(&run_id, "review"));
+        running(&mut world, review.id());
+        world.finish(test.id(), moved_head());
+        let fresh = world.step_of(&run_id, "review");
+        assert_ne!(fresh.id(), review.id());
+        assert!(world.finish(review.id(), rejected()).is_empty(), "dropped");
+        assert_eq!(
+            (world.run(&run_id).cycle.get().copied(), repairs(&world, &run_id)),
+            (Some(0), 0)
+        );
+        // The fresh review of the tested head carries the run on.
+        world.finish(fresh.id(), approved());
+        assert_eq!(
+            world.step_of(&run_id, "deploy").depends_on.get().cloned(),
+            Some(vec![fresh.id().to_string()])
+        );
+    }
+
+    #[test]
+    fn a_test_advanced_again_after_its_join_queues_no_second_review() {
+        // A CI-recovery resume (`ci_recovery`, `resume_job_id`) or a re-evaluation advances a succeeded test again.
+        let mut world = World::new();
+        world.project_mut().insert("auto_deploy".into(), json!(false));
+        let run_id = implemented(&mut world, true);
+        let test = world.step_of(&run_id, "test");
+        world.finish(test.id(), tests_ok());
+        let joined = world.view.step(test.id()).unwrap();
+        assert!(Row::of_step(&joined).truthy(lead::PARALLEL_JOINED));
+        let run = world.run(&run_id);
+        let again = try_advance(&mut world.ctx(), &run, &joined).unwrap();
+        assert!(again.is_empty(), "{:?}", kinds(&again));
+        assert_eq!(stages(&world, &run_id), ["plan", "implement", "test", "review"]);
+    }
+
+    #[test]
+    fn an_unavailable_reviewer_is_retried_at_once_without_waiting_for_the_test() {
+        let mut world = World::new();
+        world.project_mut().insert("max_attempts".into(), json!(2));
+        let run_id = implemented(&mut world, true);
+        let review = world.step_of(&run_id, "review");
+        let unavailable = json!({"ok": false, "summary": "Quota reached",
+            "data": {"failure": {"category": "quota", "transient": true}}});
+        assert!(!world.finish(review.id(), unavailable).is_empty());
+        assert_eq!(world.view.step(review.id()).unwrap().status(), Some(StepStatus::Queued));
     }
 }

@@ -66,9 +66,29 @@ pub fn gate_order(project: &Value, parallel_gates: bool) -> GateOrder {
 }
 
 /// The step field of a review started beside its cycle's test (`ParallelGates`): `{"test_job_id", "head",
-/// "bundle"}`, the test it joins and the implementation it reviews. It is data on the step, so the join, the
-/// workspace and the mirror hold for that review whether or not the flag is still on.
+/// "bundle"}`, the test it joins and the implementation it reviews, and `"stale": true` once its test checked out
+/// another head. The flag decides only whether such a review is started; the join (`pipeline::try_advance`), the
+/// workspace and expected commit, and the v1 mirror read this field, so they hold for a review started while the flag
+/// was on after it is turned off. The mirror's rendering (`kordlet_compat_v1::mirror_map::gates`) runs on every
+/// mirror build and handback, whatever the flags. The field lives until the join: a review its test joined is
+/// rewritten as the review v1 would have queued, without it.
 pub const PARALLEL_GATE: &str = "parallel_gate";
+
+/// The test step field naming the review its parallel join settled on (`ParallelGates`): a test that is advanced again
+/// (a CI-recovery resume, a re-evaluation) after its join queues nothing more.
+pub const PARALLEL_JOINED: &str = "parallel_joined";
+
+/// Whether a parallel review was found stale: its test checked out another head than the one it reviewed. Its outcome
+/// is dropped (a failure never counts against `max_repairs`) and a fresh review of the tested head runs instead.
+pub fn is_stale(gate: &Map<String, Value>) -> bool {
+    gate.get("stale") == Some(&Value::Bool(true))
+}
+
+/// Whether a v1 job dict is a review whose parallel gate is still open (not joined): v1 would run it on its own terms,
+/// so a mirror shows it cancelled while it has not started (`kordlet_compat_v1::mirror_map::gates`).
+pub fn open_parallel_review(job: &Map<String, Value>) -> bool {
+    job.get("stage").and_then(Value::as_str) == Some("review") && parallel_gate(job).is_some()
+}
 
 fn git_of<'v>(job: &'v Map<String, Value>, key: &str) -> &'v Value {
     job.get("result")

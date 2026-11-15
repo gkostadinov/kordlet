@@ -1,13 +1,18 @@
 //! Gates (flag `ParallelGates`, handback class degrade): gate steps are v1 test and review jobs already. A review
-//! started beside its test (`kordlet_domain::workflow::lead::PARALLEL_GATE`) is a v1 review job too, and v1 keeps the
-//! field it does not know, but v1 would run it differently: its `_workspace` checks a review out at the newest
-//! successful test's head, and its `_advance` queues a review of its own when the test succeeds. A parallel review that
-//! has not started while its test has not succeeded is therefore cancelled at handback ([`unjoined`]): v1 runs the
-//! test, then its own review, in its sequence. A parallel review whose test already succeeded stays queued, and v1
-//! reviews the tested head and continues from it, as it would have. Handback refuses while any attempt is open
-//! (`crate::handback`), so no parallel gate is running then; a parallel review that already finished was continued or
-//! routed by the Rust controller, or v1 reviews again after its test. A card held by the duplicate check is
-//! `PlanDedupe`'s state and mapped by [`super::dedupe`].
+//! started beside its test carries `kordlet_domain::workflow::lead::PARALLEL_GATE` until its test succeeds and the test's
+//! advance settles it (`kordlet_domain::pipeline::try_advance`): joined, it is rewritten as the review v1 would have
+//! queued. v1 keeps the field it does not know, but would run an open parallel review differently: its `_workspace`
+//! checks a review out at the newest successful test's head, and its `_advance` queues a review of its own when the
+//! test succeeds, so the open one would run beside v1's and continue the run a second time.
+//!
+//! An open parallel review that has not started (queued or blocked) therefore reaches v1 cancelled ([`cancel`]): v1
+//! runs the test, then its own review, in its sequence. The rendering is row-local, and the mirror applies every
+//! mapping to every row on every build, the handback's included, whatever the flags: the rollback path turns the flag
+//! off first and hands back after, and a review started while it was on is still open then. With the flag on,
+//! [`Map::at_handback`] journals the same cancellations, so the journal agrees with the mirror. Handback refuses while
+//! any attempt is open (`crate::handback`), so no parallel gate is running then; one that already finished was
+//! continued or routed by the Rust controller, or is reviewed again by v1 after its test. A card held by the duplicate
+//! check is `PlanDedupe`'s state and mapped by [`super::dedupe`].
 
 use kordlet_domain::engine::Ctx;
 use kordlet_domain::entities::step::{self, Step};
@@ -21,26 +26,41 @@ use crate::mirror::MirrorMap;
 /// Mirror mapping for the `gates` family of state.
 pub struct Map;
 
-/// The parallel reviews v1 must not run as they are: queued or blocked, with their test not (yet) succeeded.
+/// Whether a v1 job dict is an open parallel review that has not started.
+fn unstarted(job: &Fields<String, Value>) -> bool {
+    lead::open_parallel_review(job) && matches!(job.get("status").and_then(Value::as_str), Some("queued" | "blocked"))
+}
+
+/// Renders a `jobs` row (`{id, run_id, status, data}`), or a bare job dict, of an open parallel review that has not
+/// started as cancelled. Every other row is left as it is.
+pub fn cancel(doc: &mut Value) {
+    match doc.get("data").and_then(Value::as_object).map(unstarted) {
+        Some(true) => {
+            doc["data"]["status"] = json!("cancelled");
+            if doc.get("status").is_some() {
+                doc["status"] = json!("cancelled");
+            }
+        }
+        Some(false) => {}
+        None => {
+            if doc.as_object().is_some_and(unstarted) {
+                doc["status"] = json!("cancelled");
+            }
+        }
+    }
+}
+
+/// The open parallel reviews that have not started, which v1 must not run as they are.
 pub fn unjoined(view: &dyn View) -> Vec<String> {
     let blocked: Vec<Step> = view
         .query("step_status", &[IndexArg::from("blocked")])
         .into_iter()
         .filter_map(|d| Step::from_v1(&d.doc).ok())
         .collect();
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for s in view.queued_steps().into_iter().chain(blocked) {
-        if s.stage() != "review" {
-            continue;
-        }
-        let doc = s.to_v1();
-        let Some(gate) = doc.as_object().and_then(lead::parallel_gate) else {
-            continue;
-        };
-        let tested = view
-            .step(lead::joined_test(gate))
-            .is_some_and(|t| t.status() == Some(step::StepStatus::Succeeded));
-        if !tested && !out.iter().any(|id| id == s.id()) {
+        let open = s.to_v1().as_object().is_some_and(unstarted);
+        if open && !out.iter().any(|id| id == s.id()) {
             out.push(s.id().to_string());
         }
     }
@@ -53,7 +73,8 @@ impl MirrorMap for Map {
     }
 
     fn to_v1(&self, view: &dyn View, doc: &mut Value) {
-        let _ = (view, doc);
+        let _ = view;
+        cancel(doc);
     }
 
     fn at_handback(&self, ctx: &mut Ctx<'_>) -> Vec<NewEvent> {
@@ -134,38 +155,34 @@ mod tests {
     }
 
     #[test]
-    fn an_unstarted_parallel_review_before_its_test_succeeded_is_cancelled_and_others_stay_v1_jobs() {
+    fn an_open_parallel_review_that_has_not_started_reaches_v1_cancelled_and_others_stay_v1_jobs() {
         let mut view = MemView::new();
         let gate = |test: &str| json!({"test_job_id": test, "head": "b".repeat(40), "bundle": null});
-        for (id, status) in [("t1", "running"), ("t2", "succeeded"), ("t3", "queued")] {
-            put(
-                &mut view,
-                json!({"id": id, "run_id": "r", "stage": "test", "status": status}),
-            );
-        }
-        put(
-            &mut view,
-            json!({"id": "v1", "run_id": "r", "stage": "review", "status": "queued", "parallel_gate": gate("t1")}),
-        );
-        put(
-            &mut view,
-            json!({"id": "v2", "run_id": "r", "stage": "review", "status": "queued", "parallel_gate": gate("t2")}),
-        );
-        put(
-            &mut view,
-            json!({"id": "v3", "run_id": "r", "stage": "review", "status": "blocked", "parallel_gate": gate("t3")}),
-        );
-        put(
-            &mut view,
-            json!({"id": "v4", "run_id": "r", "stage": "review", "status": "succeeded", "parallel_gate": gate("t1")}),
-        );
-        put(
-            &mut view,
-            json!({"id": "v5", "run_id": "r", "stage": "review", "status": "queued"}),
-        );
-        assert_eq!(unjoined(&view), ["v1", "v3"]);
+        let review = |id: &str, status: &str, gate: Value| json!({"id": id, "run_id": "r", "stage": "review", "status": status, "parallel_gate": gate});
+        put(&mut view, review("v1", "queued", gate("t1")));
+        put(&mut view, review("v2", "blocked", gate("t2")));
+        put(&mut view, review("v3", "succeeded", gate("t1")));
+        put(&mut view, review("v4", "queued", Value::Null));
+        assert_eq!(unjoined(&view), ["v1", "v2"]);
         let events = handback(&view);
         assert_eq!(events.len(), 2);
         assert!(events.iter().all(|e| e.actor == crate::handback::ACTOR));
+        // The mirror's rendering of the rows, without any view: the open unstarted review only.
+        let mut row =
+            json!({"id": "v1", "run_id": "r", "status": "queued", "data": review("v1", "queued", gate("t1"))});
+        Map.to_v1(&view, &mut row);
+        assert_eq!(
+            (row["status"].clone(), row["data"]["status"].clone()),
+            (json!("cancelled"), json!("cancelled"))
+        );
+        for doc in [
+            review("v3", "succeeded", gate("t1")),
+            review("v4", "queued", Value::Null),
+        ] {
+            let mut row = json!({"id": doc["id"], "run_id": "r", "status": doc["status"], "data": doc});
+            let before = row.clone();
+            Map.to_v1(&view, &mut row);
+            assert_eq!(row, before);
+        }
     }
 }
