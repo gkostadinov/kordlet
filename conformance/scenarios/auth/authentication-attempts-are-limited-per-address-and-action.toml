@@ -6,6 +6,7 @@ leaves the attempts already made untouched. Another action has its own allowance
 limited."""
 guarantees = [8, 15]
 covers = ["tests/test_auth.py::test_rate_limit_is_bounded_per_ip_and_action"]
+memory_steps = [1, 14]                 # v1 keeps the rate windows in memory; a restart clears them
 
 [fixture.projects.demo]
 authorization = "Local conformance fixture only"

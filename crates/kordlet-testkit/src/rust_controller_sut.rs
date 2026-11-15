@@ -666,6 +666,15 @@ pub fn drill_boundary(seed: u64, scenario: &str, steps: usize) -> usize {
     usize::try_from(z % choices).unwrap_or(0)
 }
 
+/// `boundary` moved out of a scenario's `memory_steps`: a move before any step from `first + 1` to `last` would clear
+/// state v1 keeps only in memory, so it happens before step `last + 1` instead (after the last step when `last` is it).
+pub fn memory_safe_boundary(boundary: usize, memory_steps: Option<[usize; 2]>) -> usize {
+    match memory_steps {
+        Some([first, last]) if boundary >= first && boundary < last => last,
+        _ => boundary,
+    }
+}
+
 /// How a boundary reads in a report.
 fn boundary_text(index: usize, steps: usize) -> String {
     if index >= steps {
@@ -768,7 +777,7 @@ impl Drill {
     /// A drill of `scenario` with this seed, with Python process workers.
     pub fn new(kind: DrillKind, seed: u64, repo_root: &Path, scenario: &crate::scenario::Scenario) -> Drill {
         let steps = scenario.steps.len();
-        let planned = drill_boundary(seed, &scenario.name, steps);
+        let planned = memory_safe_boundary(drill_boundary(seed, &scenario.name, steps), scenario.memory_steps);
         eprintln!(
             "drill {} {}: seed {seed}, authority moves {}",
             kind.name(),
@@ -1559,6 +1568,29 @@ mod tests {
         assert_eq!(DrillKind::parse("flip"), Ok(DrillKind::Flip));
         assert_eq!(DrillKind::parse(" handback "), Ok(DrillKind::Handback));
         assert!(DrillKind::parse("sideways").is_err());
+    }
+
+    #[test]
+    fn a_boundary_inside_memory_steps_moves_after_them() {
+        // Boundary i is "before step i + 1"; memory_steps [1, 14] forbids moving before steps 2 to 14.
+        assert_eq!(memory_safe_boundary(0, Some([1, 14])), 0);
+        for i in 1..14 {
+            assert_eq!(memory_safe_boundary(i, Some([1, 14])), 14, "boundary {i}");
+        }
+        assert_eq!(memory_safe_boundary(14, Some([1, 14])), 14);
+        assert_eq!(memory_safe_boundary(17, Some([1, 14])), 17);
+        assert_eq!(memory_safe_boundary(5, None), 5);
+        assert_eq!(memory_safe_boundary(3, Some([2, 18])), 18, "after the last step");
+        let scenario = crate::scenario::parse(
+            "name = \"x\"\narea = \"core\"\ndescription = \"d\"\nmemory_steps = [1, 3]\n[[step]]\ntick = true\n[[step]]\ntick = true\n[[step]]\ntick = true\n",
+            Path::new("x.toml"),
+        )
+        .expect("parses");
+        let root = crate::pyfunc::repo_root();
+        for seed in 0..40 {
+            let drill = Drill::new(DrillKind::Flip, seed, &root, &scenario);
+            assert!(!(1..3).contains(&drill.planned()), "seed {seed}: {}", drill.planned());
+        }
     }
 
     #[test]

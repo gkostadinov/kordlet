@@ -38,6 +38,7 @@ description = "What the scenario shows, in plain sentences."
 guarantees = [1]                       # ranked critical guarantees (1 to 17) it protects
 covers = ["tests/test_failover.py::test_read_only_expiry_moves_to_another_worker_and_fences_old_lease"]
 forbidden_strings = ["CANARY..."]      # optional canaries, at least 8 characters each
+memory_steps = [1, 14]                 # optional: steps that rely on state v1 keeps only in memory
 
 [fixture.projects.demo]                # v1 project configuration, verbatim
 authorization = "Local fixture only"
@@ -214,7 +215,10 @@ command that replays it. The process workers keep running across the move, and t
 Both procedures pause the controller (v1 records `controller.paused` and `controller.resumed` events); the runner
 resumes it afterwards unless the scenario had paused it itself. A flip boundary where a job is in its publication or
 deploy critical section is passed over, because the flip waits for such a job and a scripted worker cannot finish it
-while the runner waits; the move happens at the next boundary without one, and the report says so.
+while the runner waits; the move happens at the next boundary without one, and the report says so. A scenario whose
+steps rely on state v1's controller keeps only in memory (its authentication rate windows, which any restart of
+either controller clears) names them with `memory_steps = [first, last]`; a boundary before any step from `first + 1`
+to `last` moves to the one before step `last + 1`.
 
 The runner reads `KORDLET_CONFORMANCE_DRILL` (`flip` or `handback`) and `KORDLET_CONFORMANCE_DRILL_SEED`, which
 `cargo xtask conformance` sets.

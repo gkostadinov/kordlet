@@ -57,6 +57,11 @@ pub struct Scenario {
     /// controller's state directories.
     #[serde(default)]
     pub forbidden_strings: Vec<String>,
+    /// `[first, last]`, 1-based and inclusive: steps that rely on what an earlier step left in state v1's controller
+    /// keeps only in memory (its authentication rate windows), which any restart of either controller clears. A drill
+    /// never moves authority inside this range; a boundary that falls there moves to the one after step `last`.
+    #[serde(default)]
+    pub memory_steps: Option<[usize; 2]>,
     /// Where the scenario was loaded from.
     #[serde(skip)]
     pub path: PathBuf,
@@ -586,6 +591,14 @@ pub fn validate(s: &Scenario) -> Vec<String> {
     }
     if s.forbidden_strings.iter().any(|f| f.len() < 8) {
         problem("forbidden strings must be at least 8 characters, so they cannot match by chance".to_string());
+    }
+    if let Some([first, last]) = s.memory_steps
+        && (first == 0 || first >= last || last > s.steps.len())
+    {
+        problem(format!(
+            "memory_steps [{first}, {last}] must name at least two steps, from 1 to {}",
+            s.steps.len()
+        ));
     }
     problems
 }
@@ -1868,6 +1881,7 @@ name = "x"
 area = "core"
 description = "d"
 covers = ["tests/test_a.py::test_b"]
+memory_steps = [2, 5]
 [[fixture.workers]]
 id = "worker-1"
 [[step]]
@@ -1885,5 +1899,6 @@ equals = 1
         assert!(problems.contains("exactly one action"), "{problems}");
         assert!(problems.contains("unknown role"), "{problems}");
         assert!(problems.contains("unknown step"), "{problems}");
+        assert!(problems.contains("memory_steps [2, 5]"), "{problems}");
     }
 }
