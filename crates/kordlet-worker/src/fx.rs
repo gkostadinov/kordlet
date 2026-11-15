@@ -1186,4 +1186,33 @@ except OSError as e:
         let gone = ctl.call(&serde_json::json!({"op": "end", "session": "sess-a"}));
         assert!(gone["error"].as_str().unwrap().contains("not open"), "{gone}");
     }
+
+    // The controller's side of a brokered session: a model whose relay is fx's control socket (`FxTurns`) takes its
+    // turns through fx for the attempt the session was opened for, and a relay naming another attempt is refused.
+    #[test]
+    fn a_brokered_model_on_the_fx_relay_takes_its_turns_through_fx() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, _) = provider(dir.path());
+        let ctl = control(dir.path(), server.url());
+        assert_eq!(ctl.open(frame_of("sess-a/p", 1, 60))["ok"], true);
+        let model = |n: i64| kordlet_exec::apiloop::transport::BrokeredModel {
+            wire: kordlet_exec::apiloop::transport::Wire::OpenAi,
+            model: "small".into(),
+            max_tokens: 100,
+            relay: std::sync::Arc::new(kordlet_exec::apiloop::transport::FxTurns {
+                endpoint: ctl.endpoint.clone(),
+                session: "sess-a".into(),
+                attempt: attempt(n),
+            }),
+            timeout: std::time::Duration::from_secs(20),
+        };
+        let messages = [kordlet_exec::apiloop::engine::Message::User("change it".into())];
+        let tools = kordlet_exec::apiloop::transport::Tools::Loop(&[]);
+        let (turn, _, answer) = model(1).turn_with_answer("sys", &messages, tools).unwrap();
+        assert_eq!(turn.tool_calls[0].name, "finish");
+        assert_eq!(answer["usage"]["requests"], 1);
+        let other = model(2).turn("sys", &messages, tools).unwrap_err();
+        assert!(other.contains("no session is open"), "{other}");
+        assert_eq!(server.requests().len(), 1);
+    }
 }

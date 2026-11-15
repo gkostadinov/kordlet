@@ -57,6 +57,23 @@ pub struct Services {
     pub mcp: crate::mcp::server::HttpSessions,
     /// The eval plane's directory on this host (`KORDLET_EVAL_DIR`), read only by the owner's Learning view.
     pub eval_dir: Option<std::path::PathBuf>,
+    /// The relay of a worker session's brokered model turns to the custody process on this host
+    /// (`crate::v2::link`'s `model-turn` route); without it the route answers that it is unavailable.
+    pub model_turns: Option<ModelTurns>,
+}
+
+/// One relayed turn: the attempt and the turn's body in, the broker's answer out.
+pub type RelayTurn =
+    dyn Fn(&kordlet_types::link::AttemptRef, &serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync;
+
+/// Relays one brokered model turn of the session opened for an attempt to the custody process (`kordlet fx`, over
+/// its control socket on this host), which attaches the key, enforces the lease and calls the provider: the
+/// broker's answer, `{"ok": true, "response", "usage"}` or `{"ok": false, "error"}`. No key is in it.
+#[derive(Clone)]
+pub struct ModelTurns {
+    pub relay: Arc<RelayTurn>,
+    /// The longest one turn may take, the provider's time included.
+    pub wait: std::time::Duration,
 }
 
 /// The memory store, one connection behind a lock, used off the async threads.

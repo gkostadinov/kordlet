@@ -101,6 +101,17 @@ impl Server {
         flags: kordlet_types::Flags,
         prepare: impl FnOnce(&std::path::Path),
     ) -> Server {
+        Server::start_with_services(seed, leases, flags, prepare, Default::default()).await
+    }
+
+    /// [`Server::start_prepared`] with the API's services beyond the controller (a model-turn relay, say).
+    pub async fn start_with_services(
+        seed: Vec<EntityDoc>,
+        leases: Vec<kordlet_types::LeaseState>,
+        flags: kordlet_types::Flags,
+        prepare: impl FnOnce(&std::path::Path),
+        services: kordlet_api::state::Services,
+    ) -> Server {
         let dir = tempfile::tempdir().unwrap();
         prepare(dir.path());
         let clock = Arc::new(Fixed(AtomicI64::new(NOW_S * TsUs::SECOND)));
@@ -162,7 +173,7 @@ impl Server {
             auth,
             cfg: Arc::new(ApiConfig::default()),
             v1_classify: None,
-            services: Default::default(),
+            services: Arc::new(services),
         };
         let app = kordlet_api::server::app(state, vec![kordlet_compat_v1::api::routes()]);
         let public = kordlet_net::listen::tcp(SocketAddr::from(([127, 0, 0, 1], 0)), NetPolicy::new()).unwrap();

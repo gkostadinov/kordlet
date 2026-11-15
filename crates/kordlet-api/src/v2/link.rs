@@ -14,6 +14,12 @@
 //!   each acknowledged with the v1 route's `answer`; idempotent on (worker, boot, sequence). `POST .../report` is
 //!   the same for one frame.
 //! * `POST .../deltas`: ephemeral frames (token deltas, progress); accepted and not journaled.
+//! * `POST .../attempts/<step>/model-turn` `{attempt, lease_token, body}`: one model turn of a candidate replay session
+//!   the worker runs (P5-04, P7-03). The worker must hold the step's live lease with that token, the step must be a
+//!   replay attempt ([`REPLAY_STAGE`]) at that attempt, and the body is at most [`MAX_TURN_BYTES`]. The controller
+//!   relays it to the custody process on its host (`Services::model_turns`), which attaches the key, enforces the
+//!   lease's model allowlist and spend cap, and calls the provider; the answer is the broker's (`{ok, response,
+//!   usage}` or `{ok: false, error}`). No key reaches the worker, and the worker needs no egress to the provider.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,6 +42,11 @@ use crate::state::AppState;
 
 /// The most frames one request may carry.
 pub const MAX_FRAMES: usize = 256;
+/// The largest model turn a worker may relay: the broker's own bound on a turn's body
+/// (`kordlet_exec::apiloop::transport::MAX_REQUEST_BYTES`, 4 MiB) and room for the request around it.
+pub const MAX_TURN_BYTES: usize = 4 * 1024 * 1024 + 64 * 1024;
+/// The stage of a candidate replay step: only its sessions' model turns are relayed.
+pub const REPLAY_STAGE: &str = "replay";
 
 fn hub(state: &AppState) -> Result<Arc<LinkHub>, ApiError> {
     state
@@ -305,6 +316,53 @@ async fn post_deltas(
     ))
 }
 
+async fn post_model_turn(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path((id, step)): Path<(String, String)>,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    require_worker(&caller, &id)?;
+    hub(&state)?;
+    let turns = state.services.model_turns.clone().ok_or(ApiError::NotFound)?;
+    if body.len() > MAX_TURN_BYTES {
+        return Err(ApiError::BadRequest(format!(
+            "A model turn is at most {MAX_TURN_BYTES} bytes"
+        )));
+    }
+    let req: Value = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest("The turn is not JSON".into()))?;
+    let attempt = req
+        .get("attempt")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| ApiError::BadRequest("attempt is required".into()))?;
+    let Some(token) = req.get("lease_token").and_then(Value::as_str).map(str::to_string) else {
+        return Err(ApiError::Forbidden("Job lease does not belong to worker".into()));
+    };
+    let turn = req
+        .get("body")
+        .filter(|b| b.is_object())
+        .cloned()
+        .ok_or_else(|| ApiError::BadRequest("body is required".into()))?;
+    let (live, now, wait) = (state.controller.live(), state.auth.now(), turns.wait);
+    let relayed = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        // The worker holds the step's lease, live, with this token: v1's own check of a worker's request.
+        let held = kordlet_domain::lease::check(&*live, &id, &step, &token, now, false)?;
+        if held.stage() != REPLAY_STAGE {
+            return Err(ApiError::Forbidden("The step is not a replay attempt".into()));
+        }
+        if held.attempt() != attempt {
+            return Err(ApiError::Conflict("The attempt is not the step's current one".into()));
+        }
+        let attempt = kordlet_types::link::AttemptRef { step_id: step, attempt };
+        (turns.relay)(&attempt, &turn).map_err(|_| ApiError::Conflict("The model turn could not be relayed".into()))
+    });
+    let answer = tokio::time::timeout(wait + Duration::from_secs(5), relayed)
+        .await
+        .map_err(|_| ApiError::Conflict("The model turn took longer than its timeout".into()))?
+        .map_err(|_| ApiError::Internal)??;
+    Ok(json_reply(StatusCode::OK, &answer))
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -324,4 +382,8 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .route("/api/v2/workers/{id}/frames", post(post_frames))
         .route("/api/v2/workers/{id}/report", post(post_report))
         .route("/api/v2/workers/{id}/deltas", post(post_deltas))
+        .route(
+            "/api/v2/workers/{id}/attempts/{step}/model-turn",
+            post(post_model_turn).layer(axum::extract::DefaultBodyLimit::max(MAX_TURN_BYTES + 1)),
+        )
 }

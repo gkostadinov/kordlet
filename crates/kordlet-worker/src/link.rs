@@ -62,6 +62,13 @@ pub trait LinkTransport: Send + Sync {
     fn get(&self, path_and_query: &str, timeout: Duration) -> Result<Value, ControllerError>;
     fn post(&self, path: &str, body: &Value) -> Result<Value, ControllerError>;
 
+    /// [`LinkTransport::post`] waiting at most `timeout` for the answer: a relayed model turn takes as long as the
+    /// provider does.
+    fn post_within(&self, path: &str, body: &Value, timeout: Duration) -> Result<Value, ControllerError> {
+        let _ = timeout;
+        self.post(path, body)
+    }
+
     /// Reads `path` as an event stream resuming after frame `last_id`, for at most `budget`, handing every frame to
     /// `on`, which answers whether to keep reading. `Ok` when the budget ran out, `on` stopped or the server closed
     /// the stream. A transport without event streams answers 406, and the client long-polls.
@@ -166,9 +173,13 @@ impl LinkTransport for HttpLink {
     }
 
     fn post(&self, path: &str, body: &Value) -> Result<Value, ControllerError> {
+        self.post_within(path, body, Duration::from_secs(30))
+    }
+
+    fn post_within(&self, path: &str, body: &Value, timeout: Duration) -> Result<Value, ControllerError> {
         self.send(
             Request::post(&format!("{}{path}", self.base)).map(|r| r.json(body)),
-            Duration::from_secs(30),
+            timeout,
         )
     }
 
