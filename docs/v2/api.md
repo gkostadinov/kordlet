@@ -30,6 +30,7 @@ API (`/api/v1`) stays served unchanged by the compatibility facade while v1 clie
 | `delta` | `{step_id, item_id, text}`: tokens an agent produced. Ephemeral: no `id`, never replayed. |
 | `delta.resync` | Some deltas were lost; read the step's stored transcript again. |
 | `resync` | The patch stream ended; reload and follow again from `last_seq`. |
+| `session.ended` | `{code: "session_ended", message}`: the credentials the stream opened with no longer name the owner (revoked, logged out or expired); the stream ends and a reconnect is refused until the viewer signs in again. Checked before every patch and at least every second otherwise. |
 
 The server state is authoritative. A client loads the board once and then applies patches; it never moves a card
 optimistically.

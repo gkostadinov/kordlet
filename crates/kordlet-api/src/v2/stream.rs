@@ -8,7 +8,9 @@
 //! `step.progress` (`{run_id, step: StepView}`) and `approval.patched` (`{approval_id, kind}`; the approval itself is
 //! read through its own route). An event with no patch still sends its `id`, so the client's cursor moves. A client
 //! that falls too far behind gets `resync` with the last sequence it saw and the stream ends; it reconnects with that
-//! as `Last-Event-ID`. The owner only: the per-viewer check is that check, made when the stream opens.
+//! as `Last-Event-ID`. The owner only, checked when the stream opens and again before every patch and at least every
+//! [`RECHECK`] while deltas or keep-alives flow: once the credentials it opened with no longer name the owner (the
+//! session was revoked, logged out or expired), the stream sends `session.ended` and ends, and a reconnect is refused.
 //!
 //! **Ephemeral frames.** Token deltas (`delta`) fan out from memory and carry no `id`: they are never replayed.
 //! Drivers emit deltas; the worker coalesces them every 30 to 50 ms and posts them to `/api/v2/workers/<id>/deltas`;
@@ -201,6 +203,32 @@ enum Source {
     End,
 }
 
+/// How long a stream sends deltas and keep-alives between two checks of its viewer. Every patch is checked.
+pub const RECHECK: Duration = Duration::from_secs(1);
+
+/// Who a stream is for, checked again while it runs: the credentials it opened with must still name the owner.
+struct Viewer {
+    live: kordlet_controller::Handle,
+    auth: crate::auth::identity::Auth,
+    headers: http::HeaderMap,
+    checked: std::time::Instant,
+}
+
+impl Viewer {
+    /// The request's credentials again, as the stream opened with them: a session revoked, logged out or expired
+    /// since, or a node credential revoked, ends the stream.
+    async fn recheck(&mut self) -> Result<(), String> {
+        let caller = self
+            .auth
+            .identify(&self.headers)
+            .await
+            .map_err(|e| ApiError::from(e).to_string())?;
+        require_owner(&caller).map_err(|e| e.to_string())?;
+        self.checked = std::time::Instant::now();
+        Ok(())
+    }
+}
+
 async fn get_stream(
     State(state): State<AppState>,
     caller: Identity,
@@ -219,12 +247,28 @@ async fn get_stream(
         (!done).then_some((Source::Delta(text), rx))
     });
     let merged = Box::pin(futures_util::stream::select(patches, deltas));
-    let live = state.controller.clone();
-    let stream = futures_util::stream::unfold((merged, live, false), |(mut merged, live, ended)| async move {
+    let watch = Viewer {
+        live: state.controller.clone(),
+        auth: state.auth.clone(),
+        headers,
+        checked: std::time::Instant::now(),
+    };
+    let stream = futures_util::stream::unfold((merged, watch, false), |(mut merged, mut watch, ended)| async move {
         if ended {
             return None;
         }
         let item = futures_util::StreamExt::next(&mut merged).await?;
+        let patch = matches!(item, Source::Patch(_));
+        if (patch || watch.checked.elapsed() >= RECHECK)
+            && let Err(why) = watch.recheck().await
+        {
+            let frame = format!(
+                "event: session.ended\ndata: {}\n\n",
+                json!({"code": "session_ended", "message": why})
+            );
+            return Some((Ok(frame), (merged, watch, true)));
+        }
+        let live = &watch.live;
         let (text, end) = match item {
             Source::Patch(kordlet_controller::bus::StreamItem::Event(e)) => {
                 let view = live.live();
@@ -237,7 +281,7 @@ async fn get_stream(
             Source::Delta(text) => (text.unwrap_or_default(), false),
             Source::End => return None,
         };
-        Some((Ok::<_, std::io::Error>(text), (merged, live, end)))
+        Some((Ok::<_, std::io::Error>(text), (merged, watch, end)))
     });
     Ok(Response::builder()
         .status(StatusCode::OK)
