@@ -491,7 +491,11 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
             idea: idea.clone(),
             original_task: original,
         });
-        let prefix = ctx.prompts.render(PromptKey::RepairPrefix, &vars).text;
+        let harness = job.get("harness").and_then(Value::as_str).unwrap_or_default();
+        let prefix = match run_doc.as_object() {
+            Some(run) => crate::prompts::render_step(ctx, run, harness, &vars).text,
+            None => ctx.prompts.render(PromptKey::RepairPrefix, &vars).text,
+        };
         if prefix.chars().count() > REPAIR_PREFIX_LIMIT {
             set(&mut decision, "action", json!("stop"));
             set(&mut decision, "reason", json!("repair_scope_budget_exhausted"));
@@ -776,10 +780,11 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
                 steps: clip(&steps, 12_000),
                 failure: clip(&failure_summary, 2000),
             });
-            prompt = clip(
-                &ctx.prompts.render(PromptKey::CombineParallel, &vars).text,
-                PROMPT_LIMIT,
-            );
+            let rendered = match run_doc.as_object() {
+                Some(run) => crate::prompts::render_step(ctx, run, target_harness.as_str().unwrap_or_default(), &vars),
+                None => ctx.prompts.render(PromptKey::CombineParallel, &vars),
+            };
+            prompt = clip(&rendered.text, PROMPT_LIMIT);
         }
         if action == "repair" {
             let mut current = tx.run(ctx.view, &run_id).unwrap_or_else(|| run.clone());

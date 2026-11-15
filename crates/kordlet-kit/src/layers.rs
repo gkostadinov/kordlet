@@ -207,13 +207,34 @@ fn resolve_with(
     store: &KitStore,
     variant_of: impl Fn(&str) -> Option<String>,
 ) -> Result<ResolvedKit, ResolveError> {
+    let chosen: Vec<(Layer, String, String)> = scope
+        .keys()
+        .into_iter()
+        .filter_map(|(layer, key)| variant_of(&key).map(|v| (layer, key, v)))
+        .collect();
+    overlay(&chosen, store)
+}
+
+/// Resolves the builtin kit overlaid with given variants, `(layer, variant)` least specific first: what the
+/// controller renders a step's prompt from once the domain chose the card's variant of each layer
+/// (`kordlet_domain::command::kit::step_layers`). Each variant is checked exactly as [`resolve`] checks a champion.
+pub fn resolve_variants(variants: &[(Layer, String)], store: &KitStore) -> Result<ResolvedKit, ResolveError> {
+    let chosen: Vec<(Layer, String, String)> = variants
+        .iter()
+        .map(|(layer, v)| (*layer, layer.as_str().to_string(), v.clone()))
+        .collect();
+    overlay(&chosen, store)
+}
+
+/// The builtin kit and `(layer, key for errors, variant)` from the store, merged.
+fn overlay(chosen: &[(Layer, String, String)], store: &KitStore) -> Result<ResolvedKit, ResolveError> {
     let builtin = crate::load::embedded_tree();
     let builtin_hash = crate::hash::tree_hash(&builtin);
     let mut trees: Vec<(Layer, String, KitTree)> = vec![(Layer::L0, builtin_hash, builtin)];
-    for (layer, key) in scope.keys() {
-        let Some(variant) = variant_of(&key) else {
-            continue;
-        };
+    for (layer, key, variant) in chosen.iter().cloned() {
+        if layer == Layer::L0 {
+            return Err(ResolveError::WrongLayer(key));
+        }
         let tree = store
             .get(&variant)
             .map_err(|e| ResolveError::Store(e.to_string()))?

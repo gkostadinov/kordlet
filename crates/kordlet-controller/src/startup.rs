@@ -132,7 +132,8 @@ pub struct StartOptions {
     pub timer_route: TimerRoute,
     /// The operating system's random generator by default.
     pub entropy: Box<dyn Entropy>,
-    /// The kit by default.
+    /// The kit by default, overlaid per step with the card's variants from the journal's content store
+    /// (`kordlet_kit::store::LayeredPrompts`).
     pub prompts: Option<Arc<dyn Prompts + Send + Sync>>,
     /// `kordlet_domain::react` by default.
     pub reactor: Reactor,
@@ -480,7 +481,7 @@ pub fn try_start_with(
     let kit = Arc::new(kit);
     let prompts: Arc<dyn Prompts + Send + Sync> = match opts.prompts {
         Some(p) => p,
-        None => kit.clone(),
+        None => Arc::new(kordlet_kit::store::LayeredPrompts::new(kit.clone(), journal.cas())),
     };
     let engine = Arc::new(Engine {
         cfg: cfg.clone(),

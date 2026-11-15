@@ -1130,6 +1130,11 @@ impl WorkerHost {
         if let Some(id) = &call.retrieval_id {
             spec.start.retrieval_id = Known::Value(id.clone());
         }
+        // The kit the prompt was rendered from, as the controller recorded it on the attempt.
+        if let Some(kit) = &call.kit {
+            spec.start.kit_hash = Known::Value(kit.hash.clone());
+            spec.start.kit_layers = kit.layers.clone();
+        }
         // Rule R9; the learning fields carry no archived text, so a private answer emits them too.
         ctx.emit("attempt.started", start_json(&spec.start));
         if let Some(refusal) = exec.refusal(&spec) {
@@ -1347,6 +1352,7 @@ impl WorkerHost {
                     // Only an implement session gets a policy; every other stage declines every prompt.
                     permission: (stage == "implement").then(|| permission_policy(spec)).flatten(),
                     retrieval_id,
+                    kit: job_kit(spec),
                 },
                 ctx,
             )
@@ -1402,6 +1408,37 @@ pub(crate) struct SessionCall<'a> {
     pub permission: Option<kordlet_kit::hooks::Envelope>,
     /// `MemoryBriefs`: the id of the retrieval whose memory the prompt carries, for the session's start record.
     pub retrieval_id: Option<String>,
+    /// The kit the controller rendered the prompt from and recorded on the attempt ([`job_kit`]); `None` is the
+    /// builtin kit alone, reported as before.
+    pub kit: Option<JobKit>,
+}
+
+/// The kit a job's attempt runs on, as the claim carries it: the resolved hash and its layers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobKit {
+    pub hash: String,
+    pub layers: Vec<String>,
+}
+
+/// The kit the controller recorded on the attempt (`kit_hash`, `kit_layers` on the claimed job), for the session's
+/// start record. A claim without them (the builtin kit alone) or with anything malformed answers `None`.
+pub fn job_kit(spec: &Value) -> Option<JobKit> {
+    let hash = spec.get("kit_hash")?.as_str()?;
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    let layers = spec.get("kit_layers")?.as_array()?;
+    if layers.is_empty() || layers.len() > 5 {
+        return None;
+    }
+    let layers: Vec<String> = layers
+        .iter()
+        .map(|l| l.as_str().filter(|l| (1..=80).contains(&l.len())).map(str::to_string))
+        .collect::<Option<_>>()?;
+    Some(JobKit {
+        hash: hash.to_string(),
+        layers,
+    })
 }
 
 /// The longest memory block a job may carry (the core block and the task brief with their labels).
@@ -2650,6 +2687,47 @@ pub(crate) mod tests {
             assert_eq!(memory_brief(&json!({"memory": bad})), None, "{bad}");
         }
         assert_eq!(memory_brief(&json!({})), None);
+    }
+
+    // P7-01, P7-07: the worker reports the kit the controller recorded on the attempt; a claim without one (the
+    // builtin kit alone) reports exactly what it did before.
+    #[test]
+    fn the_session_start_reports_the_kit_recorded_on_the_attempt() {
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented.".into(),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            |_| {},
+        );
+        let hash = "c".repeat(64);
+        let layers = json!(["L0", format!("L3:{}", "b".repeat(64))]);
+        let plain = rig.run(rig.job("implement", json!({})));
+        assert_eq!(plain["ok"], true, "{plain}");
+        let with = rig.run(rig.job(
+            "implement",
+            json!({"id": "job-2", "kit_hash": hash, "kit_layers": layers}),
+        ));
+        assert_eq!(with["ok"], true, "{with}");
+        let starts = rig.events("attempt.started");
+        assert_eq!(starts[0]["kit_hash"], "unknown");
+        assert_eq!(starts[0]["kit_layers"], json!(["L0"]));
+        assert_eq!(starts[1]["kit_hash"], json!(hash));
+        assert_eq!(starts[1]["kit_layers"], layers);
+        let seen = rig.drivers.seen.lock().unwrap();
+        assert_eq!(seen[0].prompt, seen[1].prompt, "the kit fields never reach the prompt");
+        drop(seen);
+        for bad in [
+            json!({"kit_hash": "C".repeat(64), "kit_layers": ["L0"]}),
+            json!({"kit_hash": hash, "kit_layers": []}),
+            json!({"kit_hash": hash, "kit_layers": [7]}),
+            json!({"kit_hash": hash}),
+            json!({"kit_layers": ["L0"]}),
+        ] {
+            assert_eq!(job_kit(&bad), None, "{bad}");
+        }
     }
 
     // tests/test_worker.py:463-518: an implementation commits its work, uploads the bundle and reports the session.

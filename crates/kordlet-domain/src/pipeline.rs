@@ -1048,10 +1048,7 @@ pub fn submit(
     let idea_text = run.str("idea").to_string();
     put_message(ctx, &mut out, &run_id, "user", &idea_text);
     let vars = plan_brief_vars(&p, &idea_text)?;
-    let prompt = ctx
-        .prompts
-        .render(PromptKey::PlanBrief, &PromptVars::PlanBrief(vars))
-        .text;
+    let prompt = crate::prompts::render_step(ctx, &run.cur, &brain, &PromptVars::PlanBrief(vars)).text;
     let planner_opts = StepOptions {
         harness: Some(brain.clone()),
         ..StepOptions::default()
@@ -1360,15 +1357,15 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
                     .unwrap_or_default()
             };
             for task in &tasks {
-                let prompt = ctx
-                    .prompts
-                    .render(
-                        PromptKey::ImplementTask,
-                        &PromptVars::ImplementTask(ImplementTaskVars {
-                            task: text(g(task, "prompt")).to_string(),
-                        }),
-                    )
-                    .text;
+                let prompt = crate::prompts::render_step(
+                    ctx,
+                    &run_row.cur,
+                    text(g(task, "harness")),
+                    &PromptVars::ImplementTask(ImplementTaskVars {
+                        task: text(g(task, "prompt")).to_string(),
+                    }),
+                )
+                .text;
                 let opts = StepOptions {
                     title: Some(text(g(task, "title")).to_string()),
                     harness: Some(text(g(task, "harness")).to_string()),
@@ -1419,10 +1416,13 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
                 review = planner;
             }
             let vars = review_brief(ctx.view, &run_row.cur);
-            let prompt = ctx
-                .prompts
-                .render(PromptKey::ReviewBrief, &PromptVars::ReviewBrief(vars))
-                .text;
+            let prompt = crate::prompts::render_step(
+                ctx,
+                &run_row.cur,
+                review.as_str().unwrap_or_default(),
+                &PromptVars::ReviewBrief(vars),
+            )
+            .text;
             let opts = StepOptions {
                 harness: review.as_str().map(str::to_string),
                 depends_on: vec![job_row.id().to_string()],

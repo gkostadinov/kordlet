@@ -160,6 +160,17 @@ pub struct Rendered {
     pub kit_hash: String,
 }
 
+/// The layers above the builtin kit a step runs on: `(layer number 1 to 4, variant hash)`, least specific first
+/// ([`crate::command::kit::step_layers`]).
+pub type Layers = [(u8, String)];
+
+/// The kit a step's attempt ran on: the resolved kit's hash and its layers (`L0`, then `L<n>:<variant>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KitRecord {
+    pub hash: String,
+    pub layers: Vec<String>,
+}
+
 /// Implemented by the kit.
 pub trait Prompts {
     /// Renders one prompt.
@@ -168,6 +179,58 @@ pub trait Prompts {
     fn data(&self, path: &str) -> Option<&str>;
     /// Sorted paths under a prefix, for example every `templates/` file.
     fn data_paths(&self, prefix: &str) -> Vec<&str>;
+    /// Renders one prompt from the builtin kit overlaid with `layers`. A kit that cannot overlay them (this default,
+    /// or a variant missing from the store) renders from the builtin kit: exactly [`Prompts::render`].
+    fn render_layered(&self, layers: &Layers, key: PromptKey, vars: &PromptVars) -> Rendered {
+        let _ = layers;
+        self.render(key, vars)
+    }
+    /// The kit `layers` resolve to, or `None` when that is the builtin kit alone (no layers, or a kit that cannot
+    /// overlay them). It agrees with [`Prompts::render_layered`]: `None` exactly when that renders from the builtin.
+    fn resolved(&self, layers: &Layers) -> Option<KitRecord> {
+        let _ = layers;
+        None
+    }
+}
+
+/// Renders one prompt of a step of `run` that runs on `executor`, from the kit the run's card runs on
+/// ([`crate::command::kit::step_layers`]). Without a layer above L0 (every installation without a champion) this is
+/// exactly `ctx.prompts.render`.
+pub fn render_step(
+    ctx: &crate::engine::Ctx<'_>,
+    run: &serde_json::Map<String, serde_json::Value>,
+    executor: &str,
+    vars: &PromptVars,
+) -> Rendered {
+    let layers = crate::command::kit::step_layers(ctx.view, run, executor);
+    if layers.is_empty() {
+        return ctx.prompts.render(vars.key(), vars);
+    }
+    ctx.prompts.render_layered(&layers, vars.key(), vars)
+}
+
+/// The stages whose prompts are rendered with [`render_step`] (the plan brief, a plan task with its repair prefix or
+/// the combine prompt, the review brief). A brainstorm round, a follow-up answer and the text of a CI repair or a
+/// destination update are still rendered from the builtin kit, so their attempts record no kit.
+pub const KIT_STAGES: [&str; 3] = ["plan", "implement", "review"];
+
+/// The kit a `stage` step of `run` that runs on `executor` is granted with, for its attempt and the claim reply;
+/// `None` for the builtin kit alone, whose claim stays exactly v1's, and for a stage outside [`KIT_STAGES`].
+pub fn step_kit(
+    view: &dyn crate::view::View,
+    prompts: &dyn Prompts,
+    run: &serde_json::Map<String, serde_json::Value>,
+    stage: &str,
+    executor: &str,
+) -> Option<KitRecord> {
+    if !KIT_STAGES.contains(&stage) {
+        return None;
+    }
+    let layers = crate::command::kit::step_layers(view, run, executor);
+    if layers.is_empty() {
+        return None;
+    }
+    prompts.resolved(&layers)
 }
 
 #[cfg(test)]

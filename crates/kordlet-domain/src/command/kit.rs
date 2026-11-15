@@ -217,6 +217,70 @@ pub fn kit_for_card(view: &dyn View, scope: &str, card_id: &str, started: TsUs) 
     )
 }
 
+/// The pointer key of each layer above L0 for a step that runs on `executor` in `project`, least specific first, as
+/// `(layer number, key)`: the keys `kordlet_kit::layers::KitScope::keys` answers.
+pub fn layer_keys(executor: &str, project: &str) -> [(u8, String); 4] {
+    [
+        (1, "global".to_string()),
+        (2, format!("executor:{executor}")),
+        (3, format!("project:{project}")),
+        (4, format!("project:{project}/executor:{executor}")),
+    ]
+}
+
+/// The card a run belongs to and when that card started. The card is the run's board card (`card_id`), or the run
+/// itself when it has none; it started when its first run was created (the card's earlier runs, `run_id` and
+/// `run_history`, and this one), so a retried card keeps its start. `None` when no creation time parses.
+pub fn card_of_run(view: &dyn View, run: &Map<String, Value>) -> Option<(String, TsUs)> {
+    let created = |r: &Map<String, Value>| {
+        r.get("created_at")
+            .and_then(Value::as_str)
+            .and_then(|t| kordlet_types::parse_rfc3339(&t.replace('Z', "+00:00")))
+    };
+    let run_id = run.get("id").and_then(Value::as_str).unwrap_or_default();
+    let card_id = run.get("card_id").and_then(Value::as_str).filter(|c| !c.is_empty());
+    let mut started = created(run);
+    if let Some(card) = card_id.and_then(|c| view.card(c)) {
+        let card = crate::entities::run::V1Entity::to_v1(&card);
+        let earlier = card
+            .get("run_history")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .chain(card.get("run_id"))
+            .filter_map(Value::as_str)
+            .filter(|id| !id.is_empty() && *id != run_id);
+        for id in earlier {
+            let at = view
+                .run(id)
+                .and_then(|r| crate::entities::run::V1Entity::to_v1(&r).as_object().and_then(created));
+            started = match (started, at) {
+                (Some(a), Some(b)) => Some(TsUs(a.0.min(b.0))),
+                (a, b) => a.or(b),
+            };
+        }
+    }
+    Some((card_id.unwrap_or(run_id).to_string(), started?))
+}
+
+/// The variant of each layer above L0 a step of `run` that runs on `executor` uses, least specific first, as
+/// `(layer number, variant)`: [`kit_for_card`] for each of [`layer_keys`] as of the card's start ([`card_of_run`]).
+/// Empty means the builtin kit alone, which is every installation without a champion pointer.
+pub fn step_layers(view: &dyn View, run: &Map<String, Value>, executor: &str) -> Vec<(u8, String)> {
+    let project = run.get("project").and_then(Value::as_str).unwrap_or_default();
+    let keys = layer_keys(executor, project);
+    // Without a kit document in scope there is nothing to choose: the common case answers before reading the card.
+    if keys.iter().all(|(_, key)| doc(view, key).is_none()) {
+        return Vec::new();
+    }
+    let Some((card, started)) = card_of_run(view, run) else {
+        return Vec::new();
+    };
+    keys.into_iter()
+        .filter_map(|(layer, key)| kit_for_card(view, &key, &card, started).map(|v| (layer, v)))
+        .collect()
+}
+
 /// The current champion of a scope.
 pub fn champion(view: &dyn View, scope: &str) -> Option<String> {
     doc(view, scope).and_then(|d| d.get("champion").and_then(Value::as_str).map(str::to_string))
@@ -892,5 +956,297 @@ mod tests {
         assert_eq!(promotions_paused(&view, S), None);
         assert!(submit(&mut view, resume, 13).is_err(), "not paused");
         start(&mut view, &b, 14).unwrap();
+    }
+}
+
+/// Dispatch on the card's kit (P7-01, P7-07): the prompt is rendered from it and the attempt records it.
+#[cfg(test)]
+mod dispatch_tests {
+    use kordlet_types::events::kit::{CanarySet, ChampionSet, KitEvent};
+    use kordlet_types::{Event, NewEvent};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::engine::Decision;
+    use crate::entities::card::Card;
+    use crate::lease::testing::{Fake, NoKit, T0, World};
+    use crate::prompts::{ImplementTaskVars, KitRecord, Layers, PromptKey, PromptVars, Prompts, Rendered};
+    use crate::reply::Reply;
+
+    const S: &str = "project:demo";
+    const MIN: i64 = 60_000_000;
+
+    /// A kit that overlays: every answer says which layers it came from, so a test sees whether they were asked.
+    struct Overlay;
+
+    fn hash_of(layers: &Layers) -> String {
+        hex::encode(kordlet_types::sha256(format!("{layers:?}").as_bytes()))
+    }
+
+    impl Prompts for Overlay {
+        fn render(&self, key: PromptKey, vars: &PromptVars) -> Rendered {
+            NoKit.render(key, vars)
+        }
+        fn data(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn data_paths(&self, _: &str) -> Vec<&str> {
+            Vec::new()
+        }
+        fn render_layered(&self, layers: &Layers, key: PromptKey, _: &PromptVars) -> Rendered {
+            let from: Vec<String> = layers.iter().map(|(n, v)| format!("L{n}:{}", &v[..4])).collect();
+            Rendered {
+                text: format!("{} from {}", key.name(), from.join(",")),
+                kit_hash: hash_of(layers),
+            }
+        }
+        fn resolved(&self, layers: &Layers) -> Option<KitRecord> {
+            let mut labels = vec!["L0".to_string()];
+            labels.extend(layers.iter().map(|(n, v)| format!("L{n}:{v}")));
+            Some(KitRecord {
+                hash: hash_of(layers),
+                layers: labels,
+            })
+        }
+    }
+
+    fn kit_event(scope: &str, e: KitEvent) -> NewEvent {
+        NewEvent {
+            stream: format!("kit:{scope}"),
+            event: Event::Kit(e),
+            actor: "eval".into(),
+            cause: None,
+            corr: None,
+        }
+    }
+
+    fn moved_in(scope: &str, variant: &str, at_us: i64) -> NewEvent {
+        kit_event(
+            scope,
+            KitEvent::ChampionSet(ChampionSet {
+                scope: scope.into(),
+                variant: Some(variant.to_string()),
+                previous: None,
+                reason: "promoted".into(),
+                at_us,
+                cause: None,
+            }),
+        )
+    }
+
+    fn moved(variant: &str, at_us: i64) -> NewEvent {
+        moved_in(S, variant, at_us)
+    }
+
+    fn canary(candidate: &str, baseline: &str, phase: &str, at_us: i64) -> NewEvent {
+        kit_event(
+            S,
+            KitEvent::CanarySet(CanarySet {
+                scope: S.into(),
+                candidate: candidate.to_string(),
+                baseline: Some(baseline.to_string()),
+                phase: phase.into(),
+                pct: CANARY_PCT,
+                at_us,
+                cause: None,
+            }),
+        )
+    }
+
+    fn iso(at_us: i64) -> String {
+        kordlet_types::rfc3339(TsUs(at_us))
+    }
+
+    /// A world with one queued plan step of `run-1`, a run of `card` created at `created`; the card's earlier run
+    /// `run-0` (if any) was created at `earlier`.
+    fn world(card: Option<&str>, created: i64, earlier: Option<i64>) -> World {
+        let mut w = World::new();
+        let mut run = json!({"id": "run-1", "project": "demo", "status": "planning", "cycle": 0,
+            "created_at": iso(created), "summary": "s"});
+        if let Some(card) = card {
+            run["card_id"] = json!(card);
+            let mut doc = json!({"id": card, "project": "demo", "run_id": "run-1", "run_history": []});
+            if let Some(at) = earlier {
+                w.put_run(
+                    json!({"id": "run-0", "project": "demo", "status": "failed", "card_id": card,
+                    "created_at": iso(at), "summary": "s"}),
+                );
+                doc["run_history"] = json!(["run-0"]);
+            }
+            w.view.put(&Card::from_v1(&doc).unwrap());
+        }
+        w.put_run(run);
+        w.put_worker("worker-1");
+        w.put_step(
+            json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "plan",
+            "status": "queued", "attempt": 0, "max_attempts": 2, "depends_on": [], "result": {},
+            "harness": "codex", "worker_id": null, "lease_token": null, "lease_until": null,
+            "prompt": "plan", "limits": {"timeout_s": 1800}}),
+        );
+        w
+    }
+
+    fn claim(w: &mut World, prompts: &dyn Prompts) -> Decision {
+        let fake = Fake::default();
+        let mut ctx = Ctx {
+            view: &w.view,
+            now: w.now,
+            config: &w.config,
+            flags: &w.flags,
+            prompts,
+            entropy: &mut w.entropy,
+        };
+        let d = crate::claim::claim_with(&mut ctx, "worker-1", false, None, &fake).expect("claim");
+        w.commit(&d);
+        d
+    }
+
+    fn job(d: &Decision) -> Value {
+        match &d.reply {
+            Reply::Claim { job: Some(job) } => job.clone(),
+            other => panic!("not granted: {other:?}"),
+        }
+    }
+
+    fn rendered(w: &mut World, prompts: &dyn Prompts) -> Rendered {
+        let run = w.view.run("run-1").unwrap().to_v1();
+        let ctx = Ctx {
+            view: &w.view,
+            now: w.now,
+            config: &w.config,
+            flags: &w.flags,
+            prompts,
+            entropy: &mut w.entropy,
+        };
+        let vars = PromptVars::ImplementTask(ImplementTaskVars {
+            task: "Add the page.".into(),
+        });
+        crate::prompts::render_step(&ctx, run.as_object().unwrap(), "codex", &vars)
+    }
+
+    fn slice_card(inside: bool) -> String {
+        (0..)
+            .map(|n| format!("card-{n}"))
+            .find(|c| in_slice(c, S, CANARY_PCT) == inside)
+            .unwrap()
+    }
+
+    // Every installation today: no champion pointer, no canary. The claim and the prompt are byte-identical to the
+    // plain kit's, and the overlay is never asked, whatever card the run belongs to and whatever another project's
+    // scope holds.
+    #[test]
+    fn without_a_champion_the_claim_and_the_prompt_are_exactly_the_plain_kits() {
+        for card in [None, Some(slice_card(true)), Some(slice_card(false))] {
+            for other_scope in [false, true] {
+                let build = || {
+                    let mut w = world(card.as_deref(), T0 - 10 * MIN, Some(T0 - 60 * MIN));
+                    if other_scope {
+                        w.view
+                            .apply_events(&[moved_in("project:other", &"a".repeat(64), T0 - 120 * MIN)]);
+                    }
+                    w
+                };
+                let (mut plain, mut layered) = (build(), build());
+                let a = claim(&mut plain, &NoKit);
+                let b = claim(&mut layered, &Overlay);
+                assert!(a == b, "{card:?} {other_scope}: {a:?} != {b:?}");
+                let granted = job(&b);
+                assert!(granted.get("kit_hash").is_none() && granted.get("kit_layers").is_none());
+                assert_eq!(
+                    serde_json::to_string(&job(&a)).unwrap(),
+                    serde_json::to_string(&granted).unwrap()
+                );
+                assert_eq!(
+                    serde_json::to_string(&plain.view.step("job-1").unwrap().to_v1()).unwrap(),
+                    serde_json::to_string(&layered.view.step("job-1").unwrap().to_v1()).unwrap()
+                );
+                assert_eq!(rendered(&mut layered, &Overlay), rendered(&mut plain, &NoKit));
+                assert_eq!(rendered(&mut layered, &Overlay).text, "implement");
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_in_the_canary_slice_gets_the_candidates_prompt_and_its_attempt_records_that_kit() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let promoted = T0 - 30 * MIN;
+        let events = [
+            moved(&a, T0 - 120 * MIN),
+            moved(&b, promoted),
+            canary(&b, &a, "canary", promoted),
+        ];
+        for (inside, expect) in [(true, &b), (false, &a)] {
+            let card = slice_card(inside);
+            let mut w = world(Some(&card), T0 - 10 * MIN, None);
+            w.view.apply_events(&events);
+            let layers = vec![(3u8, expect.to_string())];
+            let prompt = rendered(&mut w, &Overlay);
+            assert_eq!(prompt.text, format!("implement from L3:{}", &expect[..4]), "{card}");
+            assert_eq!(prompt.kit_hash, hash_of(&layers));
+            let granted = job(&claim(&mut w, &Overlay));
+            assert_eq!(granted["kit_hash"], json!(hash_of(&layers)), "{card}");
+            assert_eq!(granted["kit_layers"], json!(["L0", format!("L3:{expect}")]));
+            // Recorded on the attempt: the step the eval reads back carries it too.
+            let step = w.view.step("job-1").unwrap().to_v1();
+            assert_eq!(step["kit_hash"], granted["kit_hash"]);
+            assert_eq!(step["kit_layers"], granted["kit_layers"]);
+        }
+    }
+
+    #[test]
+    fn a_card_started_before_a_promotion_keeps_its_kit_in_a_later_run() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let promoted = T0 - 30 * MIN;
+        let events = [
+            moved(&a, T0 - 120 * MIN),
+            moved(&b, promoted),
+            canary(&b, &a, "probation", promoted),
+        ];
+        // In the slice and past the canary, so only its start keeps it off the new champion.
+        let card = slice_card(true);
+        let mut w = world(Some(&card), T0 - 10 * MIN, Some(T0 - 60 * MIN));
+        w.view.apply_events(&events);
+        let run = w.view.run("run-1").unwrap().to_v1();
+        assert_eq!(
+            card_of_run(&w.view, run.as_object().unwrap()),
+            Some((card.clone(), TsUs(T0 - 60 * MIN)))
+        );
+        assert_eq!(
+            rendered(&mut w, &Overlay).text,
+            format!("implement from L3:{}", &a[..4])
+        );
+        assert_eq!(
+            job(&claim(&mut w, &Overlay))["kit_layers"],
+            json!(["L0", format!("L3:{a}")])
+        );
+        // A card that starts after the promotion runs on the new champion.
+        let mut fresh = world(Some(&slice_card(false)), T0 - 10 * MIN, None);
+        fresh.view.apply_events(&events);
+        assert_eq!(
+            job(&claim(&mut fresh, &Overlay))["kit_layers"],
+            json!(["L0", format!("L3:{b}")])
+        );
+    }
+
+    #[test]
+    fn a_run_without_a_card_is_its_own_card_and_an_unparsable_start_runs_on_the_builtin_kit() {
+        let mut w = world(None, T0 - 10 * MIN, None);
+        w.view.apply_events(&[moved(&"a".repeat(64), T0 - 120 * MIN)]);
+        let run = w.view.run("run-1").unwrap().to_v1();
+        let run = run.as_object().unwrap();
+        assert_eq!(
+            card_of_run(&w.view, run),
+            Some(("run-1".to_string(), TsUs(T0 - 10 * MIN)))
+        );
+        assert_eq!(step_layers(&w.view, run, "codex"), vec![(3, "a".repeat(64))]);
+        // Only the stages rendered from the card's kit record it; an answer or a brainstorm round still renders
+        // from the builtin kit, so its attempt records none.
+        use crate::prompts::step_kit;
+        assert!(step_kit(&w.view, &Overlay, run, "plan", "codex").is_some());
+        assert!(step_kit(&w.view, &Overlay, run, "answer", "codex").is_none());
+        assert!(step_kit(&w.view, &Overlay, run, "brainstorm", "codex").is_none());
+        let mut bad = run.clone();
+        bad.insert("created_at".into(), json!("yesterday"));
+        assert!(step_layers(&w.view, &bad, "codex").is_empty());
     }
 }

@@ -16,8 +16,10 @@ use kordlet_journal::cas::Sha256;
 use kordlet_types::TsUs;
 use serde_json::Value;
 
-use crate::format::{KitFile, KitTree, Layer, Manifest};
-use crate::layers::KitScope;
+use kordlet_domain::prompts::{KitRecord, Layers, PromptKey, PromptVars, Prompts, Rendered};
+
+use crate::format::{Kit, KitFile, KitTree, Layer, Manifest};
+use crate::layers::{KitScope, ResolvedKit};
 use crate::validate::{Finding, Policy, validate_with};
 
 /// Why the store refused or failed.
@@ -169,6 +171,125 @@ pub fn card_variants(view: &dyn View, scope: &KitScope, card_id: &str, started: 
         .collect()
 }
 
+/// The most resolved kits [`LayeredPrompts`] keeps; a full cache starts over.
+const RESOLVED_CACHE: usize = 64;
+
+/// Resolved kits by the layers they came from.
+type Resolved = BTreeMap<Vec<(u8, String)>, std::sync::Arc<ResolvedKit>>;
+
+/// The controller's prompts: the builtin kit, overlaid per step with the variants the domain chose for the step's card
+/// (`kordlet_domain::command::kit::step_layers`), read from the content store. Without layers every answer is the
+/// builtin kit's, byte for byte. A set of layers that cannot be resolved (a variant missing from the store, damaged,
+/// of the wrong layer, or a template the prompt variables cannot fill) renders from the builtin kit and resolves to
+/// `None`, so what the attempt records is what rendered its prompt.
+pub struct LayeredPrompts {
+    builtin: std::sync::Arc<Kit>,
+    store: KitStore,
+    cache: std::sync::Mutex<Resolved>,
+}
+
+impl LayeredPrompts {
+    pub fn new(builtin: std::sync::Arc<Kit>, cas: Cas) -> LayeredPrompts {
+        LayeredPrompts {
+            builtin,
+            store: KitStore::new(cas),
+            cache: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The kit `layers` resolve to; `None` when they cannot be (nothing is cached then, so a variant stored later is
+    /// found).
+    pub fn resolve(&self, layers: &Layers) -> Option<std::sync::Arc<ResolvedKit>> {
+        if layers.is_empty() {
+            return None;
+        }
+        let key = layers.to_vec();
+        let mut cache = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = cache.get(&key) {
+            return Some(hit.clone());
+        }
+        let variants: Vec<(Layer, String)> = layers
+            .iter()
+            .map(|(n, v)| {
+                Layer::ALL
+                    .get(usize::from(*n))
+                    .filter(|l| **l != Layer::L0)
+                    .map(|l| (*l, v.clone()))
+            })
+            .collect::<Option<_>>()?;
+        let resolved = crate::layers::resolve_variants(&variants, &self.store).ok()?;
+        if !renders_every_key(&resolved) {
+            return None;
+        }
+        if cache.len() >= RESOLVED_CACHE {
+            cache.clear();
+        }
+        let resolved = std::sync::Arc::new(resolved);
+        cache.insert(key, resolved.clone());
+        Some(resolved)
+    }
+}
+
+/// Whether every prompt key has a template in the resolved tree that its variables can fill.
+fn renders_every_key(kit: &ResolvedKit) -> bool {
+    let Ok(manifest) = Manifest::of(&kit.tree) else {
+        return false;
+    };
+    PromptKey::ALL.iter().all(|key| {
+        kit.tree
+            .get(&crate::format::prompt_path(&manifest.workflow, *key))
+            .and_then(KitFile::as_str)
+            .and_then(|t| crate::validate::placeholders(t).ok())
+            .is_some_and(|names| names.iter().all(|n| key.fields().contains(n)))
+    })
+}
+
+/// Renders one prompt from a resolved kit that [`renders_every_key`].
+fn render_resolved(kit: &ResolvedKit, key: PromptKey, vars: &PromptVars) -> Option<Rendered> {
+    let workflow = Manifest::of(&kit.tree).ok()?.workflow;
+    let template = kit.tree.get(&crate::format::prompt_path(&workflow, key))?.as_str()?;
+    let text = crate::render::render_template(template, vars).ok()?;
+    Some(Rendered {
+        text,
+        kit_hash: kit.hash.clone(),
+    })
+}
+
+impl Prompts for LayeredPrompts {
+    fn render(&self, key: PromptKey, vars: &PromptVars) -> Rendered {
+        self.builtin.render(key, vars)
+    }
+
+    fn data(&self, path: &str) -> Option<&str> {
+        self.builtin.data(path)
+    }
+
+    fn data_paths(&self, prefix: &str) -> Vec<&str> {
+        self.builtin.data_paths(prefix)
+    }
+
+    fn render_layered(&self, layers: &Layers, key: PromptKey, vars: &PromptVars) -> Rendered {
+        self.resolve(layers)
+            .and_then(|kit| render_resolved(&kit, key, vars))
+            .unwrap_or_else(|| self.builtin.render(key, vars))
+    }
+
+    fn resolved(&self, layers: &Layers) -> Option<KitRecord> {
+        let kit = self.resolve(layers)?;
+        Some(KitRecord {
+            hash: kit.hash.clone(),
+            layers: kit
+                .layers
+                .iter()
+                .map(|(layer, variant)| match layer {
+                    Layer::L0 => "L0".to_string(),
+                    l => format!("{}:{variant}", l.as_str()),
+                })
+                .collect(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +407,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn layered_prompts_render_the_builtin_byte_for_byte_without_layers_and_the_variant_with_them() {
+        use kordlet_domain::prompts::{ImplementTaskVars, PlanBriefVars};
+        let dir = tempfile::tempdir().unwrap();
+        let cas = Cas::open(&dir.path().join("cas")).unwrap();
+        let builtin = std::sync::Arc::new(Kit::load_embedded());
+        let prompts = LayeredPrompts::new(builtin.clone(), cas.clone());
+        let task = PromptVars::ImplementTask(ImplementTaskVars {
+            task: "Add the page.".into(),
+        });
+        let plan = PromptVars::PlanBrief(PlanBriefVars {
+            allowed_harnesses: "codex, claude".into(),
+            task_shape: "One task. ".into(),
+            idea: "Add the page.".into(),
+            authorization: "demo".into(),
+        });
+        // Parity: no layers is the builtin kit, text and hash.
+        for vars in [&task, &plan] {
+            assert_eq!(prompts.render(vars.key(), vars), builtin.render(vars.key(), vars));
+            assert_eq!(
+                prompts.render_layered(&[], vars.key(), vars),
+                builtin.render(vars.key(), vars)
+            );
+        }
+        assert_eq!(prompts.resolved(&[]), None);
+        assert_eq!(prompts.data("recovery.toml"), builtin.data("recovery.toml"));
+        // A promoted L3 variant replaces the implement template only.
+        let mut t = variant("L3", "Check the tests.");
+        t.insert(
+            "prompts/code-change/implement.md",
+            KitFile::text("Project rules first.\n{{task}}"),
+        );
+        let v = KitStore::new(cas).put(&t, &Policy::default()).unwrap();
+        let layers = vec![(3u8, v.clone())];
+        let record = prompts.resolved(&layers).expect("the variant resolves");
+        let rendered = prompts.render_layered(&layers, PromptKey::ImplementTask, &task);
+        assert_eq!(rendered.text, "Project rules first.\nAdd the page.");
+        assert_eq!(rendered.kit_hash, record.hash);
+        assert_eq!(record.layers, vec!["L0".to_string(), format!("L3:{v}")]);
+        assert_ne!(record.hash, builtin.hash);
+        assert_eq!(
+            prompts.render_layered(&layers, PromptKey::PlanBrief, &plan).text,
+            builtin.render(PromptKey::PlanBrief, &plan).text,
+            "a template the variant does not replace is the builtin's"
+        );
+        // A variant missing from the store, or named for the wrong layer, renders from the builtin kit and records
+        // nothing, so the attempt says what rendered its prompt.
+        for bad in [
+            vec![(3u8, "d".repeat(64))],
+            vec![(2u8, v.clone())],
+            vec![(0u8, v.clone())],
+        ] {
+            assert_eq!(prompts.resolved(&bad), None, "{bad:?}");
+            assert_eq!(
+                prompts.render_layered(&bad, PromptKey::ImplementTask, &task),
+                builtin.render(PromptKey::ImplementTask, &task)
+            );
+        }
+    }
+
+    #[test]
+    fn the_domains_layer_keys_are_the_kit_scopes() {
+        let scope = KitScope {
+            executor: "codex".into(),
+            project: "demo".into(),
+        };
+        let domain: Vec<(Layer, String)> = kordlet_domain::command::kit::layer_keys("codex", "demo")
+            .into_iter()
+            .map(|(n, k)| (Layer::ALL[usize::from(n)], k))
+            .collect();
+        assert_eq!(domain, scope.keys().to_vec());
     }
 }
