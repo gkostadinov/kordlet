@@ -251,7 +251,8 @@ pub(crate) fn py_dumps(value: &Value) -> String {
             Value::Null => out.push_str("null"),
             Value::Bool(true) => out.push_str("true"),
             Value::Bool(false) => out.push_str("false"),
-            Value::Number(n) => out.push_str(&n.to_string()),
+            // `repr(float)` and `int`: `1e+16`, `1e-05`, `0.5`, `3`, as Python writes them.
+            Value::Number(n) => out.push_str(&crate::plan::py::number(n)),
             Value::String(s) => string(s, out),
             Value::Array(items) => {
                 out.push('[');
@@ -2092,6 +2093,31 @@ mod tests {
             ))
         );
         assert_eq!(w.view.docs_of(&card_entity::KIND).count(), 1);
+    }
+
+    // The card digest is v1's `sha256(json.dumps(fields, sort_keys=True))`, so floats are written as Python's
+    // `repr(float)`: `1e+16` and `1e-05`, not Rust's `1e16` and `1e-5`. Numbers in an external plan are part of it.
+    #[test]
+    fn the_card_digest_writes_numbers_as_python_does() {
+        assert_eq!(
+            py_dumps(&json!([1e16, 1e-5, 0.5, 3, -2.5e-7, 123456789012345680.0])),
+            "[1e+16, 1e-05, 0.5, 3, -2.5e-07, 1.2345678901234568e+17]"
+        );
+        let mut w = World::new();
+        let plan = json!({"summary": "S", "budget": 1e16, "ratio": 1e-5, "tasks": [{"id": "a", "title": "A",
+            "prompt": "P", "harness": "codex", "depends_on": []}]});
+        let body = json!({"description": "Numbers", "idempotency_key": "numbers", "external_plan": plan,
+            "base_commit": BASE, "start_immediately": false});
+        let card = w.create(body).unwrap();
+        let row = crate::view::v1_receipt(&w.view, BOARD_SUBMISSIONS, "card_id", "numbers").expect("v1's row");
+        assert_eq!(row.response, card["id"].as_str().unwrap());
+        // The text v1 hashes for this request, written out.
+        let python = format!(
+            "[\"demo\", \"Numbers\", \"Numbers\", null, null, true, false, \"backlog\", {{\"budget\": 1e+16, \"ratio\": \
+             1e-05, \"summary\": \"S\", \"tasks\": [{{\"depends_on\": [], \"harness\": \"codex\", \"id\": \"a\", \
+             \"prompt\": \"P\", \"title\": \"A\"}}]}}, \"{BASE}\"]"
+        );
+        assert_eq!(row.digest_hex, hex::encode(sha256(python.as_bytes())));
     }
 
     #[test]

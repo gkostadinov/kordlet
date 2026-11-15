@@ -3,10 +3,12 @@
 //! A setting in one of the namespaces v1 writes (every `set_setting` and `store.setting` key in `swarmhub/`, listed
 //! in [`KNOWN_KEYS`] and [`KNOWN_PREFIXES`]; `ARCHITECTURE.md` 11.3) becomes the domain's `settings` entity, which `View::setting` answers. Any other key, a row of a table this binary
 //! does not know, a module table without a typed v2 entity yet (`auth_*`, `submissions`, `board_submissions`,
-//! `brainstorm_requests`, `hub_intake_origins`, `session_history_imports`), an event of an unknown kind, and a
-//! typed row whose columns cannot be rebuilt from its document, is kept verbatim in the passthrough entity:
-//! `{"table", "key", "row"}`, the row in hash form (a job's lease token as its hash). Passthrough documents are
-//! journaled like every other document, so a rebuild restores them and every v1 row stays reachable.
+//! `brainstorm_requests`), an event of an unknown kind, and a typed row whose columns cannot be rebuilt from its
+//! document, is kept verbatim in the passthrough entity: `{"table", "key", "row"}`, the row in hash form (a job's
+//! lease token as its hash). Passthrough documents are journaled like every other document, so a rebuild restores
+//! them and every v1 row stays reachable. The deciders keep the idempotency receipts they write in v1's form here
+//! too (`kordlet_domain::view::v1_row_event`), so the mirror carries them back at handback. `hub_intake_origins` and
+//! `session_history_imports` are typed (`manifest::COLUMNAR`).
 
 use std::collections::BTreeSet;
 
@@ -169,6 +171,23 @@ pub fn clears_for_missing(
             if present(&doc.doc) && !seen.contains(&canonical_json(&json!([doc.id]))) {
                 out.push(Op::Clear {
                     kind: kind.clone(),
+                    id: doc.id,
+                });
+            }
+        }
+    }
+    if let Some(spec) = crate::manifest::COLUMNAR.iter().find(|t| t.table == info.name) {
+        for doc in read.entities_of(spec.kind.clone())? {
+            let Value::Object(map) = &doc.doc else { continue };
+            if map.is_empty() {
+                continue;
+            }
+            let key = crate::manifest::columnar_row(spec, &doc.id, map)
+                .remove(spec.key)
+                .unwrap_or(Value::Null);
+            if !seen.contains(&canonical_json(&json!([key]))) {
+                out.push(Op::Clear {
+                    kind: spec.kind.clone(),
                     id: doc.id,
                 });
             }

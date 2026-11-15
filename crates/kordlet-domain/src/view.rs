@@ -117,12 +117,28 @@ pub struct V1Receipt {
 /// itself. Without the row, a key used under one authority is unknown to the other after a flip or a handback, and
 /// the same key is then answered as a new request (a duplicate card or run) instead of a replay or a conflict.
 pub fn v1_receipt(view: &dyn View, table: &str, response: &str, key: &str) -> Option<V1Receipt> {
-    let doc = view.entity(V1_PASSTHROUGH, &v1_passthrough_id(table, &Value::from(vec![key])))?;
-    let row = doc.get("row")?;
+    let row = v1_row(view, table, key)?;
     Some(V1Receipt {
         response: row.get(response)?.as_str()?.to_string(),
         digest_hex: row.get("digest")?.as_str()?.to_string(),
     })
+}
+
+/// The kept v1 row of `table` whose one-column key is `key` (its columns; a JSON column as its value), if any.
+pub fn v1_row(view: &dyn View, table: &str, key: &str) -> Option<Map<String, Value>> {
+    let doc = view.entity(V1_PASSTHROUGH, &v1_passthrough_id(table, &Value::from(vec![key])))?;
+    doc.get("row")?.as_object().cloned()
+}
+
+/// Keeps `row` as the v1 row of `table` whose one-column key is `key` ([`v1_row`]), which the mirror writes into v1's
+/// table at handback.
+pub fn v1_row_event(table: &str, key: &str, row: Map<String, Value>) -> NewEvent {
+    let key_value = Value::from(vec![key]);
+    let mut set = Map::new();
+    set.insert("table".to_string(), Value::from(table));
+    set.insert("key".to_string(), key_value.clone());
+    set.insert("row".to_string(), Value::Object(row));
+    fields_set(V1_PASSTHROUGH, &v1_passthrough_id(table, &key_value), set, Vec::new())
 }
 
 /// The v1 row of a receipt this controller writes, in v1's form (`key_column`, `response_column`, `digest`), so the
@@ -135,16 +151,11 @@ pub fn v1_receipt_event(
     response: &str,
     digest_hex: &str,
 ) -> NewEvent {
-    let key_value = Value::from(vec![key]);
     let mut row = Map::new();
     row.insert(key_column.to_string(), Value::from(key));
     row.insert(response_column.to_string(), Value::from(response));
     row.insert("digest".to_string(), Value::from(digest_hex));
-    let mut set = Map::new();
-    set.insert("table".to_string(), Value::from(table));
-    set.insert("key".to_string(), key_value.clone());
-    set.insert("row".to_string(), Value::Object(row));
-    fields_set(V1_PASSTHROUGH, &v1_passthrough_id(table, &key_value), set, Vec::new())
+    v1_row_event(table, key, row)
 }
 
 /// A field change. The actor is left empty: `decide` fills it with the submitter.

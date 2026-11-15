@@ -337,3 +337,86 @@ fn a_handback_with_role_routing_keeps_the_reviewer_independent_of_a_routed_imple
     let card = data_of(&conn, "SELECT data FROM board_cards WHERE id = ?1", "card-routed");
     assert_eq!(card["assignee"], json!({"harness": "claude"}));
 }
+
+#[test]
+fn a_handback_writes_back_the_dedupe_rows_the_rust_controller_wrote() {
+    // Under Rust authority: a hub task imported as a card, an archive session imported as a history card (the
+    // document keyed by its run, without the run column), and a brainstorm request answered.
+    let (_v1, _dir, j, epoch) = flagged();
+    let origin = EntityDoc {
+        kind: kordlet_domain::hub_intake::ORIGIN_KIND,
+        id: "task-77".into(),
+        rev: 1,
+        status: None,
+        doc: json!({"task_id": "task-77", "card_id": "card-hub", "project": "demo",
+            "source_updated_at": "2026-01-02T00:00:00+00:00", "fingerprint": "abc",
+            "imported_at": "2026-01-02T00:00:01+00:00"}),
+    };
+    let session = EntityDoc {
+        kind: kordlet_domain::session_history::IMPORT_KIND,
+        id: "run-history".into(),
+        rev: 1,
+        status: None,
+        doc: json!({"session_key": "codex:s-1", "project": "demo", "card_id": "card-history",
+            "updated_at": "2026-01-02T00:00:00+00:00", "source_identity": "codex|mac|thread-1"}),
+    };
+    let request_row = serde_json::Map::from_iter([
+        ("id".to_string(), json!("r".repeat(64))),
+        ("digest".to_string(), json!("d".repeat(64))),
+        ("data".to_string(), json!({"draft": {"id": "draft-1"}})),
+    ]);
+    let receipt = kordlet_domain::view::v1_row_event("brainstorm_requests", &"r".repeat(64), request_row);
+    let kordlet_types::Event::Fields(fields) = &receipt.event else {
+        panic!("a field change")
+    };
+    let request = EntityDoc {
+        kind: kordlet_domain::view::V1_PASSTHROUGH,
+        id: fields.id.clone(),
+        rev: 1,
+        status: None,
+        doc: serde_json::Value::Object(fields.set.clone()),
+    };
+    j.writer()
+        .submit(move |tx| {
+            tx.put_entity(&origin)?;
+            tx.put_entity(&session)?;
+            tx.put_entity(&request)
+        })
+        .wait()
+        .unwrap();
+    let report = handback::handback(&j, &opts()).unwrap();
+    assert_eq!(report.released_epoch, Some(epoch));
+    // v1 finds each: the hub task and the session are not imported again, the request is replayed.
+    let conn = db::open(&report.mirror.path, Mode::ReadOnly, pragmas()).unwrap();
+    let origin: (String, String, String) = conn
+        .query_row(
+            "SELECT card_id, project, fingerprint FROM hub_intake_origins WHERE task_id = ?1",
+            ["task-77"],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(origin, ("card-hub".into(), "demo".into(), "abc".into()));
+    let session: (String, String, String) = conn
+        .query_row(
+            "SELECT run_id, card_id, source_identity FROM session_history_imports WHERE session_key = ?1",
+            ["codex:s-1"],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        session,
+        ("run-history".into(), "card-history".into(), "codex|mac|thread-1".into())
+    );
+    let (digest, data): (String, String) = conn
+        .query_row(
+            "SELECT digest, data FROM brainstorm_requests WHERE id = ?1",
+            [&"r".repeat(64)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(digest, "d".repeat(64));
+    assert_eq!(
+        serde_json::from_str::<Value>(&data).unwrap(),
+        json!({"draft": {"id": "draft-1"}})
+    );
+}

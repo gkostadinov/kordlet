@@ -1367,15 +1367,25 @@ fn request(view: &dyn View, operation: &str, draft_id: &str, body: &Doc) -> Resu
         bounded_text(body.get("idempotency_key"), "idempotency key", 160, false).map_err(Rejection::BadRequest)?;
     let request_id = to_hex(&sha256(format!("{operation}\0{draft_id}\0{key}").as_bytes()));
     let digest = sha256(Json::from(&Value::Object(body.clone())).dumps_sorted(true).as_bytes()).to_vec();
-    let prior = view.idem(REQUESTS, &request_id);
-    if let Some(prior) = &prior
-        && prior.digest != digest
-    {
+    // This controller's receipt, else v1's row of it (a request v1 answered before a flip, or one answered here
+    // before a handback and a flip back).
+    let prior = match view.idem(REQUESTS, &request_id) {
+        Some(p) => Some((p.digest == digest, serde_json::from_str(&p.response).ok())),
+        None => crate::view::v1_row(view, REQUESTS, &request_id).map(|row| {
+            let same = row.get("digest").and_then(Value::as_str) == Some(to_hex(&digest).as_str());
+            let data = match row.get("data") {
+                Some(Value::String(text)) => serde_json::from_str(text).ok(),
+                other => other.cloned(),
+            };
+            (same, data)
+        }),
+    };
+    if let Some((false, _)) = &prior {
         return Err(Rejection::Conflict(
             "Brainstorm key was used for another request".into(),
         ));
     }
-    let prior = prior.and_then(|p| serde_json::from_str(&p.response).ok());
+    let prior = prior.and_then(|(_, data)| data);
     Ok(Request {
         key: request_id,
         digest,
@@ -1384,6 +1394,14 @@ fn request(view: &dyn View, operation: &str, draft_id: &str, body: &Doc) -> Resu
 }
 
 fn finish_request(decision: &mut Decision, request: &Request, response: &Value) {
+    // v1's `INSERT INTO brainstorm_requests`, kept as v1's row so the handback mirror carries it.
+    let mut row = Map::new();
+    row.insert("id".to_string(), Value::from(request.key.as_str()));
+    row.insert("digest".to_string(), Value::from(to_hex(&request.digest)));
+    row.insert("data".to_string(), response.clone());
+    decision
+        .events
+        .push(crate::view::v1_row_event(REQUESTS, &request.key, row));
     decision.idem = Some(IdemRecord {
         scope: REQUESTS.to_string(),
         key: request.key.clone(),
@@ -3020,6 +3038,39 @@ mod tests {
             to_hex(&sha256(b"create\0demo\0draft")),
             "3db2dac2012cffea31907775b85a089ef14d629f14d19795c959984a0edb7141"
         );
+    }
+
+    // A request's receipt is also kept as v1's own `brainstorm_requests` row (id, hex digest, the answer), which the
+    // mirror writes back at handback; a request known only by such a row (v1 answered it before a flip, or this
+    // controller before a handback and a flip back) is replayed with its answer or refused as another request, never
+    // run twice.
+    #[test]
+    fn a_request_receipt_is_kept_as_v1s_row_and_a_v1_row_alone_answers_it() {
+        let body = json!({"project": "demo", "idea": "Build it", "idempotency_key": "draft"});
+        let body = body.as_object().cloned().unwrap();
+        let view = crate::view::MemView::new();
+        let fresh = request(&view, "create", "demo", &body).unwrap();
+        assert_eq!(fresh.prior, None);
+        let answer = json!({"draft": {"id": "draft-1", "revision": 1}});
+        let mut decision = Decision::empty();
+        finish_request(&mut decision, &fresh, &answer);
+        assert_eq!(decision.events.len(), 1);
+        let mut view = crate::view::MemView::new();
+        view.apply_events(&decision.events);
+        let row = crate::view::v1_row(&view, REQUESTS, &fresh.key).expect("v1's row");
+        assert_eq!(
+            Value::Object(row),
+            json!({"id": fresh.key, "digest": to_hex(&fresh.digest), "data": answer})
+        );
+        // Only v1's row: this controller's own receipt is not in this view.
+        let again = request(&view, "create", "demo", &body).unwrap();
+        assert_eq!(again.prior, Some(answer));
+        let mut other = body.clone();
+        other.insert("idea".into(), json!("Build something else"));
+        assert!(matches!(
+            request(&view, "create", "demo", &other),
+            Err(Rejection::Conflict(_))
+        ));
     }
 
     #[test]

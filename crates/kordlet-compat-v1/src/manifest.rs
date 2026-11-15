@@ -644,6 +644,69 @@ pub const TYPED: &[Typed] = &[
     import::brainstorm::DRAFTS,
 ];
 
+/// A v1 table without a `data` column whose rows are typed v2 documents with v1's columns as the document.
+#[derive(Debug, Clone)]
+pub struct Columnar {
+    pub table: &'static str,
+    pub kind: EntityKind,
+    /// v1's primary key column.
+    pub key: &'static str,
+    /// The column whose value is the document's id: the key itself, or another column v1 keeps unique.
+    pub id: &'static str,
+    /// Every column of the table.
+    pub columns: &'static [&'static str],
+}
+
+/// Every columnar typed table. The deciders read and write these documents (hub intake's dedupe by hub task, session
+/// history's by session key and source identity), so they must cross a flip as documents and a handback as rows: a
+/// row left out would make the other controller import the same hub task or session again as a second card.
+pub const COLUMNAR: &[Columnar] = &[
+    Columnar {
+        table: "hub_intake_origins",
+        kind: kordlet_domain::hub_intake::ORIGIN_KIND,
+        key: "task_id",
+        id: "task_id",
+        columns: &[
+            "task_id",
+            "card_id",
+            "project",
+            "source_updated_at",
+            "fingerprint",
+            "imported_at",
+        ],
+    },
+    Columnar {
+        table: "session_history_imports",
+        kind: kordlet_domain::session_history::IMPORT_KIND,
+        key: "session_key",
+        id: "run_id",
+        columns: &[
+            "session_key",
+            "project",
+            "card_id",
+            "run_id",
+            "updated_at",
+            "source_identity",
+        ],
+    },
+];
+
+/// The v1 row of a columnar document: each column from the document (the id column from the document's id when the
+/// document does not repeat it), absent columns as `null`.
+pub fn columnar_row(spec: &Columnar, id: &str, doc: &Map<String, Value>) -> Map<String, Value> {
+    spec.columns
+        .iter()
+        .map(|c| {
+            let value = match doc.get(*c) {
+                Some(v) => v.clone(),
+                None if *c == spec.id => Value::String(id.to_string()),
+                None => Value::Null,
+            };
+            (c.to_string(), value)
+        })
+        .collect()
+}
+
 /// A typed row split into its document and the values kept outside the journal.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Split {
@@ -741,6 +804,25 @@ pub fn ops_for_row(row: &V1Row) -> RowOps {
         out.ops.push(import::settings::passthrough_op(row, &form));
         return out;
     }
+    if let Some(spec) = COLUMNAR.iter().find(|t| t.table == row.table) {
+        let id = form.get(spec.id).and_then(Value::as_str).filter(|id| !id.is_empty());
+        let (Some(id), Value::Object(columns)) = (id, &form) else {
+            out.ops.push(import::settings::passthrough_op(row, &form));
+            return out;
+        };
+        out.ops.push(Op::Doc {
+            kind: spec.kind.clone(),
+            id: id.to_string(),
+            doc: columns.clone(),
+        });
+        // A row whose columns are not exactly the table's is also kept verbatim, so it still round-trips.
+        if Value::Object(columnar_row(spec, id, columns)) != form {
+            out.ops.push(import::settings::passthrough_op(row, &form));
+        } else {
+            out.ops.push(import::settings::clear_passthrough_op(row));
+        }
+        return out;
+    }
     let Some(spec) = TYPED.iter().find(|t| t.table == row.table) else {
         out.ops.push(import::settings::passthrough_op(row, &form));
         return out;
@@ -816,6 +898,19 @@ pub fn journal_rows(journal: &Journal, pragmas: &Pragmas) -> Result<JournalRows,
             }
             let form = join(spec, &doc.id, map, &volatile);
             put(spec.table, json!([doc.id]), form);
+        }
+    }
+    for spec in COLUMNAR {
+        for doc in read.entities_of(spec.kind.clone())? {
+            let Value::Object(map) = &doc.doc else { continue };
+            if map.is_empty() {
+                continue;
+            }
+            let form = columnar_row(spec, &doc.id, map);
+            let Some(key) = form.get(spec.key).filter(|k| k.is_string()).cloned() else {
+                continue;
+            };
+            put(spec.table, json!([key]), Value::Object(form));
         }
     }
     for (key, form) in import::settings::typed_rows(&read)? {
@@ -1246,6 +1341,54 @@ pub fn service(deps: &kordlet_controller::ServiceDeps) -> Option<kordlet_control
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A v1 hub intake origin and a session history import become the documents the deciders read (the origin keyed by
+    // its hub task, the import by its run), with v1's columns as the document, and the document gives the same row
+    // back; a row the document cannot rebuild stays verbatim too.
+    #[test]
+    fn columnar_rows_become_the_deciders_documents_and_round_trip() {
+        let origin = V1Row {
+            table: "hub_intake_origins".into(),
+            key: json!(["task-1"]),
+            columns: serde_json::from_value(json!({"task_id": "task-1", "card_id": "card-1", "project": "demo",
+                "source_updated_at": "2026-01-01T00:00:00+00:00", "fingerprint": "f", "imported_at": "2026-01-01T00:00:01+00:00"}))
+            .unwrap(),
+            nonfinite: false,
+        };
+        let import = V1Row {
+            table: "session_history_imports".into(),
+            key: json!(["codex:abc"]),
+            columns: serde_json::from_value(
+                json!({"session_key": "codex:abc", "project": "demo", "card_id": "card-2",
+                "run_id": "run-2", "updated_at": "2026-01-01T00:00:00+00:00", "source_identity": null}),
+            )
+            .unwrap(),
+            nonfinite: false,
+        };
+        for (row, kind, id) in [
+            (&origin, kordlet_domain::hub_intake::ORIGIN_KIND, "task-1"),
+            (&import, kordlet_domain::session_history::IMPORT_KIND, "run-2"),
+        ] {
+            let ops = ops_for_row(row).ops;
+            let Op::Doc { kind: k, id: i, doc } = &ops[0] else {
+                panic!("a document")
+            };
+            assert_eq!((k, i.as_str()), (&kind, id));
+            assert!(matches!(&ops[1], Op::Clear { .. }), "no verbatim copy");
+            let spec = COLUMNAR.iter().find(|c| c.table == row.table).unwrap();
+            assert_eq!(Value::Object(columnar_row(spec, id, doc)), hash_form(row));
+        }
+        // The deciders' own document may leave the id column out: the row takes it from the document's id.
+        let spec = COLUMNAR.iter().find(|c| c.table == "session_history_imports").unwrap();
+        let written = json!({"session_key": "codex:new", "project": "demo", "card_id": "card-3",
+            "updated_at": "2026-02-01T00:00:00+00:00", "source_identity": "codex|mac|t"});
+        let row = columnar_row(spec, "run-3", written.as_object().unwrap());
+        assert_eq!(row["run_id"], "run-3");
+        let mut odd = origin.clone();
+        odd.columns.insert("extra".into(), json!(1));
+        let ops = ops_for_row(&odd).ops;
+        assert!(matches!(&ops[1], Op::Doc { kind, .. } if *kind == import::settings::PASSTHROUGH));
+    }
 
     #[test]
     fn python_nonfinite_numbers_become_sentinels() {
