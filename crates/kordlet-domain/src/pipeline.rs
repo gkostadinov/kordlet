@@ -2025,7 +2025,8 @@ pub fn finish(
 /// The exact commit a review, deploy or merge must use: the head of the newest successful test step
 /// (`_workspace`, `controller.py:596-602`), or the frozen dispatch workspace's of a recovery step (667-682). A review
 /// started beside its test (`ParallelGates`) uses the implementation head it was started on
-/// ([`lead::PARALLEL_GATE`]): the test's head is that head or the review is done again ([`try_advance`]).
+/// ([`lead::PARALLEL_GATE`]): the test's head is that head or the review is done again ([`try_advance`]). A template
+/// run's review uses the head of the step it depends on (`workflow::engine::review_source`).
 pub fn expected_commit(view: &dyn View, step: &Map<String, Value>) -> Value {
     if py::truthy(g(step, "recovery_failure_id")) && py::truthy(g(step, "dispatch_workspace")) {
         return gv(g(step, "dispatch_workspace"), "expected_commit").clone();
@@ -2038,9 +2039,17 @@ pub fn expected_commit(view: &dyn View, step: &Map<String, Value>) -> Value {
     {
         return g(gate, "head").clone();
     }
-    view.steps_of_run(text(g(step, "run_id")))
+    let jobs: Vec<Value> = view
+        .steps_of_run(text(g(step, "run_id")))
         .iter()
-        .filter_map(|s| s.to_v1().as_object().cloned())
+        .map(|s| s.to_v1())
+        .collect();
+    // `WorkflowTemplates`: a template run's review checks the source of the phase that produced what it requires.
+    if let Some(source) = crate::workflow::engine::review_source(step, &jobs) {
+        return gv(&Value::Object(obj_at(gv(source, "result"), &["data", "git"])), "head").clone();
+    }
+    jobs.iter()
+        .filter_map(|j| j.as_object().cloned())
         .rfind(|j| g(j, "stage") == &json!("test") && g(j, "status") == &json!("succeeded"))
         .map(|j| gv(&Value::Object(obj_at(g(&j, "result"), &["data", "git"])), "head").clone())
         .unwrap_or(Value::Null)

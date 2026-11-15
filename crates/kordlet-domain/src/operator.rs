@@ -625,11 +625,15 @@ pub fn retry(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) -> Resu
         }
         resumed.push(row.id().to_string());
     }
+    // `WorkflowTemplates`: a template run's lane follows its receipts, and its stopped phases start again from its
+    // template once the retried phase is verified (`workflow::engine`), never by requeueing their old steps.
+    let template_lane = crate::workflow::engine::lane_of_run(&run.cur);
     // A terminal implementation failure cancels unstarted parallel work. Resume only those original, never-executed
     // tasks in this cycle.
     for pending in &jobs {
         let id = text(g(pending, "id")).to_string();
-        if id != job_id
+        if template_lane.is_none()
+            && id != job_id
             && !resumed.contains(&id)
             && g(pending, "stage") == &json!("implement")
             && cycle_eq(pending, &run.cur)
@@ -650,7 +654,8 @@ pub fn retry(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) -> Resu
         "test" => "testing",
         _ => "reviewing",
     };
-    run.set("status", json!(if lane { status } else { "running" }));
+    let lane_mode = lane && template_lane.is_none();
+    run.set("status", json!(if lane_mode { status } else { "running" }));
     run.set("recovery_clock_at", v1_time(ctx.now));
     run.set(
         "summary",
@@ -667,10 +672,11 @@ pub fn retry(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) -> Resu
         let mut card = on_top(ctx, &snapshot, |ctx| {
             pipeline::apply_lifecycle(ctx.view, stored.clone())
         });
-        card.insert("lane".into(), json!(stage));
-        card.insert("requested_lane".into(), json!(stage));
+        let to = template_lane.clone().unwrap_or_else(|| stage.clone());
+        card.insert("lane".into(), json!(to));
+        card.insert("requested_lane".into(), json!(to));
         on_top(ctx, &snapshot, |ctx| put_card(ctx, &mut out, &stored, card));
-        run.set("requested_lane", json!(stage));
+        run.set("requested_lane", json!(to));
     }
     run.put(&mut out);
     let next = first_attempt + 1;

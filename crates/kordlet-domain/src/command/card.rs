@@ -31,7 +31,8 @@ pub enum Cmd {
     /// approval and moves on, or fails at the phase (`workflow::engine::resume`). Submitted by [`react`].
     WorkflowResume { run_id: String },
     /// `WorkflowTemplates`: the owner accepts (or refuses) a `human` phase of a template run, named by its card or
-    /// its run (`POST /api/v2/cards/<id>/accept`). `actor` is the authenticated submitter; only the owner decides.
+    /// its run (`POST /api/v2/cards/<id>/accept`). `actor` is the authenticated submitter: the engine refuses a
+    /// submission whose actor is another (`engine::decide`); only the owner decides.
     WorkflowAccept {
         card_id: Option<String>,
         run_id: Option<String>,

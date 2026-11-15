@@ -136,6 +136,9 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             let board = on_top(ctx, &events, crate::board::tick::tick);
             let mut decision = Decision::events(events);
             decision.merge(board);
+            // `WorkflowTemplates`: a template run whose phase approval was decided without its reaction resumes here.
+            let resumed = on_top(ctx, &decision.events, crate::workflow::engine::sweep);
+            decision.events.extend(resumed);
             Ok(decision)
         }
         Cmd::Started { last_alive } => {

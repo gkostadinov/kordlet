@@ -125,11 +125,23 @@ fn build(view: &dyn View, config: &Config, step: &Step, run: &Run, deps: &dyn Wo
     let mut bundles: Vec<Value> = Vec::new();
     let mut expected = Value::Null;
     let gate = job.as_object().and_then(crate::workflow::lead::parallel_gate);
+    // `WorkflowTemplates`: a template run's review checks out the source of the phase it depends on.
+    let reviewed = job
+        .as_object()
+        .and_then(|j| crate::workflow::engine::review_source(j, &all_jobs));
     match (stage, gate) {
         // `ParallelGates`: a review started beside its test checks out the implementation it was started on.
         ("review", Some(gate)) => {
             expected = gate.get("head").cloned().unwrap_or(Value::Null);
             if let Some(bundle) = gate.get("bundle").filter(|b| truthy(b)) {
+                bundles = vec![bundle.clone()];
+            }
+        }
+        ("review", None) if reviewed.is_some() => {
+            let source = reviewed.unwrap_or(&Value::Null);
+            expected = git_of(source, "head").clone();
+            let bundle = git_of(source, "bundle");
+            if truthy(bundle) {
                 bundles = vec![bundle.clone()];
             }
         }

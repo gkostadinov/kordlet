@@ -160,20 +160,19 @@ pub fn is_template_run(run: &Run) -> bool {
     run.to_v1().as_object().is_some_and(|doc| template_id(doc).is_some())
 }
 
-/// The template a request asks for, checked: `Ok(None)` for none or `code-change` (the parity pipeline), the id of a
-/// known template with the flag on, refused otherwise.
+/// The template a request asks for, checked: `Ok(None)` for none or `code-change` (the parity pipeline), and for any
+/// value with the flag off (v1 ignores a `template` field, so the request stays v1's); the id of a known template with
+/// the flag on, refused otherwise.
 pub fn checked(ctx: &Ctx<'_>, asked: Option<&Value>) -> Result<Option<String>, Rejection> {
+    if !ctx.flags.on(kordlet_types::Flag::WorkflowTemplates) {
+        return Ok(None);
+    }
     let id = match asked {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(s)) if s.is_empty() || s == PARITY => return Ok(None),
         Some(Value::String(s)) => s.clone(),
         Some(_) => return Err(Rejection::BadRequest("template must be a template id".into())),
     };
-    if !ctx.flags.on(kordlet_types::Flag::WorkflowTemplates) {
-        return Err(Rejection::BadRequest(
-            "Workflow templates are not enabled on this controller".into(),
-        ));
-    }
     if template(&id).is_none() {
         return Err(Rejection::BadRequest(format!("Unknown workflow template {id}")));
     }
@@ -288,15 +287,21 @@ pub fn verify(phase: &PhaseSpec, job: &Value) -> Result<(), String> {
             _ => Err("the review did not approve".into()),
         },
         "worktree_diff" => {
-            let head = data
-                .get("git")
-                .and_then(|g| g.get("head"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()) {
-                Ok(())
-            } else {
+            let git = |key: &str| {
+                data.get("git")
+                    .and_then(|g| g.get(key))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let (head, base) = (git("head"), git("base_commit"));
+            if !(head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit())) {
                 Err("no source checkpoint".into())
+            } else if base.is_empty() || head.eq_ignore_ascii_case(&base) {
+                // A head that is its base changed nothing: no diff is no checkpoint.
+                Err("no source change: the checkpoint is its base commit".into())
+            } else {
+                Ok(())
             }
         }
         other => Err(format!("the {other} verifier has no step evidence to read")),
@@ -516,16 +521,33 @@ fn proceed(ctx: &mut Ctx<'_>, out: &mut Vec<NewEvent>, run: &mut Row, t: &Templa
                 let Some(phase) = t.phases.iter().find(|p| p.id == id) else {
                     continue;
                 };
+                // A launch that is refused writes nothing of its own: what it wrote before the refusal is dropped.
+                let (mark, saved) = (out.len(), run.clone());
                 match launch(ctx, out, run, t, phase) {
                     Ok(Some(why)) => waiting = Some(why),
                     Ok(None) => {}
-                    Err(Rejection::Conflict(reason)) => {
+                    Err(refused) => {
+                        // Any refusal (no executor, a missing project policy, a step that cannot be rendered) blocks
+                        // the run naming the phase, so the receipt just recorded is kept and nothing hangs running.
+                        // A phase with no executor and an approval that could not be requested name it already.
+                        out.truncate(mark);
+                        *run = saved;
+                        let reason = match (refused, launch_of(t, phase)) {
+                            (Rejection::Conflict(reason), Launch::Park(_) | Launch::Approval) => reason,
+                            (other, _) => format!(
+                                "The {} phase of the {} workflow could not start: {}. The run waits here; nothing was \
+                                 run in its place.",
+                                phase.id,
+                                t.id,
+                                refusal_text(&other)
+                            ),
+                        };
+                        set_phase(run, &phase.id, json!({"status": "blocked", "reason": reason}));
                         set_lane(ctx, out, run, t);
+                        stop_steps(ctx, out, run);
                         pipeline::finish(ctx, out, run, RunStatus::Blocked, &reason, None);
-                        cancel_queued(ctx, out, run);
                         return Ok(());
                     }
-                    Err(other) => return Err(other),
                 }
             }
         }
@@ -546,21 +568,41 @@ fn proceed(ctx: &mut Ctx<'_>, out: &mut Vec<NewEvent>, run: &mut Row, t: &Templa
     Ok(())
 }
 
-/// Cancels the run's queued steps once it finished (a parallel phase's step must not run for a finished run).
-fn cancel_queued(ctx: &mut Ctx<'_>, out: &mut Vec<NewEvent>, run: &Row) {
+/// A refusal as text, for a summary.
+fn refusal_text(r: &Rejection) -> String {
+    match r {
+        Rejection::BadRequest(why) | Rejection::Forbidden(why) | Rejection::Conflict(why) => why.clone(),
+        Rejection::NotFound => "something it needs was not found".into(),
+        Rejection::RateLimited => "it was rate limited".into(),
+    }
+}
+
+/// Stops the run's other work once it finished: its queued and running steps are cancelled (as an operator cancel
+/// does), so a parallel phase's step neither runs nor comes back for a finished run, and their phases are marked
+/// cancelled, so that after an owner retry they start again instead of waiting on a step that will never report.
+fn stop_steps(ctx: &mut Ctx<'_>, out: &mut Vec<NewEvent>, run: &mut Row) {
     let steps = crate::engine::on_top(ctx, out, |ctx| ctx.view.steps_of_run(run.id()));
-    for queued in steps.iter().filter(|s| s.status() == Some(StepStatus::Queued)) {
-        let mut row = Row::of_step(queued);
+    let state = state_of(&run.cur);
+    for active in steps
+        .iter()
+        .filter(|s| matches!(s.status(), Some(StepStatus::Queued | StepStatus::Running)))
+    {
+        let mut row = Row::of_step(active);
         row.set("status", json!("cancelled"));
         row.put(out);
+        let phase = row.str(PHASE_FIELD).to_string();
+        let current = phase_record(&state, &phase);
+        if !phase.is_empty() && str_of(&current, "step_id") == active.id() && str_of(&current, "status") == "running" {
+            set_phase(run, &phase, json!({"status": "cancelled", "step_id": active.id()}));
+        }
     }
 }
 
 /// Fails the run at `phase` with `text`.
 fn fail(ctx: &mut Ctx<'_>, out: &mut Vec<NewEvent>, run: &mut Row, t: &Template, text: &str) {
     set_lane(ctx, out, run, t);
+    stop_steps(ctx, out, run);
     pipeline::finish(ctx, out, run, RunStatus::Failed, text, None);
-    cancel_queued(ctx, out, run);
 }
 
 /// The run's lane (and its card's) from its receipts ([`lane_of`]).
@@ -577,7 +619,8 @@ fn set_lane(ctx: &mut Ctx<'_>, out: &mut Vec<NewEvent>, run: &mut Row, t: &Templ
     let stored = crate::engine::on_top(ctx, out, |ctx| {
         ctx.view.card(&card_id).and_then(|c| c.to_v1().as_object().cloned())
     });
-    let Some(stored) = stored else {
+    // Only the card's current run draws its lane: a run the card has moved on from changes nothing on it.
+    let Some(stored) = stored.filter(|c| c.get("run_id").and_then(Value::as_str) == Some(run.id())) else {
         return;
     };
     let mut card = crate::engine::on_top(ctx, out, |ctx| pipeline::apply_lifecycle(ctx.view, stored.clone()));
@@ -611,17 +654,20 @@ pub fn on_step(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Option<Result<Vec<N
     }
     let mut out = Vec::new();
     let mut row = Row::of_run(run);
-    // A finished run moves only when the owner retried the failed phase's step and it succeeded now.
-    let retried = row.str("status") == "failed" && step.status() == Some(StepStatus::Succeeded);
-    if crate::entities::run::is_terminal_text(row.get("status").as_str()) && !retried {
-        return Some(Ok(out));
-    }
     let Some(phase) = t.phases.iter().find(|p| p.id == phase_id) else {
         return Some(Ok(out));
     };
     // Only the phase's own step moves it: a stale step (one the phase no longer waits on) changes nothing.
     let current = phase_record(&state_of(&row.cur), &phase.id);
     if str_of(&current, "step_id") != step.id() || !matches!(str_of(&current, "status"), "running" | "failed") {
+        return Some(Ok(out));
+    }
+    // A finished run moves only when the failed phase's own step was run again and succeeded now: never on a sibling
+    // phase's step that was still under way when the run failed (an owner retry reopens the run first).
+    let retried = row.str("status") == "failed"
+        && str_of(&current, "status") == "failed"
+        && step.status() == Some(StepStatus::Succeeded);
+    if crate::entities::run::is_terminal_text(row.get("status").as_str()) && !retried {
         return Some(Ok(out));
     }
     let decided = (|| {
@@ -662,8 +708,16 @@ pub fn on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Option<Result<Ve
     if !is_template_run(run) {
         return None;
     }
+    // A finished run retries nothing: a step that fails after it finished changes nothing.
+    if crate::entities::run::is_terminal_text(run.to_v1().get("status").and_then(Value::as_str)) {
+        return Some(Ok(Vec::new()));
+    }
     let mut job = Row::of_step(step);
-    if !job.str(PHASE_FIELD).is_empty() && matches!(step.stage(), "implement" | "review") {
+    let state = run.to_v1().as_object().map(state_of).unwrap_or_default();
+    let current = phase_record(&state, job.str(PHASE_FIELD));
+    // Only the phase's own step is retried (`failed` once the owner retried it); a stale one changes nothing.
+    let own = str_of(&current, "step_id") == step.id() && matches!(str_of(&current, "status"), "running" | "failed");
+    if own && matches!(step.stage(), "implement" | "review") {
         let category = job
             .get("result")
             .get("data")
@@ -724,7 +778,8 @@ pub fn resume(ctx: &mut Ctx<'_>, run_id: &str) -> Result<Decision, Rejection> {
             .unwrap_or_default()
             .to_string();
         match status.as_str() {
-            "accepted" => {
+            // A consumed approval was accepted first (`command::approval`: only an accepted one is consumed).
+            "accepted" | "consumed" => {
                 record(ctx, &mut row, phase, &approval);
                 proceed(ctx, &mut out, &mut row, &t)?;
                 return Ok(Decision::events(out));
@@ -816,6 +871,78 @@ pub fn runs_of_approval(view: &dyn crate::view::View, approval_id: &str) -> Opti
         return None;
     }
     payload.get("params")?.get("run_id")?.as_str().map(str::to_string)
+}
+
+/// The lane of a template run (a v1 run dict) from its receipts ([`lane_of`]); `None` for a run not on a template. An
+/// owner retry of a templated card puts it here, never in a standard-pipeline lane.
+pub fn lane_of_run(run: &Map<String, Value>) -> Option<String> {
+    let t = of_doc(run)?;
+    let state = state_of(run);
+    Some(lane_of(&t, &receipts_of(&state), &phases_with(&state, "done")))
+}
+
+/// The step a template run's review checks (`stage == review` with a [`PHASE_FIELD`]): the newest succeeded step it
+/// depends on that reports a source head, i.e. the phase that produced the receipt the review requires (an
+/// implementer's checkpoint, a test's tested head). `None` for any other step and for a review that depends on no
+/// such step: the newest succeeded test is then v1's choice (`pipeline::expected_commit`, `sched::workspace`).
+pub fn review_source<'j>(job: &Map<String, Value>, jobs: &'j [Value]) -> Option<&'j Value> {
+    if job.get("stage").and_then(Value::as_str) != Some("review") || str_of(job, PHASE_FIELD).is_empty() {
+        return None;
+    }
+    let deps: Vec<&str> = job
+        .get("depends_on")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    jobs.iter().rev().find(|j| {
+        j.get("id").and_then(Value::as_str).is_some_and(|id| deps.contains(&id))
+            && j.get("status").and_then(Value::as_str) == Some("succeeded")
+            && j.pointer("/result/data/git/head")
+                .and_then(Value::as_str)
+                .is_some_and(|h| !h.is_empty())
+    })
+}
+
+/// The fallback for a missed approval reaction (`System::Tick`, flag on): every template run still waiting on a phase
+/// approval that is no longer pending is resumed ([`resume`]), as the card family's reaction to `approval.decided` or
+/// `approval.expired` would have. Nothing for a run whose approvals are all pending.
+pub fn sweep(ctx: &mut Ctx<'_>) -> Vec<NewEvent> {
+    let mut out = Vec::new();
+    if !ctx.flags.on(kordlet_types::Flag::WorkflowTemplates) {
+        return out;
+    }
+    let runs: Vec<String> = ctx
+        .view
+        .nonterminal_runs()
+        .iter()
+        .filter(|r| is_template_run(r))
+        .filter(|r| {
+            let state = r.to_v1().as_object().map(state_of).unwrap_or_default();
+            state
+                .get("phases")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, p)| p.as_object())
+                .filter(|p| str_of(p, "status") == "running")
+                .map(|p| str_of(p, "approval_id"))
+                .filter(|id| !id.is_empty())
+                .any(|id| {
+                    ctx.view
+                        .entity(crate::entities::approval::KIND, id)
+                        .is_some_and(|a| a.get("status").and_then(Value::as_str) != Some("pending"))
+                })
+        })
+        .map(|r| r.id().to_string())
+        .collect();
+    for run_id in runs {
+        if let Ok(d) = crate::engine::on_top(ctx, &out, |ctx| resume(ctx, &run_id)) {
+            out.extend(d.events);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1038,6 +1165,328 @@ produces = ["acceptance"]
         })
     }
 
+    /// Decides `command` submitted by `actor`.
+    fn decide_as(w: &mut World, command: Command, actor: &str) -> Result<Decision, Rejection> {
+        let d = crate::engine::decide(
+            &mut w.ctx(),
+            crate::engine::Submission::new(command, crate::Actor::new(actor)),
+        )?;
+        w.commit(&d);
+        Ok(d)
+    }
+
+    /// An implementer's result with a checkpoint that changed its base.
+    fn patched() -> Value {
+        json!({"ok": true, "summary": "Patched",
+            "data": {"git": {"base_commit": crate::pipeline::testing::A40, "head": crate::pipeline::testing::B40,
+                "bundle": "patch.bundle"}}})
+    }
+
+    /// Two gates that run beside each other.
+    fn pair() -> Template {
+        let t = parse(
+            r#"id = "pair"
+version = 1
+lanes = ["inbox", "check", "done"]
+done_requires = ["unit_receipt", "lint_receipt"]
+[[phase]]
+id = "unit"
+kind = "gate.command"
+role = "trusted_commands"
+lane = "check"
+verifier = "exit_codes"
+produces = ["unit_receipt"]
+[[phase]]
+id = "lint"
+kind = "gate.command"
+role = "trusted_commands"
+lane = "check"
+verifier = "exit_codes"
+produces = ["lint_receipt"]
+"#,
+        )
+        .unwrap();
+        registered::register(t.clone());
+        t
+    }
+
+    fn step_of_phase(w: &World, run_id: &str, phase: &str) -> Step {
+        w.steps(run_id)
+            .into_iter()
+            .rfind(|s| s.to_v1()[PHASE_FIELD] == phase)
+            .unwrap_or_else(|| panic!("no {phase} step"))
+    }
+
+    fn set_step_status(w: &mut World, step: &Step, status: &str) {
+        let mut row = Row::of_step(step);
+        row.set("status", json!(status));
+        let mut out = Vec::new();
+        row.put(&mut out);
+        w.apply(&out);
+    }
+
+    #[test]
+    fn a_sibling_step_that_finishes_after_the_run_failed_never_revives_it() {
+        let mut w = flagged();
+        pair();
+        let run_id = run_on(&mut w, "pair");
+        let (unit, lint) = (step_of_phase(&w, &run_id, "unit"), step_of_phase(&w, &run_id, "lint"));
+        set_step_status(&mut w, &lint, "running");
+        w.finish(unit.id(), json!({"ok": false, "summary": "2 tests failed"}));
+        assert_eq!(doc(&w, &run_id)["status"], "failed");
+        // The sibling still under way was stopped with the run, and its phase will start again after a retry.
+        assert_eq!(w.view.step(lint.id()).unwrap().status(), Some(StepStatus::Cancelled));
+        assert_eq!(phase_of(&w, &run_id, "lint")["status"], "cancelled");
+        // Its late success changes nothing: the run stays failed and nothing restarts without the owner.
+        w.finish(lint.id(), tests_ok());
+        assert_eq!(doc(&w, &run_id)["status"], "failed");
+        assert!(receipts(&w, &run_id).is_empty());
+        assert_eq!(w.steps(&run_id).len(), 2);
+        // A failure of a finished run's step is not retried either.
+        let mut w2 = flagged();
+        w2.project_mut().insert("max_attempts".into(), json!(2));
+        gated();
+        let gated_run = run_on(&mut w2, "gated");
+        let build = w2.step_of(&gated_run, "test");
+        w2.finish(build.id(), tests_ok());
+        decide_approval(&mut w2, &gated_run, "permit", true);
+        let patch = w2.step_of(&gated_run, "implement");
+        let mut finished = Row::of_run(&w2.run(&gated_run));
+        finished.set("status", json!("failed"));
+        let mut out = Vec::new();
+        finished.put(&mut out);
+        w2.apply(&out);
+        w2.finish(
+            patch.id(),
+            json!({"ok": false, "summary": "quota", "data": {"failure": {"category": "quota"}}}),
+        );
+        assert_ne!(w2.view.step(patch.id()).unwrap().status(), Some(StepStatus::Queued));
+        // The owner's retry reopens the run: the retried phase is verified and the stopped one starts again.
+        let retried = crate::operator::retry(
+            &mut w.ctx(),
+            &run_id,
+            json!({"job_id": unit.id(), "idempotency_key": "retry-1"})
+                .as_object()
+                .unwrap(),
+        )
+        .expect("retried");
+        w.commit(&retried);
+        assert_eq!(doc(&w, &run_id)["status"], "running");
+        w.finish(unit.id(), tests_ok());
+        assert_eq!(receipts(&w, &run_id), ["unit_receipt"]);
+        let again = step_of_phase(&w, &run_id, "lint");
+        assert_ne!(again.id(), lint.id(), "a fresh step for the stopped phase");
+        w.finish(again.id(), tests_ok());
+        assert_eq!(doc(&w, &run_id)["status"], "completed");
+    }
+
+    #[test]
+    fn a_review_after_an_implementer_checks_the_implementers_checkpoint() {
+        let mut w = flagged();
+        gated();
+        let run_id = run_on(&mut w, "gated");
+        let build = w.step_of(&run_id, "test");
+        w.finish(build.id(), tests_ok());
+        decide_approval(&mut w, &run_id, "permit", true);
+        let patch = w.step_of(&run_id, "implement");
+        w.finish(patch.id(), patched());
+        let review = w.step_of(&run_id, "review");
+        let job = review.to_v1().as_object().cloned().unwrap();
+        // The build's tested head is the base, not the patch: the review checks the patch.
+        assert_eq!(
+            crate::pipeline::expected_commit(&w.view, &job),
+            json!(crate::pipeline::testing::B40)
+        );
+        match crate::sched::workspace::workspace_of(&w.view, &w.config, &review) {
+            crate::sched::workspace::WorkspaceDecision::Ready(ws) => {
+                assert_eq!(ws["expected_commit"], json!(crate::pipeline::testing::B40));
+                assert_eq!(ws["bundles"], json!(["patch.bundle"]));
+            }
+            other => panic!("{other:?}"),
+        }
+        // A run's other steps keep v1's choice: the newest succeeded test.
+        assert_eq!(review_source(&build.to_v1().as_object().cloned().unwrap(), &[]), None);
+    }
+
+    #[test]
+    fn a_phase_that_cannot_start_blocks_the_run_naming_it() {
+        let mut w = flagged();
+        gated();
+        let run_id = run_on(&mut w, "gated");
+        let build = w.step_of(&run_id, "test");
+        w.finish(build.id(), tests_ok());
+        // The project is gone when the approved phase would start: the run is blocked, not left running.
+        w.config.projects.remove("demo");
+        decide_approval(&mut w, &run_id, "permit", true);
+        let run = doc(&w, &run_id);
+        assert_eq!(run["status"], "blocked");
+        let summary = run["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("The patch phase of the gated workflow could not start"),
+            "{summary}"
+        );
+        assert_eq!(phase_of(&w, &run_id, "patch")["status"], "blocked");
+        assert_eq!(
+            receipts(&w, &run_id),
+            ["build_receipt", "permit"],
+            "the approval is kept"
+        );
+        assert_eq!(w.steps(&run_id).len(), 1, "nothing ran in its place");
+    }
+
+    #[test]
+    fn a_decided_approval_whose_reaction_was_missed_resumes_on_the_tick() {
+        let mut w = flagged();
+        gated();
+        let run_id = run_on(&mut w, "gated");
+        let build = w.step_of(&run_id, "test");
+        w.finish(build.id(), tests_ok());
+        let tick = || Command::System(crate::command::system::Cmd::Tick);
+        // Pending: the tick resumes nothing.
+        w.decide(tick()).unwrap();
+        assert_eq!(phase_of(&w, &run_id, "permit")["status"], "running");
+        // Decided with no reaction: the tick resumes the run.
+        let id = approval_of(&w, &run_id, "permit");
+        w.decide(Command::Approval(crate::command::approval::Cmd::Decide {
+            id,
+            accepted: true,
+            principal: Principal::Owner(Channel::Web),
+            assertion: None,
+        }))
+        .unwrap();
+        w.decide(tick()).unwrap();
+        assert_eq!(receipts(&w, &run_id), ["build_receipt", "permit"]);
+        assert_eq!(w.step_of(&run_id, "implement").to_v1()[PHASE_FIELD], "patch");
+        // With the flag off the tick sweeps nothing.
+        let mut off = World::new();
+        assert!(sweep(&mut off.ctx()).is_empty());
+    }
+
+    #[test]
+    fn with_the_flag_off_a_template_field_is_ignored_as_v1_does() {
+        let mut parity = World::new();
+        let expected = format!("{:?}", submit(&mut parity, "").unwrap());
+        for template in [json!("research"), json!("nonesuch"), json!(7), json!({"id": "x"})] {
+            let mut w = World::new();
+            let body = json!({"project": "demo", "idea": "Check the login page", "idempotency_key": "one",
+                "template": template});
+            let d = w
+                .decide(Command::Run(crate::command::run::Cmd::Submit {
+                    body: body.as_object().cloned().unwrap_or_default(),
+                    terminal_permissions: None,
+                    lane_context: None,
+                }))
+                .unwrap_or_else(|e| panic!("{template}: {e:?}"));
+            assert_eq!(format!("{d:?}"), expected, "{template}");
+        }
+        let d = World::new()
+            .decide(Command::Card(crate::command::card::Cmd::Create {
+                body: json!({"project": "demo", "description": "Visual QA", "template": 7})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+                actor: "owner".into(),
+                terminal_permissions: Map::new(),
+            }))
+            .expect("created");
+        match d.reply {
+            crate::Reply::V1(v) => assert!(v.get(TEMPLATE_FIELD).is_none(), "{v}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_acceptance_counts_only_as_its_submitter() {
+        let mut w = flagged();
+        gated();
+        let run_id = run_on(&mut w, "gated");
+        let build = w.step_of(&run_id, "test");
+        w.finish(build.id(), tests_ok());
+        decide_approval(&mut w, &run_id, "permit", true);
+        let patch = w.step_of(&run_id, "implement");
+        w.finish(patch.id(), patched());
+        let review = w.step_of(&run_id, "review");
+        w.finish(review.id(), json!({"ok": true, "summary": "{\"approved\": true}"}));
+        // A command that names the owner is refused when someone else submits it.
+        for submitter in ["system", "brain:x", "node:alpha"] {
+            assert!(
+                matches!(
+                    decide_as(&mut w, accept_cmd(&run_id, "accept", true, "owner"), submitter),
+                    Err(Rejection::Forbidden(_))
+                ),
+                "{submitter}"
+            );
+        }
+        assert_eq!(doc(&w, &run_id)["status"], "running");
+        decide_as(&mut w, accept_cmd(&run_id, "accept", true, "owner:web"), "owner:web").unwrap();
+        assert_eq!(doc(&w, &run_id)["status"], "completed");
+        assert_eq!(
+            doc(&w, &run_id)[STATE_FIELD]["receipts"]["acceptance"]["ref"],
+            "owner:web"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_that_is_its_base_is_no_source_change() {
+        let t = gated();
+        let patch = t.phases.iter().find(|p| p.id == "patch").unwrap();
+        let (a, b) = (crate::pipeline::testing::A40, crate::pipeline::testing::B40);
+        let job = |base: &str, head: &str| json!({"result": {"ok": true, "data": {"git": {"base_commit": base, "head": head}}}});
+        assert!(verify(patch, &job(a, a)).unwrap_err().contains("no source change"));
+        assert!(verify(patch, &job("", b)).unwrap_err().contains("no source change"));
+        assert!(verify(patch, &job(a, b)).is_ok());
+    }
+
+    #[test]
+    fn an_owner_retry_keeps_a_templated_card_on_its_templates_lanes() {
+        let mut w = flagged();
+        let d = w
+            .decide(Command::Card(crate::command::card::Cmd::Create {
+                body: json!({"project": "demo", "description": "Visual QA of the login page", "template": "qa-visual"})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+                actor: "owner".into(),
+                terminal_permissions: Map::new(),
+            }))
+            .unwrap();
+        let card_id = match d.reply {
+            crate::Reply::V1(v) => v["id"].as_str().unwrap().to_string(),
+            other => panic!("{other:?}"),
+        };
+        let run_id = w.view.card(&card_id).unwrap().to_v1()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let build = w.step_of(&run_id, "test");
+        w.finish(build.id(), json!({"ok": false, "summary": "2 tests failed"}));
+        assert_eq!(doc(&w, &run_id)["status"], "failed");
+        let retried = crate::operator::retry(
+            &mut w.ctx(),
+            &run_id,
+            json!({"job_id": build.id(), "idempotency_key": "retry-1"})
+                .as_object()
+                .unwrap(),
+        )
+        .expect("retried");
+        w.commit(&retried);
+        let card = w.view.card(&card_id).unwrap().to_v1();
+        assert_eq!(
+            (&card["lane"], &card["requested_lane"]),
+            (&json!("build"), &json!("build"))
+        );
+        assert_eq!(doc(&w, &run_id)["status"], "running");
+        // A run the card has moved on from no longer draws its lane.
+        let mut moved = Row::stored(crate::entities::card::KIND, card.clone());
+        moved.set("run_id", json!("another-run"));
+        let mut out = Vec::new();
+        moved.put(&mut out);
+        w.apply(&out);
+        w.finish(build.id(), tests_ok());
+        assert_eq!(doc(&w, &run_id)[STATE_FIELD]["lane"], "capture");
+        assert_eq!(w.view.card(&card_id).unwrap().to_v1()["lane"], "build");
+    }
+
     #[test]
     fn a_code_change_run_and_every_run_without_a_template_is_the_parity_pipeline() {
         let mut parity = World::new();
@@ -1049,13 +1498,11 @@ produces = ["acceptance"]
                 "{template}"
             );
         }
-        // Without the flag a template is refused, and with it an unknown one is.
-        for (mut w, template) in [(World::new(), "research"), (flagged(), "nonesuch")] {
-            assert!(
-                matches!(submit(&mut w, template), Err(Rejection::BadRequest(_))),
-                "{template}"
-            );
-        }
+        // With the flag an unknown template is refused.
+        assert!(matches!(
+            submit(&mut flagged(), "nonesuch"),
+            Err(Rejection::BadRequest(_))
+        ));
         assert!(matches!(
             checked(&flagged().ctx(), Some(&json!(7))),
             Err(Rejection::BadRequest(_))
@@ -1202,7 +1649,7 @@ produces = ["acceptance"]
                 .unwrap()
                 .contains("This is the patch phase of the gated workflow")
         );
-        w.finish(patch.id(), json!({"ok": true, "summary": "Patched"}));
+        w.finish(patch.id(), patched());
         let review = w.step_of(&run_id, "review");
         assert_eq!(review.depends_on.get().cloned(), Some(vec![patch.id().to_string()]));
         w.finish(
@@ -1260,10 +1707,10 @@ produces = ["acceptance"]
         w.finish(build.id(), tests_ok());
         decide_approval(&mut w, &run_id, "permit", true);
         let patch = w.step_of(&run_id, "implement");
-        w.finish(patch.id(), json!({"ok": true, "summary": "Patched"}));
+        w.finish(patch.id(), patched());
         let review = w.step_of(&run_id, "review");
         w.finish(review.id(), json!({"ok": true, "summary": "{\"approved\": true}"}));
-        w.decide(accept_cmd(&run_id, "accept", false, "owner:web")).unwrap();
+        decide_as(&mut w, accept_cmd(&run_id, "accept", false, "owner:web"), "owner:web").unwrap();
         let run = doc(&w, &run_id);
         assert_eq!(run["status"], "failed");
         assert!(!receipts(&w, &run_id).contains(&"acceptance".to_string()));
@@ -1318,10 +1765,6 @@ produces = ["acceptance"]
                 terminal_permissions: Map::new(),
             })
         };
-        assert!(matches!(
-            World::new().decide(create("qa-visual")),
-            Err(Rejection::BadRequest(_))
-        ));
         let mut w = flagged();
         let d = w.decide(create("qa-visual")).unwrap();
         let card_id = match d.reply {

@@ -528,6 +528,17 @@ fn refuse_custody_fields(allowed: Option<&str>, events: &[NewEvent]) -> Result<(
 /// is recorded by the controller's custody sessions only (`custody`), whatever channel the submission came through.
 fn refuse_wrong_actor(command: &Command, actor: &str) -> Result<(), Rejection> {
     use command::system::{CUSTODY_ACTOR, Cmd, EVAL_ACTOR};
+    // `WorkflowTemplates`: an acceptance is decided by the submission's authenticated actor, never by the actor the
+    // command names (the family records and checks the one named here, so it must be the submitter).
+    if let Command::Card(command::card::Cmd::WorkflowAccept { actor: named, .. }) = command {
+        return if named == actor {
+            Ok(())
+        } else {
+            Err(Rejection::Forbidden(
+                "A workflow phase is accepted only as its submitter".to_string(),
+            ))
+        };
+    }
     let (only, what) = match command {
         Command::System(Cmd::QueueReplay { .. }) => (EVAL_ACTOR, "Only the eval role queues a replay"),
         Command::System(Cmd::RecordReplaySpend { .. }) => {
