@@ -45,6 +45,8 @@ pub struct PeerRule {
     pub uid: Option<u32>,
     /// The peer's process must be this process or one of its descendants, by identity (pid and birth time).
     pub tree: Option<ProcIdentity>,
+    /// The peer must be exactly this process, by identity (pid and birth time): none of its descendants.
+    pub process: Option<ProcIdentity>,
 }
 
 impl Default for PeerRule {
@@ -61,6 +63,8 @@ pub enum Refusal {
     User,
     #[error("the peer is outside the allowed process tree")]
     Tree,
+    #[error("the peer is not the allowed process")]
+    Process,
     #[error("the peer's credentials cannot be read")]
     Unknown,
 }
@@ -71,6 +75,7 @@ impl PeerRule {
         PeerRule {
             uid: Some(kordlet_proc::peer::current_uid()),
             tree: None,
+            process: None,
         }
     }
 
@@ -79,6 +84,27 @@ impl PeerRule {
         PeerRule {
             uid: Some(kordlet_proc::peer::current_uid()),
             tree: Some(root),
+            process: None,
+        }
+    }
+
+    /// Only processes running as `uid` inside the tree rooted at `root`: a server of another OS user (the custody
+    /// process) serving one session's tree.
+    pub fn tree_of(uid: u32, root: ProcIdentity) -> Self {
+        PeerRule {
+            uid: Some(uid),
+            tree: Some(root),
+            process: None,
+        }
+    }
+
+    /// Only the one process `id`, running as `uid`: never a descendant of it (an agent the process spawned), and
+    /// never a later process that reused its pid.
+    pub fn process_of(uid: u32, id: ProcIdentity) -> Self {
+        PeerRule {
+            uid: Some(uid),
+            tree: None,
+            process: Some(id),
         }
     }
 
@@ -94,6 +120,11 @@ impl PeerRule {
             && !kordlet_proc::tree::is_in_tree(peer.pid, root)
         {
             return Err(Refusal::Tree);
+        }
+        if let Some(id) = &self.process
+            && (peer.pid != id.pid || !kordlet_proc::tree::alive(id))
+        {
+            return Err(Refusal::Process);
         }
         Ok(())
     }
@@ -285,6 +316,30 @@ fn bind_unix(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
     Ok(listener)
 }
 
+/// Lets the members of group `gid` connect to a bound Unix socket: its directory becomes `0710` (members may pass
+/// through it, not list it) and the socket `0660`, both of that group. For a server of another OS user (the custody
+/// process) whose client runs as a member of a group it shares; the server's [`PeerRule`] still decides who is
+/// served, by user and process, before a request is read. Elsewhere it changes nothing.
+pub fn share_with_group(endpoint: &Endpoint, gid: u32) -> io::Result<()> {
+    match endpoint {
+        #[cfg(unix)]
+        Endpoint::Unix(path) => {
+            use std::os::unix::fs::PermissionsExt;
+            let parent = path
+                .parent()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the socket path has no directory"))?;
+            std::os::unix::fs::chown(parent, None, Some(gid))?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o710))?;
+            std::os::unix::fs::chown(path, None, Some(gid))?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
+        }
+        _ => {
+            let _ = gid;
+            Ok(())
+        }
+    }
+}
+
 impl LocalListener {
     fn new(inner: Inner, endpoint: Endpoint, owns_path: bool) -> Self {
         LocalListener {
@@ -465,8 +520,10 @@ fn bounded<T>(
     {
         // The socket's own timeouts bound the step, set for this step: a caller that waits longer than `IO_TIMEOUT`
         // for an answer (`call_within`) is not cut off by the timeout the connection started with.
-        stream.set_read_timeout(Some(timeout)).map_err(IpcError::Io)?;
-        stream.set_write_timeout(Some(timeout)).map_err(IpcError::Io)?;
+        // macOS refuses to set a timeout (EINVAL) once the peer has closed; the timeout already set (`IO_TIMEOUT` at
+        // connect, or the listener's) still bounds the step, which then sees the close.
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
         step(&mut &*stream)
     }
 }
@@ -756,6 +813,39 @@ mod tests {
         assert_eq!(stats.served.load(Ordering::SeqCst), 0);
     }
 
+    // The exact-process rule admits that one process only: the test itself is served, and the test refused when the
+    // rule names its parent, although the test is inside its parent's tree.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_named_process_is_served_never_a_descendant() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = kordlet_proc::peer::current_uid();
+        let me = kordlet_proc::tree::current().unwrap();
+        let (ep, stopper, _, calls, server) = start(dir.path(), "me", PeerRule::process_of(uid, me));
+        assert!(call(&ep, &json!(1)).is_ok());
+        stopper.stop();
+        server.join().unwrap();
+        let parent = kordlet_proc::tree::process(me.pid).unwrap().ppid;
+        let parent = kordlet_proc::tree::identity(parent).unwrap();
+        assert!(PeerRule::in_tree(parent).check(&PeerCred { uid, pid: me.pid }).is_ok());
+        let (ep, stopper, stats, _, server) = start(dir.path(), "parent", PeerRule::process_of(uid, parent));
+        let answer = call(&ep, &json!(1));
+        assert!(matches!(answer, Err(IpcError::Refused)), "{answer:?}");
+        stopper.stop();
+        server.join().unwrap();
+        assert_eq!(stats.refused.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let reborn = ProcIdentity {
+            start: me.start + 1,
+            ..me
+        };
+        assert_eq!(
+            PeerRule::process_of(uid, reborn).check(&PeerCred { uid, pid: me.pid }),
+            Err(Refusal::Process),
+            "a pid reused by a later process"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_peer_of_another_user_is_refused() {
@@ -763,6 +853,7 @@ mod tests {
         let other = PeerRule {
             uid: Some(kordlet_proc::peer::current_uid().wrapping_add(1)),
             tree: None,
+            process: None,
         };
         let (ep, stopper, stats, calls, server) = start(dir.path(), "user", other);
         assert!(matches!(call(&ep, &json!(1)), Err(IpcError::Refused)));

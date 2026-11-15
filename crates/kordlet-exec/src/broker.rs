@@ -47,6 +47,9 @@ impl Drop for SecretKey {
         for b in self.0.iter_mut() {
             *b = 0;
         }
+        // Keeps the stores above from being dropped as dead (the `zeroize` crate's guarantee arrives with it as a
+        // dependency of this crate).
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -83,6 +86,10 @@ pub struct KeyLease {
     pub spend_cap_usd: f64,
     /// What the leased models cost; a lease without a price is refused.
     pub price: Option<Price>,
+    /// The custody slot the key came from.
+    pub slot: String,
+    /// The key is lent until then (microseconds since the epoch): no turn is sent after it.
+    pub expires_at_us: i64,
 }
 
 /// What a session used: the provider's counters, and its spend as the broker counts it.
@@ -107,6 +114,8 @@ pub enum BrokerRefusal {
     BadCap,
     #[error("the session's key is for another provider")]
     Provider,
+    #[error("the session's key lease has expired")]
+    Expired,
     #[error("the session may not call model `{0}`")]
     Model(String),
     #[error("the session's spend cap of ${cap:.2} is reached (${spent:.2} spent or reserved, ${asked:.2} more asked)")]
@@ -196,8 +205,9 @@ impl Broker {
     }
 
     /// Reserves the worst case of one turn of `session` to `model` at `provider` (at most `input_tokens` read and
-    /// `output_tokens` written) and answers the key for its request: refused when the key is for another provider,
-    /// the model is not on the allowlist, or what is spent and reserved with this worst case passes the cap.
+    /// `output_tokens` written) at `now_us` and answers the key for its request: refused once the lease has expired,
+    /// when the key is for another provider, the model is not on the allowlist, or what is spent and reserved with
+    /// this worst case passes the cap.
     pub fn reserve(
         &mut self,
         session: &str,
@@ -205,8 +215,12 @@ impl Broker {
         model: &str,
         input_tokens: u64,
         output_tokens: u64,
+        now_us: i64,
     ) -> Result<(Reservation, &SecretKey), BrokerRefusal> {
         let s = self.sessions.get_mut(session).ok_or(BrokerRefusal::NoLease)?;
+        if now_us >= s.lease.expires_at_us {
+            return Err(BrokerRefusal::Expired);
+        }
         if s.lease.provider != provider {
             return Err(BrokerRefusal::Provider);
         }
@@ -378,6 +392,8 @@ pub struct LeaseRequest {
     pub models: Vec<String>,
     pub spend_cap_usd: f64,
     pub price: Option<Price>,
+    /// Until when the key is lent (microseconds since the epoch).
+    pub expires_at_us: i64,
 }
 
 /// The controller's side of a key lease: the provider key comes from the custody store's `slot` and from nowhere else,
@@ -409,6 +425,8 @@ pub fn issue_lease(
         models: request.models,
         spend_cap_usd: request.spend_cap_usd,
         price: request.price,
+        slot: slot.as_str().to_string(),
+        expires_at_us: request.expires_at_us,
     })
 }
 
@@ -420,6 +438,8 @@ struct TermsOut<'a> {
     spend_cap_usd: f64,
     usd_per_mtok_in: f64,
     usd_per_mtok_out: f64,
+    slot: &'a str,
+    expires_at_us: i64,
     key: &'a str,
 }
 
@@ -432,10 +452,13 @@ struct TermsIn {
     spend_cap_usd: f64,
     usd_per_mtok_in: f64,
     usd_per_mtok_out: f64,
+    slot: String,
+    expires_at_us: i64,
     key: String,
 }
 
-/// A lease's terms and key as the plaintext the controller seals for `fx` ([`seal_for_fx`]); `None` for a lease
+/// A lease's terms (its slot and expiry among them, so the slot is bound to the provider inside the seal) and key as
+/// the plaintext the controller seals for `fx` ([`seal_for_fx`]); `None` for a lease
 /// without a price or whose key is not text. The plaintext is zeroed when dropped.
 pub fn lease_terms(lease: &KeyLease) -> Option<kordlet_secrets::Secret> {
     let price = lease.price?;
@@ -446,6 +469,8 @@ pub fn lease_terms(lease: &KeyLease) -> Option<kordlet_secrets::Secret> {
         spend_cap_usd: lease.spend_cap_usd,
         usd_per_mtok_in: price.usd_per_mtok_in,
         usd_per_mtok_out: price.usd_per_mtok_out,
+        slot: &lease.slot,
+        expires_at_us: lease.expires_at_us,
         key: std::str::from_utf8(lease.key.expose()).ok()?,
     };
     serde_json::to_vec(&terms).ok().map(kordlet_secrets::Secret::from_bytes)
@@ -465,6 +490,8 @@ pub fn lease_from_terms(terms: &kordlet_secrets::Secret) -> Result<KeyLease, Str
             usd_per_mtok_in: t.usd_per_mtok_in,
             usd_per_mtok_out: t.usd_per_mtok_out,
         }),
+        slot: t.slot,
+        expires_at_us: t.expires_at_us,
     })
 }
 
@@ -475,12 +502,10 @@ pub fn seal_for_fx(
     lease: &KeyLease,
     to: &kordlet_secrets::seal::SealKey,
     attempt: kordlet_types::link::AttemptRef,
-    slot: &kordlet_secrets::Slot,
-    expires_at_us: i64,
     entropy: &mut dyn kordlet_types::Entropy,
 ) -> Result<kordlet_types::link::KeyLease, String> {
     let terms = lease_terms(lease).ok_or("the lease has no price or its key is not text")?;
-    kordlet_secrets::seal::seal_lease(to, attempt, slot.as_str(), expires_at_us, terms.expose(), entropy)
+    kordlet_secrets::seal::seal_lease(to, attempt, &lease.slot, lease.expires_at_us, terms.expose(), entropy)
         .map_err(|e| e.to_string())
 }
 
@@ -546,7 +571,14 @@ impl TurnService {
         let (reservation, request) = {
             let mut broker = self.broker.lock().unwrap_or_else(|p| p.into_inner());
             let (reservation, key) = broker
-                .reserve(&self.session, &settings.id, model, input_worst, u64::from(max_tokens))
+                .reserve(
+                    &self.session,
+                    &settings.id,
+                    model,
+                    input_worst,
+                    u64::from(max_tokens),
+                    kordlet_proc::clock::wall_us().0,
+                )
                 .map_err(|refusal| refusal.to_string())?;
             let built = std::str::from_utf8(key.expose())
                 .map_err(|_| "the leased key is not text".to_string())
@@ -582,16 +614,17 @@ impl TurnService {
 }
 
 /// Serves one session's turns on `listener` (the socket in the session's private directory) until the listener's
-/// stopper is used, to the current user's processes inside the session's process tree rooted at `session_root` only:
-/// a connection from anywhere else is closed before its request is read.
+/// stopper is used, to processes of user `uid` (the worker's; `fx` may run as another user) inside the session's
+/// process tree rooted at `session_root` only: a connection from anywhere else is closed before its request is read.
 pub fn serve_session(
     listener: kordlet_net::ipc::LocalListener,
+    uid: u32,
     session_root: kordlet_proc::tree::ProcIdentity,
     service: TurnService,
 ) {
     kordlet_net::ipc::serve(
         listener,
-        kordlet_net::ipc::PeerRule::in_tree(session_root),
+        kordlet_net::ipc::PeerRule::tree_of(uid, session_root),
         move |_peer: &kordlet_proc::PeerCred, req: serde_json::Value| service.handle(&req),
     );
 }
@@ -622,8 +655,13 @@ mod tests {
         usd_per_mtok_out: 5.0,
     };
 
+    /// The tests' clock: every lease is good for an hour after it.
+    const NOW: i64 = 1_700_000_000_000_000;
+
     fn lease() -> KeyLease {
         KeyLease {
+            slot: "metered/anthropic".into(),
+            expires_at_us: NOW + 3_600_000_000,
             session_id: "sess-1".into(),
             provider: "anthropic".into(),
             key: SecretKey::new(CANARY),
@@ -649,7 +687,7 @@ mod tests {
     fn another_model_and_a_spent_cap_are_refused_and_usage_is_exact() {
         let mut b = Broker::new();
         assert_eq!(
-            b.reserve("sess-1", "anthropic", "model-a", 0, 0).unwrap_err(),
+            b.reserve("sess-1", "anthropic", "model-a", 0, 0, NOW).unwrap_err(),
             BrokerRefusal::NoLease
         );
         for refused in [
@@ -673,19 +711,21 @@ mod tests {
         );
         assert_eq!(b.active(), 0);
         b.lease(lease()).unwrap();
-        let (r, key) = b.reserve("sess-1", "anthropic", "model-a", 0, 0).unwrap();
+        let (r, key) = b.reserve("sess-1", "anthropic", "model-a", 0, 0, NOW).unwrap();
         assert_eq!(key.expose(), CANARY.as_bytes());
         b.settle("sess-1", r, Outcome::NotSent);
         assert_eq!(
-            b.reserve("sess-1", "openrouter", "model-a", 0, 0).unwrap_err(),
+            b.reserve("sess-1", "openrouter", "model-a", 0, 0, NOW).unwrap_err(),
             BrokerRefusal::Provider
         );
         assert_eq!(
-            b.reserve("sess-1", "anthropic", "model-b", 0, 0).unwrap_err(),
+            b.reserve("sess-1", "anthropic", "model-b", 0, 0, NOW).unwrap_err(),
             BrokerRefusal::Model("model-b".into())
         );
         // Reported $0.60 is more than 100k + 20k tokens at the price ($0.20): $0.60 counts.
-        let (r, _) = b.reserve("sess-1", "anthropic", "model-a", 100_000, 20_000).unwrap();
+        let (r, _) = b
+            .reserve("sess-1", "anthropic", "model-a", 100_000, 20_000, NOW)
+            .unwrap();
         b.settle(
             "sess-1",
             r,
@@ -697,10 +737,12 @@ mod tests {
             },
         );
         // No reported cost: 50k + 10k tokens at the price, $0.10, never $0.
-        let (r, _) = b.reserve("sess-1", "anthropic", "model-a", 50_000, 10_000).unwrap();
+        let (r, _) = b
+            .reserve("sess-1", "anthropic", "model-a", 50_000, 10_000, NOW)
+            .unwrap();
         b.settle("sess-1", r, used(50_000, 10_000, None));
         assert!(matches!(
-            b.reserve("sess-1", "anthropic", "model-a", 400_000, 0),
+            b.reserve("sess-1", "anthropic", "model-a", 400_000, 0, NOW),
             Err(BrokerRefusal::SpendCap { .. })
         ));
         // A re-lease keeps the spend and cannot raise the cap.
@@ -710,7 +752,7 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(
-            b.reserve("sess-1", "anthropic", "model-a", 400_000, 0),
+            b.reserve("sess-1", "anthropic", "model-a", 400_000, 0, NOW),
             Err(BrokerRefusal::SpendCap { .. })
         ));
         let usage = b.end("sess-1").unwrap();
@@ -722,7 +764,7 @@ mod tests {
         assert_eq!(usage.rate_limit.len(), 1, "the last headers seen");
         assert_eq!(b.active(), 0);
         assert_eq!(
-            b.reserve("sess-1", "anthropic", "model-a", 0, 0).unwrap_err(),
+            b.reserve("sess-1", "anthropic", "model-a", 0, 0, NOW).unwrap_err(),
             BrokerRefusal::NoLease,
             "the key is gone"
         );
@@ -736,19 +778,31 @@ mod tests {
         let mut b = Broker::new();
         b.lease(lease()).unwrap();
         // 200k input and 40k output tokens at most: $0.40 each.
-        let (first, _) = b.reserve("sess-1", "anthropic", "model-a", 200_000, 40_000).unwrap();
-        let (second, _) = b.reserve("sess-1", "anthropic", "model-a", 200_000, 40_000).unwrap();
+        let (first, _) = b
+            .reserve("sess-1", "anthropic", "model-a", 200_000, 40_000, NOW)
+            .unwrap();
+        let (second, _) = b
+            .reserve("sess-1", "anthropic", "model-a", 200_000, 40_000, NOW)
+            .unwrap();
         assert!((first.usd() - 0.4).abs() < 1e-9);
         assert!(
             matches!(
-                b.reserve("sess-1", "anthropic", "model-a", 200_000, 40_000),
+                b.reserve("sess-1", "anthropic", "model-a", 200_000, 40_000, NOW),
                 Err(BrokerRefusal::SpendCap { .. })
             ),
             "$0.80 is reserved: a third $0.40 would pass the $1 cap"
         );
         b.settle("sess-1", first, Outcome::MaybeCharged);
         b.settle("sess-1", second, Outcome::NotSent);
-        let (third, _) = b.reserve("sess-1", "anthropic", "model-a", 200_000, 40_000).unwrap();
+        let (third, _) = b
+            .reserve("sess-1", "anthropic", "model-a", 200_000, 40_000, NOW)
+            .unwrap();
+        assert_eq!(
+            b.reserve("sess-1", "anthropic", "model-a", 1, 1, NOW + 3_600_000_000)
+                .err(),
+            Some(BrokerRefusal::Expired),
+            "no turn once the lease has expired"
+        );
         let usage = b.end("sess-1").unwrap();
         assert_eq!(usage.requests, 1, "the turn never sent is no request");
         assert!(
@@ -863,6 +917,8 @@ mod tests {
                     usd_per_mtok_in: 0.1,
                     usd_per_mtok_out: 0.2,
                 }),
+                slot: "metered/p".into(),
+                expires_at_us: kordlet_proc::clock::wall_us().0 + 3_600_000_000,
             })
             .unwrap();
         let private = dir.path().join("session");
@@ -871,7 +927,8 @@ mod tests {
         let listener = kordlet_net::ipc::bind(&endpoint).unwrap();
         let stopper = listener.stopper();
         let service = TurnService::new(broker.clone(), "sess-1", provider).unwrap();
-        std::thread::spawn(move || serve_session(listener, root, service));
+        let uid = kordlet_proc::peer::current_uid();
+        std::thread::spawn(move || serve_session(listener, uid, root, service));
         Served {
             _dir: dir,
             server,
@@ -1089,6 +1146,7 @@ mod tests {
             models: vec!["small".into()],
             spend_cap_usd: 0.5,
             price: Some(PRICE),
+            expires_at_us: NOW + 60_000_000,
         };
         let store = Counted {
             reads: Default::default(),

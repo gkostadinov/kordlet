@@ -8,7 +8,7 @@
 //! credentials stay in slots only this process reads.
 //!
 //! The credential broker's sessions live here too ([`BrokerHost`]): the worker opens and ends them through the control
-//! service ([`FxControl`], served to the worker's process tree only) with the controller's sealed `KeyLease` frames,
+//! service ([`FxControl`], served to the worker process itself only) with the controller's sealed `KeyLease` frames,
 //! and each session reaches the broker through a socket of its own.
 
 use std::path::{Path, PathBuf};
@@ -77,13 +77,39 @@ pub fn run(grant: LiveGrant, config: &Path) -> ExitCode {
     }
 }
 
-/// The broker's sessions in the `fx` process (P5-04): each leased session gets its own directory (0700) under the
-/// broker's root, holding the one socket it reaches the broker through, served only to the session's own process tree
-/// (`kordlet_exec::broker::serve_session`). The key stays in the broker's memory; the directory holds nothing but the
-/// socket, and is removed when the session ends, with the key.
+/// The OS user the broker serves (the worker's), and when that is not `fx`'s own user, the group `fx` shares its
+/// sockets with: `fx` runs as its own user where custody is isolated, so the worker reaches its sockets as a member
+/// of that group, and the peer rules still name the worker's user and process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerUser {
+    pub uid: u32,
+    pub gid: Option<u32>,
+}
+
+impl WorkerUser {
+    /// The user `fx` runs as itself (no isolation, or a test).
+    pub fn current() -> WorkerUser {
+        WorkerUser {
+            uid: kordlet_proc::peer::current_uid(),
+            gid: None,
+        }
+    }
+
+    fn shared(&self) -> bool {
+        self.uid != kordlet_proc::peer::current_uid()
+    }
+}
+
+/// The broker's sessions in the `fx` process (P5-04): each leased session gets its own directory under the broker's
+/// root, holding the one socket it reaches the broker through, served only to the worker's user inside the session's
+/// own process tree (`kordlet_exec::broker::serve_session`). The directories are private (0700), or `0710` of the
+/// shared group when the worker is another user. The key stays in the broker's memory; the directory holds nothing but
+/// the socket, and is removed when the session ends, with the key. A session ends when its opener ends it, and on its
+/// own ([`BrokerHost::reap`]) once its root process has gone or its lease has expired.
 pub struct BrokerHost {
     broker: std::sync::Arc<std::sync::Mutex<kordlet_exec::broker::Broker>>,
     root: PathBuf,
+    user: WorkerUser,
     sessions: std::collections::BTreeMap<String, OpenSession>,
 }
 
@@ -91,6 +117,11 @@ struct OpenSession {
     dir: PathBuf,
     stopper: kordlet_net::ipc::Stopper,
     serving: std::thread::JoinHandle<()>,
+    /// The process the session's tree is rooted at.
+    root: kordlet_proc::tree::ProcIdentity,
+    /// The worker process that opened it: only it ends the session while it lives.
+    opener: kordlet_proc::tree::ProcIdentity,
+    expires_at_us: i64,
 }
 
 /// Why a session was not opened.
@@ -106,26 +137,47 @@ pub enum OpenError {
     Io(#[from] std::io::Error),
 }
 
+/// Makes `dir` private, then shares it with `user`'s group when the worker is another user.
+fn session_dir(dir: &Path, user: &WorkerUser) -> std::io::Result<()> {
+    kordlet_proc::private_dir(dir)?;
+    #[cfg(unix)]
+    if let (true, Some(gid)) = (user.shared(), user.gid) {
+        use std::os::unix::fs::PermissionsExt;
+        std::os::unix::fs::chown(dir, None, Some(gid))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o710))?;
+    }
+    Ok(())
+}
+
 impl BrokerHost {
-    /// The broker's sessions under `root`, which is made private (0700).
-    pub fn new(root: &Path) -> std::io::Result<BrokerHost> {
-        kordlet_proc::private_dir(root)?;
+    /// The broker's sessions under `root`, served to `user`. Refused for another user without a shared group: its
+    /// sockets could not be reached.
+    pub fn new(root: &Path, user: WorkerUser) -> std::io::Result<BrokerHost> {
+        if user.shared() && user.gid.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the worker runs as another user and no group is shared with it",
+            ));
+        }
+        session_dir(root, &user)?;
         Ok(BrokerHost {
             broker: Default::default(),
             root: root.to_path_buf(),
+            user,
             sessions: Default::default(),
         })
     }
 
-    /// Takes `lease` and opens its session's socket, serving its turns to `provider` for the session's process tree
-    /// rooted at `session_root` only. Answers the endpoint the session's executor is given (its only way to the
-    /// provider). A lease the broker refuses (no price, a cap that is not a number) or one for another provider than
-    /// `provider` opens nothing and keeps no key.
+    /// Takes `lease` and opens its session's socket for `opener` (the worker process asking), serving its turns to
+    /// `provider` for the worker's user inside the process tree rooted at `session_root` only. Answers the endpoint
+    /// the session's executor is given (its only way to the provider). A lease the broker refuses (no price, a cap
+    /// that is not a number) or one for another provider than `provider` opens nothing and keeps no key.
     pub fn open(
         &mut self,
         lease: kordlet_exec::broker::KeyLease,
         provider: kordlet_exec::apiloop::transport::HttpModel,
         session_root: kordlet_proc::tree::ProcIdentity,
+        opener: kordlet_proc::tree::ProcIdentity,
     ) -> Result<kordlet_net::ipc::Endpoint, OpenError> {
         let id = lease.session_id.clone();
         let safe =
@@ -136,24 +188,32 @@ impl BrokerHost {
         if self.sessions.contains_key(&id) {
             return Err(OpenError::AlreadyOpen);
         }
+        let expires_at_us = lease.expires_at_us;
         self.broker.lock().unwrap_or_else(|p| p.into_inner()).lease(lease)?;
         let dir = self.root.join(&id);
+        let user = self.user;
         let opened = kordlet_exec::broker::TurnService::new(self.broker.clone(), &id, provider)
             .map_err(OpenError::from)
             .and_then(|service| {
-                kordlet_proc::private_dir(&dir)?;
+                session_dir(&dir, &user)?;
                 let endpoint = kordlet_net::ipc::Endpoint::in_dir(&dir, "turns");
                 let listener = kordlet_net::ipc::bind(&endpoint)?;
+                if let (true, Some(gid)) = (user.shared(), user.gid) {
+                    kordlet_net::ipc::share_with_group(&endpoint, gid)?;
+                }
                 let stopper = listener.stopper();
                 let serving = std::thread::Builder::new()
                     .name("kordlet-fx-broker".into())
-                    .spawn(move || kordlet_exec::broker::serve_session(listener, session_root, service))?;
+                    .spawn(move || kordlet_exec::broker::serve_session(listener, user.uid, session_root, service))?;
                 Ok((
                     endpoint,
                     OpenSession {
                         dir: dir.clone(),
                         stopper,
                         serving,
+                        root: session_root,
+                        opener,
+                        expires_at_us,
                     },
                 ))
             });
@@ -170,6 +230,11 @@ impl BrokerHost {
         }
     }
 
+    /// The worker process that opened `session`.
+    pub fn opener_of(&self, session: &str) -> Option<kordlet_proc::tree::ProcIdentity> {
+        self.sessions.get(session).map(|s| s.opener)
+    }
+
     /// Ends a session: its socket stops and its directory goes, its key is dropped, and what it used is answered for
     /// the controller. `None` for a session that is not open.
     pub fn end(&mut self, session: &str) -> Option<kordlet_exec::broker::SessionUsage> {
@@ -178,6 +243,20 @@ impl BrokerHost {
         let _ = open.serving.join();
         let _ = std::fs::remove_dir_all(&open.dir);
         self.broker.lock().unwrap_or_else(|p| p.into_inner()).end(session)
+    }
+
+    /// Ends every session whose root process has gone or whose lease has expired at `now_us`, answering each one's
+    /// usage.
+    pub fn reap(&mut self, now_us: i64) -> Vec<(String, kordlet_exec::broker::SessionUsage)> {
+        let done: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| now_us >= s.expires_at_us || !kordlet_proc::tree::alive(&s.root))
+            .map(|(id, _)| id.clone())
+            .collect();
+        done.into_iter()
+            .filter_map(|id| self.end(&id).map(|usage| (id, usage)))
+            .collect()
     }
 
     /// Sessions open now.
@@ -196,68 +275,124 @@ impl Drop for BrokerHost {
 }
 
 /// Opens a sealed key lease from the controller (`kordlet_types::link::KeyLease`): the provider key and the lease's
-/// terms (session, provider, models, cap, price), sealed to this `fx` process so the worker that relays the frame
-/// neither reads the key nor changes the terms. An implementation answers the lease only for the frame it was sealed
-/// with: the frame's attempt, slot and expiry are bound into the seal.
+/// terms (session, provider, slot, models, cap, price, expiry), sealed to this `fx` process so the worker that relays
+/// the frame neither reads the key nor changes the terms. An implementation answers the lease only for the frame it
+/// was sealed with: the frame's attempt, slot and expiry are bound into the seal.
 pub trait Unseal: Send + Sync {
     fn unseal(&self, frame: &kordlet_types::link::KeyLease) -> Result<kordlet_exec::broker::KeyLease, String>;
 }
 
-/// The model of a provider the `fx` process sends to, by the provider id a lease names; `None` for one it does not
-/// know.
-pub type ProviderModels = Box<dyn Fn(&str) -> Option<kordlet_exec::apiloop::transport::HttpModel> + Send + Sync>;
+/// Where `fx` sends one provider's turns, and the custody slot that provider's key comes from: a lease for the
+/// provider must carry a key of that slot.
+pub struct ProviderRoute {
+    pub model: kordlet_exec::apiloop::transport::HttpModel,
+    pub slot: String,
+}
 
-/// The `fx` control service the worker opens and ends broker sessions through (P5-04): served only to the worker's
-/// process tree ([`serve_control`]). Requests:
+/// The route of a provider `fx` sends to, by the provider id a lease names; `None` for one it does not know.
+pub type ProviderModels = Box<dyn Fn(&str) -> Option<ProviderRoute> + Send + Sync>;
+
+/// How often the control service ends sessions whose root has gone or whose lease has expired.
+pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The `fx` control service the worker opens and ends broker sessions through (P5-04): served to the worker process
+/// itself only, never to an agent it spawned ([`serve_control`]). Requests:
 ///
 /// - `{"op": "open", "lease": <KeyLease frame>, "session_root": {"pid", "start"}}` unseals the frame and opens the
-///   session's socket for the process tree rooted at `session_root`, which must be alive and inside the worker's own
-///   tree: `{"ok": true, "session", "endpoint"}`. An expired frame, a seal that does not open, a provider `fx` does not
-///   know and a lease the broker refuses open nothing.
-/// - `{"op": "end", "session"}` ends it: `{"ok": true, "usage": {"requests", "input_tokens", "output_tokens",
-///   "cost_usd"}}`.
+///   session's socket for the process tree rooted at `session_root`, which must be a live direct child of the worker
+///   (the session process it spawned), never the worker itself: `{"ok": true, "session", "endpoint"}`. An expired
+///   frame, a frame opened before (even if its session has ended), a seal that does not open, a lease whose slot or
+///   expiry is not the frame's, a provider `fx` does not send to or whose key is of another slot, and a lease the
+///   broker refuses open nothing.
+/// - `{"op": "end", "session"}` ends it, from the worker that opened it, or from the worker now when the opener has
+///   gone (a restarted worker): `{"ok": true, "usage": {"requests", "input_tokens", "output_tokens", "cost_usd"}}`.
+///   A session that ended on its own (its root gone, its lease expired) is answered from what was kept.
 ///
 /// Every refusal is `{"ok": false, "error"}`; no answer or error carries the key.
 pub struct FxControl {
     host: std::sync::Mutex<BrokerHost>,
     unseal: Box<dyn Unseal>,
     models: ProviderModels,
-    worker_root: kordlet_proc::tree::ProcIdentity,
+    worker: std::sync::Mutex<kordlet_proc::tree::ProcIdentity>,
+    user: WorkerUser,
+    /// SHA-256 of each opened frame's attempt, slot and expiry, kept until the frame expires.
+    used: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], i64>>,
+    /// The usage of sessions that ended on their own, until the worker ends them.
+    reaped: std::sync::Mutex<std::collections::BTreeMap<String, kordlet_exec::broker::SessionUsage>>,
+}
+
+fn usage_json(usage: &kordlet_exec::broker::SessionUsage) -> serde_json::Value {
+    serde_json::json!({"ok": true, "usage": {"requests": usage.requests, "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens, "cost_usd": usage.cost_usd}})
 }
 
 impl FxControl {
-    /// The control service of `host` for the worker whose process tree is rooted at `worker_root`.
+    /// The control service of `host` for the worker process `worker`, running as `user`.
     pub fn new(
         host: BrokerHost,
         unseal: Box<dyn Unseal>,
         models: ProviderModels,
-        worker_root: kordlet_proc::tree::ProcIdentity,
+        worker: kordlet_proc::tree::ProcIdentity,
+        user: WorkerUser,
     ) -> FxControl {
         FxControl {
             host: std::sync::Mutex::new(host),
             unseal,
             models,
-            worker_root,
+            worker: std::sync::Mutex::new(worker),
+            user,
+            used: Default::default(),
+            reaped: Default::default(),
         }
     }
 
-    /// Answers one control request.
-    pub fn handle(&self, req: &serde_json::Value) -> serde_json::Value {
-        let answer = match req.get("op").and_then(serde_json::Value::as_str) {
-            Some("open") => self.open(req),
-            Some("end") => self.end(req),
-            _ => Err("the request names no operation `fx` knows".to_string()),
+    /// The worker process served now.
+    pub fn worker(&self) -> kordlet_proc::tree::ProcIdentity {
+        *self.worker.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Serves a restarted worker process instead (the supervisor that started it says which): it may end the
+    /// sessions its predecessor opened once that process has gone.
+    pub fn rebind_worker(&self, worker: kordlet_proc::tree::ProcIdentity) {
+        *self.worker.lock().unwrap_or_else(|p| p.into_inner()) = worker;
+    }
+
+    /// Ends the sessions whose root has gone or whose lease has expired at `now_us`, keeping their usage for the
+    /// worker's `end`.
+    pub fn sweep(&self, now_us: i64) {
+        let done = self.host.lock().unwrap_or_else(|p| p.into_inner()).reap(now_us);
+        self.reaped.lock().unwrap_or_else(|p| p.into_inner()).extend(done);
+    }
+
+    /// Answers one control request from `peer` (the socket's rule admitted only the worker process).
+    pub fn handle(&self, peer: &kordlet_proc::PeerCred, req: &serde_json::Value) -> serde_json::Value {
+        let worker = self.worker();
+        // The worker by identity (pid and birth time): a later process that reused its pid is not it.
+        let answer = if peer.uid != self.user.uid || kordlet_proc::tree::identity(peer.pid) != Some(worker) {
+            Err("only the worker process is served".to_string())
+        } else {
+            match req.get("op").and_then(serde_json::Value::as_str) {
+                Some("open") => self.open(worker, req),
+                Some("end") => self.end(worker, req),
+                _ => Err("the request names no operation `fx` knows".to_string()),
+            }
         };
         answer.unwrap_or_else(|error| serde_json::json!({"ok": false, "error": error}))
     }
 
-    fn open(&self, req: &serde_json::Value) -> Result<serde_json::Value, String> {
+    fn open(
+        &self,
+        worker: kordlet_proc::tree::ProcIdentity,
+        req: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        use sha2::Digest as _;
         let frame: kordlet_types::link::KeyLease = req
             .get("lease")
             .cloned()
             .and_then(|f| serde_json::from_value(f).ok())
             .ok_or("the request carries no key lease")?;
-        if frame.expires_at_us <= kordlet_proc::clock::wall_us().0 {
+        let now = kordlet_proc::clock::wall_us().0;
+        if frame.expires_at_us <= now {
             return Err("the key lease has expired".into());
         }
         let root = req.get("session_root").ok_or("the request names no session root")?;
@@ -269,22 +404,42 @@ impl FxControl {
             pid: u32::try_from(pid).map_err(|_| "the session root is not a process identity".to_string())?,
             start,
         };
-        if !kordlet_proc::tree::alive(&session_root)
-            || !kordlet_proc::tree::is_in_tree(session_root.pid, &self.worker_root)
-        {
-            return Err("the session's process is not the worker's".into());
+        let child_of_worker = kordlet_proc::tree::process(session_root.pid)
+            .is_some_and(|row| row.identity() == session_root && row.ppid == worker.pid);
+        if session_root.pid == worker.pid || !child_of_worker {
+            return Err("the session's process is not a child the worker started".into());
+        }
+        let id: [u8; 32] = sha2::Sha256::digest(kordlet_secrets::seal::lease_aad(
+            &frame.attempt,
+            &frame.slot,
+            frame.expires_at_us,
+        ))
+        .into();
+        let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
+        used.retain(|_, expires| *expires > now);
+        if used.contains_key(&id) {
+            return Err("the key lease was used already".into());
         }
         let lease = self
             .unseal
             .unseal(&frame)
             .map_err(|_| "the key lease does not open".to_string())?;
-        let model = (self.models)(&lease.provider).ok_or("the lease names a provider `fx` does not send to")?;
+        // The frame is spent once it opened, whatever follows: a second open never leases its key again.
+        used.insert(id, frame.expires_at_us);
+        drop(used);
+        if lease.slot != frame.slot || lease.expires_at_us != frame.expires_at_us {
+            return Err("the lease's slot or expiry is not its frame's".into());
+        }
+        let route = (self.models)(&lease.provider).ok_or("the lease names a provider `fx` does not send to")?;
+        if route.slot != lease.slot {
+            return Err("the lease's key is of another slot than its provider's".into());
+        }
         let session = lease.session_id.clone();
         let endpoint = self
             .host
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .open(lease, model, session_root)
+            .open(lease, route.model, session_root, worker)
             .map_err(|e| e.to_string())?;
         let endpoint = match endpoint {
             kordlet_net::ipc::Endpoint::Unix(path) => serde_json::json!(path.to_string_lossy()),
@@ -293,21 +448,31 @@ impl FxControl {
         Ok(serde_json::json!({"ok": true, "session": session, "endpoint": endpoint}))
     }
 
-    fn end(&self, req: &serde_json::Value) -> Result<serde_json::Value, String> {
+    fn end(
+        &self,
+        worker: kordlet_proc::tree::ProcIdentity,
+        req: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
         let session = req
             .get("session")
             .and_then(serde_json::Value::as_str)
             .ok_or("the request names no session")?;
+        let mut host = self.host.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(opener) = host.opener_of(session) {
+            if opener != worker && kordlet_proc::tree::alive(&opener) {
+                return Err("the session belongs to another worker process".into());
+            }
+            let usage = host.end(session).ok_or("the session is not open")?;
+            return Ok(usage_json(&usage));
+        }
+        drop(host);
         let usage = self
-            .host
+            .reaped
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .end(session)
+            .remove(session)
             .ok_or("the session is not open")?;
-        Ok(
-            serde_json::json!({"ok": true, "usage": {"requests": usage.requests, "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens, "cost_usd": usage.cost_usd}}),
-        )
+        Ok(usage_json(&usage))
     }
 }
 
@@ -356,15 +521,39 @@ impl Unseal for SealedLeases {
     }
 }
 
-/// Serves `control` on `listener` until its stopper is used, to the current user's processes inside the worker's
-/// process tree only.
-pub fn serve_control(listener: kordlet_net::ipc::LocalListener, control: FxControl) {
-    let rule = kordlet_net::ipc::PeerRule::in_tree(control.worker_root);
+/// Serves `control` on `listener` until its stopper is used, to the worker process itself only (its user and its
+/// exact process: an agent it spawned is refused before its request is read), and ends sessions on their own every
+/// [`SWEEP_EVERY`] while it serves. The listener's socket is shared with the worker's group when the worker is another
+/// user. After [`FxControl::rebind_worker`] the caller stops the listener and serves `control` again, so the new rule
+/// names the restarted worker.
+pub fn serve_control(
+    listener: kordlet_net::ipc::LocalListener,
+    control: std::sync::Arc<FxControl>,
+) -> std::io::Result<()> {
+    if let (true, Some(gid)) = (control.user.shared(), control.user.gid) {
+        kordlet_net::ipc::share_with_group(listener.endpoint(), gid)?;
+    }
+    let serving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (sweeping, still) = (std::sync::Arc::downgrade(&control), serving.clone());
+    std::thread::Builder::new()
+        .name("kordlet-fx-sweep".into())
+        .spawn(move || {
+            while still.load(std::sync::atomic::Ordering::SeqCst)
+                && let Some(control) = sweeping.upgrade()
+            {
+                control.sweep(kordlet_proc::clock::wall_us().0);
+                drop(control);
+                std::thread::sleep(SWEEP_EVERY);
+            }
+        })?;
+    let rule = kordlet_net::ipc::PeerRule::process_of(control.user.uid, control.worker());
     kordlet_net::ipc::serve(
         listener,
         rule,
-        move |_peer: &kordlet_proc::PeerCred, req: serde_json::Value| control.handle(&req),
+        move |peer: &kordlet_proc::PeerCred, req: serde_json::Value| control.handle(peer, &req),
     );
+    serving.store(false, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -435,10 +624,12 @@ mod tests {
                 usd_per_mtok_in: 0.1,
                 usd_per_mtok_out: 0.2,
             }),
+            slot: "metered/p".into(),
+            expires_at_us: kordlet_proc::clock::wall_us().0 + 3_600_000_000,
         }
     }
 
-    /// One turn of `session` through `endpoint`: the tool the model called, or why the turn failed.
+    /// One turn of `session` through `endpoint` from this process: the tool the model called, or why it failed.
     fn turn(endpoint: &kordlet_net::ipc::Endpoint, session: &str) -> Result<String, String> {
         let model = kordlet_exec::apiloop::transport::BrokeredModel {
             session: session.into(),
@@ -454,6 +645,73 @@ mod tests {
             .map(|(turn, _)| turn.tool_calls[0].name.clone())
     }
 
+    /// A child process speaking the local IPC frame (a big-endian length, then JSON): it waits for a socket path on
+    /// its stdin, sends the request given as its argument there, and prints the answer, or `refused` when the server
+    /// closed without one. It stands in for a session process (or an agent) the worker spawned.
+    const CLIENT: &str = r#"
+import json, socket, struct, sys
+path = sys.stdin.readline().strip()
+def exact(s, n):
+    data = b""
+    while len(data) < n:
+        chunk = s.recv(n - len(data))
+        if not chunk:
+            return None
+        data += chunk
+    return data
+try:
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(path)
+    body = sys.argv[1].encode()
+    s.sendall(struct.pack(">I", len(body)) + body)
+    head = exact(s, 4)
+    out = exact(s, struct.unpack(">I", head)[0]) if head else None
+    print(out.decode() if out else "refused")
+except OSError:
+    print("refused")
+"#;
+
+    struct Client {
+        child: std::process::Child,
+    }
+
+    impl Client {
+        /// A client that will send `req`.
+        fn spawn(req: &serde_json::Value) -> Client {
+            let child = std::process::Command::new("python3")
+                .args(["-I", "-c", CLIENT, &req.to_string()])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            Client { child }
+        }
+
+        fn identity(&self) -> kordlet_proc::tree::ProcIdentity {
+            kordlet_proc::tree::identity(self.child.id()).unwrap()
+        }
+
+        /// Sends the request to `endpoint` and answers what came back (`None` when the server refused).
+        fn send(mut self, endpoint: &kordlet_net::ipc::Endpoint) -> Option<serde_json::Value> {
+            use std::io::Write as _;
+            let kordlet_net::ipc::Endpoint::Unix(path) = endpoint else {
+                unreachable!()
+            };
+            let mut stdin = self.child.stdin.take().unwrap();
+            writeln!(stdin, "{}", path.display()).unwrap();
+            drop(stdin);
+            let out = self.child.wait_with_output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (text != "refused").then(|| serde_json::from_str(&text).unwrap())
+        }
+    }
+
+    /// A turn request of `session`, as `BrokeredModel` sends it.
+    fn turn_request(session: &str) -> serde_json::Value {
+        serde_json::json!({"session": session, "body": {"model": "small", "max_tokens": 100,
+            "messages": [{"role": "user", "content": "change it"}]}})
+    }
+
     fn holding(dir: &Path, needle: &[u8]) -> bool {
         std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
             let p = e.path();
@@ -465,6 +723,10 @@ mod tests {
         })
     }
 
+    fn me() -> kordlet_proc::tree::ProcIdentity {
+        kordlet_proc::tree::current().unwrap()
+    }
+
     // Each leased session gets its own private directory with the one socket it reaches the broker through, and that
     // socket carries only its own session's turns. Ending a session removes its directory and drops its key, and
     // answers what it used. No file under the broker's root ever holds the key. A lease without a price, or for another
@@ -474,11 +736,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (server, model) = provider(dir.path());
         let root = dir.path().join("broker");
-        let mut host = BrokerHost::new(&root).unwrap();
-        let me = || kordlet_proc::tree::current().unwrap();
-        let a = host.open(lease("sess-a"), model, me()).unwrap();
+        let mut host = BrokerHost::new(&root, WorkerUser::current()).unwrap();
+        let a = host.open(lease("sess-a"), model, me(), me()).unwrap();
         let (_, model_b) = provider(&dir.path().join("b"));
-        let b = host.open(lease("sess-b"), model_b, me()).unwrap();
+        let b = host.open(lease("sess-b"), model_b, me(), me()).unwrap();
         assert_ne!(a, b);
         assert_eq!(host.active(), 2);
         assert_eq!(turn(&a, "sess-a").unwrap(), "finish");
@@ -492,11 +753,11 @@ mod tests {
         }
         assert!(!holding(&root, CANARY.as_bytes()));
         assert!(matches!(
-            host.open(lease("sess-a"), provider(&dir.path().join("c")).1, me()),
+            host.open(lease("sess-a"), provider(&dir.path().join("c")).1, me(), me()),
             Err(OpenError::AlreadyOpen)
         ));
         assert!(matches!(
-            host.open(lease("../escape"), provider(&dir.path().join("d")).1, me()),
+            host.open(lease("../escape"), provider(&dir.path().join("d")).1, me(), me()),
             Err(OpenError::BadSession)
         ));
         let unpriced = kordlet_exec::broker::KeyLease {
@@ -509,7 +770,7 @@ mod tests {
         };
         for (refused, id) in [(unpriced, "sess-c"), (elsewhere, "sess-d")] {
             assert!(matches!(
-                host.open(refused, provider(&dir.path().join(id)).1, me()),
+                host.open(refused, provider(&dir.path().join(id)).1, me(), me()),
                 Err(OpenError::Refused(_))
             ));
             assert!(!root.join(id).exists(), "{id} opened nothing");
@@ -525,46 +786,83 @@ mod tests {
         assert!(!root.join("sess-b").exists(), "dropping the host ends every session");
     }
 
-    // A process outside the session's process tree is refused before its request is read: nothing reaches the
-    // provider.
+    // The worker as another OS user needs a group shared with `fx`: without one the broker refuses to start, since
+    // its sockets could not be reached.
     #[cfg(unix)]
     #[test]
-    fn a_process_outside_the_sessions_tree_is_refused_before_its_request_is_read() {
+    fn a_worker_of_another_user_needs_a_shared_group() {
         let dir = tempfile::tempdir().unwrap();
-        let (server, model) = provider(dir.path());
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-        let root = kordlet_proc::tree::identity(child.id()).expect("the session's root process");
-        let mut host = BrokerHost::new(&dir.path().join("broker")).unwrap();
-        let endpoint = host.open(lease("sess-a"), model, root).unwrap();
-        let refused = turn(&endpoint, "sess-a").unwrap_err();
-        assert!(refused.contains("could not be reached"), "{refused}");
-        assert!(server.requests().is_empty(), "nothing was sent");
-        let _ = child.kill();
-        let _ = child.wait();
+        let other = WorkerUser {
+            uid: kordlet_proc::peer::current_uid().wrapping_add(1),
+            gid: None,
+        };
+        assert_eq!(
+            BrokerHost::new(&dir.path().join("broker"), other)
+                .err()
+                .map(|e| e.kind()),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
     }
 
-    /// A stand-in seal: `sealed` is `<session>/<provider>`, and it opens only for the slot `metered/p`.
+    // A session ends on its own once its root process has gone or its lease has expired: its socket and key go, and
+    // its usage is answered. A session whose root lives and whose lease holds stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_whose_root_died_or_whose_lease_expired_is_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("broker");
+        let mut host = BrokerHost::new(&root_dir, WorkerUser::current()).unwrap();
+        let mut gone = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let gone_root = kordlet_proc::tree::identity(gone.id()).unwrap();
+        let mut lives = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let lives_root = kordlet_proc::tree::identity(lives.id()).unwrap();
+        let expiring = kordlet_exec::broker::KeyLease {
+            expires_at_us: kordlet_proc::clock::wall_us().0 + 60_000_000,
+            ..lease("sess-c")
+        };
+        host.open(lease("sess-a"), provider(dir.path()).1, gone_root, me())
+            .unwrap();
+        host.open(lease("sess-b"), provider(&dir.path().join("b")).1, lives_root, me())
+            .unwrap();
+        host.open(expiring, provider(&dir.path().join("c")).1, lives_root, me())
+            .unwrap();
+        let _ = gone.kill();
+        let _ = gone.wait();
+        let reaped = host.reap(kordlet_proc::clock::wall_us().0);
+        assert_eq!(reaped.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["sess-a"]);
+        assert!(!root_dir.join("sess-a").exists());
+        let later = host.reap(kordlet_proc::clock::wall_us().0 + 120_000_000);
+        assert_eq!(later.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["sess-c"]);
+        assert_eq!(host.active(), 1, "sess-b's root lives and its lease holds");
+        let _ = lives.kill();
+        let _ = lives.wait();
+    }
+
+    /// A stand-in seal: `sealed` is `<session>/<provider>`; it opens any `metered/` slot into a lease of that slot,
+    /// expiring with its frame.
     struct TestSeal;
 
     impl Unseal for TestSeal {
         fn unseal(&self, frame: &kordlet_types::link::KeyLease) -> Result<kordlet_exec::broker::KeyLease, String> {
-            if frame.slot != "metered/p" {
+            if !frame.slot.starts_with("metered/") {
                 return Err("sealed for another slot".into());
             }
             let (session, provider) = frame.sealed.split_once('/').ok_or("not sealed")?;
             Ok(kordlet_exec::broker::KeyLease {
                 provider: provider.into(),
+                slot: frame.slot.clone(),
+                expires_at_us: frame.expires_at_us,
                 ..lease(session)
             })
         }
     }
 
-    /// A lease frame for `sealed`, expiring `in_s` seconds from now.
-    fn frame(sealed: &str, in_s: i64) -> serde_json::Value {
+    /// A lease frame for `sealed` of attempt `n`, expiring `in_s` seconds from now.
+    fn frame_of(sealed: &str, n: i64, in_s: i64) -> serde_json::Value {
         serde_json::to_value(kordlet_types::link::KeyLease {
             attempt: kordlet_types::link::AttemptRef {
                 step_id: "job-1".into(),
-                attempt: 1,
+                attempt: n,
             },
             slot: "metered/p".into(),
             sealed: sealed.into(),
@@ -573,123 +871,242 @@ mod tests {
         .unwrap()
     }
 
+    fn frame(sealed: &str, in_s: i64) -> serde_json::Value {
+        frame_of(sealed, 1, in_s)
+    }
+
     fn identity(id: kordlet_proc::tree::ProcIdentity) -> serde_json::Value {
         serde_json::json!({"pid": id.pid, "start": id.start})
     }
 
-    /// `fx`'s control service for the worker rooted at `worker`, sending to the forge at `url`, served on a private
-    /// socket under `dir`.
-    fn control(
-        dir: &Path,
-        url: String,
-        worker: kordlet_proc::tree::ProcIdentity,
-    ) -> (kordlet_net::ipc::Endpoint, kordlet_net::ipc::Stopper) {
-        control_with(dir, url, worker, Box::new(TestSeal))
+    struct Control {
+        endpoint: kordlet_net::ipc::Endpoint,
+        stopper: kordlet_net::ipc::Stopper,
+        control: std::sync::Arc<FxControl>,
     }
 
-    /// [`control`] opening frames with `unseal`.
-    fn control_with(
-        dir: &Path,
-        url: String,
-        worker: kordlet_proc::tree::ProcIdentity,
-        unseal: Box<dyn Unseal>,
-    ) -> (kordlet_net::ipc::Endpoint, kordlet_net::ipc::Stopper) {
-        let models: ProviderModels = Box::new(move |id: &str| (id == "p").then(|| http_model(&url)));
-        let control = FxControl::new(BrokerHost::new(&dir.join("broker")).unwrap(), unseal, models, worker);
+    impl Control {
+        fn call(&self, req: &serde_json::Value) -> serde_json::Value {
+            kordlet_net::ipc::call(&self.endpoint, req).unwrap()
+        }
+
+        fn open(&self, lease: serde_json::Value, root: serde_json::Value) -> serde_json::Value {
+            self.call(&serde_json::json!({"op": "open", "lease": lease, "session_root": root}))
+        }
+    }
+
+    impl Drop for Control {
+        fn drop(&mut self) {
+            self.stopper.stop();
+        }
+    }
+
+    /// `fx`'s control service for this test process as the worker, sending provider `p` (slot `metered/p`) and `p2`
+    /// (slot `metered/p2`) to the forge at `url`, opening frames with `unseal`, served on a private socket under `dir`.
+    fn control_with(dir: &Path, url: String, unseal: Box<dyn Unseal>) -> Control {
+        let models: ProviderModels = Box::new(move |id: &str| {
+            matches!(id, "p" | "p2").then(|| ProviderRoute {
+                model: http_model(&url),
+                slot: format!("metered/{id}"),
+            })
+        });
+        let host = BrokerHost::new(&dir.join("broker"), WorkerUser::current()).unwrap();
+        let control = std::sync::Arc::new(FxControl::new(host, unseal, models, me(), WorkerUser::current()));
         kordlet_proc::private_dir(&dir.join("control")).unwrap();
         let endpoint = kordlet_net::ipc::Endpoint::in_dir(&dir.join("control"), "fx");
         let listener = kordlet_net::ipc::bind(&endpoint).unwrap();
         let stopper = listener.stopper();
-        std::thread::spawn(move || serve_control(listener, control));
-        (endpoint, stopper)
+        let served = control.clone();
+        std::thread::spawn(move || serve_control(listener, served));
+        Control {
+            endpoint,
+            stopper,
+            control,
+        }
     }
 
-    // The worker opens a session from the controller's sealed lease frame for a process of its own tree, and the
-    // session's turns go through the socket `fx` answers; ending it answers its usage. An expired frame, a seal that
-    // does not open, a provider `fx` does not send to, a lease the broker refuses, and a session root outside the
-    // worker's tree or no longer alive open nothing, and no answer carries the key.
+    fn control(dir: &Path, url: String) -> Control {
+        control_with(dir, url, Box::new(TestSeal))
+    }
+
+    fn endpoint_of(opened: &serde_json::Value) -> kordlet_net::ipc::Endpoint {
+        kordlet_net::ipc::Endpoint::Unix(opened["endpoint"].as_str().unwrap().into())
+    }
+
+    // The worker opens a session from the controller's lease frame for a session process it spawned (a direct child),
+    // and that process's turns go through the socket `fx` answers, while the worker itself is refused on it; ending
+    // the session answers its usage. A frame that expired, does not open, names a provider `fx` does not send to or a
+    // key of another slot than its provider's, or a lease the broker refuses, and a session root that is the worker
+    // itself, not its child, or no longer the same process, open nothing; no answer carries the key.
+    #[cfg(unix)]
     #[test]
-    fn the_worker_opens_and_ends_a_session_from_a_sealed_lease_through_the_control_socket() {
+    fn the_worker_opens_a_session_for_a_process_it_spawned_and_ends_it() {
         let dir = tempfile::tempdir().unwrap();
         let (server, _) = provider(dir.path());
-        let me = kordlet_proc::tree::current().unwrap();
-        let (ctl, stopper) = control(dir.path(), server.url(), me);
-        let open = |lease: serde_json::Value, root: serde_json::Value| {
-            kordlet_net::ipc::call(
-                &ctl,
-                &serde_json::json!({"op": "open", "lease": lease, "session_root": root}),
-            )
-            .unwrap()
-        };
-        let opened = open(frame("sess-a/p", 60), identity(me));
+        let ctl = control(dir.path(), server.url());
+        let session = Client::spawn(&turn_request("sess-a"));
+        let opened = ctl.open(frame("sess-a/p", 60), identity(session.identity()));
         assert_eq!(opened["ok"], true, "{opened}");
-        let endpoint = kordlet_net::ipc::Endpoint::Unix(opened["endpoint"].as_str().unwrap().into());
-        assert_eq!(turn(&endpoint, "sess-a").unwrap(), "finish");
-        let mut slot = frame("sess-b/p", 60);
-        slot["slot"] = serde_json::json!("metered/other");
+        let endpoint = endpoint_of(&opened);
+        assert!(
+            turn(&endpoint, "sess-a").is_err(),
+            "the worker is not in the session's tree"
+        );
+        let answered = session.send(&endpoint).expect("the session process is served");
+        assert_eq!(answered["ok"], true, "{answered}");
         let stale = kordlet_proc::tree::ProcIdentity {
-            start: me.start + 1,
-            ..me
+            start: me().start + 1,
+            ..me()
         };
-        // The test's parent: alive, and outside the tree rooted at the test.
-        let parent = kordlet_proc::tree::process(me.pid).unwrap().ppid;
+        let parent = kordlet_proc::tree::process(me().pid).unwrap().ppid;
         let outside = kordlet_proc::tree::identity(parent).expect("the parent process");
+        let mut sh = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & wait"])
+            .spawn()
+            .unwrap();
+        let grandchild = (0..50)
+            .find_map(|_| {
+                let found = kordlet_proc::tree::processes()
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.ppid == sh.id());
+                if found.is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                found
+            })
+            .expect("the shell's child")
+            .identity();
+        let child = Client::spawn(&serde_json::json!({}));
+        let root = identity(child.identity());
         for (lease, root, why) in [
-            (frame("sess-b/p", -1), identity(me), "expired"),
-            (slot, identity(me), "does not open"),
-            (frame("sess-b/q", 60), identity(me), "does not send to"),
-            (frame("sess b/p", 60), identity(me), "session id"),
-            (frame("sess-b/p", 60), identity(outside), "not the worker's"),
-            (frame("sess-b/p", 60), identity(stale), "not the worker's"),
+            (frame("sess-b/p", -1), root.clone(), "expired"),
             (
-                frame("sess-b/p", 60),
+                {
+                    let mut f = frame("sess-b/p", 60);
+                    f["slot"] = serde_json::json!("custody/other");
+                    f
+                },
+                root.clone(),
+                "does not open",
+            ),
+            (frame("sess-b/q", 60), root.clone(), "does not send to"),
+            (frame("sess-b/p2", 60), root.clone(), "another slot"),
+            (frame_of("sess b/p", 2, 60), root.clone(), "session id"),
+            (frame_of("sess-b/p", 3, 60), identity(me()), "not a child"),
+            (frame_of("sess-b/p", 4, 60), identity(outside), "not a child"),
+            (frame_of("sess-b/p", 5, 60), identity(grandchild), "not a child"),
+            (frame_of("sess-b/p", 6, 60), identity(stale), "not a child"),
+            (
+                frame_of("sess-b/p", 7, 60),
                 serde_json::json!({"pid": "x"}),
                 "process identity",
             ),
         ] {
-            let refused = open(lease, root);
+            let refused = ctl.open(lease, root);
             assert_eq!(refused["ok"], false, "{why}: {refused}");
             assert!(refused["error"].as_str().unwrap().contains(why), "{why}: {refused}");
             assert!(!refused.to_string().contains(CANARY));
         }
         assert!(!dir.path().join("broker").join("sess-b").exists(), "nothing was opened");
-        let unknown = kordlet_net::ipc::call(&ctl, &serde_json::json!({"op": "lease"})).unwrap();
-        assert_eq!(unknown["ok"], false);
+        assert_eq!(ctl.call(&serde_json::json!({"op": "lease"}))["ok"], false);
         let end = serde_json::json!({"op": "end", "session": "sess-a"});
-        let ended = kordlet_net::ipc::call(&ctl, &end).unwrap();
+        let ended = ctl.call(&end);
         assert_eq!(ended["usage"]["requests"], 1, "{ended}");
         assert!(!dir.path().join("broker").join("sess-a").exists());
-        assert_eq!(kordlet_net::ipc::call(&ctl, &end).unwrap()["ok"], false, "ended once");
+        assert_eq!(ctl.call(&end)["ok"], false, "ended once");
         assert_eq!(server.requests().len(), 1);
-        stopper.stop();
+        let _ = sh.kill();
+        let _ = sh.wait();
+        drop(child.send(&ctl.endpoint));
     }
 
-    // Only the worker's process tree reaches the control socket: anyone else is turned away before its request is
-    // read, and nothing is opened.
+    // An agent the worker spawned (a descendant of the worker) is refused on the control socket before its request
+    // is read: it cannot end a session, nor open one.
     #[cfg(unix)]
     #[test]
-    fn a_process_outside_the_workers_tree_cannot_reach_the_control_socket() {
+    fn an_agent_of_the_worker_is_refused_on_the_control_socket() {
         let dir = tempfile::tempdir().unwrap();
         let (server, _) = provider(dir.path());
-        let mut worker = std::process::Command::new("sleep").arg("30").spawn().unwrap();
-        let root = kordlet_proc::tree::identity(worker.id()).unwrap();
-        let (ctl, stopper) = control(dir.path(), server.url(), root);
-        let me = kordlet_proc::tree::current().unwrap();
-        let req = serde_json::json!({"op": "open", "lease": frame("sess-a/p", 60), "session_root": identity(me)});
-        assert!(kordlet_net::ipc::call(&ctl, &req).is_err());
-        assert!(!dir.path().join("broker").join("sess-a").exists());
-        assert!(server.requests().is_empty());
-        let _ = worker.kill();
-        let _ = worker.wait();
-        stopper.stop();
+        let ctl = control(dir.path(), server.url());
+        let session = Client::spawn(&serde_json::json!({}));
+        let opened = ctl.open(frame("sess-a/p", 60), identity(session.identity()));
+        assert_eq!(opened["ok"], true, "{opened}");
+        let agent = Client::spawn(&serde_json::json!({"op": "end", "session": "sess-a"}));
+        assert_eq!(agent.send(&ctl.endpoint), None, "the agent was refused");
+        let agent = Client::spawn(&serde_json::json!({"op": "open", "lease": frame("sess-z/p", 60),
+            "session_root": identity(session.identity())}));
+        assert_eq!(agent.send(&ctl.endpoint), None);
+        assert!(
+            dir.path().join("broker").join("sess-a").exists(),
+            "the session is still open"
+        );
+        assert!(!dir.path().join("broker").join("sess-z").exists());
+        drop(session.send(&ctl.endpoint));
     }
 
-    /// The controller's frame of `lease` for attempt `n` of `job-1`, sealed to `to`, expiring at `expires_at_us`.
+    // A session is ended only by the worker process that opened it: another peer is refused, and so is a restarted
+    // worker while the opener lives. Once the opener has gone, the restarted worker ends it; and a session that ended
+    // on its own (its root gone) is answered from what the sweep kept.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_opener_ends_a_session_until_it_has_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, _) = provider(dir.path());
+        let ctl = control(dir.path(), server.url());
+        let uid = kordlet_proc::peer::current_uid();
+        let mut opener = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let opener_id = kordlet_proc::tree::identity(opener.id()).unwrap();
+        let mut root = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let root_id = kordlet_proc::tree::identity(root.id()).unwrap();
+        ctl.control
+            .host
+            .lock()
+            .unwrap()
+            .open(lease("sess-a"), http_model(&server.url()), root_id, opener_id)
+            .unwrap();
+        let end = serde_json::json!({"op": "end", "session": "sess-a"});
+        let stranger = kordlet_proc::PeerCred { uid, pid: root.id() };
+        let refused = ctl.control.handle(&stranger, &end);
+        assert!(
+            refused["error"].as_str().unwrap().contains("only the worker"),
+            "{refused}"
+        );
+        let refused = ctl.call(&end);
+        assert!(
+            refused["error"].as_str().unwrap().contains("another worker"),
+            "{refused}"
+        );
+        let _ = opener.kill();
+        let _ = opener.wait();
+        let ended = ctl.call(&end);
+        assert_eq!(ended["ok"], true, "the restarted worker ends it: {ended}");
+        ctl.control
+            .host
+            .lock()
+            .unwrap()
+            .open(lease("sess-b"), http_model(&server.url()), root_id, me())
+            .unwrap();
+        let _ = root.kill();
+        let _ = root.wait();
+        ctl.control.sweep(kordlet_proc::clock::wall_us().0);
+        assert!(!dir.path().join("broker").join("sess-b").exists(), "reaped");
+        let reaped = ctl.call(&serde_json::json!({"op": "end", "session": "sess-b"}));
+        assert_eq!(reaped["ok"], true, "{reaped}");
+        let restarted = kordlet_proc::tree::ProcIdentity {
+            start: me().start + 1,
+            ..me()
+        };
+        ctl.control.rebind_worker(restarted);
+        let old = ctl.call(&serde_json::json!({"op": "end", "session": "sess-b"}));
+        assert!(old["error"].as_str().unwrap().contains("only the worker"), "{old}");
+    }
+
+    /// The controller's frame of `lease` for attempt `n` of `job-1`, sealed to `to`.
     fn sealed(
         lease: &kordlet_exec::broker::KeyLease,
         to: &kordlet_secrets::seal::SealKey,
         n: i64,
-        expires_at_us: i64,
     ) -> kordlet_types::link::KeyLease {
         kordlet_exec::broker::seal_for_fx(
             lease,
@@ -698,8 +1115,6 @@ mod tests {
                 step_id: "job-1".into(),
                 attempt: n,
             },
-            &"metered/p".parse().unwrap(),
-            expires_at_us,
             &mut kordlet_secrets::sign::OsEntropy,
         )
         .unwrap()
@@ -714,13 +1129,17 @@ mod tests {
         let key = kordlet_secrets::seal::OpenKey::generate(&mut kordlet_secrets::sign::OsEntropy);
         let to = key.seal_key();
         let leases = SealedLeases::with_clock(key, Box::new(|| NOW));
-        let frame = sealed(&lease("sess-a"), &to, 1, NOW + 60_000_000);
+        let at = |expires_at_us: i64| kordlet_exec::broker::KeyLease {
+            expires_at_us,
+            ..lease("sess-a")
+        };
+        let frame = sealed(&at(NOW + 60_000_000), &to, 1);
         assert!(!frame.sealed.contains(CANARY) && !serde_json::to_string(&frame).unwrap().contains(CANARY));
         let mut tampered = frame.clone();
         // A character inside the tag, changed to another.
-        let at = tampered.sealed.len() - 3;
-        let flip = if &tampered.sealed[at..at + 1] == "A" { "B" } else { "A" };
-        tampered.sealed.replace_range(at..at + 1, flip);
+        let i = tampered.sealed.len() - 3;
+        let flip = if &tampered.sealed[i..i + 1] == "A" { "B" } else { "A" };
+        tampered.sealed.replace_range(i..i + 1, flip);
         assert_ne!(tampered.sealed, frame.sealed);
         let mut moved_attempt = frame.clone();
         moved_attempt.attempt.attempt = 2;
@@ -738,7 +1157,7 @@ mod tests {
             (moved_attempt, "another attempt"),
             (moved_slot, "another slot"),
             (extended, "a later expiry"),
-            (sealed(&lease("sess-x"), &to, 1, NOW), "expired"),
+            (sealed(&at(NOW), &to, 1), "expired"),
         ] {
             assert!(leases.unseal(&bad).is_err(), "{what}");
         }
@@ -747,10 +1166,12 @@ mod tests {
             (
                 opened.session_id.as_str(),
                 opened.provider.as_str(),
+                opened.slot.as_str(),
                 opened.spend_cap_usd
             ),
-            ("sess-a", "p", 1.0)
+            ("sess-a", "p", "metered/p", 1.0)
         );
+        assert_eq!(opened.expires_at_us, frame.expires_at_us);
         assert_eq!(opened.key.expose(), CANARY.as_bytes());
         assert_eq!(opened.price, lease("sess-a").price);
         let replay = leases.unseal(&frame).unwrap_err();
@@ -759,27 +1180,45 @@ mod tests {
     }
 
     // Through the control socket: the worker opens a session with the controller's sealed frame, ends it, and a
-    // replay of the same frame opens nothing again, so a key is never leased twice on one frame.
+    // replay of the same frame opens nothing again, so a key is never leased twice on one frame. `fx` keeps that
+    // memory itself, whatever seal opens the frame.
+    #[cfg(unix)]
     #[test]
-    fn a_replayed_lease_frame_opens_no_second_session() {
+    fn a_replayed_lease_frame_opens_no_second_session_even_after_end() {
         let dir = tempfile::tempdir().unwrap();
         let (server, _) = provider(dir.path());
-        let me = kordlet_proc::tree::current().unwrap();
         let key = kordlet_secrets::seal::OpenKey::generate(&mut kordlet_secrets::sign::OsEntropy);
         let to = key.seal_key();
-        let (ctl, stopper) = control_with(dir.path(), server.url(), me, Box::new(SealedLeases::new(key)));
-        let frame = sealed(&lease("sess-a"), &to, 1, kordlet_proc::clock::wall_us().0 + 60_000_000);
-        let open = serde_json::json!({"op": "open", "lease": frame, "session_root": identity(me)});
-        let opened = kordlet_net::ipc::call(&ctl, &open).unwrap();
+        let ctl = control_with(dir.path(), server.url(), Box::new(SealedLeases::new(key)));
+        let frame = serde_json::to_value(sealed(&lease("sess-a"), &to, 1)).unwrap();
+        let session = Client::spawn(&turn_request("sess-a"));
+        let opened = ctl.open(frame.clone(), identity(session.identity()));
         assert_eq!(opened["ok"], true, "{opened}");
-        let endpoint = kordlet_net::ipc::Endpoint::Unix(opened["endpoint"].as_str().unwrap().into());
-        assert_eq!(turn(&endpoint, "sess-a").unwrap(), "finish");
+        assert_eq!(session.send(&endpoint_of(&opened)).unwrap()["ok"], true);
         let end = serde_json::json!({"op": "end", "session": "sess-a"});
-        assert_eq!(kordlet_net::ipc::call(&ctl, &end).unwrap()["ok"], true);
-        let replayed = kordlet_net::ipc::call(&ctl, &open).unwrap();
+        assert_eq!(ctl.call(&end)["ok"], true);
+        let again = Client::spawn(&serde_json::json!({}));
+        let replayed = ctl.open(frame, identity(again.identity()));
         assert_eq!(replayed["ok"], false, "{replayed}");
+        assert!(
+            replayed["error"].as_str().unwrap().contains("used already"),
+            "{replayed}"
+        );
         assert!(!dir.path().join("broker").join("sess-a").exists());
         assert_eq!(server.requests().len(), 1);
-        stopper.stop();
+        // A seal that would open the same frame twice is held back by fx itself.
+        let ctl2 = control_with(&dir.path().join("two"), server.url(), Box::new(TestSeal));
+        let frame = frame_of("sess-c/p", 9, 60);
+        let first = Client::spawn(&serde_json::json!({}));
+        assert_eq!(ctl2.open(frame.clone(), identity(first.identity()))["ok"], true);
+        assert_eq!(
+            ctl2.call(&serde_json::json!({"op": "end", "session": "sess-c"}))["ok"],
+            true
+        );
+        let second = Client::spawn(&serde_json::json!({}));
+        assert_eq!(ctl2.open(frame, identity(second.identity()))["ok"], false);
+        for c in [again, first, second] {
+            drop(c.send(&ctl.endpoint));
+        }
     }
 }
