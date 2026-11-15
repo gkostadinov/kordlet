@@ -1,0 +1,182 @@
+name = "claude-stream-json-interrupt-is-a-control-request-then-guidance"
+area = "adapters"
+description = """
+In a Claude stream-json session an owner's interrupt is an `interrupt` control request to the same process, not a
+killed process: the turn ends with an error result, the interruption is in the transcript, and the guidance follows as
+the next user message, which says the previous turn was interrupted. The job's result is the guided turn's, its token
+usage counts both turns, and with Remote Control turned off in the enrollment none is requested."""
+guarantees = [7, 13]
+covers = ["tests/test_native_sessions.py::test_claude_interrupt_control_request_then_guidance"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "print('ok')\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { harnesses = { claude = { binary = "${workdir}/bin/claude", transport = "auto", remote_control = false } } }
+
+[provider_help.claude]
+lines = [
+  "  --input-format <format>     Input format: text or stream-json",
+  "  --replay-user-messages      Re-emit user messages from stdin",
+  "  --session-id <uuid>         Use a specific session id",
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Looks right\"}", "usage": {}, "structured_output": {"approved": true, "summary": "Looks right"}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_argv = ["--input-format"]
+when_stdin = ["interrupted your previous turn"]
+expect_stdin = ["Use the v2 API"]
+times = 1
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Bash"], "session_id": "${session_id}"}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_2", "role": "assistant", "content": [{"type": "text", "text": "Switching to the v2 API."}]}}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Applied: Use the v2 API", "usage": {"input_tokens": 10, "output_tokens": 2}}',
+]
+
+# The first turn starts a tool and waits; the interrupt's answer ends it with an error result.
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_argv = ["--input-format"]
+when_stdin = ["Implement the login fix"]
+times = 1
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Bash"], "session_id": "${session_id}"}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_1", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "npm test"}}]}}',
+]
+
+[[provider_script.on_request]]
+method = "interrupt"
+result = { still_queued = [] }
+notify = [
+  '{"type": "user", "session_id": "${session_id}", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "interrupted"}]}}',
+  '{"type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": "${session_id}", "result": "", "usage": {"input_tokens": 1, "output_tokens": 0}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Fix login", idempotency_key = "stream-interrupt", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Fix login", prompt = "Implement the login fix", harness = "claude" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { impl = "/jobs/[stage=implement]/0/id" }
+
+[[step]]
+wait = { get = "/api/v1/jobs/${impl}/transcript", timeout = "60s", until = [{ pointer = "/job/steerable", equals = true }, { pointer = "/entries/[id=toolu_1]", len = 1 }] }
+
+[[step]]
+path = "/api/v1/jobs/${impl}/steer"
+body = { text = "Use the v2 API", mode = "interrupt" }
+save = { steer = "/steer/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+id = "done"
+
+[[step]]
+path = "/api/v1/jobs/${impl}/transcript"
+method = "GET"
+id = "feed"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/summary"
+equals = "Applied: Use the v2 API"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/transport"
+equals = "stream-json"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/steering_turns"
+equals = 1
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/usage/input_tokens"
+equals = 11
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/remote_url"
+exists = false
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[kind=result]/*/status"
+equals = ["error", "ok"]
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=interrupted-0]"
+len = 1
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=remote-control]"
+len = 0
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=steer-${steer}]/0/mode"
+equals = "interrupt"
+
+# The process was never killed: the guidance is the next message of the same session.
+[[expect]]
+get = "fake:claude"
+pointer = "/*/turn"
+equals = [2, 1, 0]
+
+[[expect]]
+get = "fake:claude"
+pointer = "/*/violations"
+equals = [[], [], []]
+
+[[expect]]
+get = "fake:claude"
+pointer = "/1/argv"
+contains = "--input-format"
+
+[[expect]]
+get = "fake:claude"
+pointer = "/1/argv"
+not_contains = "--resume"

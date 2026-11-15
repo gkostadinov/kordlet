@@ -38,7 +38,7 @@ dropped = "A stream cap of 1,000 bytes exists only in the unit test (a job's cap
 
 [[test]]
 test = "tests/test_adapters.py::test_agent_streams_skip_one_oversized_message_instead_of_stopping"
-dropped = "BLOCKED D-3 (slice F-3, see FOLLOW_UPS.md): a provider line of more than 3 MiB must be written, and a script's `lines` are inline text. To check: one oversized line is skipped and the stream goes on."
+scenarios = ["codex-app-server-steers-the-running-turn-past-an-oversized-line"]
 
 [[test]]
 test = "tests/test_adapters.py::test_redaction_handles_bearer_jwt_and_key_assignments"
@@ -50,23 +50,23 @@ dropped = "Resolves binaries under the user's home directory; a scenario would r
 
 [[test]]
 test = "tests/test_adapter_job_env.py::test_worker_metadata_reaches_real_child_without_replacing_inherited_environment"
-dropped = "BLOCKED D-4 (slice F-4, see FOLLOW_UPS.md): the fake CLI cannot report the environment it was started with. To check: the metadata variables reach the child and the inherited environment is kept."
+scenarios = ["implementation-child-gets-job-metadata-only-where-evidence-is-enrolled"]
 
 [[test]]
 test = "tests/test_adapter_job_env.py::test_absent_metadata_preserves_normal_child_environment"
-dropped = "BLOCKED D-4 (slice F-4, see FOLLOW_UPS.md): the fake CLI cannot report the environment it was started with. To check: without metadata the child's environment is the worker's own."
+scenarios = ["implementation-child-gets-job-metadata-only-where-evidence-is-enrolled"]
 
 [[test]]
 test = "tests/test_adapter_job_env.py::test_illegal_keys_types_and_values_fail_before_child_execution"
-dropped = "BLOCKED D-4 (slice F-4, see FOLLOW_UPS.md): the fake CLI cannot report the environment it was started with, nor that it was never started. To check: illegal keys, types and values fail the step before any child runs (the fake's log then holds no invocation)."
+dropped = "HAND-OFF P2-10: v1's worker builds the job metadata itself, from four fixed names and the job's own ids and base commit, so no scenario can make it pass an illegal key, type or value. P2-10 tests that the worker's job environment refuses such metadata before any child starts (see FOLLOW_UPS.md, Job environment metadata)."
 
 [[test]]
 test = "tests/test_adapter_job_env.py::test_readonly_and_evidence_stages_reject_metadata_before_execution"
-dropped = "BLOCKED D-4 (slice F-4, see FOLLOW_UPS.md): the fake CLI cannot report the environment it was started with, nor that it was never started. To check: read-only and context-only stages refuse metadata before any child runs."
+dropped = "HAND-OFF P2-10: v1's worker adds the job metadata only to implementation steps, so no scenario can offer it to a read-only, context-only or command stage and watch the refusal; `implementation-child-gets-job-metadata-only-where-evidence-is-enrolled` shows that a review child gets none. P2-10 tests the refusal before any child starts (see FOLLOW_UPS.md, Job environment metadata)."
 
 [[test]]
 test = "tests/test_native_sessions.py::test_codex_app_server_queue_steer_is_native_turn_steer"
-scenarios = ["codex-app-server-session-maps-turns-tools-plan-and-usage"]
+scenarios = ["codex-app-server-session-maps-turns-tools-plan-and-usage", "codex-app-server-steers-the-running-turn-past-an-oversized-line"]
 
 [[test]]
 test = "tests/test_native_sessions.py::test_codex_helper_threads_never_end_the_session_or_supply_its_answer"
@@ -74,7 +74,7 @@ scenarios = ["codex-app-server-session-maps-turns-tools-plan-and-usage"]
 
 [[test]]
 test = "tests/test_native_sessions.py::test_codex_interrupt_uses_turn_interrupt_then_a_new_turn_on_the_same_thread"
-dropped = "BLOCKED D-2 (slice F-2, see FOLLOW_UPS.md): needs a stateful fake Codex app server (`turn/steer`, `turn/interrupt`, a refused `thread/start`, rate-limit reads); the fake replays one recorded turn at once. To check: an interrupt uses `turn/interrupt`, then a new turn on the same thread."
+scenarios = ["codex-app-server-interrupt-starts-a-new-turn-on-the-same-thread"]
 
 [[test]]
 test = "tests/test_native_sessions.py::test_codex_plan_uses_strict_output_schema_and_drops_nulls"
@@ -82,7 +82,7 @@ scenarios = ["codex-app-server-session-maps-turns-tools-plan-and-usage"]
 
 [[test]]
 test = "tests/test_native_sessions.py::test_codex_app_server_failure_before_first_turn_falls_back_to_exec"
-dropped = "BLOCKED D-2 (slice F-2, see FOLLOW_UPS.md): needs a stateful fake Codex app server that refuses `thread/start`. To check: a failure before the first turn falls back to `codex exec` and only then. A core scenario covers the fallback only in passing."
+scenarios = ["codex-app-server-refused-thread-falls-back-to-exec"]
 
 [[test]]
 test = "tests/test_native_sessions.py::test_codex_server_requests_are_declined_never_approved"
@@ -90,19 +90,19 @@ scenarios = ["codex-app-server-session-maps-turns-tools-plan-and-usage"]
 
 [[test]]
 test = "tests/test_native_sessions.py::test_claude_stream_json_live_steer_remote_control_and_session_id"
-dropped = "BLOCKED D-2 (slice F-2, see FOLLOW_UPS.md): the fake Claude CLI offers only the one-process-per-turn mode, so v1 never selects stream-json input; it needs a fake whose help lists the stream-json input flags and which answers control requests. To check: live steering, Remote Control and the session id in that mode."
+scenarios = ["claude-stream-json-steers-live-with-remote-control-and-a-known-session"]
 
 [[test]]
 test = "tests/test_native_sessions.py::test_claude_interrupt_control_request_then_guidance"
-dropped = "BLOCKED D-2 (slice F-2, see FOLLOW_UPS.md): needs the stream-json fake of D-2. To check: an interrupt is a control request followed by the guidance message."
+scenarios = ["claude-stream-json-interrupt-is-a-control-request-then-guidance"]
 
 [[test]]
 test = "tests/test_native_sessions.py::test_claude_message_written_as_turn_ends_starts_the_next_turn"
-dropped = "BLOCKED D-2 (slice F-2, see FOLLOW_UPS.md): needs the stream-json fake of D-2. To check: a message written as a turn ends starts the next turn."
+scenarios = ["claude-stream-json-message-written-as-a-turn-ends-starts-the-next-turn"]
 
 [[test]]
 test = "tests/test_native_sessions.py::test_claude_stream_that_dies_before_init_falls_back_to_print_mode"
-dropped = "BLOCKED D-2 (slice F-2, see FOLLOW_UPS.md): needs the stream-json fake of D-2 that exits before its init event. To check: the worker falls back to print mode."
+scenarios = ["claude-stream-json-that-dies-before-init-falls-back-to-print-mode"]
 
 [[test]]
 test = "tests/test_native_sessions.py::test_transport_selection_keeps_exec_for_isolated_stages_and_explicit_choices"
@@ -158,15 +158,15 @@ scenarios = ["account-observations-are-validated-merged-and-never-refreshed-by-a
 
 [[test]]
 test = "tests/test_usage.py::test_codex_prefers_multi_bucket_snapshot_and_pseudonymizes_account"
-dropped = "BLOCKED D-2 (slice F-2, see FOLLOW_UPS.md): the normalisation of a Codex reader's reply is worker-side and needs the stateful reader of D-2; the controller's pseudonym check is in `account-observations-are-validated-merged-and-never-refreshed-by-a-failed-read`."
+scenarios = ["codex-account-reader-normalises-every-bucket-and-pseudonymises-the-account"]
 
 [[test]]
 test = "tests/test_usage.py::test_missing_null_or_invalid_windows_are_unavailable_never_zero"
-dropped = "BLOCKED D-2 (slice F-2, see FOLLOW_UPS.md): the normalisation of a Codex reader's reply is worker-side and needs the stateful reader of D-2; the controller's refusal of an implausible window is in `account-observations-are-validated-merged-and-never-refreshed-by-a-failed-read`."
+scenarios = ["codex-account-reader-without-a-valid-window-is-unavailable-never-zero"]
 
 [[test]]
 test = "tests/test_usage.py::test_account_reader_failures_never_publish_raw_error"
-dropped = "BLOCKED D-2 (slice F-2, see FOLLOW_UPS.md): the worker's quota poll runs in the background and reads a stateful reader of D-2. To check: a failing reader publishes no raw error."
+scenarios = ["codex-account-reader-failure-publishes-no-raw-error"]
 
 [[test]]
 test = "tests/test_usage.py::test_claude_standardized_command_is_validated_and_whitelisted"
@@ -178,7 +178,7 @@ dropped = "The worker's quota poll runs in the background; nothing on the contro
 
 [[test]]
 test = "tests/test_usage.py::test_local_codex_rpc_handshake_uses_only_read_operation"
-dropped = "BLOCKED D-2 (slice F-2, see FOLLOW_UPS.md): needs the stateful fake Codex app server of D-2 as the rate-limit reader. To check: the handshake sends only `initialize` and the read request."
+scenarios = ["codex-account-reader-normalises-every-bucket-and-pseudonymises-the-account"]
 
 [[test]]
 test = "tests/test_usage.py::test_configured_command_is_bounded_and_no_shell_is_used"

@@ -92,6 +92,16 @@ fake reader behind a trap listener, with planted canary text in the archive. The
    an echo of 240 or more exact characters of the archive is withheld from the summary, the metadata and the events.
 7. A normal (checkout) stage lease that carries a private-history reference is refused as not context-only.
 
+**Job environment metadata, P2-10.** `implementation-child-gets-job-metadata-only-where-evidence-is-enrolled` (F-4)
+shows what a running worker gives an agent CLI: the four `KORDLET_*` variables for an implementation step of a project
+with evidence collection, added to the worker's own environment, and none for another project or a review step. v1's
+worker builds that metadata itself, so two tests of `tests/test_adapter_job_env.py` have no black-box surface:
+`test_illegal_keys_types_and_values_fail_before_child_execution` (a missing or non-object table, a key outside the
+four, a non-text, empty or over-long value, or one with a control character) and
+`test_readonly_and_evidence_stages_reject_metadata_before_execution` (metadata offered to a plan, review, answer,
+context-only, test, deploy or merge stage). P2-10 ports both as Rust tests of the worker's job environment: each case
+fails the step as `process_start_failed` and no child process is ever started.
+
 **Golden cases.** `golden/session_links.json` (P2-02, `session_links.rs`), `golden/private_history_reference.json`
 (P1-20, `private_history.rs`: the reference digest, project path normalisation and grant matching) and
 `golden/quote_guard.json` (P2-10, `execute/evidence_answer.rs`). A case is `{name, args | kwargs, expect}` under a

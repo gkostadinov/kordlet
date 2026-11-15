@@ -1,0 +1,157 @@
+name = "codex-app-server-steers-the-running-turn-past-an-oversized-line"
+area = "adapters"
+description = """
+A Codex implementation runs as a native app-server session. Its running turn writes one message of more than 3 MiB (a
+helper's search that matched a minified file); the worker skips that one line, counts it, and keeps reading the
+session instead of ending it. An owner's queued steer then goes into the same running turn as `turn/steer`: no second
+turn is started, the steered answer is the result, the steer is acknowledged on turn 1 and the token usage is the
+thread's cumulative total."""
+guarantees = [7, 13]
+covers = [
+  "tests/test_adapters.py::test_agent_streams_skip_one_oversized_message_instead_of_stopping",
+  "tests/test_native_sessions.py::test_codex_app_server_queue_steer_is_native_turn_steer",
+]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nprint('checking fixture')\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex", "claude"]
+projects = ["demo"]
+extra = { harnesses = { codex = { binary = "${workdir}/bin/codex", transport = "auto" }, claude = { binary = "${workdir}/bin/claude", transport = "exec" } } }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Looks right\"}", "usage": {}, "structured_output": {"approved": true, "summary": "Looks right"}}',
+]
+
+# The turn writes its oversized line and waits: only the steer's notifications finish it.
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_argv = ["app-server"]
+when_stdin = ["Write alpha and the docs"]
+expect_argv = ["app-server"]
+write_files = { "alpha.txt" = "alpha" }
+times = 1
+pad_bytes = 3145733
+lines = [
+  '{"method": "turn/started", "params": {"threadId": "${session_id}", "turn": {"id": "turn-1", "status": "inProgress"}}}',
+  "{\"method\": \"item/started\", \"params\": {\"threadId\": \"${session_id}\", \"turnId\": \"turn-1\", \"item\": {\"type\": \"commandExecution\", \"id\": \"exec-1\", \"command\": \"/bin/zsh -lc 'npm test'\", \"status\": \"inProgress\", \"aggregatedOutput\": null, \"exitCode\": null}}}",
+  '{"method":"item/completed","params":{"threadId":"${session_id}","turnId":"turn-1","item":{"type":"agentMessage","id":"msg-big","text":"minified match"}}}',
+]
+
+[[provider_script.on_request]]
+method = "turn/steer"
+result = { turnId = "turn-1" }
+notify = [
+  "{\"method\": \"item/completed\", \"params\": {\"threadId\": \"${session_id}\", \"turnId\": \"turn-1\", \"item\": {\"type\": \"commandExecution\", \"id\": \"exec-1\", \"command\": \"/bin/zsh -lc 'npm test'\", \"status\": \"completed\", \"aggregatedOutput\": \"3 passing\\n\", \"exitCode\": 0}}}",
+  '{"method": "item/completed", "params": {"threadId": "${session_id}", "turnId": "turn-1", "item": {"type": "agentMessage", "id": "msg-2", "text": "Steered: README updated too", "phase": "final_answer"}}}',
+  '{"method": "thread/tokenUsage/updated", "params": {"threadId": "${session_id}", "turnId": "turn-1", "tokenUsage": {"total": {"inputTokens": 150, "cachedInputTokens": 0, "outputTokens": 7, "reasoningOutputTokens": 0, "totalTokens": 157}, "last": {}}}}',
+  '{"method": "turn/completed", "params": {"threadId": "${session_id}", "turn": {"id": "turn-1", "status": "completed"}}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Write alpha", idempotency_key = "steer-oversized", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Write alpha", prompt = "Write alpha and the docs", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { impl = "/jobs/[stage=implement]/0/id" }
+
+[[step]]
+wait = { get = "/api/v1/jobs/${impl}/transcript", timeout = "60s", until = [{ pointer = "/job/steerable", equals = true }, { pointer = "/entries/[id=exec-1]", len = 1 }] }
+
+[[step]]
+path = "/api/v1/jobs/${impl}/steer"
+body = { text = "Also update the README", mode = "queue" }
+save = { steer = "/steer/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+id = "done"
+
+[[step]]
+path = "/api/v1/jobs/${impl}/transcript"
+method = "GET"
+id = "feed"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/summary"
+equals = "Steered: README updated too"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/skipped_stream_lines"
+equals = 1
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/transport"
+equals = "app-server"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/steering_turns"
+equals = 1
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/usage"
+equals = { input_tokens = 150, cached_input_tokens = 0, output_tokens = 7, reasoning_output_tokens = 0, total_tokens = 157 }
+
+[[expect]]
+step = "feed"
+pointer = "/entries/*/id"
+not_contains = "msg-big"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=steer-${steer}]/0/kind"
+equals = "user"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=steer-${steer}]/0/turn"
+equals = 1
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=exec-1]/*/status"
+contains = "ok"
+
+# One turn was started: the steer went into it.
+[[expect]]
+get = "fake:codex"
+pointer = ""
+len = 1

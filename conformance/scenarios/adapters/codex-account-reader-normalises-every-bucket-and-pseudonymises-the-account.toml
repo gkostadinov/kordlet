@@ -1,0 +1,80 @@
+name = "codex-account-reader-normalises-every-bucket-and-pseudonymises-the-account"
+area = "adapters"
+description = """
+A worker with Codex enrolled reads the account's quota through the Codex app server: it sends `initialize` and then
+only the rate-limit read, and never starts a thread or a turn. When the reply has per-limit buckets they are preferred
+over the single legacy snapshot, every valid window of every bucket is kept (a window without a reset time keeps none),
+and the controller publishes the reading with the account named only by a pseudonym, never by the provider's account
+id."""
+guarantees = [6, 12]
+covers = [
+  "tests/test_usage.py::test_codex_prefers_multi_bucket_snapshot_and_pseudonymizes_account",
+  "tests/test_usage.py::test_local_codex_rpc_handshake_uses_only_read_operation",
+]
+forbidden_strings = ["PRIVATE_ACCOUNT_IDENTITY_0001"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Local fixture only"
+allowed_harnesses = ["codex"]
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+# Only the quota reader starts the app server with `--listen`; it is never offered for a job.
+[[provider_script]]
+cli = "codex"
+stage = "usage"
+when_argv = ["--listen"]
+times = 1
+
+[[provider_script.on_request]]
+method = "account/rateLimits/read"
+result = { accountId = "PRIVATE_ACCOUNT_IDENTITY_0001", rateLimits = { primary = { usedPercent = 99 } }, rateLimitsByLimitId = { codex = { primary = { usedPercent = 25, resetsAt = 1800000000, windowDurationMins = 300 }, secondary = { usedPercent = 75 } }, other = { primary = { usedPercent = 0 } } } }
+
+[[step]]
+wait = { get = "/api/v1/usage", timeout = "60s", until = [{ pointer = "/accounts/[provider=codex]/0/availability", equals = "available" }] }
+
+[[expect]]
+get = "/api/v1/usage"
+pointer = "/accounts/[provider=codex]/0/limits/*/used_percent"
+equals = [25, 75, 0]
+
+[[expect]]
+get = "/api/v1/usage"
+pointer = "/accounts/[provider=codex]/0/limits/*/name"
+equals = ["codex:primary", "codex:secondary", "other:primary"]
+
+[[expect]]
+get = "/api/v1/usage"
+pointer = "/accounts/[provider=codex]/0/limits/0/window_minutes"
+equals = 300
+
+[[expect]]
+get = "/api/v1/usage"
+pointer = "/accounts/[provider=codex]/0/limits/1/reset_at"
+exists = false
+
+[[expect]]
+get = "/api/v1/usage"
+pointer = "/accounts/[provider=codex]/0/source"
+equals = "supported_reader"
+
+[[expect]]
+get = "/api/v1/usage"
+pointer = "/accounts/[provider=codex]/0/account_ref"
+starts_with = "acct-"
+
+# The reader never started a turn: the fake logs a run only for `turn/start`.
+[[expect]]
+get = "fake:codex"
+pointer = ""
+len = 0

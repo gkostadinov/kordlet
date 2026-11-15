@@ -214,11 +214,9 @@ fn every_golden_file_is_named_by_inventory_entries_and_back() {
 fn promised_follow_ups_name_something_that_exists() {
     let doc = follow_ups();
     let mut problems = Vec::new();
-    let mut blocked = 0;
     let mut handed_off = 0;
     for (area, test, reason) in reasons() {
         if reason.starts_with("BLOCKED ") {
-            blocked += 1;
             match word_after(&reason, "BLOCKED D-") {
                 Some(n) if !n.is_empty() && doc.contains(&format!("**D-{n},")) => {}
                 _ => problems.push(format!(
@@ -250,7 +248,8 @@ fn promised_follow_ups_name_something_that_exists() {
             problems.push(format!("{area}: `{test}` claims a conversion elsewhere"));
         }
     }
-    assert!(blocked >= 20, "only {blocked} blocked entries");
+    // The blocked entries shrink to none as the follow-up slices land; the hand-offs stay, so their count alone shows
+    // that the inventories were read.
     assert!(handed_off >= 30, "only {handed_off} handed-off entries");
     assert!(problems.is_empty(), "follow-ups:\n{}", problems.join("\n"));
 }

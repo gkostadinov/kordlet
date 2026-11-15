@@ -1,0 +1,182 @@
+name = "claude-stream-json-steers-live-with-remote-control-and-a-known-session"
+area = "adapters"
+description = """
+When the Claude CLI offers stream-json input and the enrollment lets the worker choose, an implementation is one
+`claude -p --input-format stream-json` process for the whole job, with a session id the worker chose up front and the
+job's name. The prompt arrives as a stream-json message, Remote Control is requested once the session starts and its
+link is published, and an owner's queued steer goes into the running turn as live guidance: one turn, one result, the
+steer acknowledged on turn 1, and the job's session is the one the worker named."""
+guarantees = [7, 13]
+covers = ["tests/test_native_sessions.py::test_claude_stream_json_live_steer_remote_control_and_session_id"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "print('ok')\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { harnesses = { claude = { binary = "${workdir}/bin/claude", transport = "auto" } } }
+
+[provider_help.claude]
+lines = [
+  "  -n, --name <name>           Set a display name",
+  "  --input-format <format>     Input format: text or stream-json",
+  "  --replay-user-messages      Re-emit user messages from stdin",
+  "  --session-id <uuid>         Use a specific session id",
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Looks right\"}", "usage": {}, "structured_output": {"approved": true, "summary": "Looks right"}}',
+]
+
+# The live guidance, written while the first turn runs, finishes that same turn.
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_argv = ["--input-format"]
+when_stdin = ["Add a changelog line"]
+expect_stdin = ["while you are working"]
+times = 1
+lines = [
+  '{"type": "user", "session_id": "${session_id}", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]}}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Applied: Add a changelog line", "usage": {"input_tokens": 10, "output_tokens": 2}}',
+]
+
+# The first turn starts a tool and waits for more input.
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_argv = ["--input-format"]
+when_stdin = ["Implement the login fix"]
+expect_argv = ["-p", "--input-format", "stream-json", "--output-format", "--replay-user-messages", "--session-id", "-n", "Kordlet Fix login · implement"]
+times = 1
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Bash"], "session_id": "${session_id}"}',
+  '{"type": "assistant", "session_id": "${session_id}", "message": {"id": "msg_1", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "npm test"}}]}}',
+]
+
+[[provider_script.on_request]]
+method = "remote_control"
+result = { session_url = "https://remote.example.com/code/session_01FAKE", bridge_session_id = "cse_01FAKE", bridge_epoch = 1 }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Fix login", idempotency_key = "stream-live", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Fix login", prompt = "Implement the login fix", harness = "claude" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { impl = "/jobs/[stage=implement]/0/id" }
+
+[[step]]
+wait = { get = "/api/v1/jobs/${impl}/transcript", timeout = "60s", until = [{ pointer = "/job/steerable", equals = true }, { pointer = "/entries/[id=remote-control]", len = 1 }] }
+
+[[step]]
+path = "/api/v1/jobs/${impl}/steer"
+body = { text = "Add a changelog line", mode = "queue" }
+save = { steer = "/steer/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { session = "/jobs/[stage=implement]/0/result/session_id" }
+id = "done"
+
+[[step]]
+path = "/api/v1/jobs/${impl}/transcript"
+method = "GET"
+id = "feed"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/summary"
+equals = "Applied: Add a changelog line"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/transport"
+equals = "stream-json"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/steering_turns"
+equals = 1
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/remote_url"
+equals = "https://remote.example.com/code/session_01FAKE"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=remote-control]/0/status"
+equals = "ok"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=remote-control]/0/url"
+equals = "https://remote.example.com/code/session_01FAKE"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=steer-${steer}]/*/kind"
+equals = ["user"]
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=steer-${steer}]/0/turn"
+equals = 1
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[kind=result]"
+len = 1
+
+# Both messages went to the one process, whose session id the worker chose and the job reports.
+[[expect]]
+get = "fake:claude"
+pointer = "/*/turn"
+equals = [2, 1, 0]
+
+[[expect]]
+get = "fake:claude"
+pointer = "/0/argv"
+contains = "${session}"
+
+[[expect]]
+get = "fake:claude"
+pointer = "/1/argv"
+contains = "${session}"
+
+[[expect]]
+get = "fake:claude"
+pointer = "/*/violations"
+equals = [[], [], []]

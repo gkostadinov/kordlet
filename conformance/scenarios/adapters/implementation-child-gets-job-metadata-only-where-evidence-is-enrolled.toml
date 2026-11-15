@@ -1,0 +1,163 @@
+name = "implementation-child-gets-job-metadata-only-where-evidence-is-enrolled"
+area = "adapters"
+description = """
+For an implementation step of a project whose worker enrollment collects evidence files, the agent CLI starts with the
+job's operational metadata in its environment: the private evidence directory, the run's base commit, the job id and
+the run id. The metadata is added to the worker's own environment, which the child keeps, and an environment table in
+the harness enrollment is never passed on. A project without evidence collection, and a review step of the project
+with it, start their CLI with the worker's environment and no metadata at all."""
+guarantees = [12]
+covers = [
+  "tests/test_adapter_job_env.py::test_worker_metadata_reaches_real_child_without_replacing_inherited_environment",
+  "tests/test_adapter_job_env.py::test_absent_metadata_preserves_normal_child_environment",
+]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[fixture.projects.plain]
+name = "plain"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.repos]]
+name = "plain"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo", "plain"]
+extra = { harnesses = { claude = { binary = "${workdir}/bin/claude", transport = "exec", env = { KORDLET_TEST_UNENROLLED = "must-not-arrive" } } }, projects = { demo = { root = "${repo.demo}", test_commands = [["@python", "check.py"]], evidence_globs = ["*.png"] }, plain = { root = "${repo.plain}", test_commands = [["@python", "check.py"]] } } }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+report_env = ["KORDLET_EVIDENCE_DIR", "KORDLET_BASE_COMMIT", "KORDLET_JOB_ID", "KORDLET_RUN_ID", "PYTHONUNBUFFERED", "KORDLET_TEST_UNENROLLED"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Looks right\"}", "usage": {}, "structured_output": {"approved": true, "summary": "Looks right"}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["Write the demo alpha file"]
+write_files = { "alpha.txt" = "alpha" }
+times = 1
+report_env = ["KORDLET_EVIDENCE_DIR", "KORDLET_BASE_COMMIT", "KORDLET_JOB_ID", "KORDLET_RUN_ID", "PYTHONUNBUFFERED", "KORDLET_TEST_UNENROLLED"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Wrote demo alpha", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["Write the plain alpha file"]
+write_files = { "alpha.txt" = "alpha" }
+times = 1
+report_env = ["KORDLET_EVIDENCE_DIR", "KORDLET_BASE_COMMIT", "KORDLET_JOB_ID", "KORDLET_RUN_ID", "PYTHONUNBUFFERED", "KORDLET_TEST_UNENROLLED"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "Wrote plain alpha", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Write alpha", idempotency_key = "env-demo", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Demo alpha", prompt = "Write the demo alpha file", harness = "claude" }] } }
+save = { demo_run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${demo_run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "plain", idea = "Write alpha", idempotency_key = "env-plain", base_commit = "${head.plain}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Plain alpha", prompt = "Write the plain alpha file", harness = "claude" }] } }
+save = { plain_run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${plain_run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${demo_run}"
+method = "GET"
+save = { demo_impl = "/jobs/[stage=implement]/0/id" }
+id = "demo"
+
+[[step]]
+path = "/api/v1/runs/${plain_run}"
+method = "GET"
+id = "plain"
+
+[[expect]]
+step = "demo"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "plain"
+pointer = "/status"
+equals = "completed"
+
+# The evidence project's implementation child: the four metadata variables, the worker's own environment kept, and
+# nothing from the enrollment's environment table.
+[[expect]]
+get = "fake:claude"
+pointer = "/[turn=1]/0/env/KORDLET_JOB_ID"
+equals = "${demo_impl}"
+
+[[expect]]
+get = "fake:claude"
+pointer = "/[turn=1]/0/env/KORDLET_RUN_ID"
+equals = "${demo_run}"
+
+[[expect]]
+get = "fake:claude"
+pointer = "/[turn=1]/0/env/KORDLET_BASE_COMMIT"
+equals = "${head.demo}"
+
+[[expect]]
+get = "fake:claude"
+pointer = "/[turn=1]/0/env/KORDLET_EVIDENCE_DIR"
+exists = true
+
+[[expect]]
+get = "fake:claude"
+pointer = "/[turn=1]/0/env/PYTHONUNBUFFERED"
+equals = "1"
+
+[[expect]]
+get = "fake:claude"
+pointer = "/[turn=1]/0/env/KORDLET_TEST_UNENROLLED"
+exists = false
+
+# The project without evidence collection: the worker's environment only.
+[[expect]]
+get = "fake:claude"
+pointer = "/[turn=2]/0/env"
+equals = { PYTHONUNBUFFERED = "1" }
+
+# A review step never gets the metadata, in either project.
+[[expect]]
+get = "fake:claude"
+pointer = "/[turn=0]/*/env"
+equals = [{ PYTHONUNBUFFERED = "1" }, { PYTHONUNBUFFERED = "1" }]

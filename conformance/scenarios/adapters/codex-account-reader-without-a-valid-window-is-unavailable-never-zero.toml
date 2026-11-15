@@ -1,0 +1,53 @@
+name = "codex-account-reader-without-a-valid-window-is-unavailable-never-zero"
+area = "adapters"
+description = """
+A Codex quota reply whose windows have no usable percentage (one missing, one a boolean, one a string)
+is published as unavailable, with the reason that no rate limits were returned and an empty list of limits: a window the
+reader could not read is never shown as zero percent used."""
+guarantees = [6, 12]
+covers = ["tests/test_usage.py::test_missing_null_or_invalid_windows_are_unavailable_never_zero"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Local fixture only"
+allowed_harnesses = ["codex"]
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex"]
+projects = ["demo"]
+
+# Only the quota reader starts the app server with `--listen`; it is never offered for a job.
+[[provider_script]]
+cli = "codex"
+stage = "usage"
+when_argv = ["--listen"]
+times = 1
+
+[[provider_script.on_request]]
+method = "account/rateLimits/read"
+result = { rateLimitsByLimitId = { codex = { primary = { resetsAt = 1800000000, windowDurationMins = 300 }, secondary = { usedPercent = true, windowDurationMins = 10080 } }, other = { primary = { usedPercent = "25" } } } }
+
+[[step]]
+wait = { get = "/api/v1/usage", timeout = "60s", until = [{ pointer = "/accounts/[provider=codex]/0/observed_at", exists = true }] }
+
+[[expect]]
+get = "/api/v1/usage"
+pointer = "/accounts/[provider=codex]/0/availability"
+equals = "unavailable"
+
+[[expect]]
+get = "/api/v1/usage"
+pointer = "/accounts/[provider=codex]/0/reason"
+equals = "rate_limits_not_returned"
+
+[[expect]]
+get = "/api/v1/usage"
+pointer = "/accounts/[provider=codex]/0/limits"
+len = 0

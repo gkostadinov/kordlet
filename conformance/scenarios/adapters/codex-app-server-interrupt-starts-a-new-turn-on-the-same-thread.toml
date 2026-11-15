@@ -1,0 +1,174 @@
+name = "codex-app-server-interrupt-starts-a-new-turn-on-the-same-thread"
+area = "adapters"
+description = """
+An owner's interrupt of a native Codex app-server session is `turn/interrupt`, never a cancellation and never a new
+process: once the server reports the turn as interrupted, the worker starts a new turn on the same session process with
+a prompt that says the previous turn was interrupted and carries the owner's message. The command the interrupted turn
+left running is shown as cut short, the interruption is in the transcript, the steer is acknowledged on turn 1, and the
+token usage is the thread's cumulative total, counted once."""
+guarantees = [7, 13]
+covers = ["tests/test_native_sessions.py::test_codex_interrupt_uses_turn_interrupt_then_a_new_turn_on_the_same_thread"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nprint('checking fixture')\nsys.exit(0 if pathlib.Path('beta.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex", "claude"]
+projects = ["demo"]
+extra = { harnesses = { codex = { binary = "${workdir}/bin/codex", transport = "auto" }, claude = { binary = "${workdir}/bin/claude", transport = "exec" } } }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Looks right\"}", "usage": {}, "structured_output": {"approved": true, "summary": "Looks right"}}',
+]
+
+# The new turn after the interrupt: it names the interruption and carries the owner's message.
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_argv = ["app-server"]
+when_stdin = ["interrupted your previous turn"]
+expect_stdin = ["Stop and do the beta file"]
+forbid_stdin = ["Implement the alpha file"]
+write_files = { "beta.txt" = "beta" }
+times = 1
+lines = [
+  '{"method": "turn/started", "params": {"threadId": "${session_id}", "turn": {"id": "turn-2", "status": "inProgress"}}}',
+  '{"method": "item/completed", "params": {"threadId": "${session_id}", "turnId": "turn-2", "item": {"type": "agentMessage", "id": "msg-2", "text": "Wrote the beta file instead", "phase": "final_answer"}}}',
+  '{"method": "thread/tokenUsage/updated", "params": {"threadId": "${session_id}", "turnId": "turn-2", "tokenUsage": {"total": {"inputTokens": 200, "cachedInputTokens": 20, "outputTokens": 10, "reasoningOutputTokens": 0, "totalTokens": 210}, "last": {}}}}',
+  '{"method": "turn/completed", "params": {"threadId": "${session_id}", "turn": {"id": "turn-2", "status": "completed", "items": []}}}',
+]
+
+# The first turn starts a command and waits; only the interrupt's notification ends it.
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_argv = ["app-server"]
+when_stdin = ["Implement the alpha file"]
+expect_argv = ["app-server"]
+times = 1
+lines = [
+  '{"method": "turn/started", "params": {"threadId": "${session_id}", "turn": {"id": "turn-1", "status": "inProgress"}}}',
+  "{\"method\": \"item/started\", \"params\": {\"threadId\": \"${session_id}\", \"turnId\": \"turn-1\", \"item\": {\"type\": \"commandExecution\", \"id\": \"exec-1\", \"command\": \"/bin/zsh -lc 'npm test'\", \"status\": \"inProgress\", \"aggregatedOutput\": null, \"exitCode\": null}}}",
+  '{"method": "thread/tokenUsage/updated", "params": {"threadId": "${session_id}", "turnId": "turn-1", "tokenUsage": {"total": {"inputTokens": 100, "cachedInputTokens": 10, "outputTokens": 5, "reasoningOutputTokens": 0, "totalTokens": 105}, "last": {}}}}',
+]
+
+[[provider_script.on_request]]
+method = "turn/interrupt"
+result = {}
+notify = ['{"method": "turn/completed", "params": {"threadId": "${session_id}", "turn": {"id": "turn-1", "status": "interrupted"}}}']
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Write alpha", idempotency_key = "interrupt", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Write alpha", prompt = "Implement the alpha file", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { impl = "/jobs/[stage=implement]/0/id" }
+
+[[step]]
+wait = { get = "/api/v1/jobs/${impl}/transcript", timeout = "60s", until = [{ pointer = "/job/steerable", equals = true }, { pointer = "/entries/[id=exec-1]", len = 1 }] }
+
+[[step]]
+path = "/api/v1/jobs/${impl}/steer"
+body = { text = "Stop and do the beta file", mode = "interrupt" }
+save = { steer = "/steer/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+id = "done"
+
+[[step]]
+path = "/api/v1/jobs/${impl}/transcript"
+method = "GET"
+id = "feed"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/status"
+equals = "succeeded"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/summary"
+equals = "Wrote the beta file instead"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/transport"
+equals = "app-server"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/steering_turns"
+equals = 1
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/usage"
+equals = { input_tokens = 200, cached_input_tokens = 20, output_tokens = 10, reasoning_output_tokens = 0, total_tokens = 210 }
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=exec-1]/-1/status"
+equals = "error"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=interrupted-0]"
+len = 1
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=steer-${steer}]/*/turn"
+equals = [1]
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=steer-${steer}]/0/mode"
+equals = "interrupt"
+
+# Both turns ran in app-server sessions, the interrupted one first; nothing fell back to `codex exec` or resumed.
+[[expect]]
+get = "fake:codex"
+pointer = "/*/turn"
+equals = [1, 0]
+
+[[expect]]
+get = "fake:codex"
+pointer = "/*/argv"
+equals = [["app-server"], ["app-server"]]
+
+[[expect]]
+get = "fake:codex"
+pointer = "/*/violations"
+equals = [[], []]

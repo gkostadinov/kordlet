@@ -1,0 +1,134 @@
+name = "codex-app-server-refused-thread-falls-back-to-exec"
+area = "adapters"
+description = """
+When the Codex app server refuses `thread/start`, nothing has run yet, so the worker gives the same prompt to the
+per-turn `codex exec` transport instead of failing the step. The result is the exec turn's, it names the fallback and
+its reason and no native transport, the session is the exec thread, the transcript says the app server was
+unavailable, and no app-server turn was ever started."""
+guarantees = [7]
+covers = ["tests/test_native_sessions.py::test_codex_app_server_failure_before_first_turn_falls_back_to_exec"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["codex", "claude"]
+planner_harness = "codex"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nprint('checking fixture')\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex", "claude"]
+projects = ["demo"]
+extra = { harnesses = { codex = { binary = "${workdir}/bin/codex", transport = "auto" }, claude = { binary = "${workdir}/bin/claude", transport = "exec" } } }
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Looks right\"}", "usage": {}, "structured_output": {"approved": true, "summary": "Looks right"}}',
+]
+
+# Listed first: the scenario's working directory, which is in the exec arguments, names the app server too.
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_argv = ["exec"]
+when_stdin = ["Implement the alpha file"]
+expect_argv = ["exec", "--json"]
+write_files = { "alpha.txt" = "alpha" }
+times = 1
+lines = [
+  '{"type": "thread.started", "thread_id": "exec-thread-1"}',
+  '{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "exec fallback answer"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 3, "output_tokens": 1}}',
+]
+
+# The app server offers itself but refuses the thread; its turn is never started.
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_argv = ["app-server"]
+when_stdin = ["Implement the alpha file"]
+lines = [
+  '{"method": "turn/completed", "params": {"threadId": "${session_id}", "turn": {"id": "turn-1", "status": "completed", "items": []}}}',
+]
+
+[[provider_script.on_request]]
+method = "thread/start"
+error = { code = -32603, message = "no thread for you" }
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Write alpha", idempotency_key = "fallback", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Write alpha", prompt = "Implement the alpha file", harness = "codex" }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { impl = "/jobs/[stage=implement]/0/id" }
+id = "done"
+
+[[step]]
+path = "/api/v1/jobs/${impl}/transcript"
+method = "GET"
+id = "feed"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/summary"
+equals = "exec fallback answer"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/transport_fallback"
+equals = "thread_start_failed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/transport"
+exists = false
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/session_id"
+equals = "exec-thread-1"
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=transport-fallback]/0/status"
+equals = "error"
+
+# The only turn that ran is the exec one: the app server never started a turn.
+[[expect]]
+get = "fake:codex"
+pointer = "/*/turn"
+equals = [0]
+
+[[expect]]
+get = "fake:codex"
+pointer = "/0/argv"
+contains = "exec"
+
+[[expect]]
+get = "fake:codex"
+pointer = "/0/violations"
+equals = []

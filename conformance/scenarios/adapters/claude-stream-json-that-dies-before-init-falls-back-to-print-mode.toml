@@ -1,0 +1,135 @@
+name = "claude-stream-json-that-dies-before-init-falls-back-to-print-mode"
+area = "adapters"
+description = """
+A Claude stream-json session process that exits before its init event has run nothing, so the worker gives the same
+prompt to the one-process-per-turn print mode instead of failing the step. The result is the print-mode turn's and
+names the fallback and its reason, the transcript says stream-json was unavailable, and the second process was started
+without the stream-json input flags."""
+guarantees = [7]
+covers = ["tests/test_native_sessions.py::test_claude_stream_that_dies_before_init_falls_back_to_print_mode"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+test_commands = [["@python", "check.py"]]
+max_attempts = 1
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n", "check.py" = "import pathlib, sys\nprint('checking fixture')\nsys.exit(0 if pathlib.Path('alpha.txt').exists() else 1)\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+extra = { harnesses = { claude = { binary = "${workdir}/bin/claude", transport = "auto" } } }
+
+[provider_help.claude]
+lines = [
+  "  --input-format <format>     Input format: text or stream-json",
+  "  --replay-user-messages      Re-emit user messages from stdin",
+  "  --session-id <uuid>         Use a specific session id",
+]
+
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 0
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"Looks right\"}", "usage": {}, "structured_output": {"approved": true, "summary": "Looks right"}}',
+]
+
+# The session process exits before it writes anything.
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_argv = ["--input-format"]
+when_stdin = ["Implement the alpha file"]
+times = 1
+exit_code = 3
+lines = []
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["Implement the alpha file"]
+expect_argv = ["-p", "--output-format", "stream-json"]
+forbid_argv = ["--input-format", "--replay-user-messages", "--session-id"]
+write_files = { "alpha.txt" = "alpha" }
+times = 1
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "print mode answer", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Write alpha", idempotency_key = "stream-dies", base_commit = "${head.demo}", external_plan = { summary = "Change", tasks = [{ depends_on = [], id = "a", title = "Write alpha", prompt = "Implement the alpha file", harness = "claude" }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+save = { impl = "/jobs/[stage=implement]/0/id" }
+id = "done"
+
+[[step]]
+path = "/api/v1/jobs/${impl}/transcript"
+method = "GET"
+id = "feed"
+
+[[expect]]
+step = "done"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/summary"
+equals = "print mode answer"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/transport_fallback"
+equals = "session_exited_before_start"
+
+[[expect]]
+step = "done"
+pointer = "/jobs/[stage=implement]/0/result/data/transport"
+exists = false
+
+[[expect]]
+step = "feed"
+pointer = "/entries/[id=transport-fallback]/0/status"
+equals = "error"
+
+# The stream-json process, then the print-mode one, then the review.
+[[expect]]
+get = "fake:claude"
+pointer = "/*/turn"
+equals = [1, 2, 0]
+
+[[expect]]
+get = "fake:claude"
+pointer = "/0/argv"
+contains = "--input-format"
+
+[[expect]]
+get = "fake:claude"
+pointer = "/1/argv"
+not_contains = "--input-format"
+
+[[expect]]
+get = "fake:claude"
+pointer = "/*/violations"
+equals = [[], [], []]

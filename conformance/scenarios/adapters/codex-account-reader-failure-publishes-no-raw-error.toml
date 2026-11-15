@@ -1,0 +1,59 @@
+name = "codex-account-reader-failure-publishes-no-raw-error"
+area = "adapters"
+description = """
+When the Codex quota reader answers its read with an error, the worker publishes the account as unavailable with a
+fixed reason and never the reader's own error text. A Claude enrollment without a configured reader is reported as
+unavailable beside it, so one failing reader costs no other provider its entry."""
+guarantees = [6, 12]
+covers = ["tests/test_usage.py::test_account_reader_failures_never_publish_raw_error"]
+forbidden_strings = ["PRIVATE_READER_TOKEN_0001"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Local fixture only"
+allowed_harnesses = ["codex", "claude"]
+
+[[fixture.repos]]
+name = "demo"
+files = { "README.md" = "fixture\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex", "claude"]
+projects = ["demo"]
+
+# Only the quota reader starts the app server with `--listen`; it is never offered for a job.
+[[provider_script]]
+cli = "codex"
+stage = "usage"
+when_argv = ["--listen"]
+times = 1
+
+[[provider_script.on_request]]
+method = "account/rateLimits/read"
+error = { code = -32000, message = "reader failed with PRIVATE_READER_TOKEN_0001" }
+
+[[step]]
+wait = { get = "/api/v1/usage", timeout = "60s", until = [{ pointer = "/accounts/[provider=codex]/0/observed_at", exists = true }, { pointer = "/accounts/[provider=claude]/0/observed_at", exists = true }] }
+
+[[expect]]
+get = "/api/v1/usage"
+pointer = "/accounts/[provider=codex]/0/availability"
+equals = "unavailable"
+
+[[expect]]
+get = "/api/v1/usage"
+pointer = "/accounts/[provider=codex]/0/reason"
+equals = "account_reader_unavailable"
+
+[[expect]]
+get = "/api/v1/usage"
+pointer = "/accounts/[provider=claude]/0/availability"
+equals = "unavailable"
+
+[[expect]]
+get = "/api/v1/usage"
+pointer = "/accounts/[provider=claude]/0/reason"
+equals = "no_supported_account_reader_configured"
