@@ -264,3 +264,23 @@ reason = "the 72 h budget counts the time attempts ran, not wall-clock time sinc
 scenario = "a-trusted-stage-policy-pins-the-tests-to-the-enrolled-machine"
 flag = "parallel_gates"
 reason = "the review starts beside the test, so the implementing worker is offered the review while the enrolled machine still gets the test"
+
+[[flag-difference]]
+scenario = "zero-retention-removes-agent-worktrees-at-job-end-and-keeps-their-branch"
+flag = "warm_worktrees"
+reason = "the check reads v1's layout: the agent's worktree is a card worktree of the project's mirror under <worktrees>/.warm, recorded in warm-worktrees.json, not <worktrees>/<project>/<run>/<job>-attempt-N in job-worktrees.json; it is still removed at job end with zero retention and its branch is fetched into the enrolled repository"
+
+[[flag-difference]]
+scenario = "finished-agent-worktrees-are-kept-for-retention-but-command-stage-checkouts-are-not"
+flag = "warm_worktrees"
+reason = "the check reads v1's layout and job-worktrees.json: finished agent worktrees are card worktrees under <worktrees>/.warm kept for the retention window, and a command stage runs in a gate checkout removed when it finishes"
+
+[[flag-difference]]
+scenario = "a-checkout-with-uncommitted-work-is-kept-even-with-zero-retention"
+flag = "warm_worktrees"
+reason = "the check reads v1's layout and job-worktrees.json: the dirty card worktree stays under <worktrees>/.warm, retained in warm-worktrees.json and listed as `warm`, and the next attempt gets a worktree of its own"
+
+[[flag-difference]]
+scenario = "unresolved-conflict-markers-fail-the-step-and-the-retry-gets-its-own-checkout"
+flag = "warm_worktrees"
+reason = "the check looks for <job>-attempt-1 and <job>-attempt-2 under <worktrees>/<project>/<run>: the conflicted first attempt keeps the card's worktree untouched (retained) and the retry gets <worktrees>/.warm/<project>/cards/<job>-attempt-2"
