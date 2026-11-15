@@ -282,6 +282,51 @@ fn model_turns(
     Some(kordlet_api::state::ModelTurns::new(relay, custody.turn_timeout).when(ready))
 }
 
+/// The longest pause before the custody process is started again after it ended.
+const FX_RESTART_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Starts the custody process (`kordlet fx --config <fx_config>`) as this controller's child, and starts it again
+/// whenever it ends, waiting longer after each quick end (at most [`FX_RESTART_MAX`]). The custody process serves its
+/// parent only and ends when its parent has gone, so it never outlives this controller. Its live sessions end with it;
+/// their lease frames stay spent.
+fn supervise_fx(fx_config: std::path::PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("kordlet-fx-supervisor".into())
+        .spawn(move || {
+            let mut pause = std::time::Duration::from_secs(1);
+            loop {
+                let started = std::time::Instant::now();
+                let exe = match std::env::current_exe() {
+                    Ok(exe) => exe,
+                    Err(e) => {
+                        tracing::warn!(target: "kordlet::custody", error = %e, "the custody process cannot be started");
+                        return;
+                    }
+                };
+                match std::process::Command::new(exe)
+                    .arg("fx")
+                    .arg("--config")
+                    .arg(&fx_config)
+                    .stdin(std::process::Stdio::null())
+                    .status()
+                {
+                    Ok(status) => tracing::warn!(target: "kordlet::custody", %status, "the custody process ended"),
+                    Err(e) => {
+                        tracing::warn!(target: "kordlet::custody", error = %e, "the custody process cannot be started")
+                    }
+                }
+                if started.elapsed() > FX_RESTART_MAX {
+                    pause = std::time::Duration::from_secs(1);
+                }
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(FX_RESTART_MAX);
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(target: "kordlet::custody", error = %e, "the custody process cannot be supervised");
+    }
+}
+
 /// The memory store beside the journal (`memory.db`). A store that does not open leaves the controller running
 /// without memory, and says so.
 fn open_memory(data_dir: &Path) -> Option<kordlet_api::state::MemoryStore> {
@@ -411,6 +456,9 @@ async fn run_controller(boot: Boot) -> Result<(), Failure> {
         }),
     };
     let app = server::app(state, vec![kordlet_compat_v1::routes()]);
+    if let Some(fx_config) = config.custody.fx_config.clone() {
+        supervise_fx(fx_config);
+    }
     println!("Kordlet controller listening on {bound}");
     // Under the launcher, a new version commits once it opened its journal and listens.
     let _ = crate::launcher::slots::commit();

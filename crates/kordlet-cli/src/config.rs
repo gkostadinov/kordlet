@@ -294,6 +294,29 @@ struct RawCustody {
     fx_socket: Option<PathBuf>,
     /// The longest one relayed model turn may take, the provider's time included, in seconds (10 to 3,600).
     turn_timeout_s: u64,
+    /// The custody process's configuration. Optional: with it the controller starts `kordlet fx --config <file>` as
+    /// its child, and starts it again when it ends.
+    fx_config: Option<PathBuf>,
+    /// The custody process's public key (64 hex characters, printed by `kordlet fx` at start): the controller seals
+    /// replay leases to it. Optional: without it no replay session is opened.
+    fx_seal_key: Option<String>,
+    /// The custody store the controller reads metered provider keys from (a directory of private files). Required with
+    /// `fx_seal_key`.
+    store_dir: Option<PathBuf>,
+    /// Each metered provider a replay may use, by id: the custody slot its key is in and its models' price.
+    providers: BTreeMap<String, RawCustodyProvider>,
+}
+
+/// `[custody.providers.<id>]`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawCustodyProvider {
+    /// The custody slot that holds the provider's key, such as `metered/openrouter`.
+    slot: String,
+    /// Dollars per million input tokens.
+    usd_per_mtok_in: f64,
+    /// Dollars per million output tokens.
+    usd_per_mtok_out: f64,
 }
 
 impl Default for RawCustody {
@@ -301,6 +324,10 @@ impl Default for RawCustody {
         RawCustody {
             fx_socket: None,
             turn_timeout_s: 300,
+            fx_config: None,
+            fx_seal_key: None,
+            store_dir: None,
+            providers: BTreeMap::new(),
         }
     }
 }
@@ -517,10 +544,14 @@ pub struct LimitSettings {
 }
 
 /// The custody process the controller relays brokered model turns to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Custody {
     pub fx_socket: Option<PathBuf>,
     pub turn_timeout: std::time::Duration,
+    /// The custody process the controller starts as its child.
+    pub fx_config: Option<PathBuf>,
+    /// What the controller opens replay sessions in the custody process with.
+    pub sessions: Option<kordlet_controller::fx_sessions::CustodyConfig>,
 }
 
 /// What kind of file a secret reference names.
@@ -983,12 +1014,60 @@ impl Kordlet {
         if !(10..=3_600).contains(&raw.custody.turn_timeout_s) {
             return Err(bad("custody.turn_timeout_s", "must be between 10 and 3600"));
         }
+        let c = &raw.custody;
+        let fx_socket = match &c.fx_socket {
+            Some(p) => Some(path("custody.fx_socket", p)?),
+            None => None,
+        };
+        let fx_config = match &c.fx_config {
+            Some(p) => Some(path("custody.fx_config", p)?),
+            None => None,
+        };
+        let mut providers = BTreeMap::new();
+        for (id, p) in &c.providers {
+            let key = format!("custody.providers.{id}");
+            p.slot
+                .parse::<kordlet_secrets::Slot>()
+                .map_err(|_| bad(format!("{key}.slot"), "is not a slot name"))?;
+            let price = kordlet_exec::broker::Price {
+                usd_per_mtok_in: p.usd_per_mtok_in,
+                usd_per_mtok_out: p.usd_per_mtok_out,
+            };
+            if ![price.usd_per_mtok_in, price.usd_per_mtok_out]
+                .iter()
+                .all(|r| r.is_finite() && *r > 0.0)
+            {
+                return Err(bad(key, "a price is a positive number of dollars per million tokens"));
+            }
+            providers.insert(
+                id.clone(),
+                kordlet_controller::fx_sessions::ProviderTerms {
+                    slot: p.slot.clone(),
+                    price,
+                },
+            );
+        }
+        let sessions = match (&c.fx_seal_key, &c.store_dir, &fx_socket) {
+            (None, _, _) => None,
+            (Some(hex), Some(store), Some(socket)) => Some(kordlet_controller::fx_sessions::CustodyConfig {
+                fx_socket: socket.clone(),
+                fx_seal_key: kordlet_secrets::seal::SealKey::from_hex(hex)
+                    .ok_or_else(|| bad("custody.fx_seal_key", "is not 64 hex characters"))?,
+                store_dir: path("custody.store_dir", store)?,
+                providers,
+            }),
+            (Some(_), _, _) => {
+                return Err(bad(
+                    "custody.fx_seal_key",
+                    "needs custody.fx_socket and custody.store_dir",
+                ));
+            }
+        };
         let custody = Custody {
-            fx_socket: match &raw.custody.fx_socket {
-                Some(p) => Some(path("custody.fx_socket", p)?),
-                None => None,
-            },
-            turn_timeout: std::time::Duration::from_secs(raw.custody.turn_timeout_s),
+            fx_socket,
+            turn_timeout: std::time::Duration::from_secs(c.turn_timeout_s),
+            fx_config,
+            sessions,
         };
 
         // The keys the deciders read, in v1's shape.
@@ -1105,6 +1184,7 @@ impl Kordlet {
         config.limits.disk_floor_bytes = self.limits.disk_floor_mib * 1024 * 1024;
         config.limits.ingress_queue = self.limits.ingress_queue;
         config.limits.tail_check = self.limits.tail_check;
+        config.custody = self.custody.sessions.clone();
         config.limits.idem_ttl_us =
             Some(i64::try_from(self.limits.idem_ttl_days * 86_400 * 1_000_000).unwrap_or(i64::MAX));
         config
@@ -1393,6 +1473,29 @@ mod tests {
         assert_eq!(c.custody.turn_timeout, std::time::Duration::from_secs(120));
         for bad in ["turn_timeout_s = 5\n", "turn_timeout_s = 7200\n", "key_file = \"k\"\n"] {
             assert!(parse(&format!("{}[custody]\n{bad}", minimal())).is_err(), "{bad}");
+        }
+        assert_eq!(c.custody.sessions, None, "no replay sessions without fx's key");
+        let key = kordlet_secrets::seal::OpenKey::from_bytes([5; 32]).seal_key().to_hex();
+        let full = format!(
+            "{}[custody]\nfx_socket = \"run/fx.sock\"\nfx_config = \"fx.toml\"\nfx_seal_key = \"{key}\"\n\
+             store_dir = \"custody\"\n[custody.providers.p]\nslot = \"metered/p\"\nusd_per_mtok_in = 0.5\n\
+             usd_per_mtok_out = 2.0\n",
+            minimal()
+        );
+        let c = parse(&full).expect("parses");
+        assert_eq!(c.custody.fx_config, Some(base().join("fx.toml")));
+        let sessions = c.custody.sessions.clone().unwrap();
+        assert_eq!(sessions.fx_socket, base().join("run/fx.sock"));
+        assert_eq!(sessions.store_dir, base().join("custody"));
+        assert_eq!(sessions.providers["p"].slot, "metered/p");
+        assert_eq!(c.controller_config().custody, Some(sessions));
+        for bad in [
+            full.replace(&key, "nothex"),
+            full.replace("usd_per_mtok_in = 0.5", "usd_per_mtok_in = 0.0"),
+            full.replace("slot = \"metered/p\"", "slot = \"../p\""),
+            full.replace("store_dir = \"custody\"\n", ""),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad}");
         }
     }
 

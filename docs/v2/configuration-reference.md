@@ -53,7 +53,11 @@ See [configuration](configuration.md) for how the pieces fit together.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
+| `fx_config` | string (optional) |  | The custody process's configuration. Optional: with it the controller starts `kordlet fx --config <file>` as its child, and starts it again when it ends. |
+| `fx_seal_key` | string (optional) |  | The custody process's public key (64 hex characters, printed by `kordlet fx` at start): the controller seals replay leases to it. Optional: without it no replay session is opened. |
 | `fx_socket` | string (optional) |  | The custody process's control socket. Optional: without it no brokered turn is relayed. |
+| `providers` | tables by name |  | Each metered provider a replay may use, by id: the custody slot its key is in and its models' price. |
+| `store_dir` | string (optional) |  | The custody store the controller reads metered provider keys from (a directory of private files). Required with `fx_seal_key`. |
 | `turn_timeout_s` | integer | `300` | The longest one relayed model turn may take, the provider's time included, in seconds (10 to 3,600). |
 
 ## `limits`
@@ -98,6 +102,16 @@ See [configuration](configuration.md) for how the pieces fit together.
 |---|---|---|---|
 | `projects` | list of string (optional) |  | The projects it may serve. |
 | `token_file` | string (optional) |  | The worker's static bearer token. |
+
+## `custody.providers.<name>`
+
+`[custody.providers.<id>]`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `slot` | string | required | The custody slot that holds the provider's key, such as `metered/openrouter`. |
+| `usd_per_mtok_in` | number | required | Dollars per million input tokens. |
+| `usd_per_mtok_out` | number | required | Dollars per million output tokens. |
 
 ## `server.worker_listener`
 
