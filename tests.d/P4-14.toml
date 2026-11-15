@@ -1,6 +1,8 @@
 # Rust tests added by work package P4-14, per crate. See docs/v2/README.md.
+# The lowest count over macOS, Linux and Windows: the stream-json note test of the Claude driver is POSIX-only.
 package = "P4-14"
 
 [added]
-kordlet-worker = 8
+kordlet-worker = 11
 kordlet-domain = 1
+kordlet-exec = 3

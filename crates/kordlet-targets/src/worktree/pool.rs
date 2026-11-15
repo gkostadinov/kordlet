@@ -17,12 +17,19 @@
 //! `<worktrees>/.warm/<project>/`. An agent stage takes its card's worktree (the card is the run) under the card's
 //! worktree lock; a card worktree another attempt holds, or one holding uncommitted work (kept, retained and listed,
 //! never cleaned), sends the attempt to a worktree of its own. A trusted stage gets a gate checkout of its own. The
-//! attempt's branch is made in the mirror, as v1 makes it in the enrolled repository. A base the mirror cannot get
-//! falls back to v1's checkout. Every warm worktree is recorded (`warm-worktrees.json`); retention, the disk
-//! governor (`min_free_disk_gb` its floor) and the pool's refill run with the worker's checkout retention
-//! (`Workspace::gc`), which touches nothing while no warm worktree was ever made.
+//! attempt's branch is made in the mirror, as v1 makes it in the enrolled repository. A base the mirror cannot get,
+//! and any mirror error (its init, its `origin`, a fetch, a worktree), falls back to v1's checkout for that attempt;
+//! a mirror Git can no longer read is moved aside then, and made afresh on its next use. A card worktree that is not
+//! the mirror's (its mirror was moved aside) is kept, never cleaned, and the attempt gets a worktree of its own.
+//!
+//! The worktree lock of a card's worktree names the attempt's own process tree once its session starts
+//! (`Checkout::tree_recorder`); the card's next attempt stops what is left of that tree before it reuses the worktree
+//! ([`warm_lock`]). Every warm worktree is recorded (`warm-worktrees.json`); retention, the disk governor
+//! (`min_free_disk_gb` its floor) and the pool's refill run with the worker's checkout retention (`Workspace::gc`),
+//! which touches nothing while no warm worktree was ever made.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use kordlet_types::failure::FailureCode;
 
@@ -36,6 +43,33 @@ use super::wtlock::{Guard, Holder, WorktreeLock};
 /// The directory under the worker's worktree root that holds every project's warm trees.
 pub const WARM_DIR: &str = ".warm";
 
+/// How long a previous attempt's leftover processes get between the polite signal and the kill.
+const LEFTOVER_GRACE: Duration = Duration::from_secs(5);
+
+/// The lock of a warm worktree for `holder`. A previous attempt's process tree that outlived its lock (its session's
+/// leader, or a member of its process group, still running: [`super::wtlock::Busy::leftover`]) is stopped first, so
+/// nothing of attempt N still writes while attempt N+1 reuses the worktree. A lock another live holder keeps, or a
+/// leftover that cannot be confirmed stopped, gives none. Only a record that names an attempt's tree is ever stopped,
+/// never a worker.
+pub(crate) fn warm_lock(dir: &Path, holder: &Holder) -> Option<Guard> {
+    match WorktreeLock::acquire(dir, holder.clone()) {
+        Ok(guard) => Some(guard),
+        Err(busy) if busy.leftover && busy.holder.as_ref().is_some_and(|h| h.tree) => {
+            let (step, attempt) = busy
+                .holder
+                .as_ref()
+                .map_or((String::new(), 0), |h| (h.step.clone(), h.attempt));
+            tracing::warn!(target: "kordlet::worktree", %step, attempt, "a previous attempt's processes still run in the warm worktree; they are stopped before it is reused");
+            if busy.kill_holder_tree(LEFTOVER_GRACE) {
+                WorktreeLock::acquire(dir, holder.clone()).ok()
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    }
+}
+
 /// A project's worktrees on one node.
 #[derive(Debug, Clone)]
 pub struct Pool {
@@ -47,6 +81,7 @@ pub struct Pool {
 impl Pool {
     /// The pool under `root` (the project's directory) with `size` prepared worktrees.
     pub fn new(mirror: BareMirror, root: &Path, size: usize) -> Pool {
+        mirror.git().harden(root, false);
         Pool {
             mirror,
             root: root.to_path_buf(),
@@ -96,7 +131,9 @@ impl Pool {
     fn checkout(&self, dir: &Path, rev: &str) -> Result<(), FailureCode> {
         let git = self.mirror.git();
         git.git(dir, &["checkout", "-q", "--force", "--detach", rev])?;
-        git.git(dir, &["clean", "-q", "-fdx"])?;
+        // Untracked files go, nested repositories among them (`-ff`); ignored build output stays: it is what keeps the
+        // card's next attempt warm.
+        git.git(dir, &["clean", "-q", "-ffd"])?;
         Ok(())
     }
 
@@ -199,8 +236,9 @@ impl Workspace {
         Ok(dir)
     }
 
-    /// The warm worktree of one attempt at `base`, or `None` when the mirror cannot get the base (the caller makes
-    /// v1's checkout). See the module's wiring.
+    /// The warm worktree of one attempt at `base`, or `None` when the mirror cannot get the base or any mirror
+    /// command fails (the caller makes v1's checkout). A mirror Git can no longer read is moved aside then, so its next
+    /// use makes it afresh. See the module's wiring.
     pub(crate) fn warm_worktree(
         &self,
         job: &JobSpec,
@@ -209,6 +247,36 @@ impl Workspace {
         attempt: &str,
     ) -> Result<Option<WarmCheckout>, FailureCode> {
         let project = identifier(&job.project, "project")?;
+        match self.try_warm_worktree(job, root, base, attempt, &project) {
+            Ok(warm) => Ok(warm),
+            Err(failure) => {
+                let code = failure.full_code();
+                tracing::warn!(target: "kordlet::worktree", %project, %code, "the warm worktree could not be made; this attempt uses v1's checkout");
+                let path = self.cfg.state.join("projects").join(&project).join("mirror.git");
+                if !BareMirror::healthy(&self.git, &path) {
+                    match BareMirror::quarantine(&path) {
+                        Ok(_) => {
+                            tracing::warn!(target: "kordlet::worktree", %project, "the project's mirror is corrupt; it was moved aside and is made again on its next use")
+                        }
+                        Err(e) => {
+                            tracing::warn!(target: "kordlet::worktree", %project, error = %e, "a corrupt mirror could not be moved aside")
+                        }
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn try_warm_worktree(
+        &self,
+        job: &JobSpec,
+        root: &Path,
+        base: &str,
+        attempt: &str,
+        project: &str,
+    ) -> Result<Option<WarmCheckout>, FailureCode> {
+        let project = project.to_string();
         let card = identifier(&job.run_id, "run id")?;
         let mirror = self.warm_mirror(&project, root)?;
         if !self.mirror_has(&mirror, base)? {
@@ -225,16 +293,19 @@ impl Workspace {
         let warm_root = self.warm_root(&project)?;
         let pool = Pool::new(mirror.clone(), &warm_root, self.cfg.warm_pool_size);
         let holder = Holder::current(&job.id, job.attempt, job.fence);
-        let lock = |dir: &Path| WorktreeLock::acquire(dir, holder.clone()).ok();
+        let lock = |dir: &Path| warm_lock(dir, &holder);
         let (path, guard) = if is_agent_stage(Some(&job.stage)) {
             let card_dir = pool.card_dir(&card);
             match lock(&card_dir) {
-                Some(guard) if !card_dir.exists() || !self.holds_work(&card_dir, None).unwrap_or(true) => {
+                Some(guard)
+                    if !card_dir.exists()
+                        || (mirror.owns(&card_dir) && !self.holds_work(&card_dir, None).unwrap_or(true)) =>
+                {
                     (pool.allocate(&card, base)?, Some(guard))
                 }
                 held => {
-                    // In use by another attempt, or holding work that must not be cleaned: kept as it is, and the
-                    // attempt gets a worktree of its own.
+                    // In use by another attempt, holding work that must not be cleaned, or a worktree of a mirror that
+                    // was moved aside: kept as it is, and the attempt gets a worktree of its own.
                     if held.is_some() {
                         self.registry
                             .record(WARM_WORKTREES, &card_dir, |e| e.retained = Some(true))
@@ -448,9 +519,12 @@ impl Workspace {
             return Some(false);
         }
         let removed = matches!(self.remove_worktree(path), Removal::Done);
-        drop(guard);
+        // Forgotten while the lock is still held, so no attempt records the path in between and loses its entry.
         if removed {
             let _ = self.registry.forget(WARM_WORKTREES, &path.to_string_lossy());
+        }
+        drop(guard);
+        if removed {
             WorktreeLock::remove(path);
         }
         removed.then_some(true)
@@ -614,5 +688,140 @@ mod tests {
         );
         assert_eq!(live, tip, "the live branch survived the fetch");
         assert_eq!(pool.mirror.head("main").unwrap(), git(&origin, &["rev-parse", "HEAD"]));
+    }
+
+    /// The system runner, recording every command it runs.
+    #[derive(Default)]
+    struct Recording(std::sync::Mutex<Vec<kordlet_proc::BoundedCommand>>);
+
+    impl kordlet_proc::run::Runner for Recording {
+        fn run(
+            &self,
+            cmd: &kordlet_proc::BoundedCommand,
+            sink: &mut dyn kordlet_proc::OutputSink,
+            cancel: &kordlet_proc::CancelToken,
+        ) -> Result<kordlet_proc::RunResult, kordlet_proc::RunError> {
+            self.0.lock().unwrap().push(cmd.clone());
+            kordlet_proc::run(cmd, sink, cancel)
+        }
+    }
+
+    fn origin_repo(dir: &Path) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(dir.join("src.txt"), "source\n").unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-q", "-m", "base"]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    // Review of 670a087: every Git command on the mirror runs without hooks, without a filesystem monitor and without
+    // the user's global or the system configuration; a warm worktree's commands run without hooks or a monitor. A
+    // hook planted in the mirror never runs when a worktree is added.
+    #[test]
+    fn mirror_commands_never_run_a_hook_a_monitor_or_the_configuration_outside_kordlet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (origin, project) = (tmp.path().join("origin"), tmp.path().join("project"));
+        let base = origin_repo(&origin);
+        let recording = std::sync::Arc::new(Recording::default());
+        let mirror_path = project.join("mirror.git");
+        let mirror = BareMirror::open(
+            Git::with_runner(&tmp.path().join("state"), recording.clone()),
+            &mirror_path,
+            &origin.to_string_lossy(),
+        )
+        .unwrap();
+        mirror.fetch().unwrap();
+        let marker = tmp.path().join("hook-ran");
+        let hook = mirror_path.join("hooks").join("post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let pool = Pool::new(mirror, &project.join("trees"), 1);
+        pool.prepare(&base).unwrap();
+        pool.allocate("card-1", &base).unwrap();
+        assert!(!marker.exists(), "no hook ran");
+        let commands = recording.0.lock().unwrap().clone();
+        let at = |cmd: &kordlet_proc::BoundedCommand, root: &Path| cmd.cwd.starts_with(root);
+        let has = |cmd: &kordlet_proc::BoundedCommand, arg: &str| {
+            cmd.argv.iter().any(|a| a.to_string_lossy().starts_with(arg))
+        };
+        let on_mirror: Vec<_> = commands.iter().filter(|c| at(c, &mirror_path)).collect();
+        let on_trees: Vec<_> = commands.iter().filter(|c| at(c, &project.join("trees"))).collect();
+        assert!(on_mirror.len() >= 3 && !on_trees.is_empty(), "{commands:?}");
+        for cmd in on_mirror.iter().chain(&on_trees) {
+            assert!(
+                has(cmd, "core.hooksPath=") && has(cmd, "core.fsmonitor=false"),
+                "{cmd:?}"
+            );
+        }
+        for cmd in &on_mirror {
+            let kordlet_proc::EnvSpec::WithJob { job, .. } = &cmd.env else {
+                panic!("the configuration outside Kordlet is off: {cmd:?}");
+            };
+            let names: Vec<&str> = job.metadata.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"]);
+        }
+    }
+
+    // Review of 670a087: a card's worktree reused by its next attempt loses its untracked files, nested repositories
+    // among them, and keeps its ignored build output, which is what keeps the attempt warm.
+    #[test]
+    fn a_reused_card_keeps_ignored_build_output_and_loses_untracked_files_and_nested_repositories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (origin, project) = (tmp.path().join("origin"), tmp.path().join("project"));
+        let base = origin_repo(&origin);
+        let mirror = BareMirror::open(
+            Git::new(&tmp.path().join("state")),
+            &project.join("mirror.git"),
+            &origin.to_string_lossy(),
+        )
+        .unwrap();
+        mirror.fetch().unwrap();
+        let pool = Pool::new(mirror, &project.join("trees"), 0);
+        let card = pool.allocate("card-1", &base).unwrap();
+        std::fs::create_dir_all(card.join("target")).unwrap();
+        std::fs::write(card.join("target").join("build.bin"), "built").unwrap();
+        std::fs::write(card.join("scratch.txt"), "untracked").unwrap();
+        let nested = card.join("vendor").join("lib");
+        std::fs::create_dir_all(&nested).unwrap();
+        git(&nested, &["init", "-q"]);
+        std::fs::write(nested.join("a.txt"), "nested").unwrap();
+        assert_eq!(pool.allocate("card-1", &base).unwrap(), card);
+        assert!(
+            card.join("target").join("build.bin").is_file(),
+            "ignored build output stays"
+        );
+        assert!(!card.join("scratch.txt").exists());
+        assert!(!card.join("vendor").exists(), "a nested repository goes too");
+        assert!(card.join("src.txt").is_file());
+    }
+
+    // Review of 670a087: the card's next attempt stops what the previous attempt's session left running in the warm
+    // worktree before it takes the worktree; a lock a live holder keeps is never taken, and its holder never stopped.
+    #[test]
+    fn the_next_attempt_stops_a_leftover_tree_before_it_reuses_the_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let card = tmp.path().join("cards").join("run-1");
+        let guard = WorktreeLock::acquire(&card, Holder::current("step-1", 1, 1)).unwrap();
+        #[cfg(unix)]
+        let mut leftover = Command::new("sleep").arg("60").spawn().unwrap();
+        #[cfg(windows)]
+        let mut leftover = Command::new("ping").args(["-n", "60", "127.0.0.1"]).spawn().unwrap();
+        let leader = kordlet_proc::tree::identity(leftover.id()).unwrap();
+        assert!(guard.tree_recorder().record(leader));
+        drop(guard);
+        let next = Holder::current("step-1", 2, 2);
+        let taken = warm_lock(&card, &next).expect("the leftover is stopped and the worktree taken");
+        assert!(!kordlet_proc::tree::alive(&leader));
+        let _ = leftover.wait();
+        // Held by a live attempt: none, and nothing is stopped.
+        assert!(warm_lock(&card, &Holder::current("step-1", 3, 3)).is_none());
+        assert_eq!(taken.holder().attempt, 2);
     }
 }

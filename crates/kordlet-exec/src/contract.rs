@@ -158,7 +158,8 @@ pub struct SessionHandle {
     pub steerable: bool,
 }
 
-/// One turn of input: a steer from the owner. The id fences duplicates: a driver delivers an id once.
+/// One turn of input: a steer from the owner ([`Executor::send`]) or a note from Kordlet ([`Executor::note`]). The id
+/// fences duplicates: a driver delivers an id once.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnInput {
     pub id: String,
@@ -223,6 +224,19 @@ pub trait Executor: Send {
     fn start<'a>(&'a mut self, g: &'a LiveGrant, spec: SessionSpec) -> BoxFut<'a, Result<SessionHandle, FailureCode>>;
     fn send<'a>(&'a mut self, input: TurnInput) -> BoxFut<'a, Result<DeliveryAck, FailureCode>>;
     fn interrupt<'a>(&'a mut self, mode: InterruptMode) -> BoxFut<'a, Result<(), FailureCode>>;
+    /// A note from Kordlet itself into the running session (the stall watchdog's "continue"). It interrupts the
+    /// running turn and is delivered after it in the same process, as Kordlet's
+    /// ([`crate::steer::Steering::offer_note`]): never the owner's words, never counted against the owner's steering
+    /// turns. Refused, with nothing interrupted, where it cannot reach the live session without ending its process
+    /// (a per-turn transport, where an interrupt cancels the process), on a stage that cannot be steered, after the
+    /// session ended, and by a driver without such a path (this default).
+    fn note<'a>(&'a mut self, input: TurnInput) -> BoxFut<'a, Result<DeliveryAck, FailureCode>> {
+        let _ = input;
+        Box::pin(async {
+            Err(FailureCode::new(kordlet_types::FailureClass::Policy, "scope_denied")
+                .unwrap_or_else(|_| FailureCode::unclassified()))
+        })
+    }
     /// The canonical event vocabulary.
     fn events(&mut self) -> ExecEventStream;
     fn usage<'a>(&'a mut self) -> BoxFut<'a, UsageReport>;

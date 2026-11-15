@@ -6,7 +6,7 @@
 //! `codex/swarm-<worker>-<job>-attempt-N`; every attempt gets its own worktree, so in parity mode the worktree lock
 //! never contends.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -90,6 +90,11 @@ pub(crate) fn identifier(value: &str, what: &str) -> Result<String, FailureCode>
     }
 }
 
+/// Whether the path `text` is `dir` or lies under it.
+fn within(text: &str, dir: &str) -> bool {
+    text == dir || text.starts_with(&format!("{dir}{}", std::path::MAIN_SEPARATOR))
+}
+
 /// A path as it is handed to Git: verbatim on Windows, so long paths work.
 pub fn path_arg(path: &Path) -> String {
     let text = path.to_string_lossy().into_owned();
@@ -138,6 +143,9 @@ pub struct Git {
     runner: Arc<dyn Runner>,
     state: PathBuf,
     owner_roots: Arc<Mutex<BTreeSet<String>>>,
+    /// `WarmWorktrees`: the warm mirrors (`true`: no global or system configuration either) and warm worktree roots
+    /// whose Git commands run hardened ([`Git::harden`]).
+    hardened: Arc<Mutex<BTreeMap<String, bool>>>,
     cancel: CancelToken,
     redact: Redactor,
 }
@@ -162,6 +170,7 @@ impl Git {
             runner,
             state: state.to_path_buf(),
             owner_roots: Arc::default(),
+            hardened: Arc::default(),
             cancel: CancelToken::new(),
             redact: Arc::new(|text| text.to_string()),
         }
@@ -191,15 +200,52 @@ impl Git {
         }
     }
 
-    fn owner_config(&self, root: &Path) -> Vec<String> {
+    /// Marks a directory whose Git commands run hardened (`WarmWorktrees`): never a hook (`core.hooksPath` is an
+    /// empty private directory, as an owner's checkout gets) and never a filesystem monitor (`core.fsmonitor=false`);
+    /// with `isolated` (the project's bare mirror) without the user's global and the system configuration either
+    /// (`GIT_CONFIG_GLOBAL` the null device, `GIT_CONFIG_NOSYSTEM`), so nothing configured outside Kordlet runs or
+    /// redirects its fetches.
+    pub fn harden(&self, root: &Path, isolated: bool) {
+        if let Ok(mut roots) = self.hardened.lock() {
+            let entry = roots.entry(root.to_string_lossy().into_owned()).or_insert(false);
+            *entry |= isolated;
+        }
+    }
+
+    /// `None` outside every hardened root; else whether the configuration outside Kordlet is off too.
+    fn hardening(&self, root: &Path) -> Option<bool> {
         let text = root.to_string_lossy();
-        let inside = self.owner_roots.lock().is_ok_and(|roots| {
+        self.hardened.lock().ok().and_then(|roots| {
             roots
                 .iter()
-                .any(|owner| *text == **owner || text.starts_with(&format!("{owner}{}", std::path::MAIN_SEPARATOR)))
-        });
+                .filter(|(dir, _)| within(&text, dir))
+                .map(|(_, isolated)| *isolated)
+                .reduce(|a, b| a || b)
+        })
+    }
+
+    fn no_hooks(&self) -> String {
+        let hooks = self.state.join("no-git-hooks");
+        let _ = kordlet_proc::private_dir(&hooks);
+        path_arg(&hooks)
+    }
+
+    fn owner_config(&self, root: &Path) -> Vec<String> {
+        let text = root.to_string_lossy();
+        let inside = self
+            .owner_roots
+            .lock()
+            .is_ok_and(|roots| roots.iter().any(|owner| within(&text, owner)));
         if !inside {
-            return Vec::new();
+            return match self.hardening(root) {
+                Some(_) => vec![
+                    "-c".into(),
+                    format!("core.hooksPath={}", self.no_hooks()),
+                    "-c".into(),
+                    "core.fsmonitor=false".into(),
+                ],
+                None => Vec::new(),
+            };
         }
         let hooks = self.state.join("no-git-hooks");
         let _ = kordlet_proc::private_dir(&hooks);
@@ -234,7 +280,18 @@ impl Git {
         argv.push("-C".into());
         argv.push(path_arg(root).into());
         argv.extend(args.iter().map(OsString::from));
-        let command = BoundedCommand::new(argv, root, timeout);
+        let mut command = BoundedCommand::new(argv, root, timeout);
+        if self.hardening(root) == Some(true) {
+            // The two variables are set on the worker's stripped environment, as a job's own variables are.
+            let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+            command.env = kordlet_proc::EnvSpec::InheritStripped.with_job(kordlet_proc::env::JobVars {
+                metadata: vec![
+                    ("GIT_CONFIG_GLOBAL".into(), null.into()),
+                    ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                ],
+                ..Default::default()
+            });
+        }
         let mut sink = CollectSink::default();
         match self.runner.run(&command, &mut sink, &self.cancel) {
             Ok(result) if result.timed_out => Err(v1_fail("timeout", "Git command interrupted: timeout")),
@@ -576,6 +633,12 @@ impl Checkout {
     /// The commit the worktree is at.
     pub fn head(&self) -> Result<String, FailureCode> {
         revision(self.git.git(&self.path, &["rev-parse", "HEAD"])?.text())
+    }
+    /// `WarmWorktrees`: what records the attempt's process tree in the warm worktree's lock as its session starts,
+    /// so the card's next attempt stops what this one left running before it reuses the worktree. `None` for v1's
+    /// checkout, whose worktree no other attempt reuses.
+    pub fn tree_recorder(&self) -> Option<super::wtlock::TreeRecorder> {
+        self._warm_guard.as_ref().map(Guard::tree_recorder)
     }
 }
 
@@ -1427,6 +1490,81 @@ mod tests {
         assert!(report.removed.contains(&gate_path), "{report:?}");
         assert!(!gate_path.exists());
         assert!(card.join("unsaved.txt").is_file(), "the card's work is never touched");
+    }
+
+    // Review of 670a087: any mirror error falls back to v1's checkout for that attempt. A failing fetch leaves a healthy
+    // mirror as it is; a mirror Git can no longer read is moved aside (kept), and its next use makes it afresh. The
+    // card worktree of the old mirror is kept, untouched, and the attempt gets a worktree of its own.
+    #[test]
+    fn a_mirror_error_falls_back_to_v1_and_a_corrupt_mirror_is_made_again_on_its_next_use() {
+        let rig = rig(false);
+        let warm = rig.dir.path().join("worktrees/.warm/demo");
+        let projects = rig.dir.path().join("state/projects/demo");
+        let mirror = projects.join("mirror.git");
+        let first = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card = first.path().to_path_buf();
+        assert_eq!(card, warm.join("cards/run-1"));
+        std::fs::write(card.join("work.txt"), "kept\n").unwrap();
+        drop(first);
+        let v1 = |id: &str| rig.dir.path().join(format!("worktrees/demo/run-1/{id}-attempt-1"));
+        // A fetch that fails (the mirror may not fetch from a local path) on a base the mirror lacks: v1's checkout, and
+        // the healthy mirror kept.
+        rig.ws
+            .git()
+            .git(rig.repo.path(), &["commit", "-q", "--allow-empty", "-m", "moves"])
+            .unwrap();
+        let moved = rig
+            .ws
+            .git()
+            .git(rig.repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .text()
+            .to_string();
+        let refuse = |on: bool| {
+            let args: &[&str] = if on {
+                &["config", "protocol.file.allow", "never"]
+            } else {
+                &["config", "--unset", "protocol.file.allow"]
+            };
+            rig.ws.git().git(&mirror, args).unwrap();
+        };
+        refuse(true);
+        let fetch_failed = rig
+            .ws
+            .prepare(&warm_job("j2", "review", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(fetch_failed.path(), v1("j2"));
+        assert_eq!(fetch_failed.head().unwrap(), moved);
+        drop(fetch_failed);
+        assert!(mirror.join("HEAD").is_file(), "a healthy mirror stays");
+        refuse(false);
+        // Corrupt: v1's checkout, and the mirror is moved aside, not deleted.
+        std::fs::remove_dir_all(mirror.join("objects")).unwrap();
+        let corrupt = rig
+            .ws
+            .prepare(&warm_job("j3", "review", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(corrupt.path(), v1("j3"));
+        drop(corrupt);
+        assert!(!mirror.exists());
+        let aside: Vec<String> = std::fs::read_dir(&projects)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("mirror.git.corrupt-"))
+            .collect();
+        assert_eq!(aside.len(), 1, "kept beside it");
+        // Its next use makes a fresh mirror; the old mirror's card worktree is left as it is.
+        let fresh = rig
+            .ws
+            .prepare(&warm_job("j4", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert!(mirror.join("HEAD").is_file());
+        assert_eq!(fresh.path(), warm.join("cards/j4-attempt-1"));
+        assert_eq!(fresh.head().unwrap(), moved);
+        assert_eq!(std::fs::read_to_string(card.join("work.txt")).unwrap(), "kept\n");
     }
 
     // P4-13: warm worktrees follow the checkout retention: a finished, clean card goes after the window, a dirty one

@@ -1,8 +1,12 @@
 //! The bare mirror of a project on one node (`ARCHITECTURE.md` 4.12, P4-13). Flag `WarmWorktrees`.
 //!
 //! `<worker_state>/projects/<project>/mirror.git` is a bare repository every worktree borrows its objects from, so a
-//! new worktree costs a checkout, not a clone. It fetches the remote's branches into its own `refs/heads/*` and adds
+//! new worktree costs a checkout, not a clone. It fetches the remote's branches into its remote-tracking refs and adds
 //! detached worktrees at exact revisions.
+//!
+//! Every Git command on the mirror runs hardened ([`Git::harden`]): no hook, no filesystem monitor, and neither the
+//! user's global nor the system configuration. A mirror Git can no longer read ([`BareMirror::healthy`]) is moved aside
+//! ([`BareMirror::quarantine`]), so its next use makes a fresh one and fetches the project again.
 
 use std::path::{Path, PathBuf};
 
@@ -20,6 +24,7 @@ pub struct BareMirror {
 impl BareMirror {
     /// Opens the mirror at `path`, making it on first use, with `remote` as `origin`.
     pub fn open(git: Git, path: &Path, remote: &str) -> Result<BareMirror, FailureCode> {
+        git.harden(path, true);
         std::fs::create_dir_all(path).map_err(|e| checkout_failed(&format!("Cannot make the mirror: {e}")))?;
         if !path.join("HEAD").exists() {
             git.git(path, &["init", "-q", "--bare"])?;
@@ -99,8 +104,43 @@ impl BareMirror {
         Ok(())
     }
 
+    /// Whether the mirror at `path` is one Git can still use: nothing there yet, or a bare repository whose refs and
+    /// objects Git reads (`fsck --connectivity-only`). Asked after a mirror command failed, to tell a corrupt mirror
+    /// from a failing fetch.
+    pub fn healthy(git: &Git, path: &Path) -> bool {
+        if std::fs::symlink_metadata(path).is_err() {
+            return true;
+        }
+        git.harden(path, true);
+        let ok = |args: &[&str]| git.try_git(path, args).is_ok_and(|o| o.ok());
+        path.join("HEAD").is_file()
+            && git
+                .try_git(path, &["rev-parse", "--is-bare-repository"])
+                .is_ok_and(|o| o.ok() && o.text() == "true")
+            && ok(&["for-each-ref", "--count=1"])
+            && ok(&["fsck", "--connectivity-only", "--no-progress", "--no-dangling"])
+    }
+
+    /// Moves a mirror Git cannot use aside, beside it as `<name>.corrupt-<unix seconds>`: kept, never deleted (it may
+    /// hold an attempt's branch not yet in the enrolled repository). The next [`BareMirror::open`] makes a fresh
+    /// mirror, and its first fetch takes the whole project again.
+    pub fn quarantine(path: &Path) -> std::io::Result<PathBuf> {
+        let name = path
+            .file_name()
+            .map_or_else(|| "mirror".into(), |n| n.to_string_lossy().into_owned());
+        let at = kordlet_proc::clock::wall_us().0 / 1_000_000;
+        let mut aside = path.with_file_name(format!("{name}.corrupt-{at}"));
+        let mut n = 1;
+        while std::fs::symlink_metadata(&aside).is_ok() {
+            n += 1;
+            aside = path.with_file_name(format!("{name}.corrupt-{at}-{n}"));
+        }
+        std::fs::rename(path, &aside)?;
+        Ok(aside)
+    }
+
     /// Whether `dir` is a worktree of this mirror: its `.git` is a file whose `gitdir:` lies under the mirror.
-    fn owns(&self, dir: &Path) -> bool {
+    pub(crate) fn owns(&self, dir: &Path) -> bool {
         let Ok(meta) = std::fs::symlink_metadata(dir.join(".git")) else {
             return false;
         };

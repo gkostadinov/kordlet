@@ -207,6 +207,11 @@ pub trait OutputSink {
     fn skipped_line(&mut self, stream: Stream, bytes: u64) {
         let _ = (stream, bytes);
     }
+    /// The command's process started: `leader` leads its tree (its own process group on POSIX), by pid and birth
+    /// time. Called once, before any output, by the system runner; a scripted runner starts no process.
+    fn spawned(&mut self, leader: crate::tree::ProcIdentity) {
+        let _ = leader;
+    }
 }
 
 /// A sink that keeps everything (for tests and short commands).
@@ -562,6 +567,9 @@ pub fn run_with_table(
     let started = continuous_us();
     let deadline = started.saturating_add(cmd.deadline.as_micros().min(u64::MAX as u128) as u64);
     let mut spawned = Spawned::start(command, cmd.window)?.with_table(table);
+    if let Some(leader) = crate::tree::identity(spawned.pid()) {
+        sink.spawned(leader);
+    }
 
     let feed_done = Arc::new(AtomicBool::new(false));
     if let Some((initial, rx)) = feed

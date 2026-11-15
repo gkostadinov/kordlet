@@ -52,7 +52,7 @@ use crate::failure_map::{DriverSignal, FailureMap, V1FailureMap, diagnose};
 use crate::probe::{self, Env, ProbeRunner};
 use crate::registry::{ExecutorConfig, ProviderSpec, Registry, claude_code};
 use crate::session_links::{command_persistent, valid_session_id};
-use crate::steer::{Lead, Offer, STEERABLE_STAGES, Steer, Steering, steer_entry, steer_prompt};
+use crate::steer::{Lead, Offer, STEERABLE_STAGES, Steer, Steering, steer_entry};
 use crate::usage::UsageReport;
 
 /// The time a job gets when the spec names no deadline (v1's `timeout_s`).
@@ -162,10 +162,12 @@ pub(crate) fn uuid4(entropy: &mut dyn Entropy) -> String {
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
-/// Hands each complete line of the child's output to a function that returns events, and sends them.
+/// Hands each complete line of the child's output to a function that returns events, and sends them; tells
+/// `spawned` the leader of each process it starts ([`crate::registry::ExecutorConfig::on_spawn`]).
 pub(crate) struct LineSink<'a, F: FnMut(Stream, &str) -> Vec<ExecEvent>> {
     pub(crate) handler: F,
     pub(crate) emit: &'a Emitter,
+    pub(crate) spawned: &'a crate::registry::SpawnObserver,
 }
 
 impl<F: FnMut(Stream, &str) -> Vec<ExecEvent>> LineSink<'_, F> {
@@ -185,6 +187,9 @@ impl<F: FnMut(Stream, &str) -> Vec<ExecEvent>> OutputSink for LineSink<'_, F> {
     }
     fn stderr(&mut self, chunk: &[u8]) {
         self.line(Stream::Err, chunk);
+    }
+    fn spawned(&mut self, leader: kordlet_proc::tree::ProcIdentity) {
+        self.spawned.observe(leader);
     }
 }
 
@@ -262,6 +267,8 @@ struct Ctx {
     envelope: Option<kordlet_kit::hooks::Envelope>,
     /// `TokenDeltas`: the CLI writes its partial messages (`--include-partial-messages`).
     partial_messages: bool,
+    /// Told the leader of each process the session starts (`ExecutorConfig::on_spawn`).
+    on_spawn: crate::registry::SpawnObserver,
 }
 
 /// The mutable state of one session.
@@ -593,7 +600,7 @@ impl Core {
             self.reject_batch(&batch, "not enough job time remains for another turn");
             return false;
         }
-        let line = self.user_line(&steer_prompt(&batch, &self.stage, lead), true);
+        let line = self.user_line(&self.steering.prompt(&batch, lead), true);
         if !self.write(&line) {
             self.reject_batch(&batch, "the agent session is no longer accepting messages");
             return false;
@@ -655,7 +662,12 @@ impl Core {
         self.in_turn = false;
         if interrupted && error {
             let id = format!("interrupted-{}", self.steering.turns());
-            self.system_entry(&id, EntryStatus::Ok, "Turn interrupted for the owner's guidance");
+            let text = if self.steering.owner_queued() {
+                "Turn interrupted for the owner's guidance"
+            } else {
+                "Turn interrupted for a note from Kordlet"
+            };
+            self.system_entry(&id, EntryStatus::Ok, text);
         }
         if !self.steering.queued().is_empty() {
             if error && !interrupted {
@@ -1004,21 +1016,36 @@ impl Core {
         }
     }
 
-    /// A steer from the owner (`send`).
-    fn offer(&mut self, input: crate::contract::TurnInput) -> Result<DeliveryAck, FailureCode> {
+    /// A steer from the owner (`send`), or with `note` a note from Kordlet (`note`): the latter only into a live
+    /// stream-json session, where an interrupt does not end the process; on the per-turn transport it is refused and
+    /// nothing is interrupted.
+    fn offer(&mut self, input: crate::contract::TurnInput, note: bool) -> Result<DeliveryAck, FailureCode> {
+        if note && (self.transport != Transport::StreamJson || self.ended || self.feed_closed) {
+            return Err(code(FailureClass::Policy, "scope_denied"));
+        }
         let steer = Steer {
             id: input.id.clone(),
             text: input.text.trim().chars().take(crate::steer::STEER_TEXT_CHARS).collect(),
-            mode: input.mode,
+            mode: if note {
+                crate::steer::SteerMode::Interrupt
+            } else {
+                input.mode
+            },
         };
         let ack = |delivery, turn| DeliveryAck {
             id: input.id.clone(),
             delivery,
             turn,
         };
-        match self.steering.offer_steer(steer.clone()) {
+        let offered = if note {
+            self.steering.offer_note(steer.clone())
+        } else {
+            self.steering.offer_steer(steer.clone())
+        };
+        match offered {
             Offer::Duplicate => Ok(ack(Delivery::Duplicate, self.steering.turns())),
             Offer::Invalid => Err(code(FailureClass::Policy, "scope_denied")),
+            Offer::Rejected(_) if note => Err(code(FailureClass::Policy, "scope_denied")),
             Offer::Rejected(reason) => {
                 let now = self.now();
                 let secrets = self.secrets.clone();
@@ -1448,6 +1475,7 @@ impl Executor for ClaudeCli {
                 cli,
                 envelope: crate::registry::session_envelope(cfg.permission_envelope.as_ref(), &cwd_text),
                 partial_messages: cfg.token_deltas && stage != "evidence_answer",
+                on_spawn: cfg.on_spawn.clone(),
             };
             // A resumed session continues the turn count of its provider session: it starts at turn 1.
             let first_turn = u32::from(spec.resume.is_some());
@@ -1568,7 +1596,22 @@ impl Executor for ClaudeCli {
             };
             let (result, events) = {
                 let mut c = lock(&core);
-                let result = c.offer(input);
+                let result = c.offer(input, false);
+                (result, c.take_events())
+            };
+            emit.send(events).await;
+            result
+        })
+    }
+
+    fn note<'a>(&'a mut self, input: TurnInput) -> BoxFut<'a, Result<DeliveryAck, FailureCode>> {
+        Box::pin(async move {
+            let (Some(core), Some(emit)) = (self.core.clone(), self.emit.clone()) else {
+                return Err(code(FailureClass::Internal, "invariant_violation"));
+            };
+            let (result, events) = {
+                let mut c = lock(&core);
+                let result = c.offer(input, true);
                 (result, c.take_events())
             };
             emit.send(events).await;
@@ -1817,6 +1860,7 @@ fn supervise(core: &Arc<Mutex<Core>>, ctx: &Ctx, emit: &Emitter, map: &dyn Failu
                 c.take_events()
             },
             emit,
+            spawned: &ctx.on_spawn,
         };
         let run = ctx.runner.run(&cmd, &mut sink, &cancel);
         // Decide what follows, under the lock, so a steer arriving now is either taken or rejected.
@@ -1855,6 +1899,8 @@ fn supervise(core: &Arc<Mutex<Core>>, ctx: &Ctx, emit: &Emitter, map: &dyn Failu
         c.exec_interrupt = false;
         let cleanup = matches!(&run, Ok(r) if r.exit_code.is_none() && c.cancel.is_terminal() && !r.timed_out);
         let turn_ok = matches!(&run, Ok(r) if r.exit_code == Some(0) || cleanup) && c.finished && !c.failed;
+        // A Kordlet note never starts a process of its own: one the ended process did not take is dropped.
+        c.steering.drop_notes();
         if c.steering.queued().is_empty() {
             c.ended = true;
             break run;
@@ -1887,11 +1933,9 @@ fn supervise(core: &Arc<Mutex<Core>>, ctx: &Ctx, emit: &Emitter, map: &dyn Failu
             c.push_entry(e);
         }
         c.new_turn();
-        prompt = steer_prompt(
-            &batch,
-            &c.stage,
-            if interrupted { Lead::Interrupted } else { Lead::Queued },
-        );
+        prompt = c
+            .steering
+            .prompt(&batch, if interrupted { Lead::Interrupted } else { Lead::Queued });
         resume = c.session_id.clone();
         transport = Transport::Exec;
         let events = c.take_events();

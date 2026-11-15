@@ -33,7 +33,7 @@ use crate::events::{
     TEXT_CHARS, clip, entry_id, live_piece,
 };
 use crate::session_links::valid_session_id;
-use crate::steer::{Lead, Steer, steer_prompt};
+use crate::steer::{Lead, Steer};
 
 /// The Codex app-server: threads that show in the Codex app, steering into the running turn.
 pub type CodexAppServer = CodexDriver<AppServerKind>;
@@ -823,7 +823,14 @@ impl AppServer {
                         "completed" => events.push(json!({"type": "turn.completed", "usage": self.turn_usage()})),
                         "interrupted" => {
                             let id = format!("interrupted-{}", core.steering.turns());
-                            core.system_entry(&id, EntryStatus::Ok, "Turn interrupted for the owner's guidance");
+                            let text = if core.steering.owner_queued()
+                                || self.deferred.iter().any(|s| !core.steering.is_note(&s.id))
+                            {
+                                "Turn interrupted for the owner's guidance"
+                            } else {
+                                "Turn interrupted for a note from Kordlet"
+                            };
+                            core.system_entry(&id, EntryStatus::Ok, text);
                         }
                         _ => {
                             let message = turn
@@ -903,7 +910,7 @@ impl AppServer {
             if batch.is_empty() {
                 return;
             }
-            let text = steer_prompt(&batch, &core.stage, Lead::Live);
+            let text = core.steering.prompt(&batch, Lead::Live);
             self.steering = Some(batch.clone());
             let turn = self.active.clone().unwrap_or_default();
             self.request(
@@ -937,7 +944,7 @@ impl AppServer {
                 } else {
                     Lead::Queued
                 };
-                let text = steer_prompt(&batch, &core.stage, lead);
+                let text = core.steering.prompt(&batch, lead);
                 self.start_turn(&text, Some(batch));
                 return;
             }

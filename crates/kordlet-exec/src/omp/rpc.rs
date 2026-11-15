@@ -54,7 +54,7 @@ use crate::failure_map::{DriverSignal, FailureMap, V1FailureMap, diagnose};
 use crate::probe::{self, Env, ProbeRunner};
 use crate::registry::{Approvals, ExecutorConfig, ProviderSpec, Registry, omp};
 use crate::session_links::valid_session_id;
-use crate::steer::{Lead, Offer, STEERABLE_STAGES, Steer, Steering, steer_entry, steer_prompt};
+use crate::steer::{Lead, Offer, STEERABLE_STAGES, Steer, Steering, steer_entry};
 use crate::usage::UsageReport;
 
 /// Less than this and a waiting steer does not start a new turn.
@@ -125,12 +125,54 @@ struct Core {
     replacing: bool,
     /// `TokenDeltas`: the message's text and thinking are published as they are written; off, no delta is.
     token_deltas: bool,
-    /// The live text of the entries being written, by entry id ([`LiveText`]: whole redacted pieces up to a safe end).
-    live: Vec<(String, LiveText)>,
+    /// The live text of the entries being written ([`LiveEntries`]).
+    live: LiveEntries,
 }
 
-/// The most entries whose live text is kept at once; the oldest goes first.
+/// The most entries whose live text is kept at once; the oldest goes first, for good.
 const LIVE_ENTRIES: usize = 8;
+/// The most evicted entries remembered; entry ids are serial, so one forgotten here is long finished.
+const EVICTED_ENTRIES: usize = 256;
+
+/// The live text of the entries being written, by entry id ([`LiveText`]: whole redacted pieces up to a safe end).
+/// At most [`LIVE_ENTRIES`] are kept; the oldest beyond them is dropped for good, as the Claude driver drops a writer:
+/// its later deltas would restart its text mid-way, so nothing more of it is published (its whole text arrives as its
+/// entry).
+#[derive(Debug, Default)]
+struct LiveEntries {
+    live: Vec<(String, LiveText)>,
+    evicted: Vec<String>,
+}
+
+impl LiveEntries {
+    /// The live text of `id`, made on its first delta; `None` once it was evicted.
+    fn get(&mut self, id: &str) -> Option<&mut LiveText> {
+        if self.evicted.iter().any(|k| k == id) {
+            return None;
+        }
+        let slot = match self.live.iter().position(|(k, _)| k == id) {
+            Some(slot) => slot,
+            None => {
+                if self.live.len() >= LIVE_ENTRIES {
+                    let (gone, _) = self.live.remove(0);
+                    if self.evicted.len() >= EVICTED_ENTRIES {
+                        self.evicted.remove(0);
+                    }
+                    self.evicted.push(gone);
+                }
+                self.live.push((id.to_string(), LiveText::default()));
+                self.live.len() - 1
+            }
+        };
+        Some(&mut self.live[slot].1)
+    }
+
+    /// The entries became whole: their live text, and their eviction, are forgotten.
+    fn end(&mut self, ids: &[&str]) {
+        self.live.retain(|(k, _)| !ids.contains(&k.as_str()));
+        self.evicted.retain(|k| !ids.contains(&k.as_str()));
+    }
+}
 
 fn secs(us: i64) -> f64 {
     us as f64 / 1e6
@@ -228,7 +270,7 @@ impl Core {
         let interrupt = self.steering.interrupt();
         let batch = self.steering.take();
         let lead = if interrupt { Lead::Interrupted } else { Lead::Live };
-        let text = steer_prompt(&batch, &self.stage, lead);
+        let text = self.steering.prompt(&batch, lead);
         let id = self.id("steer");
         let line = if interrupt {
             frames::abort_and_prompt(&id, &text)
@@ -258,7 +300,7 @@ impl Core {
             if let Some(reason) = reason {
                 self.reject_batch(&batch, reason);
             } else {
-                let text = steer_prompt(&batch, &self.stage, Lead::Queued);
+                let text = self.steering.prompt(&batch, Lead::Queued);
                 let id = self.id("prompt");
                 if self.write(&frames::prompt(&id, &text)) {
                     self.ack(&batch);
@@ -505,25 +547,17 @@ impl Core {
             return;
         }
         // Published as the other drivers publish: whole redacted pieces up to a safe end, so a secret split across
-        // two tokens never shows in halves.
-        let slot = match self.live.iter().position(|(id, _)| *id == entry_id) {
-            Some(slot) => slot,
-            None => {
-                if self.live.len() >= LIVE_ENTRIES {
-                    self.live.remove(0);
-                }
-                self.live.push((entry_id.clone(), LiveText::default()));
-                self.live.len() - 1
-            }
-        };
+        // two tokens never shows in halves; an evicted entry publishes nothing more.
         let now = self.clock.continuous_us();
-        let item = &mut self.live[slot].1;
+        let Some(item) = self.live.get(&entry_id) else {
+            return;
+        };
         item.push(text);
         if !item.due(LIVE_DELTA_US, now) {
             return;
         }
         let refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
-        if let Some(text) = self.live[slot].1.piece(&refs) {
+        if let Some(text) = item.piece(&refs) {
             self.out.push(ExecEvent::Delta(Delta { entry_id, kind, text }));
         }
     }
@@ -534,7 +568,7 @@ impl Core {
         let id = self.message_entry.take().unwrap_or_else(|| self.ts.serial("message"));
         // The whole message is its entry now: what was not published of it is dropped, never sent as a fragment.
         let reasoning = format!("{id}-reasoning");
-        self.live.retain(|(k, _)| *k != id && *k != reasoning);
+        self.live.end(&[&id, &reasoning]);
         if !text.trim().is_empty() {
             let mut entry = self.ts.entry(EntryKind::Message, &id);
             entry.status = Some(EntryStatus::Ok);
@@ -567,12 +601,20 @@ impl Core {
         }
     }
 
-    /// A steer from the owner.
-    fn offer(&mut self, input: TurnInput) -> Result<DeliveryAck, FailureCode> {
+    /// A steer from the owner (`send`), or with `note` a note from Kordlet (`note`): into the one RPC process, whose
+    /// turn it replaces (`abort_and_prompt`) without ending the process.
+    fn offer(&mut self, input: TurnInput, note: bool) -> Result<DeliveryAck, FailureCode> {
+        if note && (self.ended || self.feed_closed) {
+            return Err(code(FailureClass::Policy, "scope_denied"));
+        }
         let steer = Steer {
             id: input.id.clone(),
             text: input.text.trim().chars().take(crate::steer::STEER_TEXT_CHARS).collect(),
-            mode: input.mode,
+            mode: if note {
+                crate::steer::SteerMode::Interrupt
+            } else {
+                input.mode
+            },
         };
         let ack = |delivery, turn| DeliveryAck {
             id: input.id.clone(),
@@ -581,9 +623,15 @@ impl Core {
         };
         let secrets = self.refs();
         let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-        match self.steering.offer_steer(steer.clone()) {
+        let offered = if note {
+            self.steering.offer_note(steer.clone())
+        } else {
+            self.steering.offer_steer(steer.clone())
+        };
+        match offered {
             Offer::Duplicate => Ok(ack(Delivery::Duplicate, self.steering.turns())),
             Offer::Invalid => Err(code(FailureClass::Policy, "scope_denied")),
+            Offer::Rejected(_) if note => Err(code(FailureClass::Policy, "scope_denied")),
             Offer::Rejected(reason) => {
                 let entry = steer_entry(&steer, self.steering.turns(), self.now(), &refs, Some(&reason));
                 self.out.push(ExecEvent::Entry(entry));
@@ -675,6 +723,8 @@ struct Ctx {
     sandbox: Option<SandboxLaunch>,
     mode: SandboxMode,
     first_lines: String,
+    /// Told the leader of the session's process (`ExecutorConfig::on_spawn`).
+    on_spawn: crate::registry::SpawnObserver,
 }
 
 /// Runs the session's process and returns how it ended. Emits the one terminal event.
@@ -724,6 +774,7 @@ fn supervise(core: &Arc<Mutex<Core>>, ctx: &Ctx, emit: &Emitter) -> Finished {
             c.take_events()
         },
         emit,
+        spawned: &ctx.on_spawn,
     };
     let run = ctx.runner.run(&cmd, &mut sink, &cancel);
     let (events, finished) = {
@@ -969,7 +1020,7 @@ impl Executor for OmpRpc {
                 stderr_diagnostic: None,
                 replacing: false,
                 token_deltas: cfg.token_deltas && stage != "evidence_answer",
-                live: Vec::new(),
+                live: LiveEntries::default(),
             }));
             let ctx = Ctx {
                 runner: self.opts.runner.clone(),
@@ -980,6 +1031,7 @@ impl Executor for OmpRpc {
                 sandbox: self.opts.sandbox.clone(),
                 mode,
                 first_lines,
+                on_spawn: cfg.on_spawn.clone(),
             };
             let tx = self
                 .tx
@@ -1016,7 +1068,22 @@ impl Executor for OmpRpc {
             };
             let (result, events) = {
                 let mut c = lock(&core);
-                let result = c.offer(input);
+                let result = c.offer(input, false);
+                (result, c.take_events())
+            };
+            emit.send(events).await;
+            result
+        })
+    }
+
+    fn note<'a>(&'a mut self, input: TurnInput) -> BoxFut<'a, Result<DeliveryAck, FailureCode>> {
+        Box::pin(async move {
+            let (Some(core), Some(emit)) = (self.core.clone(), self.emit.clone()) else {
+                return Err(code(FailureClass::Internal, "invariant_violation"));
+            };
+            let (result, events) = {
+                let mut c = lock(&core);
+                let result = c.offer(input, true);
                 (result, c.take_events())
             };
             emit.send(events).await;
@@ -1095,5 +1162,27 @@ impl Executor for OmpRpc {
                 },
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Review of e2ece33: the oldest live entry beyond the eight kept is dropped for good; a later delta of it never
+    // starts its text again mid-way, until the entry is whole.
+    #[test]
+    fn an_evicted_live_entry_is_dropped_for_good_never_restarted_mid_text() {
+        let mut live = LiveEntries::default();
+        live.get("m-1").unwrap().push("The first part ");
+        for n in 2..=LIVE_ENTRIES + 1 {
+            live.get(&format!("m-{n}")).unwrap().push("text");
+        }
+        assert!(live.get("m-1").is_none(), "evicted");
+        assert!(live.get("m-1").is_none(), "and stays dropped");
+        assert_eq!(live.live.len(), LIVE_ENTRIES);
+        assert!(live.get("m-2").is_some(), "the others keep their text");
+        live.end(&["m-1"]);
+        assert!(live.get("m-1").is_some(), "a whole entry is forgotten");
     }
 }

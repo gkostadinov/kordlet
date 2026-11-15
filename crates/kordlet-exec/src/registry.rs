@@ -276,6 +276,54 @@ pub struct ExecutorConfig {
     /// Set from the job, never from the enrollment file; off, the session's argv and events are v1's.
     #[serde(skip)]
     pub token_deltas: bool,
+    /// `WarmWorktrees`: told the leader of each process tree the session starts, as it starts, so the worker can
+    /// record the attempt's tree in its worktree lock. Set by the worker, never from the enrollment file; empty,
+    /// nothing is told.
+    #[serde(skip)]
+    pub on_spawn: SpawnObserver,
+}
+
+/// What is told the leader of each process tree a session starts ([`ExecutorConfig::on_spawn`]); empty by default.
+#[derive(Clone, Default)]
+pub struct SpawnObserver(Option<std::sync::Arc<dyn Fn(kordlet_proc::tree::ProcIdentity) + Send + Sync>>);
+
+impl SpawnObserver {
+    /// An observer that calls `f` with each leader.
+    pub fn new(f: impl Fn(kordlet_proc::tree::ProcIdentity) + Send + Sync + 'static) -> SpawnObserver {
+        SpawnObserver(Some(std::sync::Arc::new(f)))
+    }
+
+    /// Tells the observer, if there is one, that `leader` started.
+    pub fn observe(&self, leader: kordlet_proc::tree::ProcIdentity) {
+        if let Some(f) = &self.0 {
+            f(leader);
+        }
+    }
+
+    /// Whether anything is told.
+    pub fn is_set(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl std::fmt::Debug for SpawnObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "SpawnObserver(set)"
+        } else {
+            "SpawnObserver(none)"
+        })
+    }
+}
+
+impl PartialEq for SpawnObserver {
+    fn eq(&self, other: &SpawnObserver) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 /// Where an executor's approvals happen.
@@ -327,6 +375,7 @@ impl ExecutorConfig {
             approvals: Approvals::Kordlet,
             kit_args: Vec::new(),
             token_deltas: false,
+            on_spawn: SpawnObserver::default(),
         }
     }
 }

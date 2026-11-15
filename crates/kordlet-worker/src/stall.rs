@@ -9,13 +9,15 @@
 //! | Silence | Action |
 //! |---|---|
 //! | [`Thresholds::probe`] (120 s) | probe the session |
-//! | [`Thresholds::interrupt`] (300 s) | interrupt it and send "continue" in the same session |
+//! | [`Thresholds::interrupt`] (300 s) | a session that can be steered gets Kordlet's note: its turn interrupted and "continue" said in the same session, as Kordlet, never as the owner and outside the owner's steering turns; where that would end its process (the per-turn CLI transport) nothing is done |
 //! | [`Thresholds::kill`] (600 s) | kill the process tree and report `transient.provider_stream_stalled` |
 //!
 //! A tool that runs past its declared timeout is `transient.tool_timeout`. The thresholds are configuration
 //! (`stall_probe_s`, `stall_interrupt_s`, `stall_kill_s`); the defaults are checked against the silent gaps of the
 //! imported transcripts before the flag is turned on. The watchdog is pure: the caller feeds it observations and the
-//! time (`Clock::continuous_us`, so time asleep counts) and performs what [`Watchdog::tick`] answers.
+//! time and performs what [`Watchdog::tick`] answers. The time is awake time (`Clock::monotonic_us`:
+//! `CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on Linux), so a laptop asleep with its lid closed is not a silent
+//! session: after it wakes the silence counts on from where it stopped.
 
 use std::time::Duration;
 
@@ -97,7 +99,7 @@ const MAX_TOOLS: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StallAction {
     Probe,
-    /// Interrupt the turn and send "continue" in the same session.
+    /// Interrupt the turn and say "continue" in the same session, as Kordlet (`Executor::note`).
     InterruptAndContinue,
     /// Kill the process tree and report this failure code (`class.code`).
     Kill {

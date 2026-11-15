@@ -15,6 +15,11 @@
 //! time and is never taken for the holder.
 //!
 //! In parity mode checkouts are attempt-scoped and the lock never contends.
+//!
+//! `WarmWorktrees`: a card's worktree is reused by its next attempt, so the record names the attempt's own process
+//! tree once its session starts ([`Guard::tree_recorder`]): the leader of the tree (its own process group on POSIX),
+//! not the worker. That record outlives the guard, and the next attempt that finds the tree (or a member of its
+//! group) still running stops it before it reuses the worktree ([`Busy::leftover`]).
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -33,6 +38,10 @@ pub struct Holder {
     /// The birth time of the process, as the process table reports it (an OS-specific unit, compared only for
     /// equality with another reading of the same process).
     pub birth_time: u64,
+    /// The process is the leader of the attempt's process tree (its session), not the worker: its process group's
+    /// members count as the tree after the leader is gone ([`Guard::tree_recorder`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree: bool,
 }
 
 impl Holder {
@@ -44,6 +53,7 @@ impl Holder {
             fence,
             pid: std::process::id(),
             birth_time: tree::current().map_or(0, |id| id.start),
+            tree: false,
         }
     }
 
@@ -55,25 +65,53 @@ impl Holder {
         }
     }
 
-    /// Whether the recorded process is still alive: the same pid with the same birth time, not a zombie.
+    /// Whether the recorded process is still alive: the same pid with the same birth time, not a zombie; for an
+    /// attempt's tree, also while a member of its process group outlives the leader.
     pub fn holder_alive(&self) -> bool {
-        tree::alive(&self.identity())
+        if tree::alive(&self.identity()) {
+            return true;
+        }
+        self.tree && tree::processes().is_some_and(|rows| !self.group_members(&rows).is_empty())
     }
 
-    /// Stops the recorded process and everything it started. True only when every process of the tree is
-    /// confirmed gone; false when the process table cannot be read or something survived `grace` after a kill.
+    /// The live members of the recorded leader's process group (POSIX), the leader aside: born no earlier than it,
+    /// and none at all when its pid now names another process (the group is not its any more).
+    fn group_members(&self, rows: &[tree::ProcRow]) -> Vec<ProcIdentity> {
+        if !self.tree || self.pid <= 1 {
+            return Vec::new();
+        }
+        if rows
+            .iter()
+            .any(|r| r.pid == self.pid && r.start != self.birth_time && !r.zombie)
+        {
+            return Vec::new();
+        }
+        rows.iter()
+            .filter(|r| !r.zombie && r.pgid == self.pid && r.pid != self.pid && r.start >= self.birth_time)
+            .map(tree::ProcRow::identity)
+            .collect()
+    }
+
+    /// Stops the recorded process and everything it started (for an attempt's tree, its group's members too). True
+    /// only when every process of the tree is confirmed gone; false when the process table cannot be read or
+    /// something survived `grace` after a kill.
     pub fn kill_holder_tree(&self, grace: Duration) -> bool {
         let root = self.identity();
-        if !tree::alive(&root) {
+        if !self.holder_alive() {
             return true;
         }
         for signal in [15, 9] {
             let Some(rows) = tree::processes() else { return false };
-            let mut victims: Vec<ProcIdentity> = tree::descendants(root.pid, &rows)
-                .iter()
-                .map(|row| row.identity())
-                .collect();
-            victims.push(root);
+            let mut victims: Vec<ProcIdentity> = Vec::new();
+            if tree::alive(&root) {
+                victims.extend(tree::descendants(root.pid, &rows).iter().map(|row| row.identity()));
+                victims.push(root);
+            }
+            for member in self.group_members(&rows) {
+                if !victims.contains(&member) {
+                    victims.push(member);
+                }
+            }
             for victim in &victims {
                 send(victim, signal);
             }
@@ -112,6 +150,9 @@ pub struct Busy {
     pub holder: Option<Holder>,
     /// Set when the lock could not be examined at all (permissions, a missing directory), as opposed to being held.
     pub error: Option<String>,
+    /// No one holds the operating system lock: the recorded holder's process (tree) outlived it, and stopping it
+    /// ([`Busy::kill_holder_tree`]) frees the worktree. False while a live holder keeps the lock.
+    pub leftover: bool,
 }
 
 fn describe(holder: &Option<Holder>, error: &Option<String>) -> String {
@@ -163,6 +204,7 @@ impl WorktreeLock {
         let unavailable = |error: std::io::Error| Busy {
             holder: None,
             error: Some(error.to_string()),
+            leftover: false,
         };
         let lock_path = Self::lock_path(dir);
         if let Some(parent) = lock_path.parent() {
@@ -185,6 +227,7 @@ impl WorktreeLock {
                 return Err(Busy {
                     holder: Self::read_holder(dir),
                     error: None,
+                    leftover: false,
                 });
             }
             Ok(true) => {}
@@ -192,6 +235,7 @@ impl WorktreeLock {
                 return Err(Busy {
                     holder: Self::read_holder(dir),
                     error: None,
+                    leftover: false,
                 });
             }
             Err(e) => return Err(unavailable(e)),
@@ -204,6 +248,7 @@ impl WorktreeLock {
             return Err(Busy {
                 holder: Some(previous),
                 error: None,
+                leftover: true,
             });
         }
         let holder_path = Self::holder_path(dir);
@@ -243,7 +288,8 @@ fn sibling(dir: &Path, extension: &str) -> PathBuf {
     dir.with_file_name(".wtlocks").join(format!("{name}.{extension}"))
 }
 
-/// Holds the lock of a worktree until dropped; dropping removes the holder record.
+/// Holds the lock of a worktree until dropped; dropping removes the holder record, unless it names the attempt's
+/// process tree ([`Guard::tree_recorder`]), which a later taker checks.
 #[derive(Debug)]
 pub struct Guard {
     file: Option<File>,
@@ -251,10 +297,41 @@ pub struct Guard {
     holder: Holder,
 }
 
+/// Writes the leader of an attempt's process tree into the record of a held lock ([`Guard::tree_recorder`]).
+#[derive(Debug, Clone)]
+pub struct TreeRecorder {
+    holder_path: PathBuf,
+    holder: Holder,
+}
+
+impl TreeRecorder {
+    /// Records `leader` as the holder's process: the attempt's tree, in place of the worker. False when the record
+    /// could not be written.
+    pub fn record(&self, leader: ProcIdentity) -> bool {
+        let holder = Holder {
+            pid: leader.pid,
+            birth_time: leader.start,
+            tree: true,
+            ..self.holder.clone()
+        };
+        serde_json::to_vec(&holder)
+            .ok()
+            .is_some_and(|record| kordlet_proc::atomic_write(&self.holder_path, &record, true).is_ok())
+    }
+}
+
 impl Guard {
     /// The holder this guard recorded.
     pub fn holder(&self) -> &Holder {
         &self.holder
+    }
+
+    /// What records the attempt's process tree in this lock's record as its session starts.
+    pub fn tree_recorder(&self) -> TreeRecorder {
+        TreeRecorder {
+            holder_path: self.holder_path.clone(),
+            holder: self.holder.clone(),
+        }
     }
 
     /// Lets go of the operating system lock but leaves the holder record, as when the process that took it is gone
@@ -267,7 +344,14 @@ impl Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.holder_path);
+        // A record that names the attempt's process tree stays: the next taker stops what is left of that tree.
+        let names_tree = std::fs::read(&self.holder_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Holder>(&bytes).ok())
+            .is_some_and(|h| h.tree);
+        if !names_tree {
+            let _ = std::fs::remove_file(&self.holder_path);
+        }
         if let Some(file) = self.file.take() {
             let _ = file.unlock();
         }
@@ -301,6 +385,7 @@ mod tests {
             fence: 3,
             pid: id.pid,
             birth_time: id.start,
+            tree: false,
         }
     }
 
@@ -353,5 +438,78 @@ mod tests {
         // The same pid now names a different process: the old record does not block a new holder.
         let guard = WorktreeLock::acquire(&dir, Holder::current("step-1", 2, 2)).unwrap();
         assert_eq!(guard.holder().attempt, 2);
+    }
+
+    // Review of 670a087 (`WarmWorktrees`): the record names the attempt's own process tree once its session starts,
+    // not the worker, and outlives the guard. While that tree runs, the next taker finds it a leftover (the lock is
+    // free, the tree is not) and stopping it frees the worktree. A record of the worker is never a leftover tree.
+    #[test]
+    fn the_attempts_tree_is_recorded_outlives_its_guard_and_is_a_leftover_until_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cards").join("run-1");
+        let guard = WorktreeLock::acquire(&dir, Holder::current("step-1", 1, 1)).unwrap();
+        assert!(
+            !WorktreeLock::read_holder(&dir).unwrap().tree,
+            "the worker until the session starts"
+        );
+        let mut session = child();
+        let leader = tree::identity(session.id()).unwrap();
+        assert!(guard.tree_recorder().record(leader));
+        let recorded = WorktreeLock::read_holder(&dir).unwrap();
+        assert_eq!((recorded.pid, recorded.tree, recorded.attempt), (leader.pid, true, 1));
+        assert_ne!(recorded.pid, std::process::id(), "not the worker");
+        drop(guard);
+        assert!(
+            WorktreeLock::read_holder(&dir).is_some(),
+            "the tree's record outlives the guard"
+        );
+        // The same worker, the card's next attempt: the session left running is a leftover, stopped before reuse.
+        let next = Holder::current("step-1", 2, 2);
+        let busy = WorktreeLock::acquire(&dir, next.clone()).unwrap_err();
+        assert!(
+            busy.leftover && busy.holder.as_ref().is_some_and(|h| h.tree),
+            "{busy:?}"
+        );
+        assert!(busy.kill_holder_tree(Duration::from_secs(5)));
+        let _ = session.wait();
+        let guard = WorktreeLock::acquire(&dir, next).unwrap();
+        assert_eq!(guard.holder().attempt, 2);
+        // A live holder that keeps the lock is never a leftover.
+        let busy = WorktreeLock::acquire(&dir, Holder::current("step-1", 3, 3)).unwrap_err();
+        assert!(!busy.leftover);
+        drop(guard);
+        assert!(
+            WorktreeLock::read_holder(&dir).is_none(),
+            "a worker's record goes with its guard"
+        );
+    }
+
+    // Review of 670a087: a member of the attempt's process group that outlives the session's leader still counts as
+    // the attempt's tree, and is stopped with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_member_that_outlives_the_leader_is_still_the_attempts_tree() {
+        use std::os::unix::process::CommandExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cards").join("run-1");
+        let mut leader = std::process::Command::new("sleep");
+        leader.arg("60").process_group(0);
+        let mut leader = leader.spawn().unwrap();
+        let mut member = std::process::Command::new("sleep");
+        member.arg("60").process_group(leader.id() as i32);
+        let mut member = member.spawn().unwrap();
+        let guard = WorktreeLock::acquire(&dir, Holder::current("step-1", 1, 1)).unwrap();
+        assert!(guard.tree_recorder().record(tree::identity(leader.id()).unwrap()));
+        drop(guard);
+        leader.kill().unwrap();
+        let _ = leader.wait();
+        let recorded = WorktreeLock::read_holder(&dir).unwrap();
+        assert!(recorded.holder_alive(), "the member keeps the tree alive");
+        let busy = WorktreeLock::acquire(&dir, Holder::current("step-1", 2, 2)).unwrap_err();
+        assert!(busy.leftover);
+        assert!(busy.kill_holder_tree(Duration::from_secs(5)));
+        let _ = member.wait();
+        assert!(!recorded.holder_alive());
+        assert!(WorktreeLock::acquire(&dir, Holder::current("step-1", 2, 2)).is_ok());
     }
 }

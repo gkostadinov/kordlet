@@ -585,6 +585,163 @@ async fn a_queued_steer_resumes_the_provider_session_after_the_turn_exactly_once
     assert!(record.failure.is_none());
 }
 
+// Review of 670a087: on the per-turn CLI transport an interrupt cancels the process, so Kordlet's note is refused
+// there and nothing is interrupted: the turn runs on to its own result, in one process.
+#[tokio::test]
+async fn a_kordlet_note_is_refused_on_the_per_turn_transport_and_interrupts_nothing() {
+    let bin = bin_dir();
+    let lines = vec![
+        r#"{"type":"system","subtype":"init","session_id":"sess-1","model":"m"}"#.to_string(),
+        r#"{"type":"result","subtype":"success","session_id":"sess-1","result":"first"}"#.to_string(),
+    ];
+    let (release, gate) = std::sync::mpsc::channel();
+    let runner = Arc::new(Gated {
+        inner: ScriptedRunner::new([scripted(&lines, 0)]),
+        gate: Mutex::new(VecDeque::from([gate])),
+    });
+    let mut exec = ClaudeCli::new(options(bin.path(), runner.clone(), config()));
+    let mut stream = exec.events();
+    let handle = exec
+        .start(&test_grant(), SessionSpec::new("implement", std::env::temp_dir(), "go"))
+        .await
+        .unwrap();
+    assert_eq!(handle.transport, "exec");
+    let note = TurnInput {
+        id: "kordlet-stall-continue-1".into(),
+        text: "continue".into(),
+        mode: SteerMode::Interrupt,
+    };
+    assert!(exec.note(note).await.is_err());
+    release.send(()).unwrap();
+    let mut events = Vec::new();
+    while let Some(event) = stream.recv().await {
+        let terminal = event.is_terminal();
+        events.push(event);
+        if terminal {
+            break;
+        }
+    }
+    let Some(ExecEvent::Result(result)) = events.last() else {
+        panic!("no result: {events:?}");
+    };
+    assert_eq!(result.text, "first");
+    assert_eq!(runner.inner.calls().len(), 1, "no second process");
+    assert!(
+        !events.iter().any(
+            |e| matches!(e, ExecEvent::Entry(en) if en.id.starts_with("note-") || en.id.starts_with("interrupted"))
+        ),
+        "{events:?}"
+    );
+}
+
+/// A shell script that speaks the stream-json protocol: it answers an interrupt with the interrupted turn's result,
+/// writes the next message it gets to `note.txt` beside it, replays it as consumed and answers.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_kordlet_note_interrupts_the_stream_json_turn_and_continues_as_kordlet_not_the_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("claude");
+    let written = dir.path().join("note.txt");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+case "$1" in
+  --help) printf '%b' '{help}'; exit 0;;
+  --version) echo "2.1.312 (Claude Code)"; exit 0;;
+esac
+sid=""; prev=""
+for a in "$@"; do [ "$prev" = "--session-id" ] && sid="$a"; prev="$a"; done
+IFS= read -r prompt
+echo '{{"type":"system","subtype":"init","session_id":"'"$sid"'","model":"fake"}}'
+while IFS= read -r line; do
+  case "$line" in
+    *control_request*)
+      echo '{{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"'"$sid"'"}}';;
+    *'"type":"user"'*)
+      printf '%s\n' "$line" > '{written}'
+      uuid=$(printf '%s' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+      echo '{{"type":"user","isReplay":true,"uuid":"'"$uuid"'","session_id":"'"$sid"'","message":{{"role":"user","content":[{{"type":"text","text":"note"}}]}}}}'
+      echo '{{"type":"result","subtype":"success","session_id":"'"$sid"'","result":"done after the note","usage":{{"input_tokens":1}}}}'
+      break;;
+  esac
+done
+cat >/dev/null
+"#,
+            help = HELP.replace('\n', "\\n"),
+            written = written.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = stream_config();
+    config.binary = Some(script.to_string_lossy().into_owned());
+    let mut opts = ClaudeOptions::system(config, SandboxLayer::None, None);
+    opts.env = Env {
+        path: OsString::from(dir.path()),
+        home: None,
+        os: std::env::consts::OS,
+    };
+    opts.remote_control = false;
+    opts.child_env = kordlet_proc::EnvSpec::InheritStripped;
+    let mut exec = ClaudeCli::new(opts);
+    let mut stream = exec.events();
+    let mut spec = SessionSpec::new("implement", std::env::temp_dir(), "start");
+    // The owner's budget is one steering turn; the note takes none of it.
+    spec.steer_cap = 1;
+    let handle = exec.start(&test_grant(), spec).await.expect("the fake CLI starts");
+    assert_eq!(handle.transport, "stream-json");
+    let note = TurnInput {
+        id: "kordlet-stall-continue-1".into(),
+        text: "Kordlet saw no progress. continue".into(),
+        mode: SteerMode::Interrupt,
+    };
+    let ack = exec
+        .note(note)
+        .await
+        .expect("a live stream-json session takes the note");
+    assert_ne!(ack.delivery, Delivery::Duplicate);
+    let mut events = Vec::new();
+    while let Some(event) = stream.recv().await {
+        let terminal = event.is_terminal();
+        events.push(event);
+        if terminal {
+            break;
+        }
+    }
+    let Some(ExecEvent::Result(result)) = events.last() else {
+        panic!("no result: {events:?}");
+    };
+    assert_eq!(result.text, "done after the note");
+    let entry = |id: &str| {
+        events.iter().find_map(|e| match e {
+            ExecEvent::Entry(en) if en.id == id => Some(en.clone()),
+            _ => None,
+        })
+    };
+    let noted = entry("note-kordlet-stall-continue-1").expect("the note's entry");
+    assert_eq!(noted.kind, EntryKind::System);
+    assert!(noted.steer_id.is_none());
+    assert!(noted.text.unwrap().starts_with("Kordlet: "));
+    let interrupted = entry("interrupted-0").expect("the interrupted turn");
+    assert_eq!(
+        interrupted.text.as_deref(),
+        Some("Turn interrupted for a note from Kordlet")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ExecEvent::Entry(en) if en.kind == EntryKind::User)),
+        "nothing poses as the owner: {events:?}"
+    );
+    let sent = std::fs::read_to_string(&written).unwrap();
+    assert!(sent.contains(kordlet_exec::steer::NOTE_LEAD), "{sent}");
+    assert!(!sent.contains("The owner"), "{sent}");
+    let record = exec.close(Close::Graceful).await;
+    assert!(record.failure.is_none(), "{record:?}");
+}
+
 #[tokio::test]
 async fn a_steer_after_the_session_ended_is_rejected_not_lost() {
     let bin = bin_dir();

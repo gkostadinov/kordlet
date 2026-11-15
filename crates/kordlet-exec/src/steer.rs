@@ -5,8 +5,12 @@
 //! moves forward, an id seen once is never accepted again, and the number of steering turns never passes the cap
 //! (10 in parity). Port of `adapters._Steering`, `normalize_steer`, `steer_entry` and `_steer_prompt`
 //! (`swarmhub/adapters.py:1039-1115`, `swarmhub/live.py:15-18`).
+//!
+//! A Kordlet note ([`Steering::offer_note`], `StallWatchdog`'s "continue") rides the same queue and turns, so it is
+//! delivered exactly as a steer is, but it is not the owner's: it never counts against the owner's cap, its prompt and
+//! its entry say it comes from Kordlet, and a note that cannot be delivered is dropped without an entry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -143,6 +147,17 @@ pub fn steer_prompt(batch: &[Steer], stage: &str, lead: Lead) -> String {
     text
 }
 
+/// How a batch with Kordlet's notes introduces them: they are not the owner's words.
+pub const NOTE_LEAD: &str = "A note from Kordlet, the system running this job (not a message from the owner):";
+
+/// The transcript entry of a delivered Kordlet note: a system entry that names Kordlet, never a `user` one.
+pub fn note_entry(note: &Steer, turn: u32, ts: f64, secrets: &[&str]) -> TranscriptEntry {
+    let mut entry = TranscriptEntry::new(EntryKind::System, format!("note-{}", note.id), ts, turn);
+    entry.status = Some(EntryStatus::Ok);
+    entry.text = Some(clip(&format!("Kordlet: {}", note.text), TEXT_CHARS, secrets, false));
+    entry
+}
+
 /// Owner steers accepted for one session; each delivered batch is one steering turn.
 #[derive(Debug, Clone)]
 pub struct Steering {
@@ -152,6 +167,10 @@ pub struct Steering {
     queue: Vec<Steer>,
     in_flight: Vec<Steer>,
     turns: u32,
+    /// The ids offered as Kordlet's notes ([`Steering::offer_note`]).
+    notes: BTreeSet<String>,
+    /// The turns that delivered at least one owner steer: the cap counts these alone.
+    owner_turns: u32,
 }
 
 impl Steering {
@@ -164,6 +183,8 @@ impl Steering {
             queue: Vec::new(),
             in_flight: Vec::new(),
             turns: 0,
+            notes: BTreeSet::new(),
+            owner_turns: 0,
         }
     }
 
@@ -172,9 +193,24 @@ impl Steering {
         self.cap
     }
 
-    /// Steering turns applied so far.
+    /// Steering turns applied so far, Kordlet's notes included (the transcript's turn numbers).
     pub fn turns(&self) -> u32 {
         self.turns
+    }
+
+    /// The turns that delivered an owner steer: what the cap counts.
+    pub fn owner_turns(&self) -> u32 {
+        self.owner_turns
+    }
+
+    /// Whether `id` was offered as a Kordlet note.
+    pub fn is_note(&self, id: &str) -> bool {
+        self.notes.contains(id)
+    }
+
+    /// Whether an owner steer (not only Kordlet's notes) waits in the queue.
+    pub fn owner_queued(&self) -> bool {
+        self.queue.iter().any(|s| !self.notes.contains(&s.id))
     }
 
     /// The state of a steer, if it was ever offered.
@@ -207,8 +243,9 @@ impl Steering {
             } else {
                 format!("the {} stage cannot be steered", self.stage)
             })
-        } else if self.queue.is_empty() && self.turns + self.in_flight_turns() >= self.cap {
-            // A new batch would be turn `turns + 1`; a steer joining a batch already queued adds no turn.
+        } else if !self.owner_queued() && self.owner_turns + self.in_flight_turns() >= self.cap {
+            // A new batch would be owner turn `owner_turns + 1`; a steer joining an owner batch already queued adds
+            // no turn (a queue of Kordlet's notes alone does not count).
             Some(format!("this job reached the limit of {} steering turns", self.cap))
         } else {
             None
@@ -227,7 +264,64 @@ impl Steering {
     }
 
     fn in_flight_turns(&self) -> u32 {
-        u32::from(!self.in_flight.is_empty())
+        u32::from(self.in_flight.iter().any(|s| !self.notes.contains(&s.id)))
+    }
+
+    /// Offers a note from Kordlet itself (the stall watchdog's "continue"): queued as a steer is, on a stage that can
+    /// be steered, but never counted against the owner's cap and never shown as the owner's. An id seen before is
+    /// `Duplicate`; a stage that cannot be steered is `Rejected`, with no entry for the owner to see.
+    pub fn offer_note(&mut self, note: Steer) -> Offer {
+        if self.states.contains_key(&note.id) {
+            return Offer::Duplicate;
+        }
+        if note.text.trim().is_empty() || !valid_steer_id(&note.id) {
+            return Offer::Invalid;
+        }
+        if !STEERABLE_STAGES.contains(&self.stage.as_str()) {
+            let reason = format!("the {} stage cannot be steered", self.stage);
+            self.states.insert(note.id, SteerState::Rejected(reason.clone()));
+            return Offer::Rejected(reason);
+        }
+        self.notes.insert(note.id.clone());
+        self.states.insert(note.id.clone(), SteerState::Queued);
+        self.queue.push(note);
+        Offer::Queued
+    }
+
+    /// The prompt of a batch ([`steer_prompt`]); Kordlet's notes in it are introduced as Kordlet's, after the owner's
+    /// steers, and a batch of notes alone never names the owner.
+    pub fn prompt(&self, batch: &[Steer], lead: Lead) -> String {
+        let (notes, owner): (Vec<&Steer>, Vec<&Steer>) = batch.iter().partition(|s| self.notes.contains(&s.id));
+        if notes.is_empty() {
+            return steer_prompt(batch, &self.stage, lead);
+        }
+        let body = notes.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n\n");
+        if owner.is_empty() {
+            let mut text = format!("{NOTE_LEAD} Continue this same job within its original scope and rules.\n\n{body}");
+            if matches!(self.stage.as_str(), "plan" | "review") {
+                text.push_str(&format!(
+                    "\n\nYour final answer must still use the original required JSON format for this {} stage.",
+                    self.stage
+                ));
+            }
+            return text;
+        }
+        let owner: Vec<Steer> = owner.into_iter().cloned().collect();
+        format!("{}\n\n{NOTE_LEAD}\n\n{body}", steer_prompt(&owner, &self.stage, lead))
+    }
+
+    /// Drops the Kordlet notes still queued (a session that will not run another turn for them): they are not the
+    /// owner's, so nothing is shown.
+    pub fn drop_notes(&mut self) {
+        let notes = &self.notes;
+        let states = &mut self.states;
+        self.queue.retain(|s| {
+            let note = notes.contains(&s.id);
+            if note {
+                states.insert(s.id.clone(), SteerState::Rejected("the session ended".into()));
+            }
+            !note
+        });
     }
 
     /// Whether a queued steer asks to interrupt the current turn.
@@ -260,12 +354,19 @@ impl Steering {
             return (self.turns, Vec::new());
         }
         self.turns += 1;
+        if applied.iter().any(|s| !self.notes.contains(&s.id)) {
+            self.owner_turns += 1;
+        }
         let turn = self.turns;
         let mut entries = Vec::new();
         for steer in applied {
             self.in_flight.retain(|f| f.id != steer.id);
             self.states.insert(steer.id.clone(), SteerState::Applied);
-            entries.push(steer_entry(steer, turn, ts, secrets, None));
+            entries.push(if self.notes.contains(&steer.id) {
+                note_entry(steer, turn, ts, secrets)
+            } else {
+                steer_entry(steer, turn, ts, secrets, None)
+            });
         }
         (turn, entries)
     }
@@ -279,7 +380,9 @@ impl Steering {
                 self.in_flight.retain(|f| f.id != steer.id);
                 self.states
                     .insert(steer.id.clone(), SteerState::Rejected(reason.to_string()));
-                entries.push(steer_entry(steer, self.turns, ts, secrets, Some(reason)));
+                if !self.notes.contains(&steer.id) {
+                    entries.push(steer_entry(steer, self.turns, ts, secrets, Some(reason)));
+                }
             }
         }
         entries
@@ -292,7 +395,9 @@ impl Steering {
         for steer in queued {
             self.states
                 .insert(steer.id.clone(), SteerState::Rejected(reason.to_string()));
-            entries.push(steer_entry(&steer, self.turns, ts, secrets, Some(reason)));
+            if !self.notes.contains(&steer.id) {
+                entries.push(steer_entry(&steer, self.turns, ts, secrets, Some(reason)));
+            }
         }
         entries
     }
@@ -385,6 +490,63 @@ mod tests {
         }];
         assert!(steer_prompt(&batch, "plan", Lead::Queued).ends_with("for this plan stage."));
         assert!(!steer_prompt(&batch, "implement", Lead::Live).contains("JSON"));
+    }
+
+    fn note(id: &str) -> Steer {
+        Steer {
+            id: id.into(),
+            text: "Kordlet saw no progress. continue".into(),
+            mode: SteerMode::Interrupt,
+        }
+    }
+
+    // Review of 670a087: the stall watchdog's "continue" is Kordlet's note, not the owner's. It rides the same queue
+    // and turns, but never counts against the owner's cap, its prompt and entry name Kordlet (never "the owner"), an
+    // undelivered note leaves no entry, and a stage that cannot be steered refuses it.
+    #[test]
+    fn a_kordlet_note_is_never_the_owners_and_never_uses_the_owners_turns() {
+        let mut st = Steering::new("review", 1);
+        assert_eq!(st.offer_note(note("n1")), Offer::Queued);
+        assert_eq!(st.offer_note(note("n1")), Offer::Duplicate);
+        assert!(st.interrupt() && !st.owner_queued());
+        let batch = st.take();
+        let prompt = st.prompt(&batch, Lead::Interrupted);
+        assert!(prompt.starts_with(NOTE_LEAD), "{prompt}");
+        assert!(!prompt.contains("The owner"), "{prompt}");
+        assert!(prompt.ends_with("for this review stage."), "{prompt}");
+        let (turn, entries) = st.ack(&batch, 1.0, &[]);
+        assert_eq!((turn, st.turns(), st.owner_turns()), (1, 1, 0));
+        assert_eq!(entries[0].kind, EntryKind::System);
+        assert_eq!(entries[0].id, "note-n1");
+        assert!(entries[0].steer_id.is_none());
+        assert!(entries[0].text.as_deref().unwrap().starts_with("Kordlet: "));
+        // The owner's one steering turn is still there, and its batch numbers the transcript after the note's.
+        assert_eq!(st.offer(&raw("o1", "queue")), Offer::Queued);
+        assert_eq!(st.offer_note(note("n2")), Offer::Queued);
+        let batch = st.take();
+        let prompt = st.prompt(&batch, Lead::Queued);
+        assert!(prompt.starts_with("The owner sent the message below"), "{prompt}");
+        assert!(prompt.contains(NOTE_LEAD), "{prompt}");
+        let (turn, entries) = st.ack(&batch, 2.0, &[]);
+        assert_eq!((turn, st.owner_turns()), (2, 1));
+        assert_eq!(entries.iter().filter(|e| e.kind == EntryKind::User).count(), 1);
+        assert!(
+            matches!(st.offer(&raw("o2", "queue")), Offer::Rejected(_)),
+            "the owner's cap"
+        );
+        assert_eq!(st.offer_note(note("n3")), Offer::Queued, "a note past the owner's cap");
+        // A note that is not delivered goes without a word to the owner.
+        assert!(st.close("the agent session ended", 3.0, &[]).is_empty());
+        assert_eq!(st.offer_note(note("n4")), Offer::Queued);
+        st.drop_notes();
+        assert!(st.queued().is_empty());
+        let batch = {
+            st.offer_note(note("n5"));
+            st.take()
+        };
+        assert!(st.reject(&batch, "no turn", 4.0, &[]).is_empty());
+        let mut test = Steering::new("test", 10);
+        assert!(matches!(test.offer_note(note("n1")), Offer::Rejected(_)));
     }
 
     #[derive(Debug, Clone)]

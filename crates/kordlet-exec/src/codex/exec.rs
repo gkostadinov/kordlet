@@ -52,7 +52,7 @@ use crate::probe::{self, Env, ProbeRunner};
 use crate::registry::{CliSpec, ExecutorConfig, ProviderSpec, Registry, codex};
 use crate::session_links::{command_persistent, valid_session_id};
 use crate::steer::{
-    Lead, Offer, STEER_TEXT_CHARS, STEERABLE_STAGES, Steer, SteerMode, SteerState, Steering, steer_entry, steer_prompt,
+    Lead, Offer, STEER_TEXT_CHARS, STEERABLE_STAGES, Steer, SteerMode, SteerState, Steering, steer_entry,
 };
 use crate::usage::UsageReport;
 
@@ -371,22 +371,33 @@ impl CodexCore {
         let _ = self.with_app(|app, core| app.tick(core));
     }
 
-    /// A steer from the owner (`send`).
-    fn offer(&mut self, input: TurnInput) -> Result<DeliveryAck, FailureCode> {
+    /// A steer from the owner (`send`), or with `note` a note from Kordlet (`note`): the latter only into a live
+    /// app-server session, where an interrupt does not end the process; on the per-turn exec transport it is refused
+    /// and nothing is interrupted.
+    fn offer(&mut self, input: TurnInput, note: bool) -> Result<DeliveryAck, FailureCode> {
+        let refused = || code(FailureClass::Policy, "scope_denied");
+        if note && (self.transport != Transport::AppServer || self.ended) {
+            return Err(refused());
+        }
         let steer = Steer {
             id: input.id.clone(),
             text: input.text.trim().chars().take(STEER_TEXT_CHARS).collect(),
-            mode: input.mode,
+            mode: if note { SteerMode::Interrupt } else { input.mode },
         };
         let ack = |delivery, turn| DeliveryAck {
             id: input.id.clone(),
             delivery,
             turn,
         };
-        let refused = || code(FailureClass::Policy, "scope_denied");
-        match self.steering.offer_steer(steer.clone()) {
+        let offered = if note {
+            self.steering.offer_note(steer.clone())
+        } else {
+            self.steering.offer_steer(steer.clone())
+        };
+        match offered {
             Offer::Duplicate => Ok(ack(Delivery::Duplicate, self.steering.turns())),
             Offer::Invalid => Err(refused()),
+            Offer::Rejected(_) if note => Err(refused()),
             Offer::Rejected(reason) => {
                 let now = self.now();
                 let secrets = self.secrets.clone();
@@ -508,6 +519,8 @@ struct Ctx {
     resume: Option<String>,
     cli: CliSpec,
     app: AppParams,
+    /// Told the leader of each process the session starts (`ExecutorConfig::on_spawn`).
+    on_spawn: crate::registry::SpawnObserver,
 }
 
 fn build_exec(ctx: &Ctx, resume: Option<&str>) -> Result<Vec<String>, FailureCode> {
@@ -594,6 +607,7 @@ fn supervise(core: &Arc<Mutex<CodexCore>>, ctx: &Ctx, emit: &Emitter, map: &dyn 
                 c.take_events()
             },
             emit,
+            spawned: &ctx.on_spawn,
         };
         let run = ctx.runner.run(&cmd, &mut sink, &cancel);
         // Decide what follows, under the lock, so a steer arriving now is either taken or rejected.
@@ -633,6 +647,8 @@ fn supervise(core: &Arc<Mutex<CodexCore>>, ctx: &Ctx, emit: &Emitter, map: &dyn 
         c.exec_interrupt = false;
         let (exit_ok, _) = exit_ok(&run, c.cancel.is_terminal());
         let turn_ok = run.is_ok() && exit_ok && c.finished && !c.failed;
+        // A Kordlet note never starts a process of its own: one the ended process did not take is dropped.
+        c.steering.drop_notes();
         if c.steering.queued().is_empty() {
             c.ended = true;
             break run;
@@ -658,11 +674,9 @@ fn supervise(core: &Arc<Mutex<CodexCore>>, ctx: &Ctx, emit: &Emitter, map: &dyn 
         let batch = c.steering.take();
         c.ack_batch(&batch);
         c.new_turn();
-        prompt = steer_prompt(
-            &batch,
-            &c.stage,
-            if interrupted { Lead::Interrupted } else { Lead::Queued },
-        );
+        prompt = c
+            .steering
+            .prompt(&batch, if interrupted { Lead::Interrupted } else { Lead::Queued });
         resume = c.session_id.clone();
         transport = Transport::Exec;
         let events = c.take_events();
@@ -888,6 +902,7 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 resume: spec.resume.clone(),
                 cli: cli.clone(),
                 app,
+                on_spawn: cfg.on_spawn.clone(),
             };
             let persistent = if transport == Transport::AppServer {
                 true
@@ -998,7 +1013,22 @@ impl<K: Kind> Executor for CodexDriver<K> {
             };
             let (result, events) = {
                 let mut c = lock(&core);
-                let result = c.offer(input);
+                let result = c.offer(input, false);
+                (result, c.take_events())
+            };
+            emit.send(events).await;
+            result
+        })
+    }
+
+    fn note<'a>(&'a mut self, input: TurnInput) -> BoxFut<'a, Result<DeliveryAck, FailureCode>> {
+        Box::pin(async move {
+            let (Some(core), Some(emit)) = (self.core.clone(), self.emit.clone()) else {
+                return Err(code(FailureClass::Internal, "invariant_violation"));
+            };
+            let (result, events) = {
+                let mut c = lock(&core);
+                let result = c.offer(input, true);
                 (result, c.take_events())
             };
             emit.send(events).await;
