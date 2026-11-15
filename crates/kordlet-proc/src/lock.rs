@@ -5,6 +5,11 @@
 //! survives. The OS drops the lock when the holder's process ends, however it ends. Ported from v1's
 //! `Worker._lock_runtime` (`swarmhub/worker.py:726-761`).
 //!
+//! An `flock` belongs to the open file, and a child this process forks holds a copy of every descriptor until it
+//! execs (all of them are close-on-exec, so none survives the exec). A lock this process just released can therefore
+//! still look held for that moment while another thread spawns a child; a lock that looks held is tried again for
+//! [`FORK_SETTLE`] before it counts as held ([`try_lock_settled`]).
+//!
 //! v1 names its lock `.worker-runtime.lock`. When that file exists in the directory (a v1 worker's state directory,
 //! as during the bridge release), it is locked too, the same way v1 locks it, so a v1 and a v2 daemon on one state
 //! directory exclude each other. A fresh v2 directory gets only `state.lock`.
@@ -19,6 +24,24 @@ pub const LOCK_FILE: &str = "state.lock";
 pub const V1_LOCK_FILE: &str = ".worker-runtime.lock";
 /// The longest bounded wait `acquire_wait` accepts, as v1.
 pub const MAX_WAIT: Duration = Duration::from_secs(5);
+/// How long a lock that looks held is tried again before it counts as held: a child this process forked keeps a copy
+/// of the lock's file until it execs.
+pub const FORK_SETTLE: Duration = Duration::from_millis(250);
+
+/// Takes an exclusive lock on `file` without blocking, trying again for [`FORK_SETTLE`] while it looks held, so a
+/// copy a forked child holds until its exec is not read as another holder. `Ok(false)` when it is still held.
+pub fn try_lock_settled(file: &File) -> std::io::Result<bool> {
+    let deadline = crate::clock::continuous_us().saturating_add(FORK_SETTLE.as_micros() as u64);
+    loop {
+        if try_lock(file)? {
+            return Ok(true);
+        }
+        if crate::clock::continuous_us() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
 
 /// Why the state lock was not taken.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -104,14 +127,14 @@ fn try_both(dir: &Path, file: &File) -> std::io::Result<Option<Option<File>>> {
     let v1_path = dir.join(V1_LOCK_FILE);
     let v1 = if v1_path.exists() {
         let v1 = open(&v1_path).map_err(|e| std::io::Error::other(e.to_string()))?;
-        if !try_lock(&v1)? {
+        if !try_lock_settled(&v1)? {
             return Ok(None);
         }
         Some(v1)
     } else {
         None
     };
-    if !try_lock(file)? {
+    if !try_lock_settled(file)? {
         return Ok(None);
     }
     Ok(Some(v1))

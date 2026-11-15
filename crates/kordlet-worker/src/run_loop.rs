@@ -306,6 +306,9 @@ pub(crate) struct Linked {
     v1_register: Value,
     /// The registration with capacity 1 went through; the idle loop tries again until it does.
     registered_v1: AtomicBool,
+    /// Held while registering with capacity 1: the fallback and the idle loop may both try at once, and the worker
+    /// registers once.
+    registering_v1: Mutex<()>,
     /// This node's identifier, which an environment's `health_from` names (`node:<id>`).
     node: String,
     /// The worker's local project enrollment: a probe is made only of a health address enrolled here.
@@ -377,6 +380,10 @@ impl Linked {
     /// Registers again with capacity 1 once, after a fallback.
     fn register_v1(&self) {
         if !self.fell_back() || self.registered_v1.load(Ordering::SeqCst) {
+            return;
+        }
+        let _one = self.registering_v1.lock().unwrap_or_else(|p| p.into_inner());
+        if self.registered_v1.load(Ordering::SeqCst) {
             return;
         }
         match self.v1_client.register(&self.v1_register) {
@@ -954,6 +961,7 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
                     v1_client: sup.client.clone(),
                     v1_register,
                     registered_v1: AtomicBool::new(false),
+                    registering_v1: Mutex::new(()),
                     node: cfg.id.clone(),
                     projects: cfg.projects.clone(),
                     health: l.health,

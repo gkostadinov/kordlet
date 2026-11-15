@@ -16,7 +16,7 @@
 //!
 //! In parity mode checkouts are attempt-scoped and the lock never contends.
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -176,15 +176,17 @@ impl WorktreeLock {
             options.mode(0o600);
         }
         let file = options.open(&lock_path).map_err(unavailable)?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
+        // A child this process forked holds a copy of a just-released lock until it execs: waited out, not read as a
+        // holder (`kordlet_proc::lock::try_lock_settled`).
+        match kordlet_proc::lock::try_lock_settled(&file) {
+            Ok(true) => {}
+            Ok(false) => {
                 return Err(Busy {
                     holder: Self::read_holder(dir),
                     error: None,
                 });
             }
-            Err(TryLockError::Error(e)) => return Err(unavailable(e)),
+            Err(e) => return Err(unavailable(e)),
         }
         // The lock is ours; the previous holder's process may still be running without it.
         if let Some(previous) = Self::read_holder(dir)
@@ -210,7 +212,9 @@ impl WorktreeLock {
     pub fn remove(dir: &Path) {
         let lock = Self::lock_path(dir);
         if let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock) {
-            if file.try_lock().is_ok() && !Self::read_holder(dir).is_some_and(|h| h.holder_alive()) {
+            if kordlet_proc::lock::try_lock_settled(&file).unwrap_or(false)
+                && !Self::read_holder(dir).is_some_and(|h| h.holder_alive())
+            {
                 let _ = std::fs::remove_file(Self::holder_path(dir));
                 let _ = std::fs::remove_file(&lock);
             }

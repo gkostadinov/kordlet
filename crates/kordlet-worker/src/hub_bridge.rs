@@ -547,7 +547,10 @@ fn receipt_lock(path: &Path) -> Result<std::fs::File, HubError> {
         options.mode(0o600);
     }
     let file = options.open(PathBuf::from(lock_path)).map_err(|_| busy())?;
-    file.try_lock().map_err(|_| busy())?;
+    // A child this process forked keeps a copy of a just-released lock until it execs: waited out, not read as busy.
+    if !kordlet_proc::lock::try_lock_settled(&file).map_err(|_| busy())? {
+        return Err(busy());
+    }
     Ok(file)
 }
 
