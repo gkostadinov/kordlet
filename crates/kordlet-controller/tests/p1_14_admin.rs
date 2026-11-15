@@ -239,6 +239,103 @@ async fn the_eval_channel_puts_a_variants_content_before_it_promotes_it() {
     h.shutdown().await;
 }
 
+/// The eval role's power report reaches the domain through the eval channel, journaled as `eval`; the owner's mode
+/// switch and the controller's own demotion are refused there, whoever they claim to be from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_eval_channel_takes_the_power_report_and_refuses_the_mode_switch() {
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let clock = ManualClock::at(T0);
+    let journal = open_journal(data.path(), clock.clone());
+    let readers = journal.readers();
+    let mut cfg = config();
+    cfg.run_dir = Some(run.path().to_path_buf());
+    let h = start(journal, clock, cfg, Extensions::default());
+    let dir = run.path().to_path_buf();
+    let scope = "project:demo";
+    let report = json!({"op": "kit-command", "command": {"op": "record_power", "scope": scope,
+        "points": [[12, 0.3], [60, 0.85]], "volume": 62.4, "by": "owner"}});
+    assert_eq!(eval_call(dir.clone(), report.clone()).await, json!({"ok": true}));
+    let last = readers.event(h.live().last_seq()).unwrap().unwrap();
+    assert_eq!(
+        (last.actor.as_str(), last.kind.as_str()),
+        ("eval", "learning_power.fields_set")
+    );
+    let evidence = kordlet_domain::command::kit::power_evidence(&*h.live(), scope).unwrap();
+    assert_eq!(evidence.1, 62.4);
+    let seq = h.live().last_seq();
+    assert_eq!(eval_call(dir.clone(), report).await, json!({"ok": true}));
+    assert_eq!(h.live().last_seq(), seq, "the same report again journals nothing");
+    for (refused, why) in [
+        (
+            json!({"op": "set_mode", "scope": scope, "mode": "auto", "custody": "isolated", "by": "owner"}),
+            "only the owner",
+        ),
+        (
+            json!({"op": "demote_modes", "scopes": [scope], "custody": "shared_user", "reason": "x",
+                "by": "controller"}),
+            "only the controller",
+        ),
+    ] {
+        let answer = eval_call(dir.clone(), json!({"op": "kit-command", "command": refused})).await;
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert!(answer["error"].as_str().unwrap().contains(why), "{answer}");
+    }
+    assert_eq!(h.live().last_seq(), seq, "nothing refused was journaled");
+    assert_eq!(
+        kordlet_domain::command::kit::learning_mode(&*h.live(), scope),
+        "observe"
+    );
+    h.shutdown().await;
+}
+
+/// Concurrent puts cannot pass the per-scope cap together: each reserves its place before it writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_puts_hold_the_per_scope_cap() {
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let clock = ManualClock::at(T0);
+    let journal = open_journal(data.path(), clock.clone());
+    let mut cfg = config();
+    cfg.run_dir = Some(run.path().to_path_buf());
+    let h = start(journal, clock, cfg, Extensions::default());
+    let dir = run.path().to_path_buf();
+    let put = |n: usize| {
+        let (hash, files) = variant("L3", &format!("Check the tests, take {n}."));
+        json!({"op": "kit-put", "scope": "project:race", "variant": hash, "files": files})
+    };
+    let first = admin_sock::EVAL_VARIANTS_PER_SCOPE - 2;
+    for n in 0..first {
+        assert_eq!(eval_call(dir.clone(), put(n)).await["ok"], true);
+    }
+    let racing: Vec<_> = (first..first + 6)
+        .map(|n| tokio::spawn(eval_call(dir.clone(), put(n))))
+        .collect();
+    let mut taken = 0;
+    for r in racing {
+        let answer = r.await.unwrap();
+        if answer["ok"] == true {
+            taken += 1;
+        } else {
+            assert!(
+                answer["error"].as_str().unwrap().contains("variants already"),
+                "{answer}"
+            );
+        }
+    }
+    assert_eq!(taken, 2, "exactly the places left");
+    let held = h
+        .live()
+        .docs_of(&kordlet_types::EntityKind::new(
+            kordlet_domain::command::kit::VARIANT_KIND,
+        ))
+        .into_iter()
+        .filter(|d| d.doc["scope"] == "project:race")
+        .count();
+    assert_eq!(held, admin_sock::EVAL_VARIANTS_PER_SCOPE);
+    h.shutdown().await;
+}
+
 /// The eval plane's kit storage is bounded per scope: past the cap a new variant is refused, while a variant it holds
 /// can still be put again and another scope still takes its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

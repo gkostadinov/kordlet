@@ -2879,6 +2879,152 @@ mod tests {
         assert_eq!(held(o.store()), 1);
     }
 
+    // In `auto`, a card the candidate served is counted by the rollout once: a restart of the role neither queues it
+    // again nor counts it twice, and when it finishes again with another outcome, that outcome replaces the first.
+    #[test]
+    fn a_candidate_card_is_counted_by_the_rollout_once_across_a_restart_and_a_second_finish() {
+        use kordlet_domain::command::kit::Cmd;
+        let now = 1_800_000_000_000_000;
+        let scope = "project:demo";
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let tmp = tempfile::tempdir().unwrap();
+        let store = auto_store(tmp.path(), scope);
+        store.record_fact(&format!("loop:mode:{scope}"), "auto").unwrap();
+        let kits = Arc::new(std::sync::Mutex::new(crate::rollback::journal::Kits::new()));
+        for cmd in [
+            Cmd::SetChampion {
+                scope: scope.into(),
+                variant: Some(a.clone()),
+                reason: "owner".into(),
+                cause: None,
+                by: "owner".into(),
+                expect_latest_us: None,
+            },
+            Cmd::RecordVariant {
+                scope: scope.into(),
+                variant: b.clone(),
+                files: 2,
+                bytes: 100,
+                by: "eval".into(),
+            },
+        ] {
+            kits.lock().unwrap().submit(cmd, now - 30 * DAY_US).unwrap();
+        }
+        let fake_at = |now: i64| FakeKits {
+            kits: kits.clone(),
+            now,
+            down: false,
+            cas: None,
+            refuse: false,
+        };
+        let fake = || fake_at(now);
+        let decision = crate::gate::GateDecision::Pass {
+            reasons: vec!["G2a".into()],
+        };
+        let hist = crate::monitor::fixture::history(11);
+        crate::canary::drive(
+            &store,
+            &mut fake_at(now - DAY_US),
+            scope,
+            Mode::Auto,
+            Some(crate::canary::Gated {
+                candidate: &b,
+                decision: &decision,
+                history: &hist,
+            }),
+            &[],
+            &[],
+            kordlet_types::TsUs(now - DAY_US),
+        )
+        .unwrap();
+        // The scope's volume: a hundred finished cards with accepted work over the last weeks, so the power test the
+        // role measures itself passes and `auto` is served.
+        let secs = |us: i64| us as f64 / 1e6;
+        let card_rows = |seq: i64, id: &str, created: i64, closed: i64, ok: bool| {
+            let result = if ok {
+                serde_json::json!({"ok": true, "data": {"git": {"base_commit": "c".repeat(40), "head": "d".repeat(40),
+                    "changed_files": ["src/a.rs", "tests/a_test.rs"]}}})
+            } else {
+                serde_json::json!({"ok": false, "error": "tests_failed"})
+            };
+            vec![
+                fields(
+                    seq,
+                    "run",
+                    id,
+                    serde_json::json!({"project": "demo", "idea": format!("Build {id}"),
+                        "status": if ok { "completed" } else { "failed" },
+                        "created_at": secs(created), "completed_at": secs(closed),
+                        "oracle_checks": [{"name": "t", "fail_to_pass": true, "accepted_runs": [true, true, true],
+                            "base_passed": false}]}),
+                    None,
+                ),
+                fields(
+                    seq + 1,
+                    "step",
+                    &format!("{id}-i"),
+                    serde_json::json!({"run_id": id, "stage": "implement",
+                        "status": if ok { "succeeded" } else { "failed" }, "cycle": 0,
+                        "started_at": secs(created + 60_000_000), "completed_at": secs(closed - 60_000_000),
+                        "result": result}),
+                    None,
+                ),
+            ]
+        };
+        let mut rows: Vec<JournalRow> = Vec::new();
+        for n in 0..100i64 {
+            let closed = now - 2 * DAY_US - (n % 20) * DAY_US - n * 60_000_000;
+            rows.extend(card_rows(
+                2 * n + 1,
+                &format!("hist-{n}"),
+                closed - 7_200_000_000,
+                closed,
+                true,
+            ));
+        }
+        let id = (0..1_000)
+            .map(|n| format!("live-{n}"))
+            .find(|id| kordlet_domain::command::kit::in_slice(id, scope, 20))
+            .unwrap();
+        let created = now - DAY_US / 2;
+        rows.extend(card_rows(1_001, &id, created, created + 1_800_000_000, true));
+        let rollout = |o: &Observer| -> Value {
+            serde_json::from_str(&o.store().meta(&format!("loop:rollout:{scope}")).unwrap()).unwrap()
+        };
+        let counted_of = |r: &Value| -> Vec<Value> {
+            r["counted"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c[0] == serde_json::json!(id))
+                .cloned()
+                .collect()
+        };
+        let mut o = Observer::new(store, Custody::Isolated).with_kit_channel(Box::new(fake()));
+        o.pass(&mut Rows(rows.clone()), now).unwrap();
+        assert_eq!(o.learning_mode(scope), Mode::Auto, "{:?}", o.effective_mode(scope));
+        let r = rollout(&o);
+        assert_eq!(r["canary_cards"], 1, "{r}");
+        assert_eq!(counted_of(&r).len(), 1);
+        // A restart: the card is not queued again, and the rollout still counts it once.
+        drop(o);
+        let store = EvalStore::open(tmp.path(), Custody::Isolated, IsolationLevel::OsUser).unwrap();
+        let mut o = Observer::new(store, Custody::Isolated).with_kit_channel(Box::new(fake()));
+        o.pass(&mut Rows(rows.clone()), now + 1).unwrap();
+        assert!(o.finished.is_empty(), "not queued again: {:?}", o.finished);
+        let r = rollout(&o);
+        assert_eq!(r["canary_cards"], 1, "{r}");
+        assert_eq!(counted_of(&r).len(), 1);
+        // The card is reopened and fails: its final outcome replaces the first, still one card.
+        rows.extend(card_rows(2_001, &id, created, created + 3_600_000_000, false));
+        o.pass(&mut Rows(rows), now + QUIET_US + 2).unwrap();
+        let r = rollout(&o);
+        assert_eq!(r["canary_cards"], 1, "{r}");
+        let counted = counted_of(&r);
+        assert_eq!(counted.len(), 1);
+        assert_eq!(counted[0][1]["failed"], true, "the final outcome: {counted:?}");
+    }
+
     // The role reports each observed scope's power test to the controller, which decides the owner's `auto` on it:
     // once per change, read by the same rule and against the same target as the eval plane's own.
     #[test]
@@ -2947,6 +3093,69 @@ mod tests {
             events,
             "unchanged: not reported again"
         );
+        // New numbers with the same verdict wait for the hour; a flipped verdict is reported at once.
+        let evidence = |store: &EvalStore, points: &[(u64, f64)], volume: f64| {
+            store.record_power_curve("project:demo", points).unwrap();
+            let observed = Observed {
+                replay_per_window: volume,
+                ..Observed::default()
+            };
+            store.record_observed("project:demo", &observed).unwrap();
+        };
+        let reported_at = |kits: &Arc<std::sync::Mutex<crate::rollback::journal::Kits>>| {
+            use kordlet_domain::View;
+            kits.lock()
+                .unwrap()
+                .view
+                .entity(
+                    kordlet_types::EntityKind::new(kordlet_domain::command::kit::POWER_KIND),
+                    "project:demo",
+                )
+                .and_then(|d| d["at_us"].as_i64())
+        };
+        let first = reported_at(&kits);
+        evidence(o.store(), &[(12, 0.3), (24, 0.5)], 30.0);
+        o.kits = Some(Box::new(FakeKits {
+            kits: kits.clone(),
+            now: now + 10 * 60_000_000,
+            down: false,
+            cas: None,
+            refuse: false,
+        }));
+        o.report_power(now + 10 * 60_000_000);
+        assert_eq!(reported_at(&kits), first, "same verdict within the hour: not yet");
+        o.kits = Some(Box::new(FakeKits {
+            kits: kits.clone(),
+            now: now + POWER_REPORT_EVERY_US + 1,
+            down: false,
+            cas: None,
+            refuse: false,
+        }));
+        o.report_power(now + POWER_REPORT_EVERY_US + 1);
+        assert_eq!(
+            reported_at(&kits),
+            Some(now + POWER_REPORT_EVERY_US + 1),
+            "an hour on: reported"
+        );
+        assert_eq!(
+            power_evidence(&kits.lock().unwrap().view, "project:demo").unwrap().1,
+            30.0
+        );
+        // The verdict flips a minute later: reported at once.
+        evidence(o.store(), &[(12, 0.3), (24, 0.9)], 30.0);
+        let flip = now + POWER_REPORT_EVERY_US + 60_000_000;
+        o.kits = Some(Box::new(FakeKits {
+            kits: kits.clone(),
+            now: flip,
+            down: false,
+            cas: None,
+            refuse: false,
+        }));
+        o.report_power(flip);
+        assert_eq!(reported_at(&kits), Some(flip), "a flipped verdict: reported at once");
+        let fact: Value =
+            serde_json::from_str(&o.store().meta(&format!("{POWER_REPORTED_FACT}project:demo")).unwrap()).unwrap();
+        assert_eq!(fact["passes"], true);
     }
 
     #[test]

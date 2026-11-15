@@ -391,17 +391,13 @@ async fn learning_loop(timed: bool) {
         "{}",
         refused.message()
     );
-    // The controller's custody fact, as its release service journals it; a single-user test host checks as
-    // shared_user, so the test journals the isolated answer through the same function.
-    kordlet_controller::release::record_custody(
-        h.journal(),
-        kordlet_secrets::custody::CustodyCheck {
-            isolation: kordlet_secrets::custody::CustodyIsolation::Isolated,
-            reason: None,
-        },
-        TsUs(w.clock.us()),
-    )
-    .unwrap();
+    // The controller's custody fact, through the path its periodic check takes; a single-user test host checks as
+    // shared_user, so the test hands it the isolated answer.
+    h.record_custody(kordlet_secrets::custody::CustodyCheck {
+        isolation: kordlet_secrets::custody::CustodyIsolation::Isolated,
+        reason: None,
+    })
+    .await;
     let modes = kordlet_api::v2::learning::modes_answer(&h);
     assert_eq!(modes["scopes"][0]["power"]["passes"], true, "{modes}");
     let set = kordlet_api::v2::learning::set_mode(&h, SCOPE, "auto").await.unwrap();
@@ -604,6 +600,7 @@ async fn learning_loop(timed: bool) {
     assert_eq!(histories(&o).of(Some(&candidate)).len(), 10);
     assert_eq!(histories(&o).of(None).len(), HISTORY_CARDS);
     // A restart over the same eval directory queues no held card again and counts none twice.
+    let rollout_before = fact(&o, &format!("loop:rollout:{SCOPE}"));
     release(o);
     let store = EvalStore::open(&w.eval, Custody::Isolated, IsolationLevel::OsUser).unwrap();
     let mut o = Observer::new(store, Custody::Isolated)
@@ -616,6 +613,23 @@ async fn learning_loop(timed: bool) {
         kit_doc(&h)["history"].as_array().unwrap().len(),
         2,
         "nothing journaled again"
+    );
+    let rollout = fact(&o, &format!("loop:rollout:{SCOPE}"));
+    assert_eq!(rollout, rollout_before, "the restart changed nothing in the rollout");
+    let ids: std::collections::BTreeSet<&str> = rollout["counted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c[0].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids.len(),
+        rollout["counted"].as_array().unwrap().len(),
+        "each card counted once"
+    );
+    assert!(
+        !ids.is_empty(),
+        "the monitors counted the candidate's cards until they tripped"
     );
 
     // 6. After the rollback every new card, the old slice's too, is planned from the builtin again.
@@ -674,7 +688,11 @@ async fn in_observe_the_loop_only_counts() {
         .into_iter()
         .map(|e| e.kind)
         .collect();
-    assert_eq!(journaled, ["learning_power.fields_set"], "{journaled:?}");
+    assert_eq!(
+        journaled,
+        ["settings.fields_set", "learning_power.fields_set"],
+        "the power report and the bounded list of scopes with one: {journaled:?}"
+    );
     assert_eq!(kit_doc(&h), Value::Null);
     assert_eq!(
         kordlet_api::v2::learning::modes_answer(&h)["scopes"][0]["mode"],

@@ -74,29 +74,23 @@ async fn the_owner_sets_a_learning_mode_and_each_refusal_names_what_is_missing()
     );
 
     // A shared host refuses shadow and auto, naming why.
-    let journal = state.controller.journal().clone();
     let check = |isolation| kordlet_secrets::custody::CustodyCheck {
         isolation,
-        reason: None,
+        reason: Some(kordlet_secrets::custody::SharedReason::AgentOwnsStore),
     };
-    let now = kordlet_types::TsUs(1_800_000_000_000_000);
-    kordlet_controller::release::record_custody(
-        &journal,
-        check(kordlet_secrets::custody::CustodyIsolation::SharedUser),
-        now,
-    )
-    .unwrap();
+    state
+        .controller
+        .record_custody(check(kordlet_secrets::custody::CustodyIsolation::SharedUser))
+        .await;
     let (status, answer) = send(&router, "POST", "/api/v2/learning/mode", ADMIN, Some(set("auto"))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(error(&answer).contains("this host is shared_user"), "{answer}");
 
     // On an isolated host shadow is set; auto waits for a passing power test the eval role reported.
-    kordlet_controller::release::record_custody(
-        &journal,
-        check(kordlet_secrets::custody::CustodyIsolation::Isolated),
-        now,
-    )
-    .unwrap();
+    state
+        .controller
+        .record_custody(check(kordlet_secrets::custody::CustodyIsolation::Isolated))
+        .await;
     let (status, answer) = send(&router, "POST", "/api/v2/learning/mode", ADMIN, Some(set("shadow"))).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer, json!({"scope": scope, "mode": "shadow", "previous": "observe"}));
@@ -141,4 +135,69 @@ async fn the_owner_sets_a_learning_mode_and_each_refusal_names_what_is_missing()
     assert_eq!(row["set"]["previous"], "shadow");
     assert_eq!(row["power"]["passes"], true);
     assert_eq!(row["power"]["at_volume"], 0.85);
+    assert_eq!((row["effective"].as_str(), &row["why"]), (Some("auto"), &Value::Null));
+
+    // Custody isolation is lost: auto goes back to observe, journaled with the reason, and the view says why.
+    state
+        .controller
+        .record_custody(check(kordlet_secrets::custody::CustodyIsolation::SharedUser))
+        .await;
+    let (_, modes) = send(&router, "GET", "/api/v2/learning/modes", ADMIN, None).await;
+    let row = &modes["scopes"][0];
+    assert_eq!(
+        (row["mode"].as_str(), row["effective"].as_str()),
+        (Some("observe"), Some("observe"))
+    );
+    let why = row["why"].as_str().unwrap();
+    assert!(why.contains("custody isolation was lost (agent owns store)"), "{why}");
+    let last = state
+        .controller
+        .journal()
+        .readers()
+        .events_after(0, 10_000)
+        .unwrap()
+        .into_iter()
+        .rfind(|e| e.kind == "eval.mode_set")
+        .unwrap();
+    assert_eq!(
+        (last.actor.as_str(), last.payload["mode"].as_str()),
+        ("controller", Some("observe"))
+    );
+    // Isolation back: the scope stays in observe until the owner sets auto again.
+    state
+        .controller
+        .record_custody(check(kordlet_secrets::custody::CustodyIsolation::Isolated))
+        .await;
+    let (_, modes) = send(&router, "GET", "/api/v2/learning/modes", ADMIN, None).await;
+    assert_eq!(modes["scopes"][0]["mode"], "observe");
+    let (status, answer) = send(&router, "POST", "/api/v2/learning/mode", ADMIN, Some(set("auto"))).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (_, modes) = send(&router, "GET", "/api/v2/learning/modes", ADMIN, None).await;
+    assert_eq!(
+        modes["scopes"][0]["why"],
+        Value::Null,
+        "the owner's setting clears the demotion"
+    );
+}
+
+#[test]
+fn the_effective_mode_says_why_it_differs() {
+    use kordlet_api::v2::learning::effective_mode;
+    assert_eq!(
+        effective_mode("auto", Some("isolated"), Some(true), None),
+        ("auto".into(), None)
+    );
+    let (m, why) = effective_mode("auto", Some("shared_user"), Some(true), None);
+    assert_eq!(m, "observe");
+    assert!(why.unwrap().contains("this host is shared_user"));
+    let (m, why) = effective_mode("shadow", None, None, None);
+    assert_eq!(m, "observe");
+    assert!(why.unwrap().contains("not been checked"));
+    let (m, why) = effective_mode("auto", Some("isolated"), Some(false), None);
+    assert_eq!(m, "observe");
+    assert!(why.unwrap().contains("passing power test"));
+    assert_eq!(effective_mode("observe", None, None, None), ("observe".into(), None));
+    let (m, why) = effective_mode("observe", Some("shared_user"), None, Some("custody isolation was lost"));
+    assert_eq!(m, "observe");
+    assert!(why.unwrap().starts_with("demoted to observe"));
 }

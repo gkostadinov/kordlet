@@ -7,6 +7,7 @@ import {
   custodyModeText,
   custodyNotice,
   disarmedText,
+  effectiveText,
   durationText,
   isolationText,
   observedLines,
@@ -90,6 +91,12 @@ test("the mode switch says what custody allows and how far the power test is fro
   assert.match(powerReportText({ at_volume: 0.85, volume: 62.4, passes: true }, 0.8), /85% of the time \(enough for auto\)/);
   assert.match(powerReportText(null, 0.8), /No power test reported yet/);
   assert.deepEqual([...MODES], ["off", "observe", "shadow", "auto"]);
+});
+
+test("a scope's mode says what it runs as when that differs", () => {
+  assert.equal(effectiveText({ mode: "auto", effective: "auto" }), "auto");
+  assert.equal(effectiveText({ mode: "auto", effective: "observe" }), "auto (runs as observe)");
+  assert.equal(effectiveText({ mode: "observe" }), "observe");
 });
 
 test("a canary monitor that cannot compare is said to be off", () => {

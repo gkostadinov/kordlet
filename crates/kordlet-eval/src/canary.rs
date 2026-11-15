@@ -170,6 +170,11 @@ pub struct Rollout {
     /// over again.
     #[serde(default)]
     finished: BTreeSet<String>,
+    /// The candidate's cards the monitors took, in order, each with the outcome counted: a card that finishes again
+    /// (reopened, retried) replaces its outcome here, and the monitors are run again over the list, so the canary
+    /// counts a card's final outcome once, as the baseline's history does.
+    #[serde(default)]
+    counted: Vec<(String, CardOutcome)>,
 }
 
 impl Rollout {
@@ -224,6 +229,7 @@ impl Rollout {
             monitors: Monitors::new(Baseline::from_outcomes(history)),
             started: BTreeMap::new(),
             finished: BTreeSet::new(),
+            counted: Vec::new(),
         };
         Ok((cmd, rollout))
     }
@@ -326,8 +332,9 @@ impl Rollout {
     }
 
     /// A card finished with `outcome`. Only a card that ran on the candidate, while the candidate is the live
-    /// champion of `pointer`, feeds the monitors, and each card at most once: a card whose finish was observed
-    /// already is not counted again.
+    /// champion of `pointer`, feeds the monitors, and each card once: a card whose finish was observed already is not
+    /// counted again, and when it finished again with another outcome, that outcome replaces the first
+    /// ([`Rollout::recount`]).
     pub fn observe(&mut self, card_id: &str, outcome: &CardOutcome, pointer: &Pointer, mode: Mode, now: TsUs) -> Step {
         if self.supersede_if_moved(pointer) {
             return Step::Superseded;
@@ -338,7 +345,7 @@ impl Rollout {
         // Recorded as finished before anything else, also when its start was never recorded, so a late
         // `record_start` cannot hold it in flight again.
         if !self.finished.insert(card_id.to_string()) {
-            return Step::Nothing;
+            return self.recount(card_id, outcome);
         }
         let Some(kit) = self.started.remove(card_id) else {
             return Step::Nothing;
@@ -346,6 +353,7 @@ impl Rollout {
         if !self.open() || kit.as_deref() != Some(self.candidate.as_str()) {
             return Step::Nothing;
         }
+        self.counted.push((card_id.to_string(), *outcome));
         if let Some(trip) = self.monitors.observe(outcome) {
             let when = if self.phase == Phase::Canary {
                 "in its canary"
@@ -374,6 +382,53 @@ impl Rollout {
                 }
             }
         }
+    }
+
+    /// A candidate card counted before finished again with `outcome`: its outcome is replaced and the monitors are
+    /// run again from the baseline over every counted card, so a card weighs once with its final outcome. A card the
+    /// rollout counted for nothing (not the candidate's), the same outcome, or a closed rollout changes nothing. A
+    /// card that counted as an infrastructure failure and no longer is (or the other way) moves the phase's count.
+    fn recount(&mut self, card_id: &str, outcome: &CardOutcome) -> Step {
+        if !self.open() {
+            return Step::Nothing;
+        }
+        let Some(i) = self.counted.iter().position(|(id, _)| id == card_id) else {
+            return Step::Nothing;
+        };
+        let before = self.counted[i].1;
+        if before == *outcome {
+            return Step::Nothing;
+        }
+        self.counted[i].1 = *outcome;
+        let mut monitors = Monitors::new(self.monitors.baseline());
+        let mut tripped = None;
+        for (_, o) in &self.counted {
+            if let Some(trip) = monitors.observe(o) {
+                tripped = Some(trip);
+                break;
+            }
+        }
+        self.monitors = monitors;
+        let count = match self.phase {
+            Phase::Canary => &mut self.canary_cards,
+            _ => &mut self.probation_cards,
+        };
+        match (before.infrastructure, outcome.infrastructure) {
+            (true, false) => *count += 1,
+            (false, true) => *count = count.saturating_sub(1),
+            _ => {}
+        }
+        if let Some(trip) = tripped {
+            let when = if self.phase == Phase::Canary {
+                "in its canary"
+            } else {
+                "on probation"
+            };
+            self.phase = Phase::RolledBack;
+            self.tripped = Some(format!("{when}: {}", trip.cause));
+            return Step::Tripped(trip);
+        }
+        Step::Nothing
     }
 
     /// The clock moved: a canary that ran [`CANARY_DAYS`] with at least [`CANARY_MIN_CARDS`] candidate cards and
@@ -1496,6 +1551,63 @@ mod tests {
         old.as_object_mut().unwrap().remove("finished");
         let old: Rollout = serde_json::from_value(old).unwrap();
         assert_eq!(old.canary_cards, 3);
+    }
+
+    // A candidate card that finishes again (reopened, retried) counts once with its final outcome, as the baseline's
+    // history holds it: its outcome replaces the first and the monitors are run again, so enough cards turning bad
+    // trip them, and the count of canary cards does not grow.
+    #[test]
+    fn a_card_that_finishes_again_counts_once_with_its_final_outcome() {
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        let pointer = kits.pointer("project:demo");
+        let b = "b".repeat(64);
+        let ok = CardOutcome {
+            first_pass_ok: true,
+            time_to_done_s: 600.0,
+            ..CardOutcome::default()
+        };
+        let mut bad = ok;
+        bad.first_pass_ok = false;
+        bad.failed = true;
+        bad.repair_rounds = 3;
+        let ids: Vec<String> = (0..12).map(|n| format!("c{n}")).collect();
+        for id in &ids {
+            r.record_start(id, Some(b.clone()));
+            assert_eq!(r.observe(id, &ok, &pointer, Mode::Auto, TsUs(3 * DAY)), Step::Nothing);
+        }
+        assert_eq!(r.canary_cards, 12);
+        assert_eq!(r.counted.len(), 12);
+        // The same outcome again changes nothing.
+        assert_eq!(
+            r.observe(&ids[0], &ok, &pointer, Mode::Auto, TsUs(3 * DAY)),
+            Step::Nothing
+        );
+        // The cards turn bad one by one: each replaces its first outcome; the monitors trip on the final outcomes.
+        let mut tripped = None;
+        for id in &ids {
+            match r.observe(id, &bad, &pointer, Mode::Auto, TsUs(4 * DAY)) {
+                Step::Tripped(t) => {
+                    tripped = Some(t);
+                    break;
+                }
+                Step::Nothing => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(tripped.is_some(), "the final outcomes trip the monitors");
+        assert_eq!(r.canary_cards, 12, "no card counted twice");
+        assert_eq!(r.counted.len(), 12);
+        assert_eq!(r.phase, Phase::RolledBack);
+        // A card the candidate did not serve, finishing again, counts for nothing.
+        let mut other = started(&mut Kits::new());
+        other.record_start("x", Some("a".repeat(64)));
+        other.observe("x", &ok, &pointer, Mode::Auto, TsUs(3 * DAY));
+        assert_eq!(
+            other.observe("x", &bad, &pointer, Mode::Auto, TsUs(3 * DAY)),
+            Step::Nothing
+        );
+        assert!(other.counted.is_empty());
     }
 
     #[test]

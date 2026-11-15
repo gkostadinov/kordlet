@@ -36,11 +36,20 @@
 //!
 //! A command is read strictly (`kit::Cmd::from_json`), must be one the eval plane may issue
 //! (`kit::Cmd::eval_may_issue`: a promotion with its canary, a canary phase move, a rollback to no champion or to a
-//! kit the scope ran before, a pause that is not in force yet), is
+//! kit the scope ran before, a pause that is not in force yet, and the power test's report `RecordPower`), is
 //! journaled as the actor `eval` whatever `by` it claims, and is decided by the domain like any other. A promotion
-//! names a kit whose content the controller holds. Its peer
-//! must run as the controller's user, as for the admin socket; an eval role under its own OS user needs a peer rule
-//! and a reachable directory that are not built yet.
+//! names a kit whose content the controller holds. The owner's mode switch (`SetMode`) and the controller's own
+//! demotion (`DemoteModes`) are never served here.
+//!
+//! **Who reaches it.** The peer must run as the controller's own OS user, as for the admin socket, checked before a
+//! request is read. The deployment topology (`docs/v2/security.md`, Custody isolation; the flip runbook's custody
+//! step) runs the controller, the eval role and the custody process (`fx`) as one dedicated OS user that no agent
+//! runs as; workers and their agents run as other users. Under that topology the same-user rule is what authenticates
+//! the eval role, and no agent can reach this endpoint. That is the only reason the controller trusts what the
+//! channel reports: in particular `RecordPower`, the power test the owner's `auto` is decided on, is taken as the eval
+//! role's own measurement because nothing else can send it. The eval role does not rely on the report either: it
+//! serves `auto` only while its own stored evidence passes (`kordlet_eval::role::Observer::learning_mode`). On a host
+//! where an agent could share the controller's user, custody is `shared_user` and `auto` is refused anyway.
 
 use std::path::Path;
 use std::time::Duration;
@@ -180,7 +189,8 @@ pub const EVAL_VARIANT_BYTES: u64 = 64 * 1024 * 1024;
 /// The blobs are written before the journal records the variant (the record must never claim content the store
 /// does not hold), so a writer that times out after the blobs leaves unrecorded blobs behind; putting the same
 /// variant again records them. Collecting unrecorded blobs is a pass over the content store that is not built yet.
-/// Puts are serialized from the cap check to the record, so the caps hold under concurrent connections.
+/// A put reserves its place before it writes ([`reserve`]), so the caps hold under concurrent connections without a
+/// lock held across the write.
 fn kit_put(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Value {
     use kordlet_domain::command::kit::{Cmd, Reply as KitReply, scope_layer};
     use kordlet_kit::format::{KitFile, KitTree, Layer};
@@ -220,33 +230,14 @@ fn kit_put(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Value {
     if kordlet_kit::hash::tree_hash(&tree) != variant {
         return error("the files do not hash to the variant named");
     }
-    // The eval endpoint serves connections concurrently: the caps are checked and the variant recorded under one
-    // lock, so two puts cannot both pass a cap that only one of them fits.
-    static PUTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one_at_a_time = PUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let held = handle.live().docs_of(&kordlet_types::EntityKind::new(
-        kordlet_domain::command::kit::VARIANT_KIND,
-    ));
-    if !held.iter().any(|d| d.id == variant) {
-        let in_scope = held
-            .iter()
-            .filter(|d| d.doc.get("scope").and_then(Value::as_str) == Some(scope))
-            .count();
-        if in_scope >= EVAL_VARIANTS_PER_SCOPE {
-            return error(format!(
-                "the scope holds {EVAL_VARIANTS_PER_SCOPE} variants already, the most the eval plane may put"
-            ));
-        }
-        let total: u64 = held
-            .iter()
-            .filter_map(|d| d.doc.get("bytes").and_then(Value::as_u64))
-            .sum();
-        if total + bytes as u64 > EVAL_VARIANT_BYTES {
-            return error(format!(
-                "the variants hold {total} bytes; this one would pass the eval plane's {EVAL_VARIANT_BYTES}"
-            ));
-        }
-    }
+    // The eval endpoint serves connections concurrently. A put reserves its place under a short lock: the caps
+    // count the recorded variants and the puts still in flight, so two puts cannot both pass a cap only one of them
+    // fits, and no lock is held across the store write or the writer's answer. The reservation is released when
+    // this put ends, however it ends.
+    let _reserved = match reserve(handle, scope, variant, bytes as u64) {
+        Ok(r) => r,
+        Err(why) => return error(why),
+    };
     let policy = match kordlet_kit::validate::Policy::from_env() {
         Ok(p) => p,
         Err(e) => return error(e),
@@ -271,6 +262,58 @@ fn kit_put(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Value {
         Ok(Err(e)) => error(e),
         Err(_) => error("the writer did not answer in time"),
     }
+}
+
+/// The variants being put right now, by variant: their scope and size.
+static IN_FLIGHT: std::sync::Mutex<std::collections::BTreeMap<String, (String, u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A place among the puts in flight, released when dropped.
+struct Reservation(Option<String>);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(variant) = self.0.take() {
+            IN_FLIGHT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&variant);
+        }
+    }
+}
+
+/// Checks the eval plane's caps for a new `variant` of `scope` and `bytes`, counting the variants the journal
+/// records and the puts in flight, and reserves its place; a variant recorded or in flight already needs none.
+fn reserve(handle: &Handle, scope: &str, variant: &str, bytes: u64) -> Result<Reservation, String> {
+    let mut flight = IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let held = handle.live().docs_of(&kordlet_types::EntityKind::new(
+        kordlet_domain::command::kit::VARIANT_KIND,
+    ));
+    if held.iter().any(|d| d.id == variant) || flight.contains_key(variant) {
+        return Ok(Reservation(None));
+    }
+    let in_scope = held
+        .iter()
+        .filter(|d| d.doc.get("scope").and_then(Value::as_str) == Some(scope))
+        .count()
+        + flight.values().filter(|(s, _)| s == scope).count();
+    if in_scope >= EVAL_VARIANTS_PER_SCOPE {
+        return Err(format!(
+            "the scope holds {EVAL_VARIANTS_PER_SCOPE} variants already, the most the eval plane may put"
+        ));
+    }
+    let total: u64 = held
+        .iter()
+        .filter_map(|d| d.doc.get("bytes").and_then(Value::as_u64))
+        .sum::<u64>()
+        + flight.values().map(|(_, b)| b).sum::<u64>();
+    if total + bytes > EVAL_VARIANT_BYTES {
+        return Err(format!(
+            "the variants hold {total} bytes; this one would pass the eval plane's {EVAL_VARIANT_BYTES}"
+        ));
+    }
+    flight.insert(variant.to_string(), (scope.to_string(), bytes));
+    Ok(Reservation(Some(variant.to_string())))
 }
 
 /// Sends one admin request to a running controller (the client side of `kordlet admin`).

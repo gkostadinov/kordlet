@@ -130,6 +130,13 @@ export function disarmedText(off) {
 /** The learning modes the owner may pick, least to most. */
 export const MODES = /** @type {const} */ (["off", "observe", "shadow", "auto"]);
 
+/** A scope's mode, and the mode it runs in when that differs. @param {any} r a row of `/api/v2/learning/modes` */
+export function effectiveText(r) {
+  const mode = String(r?.mode ?? "observe");
+  const effective = String(r?.effective ?? mode);
+  return effective === mode ? mode : `${mode} (runs as ${effective})`;
+}
+
 /** What custody allows, above the mode switch. @param {string | null | undefined} custody */
 export function custodyModeText(custody) {
   if (custody === "isolated") return "Custody is isolated on this machine: every mode may be set.";
@@ -218,7 +225,8 @@ export function register(app) {
           rows.map((/** @type {any} */ r) =>
             el("li", { "data-scope": String(r.scope) }, [
               el("strong", { text: String(r.scope) }),
-              el("span", { text: ` ${r.mode}` }),
+              el("span", { text: ` ${effectiveText(r)}` }),
+              ...(r.why ? [el("p", { class: "learning-notice", role: "note", text: String(r.why) })] : []),
               el("p", { class: "muted", text: powerReportText(r.power, answer?.power_target) }),
               modeSwitch(String(r.scope), String(r.mode)),
             ]),

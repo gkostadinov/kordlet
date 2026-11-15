@@ -58,6 +58,21 @@ records `custody_isolation`: `isolated` when the custody store belongs to an OS 
 that host, and a canary on every bypass enrollment fails to read it; otherwise `shared_user`. On a `shared_user`
 host the controller issues no tier 2 or 3 permit, signs no fleet release, and holds no provider key of its own.
 
+**Topology.** The controller, the eval role and the custody process run as one dedicated OS user that no agent
+runs as; workers and their agents run as other users. The flip runbook sets this up in its custody step, with the
+owner's approval. Under this topology:
+
+- The controller's local sockets (the admin socket and the eval channel) accept only peers of that same user, so the
+  same-user rule is what authenticates the eval role, and no agent can reach either socket.
+- The controller trusts what the eval channel reports only for that reason. The eval role's power-test report
+  (`RecordPower`), on which the owner's `auto` is decided, is taken as the role's own measurement because nothing
+  else can send it. The role does not rely on it either: it serves `auto` only while its own stored evidence passes.
+  The controller keeps power reports for a bounded number of scopes.
+- `shadow` and `auto` need `isolated`. The controller checks custody isolation at start and again periodically.
+  When the fact turns `shared_user`, every scope in `shadow` or `auto` is put back to `observe`, journaled with the
+  reason. It does not return by itself when isolation comes back: the owner sets the mode again. The Learning view
+  and `GET /api/v2/learning/modes` show each scope's mode, the mode it effectively runs in, and why.
+
 ## Residual risks
 
 - **Subscription logins.** An agent CLI on a subscription login keeps its token where a process running as the

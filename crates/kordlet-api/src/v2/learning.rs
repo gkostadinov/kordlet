@@ -289,8 +289,49 @@ pub async fn set_mode(controller: &kordlet_controller::Handle, scope: &str, mode
     }
 }
 
-/// Every scope with a mode set or power evidence reported: its mode, who set it and when, and the evidence with the
-/// power at the observed volume against the target.
+/// The mode a scope effectively runs in, and why when it is not the journaled one: a mode that needs custody
+/// isolation on a host without it, or `auto` without a passing power test, runs as `observe` (the eval role refuses
+/// them the same way). A demotion's reason is said as it was journaled.
+pub fn effective_mode(
+    mode: &str,
+    custody: Option<&str>,
+    passes: Option<bool>,
+    demoted: Option<&str>,
+) -> (String, Option<String>) {
+    if let Some(why) = demoted {
+        return (mode.to_string(), Some(format!("demoted to observe: {why}")));
+    }
+    let needs_isolation = mode == "shadow" || mode == "auto";
+    match custody {
+        Some("isolated") => {}
+        _ if !needs_isolation => {}
+        Some(other) => {
+            return (
+                "observe".into(),
+                Some(format!("{mode} needs custody isolation; this host is {other}")),
+            );
+        }
+        None => {
+            return (
+                "observe".into(),
+                Some(format!(
+                    "{mode} needs custody isolation, which has not been checked yet"
+                )),
+            );
+        }
+    }
+    if mode == "auto" && passes != Some(true) {
+        return (
+            "observe".into(),
+            Some("auto needs a passing power test at the scope's volume".into()),
+        );
+    }
+    (mode.to_string(), None)
+}
+
+/// Every scope with a mode set or power evidence reported: its journaled mode, the mode it effectively runs in and
+/// why ([`effective_mode`]), who set it and when, and the evidence with the power at the observed volume against
+/// the target.
 pub fn modes_answer(controller: &kordlet_controller::Handle) -> Value {
     use kordlet_domain::command::kit::{MODE_KIND, POWER_KIND, POWER_TARGET, learning_mode, power_at_volume};
     let live = controller.live();
@@ -301,6 +342,7 @@ pub fn modes_answer(controller: &kordlet_controller::Handle) -> Value {
             .collect()
     };
     let (modes, power) = (docs(MODE_KIND), docs(POWER_KIND));
+    let custody = custody_isolation(controller.journal());
     let scopes: std::collections::BTreeSet<&String> = modes.keys().chain(power.keys()).collect();
     let rows: Vec<Value> = scopes
         .into_iter()
@@ -320,11 +362,15 @@ pub fn modes_answer(controller: &kordlet_controller::Handle) -> Value {
                 serde_json::json!({"points": points, "volume": volume, "at_volume": at_volume,
                     "passes": at_volume >= POWER_TARGET, "at_us": d.get("at_us")})
             });
-            serde_json::json!({"scope": scope, "mode": learning_mode(&*live, scope), "set": set, "power": evidence})
+            let mode = learning_mode(&*live, scope);
+            let demoted = modes.get(scope).and_then(|d| d.get("demoted")).and_then(Value::as_str);
+            let passes = evidence.as_ref().and_then(|e| e.get("passes")).and_then(Value::as_bool);
+            let (effective, why) = effective_mode(&mode, custody.as_deref(), passes, demoted);
+            serde_json::json!({"scope": scope, "mode": mode, "effective": effective, "why": why, "set": set,
+                "power": evidence})
         })
         .collect();
-    serde_json::json!({"custody": custody_isolation(controller.journal()), "power_target": POWER_TARGET,
-        "scopes": rows})
+    serde_json::json!({"custody": custody, "power_target": POWER_TARGET, "scopes": rows})
 }
 
 async fn get_modes(State(state): State<AppState>, caller: Identity) -> Result<Response, ApiError> {

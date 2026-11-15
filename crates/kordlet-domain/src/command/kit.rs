@@ -30,7 +30,10 @@
 //! in already. The power test's evidence is what the eval role measured and reported (`RecordPower`, the
 //! `learning_power:<scope>` document): the eval directory may belong to another OS user, so the controller decides on
 //! what the role journaled, not on files it may not read. A refusal names what is missing. The current mode is the
-//! `learning_mode:<scope>` document; a scope never set is in `observe`, as the role runs it.
+//! `learning_mode:<scope>` document; a scope never set is in `observe`, as the role runs it. `DemoteModes` is the
+//! controller's own answer to losing custody isolation: every scope in `shadow` or `auto` goes back to `observe`,
+//! journaled with the reason, and stays there until the owner sets it again on an isolated host. Power reports are
+//! kept for at most [`POWER_SCOPES_MAX`] scopes.
 
 use kordlet_types::events::eval::{AuditFailed, EvalEvent, ModeSet};
 use kordlet_types::events::kit::{CanarySet, ChampionSet, KitEvent, PromotionsSet};
@@ -110,6 +113,14 @@ pub enum Cmd {
         custody: Option<String>,
         by: String,
     },
+    /// The controller lost custody isolation (`custody` is the new fact, never `isolated`): `scopes`, the ones it
+    /// holds in `shadow` or `auto`, go back to `observe` with `reason`. A scope no longer in those modes is left alone.
+    DemoteModes {
+        scopes: Vec<String>,
+        custody: String,
+        reason: String,
+        by: String,
+    },
     /// The eval role reports `scope`'s power test: its power curve (`(cases, power)` points) and the replay cases it
     /// observes per gate window. Reporting the same evidence again changes nothing.
     RecordPower {
@@ -150,6 +161,10 @@ pub enum Reply {
         scope: String,
         new: bool,
     },
+    /// The scopes that went back to `observe`.
+    ModesDemoted {
+        scopes: Vec<String>,
+    },
 }
 
 /// The learning modes, least to most.
@@ -162,6 +177,10 @@ pub const POWER_KIND: &str = "learning_power";
 pub const POWER_TARGET: f64 = 0.8;
 /// The most points a reported power curve may hold.
 pub const POWER_POINTS_MAX: usize = 32;
+/// The most scopes the controller keeps a power report for.
+pub const POWER_SCOPES_MAX: usize = 256;
+/// The setting that lists the scopes with a power report, which bounds them.
+pub const POWER_SCOPES_SETTING: &str = "learning_power_scopes";
 
 /// A scope's learning mode: `observe` until the owner sets one.
 pub fn learning_mode(view: &dyn View, scope: &str) -> String {
@@ -610,7 +629,69 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             volume,
             by,
         } => record_power(ctx, scope, points, volume, by),
+        Cmd::DemoteModes {
+            scopes,
+            custody,
+            reason,
+            by,
+        } => demote_modes(ctx, scopes, custody, reason, by),
     }
+}
+
+fn demote_modes(
+    ctx: &mut Ctx<'_>,
+    scopes: Vec<String>,
+    custody: String,
+    reason: String,
+    by: String,
+) -> Result<Decision, Rejection> {
+    if custody == "isolated" {
+        return Err(Rejection::BadRequest(
+            "modes are demoted only when custody isolation is lost".into(),
+        ));
+    }
+    let reason = one_line(Some(reason), CAUSE_MAX, "a reason")?.unwrap_or_default();
+    if reason.is_empty() {
+        return Err(Rejection::BadRequest("a demotion says why in plain words".into()));
+    }
+    let mut events = Vec::new();
+    let mut demoted = Vec::new();
+    for scope in scopes {
+        check_scope(&scope)?;
+        let previous = learning_mode(ctx.view, &scope);
+        if previous != "shadow" && previous != "auto" {
+            continue;
+        }
+        let mut set = Map::new();
+        set.insert("scope".into(), json!(scope));
+        set.insert("mode".into(), json!("observe"));
+        set.insert("previous".into(), json!(previous));
+        set.insert("custody".into(), json!(custody));
+        set.insert("by".into(), json!(by));
+        set.insert("at_us".into(), json!(ctx.now.0));
+        set.insert("demoted".into(), json!(reason));
+        let mut doc = crate::view::fields_set(kordlet_types::EntityKind::new(MODE_KIND), &scope, set, Vec::new());
+        doc.actor = by.clone();
+        events.push(NewEvent {
+            stream: format!("eval:mode:{scope}"),
+            event: Event::Eval(EvalEvent::ModeSet(ModeSet {
+                scope: scope.clone(),
+                mode: "observe".into(),
+                previous,
+                custody: custody.clone(),
+                by: by.clone(),
+                at_us: ctx.now.0,
+            })),
+            actor: by.clone(),
+            cause: Some(reason.clone()),
+            corr: None,
+        });
+        events.push(doc);
+        demoted.push(scope);
+    }
+    let mut d = Decision::events(events);
+    d.reply = crate::Reply::Kit(Reply::ModesDemoted { scopes: demoted });
+    Ok(d)
 }
 
 fn set_mode(
@@ -680,7 +761,12 @@ fn set_mode(
     set.insert("custody".into(), json!(custody));
     set.insert("by".into(), json!(by));
     set.insert("at_us".into(), json!(ctx.now.0));
-    let mut doc = crate::view::fields_set(kordlet_types::EntityKind::new(MODE_KIND), &scope, set, Vec::new());
+    let mut doc = crate::view::fields_set(
+        kordlet_types::EntityKind::new(MODE_KIND),
+        &scope,
+        set,
+        vec!["demoted".to_string()],
+    );
     doc.actor = by.clone();
     let journaled = NewEvent {
         stream: format!("eval:mode:{scope}"),
@@ -729,6 +815,23 @@ fn record_power(
     if power_evidence(ctx.view, &scope).is_some_and(|(p, v)| p == points && v == volume) {
         return Ok(Decision::reply(reply(false)));
     }
+    let mut known: Vec<String> = ctx
+        .view
+        .setting(POWER_SCOPES_SETTING)
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let mut events = Vec::new();
+    if !known.contains(&scope) {
+        if known.len() >= POWER_SCOPES_MAX {
+            return Err(Rejection::BadRequest(format!(
+                "power reports are kept for at most {POWER_SCOPES_MAX} scopes"
+            )));
+        }
+        known.push(scope.clone());
+        let mut list = crate::entities::settings::put(POWER_SCOPES_SETTING, json!(known));
+        list.actor = by.clone();
+        events.push(list);
+    }
     let mut set = Map::new();
     set.insert("scope".into(), json!(scope));
     set.insert("points".into(), json!(points));
@@ -738,7 +841,8 @@ fn record_power(
     set.insert("at_us".into(), json!(ctx.now.0));
     let mut event = crate::view::fields_set(kordlet_types::EntityKind::new(POWER_KIND), &scope, set, Vec::new());
     event.actor = by;
-    let mut d = Decision::events(vec![event]);
+    events.push(event);
+    let mut d = Decision::events(events);
     d.reply = reply(true);
     Ok(d)
 }
@@ -1155,6 +1259,12 @@ impl Cmd {
                 volume,
                 by,
             } => json!({"op": "record_power", "scope": scope, "points": points, "volume": volume, "by": by}),
+            Cmd::DemoteModes {
+                scopes,
+                custody,
+                reason,
+                by,
+            } => json!({"op": "demote_modes", "scopes": scopes, "custody": custody, "reason": reason, "by": by}),
         }
     }
 
@@ -1172,6 +1282,7 @@ impl Cmd {
             "record_variant" => &["op", "scope", "variant", "files", "bytes", "by"],
             "set_mode" => &["op", "scope", "mode", "custody", "by"],
             "record_power" => &["op", "scope", "points", "volume", "by"],
+            "demote_modes" => &["op", "scopes", "custody", "reason", "by"],
             other => return Err(format!("unknown kit command {other:?}")),
         };
         if let Some(k) = o.keys().find(|k| !allowed.contains(&k.as_str())) {
@@ -1226,6 +1337,16 @@ impl Cmd {
                     .ok_or("volume must be a number")?,
                 by: wire_str(o, "by")?,
             },
+            "demote_modes" => Cmd::DemoteModes {
+                scopes: o
+                    .get("scopes")
+                    .cloned()
+                    .and_then(|s| serde_json::from_value(s).ok())
+                    .ok_or("scopes must be a list of scopes")?,
+                custody: wire_str(o, "custody")?,
+                reason: wire_str(o, "reason")?,
+                by: wire_str(o, "by")?,
+            },
             _ => Cmd::SetPromotions {
                 scope: wire_str(o, "scope")?,
                 paused: o
@@ -1254,6 +1375,7 @@ impl Cmd {
             | Cmd::RecordVariant { scope, .. }
             | Cmd::SetMode { scope, .. }
             | Cmd::RecordPower { scope, .. } => scope,
+            Cmd::DemoteModes { scopes, .. } => scopes.first().map_or("", String::as_str),
         }
     }
 
@@ -1266,7 +1388,8 @@ impl Cmd {
             | Cmd::SetPromotions { by, .. }
             | Cmd::RecordVariant { by, .. }
             | Cmd::SetMode { by, .. }
-            | Cmd::RecordPower { by, .. } => *by = who.to_string(),
+            | Cmd::RecordPower { by, .. }
+            | Cmd::DemoteModes { by, .. } => *by = who.to_string(),
         }
     }
 
@@ -1285,6 +1408,7 @@ impl Cmd {
             // What the role measured is the role's to report; which mode a scope runs in is the owner's alone.
             Cmd::RecordPower { .. } => Ok(()),
             Cmd::SetMode { .. } => Err("only the owner sets a scope's learning mode"),
+            Cmd::DemoteModes { .. } => Err("only the controller demotes modes, on its own custody check"),
         }
     }
 }
@@ -1362,6 +1486,12 @@ mod wire_tests {
                 volume: 62.5,
                 by: "eval".into(),
             },
+            Cmd::DemoteModes {
+                scopes: vec!["project:demo".into(), "global".into()],
+                custody: "shared_user".into(),
+                reason: "custody isolation was lost".into(),
+                by: "controller".into(),
+            },
         ]
     }
 
@@ -1392,7 +1522,7 @@ mod wire_tests {
     #[test]
     fn the_eval_plane_may_roll_back_promote_and_pause_but_not_move_or_resume() {
         let allowed: Vec<bool> = all().iter().map(|c| c.eval_may_issue().is_ok()).collect();
-        assert_eq!(allowed, vec![true, false, true, true, true, false, false, true]);
+        assert_eq!(allowed, vec![true, false, true, true, true, false, false, true, false]);
         let mut c = all()[1].clone();
         c.set_by("eval");
         assert!(matches!(c, Cmd::SetChampion { ref by, .. } if by == "eval"));
@@ -1462,8 +1592,6 @@ mod tests {
         submit(view, cmd, 1_800_000_000_000_000).map(|_| ())
     }
 
-    // A variant whose content the controller stored is recorded once, under the actor that stored it; recording it
-    // again writes nothing; a bad hash or scope is refused; the eval plane cannot record one without its content.
     // The owner's learning mode, by the eval plane's rules: shadow and auto only on an isolated host, auto only with a
     // passing power test the role reported, never the mode the scope is in, and each refusal names what is missing.
     #[test]
@@ -1526,7 +1654,8 @@ mod tests {
             submit(&mut view, power(vec![(12, 0.3), (60, 0.5)], 62.4), 4)
                 .unwrap()
                 .len(),
-            1
+            2,
+            "the report and the bounded list of scopes with one"
         );
         let why = refusal(submit(&mut view, set("auto", Some("isolated"), "owner"), 5));
         assert!(
@@ -1564,6 +1693,94 @@ mod tests {
         assert_eq!(power_at_volume(&[(12, 0.3), (60, 0.85)], 11.0), 0.0);
     }
 
+    // Losing custody isolation sends every scope in shadow or auto back to observe, journaled with the reason; it
+    // stays there when isolation returns, until the owner sets the mode again, which clears the reason.
+    #[test]
+    fn a_lost_custody_demotes_shadow_and_auto_until_the_owner_sets_them_again() {
+        let mut view = MemView::new();
+        let set = |scope: &str, mode: &str| Cmd::SetMode {
+            scope: scope.into(),
+            mode: mode.into(),
+            custody: Some("isolated".into()),
+            by: "owner".into(),
+        };
+        submit(&mut view, set("project:demo", "shadow"), 1).unwrap();
+        submit(&mut view, set("global", "off"), 1).unwrap();
+        let demote = |custody: &str| Cmd::DemoteModes {
+            scopes: vec!["project:demo".into(), "global".into(), "project:other".into()],
+            custody: custody.into(),
+            reason: "custody isolation was lost: the custody store is readable by agents".into(),
+            by: "controller".into(),
+        };
+        assert!(
+            submit(&mut view, demote("isolated"), 2).is_err(),
+            "only on a lost isolation"
+        );
+        let events = submit(&mut view, demote("shared_user"), 3).unwrap();
+        assert_eq!(events.len(), 2, "one scope was in shadow: {events:?}");
+        let Event::Eval(EvalEvent::ModeSet(m)) = &events[0].event else {
+            panic!("{events:?}")
+        };
+        assert_eq!(
+            (
+                m.scope.as_str(),
+                m.mode.as_str(),
+                m.previous.as_str(),
+                m.custody.as_str()
+            ),
+            ("project:demo", "observe", "shadow", "shared_user")
+        );
+        assert!(
+            events[0]
+                .cause
+                .as_deref()
+                .unwrap()
+                .starts_with("custody isolation was lost")
+        );
+        assert_eq!(learning_mode(&view, "project:demo"), "observe");
+        assert_eq!(learning_mode(&view, "global"), "off", "off is left alone");
+        let doc = view
+            .entity(kordlet_types::EntityKind::new(MODE_KIND), "project:demo")
+            .unwrap();
+        assert!(doc["demoted"].as_str().is_some());
+        assert!(
+            submit(&mut view, demote("shared_user"), 4).unwrap().is_empty(),
+            "nothing left to demote"
+        );
+        // Isolation back: nothing returns by itself; the owner's setting clears the reason.
+        submit(&mut view, set("project:demo", "shadow"), 5).unwrap();
+        let doc = view
+            .entity(kordlet_types::EntityKind::new(MODE_KIND), "project:demo")
+            .unwrap();
+        assert!(doc.get("demoted").is_none(), "{doc}");
+    }
+
+    // Power reports are kept for a bounded number of scopes.
+    #[test]
+    fn power_reports_are_kept_for_a_bounded_number_of_scopes() {
+        let mut view = MemView::new();
+        let report = |scope: String| Cmd::RecordPower {
+            scope,
+            points: vec![(12, 0.5)],
+            volume: 3.0,
+            by: "eval".into(),
+        };
+        for n in 0..POWER_SCOPES_MAX {
+            submit(&mut view, report(format!("project:p{n}")), 1).unwrap();
+        }
+        let refused = submit(&mut view, report("project:one-more".into()), 2);
+        assert!(
+            matches!(refused, Err(Rejection::BadRequest(ref m)) if m.contains("at most")),
+            "{refused:?}"
+        );
+        assert!(
+            submit(&mut view, report("project:p0".into()), 3).is_ok(),
+            "a known scope reports again"
+        );
+    }
+
+    // A variant whose content the controller stored is recorded once, under the actor that stored it; recording it
+    // again writes nothing; a bad hash or scope is refused; the eval plane cannot record one without its content.
     #[test]
     fn a_stored_variant_is_recorded_once_by_its_actor() {
         let mut view = MemView::new();

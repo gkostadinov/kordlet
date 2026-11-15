@@ -51,6 +51,9 @@ pub struct Limits {
     pub free_bytes: FreeBytes,
     /// How often the disk guard checks whether a full disk has space again; zero turns the loop off.
     pub disk_check_interval: Duration,
+    /// How often the custody isolation fact is checked again after start ([`Handle::check_custody`]); zero turns the
+    /// loop off.
+    pub custody_check_interval: Duration,
     /// How long the writer keeps the receipt of a submission's idempotency key; `None` keeps it forever.
     pub idem_ttl_us: Option<i64>,
     /// Events at the head of the chain that start-up verifies.
@@ -68,6 +71,7 @@ impl Default for Limits {
             disk_floor_bytes: kordlet_journal::reserve::MIN_FREE_BYTES,
             free_bytes: kordlet_proc::sysfacts::free_disk,
             disk_check_interval: Duration::from_secs(5),
+            custody_check_interval: Duration::from_secs(600),
             idem_ttl_us: Some(7 * 24 * 3600 * 1_000_000),
             tail_check: 1024,
             ingress_queue: 4096,
@@ -408,6 +412,77 @@ impl Handle {
         Box::pin(async move { crate::disk_guard::check(&core).await })
     }
 
+    /// One check of the custody isolation fact (it also runs every `Limits::custody_check_interval`; the release
+    /// service checks it at start): the host's custody store and eval directory checked again, the fact journaled when
+    /// it changed ([`Handle::record_custody`]). Only a controller that holds the write authority checks, as at start.
+    pub fn check_custody(&self) -> BoxFut<'static, ()> {
+        let handle = self.clone();
+        Box::pin(async move {
+            let journal = handle.journal().clone();
+            let check = tokio::task::spawn_blocking(move || {
+                (journal.readers().epoch().unwrap_or(0) != 0).then(|| crate::release::local_custody(journal.dir()))
+            })
+            .await;
+            if let Ok(Some(check)) = check {
+                handle.record_custody(check).await;
+            }
+        })
+    }
+
+    /// Journals the custody fact `check` when it changed, and, when it is not isolated, sends every scope in `shadow`
+    /// or `auto` back to `observe` (`kit::Cmd::DemoteModes`) with the reason: those modes need isolation, and they do
+    /// not come back by themselves when it returns; the owner sets them again.
+    pub fn record_custody(&self, check: kordlet_secrets::custody::CustodyCheck) -> BoxFut<'static, ()> {
+        let handle = self.clone();
+        Box::pin(async move {
+            let journal = handle.journal().clone();
+            let now = journal.clock().now();
+            let recorded =
+                tokio::task::spawn_blocking(move || crate::release::record_custody(&journal, check, now)).await;
+            let isolation = match recorded {
+                Ok(Ok(isolation)) => isolation,
+                Ok(Err(e)) => {
+                    tracing::warn!(target: "kordlet::custody", error = %e, "the custody isolation fact could not be recorded");
+                    return;
+                }
+                Err(_) => return,
+            };
+            if isolation == kordlet_secrets::custody::CustodyIsolation::Isolated {
+                return;
+            }
+            let scopes: Vec<String> = handle
+                .live()
+                .docs_of(&kordlet_types::EntityKind::new(kordlet_domain::command::kit::MODE_KIND))
+                .into_iter()
+                .filter(|d| matches!(d.doc.get("mode").and_then(Value::as_str), Some("shadow" | "auto")))
+                .map(|d| d.id)
+                .collect();
+            if scopes.is_empty() {
+                return;
+            }
+            let why = check
+                .reason
+                .and_then(|r| serde_json::to_value(r).ok())
+                .and_then(|v| v.as_str().map(|s| s.replace('_', " ")))
+                .unwrap_or_else(|| "not isolated".to_string());
+            let cmd = kordlet_domain::command::kit::Cmd::DemoteModes {
+                scopes,
+                custody: "shared_user".into(),
+                reason: format!(
+                    "custody isolation was lost ({why}); shadow and auto need it, and come back only when the owner \
+                     sets them again on an isolated host"
+                ),
+                by: "controller".into(),
+            };
+            if let Err(e) = handle
+                .submit(Submission::new(Command::Kit(cmd), Actor::new("controller")))
+                .await
+            {
+                tracing::warn!(target: "kordlet::custody", error = ?e, "the learning modes could not be demoted");
+            }
+        })
+    }
+
     /// Runs `f` when the controller shuts down (a service stopping a blocking listener).
     pub fn on_shutdown(&self, f: Box<dyn FnOnce() + Send>) {
         lock(&self.core.hooks).push(f);
@@ -564,6 +639,16 @@ pub fn try_start_with(
         }));
     }
     let handle = Handle { core: core.clone() };
+    if !cfg.limits.custody_check_interval.is_zero() {
+        let every = cfg.limits.custody_check_interval;
+        let h = handle.clone();
+        core.spawn(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                h.check_custody().await;
+            }
+        }));
+    }
     let deps = ServiceDeps {
         handle: handle.clone(),
         config: cfg,
