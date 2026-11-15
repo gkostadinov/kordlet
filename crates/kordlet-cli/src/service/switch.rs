@@ -291,6 +291,51 @@ pub struct LastSwitch {
     pub to: String,
 }
 
+/// A switch in progress, written before the first service is touched and removed once the switch has ended either
+/// way. Left behind only when the switch process itself died part way; `kordlet service revert` then restores `from`
+/// (it may have been stopped first, see [`switch`]) and stops and disables `to`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Switching {
+    pub from: String,
+    pub to: String,
+    /// Whether `from` was stopped before `to` started (they share a state directory).
+    pub stop_first: bool,
+}
+
+fn switching_path(host: &Host) -> PathBuf {
+    host.state_root().join("switching.json")
+}
+
+/// The switch an earlier, interrupted run left in progress, if any.
+pub fn interrupted_switch(host: &Host) -> Option<Switching> {
+    std::fs::read(switching_path(host))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// Undoes a switch that was interrupted part way: `to` is stopped and disabled, `from` is enabled and started again.
+pub fn recover(host: &Host, interrupted: &Switching, manager: &mut dyn Manager) -> Result<(), ServiceError> {
+    let new_cmds = host.commands(&interrupted.to);
+    let old_cmds = host.commands(&interrupted.from);
+    for argv in new_cmds.stop.iter().chain(&new_cmds.disable) {
+        let _ = manager.run(argv);
+    }
+    run_all(manager, &old_cmds.load)
+        .and_then(|()| run_all(manager, &old_cmds.enable))
+        .and_then(|()| run_all(manager, &old_cmds.start))
+        .map_err(|e| ServiceError::Manager(format!("{} could not be started again: {e}", interrupted.from)))?;
+    if let Some(mut new) = read_receipt(host, &interrupted.to)? {
+        new.enabled = false;
+        write_receipt(host, &new)?;
+    }
+    if let Some(mut old) = read_receipt(host, &interrupted.from)? {
+        old.enabled = true;
+        write_receipt(host, &old)?;
+    }
+    let _ = std::fs::remove_file(switching_path(host));
+    Ok(())
+}
+
 fn read_receipt(host: &Host, name: &str) -> Result<Option<Receipt>, ServiceError> {
     let path = host.state(name).join("receipt.json");
     match std::fs::read(&path) {
@@ -524,6 +569,12 @@ pub fn switch(
     }
     let old = read_receipt(host, from)?.ok_or_else(|| ServiceError::Invalid(format!("no receipt for {from}")))?;
     let new = read_receipt(host, to)?.ok_or_else(|| ServiceError::Invalid(format!("no receipt for {to}")))?;
+    if let Some(left) = interrupted_switch(host) {
+        return Err(ServiceError::Invalid(format!(
+            "a switch from {} to {} was interrupted; run `kordlet service revert` to restore {} first",
+            left.from, left.to, left.from
+        )));
+    }
     if !detached {
         let mut argv = self_argv.to_vec();
         argv.push("--detached".to_string());
@@ -535,11 +586,29 @@ pub fn switch(
     // A commit left by an earlier run must not count as this start's.
     let _ = std::fs::remove_file(new.install.join("run").join(format!("{}.commit", new.role)));
     // A new service that cannot start beside the old one gets the old one stopped first (not disabled).
+    // A new service that cannot start beside the old one gets the old one stopped first (not disabled). That stops
+    // the old one's running work as its service manager stops it: switch an idle worker.
     let stop_first = manager.state_held(&new);
-    if stop_first {
-        run_all(manager, &old_cmds.stop).map_err(|e| {
-            ServiceError::Manager(format!("{from} could not be stopped to hand its state to {to}: {e}"))
-        })?;
+    let marker = Switching {
+        from: from.to_string(),
+        to: to.to_string(),
+        stop_first,
+    };
+    write_private(
+        &switching_path(host),
+        &serde_json::to_vec_pretty(&marker).unwrap_or_default(),
+    )?;
+    let ended = |result| {
+        let _ = std::fs::remove_file(switching_path(host));
+        result
+    };
+    if stop_first && let Err(e) = run_all(manager, &old_cmds.stop) {
+        // Part of it may have stopped: it is started again, as it was.
+        let restarted = run_all(manager, &old_cmds.start);
+        return ended(Err(ServiceError::Manager(match restarted {
+            Ok(()) => format!("{from} could not be stopped to hand its state to {to} ({e}); it was started again"),
+            Err(r) => format!("{from} could not be stopped to hand its state to {to} ({e}), nor started again: {r}"),
+        })));
     }
     // Start the new service; otherwise the old one keeps running until the new one committed.
     let started = run_all(manager, &new_cmds.load)
@@ -564,6 +633,7 @@ pub fn switch(
         let mut new = new;
         new.enabled = false;
         write_receipt(host, &new)?;
+        let _ = std::fs::remove_file(switching_path(host));
         if stop_first {
             // The old one is enabled still; it is started again as it was.
             let restarted = run_all(manager, &old_cmds.start);
@@ -594,6 +664,7 @@ pub fn switch(
     let mut old = old;
     old.enabled = disabled.is_err();
     write_receipt(host, &old)?;
+    let _ = std::fs::remove_file(switching_path(host));
     let mut new = new;
     new.enabled = true;
     write_receipt(host, &new)?;
@@ -875,6 +946,16 @@ fn run_service(matches: &ArgMatches) -> Result<Value, ServiceError> {
         }
         Some(("revert", _)) => {
             let host = this_host(None)?;
+            if let Some(left) = interrupted_switch(&host) {
+                recover(
+                    &host,
+                    &left,
+                    &mut System {
+                        platform: host.platform,
+                    },
+                )?;
+                return Ok(json!({"recovered": {"started": left.from, "stopped": left.to}}));
+            }
             let last = last_switch(&host)?;
             let argv = vec![
                 exe.to_string_lossy().to_string(),
@@ -1160,6 +1241,51 @@ mod tests {
             let restarted = m.calls.iter().rposition(|c| *c == old.start[0].join(" ")).unwrap();
             assert!(at(&m, &new.stop[0]).unwrap() < restarted, "{p:?}: {:?}", m.calls);
             assert!(at(&m, &old.disable[0]).is_none(), "the old one stays enabled");
+            assert!(read_receipt(&h, "old").unwrap().unwrap().enabled);
+            assert!(!read_receipt(&h, "new").unwrap().unwrap().enabled);
+        }
+    }
+
+    // A failed stop of the old one starts it again; a switch whose process died part way leaves a marker that blocks
+    // the next switch, and `revert` restores the old one from it.
+    #[test]
+    fn a_failed_or_interrupted_stop_first_switch_restores_the_old_one() {
+        for p in ALL {
+            let dir = tempfile::tempdir().unwrap();
+            let h = installed_pair(p, dir.path());
+            let argv = vec!["kordlet".to_string()];
+            let old = h.commands("old");
+            let mut m = Script::new(Some(2));
+            m.held = true;
+            m.fail_on = Some(old.stop[0].join(" "));
+            let e = switch(&h, "old", "new", true, &argv, COMMIT_DEADLINE, &mut m).unwrap_err();
+            assert!(e.to_string().contains("started again"), "{p:?}: {e}");
+            assert!(
+                m.calls.iter().any(|c| *c == old.start[0].join(" ")),
+                "{p:?}: {:?}",
+                m.calls
+            );
+            assert!(
+                interrupted_switch(&h).is_none(),
+                "{p:?}: an ended switch leaves no marker"
+            );
+
+            // The switch process died after it stopped the old one: the marker it wrote stays.
+            let marker = Switching {
+                from: "old".into(),
+                to: "new".into(),
+                stop_first: true,
+            };
+            write_private(&switching_path(&h), &serde_json::to_vec(&marker).unwrap()).unwrap();
+            let mut m = Script::new(Some(0));
+            let e = switch(&h, "old", "new", true, &argv, COMMIT_DEADLINE, &mut m).unwrap_err();
+            assert!(e.to_string().contains("interrupted"), "{p:?}: {e}");
+            assert!(m.calls.is_empty(), "{p:?}: nothing touched");
+            recover(&h, &interrupted_switch(&h).unwrap(), &mut m).unwrap();
+            let new = h.commands("new");
+            assert!(m.calls.iter().any(|c| *c == new.stop[0].join(" ")));
+            assert!(m.calls.iter().any(|c| *c == old.start[0].join(" ")));
+            assert!(interrupted_switch(&h).is_none());
             assert!(read_receipt(&h, "old").unwrap().unwrap().enabled);
             assert!(!read_receipt(&h, "new").unwrap().unwrap().enabled);
         }
