@@ -412,6 +412,78 @@ pub fn issue_lease(
     })
 }
 
+#[derive(serde::Serialize)]
+struct TermsOut<'a> {
+    session_id: &'a str,
+    provider: &'a str,
+    models: &'a [String],
+    spend_cap_usd: f64,
+    usd_per_mtok_in: f64,
+    usd_per_mtok_out: f64,
+    key: &'a str,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TermsIn {
+    session_id: String,
+    provider: String,
+    models: Vec<String>,
+    spend_cap_usd: f64,
+    usd_per_mtok_in: f64,
+    usd_per_mtok_out: f64,
+    key: String,
+}
+
+/// A lease's terms and key as the plaintext the controller seals for `fx` ([`seal_for_fx`]); `None` for a lease
+/// without a price or whose key is not text. The plaintext is zeroed when dropped.
+pub fn lease_terms(lease: &KeyLease) -> Option<kordlet_secrets::Secret> {
+    let price = lease.price?;
+    let terms = TermsOut {
+        session_id: &lease.session_id,
+        provider: &lease.provider,
+        models: &lease.models,
+        spend_cap_usd: lease.spend_cap_usd,
+        usd_per_mtok_in: price.usd_per_mtok_in,
+        usd_per_mtok_out: price.usd_per_mtok_out,
+        key: std::str::from_utf8(lease.key.expose()).ok()?,
+    };
+    serde_json::to_vec(&terms).ok().map(kordlet_secrets::Secret::from_bytes)
+}
+
+/// The lease an opened plaintext carries, or why it is not one. The key moves into the lease without a copy.
+pub fn lease_from_terms(terms: &kordlet_secrets::Secret) -> Result<KeyLease, String> {
+    let t: TermsIn =
+        serde_json::from_slice(terms.expose()).map_err(|_| "the lease's terms cannot be read".to_string())?;
+    Ok(KeyLease {
+        session_id: t.session_id,
+        provider: t.provider,
+        key: SecretKey(t.key.into_bytes()),
+        models: t.models,
+        spend_cap_usd: t.spend_cap_usd,
+        price: Some(Price {
+            usd_per_mtok_in: t.usd_per_mtok_in,
+            usd_per_mtok_out: t.usd_per_mtok_out,
+        }),
+    })
+}
+
+/// The controller's link frame of `lease` for one attempt: its key and terms sealed to `fx`'s key `to`
+/// (`kordlet_secrets::seal`), bound to the attempt, the slot the key came from and the expiry, so the worker that
+/// relays it reads nothing and changes nothing.
+pub fn seal_for_fx(
+    lease: &KeyLease,
+    to: &kordlet_secrets::seal::SealKey,
+    attempt: kordlet_types::link::AttemptRef,
+    slot: &kordlet_secrets::Slot,
+    expires_at_us: i64,
+    entropy: &mut dyn kordlet_types::Entropy,
+) -> Result<kordlet_types::link::KeyLease, String> {
+    let terms = lease_terms(lease).ok_or("the lease has no price or its key is not text")?;
+    kordlet_secrets::seal::seal_lease(to, attempt, slot.as_str(), expires_at_us, terms.expose(), entropy)
+        .map_err(|e| e.to_string())
+}
+
 /// One session's model turns, carried by the broker: the session sends a turn's body without any credential over its
 /// own socket ([`crate::apiloop::transport::BrokeredModel`]), and the broker checks it against the session's lease
 /// (the provider, the model on its allowlist, the fields its wire allows, the turn's worst case within the cap),

@@ -311,6 +311,51 @@ impl FxControl {
     }
 }
 
+/// [`Unseal`] with `fx`'s static X25519 key from the custody store (`kordlet_secrets::seal`): a frame opens only with
+/// that key, only for its own attempt, slot and expiry, only before it expires, and only once. A frame already opened
+/// is refused until it expires (a replay would otherwise lease the same key again with a fresh budget after its
+/// session ended); `fx` keeps that memory while it runs, and a restart ends every session it held.
+pub struct SealedLeases {
+    key: kordlet_secrets::seal::OpenKey,
+    /// SHA-256 of each opened frame's attempt, slot and expiry (its associated data), with its expiry.
+    opened: std::sync::Mutex<std::collections::BTreeMap<[u8; 32], i64>>,
+    now_us: Box<dyn Fn() -> i64 + Send + Sync>,
+}
+
+impl SealedLeases {
+    /// Frames sealed to `key`, checked against the wall clock.
+    pub fn new(key: kordlet_secrets::seal::OpenKey) -> SealedLeases {
+        SealedLeases::with_clock(key, Box::new(|| kordlet_proc::clock::wall_us().0))
+    }
+
+    /// [`SealedLeases::new`] with the clock `now_us` (microseconds since the epoch).
+    pub fn with_clock(key: kordlet_secrets::seal::OpenKey, now_us: Box<dyn Fn() -> i64 + Send + Sync>) -> SealedLeases {
+        SealedLeases {
+            key,
+            opened: Default::default(),
+            now_us,
+        }
+    }
+}
+
+impl Unseal for SealedLeases {
+    fn unseal(&self, frame: &kordlet_types::link::KeyLease) -> Result<kordlet_exec::broker::KeyLease, String> {
+        use sha2::Digest as _;
+        let now = (self.now_us)();
+        let aad = kordlet_secrets::seal::lease_aad(&frame.attempt, &frame.slot, frame.expires_at_us);
+        let digest: [u8; 32] = sha2::Sha256::digest(&aad).into();
+        let mut opened = self.opened.lock().unwrap_or_else(|p| p.into_inner());
+        opened.retain(|_, expires| *expires > now);
+        if opened.contains_key(&digest) {
+            return Err("the key lease was opened already".into());
+        }
+        let terms = kordlet_secrets::seal::open_lease(&self.key, frame, now).map_err(|e| e.to_string())?;
+        let lease = kordlet_exec::broker::lease_from_terms(&terms)?;
+        opened.insert(digest, frame.expires_at_us);
+        Ok(lease)
+    }
+}
+
 /// Serves `control` on `listener` until its stopper is used, to the current user's processes inside the worker's
 /// process tree only.
 pub fn serve_control(listener: kordlet_net::ipc::LocalListener, control: FxControl) {
@@ -539,13 +584,18 @@ mod tests {
         url: String,
         worker: kordlet_proc::tree::ProcIdentity,
     ) -> (kordlet_net::ipc::Endpoint, kordlet_net::ipc::Stopper) {
+        control_with(dir, url, worker, Box::new(TestSeal))
+    }
+
+    /// [`control`] opening frames with `unseal`.
+    fn control_with(
+        dir: &Path,
+        url: String,
+        worker: kordlet_proc::tree::ProcIdentity,
+        unseal: Box<dyn Unseal>,
+    ) -> (kordlet_net::ipc::Endpoint, kordlet_net::ipc::Stopper) {
         let models: ProviderModels = Box::new(move |id: &str| (id == "p").then(|| http_model(&url)));
-        let control = FxControl::new(
-            BrokerHost::new(&dir.join("broker")).unwrap(),
-            Box::new(TestSeal),
-            models,
-            worker,
-        );
+        let control = FxControl::new(BrokerHost::new(&dir.join("broker")).unwrap(), unseal, models, worker);
         kordlet_proc::private_dir(&dir.join("control")).unwrap();
         let endpoint = kordlet_net::ipc::Endpoint::in_dir(&dir.join("control"), "fx");
         let listener = kordlet_net::ipc::bind(&endpoint).unwrap();
@@ -631,6 +681,105 @@ mod tests {
         assert!(server.requests().is_empty());
         let _ = worker.kill();
         let _ = worker.wait();
+        stopper.stop();
+    }
+
+    /// The controller's frame of `lease` for attempt `n` of `job-1`, sealed to `to`, expiring at `expires_at_us`.
+    fn sealed(
+        lease: &kordlet_exec::broker::KeyLease,
+        to: &kordlet_secrets::seal::SealKey,
+        n: i64,
+        expires_at_us: i64,
+    ) -> kordlet_types::link::KeyLease {
+        kordlet_exec::broker::seal_for_fx(
+            lease,
+            to,
+            kordlet_types::link::AttemptRef {
+                step_id: "job-1".into(),
+                attempt: n,
+            },
+            &"metered/p".parse().unwrap(),
+            expires_at_us,
+            &mut kordlet_secrets::sign::OsEntropy,
+        )
+        .unwrap()
+    }
+
+    // A frame the controller sealed to fx's key opens with that key into the same lease, and only once. A changed
+    // seal, another key, a frame moved to another attempt or slot (its associated data), and a frame at or past its
+    // expiry do not open, and none of them uses up the frame.
+    #[test]
+    fn a_sealed_lease_opens_once_for_its_own_frame_with_fxs_key_only() {
+        const NOW: i64 = 1_700_000_000_000_000;
+        let key = kordlet_secrets::seal::OpenKey::generate(&mut kordlet_secrets::sign::OsEntropy);
+        let to = key.seal_key();
+        let leases = SealedLeases::with_clock(key, Box::new(|| NOW));
+        let frame = sealed(&lease("sess-a"), &to, 1, NOW + 60_000_000);
+        assert!(!frame.sealed.contains(CANARY) && !serde_json::to_string(&frame).unwrap().contains(CANARY));
+        let mut tampered = frame.clone();
+        // A character inside the tag, changed to another.
+        let at = tampered.sealed.len() - 3;
+        let flip = if &tampered.sealed[at..at + 1] == "A" { "B" } else { "A" };
+        tampered.sealed.replace_range(at..at + 1, flip);
+        assert_ne!(tampered.sealed, frame.sealed);
+        let mut moved_attempt = frame.clone();
+        moved_attempt.attempt.attempt = 2;
+        let mut moved_slot = frame.clone();
+        moved_slot.slot = "metered/q".into();
+        let mut extended = frame.clone();
+        extended.expires_at_us += 1;
+        let other = SealedLeases::with_clock(
+            kordlet_secrets::seal::OpenKey::generate(&mut kordlet_secrets::sign::OsEntropy),
+            Box::new(|| NOW),
+        );
+        assert!(other.unseal(&frame).is_err(), "another key");
+        for (bad, what) in [
+            (tampered, "a changed seal"),
+            (moved_attempt, "another attempt"),
+            (moved_slot, "another slot"),
+            (extended, "a later expiry"),
+            (sealed(&lease("sess-x"), &to, 1, NOW), "expired"),
+        ] {
+            assert!(leases.unseal(&bad).is_err(), "{what}");
+        }
+        let opened = leases.unseal(&frame).unwrap();
+        assert_eq!(
+            (
+                opened.session_id.as_str(),
+                opened.provider.as_str(),
+                opened.spend_cap_usd
+            ),
+            ("sess-a", "p", 1.0)
+        );
+        assert_eq!(opened.key.expose(), CANARY.as_bytes());
+        assert_eq!(opened.price, lease("sess-a").price);
+        let replay = leases.unseal(&frame).unwrap_err();
+        assert!(replay.contains("opened already"), "{replay}");
+        assert!(!replay.contains(CANARY));
+    }
+
+    // Through the control socket: the worker opens a session with the controller's sealed frame, ends it, and a
+    // replay of the same frame opens nothing again, so a key is never leased twice on one frame.
+    #[test]
+    fn a_replayed_lease_frame_opens_no_second_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, _) = provider(dir.path());
+        let me = kordlet_proc::tree::current().unwrap();
+        let key = kordlet_secrets::seal::OpenKey::generate(&mut kordlet_secrets::sign::OsEntropy);
+        let to = key.seal_key();
+        let (ctl, stopper) = control_with(dir.path(), server.url(), me, Box::new(SealedLeases::new(key)));
+        let frame = sealed(&lease("sess-a"), &to, 1, kordlet_proc::clock::wall_us().0 + 60_000_000);
+        let open = serde_json::json!({"op": "open", "lease": frame, "session_root": identity(me)});
+        let opened = kordlet_net::ipc::call(&ctl, &open).unwrap();
+        assert_eq!(opened["ok"], true, "{opened}");
+        let endpoint = kordlet_net::ipc::Endpoint::Unix(opened["endpoint"].as_str().unwrap().into());
+        assert_eq!(turn(&endpoint, "sess-a").unwrap(), "finish");
+        let end = serde_json::json!({"op": "end", "session": "sess-a"});
+        assert_eq!(kordlet_net::ipc::call(&ctl, &end).unwrap()["ok"], true);
+        let replayed = kordlet_net::ipc::call(&ctl, &open).unwrap();
+        assert_eq!(replayed["ok"], false, "{replayed}");
+        assert!(!dir.path().join("broker").join("sess-a").exists());
+        assert_eq!(server.requests().len(), 1);
         stopper.stop();
     }
 }
