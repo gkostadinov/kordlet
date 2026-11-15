@@ -51,6 +51,23 @@ pub fn within_budget(cost_usd: f64, wall_s: f64, budget_usd: f64, budget_wall_s:
     cost_usd <= budget_usd && wall_s <= budget_wall_s
 }
 
+/// A case's budget: what one run of it may spend.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaseBudget {
+    pub usd: f64,
+    pub wall_s: f64,
+}
+
+/// Holds a finished run to its case's budget: a run past its USD or wall-time budget was stopped, so its oracle
+/// result is void and the run is unscored (never a zero, never a pass). Answers whether the run stayed within it.
+pub fn hold_to_budget(run: &mut crate::score::RunRecord, budget: &CaseBudget) -> bool {
+    let within = within_budget(run.cost_usd, run.wall_s, budget.usd, budget.wall_s);
+    if !within {
+        run.oracle_passed = None;
+    }
+    within
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -78,5 +95,29 @@ mod tests {
         assert_eq!(l.close(), Err(LedgerError::Count("case-1:candidate".into(), 2)));
         assert!(l.produced("other").is_err());
         assert!(!within_budget(2.0, 10.0, 1.0, 100.0));
+    }
+
+    #[test]
+    fn a_run_past_its_case_budget_is_unscored() {
+        use crate::score::{RunRecord, case_success};
+        let budget = CaseBudget {
+            usd: 1.0,
+            wall_s: 900.0,
+        };
+        let run = |cost_usd: f64, wall_s: f64| RunRecord {
+            case_id: "case-1".into(),
+            oracle_passed: Some(true),
+            cost_usd,
+            wall_s,
+            ..RunRecord::default()
+        };
+        let mut fine = run(0.5, 600.0);
+        assert!(hold_to_budget(&mut fine, &budget));
+        assert_eq!(fine.oracle_passed, Some(true));
+        let (mut dear, mut slow) = (run(1.5, 600.0), run(0.5, 1200.0));
+        assert!(!hold_to_budget(&mut dear, &budget) && !hold_to_budget(&mut slow, &budget));
+        assert_eq!((dear.oracle_passed, slow.oracle_passed), (None, None));
+        assert_eq!(case_success(&[&dear, &slow]), None, "unscored, not a zero");
+        assert_eq!(case_success(&[&fine, &dear]), Some(1.0));
     }
 }

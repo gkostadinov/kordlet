@@ -14,8 +14,9 @@
 //! value), folds the `run` and `step` documents, and turns every finished card into corpus cases
 //! (`crate::corpus::oracle::build_cases`) with admission, a forward-in-time split by card, and the oracle stored
 //! only where its split allows (`crate::store`). It mines the dev cases' signals for weaknesses (`crate::mine`) and
-//! records, per scope, what it observed: case volume per gate window (the power test's input) and the time to the
-//! gate's first decision at that volume.
+//! records, per scope, what it observed: case volume per gate window, the power curve the power test gives at that
+//! volume (`crate::gate::power_test`, shown by the Learning API) and the time to the gate's first decision at that
+//! volume.
 //!
 //! Memory stays bounded: a recorded card outside the gate window, quiet for ten minutes and, with a lane, with no
 //! replay case still pending on its oracle is retired (in one transaction with its dev signals, added once to the
@@ -825,6 +826,15 @@ impl Observer {
         } else {
             Some((o.min_cases - in_gate) as f64 * GATE_DAYS as f64 / o.replay_per_window)
         };
+        // The power test at that volume: how likely the gate is to see a real improvement. Stored to be shown; the
+        // gate itself never runs here.
+        let curve = crate::gate::power_test(&crate::gate::ScopeVolume {
+            min_cases: o.min_cases,
+            per_window: o.replay_per_window,
+        });
+        self.store
+            .record_power_curve(scope, &curve.points)
+            .map_err(|e| e.to_string())?;
         // The miner reads the dev split only: what it finds is what the improver may see. Retired dev cards are in
         // the mined totals; the dev cards still in memory are mined here and added.
         let signals: Vec<crate::mine::Signal> = self
@@ -1181,6 +1191,50 @@ mod tests {
         );
         assert!(!tmp.path().join("gate").exists() && !tmp.path().join("sealed").exists());
         assert_eq!(o.store().proposal_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn observe_stores_each_scopes_power_curve_and_decides_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let mut o = Observer::new(store, Custody::SharedUser);
+        let done = serde_json::json!({"project": "demo", "idea": "x", "status": "failed", "updated_at": 1_700_000_000});
+        let mut rows = Rows(vec![
+            fields(1, "run", "r1", done, None),
+            fields(
+                2,
+                "step",
+                "s1",
+                serde_json::json!({"run_id": "r1", "stage": "implement", "status": "failed",
+                "result": {"ok": false, "error": "tests_failed"}}),
+                None,
+            ),
+        ]);
+        o.pass(&mut rows, 1_800_000_000_000_000).unwrap();
+        let report = o.store().report().unwrap();
+        let demo = report
+            .iter()
+            .find(|r| r.scope == "project:demo")
+            .expect("the scope is observed");
+        let observed = demo.observed.as_ref().unwrap();
+        let curve = crate::gate::power_test(&crate::gate::ScopeVolume {
+            min_cases: observed.min_cases,
+            per_window: observed.replay_per_window,
+        });
+        assert!(!demo.power_curve.is_empty());
+        assert_eq!(
+            demo.power_curve, curve.points,
+            "the stored curve is the power test's at the observed volume"
+        );
+        assert!(
+            demo.power_curve.windows(2).all(|w| w[0].1 <= w[1].1),
+            "{:?}",
+            demo.power_curve
+        );
+        assert_eq!(observed.mode, "observe");
+        assert_eq!((demo.proposed, demo.decided, demo.passed), (0, 0, 0));
+        assert_eq!(o.store().proposal_count().unwrap(), 0);
+        assert!(o.store().facts("loop:gate_shot:").is_empty(), "no gate shot taken");
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
