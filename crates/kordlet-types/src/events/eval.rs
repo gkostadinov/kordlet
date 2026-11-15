@@ -33,10 +33,11 @@ pub struct AuditFailed {
     pub champion: String,
     /// The ancestor of 30 days earlier it was compared with.
     pub ancestor: String,
-    /// The best sealed-scored ancestor the scope reverted to.
-    pub reverted_to: String,
-    pub champion_score: f64,
-    pub ancestor_score: f64,
+    /// The best sealed-scored ancestor the scope was reverted to, or none when the revert could not be made (the
+    /// pointer had moved, or that kit is the champion already). Sealed scores never travel in this event: they stay
+    /// where sealed material lives.
+    #[serde(default)]
+    pub reverted_to: Option<String>,
     /// The needs-you item, in plain words.
     pub needs_you: String,
     pub at_us: i64,
@@ -113,14 +114,19 @@ mod tests {
             scope: "project:demo".into(),
             champion: "c".repeat(64),
             ancestor: "a".repeat(64),
-            reverted_to: "b".repeat(64),
-            champion_score: 0.5,
-            ancestor_score: 0.6,
+            reverted_to: Some("b".repeat(64)),
             needs_you: "reverted".into(),
             at_us: 2,
         });
         assert_eq!(a.kind(), "eval.audit_failed");
         assert_eq!(EvalEvent::decode(a.kind(), a.ver(), &a.payload()).unwrap(), a);
         assert!(!a.v1_visible());
+        // An event written with the old shape (sealed scores, a plain reverted_to) still decodes, scores dropped.
+        let old = serde_json::json!({"scope": "s", "champion": "c", "ancestor": "a", "reverted_to": "b",
+            "champion_score": 0.5, "ancestor_score": 0.6, "needs_you": "x", "at_us": 3});
+        let EvalEvent::AuditFailed(decoded) = EvalEvent::decode("eval.audit_failed", a.ver(), &old).unwrap() else {
+            panic!("an audit event")
+        };
+        assert_eq!(decoded.reverted_to.as_deref(), Some("b"));
     }
 }

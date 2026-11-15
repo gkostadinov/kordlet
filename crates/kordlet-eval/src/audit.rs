@@ -182,8 +182,8 @@ pub fn run(
         champion,
         ancestor,
         to,
-        champion_score,
-        ancestor_score,
+        champion_score: _,
+        ancestor_score: _,
     } = &result
     else {
         let done = AuditDone {
@@ -204,9 +204,7 @@ pub fn run(
             scope: scope.to_string(),
             champion: champion.clone(),
             ancestor: ancestor.clone(),
-            reverted_to: to.clone(),
-            champion_score: *champion_score,
-            ancestor_score: *ancestor_score,
+            reverted_to: revert.as_ref().ok().map(|_| to.clone()),
             needs_you,
             at_us: now.0,
         })),
@@ -366,7 +364,10 @@ mod tests {
         let Event::Eval(EvalEvent::AuditFailed(item)) = done.needs_you.clone().unwrap().event else {
             panic!("the needs-you item");
         };
-        assert_eq!((item.reverted_to.clone(), item.champion.clone()), (kit('2'), kit('4')));
+        assert_eq!(
+            (item.reverted_to.clone(), item.champion.clone()),
+            (Some(kit('2')), kit('4'))
+        );
         assert!(
             item.needs_you
                 .contains("Kordlet reverted project:demo to kit 222222222222")
