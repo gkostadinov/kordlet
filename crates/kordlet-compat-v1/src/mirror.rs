@@ -213,8 +213,19 @@ pub fn build_into(journal: &Journal, dir: &Path, opts: &MirrorOpts) -> Result<Mi
         }
         for (table, entries) in &rows {
             let Some(spec) = spec(table) else { continue };
-            for (_, form) in entries.values() {
-                insert(&tx, spec, form)?;
+            // In the order the rows were written (`manifest::insertion_order`): v1 reads some tables in rowid order.
+            let order = manifest::insertion_order(&read, table)?;
+            let mut written = std::collections::BTreeSet::new();
+            for key in &order {
+                if let Some((_, form)) = entries.get(key) {
+                    insert(&tx, spec, form)?;
+                    written.insert(key);
+                }
+            }
+            for (key, (_, form)) in entries {
+                if !written.contains(key) {
+                    insert(&tx, spec, form)?;
+                }
             }
         }
         // v1's AUTOINCREMENT continues after the journal's highest cursor, also when the last events are not rows.

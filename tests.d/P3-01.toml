@@ -2,7 +2,7 @@
 package = "P3-01"
 
 [added]
-kordlet-compat-v1 = 14
+kordlet-compat-v1 = 15
 kordlet-domain = 3
 kordlet-cli = 1
 kordlet-testkit = 1

@@ -457,3 +457,60 @@ fn a_handback_writes_back_a_waiting_merges_poll_counters() {
     assert_eq!(job["publication_polling"], polling);
     assert_eq!(job["publication_pending"]["pr_number"], json!(17));
 }
+
+#[test]
+fn a_handback_writes_rows_in_the_order_they_were_written() {
+    // v1 reads messages and jobs without `ORDER BY` (rowid order) and takes the last message or the first stopped
+    // step from it: the mirror must keep the order the rows were written in, whatever their ids sort as.
+    let (_v1, _dir, j, _epoch) = flagged();
+    let message = |id: &str, text: &str| {
+        kordlet_domain::entities::message::Message::from_v1(&json!({"id": id, "run_id": "run-order",
+            "role": "user", "text": text, "created_at": "2026-01-01T00:00:00+00:00"}))
+        .unwrap()
+        .to_doc(id, 1)
+    };
+    let job = |id: &str, stage: &str| {
+        kordlet_domain::entities::step::Step::from_v1(&json!({"id": id, "run_id": "run-order", "project": "demo",
+            "stage": stage, "title": stage, "prompt": "p", "status": "failed", "depends_on": [], "attempt": 1,
+            "max_attempts": 1, "created_at": "2026-01-01T00:00:00+00:00"}))
+        .unwrap()
+        .to_doc(id, 1)
+    };
+    let run = kordlet_domain::entities::run::Run::from_v1(&json!({"id": "run-order", "project": "demo",
+        "idea": "Order", "source": "owner", "status": "failed", "summary": "", "cycle": 0,
+        "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00"}))
+    .unwrap()
+    .to_doc("run-order", 1);
+    let docs = vec![
+        run,
+        message("msg-z", "first"),
+        message("msg-a", "second"),
+        message("msg-m", "third"),
+        job("job-z", "plan"),
+        job("job-a", "implement"),
+    ];
+    j.writer()
+        .submit(move |tx| {
+            for d in &docs {
+                tx.put_entity(d)?;
+            }
+            Ok(())
+        })
+        .wait()
+        .unwrap();
+    let report = handback::handback(&j, &opts()).unwrap();
+    let conn = db::open(&report.mirror.path, Mode::ReadOnly, pragmas()).unwrap();
+    let ids = |sql: &str| -> Vec<String> {
+        let mut stmt = conn.prepare(sql).unwrap();
+        stmt.query_map(["run-order"], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    // v1's own reads: `SELECT data FROM messages WHERE run_id=?` and `... FROM jobs WHERE run_id=?`.
+    assert_eq!(
+        ids("SELECT id FROM messages WHERE run_id = ?1"),
+        ["msg-z", "msg-a", "msg-m"]
+    );
+    assert_eq!(ids("SELECT id FROM jobs WHERE run_id = ?1"), ["job-z", "job-a"]);
+}

@@ -929,6 +929,58 @@ pub fn journal_rows(journal: &Journal, pragmas: &Pragmas) -> Result<JournalRows,
     Ok(rows)
 }
 
+/// The canonical primary keys of `table`'s rows in the journal's insertion order: the `entities` rowid of each
+/// typed or passthrough document, which an upsert keeps, as v1's own tables keep a row's rowid.
+///
+/// v1 reads several tables without `ORDER BY` (`store.all("messages", run_id)`, `store.all("jobs", run_id)`), which
+/// answers in rowid order, and takes the last message or the first stopped step from that order. A mirror that
+/// inserted rows in key order would hand v1 another order than the one the rows were written in, and v1 would act on
+/// the wrong row after a handback. The mirror inserts in this order; keys it does not list come after, in key order.
+pub fn insertion_order(read: &kordlet_journal::ReadPool, table: &str) -> Result<Vec<Vec<u8>>, ImportError> {
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut push = |key: &Value| {
+        let canonical = canonical_json(key);
+        if seen.insert(canonical.clone()) {
+            keys.push(canonical);
+        }
+    };
+    let present = |doc: &Value| doc.as_object().is_some_and(|m| !m.is_empty());
+    if let Some(spec) = TYPED.iter().find(|t| t.table == table) {
+        for doc in read.entities_of(spec.kind.clone())? {
+            if present(&doc.doc) {
+                push(&json!([doc.id]));
+            }
+        }
+    }
+    if let Some(spec) = COLUMNAR.iter().find(|t| t.table == table) {
+        for doc in read.entities_of(spec.kind.clone())? {
+            let Value::Object(map) = &doc.doc else { continue };
+            if let Some(key) = columnar_row(spec, &doc.id, map)
+                .remove(spec.key)
+                .filter(Value::is_string)
+            {
+                push(&json!([key]));
+            }
+        }
+    }
+    if table == "settings" {
+        for doc in read.entities_of(kordlet_domain::entities::settings::KIND)? {
+            if present(&doc.doc) {
+                push(&json!([doc.id]));
+            }
+        }
+    }
+    for doc in read.entities_of(import::settings::PASSTHROUGH)? {
+        if doc.doc.get("table").and_then(Value::as_str) == Some(table)
+            && let Some(key) = doc.doc.get("key")
+        {
+            push(key);
+        }
+    }
+    Ok(keys)
+}
+
 /// Rebuilds the manifest of the v1 database from the journal. Equal to the source manifest exactly when the import
 /// (and the tailer since) lost nothing.
 pub fn from_journal(journal: &Journal, pragmas: &Pragmas) -> Result<ImportManifest, ImportError> {
