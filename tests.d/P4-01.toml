@@ -3,7 +3,7 @@ package = "P4-01"
 
 [added]
 kordlet-types = 1
-kordlet-domain = 4
+kordlet-domain = 6
 kordlet-controller = 1
 kordlet-api = 1
 kordlet-compat-v1 = 2
