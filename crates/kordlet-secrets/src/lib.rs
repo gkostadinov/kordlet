@@ -9,6 +9,7 @@ pub mod file;
 pub mod keychain;
 pub mod mac;
 pub mod redact;
+pub mod seal;
 pub mod sign;
 pub mod slots;
 

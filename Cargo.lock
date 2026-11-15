@@ -1704,10 +1704,13 @@ dependencies = [
 name = "kordlet-secrets"
 version = "0.2.0-dev"
 dependencies = [
+ "aes-gcm",
  "base64 0.22.1",
+ "curve25519-dalek",
  "ed25519-dalek",
  "getrandom 0.3.4",
  "hex",
+ "hkdf",
  "hmac 0.12.1",
  "kordlet-net",
  "kordlet-proc",
