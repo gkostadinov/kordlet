@@ -9,6 +9,11 @@
 //! slot and holds no outstanding offer, sends an offer that lives [`OFFER_TTL`]. Accepting an offer is a v1 claim
 //! (`/api/v2/workers/<id>/accept`), decided by the claim decider with its routing and fencing; an offer not accepted
 //! in time is withdrawn and the accept is refused.
+//!
+//! Kits: a worker whose leased attempt runs on a card's kit reads that kit's layers with [`worker_kit`] (the route
+//! `GET /api/v2/workers/<id>/kits/<hash>`), to install its skills, subagents and hooks for the session
+//! (`kordlet_worker::kit_surface`). Only a kit recorded on a running attempt this worker holds a live lease for is
+//! served, and at most [`MAX_KIT_BYTES`].
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -217,6 +222,99 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
         state: Some(state),
         task,
     })
+}
+
+/// The most bytes of kit files one [`worker_kit`] answer carries.
+pub const MAX_KIT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Why a kit is not served.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KitRefusal {
+    /// No running attempt this worker holds a live lease for records that kit.
+    #[error("no attempt this worker holds records that kit")]
+    NotLeased,
+    /// The kit's layers are no longer what the attempt recorded, or cannot be read.
+    #[error("{0}")]
+    Unavailable(String),
+    /// Larger than [`MAX_KIT_BYTES`].
+    #[error("the kit is larger than a worker may be sent")]
+    TooLarge,
+}
+
+/// The kit `hash` for `worker`: the layers above the builtin kit (which the worker has built in) of a kit recorded on
+/// a running attempt the worker holds a live lease for, as `{hash, variants: [{layer, variant, files: {path: {text |
+/// hex, executable}}}]}`. The layers are resolved again and must still merge to `hash`.
+pub fn worker_kit(
+    handle: &crate::Handle,
+    worker: &str,
+    hash: &str,
+    now: kordlet_types::TsUs,
+) -> Result<Value, KitRefusal> {
+    use kordlet_kit::format::Layer;
+    let live = handle.live();
+    let step = live
+        .running_steps()
+        .into_iter()
+        .map(|s| s.to_v1())
+        .find(|s| {
+            let text = |k: &str| s.get(k).and_then(Value::as_str);
+            text("worker_id") == Some(worker)
+                && text("kit_hash") == Some(hash)
+                && text("id")
+                    .and_then(|id| live.lease(id))
+                    .is_some_and(|l| l.lease_until_us as i64 > now.0)
+        })
+        .ok_or(KitRefusal::NotLeased)?;
+    let step = step.as_object().cloned().unwrap_or_default();
+    let unavailable = |why: &str| KitRefusal::Unavailable(why.to_string());
+    let run = step
+        .get("run_id")
+        .and_then(Value::as_str)
+        .and_then(|id| live.run(id))
+        .and_then(|r| r.to_v1().as_object().cloned())
+        .ok_or_else(|| unavailable("the attempt's run is gone"))?;
+    let executor = kordlet_domain::prompts::marker(&step).ok_or_else(|| unavailable("the attempt names no kit"))?;
+    let at = step
+        .get("created_at")
+        .and_then(Value::as_str)
+        .and_then(|t| kordlet_types::parse_rfc3339(&t.replace('Z', "+00:00")))
+        .unwrap_or(kordlet_types::TsUs(0));
+    let layers = kordlet_domain::command::kit::step_layers(&*live, &run, executor, at);
+    let variants: Vec<(Layer, String)> = layers
+        .iter()
+        .map(|(n, v)| Layer::ALL.get(usize::from(*n)).copied().map(|l| (l, v.clone())))
+        .collect::<Option<_>>()
+        .ok_or_else(|| unavailable("the attempt's kit names an unknown layer"))?;
+    let store = kordlet_kit::store::KitStore::new(handle.journal().cas());
+    let resolved =
+        kordlet_kit::layers::resolve_variants(&variants, &store).map_err(|e| KitRefusal::Unavailable(e.to_string()))?;
+    if resolved.hash != hash {
+        return Err(unavailable("the card's kit changed since the attempt was claimed"));
+    }
+    let mut size = 0usize;
+    let mut out = Vec::new();
+    for (layer, variant) in &variants {
+        let tree = store
+            .get(variant)
+            .map_err(|e| KitRefusal::Unavailable(e.to_string()))?
+            .ok_or_else(|| unavailable("a layer of the kit is missing"))?;
+        let mut files = serde_json::Map::new();
+        for (path, file) in tree.iter() {
+            size += file.bytes().len();
+            if size > MAX_KIT_BYTES {
+                return Err(KitRefusal::TooLarge);
+            }
+            let mut entry = serde_json::Map::new();
+            match file.as_str() {
+                Some(text) => entry.insert("text".into(), json!(text)),
+                None => entry.insert("hex".into(), json!(hex::encode(file.bytes()))),
+            };
+            entry.insert("executable".into(), json!(file.executable()));
+            files.insert(path.to_string(), Value::Object(entry));
+        }
+        out.push(json!({"layer": layer.as_str(), "variant": variant, "files": files}));
+    }
+    Ok(json!({"hash": hash, "variants": out}))
 }
 
 #[cfg(test)]

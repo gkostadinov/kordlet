@@ -35,6 +35,10 @@
 //!
 //!   Each of these routes checks what the model-turn route checks: the live lease and its token, a replay step at
 //!   that attempt, the lease's own deadline, and the worker's attestation on isolated custody.
+//! * `GET .../kits/<hash>`: the layers above the builtin kit of a kit recorded on a running attempt this worker
+//!   holds a live lease for (`kordlet_controller::link_svc::worker_kit`), at most
+//!   `kordlet_controller::link_svc::MAX_KIT_BYTES`; 404 for any other kit, 409 when its layers no longer merge to
+//!   that hash. The worker checks every hash before it installs the kit (`kordlet_worker::kit_surface`).
 //! * A `probe_result` frame answers a `probe` the probe service sent this worker (`kordlet_controller::probe_svc`):
 //!   it is taken from that worker only, once, and submitted as `effect.observe`; its acknowledgement says whether.
 //!   It is not kept under the (worker, boot, sequence) receipt: what makes it once is the probe's own nonce, which
@@ -604,4 +608,28 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
             post(post_session_ended),
         )
         .route("/api/v2/workers/{id}/attempts/{step}/oracle", post(post_oracle))
+        .route("/api/v2/workers/{id}/kits/{hash}", get(get_kit))
+}
+
+/// `GET /api/v2/workers/<id>/kits/<hash>`: a kit this worker's leased attempt runs on.
+async fn get_kit(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path((id, hash)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    use kordlet_controller::link_svc::{KitRefusal, worker_kit};
+    require_worker(&caller, &id)?;
+    if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(ApiError::NotFound);
+    }
+    let (handle, now) = (state.controller.clone(), state.auth.now());
+    let answer = tokio::task::spawn_blocking(move || worker_kit(&handle, &id, &hash, now))
+        .await
+        .map_err(|_| ApiError::Internal)?;
+    match answer {
+        Ok(kit) => Ok(json_reply(StatusCode::OK, &kit)),
+        Err(KitRefusal::NotLeased) => Err(ApiError::NotFound),
+        Err(KitRefusal::Unavailable(why)) => Err(ApiError::Conflict(why)),
+        Err(KitRefusal::TooLarge) => Err(ApiError::Conflict("the kit is larger than a worker may be sent".into())),
+    }
 }
