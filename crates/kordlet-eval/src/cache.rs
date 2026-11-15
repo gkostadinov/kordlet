@@ -11,7 +11,8 @@
 //! (`crate::replay::runner::ReplayDeps::model_version`), never the configured name alone: an alias such as `latest`
 //! moves to a new version without changing its name. When the provider reports none, the key holds the alias with
 //! the UTC day the session runs on (`<alias>@<YYYY-MM-DD>`), so an alias upgrade can hit an old entry for a day at
-//! most. A session that reports running on another version than the key's is not cached.
+//! most. A session that reports running on another version than the key's is not cached, and neither is one where
+//! only one side names a version (the run resolved one and the session reports none, or the other way round).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -230,9 +231,12 @@ impl ReplayDeps for CachedSessions<'_> {
         let answer = self.cache.get_or_run(&key, || {
             let outcome = inner.run_session(spec).map_err(|e| (e, 0.0))?;
             let cost = outcome.cost_usd;
+            // A version on one side only cannot be checked against the key: not cached. Neither side reporting one
+            // is the alias-and-day key, cached for that day.
             let same_model = match (&resolved, &outcome.model_version) {
                 (Some(want), Some(got)) => want == got,
-                _ => true,
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
             };
             let keep = outcome.failed.is_none() && outcome.violations.is_empty() && same_model;
             let output = serde_json::json!({"patch": outcome.patch, "wall_s": outcome.wall_s,
@@ -444,6 +448,30 @@ mod tests {
         assert_eq!(model_version_key("latest", None, NOW), "latest@2027-01-15");
         assert_eq!(model_version_key("latest", Some("m-9"), NOW), "m-9");
         assert_eq!(model_version_key("latest", Some(""), NOW), "latest@2027-01-15");
+    }
+
+    #[test]
+    fn a_version_on_one_side_only_is_never_served_from_the_cache() {
+        const NOW: i64 = 1_800_000_000_000_000;
+        let mut cache = EvalCache::in_memory();
+        let run = |cache: &mut EvalCache, resolves: Option<&str>, runs_on: Option<&str>| {
+            let mut inner = Aliased {
+                resolves: resolves.map(str::to_string),
+                runs_on: runs_on.map(str::to_string),
+                ran: 0,
+            };
+            let mut sessions = CachedSessions::new(&mut inner, cache, "fake", "subscription").at(NOW);
+            sessions.run_session(&spec("add a total", 0)).unwrap();
+            drop(sessions);
+            inner.ran
+        };
+        // The run resolved a version but the session reports none: it runs every time.
+        assert_eq!(run(&mut cache, Some("m-1-2026-10-01"), None), 1);
+        assert_eq!(run(&mut cache, Some("m-1-2026-10-01"), None), 1, "not cached");
+        // The run resolved none but the session reports one: it runs every time.
+        assert_eq!(run(&mut cache, None, Some("m-1-2026-11-01")), 1);
+        assert_eq!(run(&mut cache, None, Some("m-1-2026-11-01")), 1, "not cached");
+        assert!(cache.entries.is_empty(), "{:?}", cache.entries.keys());
     }
 
     fn spec(brief: &str, replicate: u32) -> SessionSpec {

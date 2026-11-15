@@ -15,9 +15,9 @@
 //! it counts what the session spent so far and ends it with [`BUDGET_STOP`] once that, with the next turn's input,
 //! reaches the budget: the account's surplus share (at most 30% of the window) on a subscription, the owner's dollar
 //! allowance per session on a metered account (never used at an allowance of zero). What a turn spent is what the
-//! model reports ([`crate::improver::Usage`]); without a report it is estimated from the turn's size
-//! ([`estimate_tokens`], priced pessimistically by [`EST_WINDOW_PCT_PER_MTOK`], [`EST_USD_PER_MTOK_IN`] and
-//! [`EST_USD_PER_MTOK_OUT`]). On a subscription a newer utilization reading of the budget's window, read from the
+//! model reports ([`crate::improver::Usage`]) or the turn's size ([`estimate_tokens`], priced pessimistically by
+//! [`EST_WINDOW_PCT_PER_MTOK`], [`EST_USD_PER_MTOK_IN`] and [`EST_USD_PER_MTOK_OUT`]), whichever is more; a turn
+//! that failed counts its size only, since the model's last report may be an earlier turn's. On a subscription a newer utilization reading of the budget's window, read from the
 //! journal between turns, counts instead when it shows more spent than the estimate. Between sessions,
 //! [`WindowSpend`] carries what earlier sessions in the same window spent until the window's readings show it.
 
@@ -193,20 +193,31 @@ pub fn estimate_tokens(system: &str, messages: &[Message], tools: &[(&'static st
     )
 }
 
-/// What one turn spent under `budget`: window percent on a subscription, dollars on a metered account. A reported
-/// cost counts as reported; tokens without one are priced by the estimates above. A subscription's dollars never
-/// count (`kordlet_domain::sched::quota::cost_toward_caps`); its window share does.
+/// What one turn spent under `budget`: window percent on a subscription, dollars on a metered account. Dollars are
+/// the reported cost or the tokens priced by the estimates above, whichever is more, so a reported cost of zero (or
+/// one that is not a number) never makes tokens free. A subscription's dollars never count
+/// (`kordlet_domain::sched::quota::cost_toward_caps`); its window share does.
 pub fn turn_cost(budget: &Budget, usage: &Usage) -> (f64, f64) {
     let (input, output) = (usage.input_tokens as f64, usage.output_tokens as f64);
     if budget.metered() {
         let estimated = input * EST_USD_PER_MTOK_IN / 1e6 + output * EST_USD_PER_MTOK_OUT / 1e6;
-        let usd = usage
-            .cost_usd
-            .filter(|c| c.is_finite() && *c >= 0.0)
-            .unwrap_or(estimated);
-        (0.0, usd)
+        let reported = usage.cost_usd.filter(|c| c.is_finite() && *c >= 0.0).unwrap_or(0.0);
+        (0.0, reported.max(estimated))
     } else {
         ((input + output) * EST_WINDOW_PCT_PER_MTOK / 1e6, 0.0)
+    }
+}
+
+/// What a turn is counted as: its reported tokens or its size, whichever is more, with the reported cost if any
+/// ([`turn_cost`] keeps that from undercutting the tokens).
+fn counted_usage(reported: Option<Usage>, size: Usage) -> Usage {
+    match reported {
+        Some(r) => Usage {
+            input_tokens: r.input_tokens.max(size.input_tokens),
+            output_tokens: r.output_tokens.max(size.output_tokens),
+            cost_usd: r.cost_usd,
+        },
+        None => size,
     }
 }
 
@@ -465,12 +476,15 @@ impl ImproverModel for Budgeted<'_> {
             return self.stop(&self.stopped, BUDGET_STOP);
         }
         let result = self.inner.turn(system, messages, tools);
-        // What the turn spent: the model's report, or the turn's size (a failed turn still sent its input).
-        let usage = self.inner.last_usage().unwrap_or_else(|| Usage {
+        // What the turn spent: never less than its size (a failed turn still sent its input). A failed turn's report
+        // may be the previous turn's, so only a turn that answered has its report counted.
+        let size = Usage {
             input_tokens: next.input_tokens,
             output_tokens: result.as_ref().map_or(0, |t| tokens_of(turn_chars(t))),
             cost_usd: None,
-        });
+        };
+        let reported = if result.is_ok() { self.inner.last_usage() } else { None };
+        let usage = counted_usage(reported, size);
         let (pct, usd) = turn_cost(&s.run.budget, &usage);
         s.last = (pct, usd);
         s.estimated_pct += pct;
@@ -731,6 +745,104 @@ mod tests {
         assert_eq!(none.turn("s", &[], &[]), Err(BUDGET_STOP.to_string()));
         assert!(pick([&api], &[], "fake", now, 0.0).unwrap_err().contains("no surplus"));
         assert_eq!(pick([&api], &[], "fake", now, 5.0).unwrap().metered_usd, 5.0);
+    }
+
+    #[test]
+    fn a_zero_report_never_makes_tokens_free() {
+        let now = 1_800_000_000;
+        let api = json!({"id": "api", "provider": "fake", "cost_basis": "metered"});
+        let metered = surplus(&api, now, 5.0);
+        // A reported cost of zero, or one that is not a number, with tokens costs what the tokens cost.
+        for cost in [Some(0.0), Some(f64::NAN), Some(-1.0), None] {
+            let usage = Usage {
+                input_tokens: 100_000,
+                output_tokens: 0,
+                cost_usd: cost,
+            };
+            let (_, usd) = turn_cost(&metered, &usage);
+            assert!((usd - 1.5).abs() < 1e-9, "{cost:?}: {usd}");
+        }
+        // A reported cost above the estimate counts as reported.
+        let dear = Usage {
+            input_tokens: 10,
+            output_tokens: 10,
+            cost_usd: Some(2.0),
+        };
+        assert_eq!(turn_cost(&metered, &dear).1, 2.0);
+
+        // A model reporting zero tokens and zero cost is counted by the turn's size: on a metered account ...
+        let input = "y".repeat(400_000);
+        let free = Metered {
+            usage: Some(Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_usd: Some(0.0),
+            }),
+            turns: Default::default(),
+        };
+        let b = Budgeted::new(&free, metered, || Probe::waits(false));
+        assert_eq!(
+            turns_until_stopped(&b, &input),
+            3,
+            "$1.50 a turn: a fourth would cross $5"
+        );
+        assert!(b.spent().1 > 4.5, "{:?}", b.spent());
+        // ... and on a subscription.
+        let mut share = surplus(&lab("a", 20.0, now), now, 0.0);
+        share.pct = 1.0;
+        let silent = Metered {
+            usage: Some(Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_usd: None,
+            }),
+            turns: Default::default(),
+        };
+        let b = Budgeted::new(&silent, share, || Probe::waits(false));
+        assert_eq!(turns_until_stopped(&b, &"y".repeat(100_000)), 1);
+        assert!(b.spent().0 > 0.0, "{:?}", b.spent());
+    }
+
+    /// A model whose every turn fails while its last report is still an earlier turn's.
+    struct Failing {
+        stale: Usage,
+    }
+
+    impl ImproverModel for Failing {
+        fn id(&self) -> String {
+            "fake/failing".into()
+        }
+        fn turn(&self, _: &str, _: &[Message], _: &[(&'static str, Value)]) -> Result<ModelTurn, String> {
+            Err("provider error".into())
+        }
+        fn last_usage(&self) -> Option<Usage> {
+            Some(self.stale)
+        }
+    }
+
+    #[test]
+    fn a_failed_turn_counts_its_size_not_the_previous_report() {
+        let now = 1_800_000_000;
+        let api = json!({"id": "api", "provider": "fake", "cost_basis": "metered"});
+        let messages = vec![Message::User("y".repeat(400_000))];
+        let size_usd = estimate_tokens("system", &messages, &[]) as f64 * EST_USD_PER_MTOK_IN / 1e6;
+        for stale in [
+            Usage {
+                input_tokens: 10,
+                output_tokens: 10,
+                cost_usd: Some(0.0),
+            },
+            Usage {
+                input_tokens: 10,
+                output_tokens: 10,
+                cost_usd: Some(3.0),
+            },
+        ] {
+            let model = Failing { stale };
+            let b = Budgeted::new(&model, surplus(&api, now, 5.0), || Probe::waits(false));
+            assert_eq!(b.turn("system", &messages, &[]), Err("provider error".to_string()));
+            assert!((b.spent().1 - size_usd).abs() < 1e-9, "{stale:?}: {:?}", b.spent());
+        }
     }
 
     #[test]

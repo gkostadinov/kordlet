@@ -335,13 +335,14 @@ impl Rollout {
         if !mode.serves() {
             return Step::Inert;
         }
-        if self.finished.contains(card_id) {
+        // Recorded as finished before anything else, also when its start was never recorded, so a late
+        // `record_start` cannot hold it in flight again.
+        if !self.finished.insert(card_id.to_string()) {
             return Step::Nothing;
         }
         let Some(kit) = self.started.remove(card_id) else {
             return Step::Nothing;
         };
-        self.finished.insert(card_id.to_string());
         if !self.open() || kit.as_deref() != Some(self.candidate.as_str()) {
             return Step::Nothing;
         }
@@ -1423,6 +1424,32 @@ mod tests {
                 outcome,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_card_that_finishes_before_its_start_is_recorded_is_never_held_in_flight() {
+        let mut kits = Kits::new();
+        let mut r = started(&mut kits);
+        let (pointer, b) = (kits.pointer("project:demo"), "b".repeat(64));
+        // The finish arrives first: nothing to count, but the card is finished.
+        assert_eq!(
+            r.observe("early", &good(), &pointer, Mode::Auto, TsUs(2 * DAY + 1)),
+            Step::Nothing
+        );
+        // Its start, read back later, is ignored: the rollout never waits for it.
+        r.record_start("early", Some(b.clone()));
+        assert_eq!(r.in_flight(), 0);
+        assert_eq!(
+            r.observe("early", &good(), &pointer, Mode::Auto, TsUs(2 * DAY + 2)),
+            Step::Nothing
+        );
+        assert_eq!((r.in_flight(), r.canary_cards), (0, 0));
+        // A card whose start came first is still counted, once.
+        r.record_start("on-time", Some(b));
+        assert_eq!(r.in_flight(), 1);
+        r.observe("on-time", &good(), &pointer, Mode::Auto, TsUs(2 * DAY + 3));
+        r.observe("on-time", &good(), &pointer, Mode::Auto, TsUs(2 * DAY + 4));
+        assert_eq!((r.in_flight(), r.canary_cards), (0, 1));
     }
 
     #[test]
