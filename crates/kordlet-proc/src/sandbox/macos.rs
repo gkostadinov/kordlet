@@ -79,11 +79,51 @@ pub const DEVICES: &[&str] = &[
     "/dev/dtracehelper",
 ];
 
+/// The system settings a deny-by-default profile reads: the hardware's and the CPU's (whole prefixes), and the
+/// kernel's identity and limits by name. Never another process's arguments or environment (`kern.procargs`,
+/// `kern.proc`) or the host's name.
+pub const SYSCTL_PREFIXES: &[&str] = &["hw.", "machdep.cpu.", "sysctl.proc_"];
+/// See [`SYSCTL_PREFIXES`].
+pub const SYSCTL_NAMES: &[&str] = &[
+    "kern.ostype",
+    "kern.osrelease",
+    "kern.osrevision",
+    "kern.osversion",
+    "kern.osproductversion",
+    "kern.osvariant_status",
+    "kern.version",
+    "kern.argmax",
+    "kern.maxfiles",
+    "kern.maxfilesperproc",
+    "kern.maxproc",
+    "kern.maxprocperuid",
+    "kern.ngroups",
+    "kern.secure_kernel",
+    "kern.usrstack64",
+    "kern.clockrate",
+    "kern.safeboot",
+    "kern.hv_support",
+    "vm.pagesize",
+    "vm.loadavg",
+    "vm.swapusage",
+];
+
+/// The `sysctl-read` rule of a deny-by-default profile ([`SYSCTL_PREFIXES`], [`SYSCTL_NAMES`]).
+pub fn sysctl_rule() -> String {
+    let mut parts: Vec<String> = SYSCTL_PREFIXES
+        .iter()
+        .map(|p| format!("(sysctl-name-prefix \"{p}\")"))
+        .collect();
+    parts.extend(SYSCTL_NAMES.iter().map(|n| format!("(sysctl-name \"{n}\")")));
+    format!("(allow sysctl-read {})\n", parts.join(" "))
+}
+
 /// The Seatbelt policy of a profile without network (a candidate replay's tools): it denies by default, so nothing
 /// may ask a system service to act for it (no `mach-lookup` at all: not `nsurlsessiond`, `trustd`, `launchd`, the
 /// keychain or Launch Services), and then allows only what a toolchain needs: forking, signals within the sandbox,
-/// reading system settings (`sysctl-read`) and any file's metadata (path walking), reading the system's libraries and
-/// configuration, the toolchain, the workspace and the session's temporary directory, writing the workspace and that
+/// reading the hardware's and the kernel's own settings ([`sysctl_rule`]; no other process's) and any file's metadata
+/// (path walking), the controlling terminal (`/dev/tty` only, no other terminal device), reading the system's
+/// libraries and configuration, the toolchain, the workspace and the session's temporary directory, writing the workspace and that
 /// directory, and starting programs from the toolchain, the workspace and that directory (a built test runs from the
 /// workspace). The denied paths are denied again last. The developer tools' `/usr/bin` shims need `xcodebuild` and
 /// fail here; a replay's `PATH` names the real binaries first (`super::profile::replay_path`).
@@ -104,7 +144,8 @@ pub fn deny_default_policy(profile: &SandboxProfile) -> String {
     let mut exec: Vec<String> = profile.toolchain.iter().map(|t| sub(t)).collect();
     exec.extend(writable.iter().cloned());
     let mut p = String::from("(version 1)\n(deny default)\n");
-    p.push_str("(allow process-fork)\n(allow signal (target same-sandbox))\n(allow sysctl-read)\n");
+    p.push_str("(allow process-fork)\n(allow signal (target same-sandbox))\n");
+    p.push_str(&sysctl_rule());
     p.push_str("(allow file-read-metadata)\n");
     p.push_str(&format!(
         "(allow file-read* {} {})\n",
@@ -112,11 +153,11 @@ pub fn deny_default_policy(profile: &SandboxProfile) -> String {
         devices.join(" ")
     ));
     p.push_str(&format!(
-        "(allow file-write* {} {} (regex #\"^/dev/fd/\") (regex #\"^/dev/ttys[0-9]+$\"))\n",
+        "(allow file-write* {} {} (regex #\"^/dev/fd/\"))\n",
         writable.join(" "),
         devices.join(" ")
     ));
-    p.push_str("(allow file-ioctl (literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\"))\n");
+    p.push_str("(allow file-ioctl (literal \"/dev/tty\"))\n");
     if !exec.is_empty() {
         p.push_str(&format!("(allow process-exec {})\n", exec.join(" ")));
     }
@@ -162,13 +203,25 @@ mod tests {
         assert!(none.starts_with("(version 1)\n(deny default)\n"));
         assert!(!none.contains("(allow default)"));
         assert!(!none.contains("(allow network"), "no network rule is opened");
-        assert!(!none.contains("mach"), "no Mach service is looked up");
+        assert!(
+            !none.contains("mach-lookup") && !none.contains("mach-register") && !none.contains("mach*"),
+            "no Mach service is looked up"
+        );
         assert!(!none.contains("(allow process-exec*"));
         let exec = none.lines().find(|l| l.starts_with("(allow process-exec ")).unwrap();
         assert!(exec.contains("(subpath \"/no/such/ws\")") && exec.contains("(subpath \"/no/such/tmp\")"));
-        assert!(exec.contains("(subpath \"/usr\")") && !exec.contains("/Applications\")"));
+        assert!(exec.contains("(subpath \"/usr/bin\")") && !exec.contains("/Applications\")"));
+        // Only the binaries, libraries, data, headers and packages of `/usr` and Homebrew: no `var`, no `etc`.
+        assert!(!exec.contains("(subpath \"/usr\")") && !exec.contains("(subpath \"/opt/homebrew\")"));
+        assert!(!none.contains("/opt/homebrew/var") && !none.contains("/opt/homebrew/etc\""));
         let write = none.lines().find(|l| l.starts_with("(allow file-write* ")).unwrap();
-        assert!(write.contains("(subpath \"/no/such/tmp\")") && !write.contains("(subpath \"/usr\")"));
+        assert!(write.contains("(subpath \"/no/such/tmp\")") && !write.contains("(subpath \"/usr"));
+        // The settings read are named: the hardware's and the kernel's own, never another process's.
+        assert!(!none.contains("(allow sysctl-read)"), "not every setting");
+        assert!(none.contains("(sysctl-name \"kern.osrelease\")") && none.contains("(sysctl-name-prefix \"hw.\")"));
+        assert!(!none.contains("kern.proc"));
+        // The controlling terminal only, no other terminal device.
+        assert!(!none.contains("ttys") && none.contains("(allow file-ioctl (literal \"/dev/tty\"))"));
     }
 
     #[cfg(target_os = "macos")]
@@ -284,29 +337,26 @@ mod tests {
             let out = sh(&replay, "/usr/bin/open -g -j -a Calculator");
             assert!(!out.status.success(), "{out:?}");
 
-            // launchd still answers a question over the bootstrap port (`launchctl managername`), but takes no job. It
-            // takes none from any sandboxed process, so the control submits outside a sandbox: a job that runs `true`,
-            // removed at once.
-            let submit = |profile: Option<&SandboxProfile>, label: &str| {
-                let script = format!("/bin/launchctl submit -l {label} -- /usr/bin/true");
-                let out = match profile {
-                    Some(profile) => sh(profile, &script),
-                    None => std::process::Command::new("/bin/sh")
-                        .args(["-c", &script])
-                        .output()
-                        .unwrap(),
-                };
-                let removed = std::process::Command::new("/bin/launchctl")
-                    .args(["remove", label])
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success());
-                (out, removed)
-            };
-            let pid = std::process::id();
-            let (control, removed) = submit(None, &format!("kordlet.sandbox-test.control.{pid}"));
-            assert!(control.status.success() && removed, "the control: {control:?}");
-            let (out, removed) = submit(Some(&replay), &format!("kordlet.sandbox-test.replay.{pid}"));
+            // launchd still answers a question over the bootstrap port (`launchctl managername`), but takes no job from
+            // the replay. The control only reads (`launchctl list`, outside a sandbox): the test submits nothing that
+            // could stay on the machine. The replay's submission must be refused; were it ever taken, the job (which
+            // runs `true`) is removed at once.
+            let control = std::process::Command::new("/bin/launchctl")
+                .arg("list")
+                .stdout(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                control.status.success(),
+                "the control: launchctl answers otherwise: {control:?}"
+            );
+            let label = format!("kordlet.sandbox-test.replay.{}", std::process::id());
+            let out = sh(&replay, &format!("/bin/launchctl submit -l {label} -- /usr/bin/true"));
+            let removed = std::process::Command::new("/bin/launchctl")
+                .args(["remove", &label])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
             assert!(!out.status.success() && !removed, "launchd took the job: {out:?}");
 
             for fetch in [format!("/usr/bin/nscurl '{url}'"), format!("/usr/bin/curl -sf '{url}'")] {

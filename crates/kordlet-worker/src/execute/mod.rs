@@ -27,6 +27,7 @@ pub fn run(job: &Job, ctx: &mut JobCtx) -> JobResult {
         "external" => external::run(job, ctx),
         "capture" => capture::run(job, ctx),
         "archive" => archive::run(job, ctx),
+        "replay" => crate::replay_session::run_job(job, ctx),
         _ => modes::run(job, ctx),
     }
 }

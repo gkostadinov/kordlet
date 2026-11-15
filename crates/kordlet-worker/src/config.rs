@@ -89,6 +89,49 @@ pub struct WorkerConfig {
     /// protocol with capacity 1. v1 ignores the key.
     #[serde(default)]
     pub link: Option<LinkSettings>,
+    /// Candidate replays (P7-03): where their workspaces and the verifier lane live, and the owner's account of the
+    /// enrollments on this host. Without it the worker runs no replay. v1 ignores the key.
+    #[serde(default)]
+    pub replay: Option<ReplaySettings>,
+}
+
+/// Where a worker runs candidate replays, and what the owner states about this host.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReplaySettings {
+    /// Where each replay job's fresh directories are made: absolute, and outside the state directory, the worktree
+    /// directory and every project root, since the session's profile denies those.
+    pub work_root: PathBuf,
+    /// The verifier lane's directory: absolute, outside the same places and apart from `work_root`.
+    pub lane_dir: PathBuf,
+    /// Every Kordlet enrollment on this host with the OS user (uid) it runs as, as the owner set the host up. The
+    /// worker attests a dedicated user only when this names its own uid for itself and for nothing else.
+    #[serde(default)]
+    pub host_enrollments: Vec<HostEnrollment>,
+}
+
+/// One enrollment on a host and the uid it runs as.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct HostEnrollment {
+    pub worker: String,
+    pub uid: u32,
+}
+
+impl ReplaySettings {
+    /// Whether worker `id`, running as `uid`, runs as a dedicated OS user: never as root, never with an SSH agent
+    /// (`ssh_agent`), and only when the owner's list of this host's enrollments names `uid` exactly once, for `id`.
+    /// Anything unproven is `false`.
+    pub fn dedicated_user(&self, id: &str, uid: u32, ssh_agent: bool) -> bool {
+        if uid == 0 || ssh_agent {
+            return false;
+        }
+        let mine: Vec<&HostEnrollment> = self.host_enrollments.iter().filter(|e| e.uid == uid).collect();
+        mine.len() == 1 && mine[0].worker == id
+    }
+}
+
+/// Whether `inner` is `outer` or below it, compared lexically on absolute paths.
+fn within(inner: &Path, outer: &Path) -> bool {
+    inner.starts_with(outer)
 }
 
 /// How the worker uses link v2.
@@ -226,6 +269,33 @@ impl WorkerConfig {
         }
         self.retention_hours("job_worktree_retention_hours")?;
         self.retention_hours("app_worktree_retention_hours")?;
+        if let Some(replay) = &self.replay {
+            let (work, lane) = (&replay.work_root, &replay.lane_dir);
+            if !work.is_absolute() || !lane.is_absolute() {
+                return err("replay.work_root and replay.lane_dir must be absolute");
+            }
+            if within(work, lane) || within(lane, work) {
+                return err("replay.work_root and replay.lane_dir must be apart");
+            }
+            let mut denied: Vec<PathBuf> = vec![self.state_dir.clone()];
+            if let Some(dir) = self.worktree_dir.as_ref().and_then(Value::as_str) {
+                denied.push(PathBuf::from(dir));
+            }
+            denied.extend(
+                self.projects
+                    .values()
+                    .filter_map(|p| p.get("root").and_then(Value::as_str))
+                    .map(PathBuf::from),
+            );
+            if denied
+                .iter()
+                .any(|d| within(work, d) || within(lane, d) || within(d, work) || within(d, lane))
+            {
+                return err(
+                    "replay.work_root and replay.lane_dir must be outside the state, worktree and project directories",
+                );
+            }
+        }
         let managed = self.managed_projects == Value::Bool(true)
             || self.managed_projects.get("enabled") == Some(&Value::Bool(true));
         if self.projects.is_empty() && !self.evidence_answers() && !managed {
@@ -520,5 +590,63 @@ mod tests {
             m.insert("sandbox_default".into(), Value::from(value));
             assert_eq!(parse(m).is_ok(), ok, "{value}");
         }
+    }
+
+    // Replays run in directories outside everything their sessions' profile denies; a dedicated user is attested only
+    // when the owner's account of the host names this worker's uid once, for this worker, and never for root or with
+    // an SSH agent.
+    #[test]
+    fn replay_settings_are_checked_and_a_dedicated_user_is_proven_or_false() {
+        let with = |replay: Value| {
+            let mut m = base();
+            m.insert("replay".into(), replay);
+            parse(m)
+        };
+        let good = with(
+            serde_json::json!({"work_root": "/var/replay/work", "lane_dir": "/var/replay/lane",
+            "host_enrollments": [{"worker": "worker-1", "uid": 501}, {"worker": "worker-2", "uid": 502}]}),
+        )
+        .unwrap();
+        for (work, lane) in [
+            ("relative", "/var/replay/lane"),
+            ("/var/replay", "/var/replay/lane"),
+            ("/tmp/state/replay", "/var/replay/lane"),
+            ("/src/demo/replay", "/var/replay/lane"),
+            ("/var/replay/work", "/src"),
+        ] {
+            assert!(
+                with(serde_json::json!({"work_root": work, "lane_dir": lane})).is_err(),
+                "{work} {lane}"
+            );
+        }
+        let replay = good.replay.unwrap();
+        assert!(replay.dedicated_user("worker-1", 501, false));
+        assert!(!replay.dedicated_user("worker-1", 501, true), "an SSH agent");
+        assert!(!replay.dedicated_user("worker-1", 0, false), "root");
+        assert!(
+            !replay.dedicated_user("worker-1", 502, false),
+            "another enrollment's user"
+        );
+        assert!(
+            !replay.dedicated_user("worker-1", 503, false),
+            "not in the owner's account"
+        );
+        let shared = ReplaySettings {
+            host_enrollments: vec![
+                HostEnrollment {
+                    worker: "worker-1".into(),
+                    uid: 501,
+                },
+                HostEnrollment {
+                    worker: "worker-3".into(),
+                    uid: 501,
+                },
+            ],
+            ..replay
+        };
+        assert!(
+            !shared.dedicated_user("worker-1", 501, false),
+            "shared with another enrollment"
+        );
     }
 }

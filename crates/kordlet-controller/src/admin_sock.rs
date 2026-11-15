@@ -26,13 +26,18 @@
 //! | `{"op": "kit-doc", "scope"}` | `{"ok": true, "doc": <the kit:<scope> document or null>}` |
 //! | `{"op": "kit-put", "scope", "variant", "files": {<path>: <text>}}` | `{"ok": true, "variant", "new"}` |
 //! | `{"op": "kit-command", "command": <kordlet_domain kit command, wire form>}` | `{"ok": true}` |
-//! | `{"op": "queue-replay", "replay": {project, case, kit_hash, replicates, model, terms}}` | `{"ok": true, "run_id", "job_id"}` |
-//! | `{"op": "replay-result", "job_id"}` | `{"ok": true, "status", "attempt", "result", "settled"}` |
+//! | `{"op": "queue-replay", "replay": {project, case, oracle, kit_hash, replicates, model, terms}}` | `{"ok": true, "run_id", "job_id"}` |
+//! | `{"op": "replay-result", "job_id"}` | `{"ok": true, "status", "attempt", "result", "records", "replicates", "settled"}` |
 //!
-//! `queue-replay` submits `system::Cmd::QueueReplay` as `eval` (a `replay` step the controller offers only to an
-//! attested worker on isolated custody). `replay-result` answers the step's status and result (the replicates' records
-//! the worker reported) and, once its custody session has ended, the usage the custody process settled
-//! (`crate::fx_sessions::FxSessions::settled`): a replay's cost is that, never what the worker reported.
+//! `queue-replay` keeps the replay's hidden material (the case and the oracle, `kordlet_types::link::ReplayOracle`)
+//! in the content store apart from the step ([`put_hidden`]), then submits `system::Cmd::QueueReplay` as `eval`,
+//! naming only that blob (a `replay` step the controller offers only to an attested worker on isolated custody; the
+//! domain refuses the command from any other actor). The worker that holds the attempt's lease gets the case the
+//! session needs at claim and each replicate's oracle after its workspace is destroyed ([`ReplayGates`],
+//! `kordlet_api::v2::link`). `replay-result` answers the step's status and result (the replicates' records the worker
+//! reported, with each replicate's cost replaced by what its custody session settled) and, once the step finished and
+//! its custody sessions ended, the usage the custody process settled, from the journaled spend record
+//! (`crate::fx_sessions`): a replay's cost is that, never what the worker reported, and it survives a restart.
 //!
 //! `kit-put` stores a variant's content in the controller's content store: at most
 //! `kordlet_kit::store::ADMIT_MAX_FILES` text files and `ADMIT_MAX_BYTES` in all, hashing to `variant`, admitted for
@@ -58,6 +63,7 @@
 //! serves `auto` only while its own stored evidence passes (`kordlet_eval::role::Observer::learning_mode`). On a host
 //! where an agent could share the controller's user, custody is `shared_user` and `auto` is refused anyway.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -184,9 +190,11 @@ pub fn handle_eval_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &V
     }
 }
 
-/// `queue-replay`: the eval role's candidate replay, queued as `system::Cmd::QueueReplay` by the actor `eval`.
+/// `queue-replay`: the eval role's candidate replay, queued as `system::Cmd::QueueReplay` by the actor `eval`. The
+/// replay's hidden material (its `case` and `oracle`) is checked, kept in the content store ([`put_hidden`]) and taken
+/// out of the body: the step names only its blob.
 fn queue_replay(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Value {
-    let Some(body) = req.get("replay").and_then(Value::as_object).cloned() else {
+    let Some(mut body) = req.get("replay").and_then(Value::as_object).cloned() else {
         return error("queue-replay needs a replay");
     };
     if req
@@ -195,6 +203,21 @@ fn queue_replay(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Va
     {
         return error("queue-replay takes a replay only");
     }
+    let case = match kordlet_domain::command::system::replay_case(body.get("case").unwrap_or(&Value::Null)) {
+        Ok(case) => case,
+        Err(e) => return error(format!("rejected: {e:?}")),
+    };
+    let oracle = match kordlet_types::link::ReplayOracle::from_json(body.get("oracle").unwrap_or(&Value::Null)) {
+        Ok(oracle) => oracle,
+        Err(e) => return error(e),
+    };
+    let hidden = match put_hidden(&handle.journal().cas(), &Hidden { case, oracle }) {
+        Ok(digest) => digest,
+        Err(e) => return error(e),
+    };
+    body.remove("case");
+    body.remove("oracle");
+    body.insert(HIDDEN_FIELD.into(), Value::String(hidden));
     let cmd = kordlet_domain::command::system::Cmd::QueueReplay { body };
     let sub = Submission::new(Command::System(cmd), Actor::new(EVAL_ACTOR));
     let submitted = rt.block_on(async { tokio::time::timeout(COMMAND_TIMEOUT, handle.submit_detailed(sub)).await });
@@ -206,7 +229,12 @@ fn queue_replay(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Va
     }
 }
 
-/// `replay-result`: a replay step's status, attempt and result, and its custody session's settled usage once ended.
+/// `replay-result`: a replay step's status, attempt and result, and the usage its custody sessions settled at, from
+/// the journaled spend record (`crate::fx_sessions`), so it survives a controller restart. `settled` is answered once
+/// the step is no longer queued or running and no session of the attempt is open; `replicates` is each replicate's
+/// settled usage as its session was ended at the worker's report; `records` are the worker's records with each
+/// replicate's `cost_usd` replaced by what the custody process settled (`null` where that is not known): a replay's
+/// cost is never what the worker reported.
 fn replay_result(handle: &Handle, req: &Value) -> Value {
     let Some(job_id) = req.get("job_id").and_then(Value::as_str) else {
         return error("replay-result needs a job_id");
@@ -219,16 +247,41 @@ fn replay_result(handle: &Handle, req: &Value) -> Value {
         return error("no replay step has that id");
     };
     let doc = step.to_v1();
-    let attempt = kordlet_types::link::AttemptRef {
-        step_id: job_id.to_string(),
-        attempt: step.attempt(),
-    };
-    let settled = handle
-        .service_state("fx_sessions")
-        .and_then(|s| s.downcast::<crate::fx_sessions::FxSessions>().ok())
-        .and_then(|s| s.settled(&attempt));
-    json!({"ok": true, "status": doc.get("status").cloned().unwrap_or(Value::Null), "attempt": step.attempt(),
-        "result": doc.get("result").cloned().unwrap_or(Value::Null), "settled": settled.unwrap_or(Value::Null)})
+    let status = doc.get("status").cloned().unwrap_or(Value::Null);
+    let account = crate::fx_sessions::AttemptAccount::journaled(&doc, step.attempt());
+    let finished = !matches!(status.as_str(), Some("queued" | "running"));
+    let settled = account
+        .as_ref()
+        .filter(|a| finished && a.open_cap_usd.is_none() && a.sessions > 0)
+        .map(crate::fx_sessions::AttemptAccount::usage);
+    let replicates: BTreeMap<u32, Value> = account.map(|a| a.replicates).unwrap_or_default();
+    let records: Vec<Value> = doc
+        .pointer("/result/data/records")
+        .and_then(Value::as_array)
+        .map(|records| {
+            records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let mut r = r.clone();
+                    let cost = u32::try_from(i)
+                        .ok()
+                        .and_then(|i| replicates.get(&i))
+                        .and_then(|u| u.get("cost_usd"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    if let Some(o) = r.as_object_mut() {
+                        o.insert("cost_usd".into(), cost);
+                    }
+                    r
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let replicates: Map<String, Value> = replicates.into_iter().map(|(r, u)| (r.to_string(), u)).collect();
+    json!({"ok": true, "status": status, "attempt": step.attempt(),
+        "result": doc.get("result").cloned().unwrap_or(Value::Null), "records": records,
+        "replicates": replicates, "settled": settled.unwrap_or(Value::Null)})
 }
 
 /// The most distinct variants the eval plane may put for one scope ([`kit_put`]).
@@ -370,6 +423,158 @@ fn reserve(handle: &Handle, scope: &str, variant: &str, bytes: u64) -> Result<Re
     }
     flight.insert(variant.to_string(), (scope.to_string(), bytes));
     Ok(Reservation(Some(variant.to_string())))
+}
+
+// ---- The hidden material of queued replays, and when a worker gets it. ----
+
+/// The field of a replay step's `replay_job` that names its hidden material's blob.
+pub const HIDDEN_FIELD: &str = "hidden_sha256";
+
+/// A replay's hidden material: the case (`kordlet_domain::command::system::replay_case`: its id, card, base and
+/// accepted commits, brief and base time) and the oracle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hidden {
+    pub case: Value,
+    pub oracle: kordlet_types::link::ReplayOracle,
+}
+
+/// Keeps `hidden` in the controller's content store, beside its journal on the controller's private storage: never in
+/// a journaled event, the step, the board, the timeline or the v1 mirror (which links only named artifacts). Answers
+/// the blob's digest, which the step names.
+pub fn put_hidden(cas: &kordlet_journal::cas::Cas, hidden: &Hidden) -> Result<String, String> {
+    let bytes = json!({"case": hidden.case, "oracle": hidden.oracle.to_json()}).to_string();
+    cas.put(bytes.as_bytes())
+        .map(|d| d.hex())
+        .map_err(|_| "the replay's hidden material could not be stored".to_string())
+}
+
+/// The hidden material of the replay step `step` (its document), read back from the content store.
+pub fn hidden_of(cas: &kordlet_journal::cas::Cas, step: &Value) -> Result<Hidden, String> {
+    let digest = step
+        .get("replay_job")
+        .and_then(|j| j.get(HIDDEN_FIELD))
+        .and_then(Value::as_str)
+        .and_then(kordlet_journal::cas::Sha256::from_hex)
+        .ok_or("the replay names no hidden material")?;
+    let bytes = cas
+        .get(&digest)
+        .ok()
+        .flatten()
+        .ok_or("the controller does not hold the replay's hidden material")?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| "the replay's hidden material is not readable")?;
+    let oracle = kordlet_types::link::ReplayOracle::from_json(v.get("oracle").unwrap_or(&Value::Null))?;
+    Ok(Hidden {
+        case: v.get("case").cloned().unwrap_or(Value::Null),
+        oracle,
+    })
+}
+
+/// The replicates of a replay step (its document), 0 when it names none.
+pub fn replicates_of(step: &Value) -> u32 {
+    step.get("replay_job")
+        .and_then(|j| j.get("replicates"))
+        .and_then(Value::as_u64)
+        .and_then(|r| u32::try_from(r).ok())
+        .unwrap_or(0)
+}
+
+/// Why a replay's oracle, or a turn of its session, is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GateRefusal {
+    #[error("the replicate is not one of the replay's")]
+    Replicate,
+    #[error("the replicate's session has not been reported ended with its workspace destroyed")]
+    NotDestroyed,
+    #[error("the replicate's oracle was given out already")]
+    Released,
+    #[error("the replicate's session has ended")]
+    Ended,
+}
+
+/// One attempt's replicates as its worker reported them.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct AttemptGate {
+    ended: BTreeSet<u32>,
+    destroyed: BTreeSet<u32>,
+    released: BTreeSet<u32>,
+}
+
+/// When the worker that holds a replay attempt gets each replicate's oracle (P7-03, P7-04).
+///
+/// The worker reports each replicate's end (`session-ended`, `kordlet_api::v2::link`): first when its session has
+/// ended (the controller then ends the attempt's custody session, so the replicate's cost is what the custody process
+/// settled, and refuses any further model turn of that replicate), then again once the runner destroyed its workspace.
+/// Only after that second report is the replicate's oracle given out, and once ([`ReplayGates::take`]). So the
+/// candidate's session and its oracle never coexist, and a replicate's oracle reaches one verifier run.
+///
+/// Held in memory: a controller restart forgets which replicates ended, so their sessions' turns are then checked by
+/// the lease and the custody session only, and an oracle given out before the restart can be asked for again after
+/// a new report of that replicate's end. The attempts of replays no longer running are dropped on each report.
+#[derive(Debug, Default)]
+pub struct ReplayGates {
+    attempts: std::sync::Mutex<BTreeMap<(String, i64), AttemptGate>>,
+}
+
+impl ReplayGates {
+    fn attempts(&self) -> std::sync::MutexGuard<'_, BTreeMap<(String, i64), AttemptGate>> {
+        self.attempts.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The worker reported that `replicate` (of `replicates`) of `job_id` at `attempt` ended (`destroyed`: and its
+    /// workspace is gone). A report sent again changes nothing; a workspace reported destroyed stays so. The attempts
+    /// of steps `running` no longer answers for are dropped first. Answers whether this is the first report of the
+    /// replicate's end.
+    pub fn ended(
+        &self,
+        job_id: &str,
+        attempt: i64,
+        replicate: u32,
+        replicates: u32,
+        destroyed: bool,
+        running: &dyn Fn(&str) -> bool,
+    ) -> Result<bool, GateRefusal> {
+        if replicate >= replicates {
+            return Err(GateRefusal::Replicate);
+        }
+        let mut attempts = self.attempts();
+        attempts.retain(|(job, _), _| job == job_id || running(job));
+        let gate = attempts.entry((job_id.to_string(), attempt)).or_default();
+        let first = gate.ended.insert(replicate);
+        if destroyed {
+            gate.destroyed.insert(replicate);
+        }
+        Ok(first)
+    }
+
+    /// Lets `replicate`'s oracle of `job_id` at `attempt` out, once, and only after its workspace was reported
+    /// destroyed.
+    pub fn take(&self, job_id: &str, attempt: i64, replicate: u32, replicates: u32) -> Result<(), GateRefusal> {
+        if replicate >= replicates {
+            return Err(GateRefusal::Replicate);
+        }
+        let mut attempts = self.attempts();
+        let gate = attempts.entry((job_id.to_string(), attempt)).or_default();
+        if !gate.destroyed.contains(&replicate) {
+            return Err(GateRefusal::NotDestroyed);
+        }
+        if !gate.released.insert(replicate) {
+            return Err(GateRefusal::Released);
+        }
+        Ok(())
+    }
+
+    /// Whether a model turn of `replicate` of `job_id` at `attempt` may be relayed: never for a replicate the replay
+    /// does not have, nor once that replicate's session was reported ended.
+    pub fn turn_allowed(&self, job_id: &str, attempt: i64, replicate: u32, replicates: u32) -> Result<(), GateRefusal> {
+        if replicate >= replicates {
+            return Err(GateRefusal::Replicate);
+        }
+        let ended = self
+            .attempts()
+            .get(&(job_id.to_string(), attempt))
+            .is_some_and(|g| g.ended.contains(&replicate));
+        if ended { Err(GateRefusal::Ended) } else { Ok(()) }
+    }
 }
 
 /// Sends one admin request to a running controller (the client side of `kordlet admin`).
@@ -541,4 +746,45 @@ pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
 /// Registration point: the projections with their own database this module contributes.
 pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    // A replicate's oracle goes out only after its end and the destruction of its workspace were reported, once; a
+    // turn of an ended replicate is refused; a replicate the replay does not have is refused everywhere; the attempts
+    // of replays no longer running are forgotten.
+    #[test]
+    fn an_oracle_goes_out_once_after_the_workspace_is_destroyed() {
+        let gates = ReplayGates::default();
+        let running = |_: &str| true;
+        assert_eq!(gates.take("job-1", 1, 0, 2), Err(GateRefusal::NotDestroyed));
+        assert_eq!(gates.turn_allowed("job-1", 1, 0, 2), Ok(()));
+        assert_eq!(gates.ended("job-1", 1, 0, 2, false, &running), Ok(true));
+        assert_eq!(gates.turn_allowed("job-1", 1, 0, 2), Err(GateRefusal::Ended));
+        assert_eq!(gates.turn_allowed("job-1", 1, 1, 2), Ok(()));
+        assert_eq!(gates.take("job-1", 1, 0, 2), Err(GateRefusal::NotDestroyed));
+        assert_eq!(gates.ended("job-1", 1, 0, 2, true, &running), Ok(false));
+        assert_eq!(gates.take("job-1", 1, 0, 2), Ok(()));
+        assert_eq!(gates.take("job-1", 1, 0, 2), Err(GateRefusal::Released));
+        assert_eq!(
+            gates.take("job-1", 2, 0, 2),
+            Err(GateRefusal::NotDestroyed),
+            "another attempt"
+        );
+        for refused in [
+            gates.ended("job-1", 1, 2, 2, true, &running).err(),
+            gates.take("job-1", 1, 2, 2).err(),
+            gates.turn_allowed("job-1", 1, 5, 2).err(),
+        ] {
+            assert_eq!(refused, Some(GateRefusal::Replicate));
+        }
+        assert_eq!(gates.ended("job-2", 1, 0, 1, true, &|j| j != "job-1"), Ok(true));
+        assert_eq!(
+            gates.turn_allowed("job-1", 1, 0, 2),
+            Ok(()),
+            "job-1 is no longer running"
+        );
+    }
 }

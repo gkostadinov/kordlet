@@ -282,6 +282,106 @@ pub struct LinkDeps {
     /// The health request a `probe` frame is answered with (`kordlet_targets::deploy::NetHealth`: the probed address
     /// only, no redirect). Without one the worker refuses probes.
     pub health: Option<Arc<dyn kordlet_targets::deploy::HealthGet>>,
+    /// What the worker attests for candidate replays in its beats, when it is set up to run them.
+    pub replay: Option<Arc<ReplayAttester>>,
+}
+
+/// How often the worker runs its canary and egress canary again: a little under a day, so the pass the controller
+/// requires (`kordlet_domain::sched::eligible::REPLAY_CANARY_FRESH_US`) never lapses between two runs.
+pub const ATTEST_EVERY_US: i64 = 23 * 3_600 * 1_000_000;
+
+/// What a worker attests for candidate replays (P7-03), sent in every link beat as `{"replay": {os,
+/// egress_enforced, canary_at_us, dedicated_user}}` (`kordlet_domain::command::link`), which the controller's dispatch
+/// and its model-turn route read (`kordlet_domain::sched::eligible::replay_allows`). The known-answer canary
+/// (`crate::canary`) and the egress canary (`crate::egress::canary`) run at start and again every
+/// [`ATTEST_EVERY_US`], off the beat's thread; `canary_at_us` is sent only for a pass. `dedicated_user` is the
+/// configuration's account checked against this process (`crate::config::ReplaySettings::dedicated_user`).
+pub struct ReplayAttester {
+    pub os: String,
+    pub dedicated_user: bool,
+    run_canary: Box<dyn Fn(i64) -> crate::canary::CanaryResult + Send + Sync>,
+    run_egress: Box<dyn Fn() -> bool + Send + Sync>,
+    state: Mutex<AttestState>,
+}
+
+#[derive(Debug, Default)]
+struct AttestState {
+    canary: Option<crate::canary::CanaryResult>,
+    egress_enforced: bool,
+    checked_at_us: Option<i64>,
+    running: bool,
+}
+
+impl ReplayAttester {
+    /// An attester for this system (`std::env::consts::OS`) that runs `canary` and `egress` when due.
+    pub fn new(
+        dedicated_user: bool,
+        canary: Box<dyn Fn(i64) -> crate::canary::CanaryResult + Send + Sync>,
+        egress: Box<dyn Fn() -> bool + Send + Sync>,
+    ) -> Arc<ReplayAttester> {
+        Arc::new(ReplayAttester {
+            os: std::env::consts::OS.to_string(),
+            dedicated_user,
+            run_canary: canary,
+            run_egress: egress,
+            state: Mutex::new(AttestState::default()),
+        })
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, AttestState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Runs both canaries now, at `now_us`.
+    pub fn refresh(&self, now_us: i64) {
+        let canary = (self.run_canary)(now_us);
+        let egress = (self.run_egress)();
+        let mut s = self.state();
+        s.canary = Some(canary);
+        s.egress_enforced = egress;
+        s.checked_at_us = Some(now_us);
+        s.running = false;
+    }
+
+    /// Runs both canaries on a thread of their own when they never ran or ran [`ATTEST_EVERY_US`] ago, unless a run
+    /// is under way.
+    pub fn refresh_if_due(self: &Arc<Self>, now_us: i64) {
+        {
+            let mut s = self.state();
+            let due = s
+                .checked_at_us
+                .is_none_or(|at| now_us - at >= ATTEST_EVERY_US || at > now_us);
+            if !due || s.running {
+                return;
+            }
+            s.running = true;
+        }
+        let me = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("kordlet-replay-attest".into())
+            .spawn(move || me.refresh(now_us));
+        if spawned.is_err() {
+            self.state().running = false;
+        }
+    }
+
+    /// The last canary result.
+    pub fn canary(&self) -> Option<crate::canary::CanaryResult> {
+        self.state().canary.clone()
+    }
+
+    /// Whether the last egress canary passed.
+    pub fn egress_enforced(&self) -> bool {
+        self.state().egress_enforced
+    }
+
+    /// The beat telemetry's `replay` value.
+    pub fn telemetry(&self) -> Value {
+        let s = self.state();
+        let canary_at_us = s.canary.as_ref().filter(|c| c.passed).map(|c| c.at_us);
+        json!({"os": self.os, "egress_enforced": s.egress_enforced, "canary_at_us": canary_at_us,
+            "dedicated_user": self.dedicated_user})
+    }
 }
 
 /// A job the worker holds over link v2: from its claim until the controller acknowledged its completion.
@@ -296,6 +396,8 @@ struct HeldJob {
 pub(crate) struct Linked {
     client: LinkClient,
     capacity: usize,
+    /// What the beats attest for candidate replays.
+    replay: Option<Arc<ReplayAttester>>,
     /// Set, for good, once the controller answered that it has no link v2.
     v1: AtomicBool,
     held: Mutex<BTreeMap<String, HeldJob>>,
@@ -590,7 +692,8 @@ pub fn advertise(
         "publication_scopes": [],
         "projects": projects,
         "capacity": 1,
-        "capabilities": ["git-bundle-v1", "trusted-commands-v1", hub],
+        // The system it runs on: a replay attestation names it too, and the controller checks they agree.
+        "capabilities": ["git-bundle-v1", "trusted-commands-v1", hub, format!("os:{}", std::env::consts::OS)],
     })
 }
 
@@ -959,9 +1062,14 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
             Some((l, capacity)) => {
                 let mut v1_register = register_body.clone();
                 v1_register["capacity"] = json!(1);
+                // The canaries run once before the first beat, so the first beat already attests what they found.
+                if let Some(attester) = &l.replay {
+                    attester.refresh(sup.clock.now().0);
+                }
                 let linked = Arc::new(Linked {
                     client: l.client,
                     capacity,
+                    replay: l.replay,
                     v1: AtomicBool::new(false),
                     held: Mutex::new(BTreeMap::new()),
                     down: Mutex::new(VecDeque::new()),
@@ -1289,7 +1397,11 @@ fn renew(sup: &Supervisor, linked: &Linked) {
         .map(|(l, _, _)| (l.job_id.clone(), l.lease_token.clone()))
         .collect();
     let free = u32::try_from(linked.capacity.saturating_sub(held.len())).unwrap_or(0);
-    let telemetry = json!({"capacity": linked.capacity, "held": held.len(), "stream": linked.client.streaming()});
+    let mut telemetry = json!({"capacity": linked.capacity, "held": held.len(), "stream": linked.client.streaming()});
+    if let Some(attester) = &linked.replay {
+        attester.refresh_if_due(sup.clock.now().0);
+        telemetry["replay"] = attester.telemetry();
+    }
     match linked.client.beat(free, telemetry, &tokens) {
         Ok(reply) => {
             for (lease, cancel, _) in &held {
@@ -1364,6 +1476,64 @@ pub(crate) mod tests {
         let body = advertise(&off, &[], &[], "v", false);
         assert_eq!(body["private_history"], json!(false));
         assert_eq!(body["private_history_node"], Value::Null);
+    }
+
+    // The registration names the system the worker runs on, which a replay attestation must match.
+    #[test]
+    fn registration_names_the_workers_system() {
+        let cfg = WorkerConfig::from_toml(
+            "id = \"w\"\nmachine = \"m\"\ncontroller = \"http://127.0.0.1:8080\"\ntoken_file = \"/t\"\n\
+             state_dir = \"/s\"\nevidence_answers = true\n",
+        )
+        .unwrap();
+        let body = advertise(&cfg, &[], &[], "v", false);
+        let os = format!("os:{}", std::env::consts::OS);
+        assert!(
+            body["capabilities"].as_array().unwrap().iter().any(|c| c == &json!(os)),
+            "{body}"
+        );
+    }
+
+    // The attestation runs both canaries at start and again once a day, off the beat's thread; it sends the canary's
+    // time only for a pass, and egress enforcement and the dedicated user as found.
+    #[test]
+    fn the_replay_attestation_runs_its_canaries_daily_and_reports_a_pass_only() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let passing = Arc::new(AtomicBool::new(true));
+        let attester = {
+            let (runs, passing) = (runs.clone(), passing.clone());
+            ReplayAttester::new(
+                false,
+                Box::new(move |now| {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    crate::canary::CanaryResult {
+                        passed: passing.load(Ordering::SeqCst),
+                        at_us: now,
+                        failed: None,
+                    }
+                }),
+                Box::new(|| true),
+            )
+        };
+        let silent = attester.telemetry();
+        assert_eq!(silent["canary_at_us"], Value::Null, "never ran");
+        assert_eq!(silent["egress_enforced"], false);
+        attester.refresh(1_000);
+        let t = attester.telemetry();
+        assert_eq!(
+            t,
+            json!({"os": std::env::consts::OS, "egress_enforced": true, "canary_at_us": 1_000,
+                "dedicated_user": false})
+        );
+        attester.refresh_if_due(1_000 + ATTEST_EVERY_US - 1);
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "not due yet");
+        passing.store(false, Ordering::SeqCst);
+        attester.refresh_if_due(1_000 + ATTEST_EVERY_US);
+        assert!(wait_until(10, || runs.load(Ordering::SeqCst) == 2));
+        assert!(
+            wait_until(10, || attester.telemetry()["canary_at_us"].is_null()),
+            "a failed canary is not sent"
+        );
     }
 
     /// Advances the manual clock instead of sleeping.
@@ -1710,6 +1880,7 @@ pub(crate) mod tests {
                 .map(|_| Box::new(gate.clone()) as Box<dyn JobRunner + Send>)
                 .collect(),
             health: None,
+            replay: None,
         });
         let stop = d.stop.clone();
         let cfg = config(dir);
@@ -1779,6 +1950,7 @@ pub(crate) mod tests {
             client: LinkClient::new("worker-1", net.clone(), spool),
             runners: Vec::new(),
             health: Some(health.clone()),
+            replay: None,
         });
         let stop = d.stop.clone();
         let mut cfg = config(dir.path());

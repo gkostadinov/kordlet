@@ -444,10 +444,21 @@ async fn the_eval_channel_journals_only_the_loops_kit_commands_as_eval() {
     h.shutdown().await;
 }
 
+/// Submits `cmd` as `actor` and answers the reply.
+async fn as_actor(h: &kordlet_controller::Handle, cmd: kordlet_domain::Command, actor: &str) -> kordlet_domain::Reply {
+    h.submit(kordlet_domain::Submission::new(cmd, kordlet_domain::Actor::new(actor)))
+        .await
+        .expect("accepted")
+}
+
 /// P7-03: the eval channel queues a candidate replay as `eval` and reads it back: the step's status and result, and
-/// its custody session's settled usage once there is one. A malformed request is refused and journals nothing.
+/// its custody sessions' settled usage from the journaled spend record once the step finished. The hidden case and the
+/// oracle stay in the content store: the step names only their blob. A malformed request, and any request before
+/// custody is isolated, is refused and journals nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_eval_channel_queues_a_replay_and_reads_it_back() {
+    use kordlet_domain::Command;
+    use kordlet_domain::command::{link, system, worker};
     let data = tempfile::tempdir().unwrap();
     let run = tempfile::tempdir().unwrap();
     let clock = ManualClock::at(T0);
@@ -457,28 +468,129 @@ async fn the_eval_channel_queues_a_replay_and_reads_it_back() {
     cfg.domain = kordlet_domain::config::Config::from_v1(
         &json!({"projects": {"demo": {"allowed_harnesses": ["codex"], "max_attempts": 2}}}),
     );
-    let h = start(journal, clock, cfg, Extensions::default());
+    // The worker attests its replay needs in a link beat.
+    cfg.flags.set(kordlet_types::Flag::LinkV2, true);
+    let h = start(journal.clone(), clock, cfg, Extensions::default());
     let dir = run.path().to_path_buf();
     let replay = json!({"project": "demo", "kit_hash": "k1", "replicates": 1,
-        "case": {"case_id": "case-1", "card_id": "card-1", "base_commit": "a".repeat(40),
-            "accepted_commit": "b".repeat(40), "brief": "Fix the parser", "base_time_us": 5},
+        "case": {"case_id": "case-secret-1", "card_id": "card-1", "base_commit": "a".repeat(40),
+            "accepted_commit": "b".repeat(40), "brief": "Fix the parser quietly", "base_time_us": 5},
+        "oracle": {"files": [{"path": "tests/p_test.rs", "hex": hex::encode("hidden test")}],
+            "checks": [{"name": "parse", "argv": ["cargo", "test"]}]},
         "model": {"wire": "openai", "model": "small", "max_tokens": 4096, "turn_timeout_s": 300},
         "terms": {"provider": "p", "models": ["small"], "spend_cap_usd": 1.0}});
     let seq = h.live().last_seq();
-    let mut bad = replay.clone();
-    bad["replicates"] = json!(0);
-    let refused = eval_call(dir.clone(), json!({"op": "queue-replay", "replay": bad})).await;
-    assert_eq!(refused["ok"], false, "{refused}");
+    let not_isolated = eval_call(dir.clone(), json!({"op": "queue-replay", "replay": replay})).await;
+    assert_eq!(not_isolated["ok"], false, "{not_isolated}");
+    let isolated = kordlet_secrets::custody::CustodyCheck {
+        isolation: kordlet_secrets::custody::CustodyIsolation::Isolated,
+        reason: None,
+    };
+    kordlet_controller::release::record_custody(&journal, isolated, kordlet_types::TsUs(T0)).unwrap();
+    let seq = seq.max(h.live().last_seq());
+    for bad in [
+        {
+            let mut b = replay.clone();
+            b["replicates"] = json!(0);
+            b
+        },
+        {
+            let mut b = replay.clone();
+            b["oracle"]["files"][0]["path"] = json!("../escape");
+            b
+        },
+        {
+            let mut b = replay.clone();
+            b.as_object_mut().unwrap().remove("oracle");
+            b
+        },
+    ] {
+        let refused = eval_call(dir.clone(), json!({"op": "queue-replay", "replay": bad})).await;
+        assert_eq!(refused["ok"], false, "{refused}");
+    }
     assert_eq!(h.live().last_seq(), seq, "nothing journaled");
     let queued = eval_call(dir.clone(), json!({"op": "queue-replay", "replay": replay})).await;
     assert_eq!(queued["ok"], true, "{queued}");
     let job_id = queued["job_id"].as_str().unwrap().to_string();
+    let step = h.live().step(&job_id).unwrap().to_v1();
+    let text = step.to_string();
+    assert!(
+        !text.contains("case-secret-1") && !text.contains("quietly") && !text.contains(&"b".repeat(40)),
+        "the step holds none of the hidden case: {text}"
+    );
+    let hidden = admin_sock::hidden_of(&h.journal().cas(), &step).unwrap();
+    assert_eq!(hidden.case["case_id"], "case-secret-1");
+    assert_eq!(hidden.oracle.files[0].1, b"hidden test");
     let read = eval_call(dir.clone(), json!({"op": "replay-result", "job_id": job_id})).await;
     assert_eq!(read["ok"], true, "{read}");
     assert_eq!(
         (read["status"].clone(), read["settled"].clone()),
         (json!("queued"), Value::Null)
     );
+    // An attested worker claims the step and completes it; the custody sessions journaled what the attempt spent.
+    let register = worker::Cmd::Register {
+        worker_id: "worker-1".into(),
+        body: json!({"id": "worker-1", "machine": "host-a", "harnesses": ["codex"], "projects": ["demo"],
+            "capacity": 1, "version": "release-a", "capabilities": ["os:linux"]})
+        .as_object()
+        .cloned()
+        .unwrap(),
+    };
+    as_actor(&h, Command::Worker(register), "node:worker-1").await;
+    let beat = link::Cmd::Beat {
+        worker_id: "worker-1".into(),
+        boot: 1,
+        sequence: 1,
+        telemetry: json!({"replay": {"os": "linux", "egress_enforced": true, "canary_at_us": T0 - 1,
+            "dedicated_user": true}}),
+        held: Vec::new(),
+    };
+    as_actor(&h, Command::Link(beat), "node:worker-1").await;
+    let claim = worker::Cmd::Claim {
+        worker_id: "worker-1".into(),
+        interactive: false,
+        ticket: None,
+    };
+    let kordlet_domain::Reply::Claim { job: Some(job) } = as_actor(&h, Command::Worker(claim), "node:worker-1").await
+    else {
+        panic!("the attested worker claims the replay");
+    };
+    let attempt = job["attempt"].as_i64().unwrap();
+    let account = json!({"open_cap_usd": null, "spent_usd": 0.07, "requests": 3, "input_tokens": 30,
+        "output_tokens": 9, "capped": false, "sessions": 1, "ended_at_us": T0,
+        "replicates": {"0": {"cost_usd": 0.07, "requests": 3}}});
+    let record = system::Cmd::RecordReplaySpend {
+        step_id: job_id.clone(),
+        attempt,
+        account: account.clone(),
+    };
+    let refused = h
+        .submit(kordlet_domain::Submission::new(
+            Command::System(record.clone()),
+            kordlet_domain::Actor::new("eval"),
+        ))
+        .await;
+    assert!(refused.is_err(), "only the custody sessions record spending");
+    as_actor(&h, Command::System(record), system::CUSTODY_ACTOR).await;
+    let complete = worker::Cmd::Complete {
+        worker_id: "worker-1".into(),
+        body: json!({"job_id": job_id, "lease_token": job["lease_token"], "result": {"ok": true,
+            "summary": "1 replicate", "data": {"records": [{"case_id": job_id, "cost_usd": 9.99,
+            "oracle_passed": true}]}}})
+        .as_object()
+        .cloned()
+        .unwrap(),
+    };
+    as_actor(&h, Command::Worker(complete), "node:worker-1").await;
+    let read = eval_call(dir.clone(), json!({"op": "replay-result", "job_id": job_id})).await;
+    assert_eq!(read["status"], "succeeded", "{read}");
+    assert_eq!(read["settled"]["cost_usd"], 0.07, "{read}");
+    assert_eq!(read["settled"]["sessions"], 1);
+    assert_eq!(
+        read["records"][0]["cost_usd"], 0.07,
+        "the settled cost, never the worker's"
+    );
+    assert_eq!(read["records"][0]["oracle_passed"], true);
     let other = eval_call(dir.clone(), json!({"op": "replay-result", "job_id": "job-none"})).await;
     assert_eq!(other["ok"], false);
     h.shutdown().await;

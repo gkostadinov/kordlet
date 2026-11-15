@@ -80,10 +80,18 @@ owner's approval. Under this topology:
   reaches a worker. Each lease frame opens once, also across restarts, and runs at most twelve hours.
 - The controller starts the custody process as its child and names itself (pid and start time). The custody process
   refuses to start for any other parent and exits when its parent does, so it never serves a later process.
-- A replay's lease terms come only from the eval role's replay queue; the domain refuses them from any other
-  decision. The controller clamps them to the provider's `max_spend_cap_usd` and `models`. One spend cap holds for an
-  attempt across all its leases. A session whose usage is unknown, because the custody process restarted or did not
-  answer its end, counts its whole cap.
+- A replay is queued only by the actor `eval` and only while custody is `isolated`, and only so many replays are
+  queued or running per project and in all. Its lease terms come only from that queue; the domain refuses them from
+  any other decision. The controller clamps them to the provider's `max_spend_cap_usd` and `models`. One spend cap
+  holds for an attempt across all its leases, also across a controller restart: what an attempt spent is journaled on
+  its step, a new session at its whole cap before its lease is opened, and read back after a restart. A session whose
+  usage is unknown, because the custody process restarted or did not answer its end, counts its whole cap. An open
+  names the custody process's boot id the controller checked, and a custody process of another start refuses it.
+- A replay's case (its id, card, brief and accepted commit) and its oracle are hidden data. The controller keeps them
+  in its content store, apart from the step: the step, the board, the timeline and the v1 mirror name only the blob.
+  The worker that holds the attempt's lease gets what the session needs of the case, and each replicate's oracle only
+  after it reported that the replicate's session ended and its workspace was destroyed, once. A replicate reported
+  ended takes no more model turns.
 
 **Candidate replays.** A replay runs only on a worker whose beat, at most a minute old, attests all of the following,
 and only while custody is `isolated`:
@@ -108,9 +116,14 @@ system's credential and Kordlet places, or the worker's own token, state and oth
   machine and OS user you set up for it.
 - **Replay reads on Linux.** Landlock cannot deny below an allowed directory, so on Linux a replay's tools may read
   everything outside the denied places. The dedicated replay user is what keeps other material out of reach there.
-- **A replay's spend across a controller restart.** The controller keeps each attempt's spending in memory. A
-  restarted controller leases a still-running attempt its whole cap again. The attempt's own deadline still bounds
-  it.
+- **Replay programs on Linux.** Landlock's execute right governs `execve` only. The dynamic loader (`ld.so`, in the
+  toolchain's `lib`) can be run with a readable program as its argument, and maps and runs that program wherever it
+  lies, so on Linux a replay's tools can run a program from any place they can read, not only from the toolchain, the
+  workspace and the temporary directory. Landlock cannot allow the loader only as an interpreter. The denied places and
+  the dedicated replay user bound what such a program can reach; it still has no network.
+- **A replay's oracle across a controller restart.** The controller keeps which replicates of a running replay ended,
+  and which oracles it gave out, in memory. After a restart the worker can ask for a replicate's oracle again once it
+  reports that replicate's end again. The worker is trusted for this, as for its attestation.
 
 - **Subscription logins.** An agent CLI on a subscription login keeps its token where a process running as the
   same OS user can read it. Kordlet's OS profile cannot close this, because the CLI must read its own login and its

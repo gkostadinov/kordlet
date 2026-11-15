@@ -22,7 +22,19 @@
 //!   and a few per worker in flight at a time, the relay giving up at the route's deadline. The custody process
 //!   attaches the key, enforces the lease's model allowlist and spend cap, and calls the provider; the answer is the
 //!   broker's (`{ok, response, usage}` or `{ok: false, error}`). No key reaches the worker, and the worker needs no
-//!   egress to the provider.
+//!   egress to the provider. A turn names its `replicate` (0 when it names none); a replicate the worker reported ended
+//!   takes no more turns.
+//! * `POST .../attempts/<step>/replay-case` `{attempt, lease_token}`: what the attempt's session needs of the replay's
+//!   hidden case (its brief, base commit, base time, and the accepted commit the runner checks the candidate's
+//!   repository does not hold), to the worker that holds the attempt's live lease. The case lives in the controller's
+//!   content store apart from the step (`kordlet_controller::admin_sock`); its id and card never reach the worker.
+//! * `POST .../attempts/<step>/session-ended` `{attempt, lease_token, replicate, workspace_destroyed}`: a replicate's
+//!   session ended (its custody session is ended at once and its settled usage kept), and then its workspace is gone.
+//! * `POST .../attempts/<step>/oracle` `{attempt, lease_token, replicate}`: the replicate's oracle, once, only after
+//!   the worker reported its session ended and its workspace destroyed (`kordlet_controller::admin_sock::ReplayGates`).
+//!
+//!   Each of these routes checks what the model-turn route checks: the live lease and its token, a replay step at
+//!   that attempt, the lease's own deadline, and the worker's attestation on isolated custody.
 //! * A `probe_result` frame answers a `probe` the probe service sent this worker (`kordlet_controller::probe_svc`):
 //!   it is taken from that worker only, once, and submitted as `effect.observe`; its acknowledgement says whether.
 //!   It is not kept under the (worker, boot, sequence) receipt: what makes it once is the probe's own nonce, which
@@ -343,6 +355,64 @@ async fn post_deltas(
     ))
 }
 
+/// What every replay attempt route checks before anything else: the worker holds the step's live lease with this
+/// token (v1's own check of a worker's request), the step is a replay attempt at that attempt, the lease's own
+/// deadline has not passed (a partition grace does not count), and what dispatch required still holds (custody
+/// isolated, the worker's attestation fresh). Answers the step and the lease's deadline. Blocking: it reads the
+/// journal.
+fn held_replay(
+    live: &kordlet_controller::LiveState,
+    id: &str,
+    step: &str,
+    token: &str,
+    attempt: i64,
+    now: kordlet_types::TsUs,
+) -> Result<(kordlet_domain::entities::step::Step, i64), ApiError> {
+    let held = kordlet_domain::lease::check(live, id, step, token, now, false)?;
+    if held.stage() != REPLAY_STAGE {
+        return Err(ApiError::Forbidden("The step is not a replay attempt".into()));
+    }
+    if held.attempt() != attempt {
+        return Err(ApiError::Conflict("The attempt is not the step's current one".into()));
+    }
+    let deadline = kordlet_domain::lease::deadline_us(live, &held);
+    if deadline <= now.0 {
+        return Err(ApiError::Conflict("The lease's deadline has passed".into()));
+    }
+    kordlet_domain::sched::eligible::replay_allows(live, id, now)
+        .map_err(|why| ApiError::Forbidden(format!("The worker may not run replays now: {why}")))?;
+    Ok((held, deadline))
+}
+
+/// The attempt, lease token and replicate of a replay attempt request (`replicate` 0 when it names none).
+fn attempt_request(req: &Value) -> Result<(i64, String, u32), ApiError> {
+    let attempt = req
+        .get("attempt")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| ApiError::BadRequest("attempt is required".into()))?;
+    let Some(token) = req.get("lease_token").and_then(Value::as_str).map(str::to_string) else {
+        return Err(ApiError::Forbidden("Job lease does not belong to worker".into()));
+    };
+    let replicate = match req.get("replicate") {
+        None | Some(Value::Null) => 0,
+        Some(r) => r
+            .as_u64()
+            .and_then(|r| u32::try_from(r).ok())
+            .ok_or_else(|| ApiError::BadRequest("replicate is a replicate number".into()))?,
+    };
+    Ok((attempt, token, replicate))
+}
+
+fn gate_error(refusal: kordlet_controller::admin_sock::GateRefusal) -> ApiError {
+    use kordlet_controller::admin_sock::GateRefusal;
+    match refusal {
+        GateRefusal::Replicate => ApiError::BadRequest(refusal.to_string()),
+        GateRefusal::NotDestroyed | GateRefusal::Released | GateRefusal::Ended => {
+            ApiError::Conflict(refusal.to_string())
+        }
+    }
+}
+
 async fn post_model_turn(
     State(state): State<AppState>,
     caller: Identity,
@@ -358,41 +428,25 @@ async fn post_model_turn(
         )));
     }
     let req: Value = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest("The turn is not JSON".into()))?;
-    let attempt = req
-        .get("attempt")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| ApiError::BadRequest("attempt is required".into()))?;
-    let Some(token) = req.get("lease_token").and_then(Value::as_str).map(str::to_string) else {
-        return Err(ApiError::Forbidden("Job lease does not belong to worker".into()));
-    };
+    let (attempt, token, replicate) = attempt_request(&req)?;
     let turn = req
         .get("body")
         .filter(|b| b.is_object())
         .cloned()
         .ok_or_else(|| ApiError::BadRequest("body is required".into()))?;
     let (live, now, wait) = (state.controller.live(), state.auth.now(), turns.wait);
+    let gates = state.controller.replay_gates();
     let relayed = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
         // The custody fact is read from the journal, here off the async threads.
         if !(turns.ready)() {
             return Err(ApiError::NotFound);
         }
-        // The worker holds the step's lease, live, with this token: v1's own check of a worker's request.
-        let held = kordlet_domain::lease::check(&*live, &id, &step, &token, now, false)?;
-        if held.stage() != REPLAY_STAGE {
-            return Err(ApiError::Forbidden("The step is not a replay attempt".into()));
-        }
-        if held.attempt() != attempt {
-            return Err(ApiError::Conflict("The attempt is not the step's current one".into()));
-        }
-        // Not within a partition grace either: a turn is relayed only before the lease's own deadline.
-        let deadline = kordlet_domain::lease::deadline_us(&*live, &held);
-        if deadline <= now.0 {
-            return Err(ApiError::Conflict("The lease's deadline has passed".into()));
-        }
-        // What dispatch required still holds for every turn: custody isolated, and the worker's attestation fresh,
-        // on a registered replay system, with egress enforced, a fresh canary and a dedicated user.
-        kordlet_domain::sched::eligible::replay_allows(&*live, &id, now)
-            .map_err(|why| ApiError::Forbidden(format!("The worker may not run replays now: {why}")))?;
+        let (held, deadline) = held_replay(&live, &id, &step, &token, attempt, now)?;
+        // A replicate whose session the worker reported ended takes no more turns.
+        let replicates = kordlet_controller::admin_sock::replicates_of(&held.to_v1());
+        gates
+            .turn_allowed(&step, attempt, replicate, replicates)
+            .map_err(gate_error)?;
         // The relay gives up at the lease's own deadline at the latest.
         let left = Duration::from_micros(u64::try_from(deadline - now.0).unwrap_or(0));
         let wait = wait.min(left);
@@ -413,6 +467,111 @@ async fn post_model_turn(
     Ok(json_reply(StatusCode::OK, &answer))
 }
 
+/// The custody sessions of this controller, when it has a custody process.
+fn fx_sessions(state: &AppState) -> Option<Arc<kordlet_controller::fx_sessions::FxSessions>> {
+    state
+        .controller
+        .service_state("fx_sessions")
+        .and_then(|s| s.downcast::<kordlet_controller::fx_sessions::FxSessions>().ok())
+}
+
+/// `POST .../attempts/<step>/replay-case` `{attempt, lease_token}`: what the attempt's session needs of its hidden
+/// case, to the worker that holds its lease: the brief, the base commit, the time memory is read as of, and the
+/// accepted commit (the runner checks that the candidate's repository does not hold it; the session never sees it).
+/// Never the case's id or card: the worker names the case by the step's id.
+async fn post_replay_case(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path((id, step)): Path<(String, String)>,
+    axum::Json(req): axum::Json<Value>,
+) -> Result<Response, ApiError> {
+    require_worker(&caller, &id)?;
+    hub(&state)?;
+    let (attempt, token, _) = attempt_request(&req)?;
+    let (live, now) = (state.controller.live(), state.auth.now());
+    let cas = state.controller.journal().cas();
+    let answer = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let (held, _) = held_replay(&live, &id, &step, &token, attempt, now)?;
+        let hidden = kordlet_controller::admin_sock::hidden_of(&cas, &held.to_v1())
+            .map_err(|_| ApiError::Conflict("The controller does not hold the replay's case".into()))?;
+        let c = &hidden.case;
+        Ok(
+            json!({"ok": true, "case": {"case_id": step, "brief": c["brief"], "base_commit": c["base_commit"],
+            "accepted_commit": c["accepted_commit"], "base_time_us": c["base_time_us"]}}),
+        )
+    })
+    .await
+    .map_err(|_| ApiError::Internal)??;
+    Ok(json_reply(StatusCode::OK, &answer))
+}
+
+/// `POST .../attempts/<step>/session-ended` `{attempt, lease_token, replicate, workspace_destroyed}`: the worker
+/// reports that a replicate's session ended, and then that its workspace is destroyed. The first report ends the
+/// attempt's custody session at once (`FxSessions::end_replicate`: the replicate's settled usage is kept) and refuses
+/// any further turn of that replicate.
+async fn post_session_ended(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path((id, step)): Path<(String, String)>,
+    axum::Json(req): axum::Json<Value>,
+) -> Result<Response, ApiError> {
+    require_worker(&caller, &id)?;
+    hub(&state)?;
+    let (attempt, token, replicate) = attempt_request(&req)?;
+    let destroyed = req.get("workspace_destroyed").and_then(Value::as_bool).unwrap_or(false);
+    let (live, now) = (state.controller.live(), state.auth.now());
+    let gates = state.controller.replay_gates();
+    let sessions = fx_sessions(&state);
+    let answer = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let (held, _) = held_replay(&live, &id, &step, &token, attempt, now)?;
+        let replicates = kordlet_controller::admin_sock::replicates_of(&held.to_v1());
+        let running = |job: &str| {
+            kordlet_domain::view::View::step(&*live, job)
+                .is_some_and(|s| s.to_v1().get("status").and_then(Value::as_str) == Some("running"))
+        };
+        gates
+            .ended(&step, attempt, replicate, replicates, destroyed, &running)
+            .map_err(gate_error)?;
+        // Ended once, also when the report is sent again: the custody process keeps the replicate's usage.
+        if let Some(sessions) = sessions {
+            let attempt = kordlet_types::link::AttemptRef { step_id: step, attempt };
+            sessions.end_replicate(&attempt, replicate);
+        }
+        Ok(json!({"ok": true}))
+    })
+    .await
+    .map_err(|_| ApiError::Internal)??;
+    Ok(json_reply(StatusCode::OK, &answer))
+}
+
+/// `POST .../attempts/<step>/oracle` `{attempt, lease_token, replicate}`: the replicate's oracle
+/// (`kordlet_types::link::ReplayOracle`), once, to the worker that holds the attempt's lease, and only after it reported
+/// the replicate's session ended and its workspace destroyed (409 before that, and after the oracle went out).
+async fn post_oracle(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path((id, step)): Path<(String, String)>,
+    axum::Json(req): axum::Json<Value>,
+) -> Result<Response, ApiError> {
+    require_worker(&caller, &id)?;
+    hub(&state)?;
+    let (attempt, token, replicate) = attempt_request(&req)?;
+    let (live, now) = (state.controller.live(), state.auth.now());
+    let gates = state.controller.replay_gates();
+    let cas = state.controller.journal().cas();
+    let answer = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let (held, _) = held_replay(&live, &id, &step, &token, attempt, now)?;
+        let doc = held.to_v1();
+        let hidden = kordlet_controller::admin_sock::hidden_of(&cas, &doc)
+            .map_err(|_| ApiError::Conflict("The controller does not hold the replay's oracle".into()))?;
+        let replicates = kordlet_controller::admin_sock::replicates_of(&doc);
+        gates.take(&step, attempt, replicate, replicates).map_err(gate_error)?;
+        Ok(json!({"ok": true, "oracle": hidden.oracle.to_json()}))
+    })
+    .await
+    .map_err(|_| ApiError::Internal)??;
+    Ok(json_reply(StatusCode::OK, &answer))
+}
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -436,4 +595,13 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
             "/api/v2/workers/{id}/attempts/{step}/model-turn",
             post(post_model_turn).layer(axum::extract::DefaultBodyLimit::max(MAX_TURN_BYTES + 1)),
         )
+        .route(
+            "/api/v2/workers/{id}/attempts/{step}/replay-case",
+            post(post_replay_case),
+        )
+        .route(
+            "/api/v2/workers/{id}/attempts/{step}/session-ended",
+            post(post_session_ended),
+        )
+        .route("/api/v2/workers/{id}/attempts/{step}/oracle", post(post_oracle))
 }

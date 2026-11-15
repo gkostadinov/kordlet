@@ -489,12 +489,59 @@ fn refuse_replay_fields(queues_replay: bool, events: &[NewEvent]) -> Result<(), 
     Ok(())
 }
 
+/// The step fields only the controller's custody sessions (`command::system::Cmd::RecordReplaySpend`) write: what a
+/// replay attempt spent. Any other decision that sets one is refused here, so no other path lowers what an attempt
+/// counts as spent.
+pub const CUSTODY_ONLY_FIELDS: [&str; 1] = [command::system::CUSTODY_SPEND_FIELD];
+
+fn refuse_custody_fields(records_spend: bool, events: &[NewEvent]) -> Result<(), Rejection> {
+    if records_spend {
+        return Ok(());
+    }
+    let sets = events.iter().any(|e| match &e.event {
+        Event::Fields(fields) => {
+            fields.kind == entities::step::KIND && CUSTODY_ONLY_FIELDS.iter().any(|f| fields.set.contains_key(*f))
+        }
+        _ => false,
+    });
+    if sets {
+        return Err(Rejection::BadRequest(
+            "only the controller's custody sessions record a replay's spending".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The commands only one actor may submit: a replay is queued by the eval role only (`eval`), and a replay's spending
+/// is recorded by the controller's custody sessions only (`custody`), whatever channel the submission came through.
+fn refuse_wrong_actor(command: &Command, actor: &str) -> Result<(), Rejection> {
+    use command::system::{CUSTODY_ACTOR, Cmd, EVAL_ACTOR};
+    let (only, what) = match command {
+        Command::System(Cmd::QueueReplay { .. }) => (EVAL_ACTOR, "Only the eval role queues a replay"),
+        Command::System(Cmd::RecordReplaySpend { .. }) => {
+            (CUSTODY_ACTOR, "Only the custody sessions record a replay's spending")
+        }
+        _ => return Ok(()),
+    };
+    if actor == only {
+        Ok(())
+    } else {
+        Err(Rejection::Forbidden(what.to_string()))
+    }
+}
+
 fn decide_with(ctx: &mut Ctx<'_>, sub: Submission, spans: &mut SpansFn<'_>) -> Result<Decision, Rejection> {
     let actor = sub.actor.id;
+    refuse_wrong_actor(&sub.command, &actor)?;
     let queues_replay = matches!(&sub.command, Command::System(command::system::Cmd::QueueReplay { .. }));
+    let records_spend = matches!(
+        &sub.command,
+        Command::System(command::system::Cmd::RecordReplaySpend { .. })
+    );
     let mut decision = dispatch(ctx, sub.command)?;
     refuse_plaintext_tokens(&decision.events)?;
     refuse_replay_fields(queues_replay, &decision.events)?;
+    refuse_custody_fields(records_spend, &decision.events)?;
     fill_actor(&mut decision.events, &actor);
     let mut after = Overlay::new(ctx.view);
     after.apply_events(&decision.events);

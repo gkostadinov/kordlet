@@ -22,7 +22,15 @@
 //! ([`FxSessions::settled`]) adds up all its sessions, as `fx` counted them (`capped` when a session's usage was
 //! unknown and its cap counted), and is answered once every session has ended: a replay's cost is that, never what the
 //! worker reported. An `end` the custody process did not answer is tried again on the next sweep; until then the
-//! session counts its whole cap. Settled usage is kept for [`SETTLED_KEEP_US`] (at most [`MAX_SETTLED`]). When custody
+//! session counts its whole cap. Settled usage is kept in memory for [`SETTLED_KEEP_US`] (at most [`MAX_SETTLED`]).
+//!
+//! Each attempt's account is journaled on its step (`Cmd::RecordReplaySpend` as the actor `custody`): before a lease
+//! is opened, with the new session at its whole cap, and whenever a session settles. A restarted controller reads it
+//! back when it first meets the attempt: a session the record holds open is gone with the custody process (its child),
+//! so it counts its whole cap, and the attempt is never leased its whole cap again; the settled usage survives for the
+//! eval role (`crate::admin_sock`). The open names the boot id checked just before, and a custody process of another
+//! start refuses it. When the worker reports that a replicate's session ended ([`FxSessions::end_replicate`]), its
+//! custody session is ended at once and what it settled at is kept as that replicate's usage. When custody
 //! is not isolated, nothing is opened and every open session is ended. No lock is held while the custody process is
 //! called.
 
@@ -143,7 +151,8 @@ pub fn running_replays(view: &dyn View) -> Vec<(AttemptRef, Option<Terms>)> {
 
 /// Opens `attempt`'s session in the custody process with a lease of `terms` (as given: the caller clamped them), at
 /// `now_us`: the key read from the custody store's slot of the provider (only while `isolated`), sealed to `fx`'s key,
-/// and the frame handed to `fx`. An attempt whose session is open already counts as opened.
+/// and the frame handed to `fx`. An attempt whose session is open already counts as opened. With `boot`, the open
+/// names the start of `fx` its caller checked, and any other start refuses it before the frame is spent.
 pub fn open(
     config: &CustodyConfig,
     grant: &LiveGrant,
@@ -151,6 +160,7 @@ pub fn open(
     attempt: &AttemptRef,
     terms: &Terms,
     now_us: i64,
+    boot: Option<&str>,
 ) -> Result<(), String> {
     let provider = config
         .providers
@@ -179,7 +189,11 @@ pub fn open(
     )?;
     drop(lease);
     let endpoint = kordlet_net::ipc::Endpoint::Unix(config.fx_socket.clone());
-    let answer = kordlet_net::ipc::call(&endpoint, &json!({"op": "open", "lease": frame}))
+    let mut request = json!({"op": "open", "lease": frame});
+    if let Some(boot) = boot {
+        request["boot"] = json!(boot);
+    }
+    let answer = kordlet_net::ipc::call(&endpoint, &request)
         .map_err(|_| "the custody process could not be reached".to_string())?;
     match answer.get("ok") {
         Some(Value::Bool(true)) => Ok(()),
@@ -225,7 +239,9 @@ pub fn boot(config: &CustodyConfig) -> Option<String> {
     answer.get("boot").and_then(Value::as_str).map(str::to_string)
 }
 
-/// What the controller knows of one attempt's custody sessions.
+/// What the controller knows of one attempt's custody sessions. It is journaled on the replay step
+/// (`kordlet_domain::command::system::CUSTODY_SPEND_FIELD`, [`AttemptAccount::to_json`]) before a lease is opened and
+/// whenever a session settles, and read back when the controller first meets the attempt after a start.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AttemptAccount {
     /// The cap of the session open now (or whose `end` is still to be answered), counted whole until it settles.
@@ -243,6 +259,9 @@ pub struct AttemptAccount {
     pub sessions: u32,
     /// When its last session ended.
     pub ended_at_us: Option<i64>,
+    /// Each replicate's settled usage, as its session was ended at the worker's report ([`FxSessions::end_replicate`]):
+    /// `null` when its usage is unknown.
+    pub replicates: BTreeMap<u32, Value>,
 }
 
 impl AttemptAccount {
@@ -251,7 +270,9 @@ impl AttemptAccount {
         self.spent_usd + self.open_cap_usd.unwrap_or(0.0)
     }
 
-    fn settle(&mut self, usage: Option<&Value>, now_us: i64) {
+    /// Settles the open session at `usage`, or at its whole cap when `usage` holds no cost; answers what this session
+    /// cost as settled (`null` when its usage is unknown).
+    fn settle(&mut self, usage: Option<&Value>, now_us: i64) -> Value {
         let cap = self.open_cap_usd.take().unwrap_or(0.0);
         self.ending = false;
         self.ended_at_us = Some(now_us);
@@ -266,10 +287,13 @@ impl AttemptAccount {
                 self.requests += count("requests");
                 self.input_tokens += count("input_tokens");
                 self.output_tokens += count("output_tokens");
+                json!({"requests": count("requests"), "input_tokens": count("input_tokens"),
+                    "output_tokens": count("output_tokens"), "cost_usd": cost, "capped": false})
             }
             None => {
                 self.spent_usd += cap;
                 self.capped = true;
+                Value::Null
             }
         }
     }
@@ -278,6 +302,53 @@ impl AttemptAccount {
     pub fn usage(&self) -> Value {
         json!({"requests": self.requests, "input_tokens": self.input_tokens, "output_tokens": self.output_tokens,
             "cost_usd": self.spent_usd, "capped": self.capped, "sessions": self.sessions})
+    }
+
+    /// The account as the step journals it.
+    pub fn to_json(&self) -> Value {
+        let replicates: serde_json::Map<String, Value> = self
+            .replicates
+            .iter()
+            .map(|(r, u)| (r.to_string(), u.clone()))
+            .collect();
+        json!({"open_cap_usd": self.open_cap_usd, "spent_usd": self.spent_usd, "requests": self.requests,
+            "input_tokens": self.input_tokens, "output_tokens": self.output_tokens, "capped": self.capped,
+            "sessions": self.sessions, "ended_at_us": self.ended_at_us, "replicates": replicates})
+    }
+
+    /// The account of `attempt` journaled on the replay step `doc`, if it holds a well-formed one. A cost that is not
+    /// a finite non-negative number makes the record unreadable, never free.
+    pub fn journaled(doc: &Value, attempt: i64) -> Option<AttemptAccount> {
+        let a = doc
+            .get(kordlet_domain::command::system::CUSTODY_SPEND_FIELD)?
+            .get(attempt.to_string())?;
+        let money = |k: &str| a.get(k).and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0);
+        let count = |k: &str| a.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let open_cap_usd = match a.get("open_cap_usd") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(money("open_cap_usd")?),
+        };
+        let replicates = a
+            .get("replicates")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(r, u)| Some((r.parse::<u32>().ok()?, u.clone())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(AttemptAccount {
+            open_cap_usd,
+            ending: false,
+            spent_usd: money("spent_usd")?,
+            requests: count("requests"),
+            input_tokens: count("input_tokens"),
+            output_tokens: count("output_tokens"),
+            capped: a.get("capped").and_then(Value::as_bool).unwrap_or(false),
+            sessions: u32::try_from(count("sessions")).unwrap_or(u32::MAX),
+            ended_at_us: a.get("ended_at_us").and_then(Value::as_i64),
+            replicates,
+        })
     }
 }
 
@@ -291,20 +362,24 @@ struct Accounts {
 
 impl Accounts {
     /// Takes in the custody process's boot id: when it changed, every session opened before is gone, unsettled, and
-    /// counts its whole cap.
-    fn observe_boot(&mut self, boot: &str, now_us: i64) {
+    /// counts its whole cap. Answers the attempts it settled, to journal.
+    fn observe_boot(&mut self, boot: &str, now_us: i64) -> Vec<(AttemptRef, AttemptAccount)> {
         if self.boot.as_deref() == Some(boot) {
-            return;
+            return Vec::new();
         }
+        let mut settled = Vec::new();
         if self.boot.is_some() {
-            for account in self.attempts.values_mut().filter(|a| a.open_cap_usd.is_some()) {
+            for (attempt, account) in self.attempts.iter_mut().filter(|(_, a)| a.open_cap_usd.is_some()) {
                 account.settle(None, now_us);
+                settled.push((attempt.clone(), account.clone()));
             }
         }
         self.boot = Some(boot.to_string());
+        settled
     }
 
-    /// Drops the settled accounts older than [`SETTLED_KEEP_US`], then the oldest beyond [`MAX_SETTLED`].
+    /// Drops the settled accounts older than [`SETTLED_KEEP_US`], then the oldest beyond [`MAX_SETTLED`]. The
+    /// journal keeps them.
     fn evict(&mut self, now_us: i64) {
         self.attempts
             .retain(|_, a| a.open_cap_usd.is_some() || a.ended_at_us.is_none_or(|at| now_us - at < SETTLED_KEEP_US));
@@ -324,25 +399,35 @@ impl Accounts {
     }
 }
 
-/// What the custody sessions read from the controller: the running replay attempts with their terms, the journaled
-/// custody fact, and the journal's clock.
+/// What the custody sessions read from the controller and write to it: the running replay attempts with their terms,
+/// the journaled custody fact, the journal's clock, and each attempt's journaled spend record.
 pub trait ReplaySource: Send + Sync {
     fn running(&self) -> Vec<(AttemptRef, Option<Terms>)>;
     fn isolation(&self) -> kordlet_secrets::custody::CustodyIsolation;
     fn now_us(&self) -> i64;
+    /// The attempt's journaled account, when the step holds one.
+    fn journaled(&self, attempt: &AttemptRef) -> Option<AttemptAccount>;
+    /// Journals the attempt's account (`kordlet_domain::command::system::Cmd::RecordReplaySpend`, actor `custody`).
+    fn record(&self, attempt: &AttemptRef, account: &AttemptAccount) -> Result<(), String>;
 }
 
+/// How long a spend record waits for the writer.
+pub const RECORD_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The controller itself as the source.
-struct Live(crate::Handle);
+struct Live {
+    handle: crate::Handle,
+    rt: tokio::runtime::Handle,
+}
 
 impl ReplaySource for Live {
     fn running(&self) -> Vec<(AttemptRef, Option<Terms>)> {
-        running_replays(&*self.0.live())
+        running_replays(&*self.handle.live())
     }
 
     fn isolation(&self) -> kordlet_secrets::custody::CustodyIsolation {
         let fact = self
-            .0
+            .handle
             .journal()
             .readers()
             .setting(crate::release::CUSTODY_KEY)
@@ -357,7 +442,35 @@ impl ReplaySource for Live {
     }
 
     fn now_us(&self) -> i64 {
-        self.0.journal().clock().now().0
+        self.handle.journal().clock().now().0
+    }
+
+    fn journaled(&self, attempt: &AttemptRef) -> Option<AttemptAccount> {
+        let step = self.handle.live().step(&attempt.step_id)?;
+        AttemptAccount::journaled(&step.to_v1(), attempt.attempt)
+    }
+
+    fn record(&self, attempt: &AttemptRef, account: &AttemptAccount) -> Result<(), String> {
+        use kordlet_domain::command::system::{CUSTODY_ACTOR, Cmd};
+        let cmd = Cmd::RecordReplaySpend {
+            step_id: attempt.step_id.clone(),
+            attempt: attempt.attempt,
+            account: account.to_json(),
+        };
+        let sub = kordlet_domain::Submission::new(
+            kordlet_domain::Command::System(cmd),
+            kordlet_domain::Actor::new(CUSTODY_ACTOR),
+        );
+        let handle = self.handle.clone();
+        match self
+            .rt
+            .block_on(async move { tokio::time::timeout(RECORD_TIMEOUT, handle.submit_detailed(sub)).await })
+        {
+            Ok(Ok(kordlet_domain::Reply::RejectedAfterCommit(r))) => Err(format!("rejected: {}", r.status())),
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("the writer did not answer in time".into()),
+        }
     }
 }
 
@@ -392,26 +505,60 @@ impl FxSessions {
         self.accounts.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Asks the custody process for its boot id and takes it in (a restart settles the sessions opened before at
-    /// their caps); `false` when it does not answer.
-    fn check_boot(&self) -> bool {
-        match boot(&self.config) {
-            Some(id) => {
-                let now = self.now_us();
-                self.accounts().observe_boot(&id, now);
-                true
-            }
-            None => false,
+    /// Journals `account`, logging a failure: the journal then still holds the earlier record, which counts the open
+    /// session at its whole cap, never less.
+    fn journal(&self, attempt: &AttemptRef, account: &AttemptAccount) {
+        if let Err(why) = self.source.record(attempt, account) {
+            tracing::warn!(target: "kordlet::custody", step = %attempt.step_id, attempt = attempt.attempt, %why,
+                "the replay's spending could not be journaled");
         }
     }
 
-    /// Opens `attempt`'s session now unless it is open: only for a running replay step at that attempt whose
-    /// document holds lease terms, clamped to its provider's bounds, with what remains of the attempt's cap. The relay
-    /// of a turn calls it first.
-    pub fn ensure(&self, attempt: &AttemptRef) -> Result<(), String> {
-        if !self.check_boot() {
-            return Err("the custody process could not be reached".into());
+    /// Takes in what the journal holds of `attempt` when this process has not met it yet (it started since). A session
+    /// the journal holds open was opened by an earlier start: the custody process is this controller's child, so that
+    /// session is gone with it, its usage unknown, and it counts its whole cap.
+    fn load(&self, attempt: &AttemptRef) {
+        if self.accounts().attempts.contains_key(attempt) {
+            return;
         }
+        let Some(mut account) = self.source.journaled(attempt) else {
+            return;
+        };
+        let was_open = account.open_cap_usd.is_some();
+        if was_open {
+            account.settle(None, self.now_us());
+        }
+        {
+            let mut accounts = self.accounts();
+            if accounts.attempts.contains_key(attempt) {
+                return;
+            }
+            accounts.attempts.insert(attempt.clone(), account.clone());
+        }
+        if was_open {
+            self.journal(attempt, &account);
+        }
+    }
+
+    /// Asks the custody process for its boot id and takes it in (a restart settles the sessions opened before at
+    /// their caps); `None` when it does not answer.
+    fn check_boot(&self) -> Option<String> {
+        let id = boot(&self.config)?;
+        let now = self.now_us();
+        let settled = self.accounts().observe_boot(&id, now);
+        for (attempt, account) in settled {
+            self.journal(&attempt, &account);
+        }
+        Some(id)
+    }
+
+    /// Opens `attempt`'s session now unless it is open: only for a running replay step at that attempt whose
+    /// document holds lease terms, clamped to its provider's bounds, with what remains of the attempt's cap (also
+    /// across a controller restart: the journaled spend counts). The new session is journaled at its whole cap before
+    /// it is opened, and the open names the custody process's start checked first. The relay of a turn calls it first.
+    pub fn ensure(&self, attempt: &AttemptRef) -> Result<(), String> {
+        let boot_id = self.check_boot().ok_or("the custody process could not be reached")?;
+        self.load(attempt);
         let spent = {
             let accounts = self.accounts();
             match accounts.attempts.get(attempt) {
@@ -439,9 +586,10 @@ impl FxSessions {
         if terms.spend_cap_usd <= 0.0 {
             return Err("the attempt's spend cap is spent".into());
         }
-        // Counted at its whole cap before it is opened, so a session fx opened but did not report is never free.
+        // Counted at its whole cap, and journaled so, before it is opened: a session fx opened but did not report,
+        // or one a restart forgot, is never free.
         let cap = terms.spend_cap_usd;
-        {
+        let opening = {
             let mut accounts = self.accounts();
             let account = accounts.attempts.entry(attempt.clone()).or_default();
             if account.open_cap_usd.is_some() {
@@ -449,6 +597,15 @@ impl FxSessions {
             }
             account.open_cap_usd = Some(cap);
             account.sessions += 1;
+            account.clone()
+        };
+        if let Err(why) = self.source.record(attempt, &opening) {
+            let mut accounts = self.accounts();
+            if let Some(account) = accounts.attempts.get_mut(attempt) {
+                account.open_cap_usd = None;
+                account.sessions -= 1;
+            }
+            return Err(format!("the replay's spending could not be journaled: {why}"));
         }
         let opened = open(
             &self.config,
@@ -457,30 +614,78 @@ impl FxSessions {
             attempt,
             &terms,
             self.now_us(),
+            Some(&boot_id),
         );
         if let Err(why) = opened {
             // Ending it settles it: at its usage if fx holds it after all, at its whole cap if fx did not answer.
             let ended = end(&self.config, attempt);
             let now = self.now_us();
-            let mut accounts = self.accounts();
-            if let Some(account) = accounts.attempts.get_mut(attempt) {
-                match ended {
-                    Ended::Usage(usage) => account.settle(Some(&usage), now),
-                    Ended::NotOpen => {
-                        account.open_cap_usd = None;
-                        account.sessions -= 1;
+            let settled = {
+                let mut accounts = self.accounts();
+                accounts.attempts.get_mut(attempt).and_then(|account| {
+                    match ended {
+                        Ended::Usage(usage) => {
+                            account.settle(Some(&usage), now);
+                        }
+                        Ended::NotOpen => {
+                            account.open_cap_usd = None;
+                            account.sessions -= 1;
+                        }
+                        Ended::Unreachable => {
+                            account.ending = true;
+                            return None;
+                        }
                     }
-                    Ended::Unreachable => account.ending = true,
-                }
+                    Some(account.clone())
+                })
+            };
+            if let Some(account) = settled {
+                self.journal(attempt, &account);
             }
             return Err(why);
         }
         Ok(())
     }
 
+    /// Ends `attempt`'s open session now, as its worker reported that `replicate`'s session ended (the next replicate
+    /// is leased what remains of the cap when its first turn comes), and keeps what it settled at as that replicate's
+    /// usage: answers it (`null` when its usage is unknown or no session was open). A replicate whose usage is known
+    /// already is answered as kept.
+    pub fn end_replicate(&self, attempt: &AttemptRef, replicate: u32) -> Value {
+        self.load(attempt);
+        let open = {
+            let accounts = self.accounts();
+            match accounts.attempts.get(attempt) {
+                Some(a) if a.replicates.contains_key(&replicate) => return a.replicates[&replicate].clone(),
+                Some(a) => a.open_cap_usd.is_some(),
+                None => false,
+            }
+        };
+        let ended = if open { Some(end(&self.config, attempt)) } else { None };
+        let now = self.now_us();
+        let account = {
+            let mut accounts = self.accounts();
+            let account = accounts.attempts.entry(attempt.clone()).or_default();
+            let usage = match ended {
+                Some(Ended::Usage(usage)) if account.open_cap_usd.is_some() => account.settle(Some(&usage), now),
+                Some(Ended::NotOpen) if account.open_cap_usd.is_some() => account.settle(None, now),
+                Some(Ended::Unreachable) => {
+                    account.ending = true;
+                    Value::Null
+                }
+                _ => Value::Null,
+            };
+            account.replicates.insert(replicate, usage);
+            account.clone()
+        };
+        self.journal(attempt, &account);
+        account.replicates[&replicate].clone()
+    }
+
     /// The settled usage of `attempt`'s sessions once every one has ended: what the custody process counted, added up
     /// (`capped` when one's usage was unknown and its whole cap counted).
     pub fn settled(&self, attempt: &AttemptRef) -> Option<Value> {
+        self.load(attempt);
         let accounts = self.accounts();
         let account = accounts.attempts.get(attempt)?;
         (account.open_cap_usd.is_none() && account.sessions > 0).then(|| account.usage())
@@ -488,6 +693,7 @@ impl FxSessions {
 
     /// What `attempt` counts as spent now, its open session at its whole cap.
     pub fn charged_usd(&self, attempt: &AttemptRef) -> f64 {
+        self.load(attempt);
         self.accounts()
             .attempts
             .get(attempt)
@@ -499,6 +705,9 @@ impl FxSessions {
     pub fn sweep(&self) {
         self.check_boot();
         let running = self.source.running();
+        for (attempt, _) in &running {
+            self.load(attempt);
+        }
         let isolated = self.isolation() == kordlet_secrets::custody::CustodyIsolation::Isolated;
         let gone: Vec<AttemptRef> = self
             .accounts()
@@ -512,18 +721,30 @@ impl FxSessions {
         for attempt in gone {
             let ended = end(&self.config, &attempt);
             let now = self.now_us();
-            let mut accounts = self.accounts();
-            let Some(account) = accounts.attempts.get_mut(&attempt) else {
-                continue;
-            };
-            match ended {
-                Ended::Usage(usage) => account.settle(Some(&usage), now),
-                Ended::NotOpen => account.settle(None, now),
-                Ended::Unreachable => {
-                    account.ending = true;
-                    tracing::warn!(target: "kordlet::custody", step = %attempt.step_id, attempt = attempt.attempt,
-                        "the replay's custody session could not be ended; it counts its whole cap until it is");
+            let settled = {
+                let mut accounts = self.accounts();
+                let Some(account) = accounts.attempts.get_mut(&attempt) else {
+                    continue;
+                };
+                match ended {
+                    Ended::Usage(usage) => {
+                        account.settle(Some(&usage), now);
+                        Some(account.clone())
+                    }
+                    Ended::NotOpen => {
+                        account.settle(None, now);
+                        Some(account.clone())
+                    }
+                    Ended::Unreachable => {
+                        account.ending = true;
+                        tracing::warn!(target: "kordlet::custody", step = %attempt.step_id, attempt = attempt.attempt,
+                            "the replay's custody session could not be ended; it counts its whole cap until it is");
+                        None
+                    }
                 }
+            };
+            if let Some(account) = settled {
+                self.journal(&attempt, &account);
             }
         }
         let now = self.now_us();
@@ -557,7 +778,10 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
     let sessions = Arc::new(FxSessions::new(
         config,
         deps.grant.clone(),
-        Box::new(Live(deps.handle.clone())),
+        Box::new(Live {
+            handle: deps.handle.clone(),
+            rt: tokio::runtime::Handle::current(),
+        }),
     ));
     let state = sessions.clone();
     let task = tokio::spawn(async move {
@@ -665,7 +889,7 @@ mod tests {
         let grant = kordlet_testkit::sut::test_grant();
         let now = 1_800_000_000_000_000;
         let isolated = kordlet_secrets::custody::CustodyIsolation::Isolated;
-        open(&config, &grant, isolated, &attempt(), &terms(), now).unwrap();
+        open(&config, &grant, isolated, &attempt(), &terms(), now, None).unwrap();
         let frame: kordlet_types::link::KeyLease =
             serde_json::from_value(seen.lock().unwrap()[0]["lease"].clone()).unwrap();
         assert!(!serde_json::to_string(&frame).unwrap().contains(CANARY));
@@ -695,14 +919,14 @@ mod tests {
         );
         let shared = kordlet_secrets::custody::CustodyIsolation::SharedUser;
         let isolated = kordlet_secrets::custody::CustodyIsolation::Isolated;
-        let e = open(&config, &grant, shared, &attempt(), &terms(), now).unwrap_err();
+        let e = open(&config, &grant, shared, &attempt(), &terms(), now, None).unwrap_err();
         assert!(e.contains("shared"), "{e}");
         let other = Terms {
             provider: "q".into(),
             ..terms()
         };
-        assert!(open(&config, &grant, isolated, &attempt(), &other, now).is_err());
-        let e = open(&config, &grant, isolated, &attempt(), &terms(), now).unwrap_err();
+        assert!(open(&config, &grant, isolated, &attempt(), &other, now, None).is_err());
+        let e = open(&config, &grant, isolated, &attempt(), &terms(), now, None).unwrap_err();
         assert!(e.contains("no key"), "{e}");
         assert!(seen.lock().unwrap().is_empty(), "nothing reached fx");
         let store = kordlet_secrets::file::FileStore::new(&config.store_dir);
@@ -714,7 +938,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            open(&config, &grant, isolated, &attempt(), &terms(), now),
+            open(&config, &grant, isolated, &attempt(), &terms(), now, None),
             Ok(()),
             "already open"
         );
@@ -726,7 +950,7 @@ mod tests {
             &config.fx_socket,
             json!({"ok": false, "error": "the key lease was used already"}),
         );
-        let e = open(&config, &grant, isolated, &attempt(), &terms(), now).unwrap_err();
+        let e = open(&config, &grant, isolated, &attempt(), &terms(), now, None).unwrap_err();
         assert!(e.contains("used already"), "{e}");
         stopper.stop();
     }
@@ -822,9 +1046,28 @@ mod tests {
         running: Mutex<Vec<(AttemptRef, Option<Terms>)>>,
         isolated: std::sync::atomic::AtomicBool,
         now: std::sync::atomic::AtomicI64,
+        /// The journal's spend records, each as its step's document holds it.
+        journal: Mutex<std::collections::HashMap<AttemptRef, Value>>,
+        /// Whether a record is refused (the writer did not answer).
+        refuse_records: std::sync::atomic::AtomicBool,
     }
 
     impl ReplaySource for Arc<Source> {
+        fn journaled(&self, attempt: &AttemptRef) -> Option<AttemptAccount> {
+            let record = self.journal.lock().unwrap().get(attempt).cloned()?;
+            let doc =
+                json!({kordlet_domain::command::system::CUSTODY_SPEND_FIELD: {attempt.attempt.to_string(): record}});
+            AttemptAccount::journaled(&doc, attempt.attempt)
+        }
+
+        fn record(&self, attempt: &AttemptRef, account: &AttemptAccount) -> Result<(), String> {
+            if self.refuse_records.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("the writer did not answer in time".into());
+            }
+            self.journal.lock().unwrap().insert(attempt.clone(), account.to_json());
+            Ok(())
+        }
+
         fn running(&self) -> Vec<(AttemptRef, Option<Terms>)> {
             self.running.lock().unwrap().clone()
         }
@@ -870,6 +1113,8 @@ mod tests {
                 running: Mutex::new(vec![(attempt(), Some(terms()))]),
                 isolated: true.into(),
                 now: 1_800_000_000_000_000.into(),
+                journal: Default::default(),
+                refuse_records: false.into(),
             });
             let sessions = FxSessions::new(
                 config.clone(),
@@ -1052,19 +1297,20 @@ mod tests {
         assert_eq!(rig.fx.ops("open").len(), 2, "no third lease");
     }
 
-    // Settled usage is kept for a while only.
+    // Settled usage is kept in memory for a while only; the journal keeps it after that.
     #[test]
-    fn settled_usage_is_evicted_by_age() {
+    fn settled_usage_is_evicted_by_age_and_read_back_from_the_journal() {
         let rig = Rig::new();
         rig.sessions.ensure(&attempt()).unwrap();
         rig.source.running.lock().unwrap().clear();
         rig.sessions.sweep();
-        assert!(rig.sessions.settled(&attempt()).is_some());
+        let settled = rig.sessions.settled(&attempt()).unwrap();
         rig.source
             .now
             .fetch_add(SETTLED_KEEP_US + 1, std::sync::atomic::Ordering::SeqCst);
         rig.sessions.sweep();
-        assert_eq!(rig.sessions.settled(&attempt()), None);
+        assert!(rig.sessions.accounts().attempts.is_empty(), "evicted");
+        assert_eq!(rig.sessions.settled(&attempt()), Some(settled));
     }
 
     // No lock is held while fx is called: while one attempt's open waits on fx, another's account is read at once.
@@ -1086,5 +1332,83 @@ mod tests {
             started.elapsed()
         );
         opening.join().unwrap().unwrap();
+    }
+
+    impl Rig {
+        /// The controller restarted: a new process meets the same journal, and its custody process (its child) is a
+        /// new start holding no session.
+        fn restart(&mut self) {
+            self.sessions = FxSessions::new(
+                self.config.clone(),
+                kordlet_testkit::sut::test_grant(),
+                Box::new(self.source.clone()),
+            );
+            *self.fx.boot.lock().unwrap() = "boot-after-restart".into();
+        }
+    }
+
+    // A controller restart neither leases a running attempt its whole cap again nor loses its settled cost: the
+    // session it held open was journaled at its whole cap before it was opened, so after the restart it counts that
+    // cap, the next lease gets only what remains, and the settled usage is read back from the journal.
+    #[test]
+    fn a_controller_restart_keeps_the_attempts_spend_and_settled_usage() {
+        let mut rig = Rig::new();
+        rig.sessions.ensure(&attempt()).unwrap();
+        let journaled = rig.source.journaled(&attempt()).unwrap();
+        assert_eq!(journaled.open_cap_usd, Some(0.5), "journaled before it was opened");
+        rig.restart();
+        assert_eq!(
+            rig.sessions.charged_usd(&attempt()),
+            0.5,
+            "the forgotten session counts its cap"
+        );
+        let e = rig.sessions.ensure(&attempt()).unwrap_err();
+        assert!(e.contains("spent"), "{e}");
+        assert_eq!(rig.fx.ops("open").len(), 1, "never leased its whole cap again");
+        let settled = rig.sessions.settled(&attempt()).unwrap();
+        assert_eq!(
+            (settled["capped"].clone(), settled["sessions"].clone()),
+            (json!(true), json!(1))
+        );
+        // A settled cost survives the next restart as it was.
+        rig.restart();
+        assert_eq!(rig.sessions.settled(&attempt()), Some(settled));
+    }
+
+    // A session that could not be journaled is not opened: nothing reaches fx.
+    #[test]
+    fn a_session_is_not_opened_unless_its_cap_is_journaled_first() {
+        let rig = Rig::new();
+        rig.source
+            .refuse_records
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let e = rig.sessions.ensure(&attempt()).unwrap_err();
+        assert!(e.contains("journaled"), "{e}");
+        assert!(rig.fx.ops("open").is_empty());
+        assert_eq!(rig.sessions.charged_usd(&attempt()), 0.0);
+    }
+
+    // Each replicate's session is ended at its worker's report and settles as that replicate's usage; the next
+    // replicate is leased what remains; the open names the boot id checked just before.
+    #[test]
+    fn a_replicates_end_settles_its_own_usage_and_the_open_names_the_boot() {
+        let rig = Rig::new();
+        rig.sessions.ensure(&attempt()).unwrap();
+        assert_eq!(rig.fx.ops("open")[0]["boot"], "boot-1");
+        let first = rig.sessions.end_replicate(&attempt(), 0);
+        assert_eq!(first["cost_usd"], 0.1);
+        assert_eq!(
+            rig.sessions.end_replicate(&attempt(), 0),
+            first,
+            "kept, not ended twice"
+        );
+        assert_eq!(rig.fx.ops("end").len(), 1);
+        rig.sessions.ensure(&attempt()).unwrap();
+        assert!((rig.lease(1).spend_cap_usd - 0.4).abs() < 1e-9);
+        *rig.fx.end.lock().unwrap() = json!({"ok": true, "usage": {"requests": 1, "cost_usd": 0.05}});
+        assert_eq!(rig.sessions.end_replicate(&attempt(), 1)["cost_usd"], 0.05);
+        let journaled = rig.source.journaled(&attempt()).unwrap();
+        assert_eq!(journaled.replicates.len(), 2);
+        assert!((journaled.spent_usd - 0.15).abs() < 1e-9);
     }
 }

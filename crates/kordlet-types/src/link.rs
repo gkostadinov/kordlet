@@ -171,10 +171,176 @@ pub enum Up {
     Report(Report),
 }
 
+/// The most files a replay's oracle carries.
+pub const ORACLE_MAX_FILES: usize = 256;
+/// The most bytes of file content a replay's oracle carries, all files together.
+pub const ORACLE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// The most checks a replay's oracle runs.
+pub const ORACLE_MAX_CHECKS: usize = 64;
+/// The most arguments of one check.
+pub const ORACLE_MAX_ARGS: usize = 64;
+/// The longest path, check name or argument of an oracle, in bytes.
+pub const ORACLE_MAX_TEXT: usize = 4096;
+
+/// The hidden oracle of a candidate replay as it travels (P7-03, P7-04): the eval role hands it to the controller
+/// with the replay (`queue-replay`), the controller holds it apart from the step a worker claims, and gives it to the
+/// worker that holds the attempt once that worker reported that the replicate's session ended and its workspace was
+/// destroyed. The verifier lane then writes `files` into a fresh checkout and runs `checks` there.
+///
+/// On the wire: `{"files": [{"path", "hex"}], "checks": [{"name", "argv"}]}`, the file content as lower-case hex so
+/// any byte survives. A path is relative, of normal components only; at least one check; names unique; every bound
+/// above holds. Anything else is refused, never trimmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayOracle {
+    pub files: Vec<(String, Vec<u8>)>,
+    /// Each check's name and argv.
+    pub checks: Vec<(String, Vec<String>)>,
+}
+
+fn oracle_text(v: Option<&Value>, what: &str) -> Result<String, String> {
+    v.and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= ORACLE_MAX_TEXT && !s.contains('\0'))
+        .map(str::to_string)
+        .ok_or_else(|| format!("the oracle's {what} is missing or not text"))
+}
+
+/// Whether `path` is relative, of normal components only (no `..`, no `.`, no root, no empty part, no backslash).
+pub fn oracle_path_ok(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains(':')
+        && path.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+impl ReplayOracle {
+    /// Reads an oracle off the wire, refusing anything out of shape or bounds.
+    pub fn from_json(v: &Value) -> Result<ReplayOracle, String> {
+        let o = v.as_object().ok_or("the oracle is not an object")?;
+        if o.keys().any(|k| k != "files" && k != "checks") {
+            return Err("the oracle takes files and checks only".into());
+        }
+        let files = o
+            .get("files")
+            .and_then(Value::as_array)
+            .ok_or("the oracle's files are not a list")?;
+        if files.len() > ORACLE_MAX_FILES {
+            return Err(format!("the oracle carries more than {ORACLE_MAX_FILES} files"));
+        }
+        let mut total = 0usize;
+        let mut out_files = Vec::with_capacity(files.len());
+        let mut paths = std::collections::BTreeSet::new();
+        for f in files {
+            let path = oracle_text(f.get("path"), "file path")?;
+            if !oracle_path_ok(&path) || !paths.insert(path.clone()) {
+                return Err("an oracle file path leaves the checkout or is named twice".into());
+            }
+            let hex_text = f
+                .get("hex")
+                .and_then(Value::as_str)
+                .ok_or("an oracle file has no hex content")?;
+            if hex_text.len() / 2 > ORACLE_MAX_BYTES {
+                return Err(format!("the oracle's files are larger than {ORACLE_MAX_BYTES} bytes"));
+            }
+            let bytes = hex::decode(hex_text).map_err(|_| "an oracle file's content is not hex".to_string())?;
+            total += bytes.len();
+            if total > ORACLE_MAX_BYTES {
+                return Err(format!("the oracle's files are larger than {ORACLE_MAX_BYTES} bytes"));
+            }
+            out_files.push((path, bytes));
+        }
+        let checks = o
+            .get("checks")
+            .and_then(Value::as_array)
+            .ok_or("the oracle's checks are not a list")?;
+        if checks.is_empty() || checks.len() > ORACLE_MAX_CHECKS {
+            return Err(format!("the oracle runs 1 to {ORACLE_MAX_CHECKS} checks"));
+        }
+        let mut names = std::collections::BTreeSet::new();
+        let mut out_checks = Vec::with_capacity(checks.len());
+        for c in checks {
+            let name = oracle_text(c.get("name"), "check name")?;
+            if name.chars().any(char::is_control) || !names.insert(name.clone()) {
+                return Err("two oracle checks share a name, or a name is not plain text".into());
+            }
+            let argv = c
+                .get("argv")
+                .and_then(Value::as_array)
+                .ok_or("an oracle check has no argv")?;
+            if argv.is_empty() || argv.len() > ORACLE_MAX_ARGS {
+                return Err(format!("an oracle check has 1 to {ORACLE_MAX_ARGS} arguments"));
+            }
+            let argv = argv
+                .iter()
+                .map(|a| oracle_text(Some(a), "check argument"))
+                .collect::<Result<Vec<_>, _>>()?;
+            out_checks.push((name, argv));
+        }
+        Ok(ReplayOracle {
+            files: out_files,
+            checks: out_checks,
+        })
+    }
+
+    /// The oracle on the wire.
+    pub fn to_json(&self) -> Value {
+        let files: Vec<Value> = self
+            .files
+            .iter()
+            .map(|(path, bytes)| serde_json::json!({"path": path, "hex": hex::encode(bytes)}))
+            .collect();
+        let checks: Vec<Value> = self
+            .checks
+            .iter()
+            .map(|(name, argv)| serde_json::json!({"name": name, "argv": argv}))
+            .collect();
+        serde_json::json!({"files": files, "checks": checks})
+    }
+
+    /// The bytes the oracle holds: file content, paths, names and arguments.
+    pub fn size(&self) -> usize {
+        self.files.iter().map(|(p, b)| p.len() + b.len()).sum::<usize>()
+            + self
+                .checks
+                .iter()
+                .map(|(n, a)| n.len() + a.iter().map(String::len).sum::<usize>())
+                .sum::<usize>()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // An oracle survives the wire byte for byte; one out of shape or bounds is refused, never trimmed.
+    #[test]
+    fn a_replay_oracle_round_trips_and_a_malformed_one_is_refused() {
+        let oracle = ReplayOracle {
+            files: vec![("tests/parse_test.rs".into(), vec![0, 159, 146, 150, b'\n'])],
+            checks: vec![("parse".into(), vec!["cargo".into(), "test".into()])],
+        };
+        let wire = oracle.to_json();
+        assert_eq!(ReplayOracle::from_json(&wire).unwrap(), oracle);
+        assert_eq!(oracle.size(), "tests/parse_test.rs".len() + 5 + "parse".len() + 9);
+        let check = json!({"name": "c", "argv": ["true"]});
+        for bad in [
+            json!([]),
+            json!({"files": [], "checks": []}),
+            json!({"files": [], "checks": [check], "extra": 1}),
+            json!({"files": [{"path": "../x", "hex": ""}], "checks": [check]}),
+            json!({"files": [{"path": "/etc/x", "hex": ""}], "checks": [check]}),
+            json!({"files": [{"path": "a/./b", "hex": ""}], "checks": [check]}),
+            json!({"files": [{"path": "a", "hex": "zz"}], "checks": [check]}),
+            json!({"files": [{"path": "a", "hex": ""}, {"path": "a", "hex": ""}], "checks": [check]}),
+            json!({"files": [{"path": "a", "hex": "00".repeat(ORACLE_MAX_BYTES + 1)}], "checks": [check]}),
+            json!({"files": [], "checks": [check, check]}),
+            json!({"files": [], "checks": [{"name": "c", "argv": []}]}),
+            json!({"files": [], "checks": [{"name": "c", "argv": ["a\u{0}b"]}]}),
+        ] {
+            assert!(ReplayOracle::from_json(&bad).is_err(), "{bad}");
+        }
+    }
 
     fn attempt() -> AttemptRef {
         AttemptRef {

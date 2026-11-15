@@ -3,11 +3,12 @@ package = "P7-03"
 
 [added]
 kordlet-eval = 8
-kordlet-worker = 9
-kordlet-compat-v1 = 7
-kordlet-domain = 4
+kordlet-worker = 12
+kordlet-compat-v1 = 8
+kordlet-domain = 5
 kordlet-proc = 7
 kordlet-cli = 1
 kordlet-exec = 1
-kordlet-controller = 11
+kordlet-controller = 15
 kordlet-net = 1
+kordlet-types = 1

@@ -1324,6 +1324,40 @@ mod tests {
         assert_eq!(worker_state_dir(&receipt), None);
     }
 
+    // The real manager finds a worker's state held while another holder has its lock, and free once it let go; a
+    // service of another role holds no worker state.
+    #[test]
+    fn the_real_manager_finds_a_held_worker_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let config = dir.path().join("worker.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "id = \"worker-1\"\nmachine = \"m\"\ncontroller = \"http://127.0.0.1:1\"\ntoken_file = \"{t}\"\n\
+                 state_dir = \"{s}\"\nevidence_answers = true\n",
+                t = dir.path().join("w.key").display(),
+                s = state.display()
+            ),
+        )
+        .unwrap();
+        let h = host(Platform::Linux, dir.path());
+        let mut s = spec("w");
+        s.args = vec!["--config".into(), config.display().to_string()];
+        install(&h, s, None, true, &mut Script::new(None)).unwrap();
+        let mut receipt = read_receipt(&h, "w").unwrap().unwrap();
+        let mut system = System {
+            platform: Platform::this(),
+        };
+        let held = kordlet_proc::StateLock::acquire(&state).unwrap();
+        assert!(system.state_held(&receipt), "another holder has the lock");
+        drop(held);
+        assert!(!system.state_held(&receipt), "free once let go");
+        receipt.role = "controller".into();
+        assert!(!system.state_held(&receipt));
+    }
+
     /// `packaging/` holds what the generators write for a placeholder service; set `KORDLET_WRITE_TEMPLATES=1` to
     /// rewrite the files after a deliberate change.
     #[test]

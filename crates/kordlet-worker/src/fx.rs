@@ -239,18 +239,26 @@ fn serve_custody(
     let endpoint = kordlet_net::ipc::Endpoint::Unix(custody.socket.clone());
     let listener = kordlet_net::ipc::bind(&endpoint).map_err(|e| format!("the control socket: {e}"))?;
     let stopper = listener.stopper();
-    // Once the parent has gone fx exits, so the controller that starts the next one finds the socket free.
+    // Once the parent has gone fx exits, so the controller that starts the next one finds the socket free. How it
+    // learns of that is printed (`parent_watch`): the kernel's parent-death signal on Linux, a kqueue event on macOS,
+    // and only where neither is had, a look every second.
+    let watch = kordlet_proc::tree::watch_exit(&parent);
+    let parent_watch = if cfg!(any(target_os = "linux", target_os = "android")) {
+        "pdeathsig"
+    } else {
+        watch.kind()
+    };
     std::thread::Builder::new()
         .name("kordlet-fx-parent".into())
         .spawn(move || {
-            kordlet_proc::tree::wait_exit(&parent);
+            watch.wait();
             stopper.stop();
         })
         .map_err(|e| e.to_string())?;
     println!(
         "{}",
         serde_json::json!({"custody": "serving", "epoch": epoch, "seal_key": seal_key.to_hex(),
-            "parent": parent.pid, "boot": control.boot()})
+            "parent": parent.pid, "boot": control.boot(), "parent_watch": parent_watch})
     );
     serve_control(listener, std::sync::Arc::new(control)).map_err(|e| e.to_string())
 }
@@ -502,8 +510,8 @@ impl SpentFrames {
 /// The `fx` control service the controller opens, carries and ends broker sessions through (P5-04): served to the
 /// controller process itself only, by user and exact process ([`serve_control`]). Requests:
 ///
-/// - `{"op": "open", "lease": <KeyLease frame>}` unseals the frame and opens its session: `{"ok": true, "session"}`.
-///   An expired frame, one running longer than [`MAX_LEASE_US`], a frame opened before (even if its session has ended,
+/// - `{"op": "open", "lease": <KeyLease frame>, "boot"?}` unseals the frame and opens its session: `{"ok": true,
+///   "session"}`. An open naming another start's `boot` id is refused before the frame is spent. An expired frame, one running longer than [`MAX_LEASE_US`], a frame opened before (even if its session has ended,
 ///   and across restarts: [`SpentFrames`]), a seal that does not open, a lease whose slot or expiry is not the
 ///   frame's, a provider `fx` does not send to or whose key is of another slot, and a lease the broker refuses open
 ///   nothing.
@@ -624,6 +632,13 @@ impl FxControl {
             .cloned()
             .and_then(|f| serde_json::from_value(f).ok())
             .ok_or("the request carries no key lease")?;
+        // An open that names the start of fx its sender checked is refused by any other start, before the frame is
+        // spent: a controller that read one boot id never opens a session in a later fx that it has not accounted for.
+        if let Some(boot) = req.get("boot")
+            && boot.as_str() != Some(self.boot.as_str())
+        {
+            return Err("the open names another start of fx".into());
+        }
         let now = kordlet_proc::clock::wall_us().0;
         if frame.expires_at_us <= now {
             return Err("the key lease has expired".into());
@@ -1123,6 +1138,21 @@ except OSError as e:
         assert_eq!(answer["ok"], true);
         assert_eq!(answer["boot"], first.control.boot());
         assert_ne!(first.control.boot(), second.control.boot());
+    }
+
+    // An open naming another start's boot id is refused and does not spend its frame: the same frame opens once it
+    // names this start.
+    #[test]
+    fn an_open_naming_another_start_is_refused_without_spending_its_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, _) = provider(dir.path());
+        let ctl = control(dir.path(), server.url());
+        let frame = frame_of("sess-a/p", 1, 60);
+        let stale = ctl.call(&serde_json::json!({"op": "open", "lease": frame, "boot": "an-earlier-start"}));
+        assert_eq!(stale["ok"], false, "{stale}");
+        assert!(stale["error"].as_str().unwrap().contains("another start"), "{stale}");
+        let opened = ctl.call(&serde_json::json!({"op": "open", "lease": frame, "boot": ctl.control.boot()}));
+        assert_eq!(opened["ok"], true, "{opened}");
     }
 
     // The controller opens a session from a lease frame, relays the attempt's turns through fx (which attaches the

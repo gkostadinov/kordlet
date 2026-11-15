@@ -303,6 +303,70 @@ fn install_archive(
     }));
 }
 
+/// Installs the `replay` stage's hook (`replay::Composition`) and answers the worker's replay attester: the
+/// known-answer canary, the egress canary under a loopback-only profile of the replay work root, and the dedicated user
+/// as the configuration proves it for this process.
+fn install_replay(
+    cfg: &WorkerConfig,
+    settings: &kordlet_worker::config::ReplaySettings,
+    state: &Path,
+    worktrees: &Path,
+    grant: &LiveGrant,
+    http: Arc<HttpLink>,
+) -> Result<Arc<run_loop::ReplayAttester>, String> {
+    use kordlet_worker::replay_session::{self, ReplayJobs};
+    use kordlet_worker::verifier_lane::{SandboxedRunner, trusted_profile};
+    let helper = std::env::current_exe().map_err(|e| format!("cannot find the kordlet binary: {e}"))?;
+    let roots: std::collections::BTreeMap<String, PathBuf> = cfg
+        .projects
+        .iter()
+        .filter_map(|(name, p)| Some((name.clone(), PathBuf::from(p.get("root")?.as_str()?))))
+        .collect();
+    let mut must_deny = vec![cfg.token_file.clone(), state.to_path_buf(), worktrees.to_path_buf()];
+    must_deny.extend(roots.values().cloned());
+    let dedicated = settings.dedicated_user(
+        &cfg.id,
+        kordlet_proc::peer::current_uid(),
+        std::env::var_os("SSH_AUTH_SOCK").is_some(),
+    );
+    let egress_root = settings.work_root.clone();
+    let egress_grant = grant.clone();
+    let attester = run_loop::ReplayAttester::new(
+        dedicated,
+        Box::new(kordlet_worker::canary::run),
+        Box::new(move || {
+            let _ = std::fs::create_dir_all(&egress_root);
+            kordlet_worker::egress::canary(
+                &SandboxProfile::workspace_write(&egress_root, Vec::new()),
+                &egress_grant,
+            )
+        }),
+    );
+    let mut lane_deny = must_deny.clone();
+    lane_deny.push(settings.work_root.clone());
+    let session_helper = helper.clone();
+    let composition = replay::Composition {
+        worker_id: cfg.id.clone(),
+        settings: settings.clone(),
+        state_dir: state.to_path_buf(),
+        roots,
+        must_deny,
+        session: Arc::new(move |spec, relay, cancel| replay_session::run(spec, relay, session_helper.clone(), cancel)),
+        lane_runner: Arc::new(SandboxedRunner {
+            helper,
+            profile: trusted_profile(&settings.lane_dir, &lane_deny),
+        }),
+        attester: attester.clone(),
+        one_at_a_time: std::sync::Mutex::new(()),
+    };
+    replay_session::install(ReplayJobs {
+        transport: http,
+        worker_id: cfg.id.clone(),
+        runner: Arc::new(composition),
+    });
+    Ok(attester)
+}
+
 fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     let cfg = WorkerConfig::load(path).map_err(|e| e.0)?;
     cfg.validate().map_err(|e| e.0)?;
@@ -367,7 +431,8 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
                 runtime.handle().clone(),
             )
             .map_err(|e| format!("cannot build the link client: {e}"))?;
-            let client = LinkClient::new(&cfg.id, Arc::new(http), spool);
+            let http = Arc::new(http);
+            let client = LinkClient::new(&cfg.id, http.clone(), spool);
             Some((
                 if settings.stream {
                     client
@@ -375,6 +440,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
                     client.long_poll_only()
                 },
                 settings.slots,
+                http,
             ))
         }
         None => None,
@@ -433,6 +499,17 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     }
     let stop = host.stop.clone();
     let host = Arc::new(host);
+    let replay_attester = match (&cfg.replay, &link_client) {
+        (Some(settings), Some((_, _, http))) => Some(install_replay(
+            &cfg,
+            settings,
+            &state,
+            &worktrees,
+            &grant,
+            http.clone(),
+        )?),
+        _ => None,
+    };
     agent::install(host.clone());
     install_archive(&cfg, &grant, runtime.handle(), &client, host.clone());
     let live = live::Live::new(&cfg, host.clone(), client.clone(), &state, &worktrees);
@@ -508,7 +585,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         lock_wait: STARTUP_LOCK_WAIT,
         // Link v2 is chosen by the worker configuration (`link`); against a controller without `LinkV2` the worker
         // keeps the v1 protocol, unchanged. One runner per slot.
-        link: link_client.map(|(client, slots)| LinkDeps {
+        link: link_client.map(|(client, slots, _)| LinkDeps {
             client,
             runners: (1..slots)
                 .map(|_| {
@@ -521,6 +598,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
                 .collect(),
             // A `probe` frame is answered with the same bounded health request the deploy stage uses.
             health: Some(Arc::new(NetHealth::new(grant.clone(), runtime.handle().clone()))),
+            replay: replay_attester,
         }),
     };
     let reason = run_loop::run(&cfg, deps);
@@ -1238,6 +1316,263 @@ fn retry_transient_with<T>(
     }
 }
 
+/// Candidate replays on this worker (P7-03, P7-04): the frozen eval runner (`kordlet_eval::replay::runner::replay`)
+/// composed with the worker's sandboxed session (`kordlet_worker::replay_session`) and its verifier lane
+/// (`kordlet_worker::verifier_lane`), installed as the `replay` stage's hook.
+///
+/// Each replicate's session runs under `SandboxProfile::replay` for its workspace, with its own temporary directory,
+/// denying everything the runner's profile denies (the project mirror, its checkouts, the lane, the base copy and the
+/// bundle scratch) and the worker's own places (its token file, its state directory, its worktrees and every project
+/// root). Its model turns go to the controller under the attempt's lease. When the session has ended the worker says
+/// so at once (the controller ends the attempt's custody session, so the replicate's cost is what the custody process
+/// settled), and again once the runner has destroyed the workspace; only then does it ask for the replicate's oracle,
+/// which the verifier lane runs in a fresh directory. A replay runs one at a time on a worker, each in its own
+/// directory under `replay.work_root`, so no other replay's workspace exists while a session runs.
+pub(crate) mod replay {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    use kordlet_eval::replay::runner::{
+        self, CheckOutcome, NodeFacts, ReplayCase, ReplayDeps, ReplayEnv, SessionOutcome, SessionSpec, VerifyInput,
+    };
+    use kordlet_exec::apiloop::transport::TurnRelay;
+    use kordlet_proc::CancelToken;
+    use kordlet_proc::run::Runner;
+    use kordlet_proc::sandbox::profile::SandboxProfile;
+    use kordlet_targets::worktree::checkout::Git;
+    use kordlet_worker::config::ReplaySettings;
+    use kordlet_worker::replay_session::{AttemptLink, ReplayJob, ReplayOutcome, ReplaySpec, RunReplay, SessionCase};
+    use kordlet_worker::run_loop::ReplayAttester;
+    use kordlet_worker::verifier_lane;
+    use serde_json::{Value, json};
+
+    /// Runs one candidate session: `replay_session::run` with the sandbox helper in production.
+    pub type SessionFn = dyn Fn(&ReplaySpec, Arc<dyn TurnRelay>, &CancelToken) -> ReplayOutcome + Send + Sync;
+
+    /// What the `replay` stage runs with on this worker.
+    pub struct Composition {
+        pub worker_id: String,
+        pub settings: ReplaySettings,
+        /// The worker's state directory: the eval runner's `eval_dir` (no eval material lives on a worker).
+        pub state_dir: PathBuf,
+        /// Each enrolled project's root: the mirror its replays' repositories are built from.
+        pub roots: BTreeMap<String, PathBuf>,
+        /// The worker's own places every session's profile denies.
+        pub must_deny: Vec<PathBuf>,
+        pub session: Arc<SessionFn>,
+        /// The verifier lane's trusted runner.
+        pub lane_runner: Arc<dyn Runner>,
+        pub attester: Arc<ReplayAttester>,
+        pub one_at_a_time: Mutex<()>,
+    }
+
+    fn now_us() -> i64 {
+        kordlet_types::Clock::now(&kordlet_proc::clock::SystemClock).0
+    }
+
+    fn fresh_nonce() -> String {
+        let mut bytes = [0u8; 16];
+        kordlet_types::Entropy::fill(&mut kordlet_secrets::sign::OsEntropy, &mut bytes);
+        hex::encode(bytes)
+    }
+
+    fn private_dir(path: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(path).map_err(|_| "a replay directory could not be made".to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| "a replay directory could not be made private".to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The session profile of `spec`: the replay profile of its workspace with its own temporary directory, denying
+    /// what the runner's profile denies and every place in `must_deny`.
+    pub fn session_profile(spec: &SessionSpec, temp: &Path, must_deny: &[PathBuf]) -> SandboxProfile {
+        let mut profile = SandboxProfile::replay(&spec.workspace).with_temp(temp);
+        let mut seen: BTreeSet<PathBuf> = profile.deny_paths.iter().cloned().collect();
+        for d in spec.profile.deny_paths.iter().chain(must_deny) {
+            if seen.insert(d.clone()) {
+                profile = profile.deny(d.clone());
+            }
+        }
+        profile
+    }
+
+    /// The runner's dependencies for one replay job.
+    struct Deps<'a> {
+        job: &'a ReplayJob,
+        link: &'a AttemptLink,
+        comp: &'a Composition,
+        lane: verifier_lane::Lane,
+        cancel: &'a CancelToken,
+        next: u32,
+        /// The replicate whose session ended last, with its workspace, until its destruction is reported.
+        ended: Option<(u32, PathBuf)>,
+    }
+
+    impl Deps<'_> {
+        /// Reports the last ended replicate's workspace destroyed, once the runner has removed it.
+        fn report_destroyed(&mut self) -> Result<Option<u32>, String> {
+            let Some((replicate, workspace)) = self.ended.take() else {
+                return Ok(None);
+            };
+            if std::fs::symlink_metadata(&workspace).is_ok() {
+                return Err("the candidate's workspace still exists".into());
+            }
+            self.link.ended(replicate, true)?;
+            Ok(Some(replicate))
+        }
+    }
+
+    impl ReplayDeps for Deps<'_> {
+        fn run_session(&mut self, spec: &SessionSpec) -> Result<SessionOutcome, String> {
+            // The previous replicate's workspace is gone by now: the runner destroys it before the next starts.
+            let _ = self.report_destroyed();
+            let replicate = self.next;
+            self.next += 1;
+            let slot = spec.workspace.parent().ok_or("the workspace has no slot")?;
+            let temp = slot.join("session-tmp");
+            private_dir(&temp)?;
+            let rspec = ReplaySpec {
+                workspace: spec.workspace.clone(),
+                brief: spec.brief.clone(),
+                wire: self.job.wire,
+                model: spec.model.clone(),
+                max_tokens: self.job.max_tokens,
+                turn_timeout: self.job.turn_timeout,
+                profile: session_profile(spec, &temp, &self.comp.must_deny),
+                must_deny: self.comp.must_deny.clone(),
+            };
+            let out = (self.comp.session)(&rspec, Arc::new(self.link.relay(replicate)), self.cancel);
+            let _ = std::fs::remove_dir_all(&temp);
+            // Said at once: the controller ends the custody session and refuses any further turn of this replicate.
+            if let Err(why) = self.link.ended(replicate, false) {
+                tracing::warn!(target: "kordlet::replay", %why, "the end of a replay session could not be reported");
+            }
+            self.ended = Some((replicate, spec.workspace.clone()));
+            Ok(SessionOutcome {
+                label: spec.label.clone(),
+                patch: out.patch,
+                // What the custody process reported with the last turn; the controller answers the settled cost.
+                cost_usd: out.reported_cost_usd,
+                wall_s: out.wall_s,
+                violations: out.violations,
+                failed: out.failed,
+                model_version: None,
+            })
+        }
+
+        fn verify(&mut self, _: &ReplayCase, input: &VerifyInput) -> Result<BTreeMap<String, CheckOutcome>, String> {
+            if std::fs::symlink_metadata(&input.candidate_sandbox).is_ok() {
+                return Err("the candidate's workspace still exists".into());
+            }
+            let replicate = self.report_destroyed()?.ok_or("no session ended before the oracle")?;
+            let oracle = self.link.oracle(replicate)?;
+            let results = verifier_lane::verify(
+                &self.lane,
+                &input.candidate_sandbox,
+                &input.base_repo,
+                &input.patch,
+                &oracle,
+                &fresh_nonce(),
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(results
+                .into_iter()
+                .map(|(id, o)| {
+                    let o = match o {
+                        verifier_lane::CheckOutcome::Pass => CheckOutcome::Pass,
+                        verifier_lane::CheckOutcome::Fail => CheckOutcome::Fail,
+                        verifier_lane::CheckOutcome::Unscored => CheckOutcome::Unscored,
+                    };
+                    (id, o)
+                })
+                .collect())
+        }
+    }
+
+    impl RunReplay for Composition {
+        fn run(
+            &self,
+            job: &ReplayJob,
+            case: &SessionCase,
+            link: &AttemptLink,
+            cancel: &CancelToken,
+        ) -> Result<Value, String> {
+            let _one = self.one_at_a_time.lock().unwrap_or_else(|p| p.into_inner());
+            let mirror = self
+                .roots
+                .get(&job.project)
+                .ok_or("the worker does not enroll the replay's project")?
+                .clone();
+            let work_root = self.settings.work_root.join(&job.step_id);
+            if std::fs::symlink_metadata(&work_root).is_ok() {
+                return Err("the replay's directory is not fresh".into());
+            }
+            private_dir(&self.settings.work_root)?;
+            private_dir(&work_root)?;
+            private_dir(&self.settings.lane_dir)?;
+            let env = ReplayEnv {
+                mirror,
+                checkouts: self.must_deny.clone(),
+                lane_dir: self.settings.lane_dir.clone(),
+                eval_dir: self.state_dir.clone(),
+                work_root: work_root.clone(),
+                provider_hosts: Vec::new(),
+                judge: "oracle".into(),
+                model: Some(job.model.clone()),
+            };
+            let node = NodeFacts {
+                node_id: self.worker_id.clone(),
+                os: std::env::consts::OS.to_string(),
+                egress_enforced: self.attester.egress_enforced(),
+                canary_fresh: kordlet_worker::canary::admits(self.attester.canary().as_ref(), now_us()).is_ok(),
+            };
+            let replay_case = ReplayCase {
+                case_id: case.case_id.clone(),
+                card_id: String::new(),
+                project: job.project.clone(),
+                base_commit: case.base_commit.clone(),
+                accepted_commit: case.accepted_commit.clone(),
+                brief: case.brief.clone(),
+                base_time_us: case.base_time_us,
+            };
+            let mut deps = Deps {
+                job,
+                link,
+                comp: self,
+                lane: verifier_lane::Lane {
+                    git: Git::new(&self.settings.lane_dir.join("git-state")),
+                    runner: self.lane_runner.clone(),
+                    work_root: self.settings.lane_dir.join("checks"),
+                    canary: self.attester.canary(),
+                },
+                cancel,
+                next: 0,
+                ended: None,
+            };
+            let ran = runner::replay(&replay_case, &job.kit_hash, job.replicates, &node, &env, &mut deps);
+            let _ = deps.report_destroyed();
+            let _ = std::fs::remove_dir_all(&work_root);
+            let run = ran.map_err(|e| e.to_string())?;
+            let records: Vec<Value> = run
+                .records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    json!({"case_id": r.case_id, "replicate": i, "oracle_passed": r.oracle_passed,
+                        "findings": r.findings, "reported_cost_usd": r.cost_usd, "cost_usd": r.cost_usd,
+                        "wall_s": r.wall_s, "violations": r.violations, "judge": r.judge,
+                        "model_version": r.model_version})
+                })
+                .collect();
+            Ok(json!({"records": records, "skipped_sessions": run.skipped_sessions, "kit_hash": job.kit_hash}))
+        }
+    }
+}
 #[cfg(test)]
 mod evidence_retry_tests {
     use super::*;
@@ -1296,5 +1631,273 @@ mod evidence_retry_tests {
             });
         assert!(gone.is_err());
         assert!(total <= EVIDENCE_PATIENCE, "it gives up within its patience: {total:?}");
+    }
+}
+
+/// P7-03, P7-04: a candidate replay end to end against fakes, through the real controller, its API and the worker's
+/// composition: the eval role queues it with its hidden case and oracle; an attested worker claims it, gets the case
+/// the session needs, runs the session with its model turns relayed to a scripted custody process, reports the
+/// session's end and its workspace's destruction, and only then gets the oracle, which the verifier lane runs in a
+/// fresh directory; the records come back to the eval role. The session runs unsandboxed here (the sandbox has its
+/// own tests): what is under test is the order and the routes.
+#[cfg(all(test, unix))]
+mod replay_e2e_tests {
+    use std::net::SocketAddr;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use kordlet_api::auth::identity::{Auth, AuthConfig, AuthSettings, Tokens};
+    use kordlet_api::state::{ApiConfig, AppState, ModelTurns, Services};
+    use kordlet_net::NetPolicy;
+    use kordlet_secrets::Secret;
+    use kordlet_types::link::AttemptRef;
+    use kordlet_worker::link::{HttpLink, LinkTransport};
+    use kordlet_worker::replay_session::{AttemptLink, ReplayJob, RunReplay};
+    use serde_json::{Value, json};
+
+    use super::replay::Composition;
+
+    const TOKEN: &str = "worker-1-token-of-the-replay-test-0123456789";
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// The custody process's answer to a turn calling `tool` with `args`.
+    fn call(tool: &str, args: Value) -> Value {
+        json!({"ok": true, "usage": {"requests": 1, "input_tokens": 10, "output_tokens": 5, "cost_usd": 0.002},
+            "response": {"choices": [{"finish_reason": "tool_calls", "message": {"content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": tool, "arguments": args.to_string()}}]}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5}}})
+    }
+
+    type Turns = Arc<Mutex<Vec<(AttemptRef, Value)>>>;
+
+    #[test]
+    fn a_candidate_replay_runs_from_queue_to_result_with_the_oracle_only_after_the_workspace_is_gone() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        // The project: the base commit, and the accepted one that fixed it and added its test.
+        let project = tempfile::tempdir().unwrap();
+        git(project.path(), &["init", "-q"]);
+        std::fs::write(project.path().join("lib.txt"), "one\n").unwrap();
+        git(project.path(), &["add", "-A"]);
+        git(project.path(), &["commit", "-q", "-m", "base"]);
+        let base = git(project.path(), &["rev-parse", "HEAD"]);
+        std::fs::write(project.path().join("lib.txt"), "two\n").unwrap();
+        std::fs::create_dir_all(project.path().join("tests")).unwrap();
+        let check = "grep -q two lib.txt\n";
+        std::fs::write(project.path().join("tests/check.sh"), check).unwrap();
+        git(project.path(), &["add", "-A"]);
+        git(project.path(), &["commit", "-q", "-m", "accepted"]);
+        let accepted = git(project.path(), &["rev-parse", "HEAD"]);
+
+        // The controller and its API, with a scripted custody process behind the model-turn relay.
+        let data = tempfile::tempdir().unwrap();
+        let clock: Arc<dyn kordlet_types::Clock> = Arc::new(kordlet_proc::clock::SystemClock);
+        let mut opts = kordlet_journal::OpenOpts::new(clock.clone());
+        opts.reserve_bytes = 4096;
+        opts.indexes = kordlet_domain::indexes();
+        let journal = kordlet_journal::Journal::open(data.path(), opts).unwrap();
+        let mut flags = kordlet_types::Flags::none();
+        flags.set(kordlet_types::Flag::LinkV2, true);
+        let config = kordlet_controller::Config {
+            flags,
+            domain: kordlet_domain::config::Config::from_v1(
+                &json!({"projects": {"demo": {"allowed_harnesses": ["codex"], "max_attempts": 2}}}),
+            ),
+            ..kordlet_controller::Config::default()
+        };
+        let turns: Turns = Arc::default();
+        let answers = Arc::new(Mutex::new(vec![
+            call("edit", json!({"path": "lib.txt", "old": "one", "new": "two"})),
+            call("finish", json!({"summary": "fixed"})),
+        ]));
+        let (base_url, handle) = {
+            let _in = rt.enter();
+            let handle = kordlet_testkit::sut::start_controller_with(config, journal.clone(), clock.clone());
+            let settings = AuthSettings::new(&AuthConfig {
+                rp_id: "example.com".into(),
+                origin: "https://app.example.com".into(),
+                ..AuthConfig::default()
+            })
+            .unwrap();
+            let tokens = Tokens {
+                admin: None,
+                workers: vec![("worker-1".into(), Secret::from_string(TOKEN.into()))],
+                brains: Vec::new(),
+            };
+            let auth = Auth::new(journal.clone(), clock.clone(), settings, tokens, Vec::new());
+            let (seen, answers) = (turns.clone(), answers.clone());
+            let relay = ModelTurns::new(
+                Arc::new(move |attempt: &AttemptRef, body: &Value, _: Duration| {
+                    seen.lock().unwrap().push((attempt.clone(), body.clone()));
+                    let mut answers = answers.lock().unwrap();
+                    if answers.is_empty() {
+                        return Err("no more answers".into());
+                    }
+                    Ok(answers.remove(0))
+                }),
+                Duration::from_secs(30),
+            );
+            let state = AppState {
+                controller: handle.clone(),
+                journal: journal.clone(),
+                auth,
+                cfg: Arc::new(ApiConfig::default()),
+                v1_classify: None,
+                services: Arc::new(Services {
+                    model_turns: Some(relay),
+                    ..Default::default()
+                }),
+            };
+            let app = kordlet_api::server::app(state, vec![kordlet_compat_v1::api::routes()]);
+            let public = kordlet_net::listen::tcp(SocketAddr::from(([127, 0, 0, 1], 0)), NetPolicy::new()).unwrap();
+            let addr = public.local_addr().unwrap();
+            let listeners = kordlet_api::server::Listeners { public, worker: None };
+            rt.spawn(kordlet_api::server::serve(app, listeners, std::future::pending::<()>()));
+            (format!("http://{addr}"), handle)
+        };
+        let now = clock.now().0;
+        let isolated = kordlet_secrets::custody::CustodyCheck {
+            isolation: kordlet_secrets::custody::CustodyIsolation::Isolated,
+            reason: None,
+        };
+        kordlet_controller::release::record_custody(&journal, isolated, kordlet_types::TsUs(now)).unwrap();
+
+        // The eval role queues the replay with its hidden case and oracle.
+        let replay = json!({"project": "demo", "kit_hash": "kit-1", "replicates": 1,
+            "case": {"case_id": "case-hidden-7", "card_id": "card-7", "base_commit": base,
+                "accepted_commit": accepted, "brief": "Change one to two in lib.txt.", "base_time_us": 5},
+            "oracle": {"files": [{"path": "tests/check.sh", "hex": hex::encode(check)}],
+                "checks": [{"name": "fixed", "argv": ["/bin/sh", "tests/check.sh"]}]},
+            "model": {"wire": "openai", "model": "small", "max_tokens": 4096, "turn_timeout_s": 60},
+            "terms": {"provider": "p", "models": ["small"], "spend_cap_usd": 1.0}});
+        let queued = kordlet_controller::admin_sock::handle_eval_request(
+            &handle,
+            rt.handle(),
+            &json!({"op": "queue-replay", "replay": replay}),
+        );
+        assert_eq!(queued["ok"], true, "{queued}");
+        let job_id = queued["job_id"].as_str().unwrap().to_string();
+
+        // An attested worker registers, beats and claims it.
+        let grant = kordlet_testkit::sut::test_grant();
+        let http: Arc<dyn LinkTransport> =
+            Arc::new(HttpLink::new(grant, &base_url, TOKEN.into(), true, None, rt.handle().clone()).unwrap());
+        let os = std::env::consts::OS;
+        http.post(
+            "/api/v1/workers/register",
+            &json!({"id": "worker-1", "machine": "host-a", "harnesses": ["codex"], "projects": ["demo"],
+                "capacity": 1, "version": "release-a", "capabilities": [format!("os:{os}")]}),
+        )
+        .unwrap();
+        let attester = kordlet_worker::run_loop::ReplayAttester::new(
+            true,
+            Box::new(kordlet_worker::canary::run),
+            Box::new(|| true),
+        );
+        attester.refresh(now);
+        http.post(
+            "/api/v2/workers/worker-1/beat",
+            &json!({"boot": 1, "sequence": 1, "free_slots": 1, "telemetry": {"replay": attester.telemetry()},
+                "held": []}),
+        )
+        .unwrap();
+        let claimed = http.post("/api/v1/workers/worker-1/claim", &json!({})).unwrap();
+        let spec = claimed["job"].clone();
+        assert_eq!(spec["id"], job_id.as_str(), "{claimed}");
+        assert!(
+            !spec.to_string().contains("case-hidden-7"),
+            "the step holds no case: {spec}"
+        );
+        let job = ReplayJob::from_spec(&spec).unwrap();
+        let link = AttemptLink {
+            transport: http.clone(),
+            worker_id: "worker-1".into(),
+            step_id: job.step_id.clone(),
+            attempt: job.attempt,
+            lease_token: spec["lease_token"].as_str().unwrap().to_string(),
+        };
+        // Before any session ended, the oracle is refused.
+        assert!(link.oracle(0).is_err());
+        let case = link.case().unwrap();
+        assert_eq!(case.case_id, job_id, "named by the step");
+
+        // The worker's composition runs it: the session, its end, the destruction, the oracle, the verifier.
+        let state = tempfile::tempdir().unwrap();
+        let replay_dirs = tempfile::tempdir().unwrap();
+        let composition = Composition {
+            worker_id: "worker-1".into(),
+            settings: kordlet_worker::config::ReplaySettings {
+                work_root: replay_dirs.path().join("work"),
+                lane_dir: replay_dirs.path().join("lane"),
+                host_enrollments: Vec::new(),
+            },
+            state_dir: state.path().to_path_buf(),
+            roots: [("demo".to_string(), project.path().to_path_buf())].into(),
+            must_deny: vec![state.path().to_path_buf()],
+            session: Arc::new(|spec, relay, cancel| {
+                // The profile the production session would run under is the replay profile, confined.
+                kordlet_worker::replay_session::confined(&spec.profile, &spec.workspace, &spec.must_deny)
+                    .expect("the session's profile is confined");
+                kordlet_worker::replay_session::run_with(spec, relay, Arc::new(kordlet_proc::run::SystemRunner), cancel)
+            }),
+            lane_runner: Arc::new(kordlet_proc::run::SystemRunner),
+            attester: attester.clone(),
+            one_at_a_time: Mutex::new(()),
+        };
+        let data = composition
+            .run(&job, &case, &link, &kordlet_proc::CancelToken::new())
+            .unwrap();
+        let records = data["records"].as_array().unwrap();
+        assert_eq!(records.len(), 1, "{data}");
+        assert_eq!(records[0]["oracle_passed"], true, "{data}");
+        assert!(
+            !replay_dirs.path().join("work").join(&job_id).exists(),
+            "the replay's directory is gone"
+        );
+        // Every turn went to this attempt with no key; the oracle went out once.
+        let seen = turns.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen.iter()
+                .all(|(a, b)| a.step_id == job_id && b["model"] == "small" && b.get("key").is_none())
+        );
+        assert!(link.oracle(0).is_err(), "the oracle went out once");
+
+        // The result goes back to the eval role.
+        http.post(
+            "/api/v1/workers/worker-1/complete",
+            &json!({"job_id": job_id, "lease_token": link.lease_token, "result": {"ok": true,
+                "summary": "Replayed 1 of 1 replicates.", "data": data}}),
+        )
+        .unwrap();
+        let read = kordlet_controller::admin_sock::handle_eval_request(
+            &handle,
+            rt.handle(),
+            &json!({"op": "replay-result", "job_id": job_id}),
+        );
+        assert_eq!(read["status"], "succeeded", "{read}");
+        assert_eq!(read["records"][0]["oracle_passed"], true, "{read}");
+        rt.block_on(handle.shutdown());
     }
 }

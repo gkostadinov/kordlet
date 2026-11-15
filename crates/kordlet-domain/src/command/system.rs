@@ -46,6 +46,13 @@ pub enum Cmd {
     /// The eval role queues a candidate replay as a `replay` step (P7-03), decided by [`queue_replay`]; it reaches the
     /// controller over the eval channel (`kordlet_controller::admin_sock`).
     QueueReplay { body: Map<String, Value> },
+    /// What the controller's custody sessions spent on one attempt of a replay step (P5-04, P7-03), decided by
+    /// [`record_replay_spend`]; only the actor [`CUSTODY_ACTOR`] submits it.
+    RecordReplaySpend {
+        step_id: String,
+        attempt: i64,
+        account: Value,
+    },
 }
 
 /// The run kind of an archive import; its one step has stage `archive`.
@@ -127,6 +134,11 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         }
         Cmd::QueueArchive { body } => queue_archive(ctx, &body),
         Cmd::QueueReplay { body } => queue_replay(ctx, &body),
+        Cmd::RecordReplaySpend {
+            step_id,
+            attempt,
+            account,
+        } => record_replay_spend(ctx, &step_id, attempt, &account),
     }
 }
 
@@ -347,28 +359,73 @@ fn text_field(v: &Value, key: &str, max: usize) -> Result<String, Rejection> {
         .ok_or_else(|| Rejection::BadRequest(format!("The replay's {key} is missing or not text")))
 }
 
+/// The actor the eval role's commands are journaled under; only it may queue a replay (`crate::engine` refuses
+/// [`Cmd::QueueReplay`] from any other actor).
+pub const EVAL_ACTOR: &str = "eval";
+/// The actor the controller's custody sessions journal their spending under; only it may record a replay's spend
+/// (`crate::engine` refuses [`Cmd::RecordReplaySpend`] from any other actor).
+pub const CUSTODY_ACTOR: &str = "custody";
+/// The most replay steps queued or running at once for one project.
+pub const REPLAY_MAX_PER_PROJECT: usize = 16;
+/// The most replay steps queued or running at once in all.
+pub const REPLAY_MAX_TOTAL: usize = 64;
+/// The field of a replay step that holds what its custody sessions spent, per attempt
+/// ([`Cmd::RecordReplaySpend`]).
+pub const CUSTODY_SPEND_FIELD: &str = "custody_spend";
+/// The largest spend account one record carries, in bytes.
+pub const CUSTODY_SPEND_MAX: usize = 4096;
+
+/// A replay's hidden case, as the eval role sends it and the controller keeps it apart from the step (with the
+/// oracle): `{case_id, card_id, base_commit, accepted_commit, brief, base_time_us}`, each checked, nothing else kept.
+pub fn replay_case(case: &Value) -> Result<Value, Rejection> {
+    if !case.is_object() {
+        return Err(bad("A replay carries its case"));
+    }
+    Ok(serde_json::json!({
+        "case_id": text_field(case, "case_id", 200)?,
+        "card_id": text_field(case, "card_id", 200)?,
+        "base_commit": text_field(case, "base_commit", 64)?,
+        "accepted_commit": text_field(case, "accepted_commit", 64)?,
+        "brief": case.get("brief").and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 64 * 1024 && !s.contains('\0'))
+            .ok_or_else(|| bad("The replay's brief is missing or not text"))?,
+        "base_time_us": case.get("base_time_us").and_then(Value::as_i64)
+            .ok_or_else(|| bad("The case's base_time_us is missing"))?,
+    }))
+}
+
 /// [`Cmd::QueueReplay`]: the eval role queues one candidate replay (`kordlet_eval::replay::runner::replay` run on a
 /// worker) as a run of kind [`REPLAY_RUN_KIND`] with one queued step of stage `replay` in the `background` lane, one
 /// attempt, on `project`. `body` is:
 ///
-/// - `case`: `{case_id, card_id, base_commit, accepted_commit, brief, base_time_us}` (the runner's `ReplayCase`);
+/// - `hidden_sha256`: the controller's content-store blob of the replay's hidden material (the case of
+///   [`replay_case`] and the oracle), which the controller keeps apart from the step and gives only to the worker that
+///   holds the attempt's lease (`kordlet_controller::admin_sock`). The step names the blob, never its content: no case
+///   id, card, brief or accepted commit reaches the step, the board, the timeline or the v1 mirror;
 /// - `kit_hash`, `replicates` (1 to [`REPLAY_MAX_REPLICATES`]);
 /// - `model`: `{wire: "anthropic" | "openai", model, max_tokens, turn_timeout_s}`, what the session asks for;
 /// - `terms`: `{provider, models, spend_cap_usd}`, the lease the controller opens the attempt's custody session with
 ///   (`replay_terms`, read by `kordlet_controller::fx_sessions`).
 ///
-/// The step carries `replay_job` (the case, the kit, the replicates, the model) and `replay_terms`; it is offered only
-/// as `crate::sched::eligible::replay_allows` says. Nothing is run here: the step is only the schedule. Answers
+/// Only while custody is isolated (`crate::sched::eligible::custody_isolated`), and at most
+/// [`REPLAY_MAX_PER_PROJECT`] replays of a project and [`REPLAY_MAX_TOTAL`] in all queued or running. The step carries
+/// `replay_job` (the kit, the replicates, the model, the blob) and `replay_terms`; it is offered only as
+/// `crate::sched::eligible::replay_allows` says. Nothing is run here: the step is only the schedule. Answers
 /// `{"ok": true, "run_id", "job_id"}`.
 pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, Rejection> {
     if body.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "project" | "case" | "kit_hash" | "replicates" | "model" | "terms"
+            "project" | "hidden_sha256" | "kit_hash" | "replicates" | "model" | "terms"
         )
     }) {
         return Err(bad(
-            "A replay takes project, case, kit_hash, replicates, model and terms only",
+            "A replay takes project, hidden_sha256, kit_hash, replicates, model and terms only",
+        ));
+    }
+    if !crate::sched::eligible::custody_isolated(ctx.view) {
+        return Err(Rejection::Forbidden(
+            "Replays are queued only while custody is isolated".into(),
         ));
     }
     let project = body
@@ -377,18 +434,29 @@ pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
         .ok_or_else(|| bad("A replay names its project"))?
         .to_string();
     crate::pipeline::project_policy(ctx.view, ctx.config, &project)?;
-    let case = body
-        .get("case")
-        .filter(|c| c.is_object())
-        .ok_or_else(|| bad("A replay carries its case"))?;
-    let case = serde_json::json!({
-        "case_id": text_field(case, "case_id", 200)?,
-        "card_id": text_field(case, "card_id", 200)?,
-        "base_commit": text_field(case, "base_commit", 64)?,
-        "accepted_commit": text_field(case, "accepted_commit", 64)?,
-        "brief": text_field(case, "brief", 64 * 1024)?,
-        "base_time_us": case.get("base_time_us").and_then(Value::as_i64).ok_or_else(|| bad("The case's base_time_us is missing"))?,
-    });
+    let replays: Vec<Value> = ctx
+        .view
+        .queued_steps()
+        .into_iter()
+        .chain(ctx.view.running_steps())
+        .filter(|s| s.stage() == crate::entities::step::REPLAY_STAGE)
+        .map(|s| s.to_v1())
+        .collect();
+    let of_project = replays
+        .iter()
+        .filter(|s| s.get("project").and_then(Value::as_str) == Some(project.as_str()))
+        .count();
+    if replays.len() >= REPLAY_MAX_TOTAL || of_project >= REPLAY_MAX_PER_PROJECT {
+        return Err(Rejection::Conflict(
+            "As many replays are queued as may be; wait for some to finish".into(),
+        ));
+    }
+    let hidden = body
+        .get("hidden_sha256")
+        .and_then(Value::as_str)
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .ok_or_else(|| bad("A replay names its hidden material's blob"))?
+        .to_string();
     let kit_hash = text_field(&Value::Object(body.clone()), "kit_hash", 128)?;
     let replicates = body
         .get("replicates")
@@ -435,7 +503,8 @@ pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
     let now = crate::lease::v1_now(ctx.now);
     let run_id = crate::pipeline::uid(ctx, "run");
     let job_id = crate::pipeline::uid(ctx, "job");
-    let title = format!("Replay {}", case["case_id"].as_str().unwrap_or_default());
+    // The title names the step, never the case: case ids and task text are the eval plane's hidden data.
+    let title = format!("Candidate replay {job_id}");
     let run = serde_json::json!({"id": run_id, "project": project, "kind": REPLAY_RUN_KIND,
         "execution_mode": REPLAY_RUN_KIND, "status": "running", "idea": title, "cycle": 0, "base_commit": null,
         "terminal_permissions": {"merge": false, "deploy": false}, "completion_action": "verify",
@@ -445,7 +514,7 @@ pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
         "requested_harness": null, "status": "queued", "depends_on": [], "result": {}, "attempt": 0,
         "max_attempts": 1, "worker_id": null, "lease_token": null, "lease_until": null, "created_at": now,
         "cycle": 0, "limits": {"timeout_s": REPLAY_TIMEOUT_S}, "requirements": {"lane": "background"},
-        "replay_job": {"case": case, "kit_hash": kit_hash, "replicates": replicates, "model": model},
+        "replay_job": {"hidden_sha256": hidden, "kit_hash": kit_hash, "replicates": replicates, "model": model},
         "replay_terms": terms});
     let mut events = vec![
         crate::view::fields_set(
@@ -469,6 +538,40 @@ pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
     let mut decision = Decision::events(events);
     decision.reply = AnyReply::V1(serde_json::json!({"ok": true, "run_id": run_id, "job_id": job_id}));
     Ok(decision)
+}
+
+/// [`Cmd::RecordReplaySpend`]: what the controller's custody sessions spent on one attempt of a replay step, written
+/// before a lease is opened (the new session counted at its whole cap) and when a session settles, so a restarted
+/// controller neither leases an attempt its whole cap again nor loses its settled cost. `account` is an object of at
+/// most [`CUSTODY_SPEND_MAX`] bytes; it replaces the attempt's entry in the step's [`CUSTODY_SPEND_FIELD`].
+pub fn record_replay_spend(
+    ctx: &mut Ctx<'_>,
+    step_id: &str,
+    attempt: i64,
+    account: &Value,
+) -> Result<Decision, Rejection> {
+    let step = ctx.view.step(step_id).ok_or(Rejection::NotFound)?;
+    if step.stage() != crate::entities::step::REPLAY_STAGE {
+        return Err(bad("Only a replay step records custody spending"));
+    }
+    if !account.is_object() || account.to_string().len() > CUSTODY_SPEND_MAX || !(1..=1_000).contains(&attempt) {
+        return Err(bad("A spend record is an object for an attempt of the step"));
+    }
+    let mut spend = step
+        .to_v1()
+        .get(CUSTODY_SPEND_FIELD)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    spend.insert(attempt.to_string(), account.clone());
+    let mut set = Map::new();
+    set.insert(CUSTODY_SPEND_FIELD.into(), Value::Object(spend));
+    Ok(Decision::events(vec![crate::view::fields_set(
+        crate::entities::step::KIND,
+        step_id,
+        set,
+        vec![],
+    )]))
 }
 
 /// The most imported session keys one archive step carries.
@@ -704,25 +807,33 @@ mod tests {
         assert_eq!(run["summary"], "Archive import on host-a: 3 summarised");
     }
 
-    /// A replay request: the case, the kit, the model and the lease terms.
+    /// A replay request: the blob of its hidden material, the kit, the model and the lease terms.
     fn replay_body() -> Value {
-        json!({"project": "demo", "kit_hash": "k1", "replicates": 2,
-            "case": {"case_id": "case-1", "card_id": "card-1", "base_commit": "a".repeat(40),
-                "accepted_commit": "b".repeat(40), "brief": "Fix the parser", "base_time_us": 5},
+        json!({"project": "demo", "kit_hash": "k1", "replicates": 2, "hidden_sha256": "c".repeat(64),
             "model": {"wire": "openai", "model": "small", "max_tokens": 4096, "turn_timeout_s": 300},
             "terms": {"provider": "p", "models": ["small"], "spend_cap_usd": 2.5}})
     }
 
+    /// Records the controller's custody fact as isolated, as its check does.
+    fn isolated(w: &mut crate::lease::testing::World) {
+        use crate::sched::eligible::{CUSTODY_FACT, CUSTODY_ID, CUSTODY_KIND};
+        w.view.volatile.insert(
+            (CUSTODY_KIND.as_str().into(), CUSTODY_ID.into(), CUSTODY_FACT.into()),
+            json!({"isolation": "isolated"}),
+        );
+    }
+
     // The eval role queues a candidate replay: one background `replay` step with its job and lease terms, offered only
     // to a worker that attests a replay's needs on isolated custody; its completion ends the run with the records, and
-    // its failure fails the run without a retry. A malformed request is refused.
+    // its failure fails the run without a retry. A malformed request is refused. The step names the blob of the hidden
+    // case, never the case: no case id, brief or accepted commit is in it.
     #[test]
     fn a_replay_is_one_gated_step_that_ends_its_run_and_is_never_retried() {
         use crate::entities::worker::Worker;
         use crate::lease::testing::{World, body};
-        use crate::sched::eligible::{CUSTODY_FACT, CUSTODY_ID, CUSTODY_KIND};
         let mut w = World::new();
         w.put_worker("worker-1");
+        isolated(&mut w);
         for bad in [
             json!({"project": "demo"}),
             {
@@ -745,6 +856,16 @@ mod tests {
                 b["extra"] = json!(1);
                 b
             },
+            {
+                let mut b = replay_body();
+                b["hidden_sha256"] = json!("not-a-digest");
+                b
+            },
+            {
+                let mut b = replay_body();
+                b["case"] = json!({"case_id": "case-1", "brief": "Fix the parser"});
+                b
+            },
         ] {
             assert!(queue_replay(&mut w.ctx(), &body(bad.clone())).is_err(), "{bad}");
         }
@@ -763,8 +884,9 @@ mod tests {
             step["replay_terms"],
             json!({"provider": "p", "models": ["small"], "spend_cap_usd": 2.5})
         );
-        assert_eq!(step["replay_job"]["case"]["case_id"], "case-1");
+        assert_eq!(step["replay_job"]["hidden_sha256"], "c".repeat(64));
         assert_eq!(step["replay_job"]["replicates"], 2);
+        assert!(step["replay_job"].get("case").is_none());
         // Nothing attested yet: no claim.
         let none = crate::claim::claim(&mut w.ctx(), "worker-1", false, None).unwrap();
         assert!(matches!(&none.reply, AnyReply::Claim { job: None }), "{:?}", none.reply);
@@ -772,10 +894,6 @@ mod tests {
         let mut doc = w.view.worker("worker-1").unwrap().to_v1();
         doc["capabilities"] = json!(["os:linux"]);
         w.view.put(&Worker::from_v1(&doc).unwrap());
-        w.view.volatile.insert(
-            (CUSTODY_KIND.as_str().into(), CUSTODY_ID.into(), CUSTODY_FACT.into()),
-            json!({"isolation": "isolated"}),
-        );
         w.view.volatile.insert(
             (
                 "link".into(),
@@ -791,6 +909,8 @@ mod tests {
             panic!("{:?}", claimed.reply)
         };
         assert_eq!(job["id"], job_id.as_str());
+        let text = job.to_string();
+        assert!(!text.contains("case-1") && !text.contains("Fix the parser"), "{text}");
         let token = job["lease_token"].as_str().unwrap().to_string();
         let done = crate::complete::complete(
             &mut w.ctx(),
@@ -831,5 +951,58 @@ mod tests {
         let run = w.view.run(&run_id).unwrap().to_v1();
         assert_eq!(run["status"], "failed", "{run}");
         assert_eq!(w.view.step(&job_id).unwrap().to_v1()["attempt"], 1, "not retried");
+    }
+
+    // Through the domain's one entry point, only the actor `eval` queues a replay and only `custody` records its
+    // spending, whatever channel a submission came through; no other decision writes a spend record; a replay is
+    // refused while custody is not isolated, and once as many are queued as a project or the controller may hold.
+    #[test]
+    fn only_the_eval_role_queues_a_replay_on_isolated_custody_within_the_caps() {
+        use crate::engine::{Actor, Command, Submission, decide};
+        use crate::lease::testing::{World, body};
+        let mut w = World::new();
+        let queue = |w: &mut World, actor: &str| {
+            let cmd = Cmd::QueueReplay {
+                body: body(replay_body()),
+            };
+            decide(&mut w.ctx(), Submission::new(Command::System(cmd), Actor::new(actor)))
+        };
+        assert!(
+            matches!(queue(&mut w, EVAL_ACTOR), Err(Rejection::Forbidden(_))),
+            "not isolated"
+        );
+        isolated(&mut w);
+        for actor in ["owner", "system", "node:worker-1", "brain:a", CUSTODY_ACTOR] {
+            assert!(matches!(queue(&mut w, actor), Err(Rejection::Forbidden(_))), "{actor}");
+        }
+        let d = queue(&mut w, EVAL_ACTOR).unwrap();
+        w.commit(&d);
+        let AnyReply::V1(reply) = &d.reply else { panic!() };
+        let job_id = reply["job_id"].as_str().unwrap().to_string();
+        let spend = |w: &mut World, actor: &str, account: Value| {
+            let cmd = Cmd::RecordReplaySpend {
+                step_id: job_id.clone(),
+                attempt: 1,
+                account,
+            };
+            decide(&mut w.ctx(), Submission::new(Command::System(cmd), Actor::new(actor)))
+        };
+        assert!(matches!(
+            spend(&mut w, EVAL_ACTOR, json!({"spent_usd": 0.0})),
+            Err(Rejection::Forbidden(_))
+        ));
+        assert!(spend(&mut w, CUSTODY_ACTOR, json!("text")).is_err());
+        let d = spend(&mut w, CUSTODY_ACTOR, json!({"spent_usd": 0.25, "open_cap_usd": 1.0})).unwrap();
+        w.commit(&d);
+        let d = spend(&mut w, CUSTODY_ACTOR, json!({"spent_usd": 0.5})).unwrap();
+        w.commit(&d);
+        let step = w.view.step(&job_id).unwrap().to_v1();
+        assert_eq!(step[CUSTODY_SPEND_FIELD], json!({"1": {"spent_usd": 0.5}}));
+        // Every replay queued or running counts against the project's cap and the controller's.
+        for _ in 1..REPLAY_MAX_PER_PROJECT {
+            let d = queue(&mut w, EVAL_ACTOR).unwrap();
+            w.commit(&d);
+        }
+        assert!(matches!(queue(&mut w, EVAL_ACTOR), Err(Rejection::Conflict(_))));
     }
 }

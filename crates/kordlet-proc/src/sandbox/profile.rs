@@ -58,22 +58,38 @@ pub struct SandboxProfile {
 }
 
 /// The toolchain directories a replay reads and runs programs from by default: the system's own binaries and
-/// libraries, the developer tools (the one `xcode-select` chose on macOS, read from its link), Homebrew and
-/// `/usr/local`. A worker adds a project's toolchain directories.
+/// libraries, the developer tools (the one `xcode-select` chose on macOS, read from its link), and Homebrew's and
+/// `/usr/local`'s programs and libraries. Under `/usr`, `/usr/local` and `/opt/homebrew` only the binaries, libraries,
+/// shared data, headers and installed packages (`bin`, `sbin`, `lib`, `libexec`, `share`, `include`, `Cellar`, and
+/// Homebrew's `opt` links into its `Cellar`): never their `var` or `etc`, which hold state and configuration. On
+/// Linux the dynamic loader under `lib` can map and run a program it is handed from any readable place, which
+/// Landlock's execute right cannot tell apart (`docs/v2/security.md`, Residual risks). A worker
+/// adds a project's toolchain directories.
 pub fn default_toolchain() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = [
         "/bin",
         "/sbin",
-        "/usr",
         "/lib",
         "/lib32",
         "/lib64",
-        "/opt/homebrew",
         "/Library/Developer/CommandLineTools",
     ]
     .iter()
     .map(PathBuf::from)
     .collect();
+    for (root, parts) in [
+        (
+            "/usr",
+            &["bin", "sbin", "lib", "lib32", "lib64", "libexec", "share", "include"][..],
+        ),
+        ("/usr/local", &["bin", "lib", "share", "include", "Cellar", "opt"][..]),
+        (
+            "/opt/homebrew",
+            &["bin", "lib", "share", "include", "Cellar", "opt"][..],
+        ),
+    ] {
+        out.extend(parts.iter().map(|p| Path::new(root).join(p)));
+    }
     if let Ok(dev) = std::fs::read_link("/var/db/xcode_select_link") {
         out.push(dev);
     }

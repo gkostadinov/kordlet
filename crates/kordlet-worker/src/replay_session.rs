@@ -74,6 +74,8 @@ pub struct HttpRelay {
     pub worker_id: String,
     pub step_id: String,
     pub attempt: i64,
+    /// The replicate the session is: once the worker reported its end, the controller relays none of its turns.
+    pub replicate: u32,
     /// The attempt's lease token: what binds the turn to this worker's live lease. Never printed.
     pub lease_token: String,
 }
@@ -84,6 +86,7 @@ impl std::fmt::Debug for HttpRelay {
             .field("worker_id", &self.worker_id)
             .field("step_id", &self.step_id)
             .field("attempt", &self.attempt)
+            .field("replicate", &self.replicate)
             .finish_non_exhaustive()
     }
 }
@@ -94,7 +97,8 @@ impl TurnRelay for HttpRelay {
             "/api/v2/workers/{}/attempts/{}/model-turn",
             self.worker_id, self.step_id
         );
-        let request = json!({"attempt": self.attempt, "lease_token": self.lease_token, "body": body});
+        let request = json!({"attempt": self.attempt, "lease_token": self.lease_token, "replicate": self.replicate,
+            "body": body});
         self.transport
             .post_within(&path, &request, wait)
             .map_err(|e| match e.status {
@@ -419,6 +423,254 @@ fn patch(
         return Err(format!("the session's patch is larger than {MAX_PATCH_BYTES} bytes"));
     }
     String::from_utf8(diff).map_err(|_| "the session's patch is not text".into())
+}
+
+// ---- A `replay` job: the step a worker claims, its hidden case and oracle, and the hook that runs it. ----
+
+/// The longest a replay attempt route other than a model turn may take.
+pub const ROUTE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A claimed `replay` step: what its `replay_job` names (`kordlet_domain::command::system::queue_replay`). The case
+/// itself is not in it: the worker asks for what the session needs ([`AttemptLink::case`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayJob {
+    pub step_id: String,
+    pub attempt: i64,
+    pub project: String,
+    pub kit_hash: String,
+    pub replicates: u32,
+    pub wire: Wire,
+    pub model: String,
+    pub max_tokens: u32,
+    pub turn_timeout: Duration,
+}
+
+impl ReplayJob {
+    /// Reads a claimed replay step, refusing one out of shape.
+    pub fn from_spec(spec: &Value) -> Result<ReplayJob, String> {
+        let job = spec.get("replay_job").ok_or("the step carries no replay job")?;
+        let text = |v: Option<&Value>, what: &str| {
+            v.and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| format!("the replay job has no {what}"))
+        };
+        let model = job.get("model").ok_or("the replay job names no model")?;
+        let wire = match model.get("wire").and_then(Value::as_str) {
+            Some("anthropic") => Wire::Anthropic,
+            Some("openai") => Wire::OpenAi,
+            _ => return Err("the replay job's wire is not anthropic or openai".into()),
+        };
+        let number = |v: Option<&Value>, what: &str| {
+            v.and_then(Value::as_u64)
+                .ok_or_else(|| format!("the replay job has no {what}"))
+        };
+        Ok(ReplayJob {
+            step_id: text(spec.get("id"), "step id")?,
+            attempt: spec
+                .get("attempt")
+                .and_then(Value::as_i64)
+                .ok_or("the step has no attempt")?,
+            project: text(spec.get("project"), "project")?,
+            kit_hash: text(job.get("kit_hash"), "kit")?,
+            replicates: u32::try_from(number(job.get("replicates"), "replicates")?)
+                .ok()
+                .filter(|r| (1..=5).contains(r))
+                .ok_or("the replay job's replicates are 1 to 5")?,
+            wire,
+            model: text(model.get("model"), "model")?,
+            max_tokens: u32::try_from(number(model.get("max_tokens"), "max_tokens")?)
+                .map_err(|_| "the replay job's max_tokens is too large".to_string())?,
+            turn_timeout: Duration::from_secs(number(model.get("turn_timeout_s"), "turn timeout")?),
+        })
+    }
+}
+
+/// What the session needs of a replay's hidden case, as the controller gives it to the attempt's lease holder
+/// (`POST .../attempts/<step>/replay-case`): the case is named by the step's id, never its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionCase {
+    pub case_id: String,
+    pub brief: String,
+    pub base_commit: String,
+    /// The runner checks that the candidate's repository does not hold it; the session never sees it.
+    pub accepted_commit: String,
+    pub base_time_us: i64,
+}
+
+/// The worker's side of one replay attempt's routes, bound to the attempt and its lease token.
+#[derive(Clone)]
+pub struct AttemptLink {
+    pub transport: Arc<dyn LinkTransport>,
+    pub worker_id: String,
+    pub step_id: String,
+    pub attempt: i64,
+    /// Never printed.
+    pub lease_token: String,
+}
+
+impl std::fmt::Debug for AttemptLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttemptLink")
+            .field("worker_id", &self.worker_id)
+            .field("step_id", &self.step_id)
+            .field("attempt", &self.attempt)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AttemptLink {
+    fn post(&self, route: &str, mut body: Value) -> Result<Value, String> {
+        let path = format!("/api/v2/workers/{}/attempts/{}/{route}", self.worker_id, self.step_id);
+        body["attempt"] = json!(self.attempt);
+        body["lease_token"] = json!(self.lease_token);
+        self.transport
+            .post_within(&path, &body, ROUTE_TIMEOUT)
+            .map_err(|e| match e.status {
+                Some(status) => format!("the controller refused the replay's {route} ({status})"),
+                None => format!("the controller could not be reached for the replay's {route}"),
+            })
+    }
+
+    /// The relay of `replicate`'s model turns.
+    pub fn relay(&self, replicate: u32) -> HttpRelay {
+        HttpRelay {
+            transport: self.transport.clone(),
+            worker_id: self.worker_id.clone(),
+            step_id: self.step_id.clone(),
+            attempt: self.attempt,
+            replicate,
+            lease_token: self.lease_token.clone(),
+        }
+    }
+
+    /// What the session needs of the hidden case.
+    pub fn case(&self) -> Result<SessionCase, String> {
+        let answer = self.post("replay-case", json!({}))?;
+        let c = answer.get("case").ok_or("the controller sent no case")?;
+        let text = |k: &str| {
+            c.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| format!("the case has no {k}"))
+        };
+        Ok(SessionCase {
+            case_id: text("case_id")?,
+            brief: text("brief")?,
+            base_commit: text("base_commit")?,
+            accepted_commit: text("accepted_commit")?,
+            base_time_us: c
+                .get("base_time_us")
+                .and_then(Value::as_i64)
+                .ok_or("the case has no base time")?,
+        })
+    }
+
+    /// Reports that `replicate`'s session ended (`destroyed`: and its workspace is gone). The first report ends the
+    /// attempt's custody session.
+    pub fn ended(&self, replicate: u32, destroyed: bool) -> Result<(), String> {
+        self.post(
+            "session-ended",
+            json!({"replicate": replicate, "workspace_destroyed": destroyed}),
+        )
+        .map(|_| ())
+    }
+
+    /// `replicate`'s oracle: given once, after its workspace was reported destroyed.
+    pub fn oracle(&self, replicate: u32) -> Result<crate::verifier_lane::OracleBundle, String> {
+        let answer = self.post("oracle", json!({"replicate": replicate}))?;
+        let oracle = kordlet_types::link::ReplayOracle::from_json(answer.get("oracle").unwrap_or(&Value::Null))?;
+        Ok(crate::verifier_lane::OracleBundle {
+            files: oracle.files,
+            checks: oracle
+                .checks
+                .into_iter()
+                .map(|(name, argv)| crate::verifier_lane::OracleCheck { name, argv })
+                .collect(),
+        })
+    }
+}
+
+/// Runs one replay job: the composition of the eval runner, the session and the verifier lane, which this crate
+/// does not hold (`kordlet worker run` installs it). Answers the job's result data (`{"records", ...}`) or why the
+/// replay could not run.
+pub trait RunReplay: Send + Sync {
+    fn run(
+        &self,
+        job: &ReplayJob,
+        case: &SessionCase,
+        link: &AttemptLink,
+        cancel: &CancelToken,
+    ) -> Result<Value, String>;
+}
+
+/// The hook a worker runs `replay` jobs through: its link to the controller and the composition.
+pub struct ReplayJobs {
+    pub transport: Arc<dyn LinkTransport>,
+    pub worker_id: String,
+    pub runner: Arc<dyn RunReplay>,
+}
+
+static JOBS: std::sync::OnceLock<ReplayJobs> = std::sync::OnceLock::new();
+
+/// Installs the hook, once per process; `false` when one is installed already.
+pub fn install(jobs: ReplayJobs) -> bool {
+    JOBS.set(jobs).is_ok()
+}
+
+/// The `replay` stage: reads the claimed step, asks the controller for the case the session needs, and runs the
+/// replay through the installed hook, cancelled with the job. A worker without the hook (no `[replay]` settings, or no
+/// link v2) fails the job and runs nothing.
+pub fn run_job(job: &crate::run_loop::Job, ctx: &mut crate::run_loop::JobCtx) -> crate::run_loop::JobResult {
+    use crate::run_loop::JobResult;
+    let Some(jobs) = JOBS.get() else {
+        return JobResult::failure("This worker runs no candidate replays.", "replay_unavailable");
+    };
+    let replay = match ReplayJob::from_spec(&job.spec) {
+        Ok(r) => r,
+        Err(why) => return JobResult::failure(&format!("The replay job is malformed: {why}."), "replay_invalid"),
+    };
+    let link = AttemptLink {
+        transport: jobs.transport.clone(),
+        worker_id: jobs.worker_id.clone(),
+        step_id: replay.step_id.clone(),
+        attempt: replay.attempt,
+        lease_token: job.lease().lease_token,
+    };
+    let case = match link.case() {
+        Ok(c) => c,
+        Err(why) => return JobResult::failure(&format!("The replay's case is not available: {why}."), "replay_case"),
+    };
+    let cancel = CancelToken::new();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let (signal, cancel, done) = (ctx.cancel.clone(), cancel.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                if signal.wait_timeout(Duration::from_millis(200)) || signal.is_cancelled() {
+                    cancel.cancel();
+                    return;
+                }
+            }
+        })
+    };
+    let outcome = jobs.runner.run(&replay, &case, &link, &cancel);
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = watcher.join();
+    match outcome {
+        Ok(data) => {
+            let records = data.get("records").and_then(Value::as_array).map_or(0, Vec::len);
+            let mut extra = serde_json::Map::new();
+            extra.insert("data".into(), data);
+            JobResult {
+                ok: true,
+                summary: format!("Replayed {records} of {} replicates.", replay.replicates),
+                extra,
+            }
+        }
+        Err(why) => JobResult::failure(&format!("The replay did not run: {why}."), "replay_failed"),
+    }
 }
 
 #[cfg(test)]
@@ -882,6 +1134,7 @@ mod tests {
             worker_id: "worker-1".into(),
             step_id: "job-1".into(),
             attempt: 2,
+            replicate: 1,
             lease_token: "lease-token-0123456789abcdef".into(),
         };
         let body = json!({"model": "small", "messages": []});
@@ -891,7 +1144,7 @@ mod tests {
         assert_eq!(posts[0].0, "/api/v2/workers/worker-1/attempts/job-1/model-turn");
         assert_eq!(
             posts[0].1,
-            json!({"attempt": 2, "lease_token": "lease-token-0123456789abcdef", "body": body})
+            json!({"attempt": 2, "lease_token": "lease-token-0123456789abcdef", "replicate": 1, "body": body})
         );
         assert_eq!(posts[0].2, Duration::from_secs(65));
         assert!(!format!("{relay:?}").contains("lease-token"));

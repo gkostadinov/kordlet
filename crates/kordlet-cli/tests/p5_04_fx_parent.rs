@@ -108,12 +108,23 @@ fn fx_exits_when_its_parent_dies() {
         "{serving}"
     );
     assert!(socket.exists());
+    // fx learns of its parent's death from the kernel (the parent-death signal on Linux, a kqueue event on macOS),
+    // not from its once-a-second look: it says which, and it is gone well within that second.
+    let said: serde_json::Value = serde_json::from_str(&serving).unwrap();
+    let watch = said["parent_watch"].as_str().unwrap_or_default().to_string();
+    assert!(watch == "pdeathsig" || watch == "event", "{serving}");
     let fx = kordlet_proc::tree::identity(fx_pid).unwrap();
     shell.kill().unwrap();
     shell.wait().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let killed = Instant::now();
+    let deadline = killed + Duration::from_secs(10);
     while kordlet_proc::tree::alive(&fx) {
         assert!(Instant::now() < deadline, "fx outlived its parent");
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(
+        killed.elapsed() < Duration::from_millis(500),
+        "fx took {:?} to notice its parent's death: the kernel's notice did not reach it",
+        killed.elapsed()
+    );
 }

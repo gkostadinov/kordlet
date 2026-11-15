@@ -86,33 +86,74 @@ pub fn set_parent_death_signal(sig: i32) -> io::Result<()> {
     target_os = "netbsd"
 ))]
 pub fn wait_exit_event(pid: u32, still: impl Fn() -> bool) -> io::Result<()> {
-    // SAFETY: no arguments; returns a new descriptor or -1.
-    let kq = unsafe { libc::kqueue() };
-    if kq < 0 {
-        return Err(last());
+    match ExitEvent::register(pid)? {
+        Some(event) if still() => event.wait(),
+        _ => Ok(()),
     }
-    // SAFETY: `kq` was just returned by kqueue and is owned here.
-    let kq = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(kq) };
-    let raw = std::os::fd::AsRawFd::as_raw_fd(&kq);
-    // SAFETY: kevent is plain data; zeroed is valid.
-    let mut change: libc::kevent = unsafe { std::mem::zeroed() };
-    change.ident = pid as libc::uintptr_t;
-    change.filter = libc::EVFILT_PROC;
-    change.flags = libc::EV_ADD | libc::EV_ONESHOT;
-    change.fflags = libc::NOTE_EXIT;
-    // SAFETY: one change from a local, no event list, no timeout.
-    let rc = unsafe { libc::kevent(raw, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
-    if rc < 0 {
-        let err = last();
-        return if err.raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
-        } else {
-            Err(err)
-        };
+}
+
+/// A kqueue `EVFILT_PROC` `NOTE_EXIT` event registered for one process ([`ExitEvent::register`]).
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+#[derive(Debug)]
+pub struct ExitEvent {
+    kq: std::os::fd::OwnedFd,
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+impl ExitEvent {
+    /// Registers the event for `pid`: `None` when it has gone already.
+    pub fn register(pid: u32) -> io::Result<Option<ExitEvent>> {
+        // SAFETY: no arguments; returns a new descriptor or -1.
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            return Err(last());
+        }
+        // SAFETY: `kq` was just returned by kqueue and is owned here.
+        let kq = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(kq) };
+        let raw = std::os::fd::AsRawFd::as_raw_fd(&kq);
+        // SAFETY: kevent is plain data; zeroed is valid.
+        let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+        change.ident = pid as libc::uintptr_t;
+        change.filter = libc::EVFILT_PROC;
+        change.flags = libc::EV_ADD | libc::EV_ONESHOT;
+        change.fflags = libc::NOTE_EXIT;
+        // SAFETY: one change from a local, no event list, no timeout.
+        let rc = unsafe { libc::kevent(raw, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+        if rc < 0 {
+            let err = last();
+            return if err.raw_os_error() == Some(libc::ESRCH) {
+                Ok(None)
+            } else {
+                Err(err)
+            };
+        }
+        Ok(Some(ExitEvent { kq }))
     }
-    if !still() {
-        return Ok(());
+
+    /// Blocks until the process has exited.
+    pub fn wait(self) -> io::Result<()> {
+        let raw = std::os::fd::AsRawFd::as_raw_fd(&self.kq);
+        wait_registered(raw)
     }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+fn wait_registered(raw: std::os::fd::RawFd) -> io::Result<()> {
     loop {
         // SAFETY: kevent is plain data; zeroed is valid.
         let mut event: libc::kevent = unsafe { std::mem::zeroed() };

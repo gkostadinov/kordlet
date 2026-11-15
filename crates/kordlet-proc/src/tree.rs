@@ -180,17 +180,87 @@ pub fn tie_to_parent(parent: &ProcIdentity) -> io::Result<()> {
 /// second elsewhere (or when the event cannot be registered).
 #[cfg(unix)]
 pub fn wait_exit(id: &ProcIdentity) {
+    watch_exit(id).wait();
+}
+
+/// How a process's exit is waited for ([`watch_exit`]).
+#[cfg(unix)]
+#[derive(Debug)]
+pub enum ExitWatch {
+    /// A kernel event registered for it (kqueue `NOTE_EXIT`).
     #[cfg(any(
         target_os = "macos",
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "netbsd"
     ))]
-    if crate::posix::wait_exit_event(id.pid, || alive(id)).is_ok() {
-        return;
+    Event(crate::posix::ExitEvent, ProcIdentity),
+    /// Looking every second.
+    Poll(ProcIdentity),
+    /// It has gone already.
+    Gone,
+}
+
+#[cfg(unix)]
+impl ExitWatch {
+    /// `event`, `poll` or `gone`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            ExitWatch::Event(..) => "event",
+            ExitWatch::Poll(_) => "poll",
+            ExitWatch::Gone => "gone",
+        }
     }
-    while alive(id) {
-        std::thread::sleep(Duration::from_secs(1));
+
+    /// Blocks until the process has exited.
+    pub fn wait(self) {
+        let id = match self {
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            ExitWatch::Event(event, id) => {
+                if event.wait().is_ok() {
+                    return;
+                }
+                id
+            }
+            ExitWatch::Poll(id) => id,
+            ExitWatch::Gone => return,
+        };
+        while alive(&id) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
+/// Starts watching for the exit of the process `id`, registering the kernel event where there is one (so a caller can
+/// tell how it will learn of the exit before it waits).
+#[cfg(unix)]
+pub fn watch_exit(id: &ProcIdentity) -> ExitWatch {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    match crate::posix::ExitEvent::register(id.pid) {
+        Ok(Some(event)) if alive(id) => return ExitWatch::Event(event, *id),
+        Ok(_) => return ExitWatch::Gone,
+        Err(_) => {}
+    }
+    if alive(id) {
+        ExitWatch::Poll(*id)
+    } else {
+        ExitWatch::Gone
     }
 }
 
