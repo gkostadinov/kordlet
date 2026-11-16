@@ -247,6 +247,19 @@ pub const SYNC_EVERY: Duration = Duration::from_secs(30);
 pub const SYNC_GAP: Duration = Duration::from_secs(2);
 /// How many times a verb is computed again when the records moved under it.
 pub const VERB_TRIES: usize = 3;
+/// How long the adoption window stays open after the first exclusive verb reaches the controller: longer than a
+/// client's 20 s bound plus the share's cache, so a file-mode call started before the shim switched has landed (and
+/// been adopted) before the controller hands out anything exclusive. Exclusive verbs answer exit 3 until then.
+pub const ADOPTION_GRACE: Duration = Duration::from_secs(60);
+/// How young a file-mode write in progress is (a `.mutation` lock on a task that is not finished, a claim folder
+/// without its record, a lock folder without `owner.json`) for the window to stay open: older ones are leftovers of
+/// interrupted clients (the live share keeps some from months ago) and are reported, never waited for.
+pub const FLUX_AGE: Duration = Duration::from_secs(120);
+/// The longest the final adoption may take, waiting for a share operation included; past it the verb answers
+/// exit 3 and the window stays open.
+pub const FINAL_BOUND: Duration = Duration::from_secs(10);
+/// How often the adopted locks' leases are renewed while the window is open (they run a day).
+pub const RENEW_EVERY: Duration = Duration::from_secs(3600);
 
 /// What the last sync pass did.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -300,6 +313,9 @@ pub struct AdoptionReport {
     pub locks_left: Vec<(String, String)>,
     /// Tasks whose folder holds a `.mutation` lock (a full pass only).
     pub busy_tasks: Vec<String>,
+    /// File-mode writes in progress younger than the authority's flux age: `(path, age in seconds)`. While there is
+    /// one, the window does not close.
+    pub in_flux: Vec<(String, u64)>,
 }
 
 impl AdoptionReport {
@@ -359,6 +375,22 @@ pub struct HubAuthority {
     last: std::sync::Mutex<SyncReport>,
     /// The share's files as last read, so a pass reads only what changed.
     cache: Arc<std::sync::Mutex<FileCache>>,
+    grace: Duration,
+    flux_age: Duration,
+    /// When the first exclusive verb reached the controller while the window was open (this process's clock).
+    grace_started: std::sync::Mutex<Option<Instant>>,
+    /// When the adopted leases were last renewed.
+    renewed: std::sync::Mutex<Option<Instant>>,
+}
+
+/// Where the adoption window stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowState {
+    pub open: bool,
+    /// How long ago the grace period started, if it has.
+    pub grace_elapsed: Option<Duration>,
+    pub grace: Duration,
+    pub flux_age: Duration,
 }
 
 /// The call as the records answer it: the caller's machine, root and host, and the share's own files as last read.
@@ -392,6 +424,34 @@ impl HubAuthority {
             busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last: std::sync::Mutex::new(SyncReport::default()),
             cache: Arc::new(std::sync::Mutex::new(FileCache::default())),
+            grace: ADOPTION_GRACE,
+            flux_age: FLUX_AGE,
+            grace_started: std::sync::Mutex::new(None),
+            renewed: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The same authority with another grace period (tests and rehearsals).
+    #[must_use]
+    pub fn with_grace(mut self, grace: Duration) -> HubAuthority {
+        self.grace = grace;
+        self
+    }
+
+    /// The same authority with another age under which a file-mode write counts as in progress.
+    #[must_use]
+    pub fn with_flux_age(mut self, age: Duration) -> HubAuthority {
+        self.flux_age = age;
+        self
+    }
+
+    /// Where the adoption window stands.
+    pub fn window(&self) -> WindowState {
+        WindowState {
+            open: adoption_open(&*self.handle.live()),
+            grace_elapsed: self.grace_started.lock().ok().and_then(|g| g.map(|s| s.elapsed())),
+            grace: self.grace,
+            flux_age: self.flux_age,
         }
     }
 
@@ -404,9 +464,18 @@ impl HubAuthority {
     /// authenticated (`worker:<name>` or `owner`).
     pub async fn verb(&self, req: VerbRequest, by: &str) -> VerbAnswer {
         let _one = self.lock.lock().await;
-        // The first exclusive verb: the share's exclusive state is adopted one last time and the window closes, or
+        // An exclusive verb while the window is open: the grace period starts (or goes on) and the verb answers
+        // exit 3; once it is over, the share's exclusive state is adopted one last time and the window closes, or
         // the verb is not served.
         if is_exclusive(&req.argv) && adoption_open(&*self.handle.live()) {
+            let elapsed = match self.grace_started.lock() {
+                Ok(mut g) => g.get_or_insert_with(Instant::now).elapsed(),
+                Err(_) => Duration::ZERO,
+            };
+            if elapsed < self.grace {
+                self.wake.notify_one();
+                return kordlet_hub::cli::unavailable().into();
+            }
             let agents = kordlet_hub::verbs::parse(&req.argv)
                 .ok()
                 .and_then(|v| v.agent().map(str::to_string))
@@ -415,7 +484,7 @@ impl HubAuthority {
             match self.close_adoption(agents).await {
                 Ok(report) => tracing::info!(?report, "the hub adoption window closed"),
                 Err(e) => {
-                    tracing::warn!(error = %e, "the final hub adoption did not complete; the verb is not served");
+                    tracing::warn!(error = %e, "the hub adoption window did not close; the verb is not served");
                     return kordlet_hub::cli::unavailable().into();
                 }
             }
@@ -489,8 +558,18 @@ impl HubAuthority {
     /// Runs `f` on a blocking thread under the pass bound; `None` when it did not answer in time, or when an
     /// earlier operation on the share has still not returned (the share is never worked on twice at once).
     async fn bounded<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        self.bounded_for(PASS_BOUND, f).await
+    }
+
+    /// [`HubAuthority::bounded`] under `bound`, the wait for an earlier share operation included.
+    async fn bounded_for<T: Send + 'static>(
+        &self,
+        bound: Duration,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
         use std::sync::atomic::Ordering;
-        let _share = self.share.lock().await;
+        let deadline = tokio::time::Instant::now() + bound;
+        let _share = tokio::time::timeout_at(deadline, self.share.lock()).await.ok()?;
         if self.busy.swap(true, Ordering::SeqCst) {
             return None;
         }
@@ -506,12 +585,15 @@ impl HubAuthority {
             let _done = done;
             f()
         });
-        tokio::time::timeout(PASS_BOUND, task).await.ok()?.ok()
+        tokio::time::timeout_at(deadline, task).await.ok()?.ok()
     }
 
     /// Adopts the share's exclusive state as it is and hands the mirror what the records then hold. `verb_lock_held`
     /// when the caller already holds the verb lock (the final adoption).
     async fn adopt_step(&self, scope: Scope, verb_lock_held: bool) -> Result<AdoptionReport, String> {
+        let bound = if verb_lock_held { FINAL_BOUND } else { PASS_BOUND };
+        let deadline = Instant::now() + bound;
+        let left = move || deadline.saturating_duration_since(Instant::now());
         for _ in 0..VERB_TRIES {
             let started = Instant::now();
             let (state, rev) = {
@@ -527,7 +609,7 @@ impl HubAuthority {
                 scope.clone(),
             );
             let scanned = self
-                .bounded(move || {
+                .bounded_for(left(), move || {
                     let (_, written) = kordlet_hub::mirror::written(&state_dir, &channel)?;
                     let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let before = cache.reads;
@@ -554,7 +636,14 @@ impl HubAuthority {
             let blocked = locks_left.len() - adoption.locks_left.len();
             let applied = changes.len();
             let journal_started = Instant::now();
-            if !changes.is_empty() {
+            // With nothing to adopt, an adoption is still journaled now and then to renew the adopted leases.
+            let renew = !verb_lock_held
+                && self
+                    .renewed
+                    .lock()
+                    .map(|r| r.is_none_or(|at| at.elapsed() >= RENEW_EVERY))
+                    .unwrap_or(false);
+            if !changes.is_empty() || renew {
                 let apply = Apply {
                     base_rev: rev,
                     verb: ADOPT_VERB.into(),
@@ -571,7 +660,11 @@ impl HubAuthority {
                     self.handle.submit_detailed(sub).await
                 };
                 match result {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        if let Ok(mut r) = self.renewed.lock() {
+                            *r = Some(Instant::now());
+                        }
+                    }
                     Err(SubmitError::Rejected(Rejection::Conflict(t))) if t == STALE_REVISION => continue,
                     Err(SubmitError::Rejected(r)) => return Err(format!("the adoption was refused: {r:?}")),
                     Err(_) => return Err("the adoption could not be recorded".into()),
@@ -587,7 +680,7 @@ impl HubAuthority {
                 0
             } else {
                 match self
-                    .bounded(move || kordlet_hub::mirror::adopt(&state_dir, &channel, &owned))
+                    .bounded_for(left(), move || kordlet_hub::mirror::adopt(&state_dir, &channel, &owned))
                     .await
                 {
                     None => return Err("the share did not answer".into()),
@@ -624,6 +717,11 @@ impl HubAuthority {
                 conflict_paths,
                 locks_left,
                 busy_tasks: adoption.busy_tasks,
+                in_flux: adoption
+                    .in_flux
+                    .into_iter()
+                    .filter(|(_, age)| Duration::from_secs(*age) < self.flux_age)
+                    .collect(),
             });
         }
         Err("the hub kept changing during the adoption".into())
@@ -633,6 +731,14 @@ impl HubAuthority {
     /// state is read again, and the caller's registration.
     async fn close_adoption(&self, agents: Vec<String>) -> Result<AdoptionReport, String> {
         let report = self.adopt_step(Scope::Exclusive { agents }, true).await?;
+        if !report.in_flux.is_empty() {
+            let paths: Vec<&str> = report.in_flux.iter().map(|(p, _)| p.as_str()).collect();
+            return Err(format!(
+                "a file-mode write is still in progress ({} of them, e.g. {})",
+                paths.len(),
+                paths[0]
+            ));
+        }
         let sub = Submission::new(
             Command::Hub(Cmd::CloseAdoption(Box::new(report.counts()))),
             Actor::new("system"),
@@ -782,9 +888,9 @@ impl HubAuthority {
         let fail = |report: &mut SyncReport, why: &str| {
             report.error = Some(why.to_string());
         };
-        let (state, rev) = {
+        let (state, rev, adopting) = {
             let live = self.handle.live();
-            (hub_state(&*live), revision(&*live))
+            (hub_state(&*live), revision(&*live), adoption_open(&*live))
         };
         let (root, channel, state_dir, cache) = (
             self.root.clone(),
@@ -796,7 +902,7 @@ impl HubAuthority {
         let mirrored = self
             .bounded(move || {
                 let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                kordlet_hub::mirror::mirror_cached(&root, &channel, &state, rev, &state_dir, &mut cache)
+                kordlet_hub::mirror::mirror_with(&root, &channel, &state, rev, &state_dir, &mut cache, adopting)
             })
             .await;
         report.mirror_ms = ms(started);

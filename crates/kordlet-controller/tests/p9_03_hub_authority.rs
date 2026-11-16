@@ -42,12 +42,10 @@ async fn the_controller_serves_the_verbs_mirrors_the_share_and_imports_legacy_wr
     let clock = ManualClock::at(T0);
     let journal = open_journal(&dir.path().join("journal"), clock.clone());
     let handle = start(journal, clock, json!({}));
-    let authority = Arc::new(HubAuthority::new(
-        handle.clone(),
-        root.clone(),
-        CHANNEL.into(),
-        dir.path().join("state"),
-    ));
+    let authority = Arc::new(
+        HubAuthority::new(handle.clone(), root.clone(), CHANNEL.into(), dir.path().join("state"))
+            .with_grace(std::time::Duration::ZERO),
+    );
     let root_text = root.to_string_lossy().into_owned();
     let call = |machine: &str, args: &[&str]| VerbRequest {
         machine: machine.into(),
@@ -368,12 +366,10 @@ impl Cutover {
         let clock = ManualClock::at(T0);
         let journal = open_journal(&dir.join("journal"), clock.clone());
         let handle = start(journal, clock, json!({}));
-        let authority = Arc::new(HubAuthority::new(
-            handle.clone(),
-            root.to_path_buf(),
-            CHANNEL.into(),
-            dir.join("state"),
-        ));
+        let authority = Arc::new(
+            HubAuthority::new(handle.clone(), root.to_path_buf(), CHANNEL.into(), dir.join("state"))
+                .with_grace(std::time::Duration::ZERO),
+        );
         (handle, authority)
     }
 
@@ -702,7 +698,23 @@ fn synthetic_tree(root: &Path, scratch: &Path) -> (String, std::path::PathBuf) {
         )
         .unwrap();
     }
+    // The leftovers are a month old, as on the live share (a copy must keep its times: `cp -a`, `rsync -a`).
+    let month_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600);
+    for t in s.tasks.iter().skip(300).take(14) {
+        backdate(&root.join("tasks").join(&t.id).join(".mutation"), month_ago);
+    }
+    for i in 0..5 {
+        backdate(
+            &root.join("resources").join(resource_dir(&format!("demo:empty-{i}"))),
+            month_ago,
+        );
+    }
     (channel, root.to_path_buf())
+}
+
+/// Sets a folder's modification time.
+fn backdate(path: &Path, to: std::time::SystemTime) {
+    std::fs::File::open(path).unwrap().set_modified(to).unwrap();
 }
 
 fn secs(ms: u64) -> String {
@@ -760,7 +772,8 @@ async fn hub_rehearsal() {
         clock,
         json!({}),
     );
-    let authority = HubAuthority::new(handle.clone(), root.clone(), channel, dir.path().join("state"));
+    let authority = HubAuthority::new(handle.clone(), root.clone(), channel, dir.path().join("state"))
+        .with_grace(std::time::Duration::ZERO);
     let started = std::time::Instant::now();
     let pass = authority.sync_once().await;
     let total = started.elapsed().as_secs_f64();
@@ -860,6 +873,24 @@ async fn hub_rehearsal() {
         );
     }
     println!("  error: {}", steady.error.as_deref().unwrap_or("none"));
+    let in_flux = steady.adoption.as_ref().map(|a| a.in_flux.clone()).unwrap_or_default();
+    println!(
+        "  writes in progress (younger than {}s; they keep the window open): {}",
+        kordlet_controller::hub_svc::FLUX_AGE.as_secs(),
+        in_flux.len()
+    );
+    for (path, age) in &in_flux {
+        println!("    in flux: {path} ({age}s old)");
+    }
+    let window = authority.window();
+    println!(
+        "window: open {}; grace in production {}s after the first exclusive verb (skipped here), started: {}",
+        window.open,
+        kordlet_controller::hub_svc::ADOPTION_GRACE.as_secs(),
+        window
+            .grace_elapsed
+            .map_or_else(|| "no".to_string(), |e| format!("{:.1}s ago", e.as_secs_f64()))
+    );
 
     // The final adoption: what the first exclusive verb waits for (the probe's claim itself is refused).
     let started = std::time::Instant::now();
@@ -875,10 +906,148 @@ async fn hub_rehearsal() {
         )
         .await;
     println!(
-        "final adoption before the first exclusive verb: {:.2}s (window closed: {}, verb exit {})",
+        "final adoption before the first exclusive verb: {:.2}s (window closed: {}, verb exit {}{})",
         started.elapsed().as_secs_f64(),
         !kordlet_domain::command::hub::adoption_open(&*handle.live()),
-        probe.code
+        probe.code,
+        if probe.code == 3 {
+            "; stays open while a write is in progress"
+        } else {
+            ""
+        }
     );
     handle.shutdown().await;
+}
+
+impl Cutover {
+    /// The same controller under an authority with another grace period and flux age.
+    fn reconfigure(&mut self, grace: std::time::Duration, flux: std::time::Duration) {
+        self.authority = Arc::new(
+            HubAuthority::new(
+                self.handle.clone(),
+                self.root.clone(),
+                CHANNEL.into(),
+                self.dir.path().join("state"),
+            )
+            .with_grace(grace)
+            .with_flux_age(flux),
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hub_window_closes_only_after_its_grace_period_and_exclusive_verbs_wait_until_then() {
+    let mut c = Cutover::start();
+    c.reconfigure(
+        std::time::Duration::from_millis(400),
+        kordlet_controller::hub_svc::FLUX_AGE,
+    );
+    assert_eq!(c.authority.sync_once().await.error, None);
+    let early = c.verb(&["claim", "--agent", "a1", "--task", T_QUEUED]).await;
+    assert_eq!(early.code, 3, "{early:?}");
+    assert!(adoption_open(&*c.handle.live()));
+    assert!(c.authority.window().grace_elapsed.is_some());
+    // A file-mode call that lands during the grace period is adopted, not overruled.
+    let legacy = file_backend(&c.root, &["claim", "--agent", "b2", "--task", T_QUEUED]);
+    assert_eq!(legacy.code, 0, "{legacy:?}");
+    assert_eq!(c.authority.sync_once().await.error, None);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let late = c.verb(&["claim", "--agent", "a1", "--task", T_QUEUED]).await;
+    assert_eq!(late.code, 2, "the task is b2's now: {late:?}");
+    assert!(late.stderr.contains("Task is not queued"), "{late:?}");
+    assert!(!adoption_open(&*c.handle.live()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hub_window_stays_open_while_a_file_mode_write_is_young_and_old_leftovers_do_not_hold_it() {
+    let mut c = Cutover::start();
+    assert_eq!(c.authority.sync_once().await.error, None);
+    // A client is in the middle of a change on an active task.
+    let lock = c.root.join("tasks").join(T_ACTIVE).join(".mutation");
+    std::fs::create_dir(&lock).unwrap();
+    let rev = revision(&*c.handle.live());
+    let held = c
+        .verb(&["resource-acquire", "--agent", "a1", "--resource", "demo:free"])
+        .await;
+    assert_eq!(held.code, 3, "{held:?}");
+    assert!(adoption_open(&*c.handle.live()));
+    assert!(
+        !hub_state(&*c.handle.live())
+            .locks
+            .iter()
+            .any(|l| l.resource == "demo:free"),
+        "nothing granted"
+    );
+    assert!(
+        revision(&*c.handle.live()) <= rev + 1,
+        "at most the adoption was journaled"
+    );
+    // A half-written lock folder holds it too.
+    std::fs::remove_dir(&lock).unwrap();
+    let half = c.root.join("resources").join(resource_dir("demo:half"));
+    std::fs::create_dir(&half).unwrap();
+    let held = c
+        .verb(&["resource-acquire", "--agent", "a1", "--resource", "demo:free"])
+        .await;
+    assert_eq!(held.code, 3, "{held:?}");
+    // Treated as old (a leftover of an interrupted client), it is reported and does not hold the window.
+    c.reconfigure(std::time::Duration::ZERO, std::time::Duration::ZERO);
+    std::fs::create_dir(&lock).unwrap();
+    let served = c
+        .verb(&["resource-acquire", "--agent", "a1", "--resource", "demo:free"])
+        .await;
+    assert_eq!(served.code, 0, "{served:?}");
+    assert!(!adoption_open(&*c.handle.live()));
+    assert!(lock.is_dir() && half.is_dir(), "never removed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_release_in_file_mode_during_the_window_is_never_undone_by_the_mirror() {
+    let c = Cutover::start();
+    assert_eq!(c.authority.sync_once().await.error, None);
+    let lock_dir = c.root.join("resources").join(resource_dir("demo:main"));
+    let released = file_backend(
+        &c.root,
+        &["resource-release", "--agent", "b2", "--resource", "demo:main"],
+    );
+    assert_eq!(released.code, 0, "{released:?}");
+    let pass = c.authority.sync_once().await;
+    assert_eq!(pass.error, None, "{pass:?}");
+    assert!(!lock_dir.exists(), "the mirror did not bring the lock back");
+    assert!(
+        !hub_state(&*c.handle.live())
+            .locks
+            .iter()
+            .any(|l| l.resource == "demo:main")
+    );
+    let again = c.authority.sync_once().await;
+    assert_eq!(again.error, None);
+    assert!(!lock_dir.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_owner_reopens_the_hub_adoption_window() {
+    let c = Cutover::start();
+    assert_eq!(c.authority.sync_once().await.error, None);
+    let served = c
+        .verb(&["resource-acquire", "--agent", "a1", "--resource", "demo:free"])
+        .await;
+    assert_eq!(served.code, 0, "{served:?}");
+    assert!(!adoption_open(&*c.handle.live()));
+    let reopen = |by: &str| {
+        Submission::new(
+            Command::Hub(kordlet_domain::command::hub::Cmd::ReopenAdoption {
+                reason: "rollback to H3".into(),
+            }),
+            Actor::new(by),
+        )
+    };
+    assert!(c.handle.submit(reopen("system")).await.is_err(), "only the owner");
+    assert!(!adoption_open(&*c.handle.live()));
+    c.handle.submit(reopen("owner")).await.unwrap();
+    assert!(adoption_open(&*c.handle.live()));
+    // Adopting again takes the share as it is.
+    let pass = c.authority.sync_once().await;
+    assert_eq!(pass.error, None, "{pass:?}");
+    assert!(pass.adoption.is_some());
 }

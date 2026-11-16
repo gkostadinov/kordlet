@@ -60,6 +60,40 @@ pub fn resume_run(matches: &ArgMatches) -> ExitCode {
     config::finish("resume", control(matches, "resume"))
 }
 
+/// The `hub-reopen-adoption` command: the owner's rollback of the hub from H4 to H3 (docs/v2/hub-compat.md).
+pub fn hub_reopen_command() -> Command {
+    config::target_args(Command::new("hub-reopen-adoption"))
+        .about("Reopen the hub's adoption window (rolling back to H3): the share is adopted as it is again")
+        .arg(
+            clap::Arg::new("reason")
+                .long("reason")
+                .value_name("TEXT")
+                .help("Why the hub goes back to the share")
+                .required(true),
+        )
+}
+
+fn hub_reopen(matches: &ArgMatches) -> Result<(), Failure> {
+    let reason = matches
+        .get_one::<String>("reason")
+        .map(|r| r.trim().to_string())
+        .unwrap_or_default();
+    if reason.is_empty() {
+        return Err(Failure(
+            "--reason must say why the hub goes back to the share".to_string(),
+        ));
+    }
+    let target = config::target(matches)?;
+    let answer = call(&target.run_dir, &json!({"op": "hub-reopen-adoption", "reason": reason}))?;
+    println!("{}", serde_json::to_string_pretty(&answer)?);
+    Ok(())
+}
+
+/// Runs the `hub-reopen-adoption` command.
+pub fn hub_reopen_run(matches: &ArgMatches) -> ExitCode {
+    config::finish("hub-reopen-adoption", hub_reopen(matches))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

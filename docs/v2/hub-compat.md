@@ -40,6 +40,38 @@ The shim keeps a per-machine enable list, so machines move one at a time, and re
 machine back. From H4, exclusive verbs fail closed with exit 3 when the controller is unreachable, which sessions
 already handle by continuing independent work; append-only verbs fall back to the share and are imported later.
 
+## The H4 cutover
+
+Turning authority on (`authority = true` in the controller's hub configuration) opens the **adoption window**. While
+it is open the share is still the truth: every sync pass adopts the share's exclusive state exactly as it is
+(tasks with their state and claim, every resource lock with its holder, stale ones too), follows releases and new
+holders made on the share, renews the adopted locks' leases, and the mirror writes no exclusive state (it creates,
+writes and removes no claim or lock folder and writes into no task folder that exists on the share). Every
+`resources/` entry that is not adopted is named with the reason. Turn authority on while the shim still serves every
+verb from the files, so the first, expensive adoption never sits in a verb's path.
+
+The first exclusive verb (claim, task-update, complete, release, resource-acquire, resource-release) that reaches the
+controller starts a **grace period** of 60 seconds, longer than a client's 20-second bound and the share's cache, so a
+file-mode call started before the shim switched lands first and is adopted. Exclusive verbs answer exit 3 during the
+grace period. After it, the next exclusive verb runs one final adoption (bounded to 10 seconds; only the locks, the
+state and claim of open tasks, new tasks and the caller's registration are read again) and closes the window for good
+(`hub.adoption_closed`), unless a file-mode write is still in progress: a `.mutation` lock on a task that is not
+finished, a claim folder without its record, or a lock folder without `owner.json`, younger than two minutes. Then
+the verb answers exit 3 and the window stays open. Older ones are leftovers of interrupted clients: they are
+reported, never waited for, and never removed.
+
+After the window closed, a claim or lock folder the mirror wrote that disappears from the share is taken in as a
+release made there; the mirror never creates it again.
+
+### Rolling back from H4 to H3
+
+1. Switch every machine's shim back to file mode, so no verb reaches the controller.
+2. Let one sync pass run (or wait 30 seconds) so the mirror writes the last records.
+3. Check that a further pass reports nothing written and no conflicts: the share then holds what the journal holds.
+4. Reopen the adoption window: `kordlet admin hub-reopen-adoption --reason "<why>"` (the owner only; it journals
+   `hub.adoption_reopened`). If H4 is turned on again later, the share's state is adopted as it is then.
+5. Turn authority off (`authority = false`) and restart the controller.
+
 ## Rules that do not change
 
 Hub tasks stay read-only cards managed by their original session, and tasks Kordlet created are never taken in

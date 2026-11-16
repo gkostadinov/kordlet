@@ -72,6 +72,7 @@ fn admin_commands() -> Vec<(Command, Runner)> {
         (admin::replay::command(), admin::replay::run),
         (admin::pause::command(), admin::pause::run),
         (admin::pause::resume_command(), admin::pause::resume_run),
+        (admin::pause::hub_reopen_command(), admin::pause::hub_reopen_run),
         (admin::preflight::command(), admin::preflight::cli),
         (admin::redact::command(), admin::redact::run),
         (admin::sign::command(), admin::sign::run),

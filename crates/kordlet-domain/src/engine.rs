@@ -555,6 +555,10 @@ fn refuse_wrong_actor(command: &Command, actor: &str) -> Result<(), Rejection> {
             command::system::OWNER_ACTOR,
             "Only the owner records their login user on a worker's host",
         ),
+        Command::Hub(command::hub::Cmd::ReopenAdoption { .. }) => (
+            command::system::OWNER_ACTOR,
+            "Only the owner reopens the hub's adoption window",
+        ),
         _ => return Ok(()),
     };
     if actor == only {

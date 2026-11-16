@@ -12,6 +12,7 @@
 //! | `{"op": "status"}` | `{"ok": true, "paused", "last_seq", "read_only", "clock_failed", "degraded": [...]}` |
 //! | `{"op": "pause"}`, `{"op": "resume"}` | `{"ok": true, "reply": <v1 body>}` (v1's `POST /api/v1/control`) |
 //! | `{"op": "redact-event", "seq", "reason", "by"?}` | `{"ok": true, "seq": <the system.event_redacted seq>}` |
+//! | `{"op": "hub-reopen-adoption", "reason"}` | `{"ok": true, "adoption_open": true}` (the owner's rollback to H3) |
 //! | `{"op": "publish-release", "channel": "staging", "signed", "artifacts"}` | `{"ok": true, "manifest_sha256"}` |
 //! | `{"op": "sign-release", "request"}` | `{"ok": true, "signed"}` (`crate::release::sign_fleet`) |
 //!
@@ -572,6 +573,26 @@ pub fn handle_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value)
                 rt.block_on(async { tokio::time::timeout(COMMAND_TIMEOUT, handle.submit_detailed(sub)).await });
             match submitted {
                 Ok(Ok(reply)) => json!({"ok": true, "reply": reply_body(reply)}),
+                Ok(Err(e)) => error(e),
+                Err(_) => error("the writer did not answer in time"),
+            }
+        }
+        "hub-reopen-adoption" => {
+            let reason = req
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if reason.is_empty() {
+                return error("hub-reopen-adoption needs a reason");
+            }
+            let cmd = kordlet_domain::command::hub::Cmd::ReopenAdoption { reason };
+            let sub = Submission::new(Command::Hub(cmd), Actor::new("owner"));
+            let submitted =
+                rt.block_on(async { tokio::time::timeout(COMMAND_TIMEOUT, handle.submit_detailed(sub)).await });
+            match submitted {
+                Ok(Ok(_)) => json!({"ok": true, "adoption_open": true}),
                 Ok(Err(e)) => error(e),
                 Err(_) => error("the writer did not answer in time"),
             }

@@ -100,6 +100,9 @@ pub enum Cmd {
     },
     /// Ends the cutover's adoption window (nothing new when it is already closed).
     CloseAdoption(Box<AdoptionCounts>),
+    /// Opens the adoption window again: the owner's rollback to H3, so the share's state is adopted as it is when
+    /// the controller holds the hub again. Only the owner submits it.
+    ReopenAdoption { reason: String },
 }
 
 /// Replies of the `hub` family.
@@ -359,6 +362,32 @@ fn apply_records(ctx: &mut Ctx<'_>, a: Apply) -> Result<Decision, Rejection> {
             events.extend(more);
         }
     }
+    // An adoption renews every lock's lease: while the window is open the share is the truth, and a lock adopted
+    // from it lives until it is released there, however long its holder stays silent.
+    if a.verb == ADOPT_VERB {
+        let held: Vec<(String, String, HubLease)> = ctx
+            .view
+            .query(RECORDS_INDEX, &[IndexArg::from("lock")])
+            .into_iter()
+            .filter_map(|d| {
+                let resource = d.doc.pointer("/change/resource")?.as_str()?.to_string();
+                let agent = d.doc.pointer("/change/agent")?.as_str()?.to_string();
+                Some((
+                    resource,
+                    agent,
+                    serde_json::from_value(d.doc.get("lease")?.clone()).ok()?,
+                ))
+            })
+            .collect();
+        for (resource, agent, lease) in held {
+            // A lock this batch took or released already has its lease as it should be.
+            if batch.contains_key(&format!("lock/{}", kordlet_types::api::hub::lock_key(&resource))) {
+                continue;
+            }
+            let more = lease_step(ctx, &resources(&events, &resource), &agent, &lease, true);
+            events.extend(more);
+        }
+    }
     events.push(event_by(
         AUTHORITY,
         HubEvent::Applied {
@@ -400,6 +429,22 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                 return Ok(reply(Vec::new()));
             }
             Ok(reply(vec![event_on(AUTHORITY, HubEvent::AdoptionClosed(counts))]))
+        }
+        Cmd::ReopenAdoption { reason } => {
+            let reason = reason.trim().to_string();
+            if reason.is_empty() || reason.chars().count() > REASON_MAX {
+                return Err(Rejection::BadRequest(
+                    "reopening the adoption window takes a reason of at most 500 characters".into(),
+                ));
+            }
+            if adoption_open(ctx.view) {
+                return Ok(reply(Vec::new()));
+            }
+            Ok(reply(vec![event_by(
+                AUTHORITY,
+                HubEvent::AdoptionReopened { reason },
+                crate::command::system::OWNER_ACTOR,
+            )]))
         }
         Cmd::Indexed(summary) => {
             let mut events = Vec::new();
@@ -483,6 +528,10 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &HubEvent) {
         HubEvent::Channel { agents_md, machines } => {
             map.insert("agents_md".into(), json!(agents_md));
             map.insert("machines".into(), machines.clone().unwrap_or(Value::Null));
+        }
+        HubEvent::AdoptionReopened { reason } => {
+            map.insert("adoption_closed".into(), json!(false));
+            map.insert("reopened_because".into(), json!(reason));
         }
         HubEvent::AdoptionClosed(counts) => {
             map.insert("adoption_closed".into(), json!(true));
@@ -793,6 +842,23 @@ mod tests {
         let mut older = MemView::new();
         apply(&mut older, 0, "resource-acquire", "a1", vec![lock("a1", "demo:x")], 14).unwrap();
         assert!(!adoption_open(&older));
+    }
+
+    #[test]
+    fn every_adoption_renews_the_adopted_leases_so_a_silent_holder_keeps_its_lock() {
+        let mut view = MemView::new();
+        apply(&mut view, 0, ADOPT_VERB, "share", vec![lock("a1", "demo:main")], 10).unwrap();
+        let lease = lock_lease(&view, "demo:main").unwrap();
+        let first = lease_state(&view, &lease).1;
+        // Hours later, an adoption with nothing new to take renews it.
+        let later = 3_600_000_000;
+        apply(&mut view, 1, ADOPT_VERB, "share", vec![], later).unwrap();
+        let (state, until) = lease_state(&view, &lease);
+        assert_eq!(state, "active");
+        assert!(until > first, "{until} > {first}");
+        // An ordinary verb renews nothing.
+        apply(&mut view, 2, "send", "a2", vec![], later * 2).unwrap();
+        assert_eq!(lease_state(&view, &lease).1, until);
     }
 
     #[test]

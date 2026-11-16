@@ -670,7 +670,8 @@ pub fn lease_holds(call: &CallContext, resource: &str, command: &str, holder: &s
 
 /// The changes that take legacy writes found on the share (`reverse_sync::scan`) into `state`: new registrations,
 /// messages, acks and tasks as they are; a newer heartbeat (and its status) onto the registration; a task's new
-/// events and its owner's newer claim heartbeat onto the task. Conflicts and unreadable files change nothing.
+/// events and its owner's newer claim heartbeat onto the task; a release made on the share (the mirror's claim or lock
+/// folder gone) as released. Conflicts and unreadable files change nothing.
 pub fn imported_changes(state: &HubState, imports: &crate::reverse_sync::Imports) -> Vec<HubRecordChange> {
     let mut state = state.clone();
     let mut out = Vec::new();
@@ -704,6 +705,29 @@ pub fn imported_changes(state: &HubState, imports: &crate::reverse_sync::Imports
             t.events.push(event.clone());
             t.events.sort_by(|a, b| a.id.cmp(&b.id));
             put(&mut state, HubRecordChange::Task(t));
+        }
+    }
+    // Releases made on the share (the mirror's claim or lock folder is gone): taken in as released.
+    for t in &imports.released_tasks {
+        if let Some(held) = state.tasks.iter().find(|k| k.id == t.id) {
+            let mut t = t.clone();
+            for e in &held.events {
+                if !t.events.iter().any(|x| x.id == e.id) {
+                    t.events.push(e.clone());
+                }
+            }
+            t.events.sort_by(|a, b| a.id.cmp(&b.id));
+            put(&mut state, HubRecordChange::Task(t));
+        }
+    }
+    for resource in &imports.released_locks {
+        if state.locks.iter().any(|l| &l.resource == resource) {
+            put(
+                &mut state,
+                HubRecordChange::Unlock {
+                    resource: resource.clone(),
+                },
+            );
         }
     }
     for (task, heartbeat_at) in &imports.claim_heartbeats {

@@ -750,6 +750,8 @@ fn a_task_with_a_leftover_mutation_lock_is_skipped_and_reported_busy_and_the_pas
     std::fs::remove_dir(t1_dir.join(".mutation")).unwrap();
     let pass = mirror::mirror_cached(&root, CHANNEL, &records, 4, &st, &mut cache).unwrap();
     assert!(pass.busy.is_empty() && pass.written == 1, "{pass:?}");
+    // A file written in the last seconds is read again; once it is older it comes from the cache.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
     mirror::mirror_cached(&root, CHANNEL, &records, 5, &st, &mut cache).unwrap();
     let reads = cache.reads;
     let pass = mirror::mirror_cached(&root, CHANNEL, &records, 6, &st, &mut cache).unwrap();
@@ -772,6 +774,8 @@ fn every_lock_folder_is_adopted_or_named_and_the_final_adoption_reads_only_exclu
     )
     .unwrap();
     let none = HubState::default();
+    // Files written in the last seconds are read again on every pass; these are older.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
     let mut cache = mirror::FileCache::default();
     let full = reverse_sync::adopt_cached(
         &root,
@@ -839,4 +843,120 @@ fn every_lock_folder_is_adopted_or_named_and_the_final_adoption_reads_only_exclu
         "other registrations wait for the ordinary import"
     );
     assert_eq!(last.locks_left.len(), 3, "still named: {:?}", last.locks_left);
+}
+
+/// A legacy tree adopted, with the mirror owning what it adopted: `(root, state dir, records)`.
+fn adopted_tree(dir: &Path) -> (PathBuf, PathBuf, HubState) {
+    let root = legacy_tree(dir);
+    let st = dir.join("state");
+    let none = HubState::default();
+    let adoption = reverse_sync::adopt(&root, CHANNEL, &none, &written(&st)).unwrap();
+    let mut records = HubState::default();
+    apply_all(&mut records, &adoption.all_changes(&none));
+    mirror::adopt(&st, CHANNEL, &adoption.owned(&records)).unwrap();
+    (root, st, records)
+}
+
+#[test]
+fn while_the_window_is_open_the_mirror_writes_no_exclusive_state_and_never_brings_back_a_release() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, st, mut records) = adopted_tree(tmp.path());
+    let lock_dir = root.join("resources").join(resource_dir("example:checkout"));
+    let t1_dir = root.join("tasks").join(t1());
+    // File-mode clients release the lock and the claim (state.json says queued) before the next scan.
+    std::fs::remove_dir_all(&lock_dir).unwrap();
+    std::fs::remove_dir_all(t1_dir.join("claim")).unwrap();
+    let released_state = "{\n  \"status\": \"queued\",\n  \"owner\": null,\n  \"updated_at\": \"2026-02-01T00:00:00+00:00\",\n  \"note\": \"released\"\n}\n";
+    std::fs::write(t1_dir.join("state.json"), released_state).unwrap();
+    // A task the controller created during the window is new to the share: it is written.
+    let fresh = format!("task-20260105T000000000000Z-{}", "5".repeat(32));
+    records.tasks.push(task(&fresh, "queued", None, None));
+    records.sort();
+    let mut cache = mirror::FileCache::default();
+    let pass = mirror::mirror_with(&root, CHANNEL, &records, 2, &st, &mut cache, true).unwrap();
+    assert!(!lock_dir.exists(), "a released lock is never brought back: {pass:?}");
+    assert!(!t1_dir.join("claim").exists(), "nor a released claim");
+    assert_eq!(
+        std::fs::read_to_string(t1_dir.join("state.json")).unwrap(),
+        released_state
+    );
+    assert!(root.join("tasks").join(&fresh).join("task.json").is_file());
+    // The next adoption takes both releases in.
+    let next = reverse_sync::adopt(&root, CHANNEL, &records, &written(&st)).unwrap();
+    let changes = next.all_changes(&records);
+    apply_all(&mut records, &changes);
+    assert!(!records.locks.iter().any(|l| l.resource == "example:checkout"));
+    let t1_record = records.tasks.iter().find(|t| t.id == t1()).unwrap();
+    assert_eq!((t1_record.status.as_str(), t1_record.claim.is_none()), ("queued", true));
+}
+
+#[test]
+fn after_the_window_a_folder_the_mirror_owned_that_is_gone_is_taken_in_as_released() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, st, mut records) = adopted_tree(tmp.path());
+    let lock_dir = root.join("resources").join(resource_dir("example:old"));
+    let t1_dir = root.join("tasks").join(t1());
+    std::fs::remove_dir_all(&lock_dir).unwrap();
+    std::fs::remove_dir_all(t1_dir.join("claim")).unwrap();
+    // The mirror reports the folders as conflicts and does not create them again.
+    let pass = mirror::mirror(&root, CHANNEL, &records, 2, &st).unwrap();
+    assert!(!lock_dir.exists() && !t1_dir.join("claim").exists(), "{pass:?}");
+    assert!(
+        pass.conflicts
+            .contains(&format!("resources/{}", resource_dir("example:old"))),
+        "{pass:?}"
+    );
+    // Reverse sync takes the releases in; then the mirror has nothing left to say about them.
+    let imports = reverse_sync::scan(&root, CHANNEL, &records, &written(&st)).unwrap();
+    assert_eq!(imports.released_locks, ["example:old"]);
+    assert_eq!(imports.released_tasks.len(), 1);
+    let changes = kordlet_hub::controller_backend::imported_changes(&records, &imports);
+    apply_all(&mut records, &changes);
+    assert!(!records.locks.iter().any(|l| l.resource == "example:old"));
+    assert!(records.tasks.iter().find(|t| t.id == t1()).unwrap().claim.is_none());
+    let pass = mirror::mirror(&root, CHANNEL, &records, 3, &st).unwrap();
+    assert!(pass.conflicts.is_empty(), "{pass:?}");
+    // A folder recorded but never created (a crash between the two) is still created.
+    let mut late = records.clone();
+    late.locks.push(HubResourceLock {
+        resource: "example:new".into(),
+        agent: "a1".into(),
+        machine: "m1".into(),
+        at: "2026-02-02T00:00:00+00:00".into(),
+        task: None,
+    });
+    mirror::mirror(&root, CHANNEL, &late, 4, &st).unwrap();
+    assert!(
+        root.join("resources")
+            .join(resource_dir("example:new"))
+            .join("owner.json")
+            .is_file()
+    );
+}
+
+#[test]
+fn writes_in_progress_are_reported_with_their_age_and_finished_tasks_are_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = legacy_tree(tmp.path());
+    let st = tmp.path().join("state");
+    std::fs::create_dir(root.join("tasks").join(t1()).join(".mutation")).unwrap();
+    std::fs::create_dir(root.join("tasks").join(t2()).join(".mutation")).unwrap();
+    std::fs::create_dir(root.join("tasks").join(t3()).join("claim")).unwrap();
+    std::fs::create_dir(root.join("resources").join(resource_dir("example:half"))).unwrap();
+    let adoption = reverse_sync::adopt(&root, CHANNEL, &HubState::default(), &written(&st)).unwrap();
+    let mut flux: Vec<&str> = adoption.in_flux.iter().map(|(p, _)| p.as_str()).collect();
+    flux.sort_unstable();
+    let mut want = [
+        format!("tasks/{}/.mutation", t1()),
+        format!("tasks/{}/claim", t3()),
+        format!("tasks/{}/claim", t4()),
+        format!("resources/{}", resource_dir("example:half")),
+    ];
+    want.sort();
+    assert_eq!(
+        flux,
+        want.iter().map(String::as_str).collect::<Vec<_>>(),
+        "the done task's lock is not one"
+    );
+    assert!(adoption.in_flux.iter().all(|(_, age)| *age < 60));
 }

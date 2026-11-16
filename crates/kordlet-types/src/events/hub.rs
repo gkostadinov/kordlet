@@ -9,7 +9,8 @@
 //! `hub:authority` counts the authority's revision, one per verb or import; `hub.channel` on `hub:channel` keeps
 //! the share's `AGENTS.md` and `machines.json` so the verbs answer while the share is down; `hub.adoption_closed`
 //! on `hub:authority` ends the cutover's adoption window (what the records held when it closed); after it the share's
-//! exclusive state is never adopted again. None is v1-visible.
+//! exclusive state is never adopted again, until the owner's `hub.adoption_reopened` (a rollback to H3) opens it
+//! again. None is v1-visible.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -96,6 +97,9 @@ pub enum HubEvent {
         machines: Option<Value>,
     },
     AdoptionClosed(Box<AdoptionCounts>),
+    AdoptionReopened {
+        reason: String,
+    },
 }
 
 const KINDS: &[(&str, u32)] = &[
@@ -106,6 +110,7 @@ const KINDS: &[(&str, u32)] = &[
     ("hub.applied", HUB_VER),
     ("hub.channel", HUB_VER),
     ("hub.adoption_closed", HUB_VER),
+    ("hub.adoption_reopened", HUB_VER),
 ];
 
 impl EventFamily for HubEvent {
@@ -120,6 +125,7 @@ impl EventFamily for HubEvent {
             HubEvent::Applied { .. } => 4,
             HubEvent::Channel { .. } => 5,
             HubEvent::AdoptionClosed(_) => 6,
+            HubEvent::AdoptionReopened { .. } => 7,
         };
         KINDS[i].0
     }
@@ -142,6 +148,7 @@ impl EventFamily for HubEvent {
             HubEvent::Applied { rev, verb, machine } => json!({"rev": rev, "verb": verb, "machine": machine}),
             HubEvent::Channel { agents_md, machines } => json!({"agents_md": agents_md, "machines": machines}),
             HubEvent::AdoptionClosed(c) => serde_json::to_value(c).unwrap_or(Value::Null),
+            HubEvent::AdoptionReopened { reason } => json!({"reason": reason}),
         }
     }
 
@@ -195,6 +202,13 @@ impl EventFamily for HubEvent {
             "hub.adoption_closed" => HubEvent::AdoptionClosed(Box::new(
                 AdoptionCounts::deserialize(payload).map_err(|e| bad(e.to_string()))?,
             )),
+            "hub.adoption_reopened" => HubEvent::AdoptionReopened {
+                reason: payload
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| bad("missing reason".into()))?
+                    .to_string(),
+            },
             _ => return Err(DecodeError::UnknownKind(kind.to_string())),
         })
     }
@@ -258,6 +272,9 @@ mod tests {
                 conflicts: 1,
                 unreadable: 4,
             })),
+            HubEvent::AdoptionReopened {
+                reason: "rollback to H3".into(),
+            },
         ] {
             assert_eq!(HubEvent::decode(e.kind(), e.ver(), &e.payload()).unwrap(), e);
             assert!(!e.v1_visible());

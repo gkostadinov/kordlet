@@ -10,7 +10,8 @@
 //! * new registrations, and newer heartbeats of known ones;
 //! * new messages and acknowledgements;
 //! * new tasks that are queued or finished, without any claim (a finished hub-v1 task keeps its claim folder);
-//! * new events of known tasks, and newer heartbeats of a claim the controller holds.
+//! * new events of known tasks, and newer heartbeats of a claim the controller holds;
+//! * releases made on the share: a claim or lock folder the mirror's (created or adopted) that is gone.
 //!
 //! Each is offered until the controller holds it. Exclusive state made behind the controller's back is never
 //! imported, because it could give one task two owners: a new task that is active or blocked, a claim or a state
@@ -57,6 +58,11 @@ pub struct Imports {
     pub conflicts: Vec<String>,
     /// Records that could not be read (relative paths), left as they are.
     pub unreadable: Vec<String>,
+    /// Locks the controller holds whose folder, the mirror's, is gone from the share: released there.
+    pub released_locks: Vec<String>,
+    /// Tasks whose claim folder, the mirror's, is gone from the share: released there, taken in with the share's
+    /// state (or the record's, without its claim, when the state cannot be read).
+    pub released_tasks: Vec<HubTaskRecord>,
 }
 
 impl Imports {
@@ -68,6 +74,8 @@ impl Imports {
             && self.acks.is_empty()
             && self.tasks.is_empty()
             && self.task_events.is_empty()
+            && self.released_locks.is_empty()
+            && self.released_tasks.is_empty()
             && self.claim_heartbeats.is_empty()
     }
 }
@@ -340,6 +348,25 @@ pub fn scan_cached(
                 {
                     out.conflicts.push(format!("tasks/{name}/state.json"));
                 }
+                let claim_rel = format!("tasks/{name}/claim");
+                if k.claim.is_some()
+                    && written.made.contains(&claim_rel)
+                    && !dir.join("claim").try_exists().map_err(|e| HubError::io(&e, &dir))?
+                {
+                    // The mirror's claim folder is gone: the claim was released on the share.
+                    let mut t = (*k).clone();
+                    t.claim = None;
+                    if !written.is_ours_cached(root, &rel(&state_file), cache)
+                        && let Some((_, state)) = cache.doc(&state_file)
+                        && let Some(share) = task_record(&crate::mirror::task_json(k), &state, &name)
+                    {
+                        t.status = share.status;
+                        t.owner = share.owner;
+                        t.updated_at = share.updated_at;
+                        t.note = share.note;
+                    }
+                    out.released_tasks.push(t);
+                }
                 if claim_file.is_file() && !written.is_ours_cached(root, &rel(&claim_file), cache) {
                     let on_share = cache.doc(&claim_file).map(|(_, d)| d);
                     let agent = on_share.as_ref().and_then(|c| text(&c["agent"]));
@@ -360,11 +387,20 @@ pub fn scan_cached(
         }
     }
     let held: BTreeSet<String> = known.locks.iter().map(|l| resource_dir(&l.resource)).collect();
+    let mut folders: BTreeSet<String> = BTreeSet::new();
     for dir in list(&root.join("resources"))? {
         let sha = name_of(&dir);
         let owner = dir.join("owner.json");
         if owner.is_file() && !held.contains(&sha) && !written.is_ours_cached(root, &rel(&owner), cache) {
             out.conflicts.push(format!("resources/{sha}"));
+        }
+        folders.insert(sha);
+    }
+    // A lock folder that was the mirror's and is gone was released on the share.
+    for l in &known.locks {
+        let sha = resource_dir(&l.resource);
+        if !folders.contains(&sha) && written.made.contains(&format!("resources/{sha}")) {
+            out.released_locks.push(l.resource.clone());
         }
     }
     Ok(out)
@@ -445,6 +481,10 @@ pub struct Adoption {
     pub locks_left: Vec<(String, String)>,
     /// Tasks whose folder holds a `.mutation` lock (a live client's, or a leftover); read only by a full scan.
     pub busy_tasks: Vec<String>,
+    /// What a file-mode client may be writing right now, with its age in seconds: a `.mutation` lock on a task that
+    /// is not finished, a claim folder without a readable record, a lock folder without `owner.json`. The window is
+    /// not closed while one of them is young (the authority decides how young).
+    pub in_flux: Vec<(String, u64)>,
     candidates: Vec<Candidate>,
 }
 
@@ -669,16 +709,26 @@ pub fn adopt_cached(
         let k = tasks.get(name.as_str()).copied();
         // A task the records hold changes only in its state and claim: the exclusive scope reads only those.
         let quick = !full && k.is_some();
+        if quick && k.is_some_and(|k| matches!(k.status.as_str(), "done" | "cancelled")) {
+            // A finished task no one can change: nothing exclusive to read again.
+            continue;
+        }
         if !quick && !(dir.is_dir() && dir.join("task.json").is_file()) {
             continue;
         }
-        if full && dir.join(".mutation").exists() {
+        let mutation = age_of(&dir.join(".mutation"));
+        if full && mutation.is_some() {
             out.busy_tasks.push(name.clone());
         }
         let (def_file, state_file) = (dir.join("task.json"), dir.join("state.json"));
         let Some((state_hash, state)) = cache.doc(&state_file) else {
             continue;
         };
+        if let Some(age) = mutation
+            && !matches!(text(&state["status"]).as_deref(), Some("done" | "cancelled"))
+        {
+            out.in_flux.push((format!("tasks/{name}/.mutation"), age));
+        }
         let mut event_files = Vec::new();
         let (mut share, def_hash) = match (quick, k) {
             (true, Some(k)) => {
@@ -714,8 +764,12 @@ pub fn adopt_cached(
             {
                 Some(c) => Some(c),
                 None => {
-                    // A claim no one can read: the task is not adopted, the claim stays a conflict.
+                    // A claim no one can read: the task is not adopted, the claim stays a conflict (and, while it is
+                    // young, a claim being written).
                     push_once(&mut imports.conflicts, format!("tasks/{name}/claim"));
+                    if let Some(age) = age_of(&claim_dir) {
+                        out.in_flux.push((format!("tasks/{name}/claim"), age));
+                    }
                     continue;
                 }
             }
@@ -815,6 +869,9 @@ pub fn adopt_cached(
             continue;
         }
         if !owner.is_file() {
+            if let Some(age) = age_of(&dir) {
+                out.in_flux.push((format!("resources/{folder}"), age));
+            }
             if !held.contains_key(&folder) {
                 out.locks_left
                     .push(left("no owner.json (an acquire or release that did not finish)"));
@@ -865,8 +922,21 @@ pub fn adopt_cached(
         }
     }
     imports.conflicts.retain(|c| !adopted.contains(c));
+    // The adoption takes releases on the share in itself.
+    imports.released_locks.clear();
+    imports.released_tasks.clear();
     out.imports = imports;
     Ok(out)
+}
+
+/// How long ago a file or folder was last modified, in seconds; `None` when it does not exist.
+fn age_of(path: &Path) -> Option<u64> {
+    let modified = std::fs::symlink_metadata(path).ok()?.modified().ok()?;
+    Some(
+        std::time::SystemTime::now()
+            .duration_since(modified)
+            .map_or(0, |d| d.as_secs()),
+    )
 }
 
 /// Registration point: the projections this module contributes.
