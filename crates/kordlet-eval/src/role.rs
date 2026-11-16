@@ -117,6 +117,9 @@ pub struct EvalConfig {
     pub improver: Option<kordlet_exec::apiloop::transport::ApiProvider>,
     /// What candidate replays run with (`[replay]`). Without it no replay is queued and no proposal is gated.
     pub replay: Option<ReplaySettings>,
+    /// The project a weakness no kit can address is filed on as a Backlog card (`source_card_project`, the Kordlet
+    /// repository's project). Without it, or without `controller_run_dir`, nothing is filed.
+    pub source_card_project: Option<String>,
 }
 
 /// What the gate pass runs candidate replays with (`[replay]` in the role's configuration).
@@ -275,6 +278,8 @@ struct RawConfig {
     improver: Option<String>,
     #[serde(default)]
     replay: Option<ReplaySettings>,
+    #[serde(default)]
+    source_card_project: Option<String>,
 }
 
 /// Parses the role's configuration file.
@@ -319,6 +324,11 @@ pub fn parse_config(text: &str) -> Result<EvalConfig, String> {
     if let Some(r) = &raw.replay {
         r.check()?;
     }
+    if raw.source_card_project.as_deref().is_some_and(|p| {
+        p.is_empty() || p.len() > 160 || !p.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    }) {
+        return Err("source_card_project must be a project id".into());
+    }
     Ok(EvalConfig {
         eval_dir: raw.eval_dir,
         custody: Custody::parse(raw.custody.as_deref().unwrap_or("")),
@@ -331,6 +341,7 @@ pub fn parse_config(text: &str) -> Result<EvalConfig, String> {
         controller_run_dir: raw.controller_run_dir,
         improver,
         replay: raw.replay,
+        source_card_project: raw.source_card_project,
     })
 }
 
@@ -772,6 +783,8 @@ pub struct Observer {
     canary_queued: BTreeMap<String, Value>,
     /// What the gate pass replays with; without it no replay is queued.
     replays: Option<Replays>,
+    /// Where weakness source cards are filed: the controller's run directory and the project.
+    source_cards: Option<(PathBuf, String)>,
 }
 
 /// The gate pass's replay lane: its settings, the oracle material, and the cache that keeps a replicate from running
@@ -1147,7 +1160,47 @@ impl Observer {
             finished,
             canary_queued,
             replays: None,
+            source_cards: None,
         }
+    }
+
+    /// The observer filing source cards: in `shadow` or `auto`, a weakness no kit can address becomes a Backlog card
+    /// on `project` through the controller's eval endpoint in `run_dir` (once per weakness key, by the controller).
+    pub fn with_source_cards(mut self, run_dir: &Path, project: &str) -> Observer {
+        self.source_cards = Some((run_dir.to_path_buf(), project.to_string()));
+        self
+    }
+
+    /// Files a source card for each weakness no kit can address, in `shadow` or `auto` only; answers the keys filed
+    /// or already filed. A refusal or a controller that does not answer is tried again on the next pass (the
+    /// controller files a weakness once).
+    fn file_source_cards(&self, mode: Mode, weaknesses: &[WeaknessRow]) -> Vec<String> {
+        let Some((run_dir, project)) = &self.source_cards else {
+            return Vec::new();
+        };
+        if !matches!(mode, Mode::Shadow | Mode::Auto) {
+            return Vec::new();
+        }
+        weaknesses
+            .iter()
+            .filter(|w| w.source_card)
+            .filter_map(|w| {
+                let card = crate::mine::SourceCard::of(
+                    &crate::mine::Weakness {
+                        key: w.key.clone(),
+                        count: usize::try_from(w.count).unwrap_or(usize::MAX),
+                        cost: w.cost,
+                        score: w.score,
+                        source_card: true,
+                    },
+                    project,
+                    Vec::new(),
+                );
+                crate::mine::file_source_card(run_dir, &card)
+                    .ok()
+                    .map(|_| w.key.clone())
+            })
+            .collect()
     }
 
     /// The observer with a replay lane: each scope in `shadow` or `auto` gates its proposals on candidate replays
@@ -2127,7 +2180,7 @@ impl Observer {
         weaknesses.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
         o.weaknesses = weaknesses.len() as u64;
         // A weakness no kit can address is filed as a source card on the Kordlet repository: the hook point.
-        let _ = file_source_cards(scope, mode, &weaknesses);
+        let _ = self.file_source_cards(mode, &weaknesses);
         // Describing a weakness in plain words is a model step: with no model configured it is skipped, not failed.
         o.skipped_model_steps = o.weaknesses;
         self.store
@@ -2229,19 +2282,6 @@ fn replay_case_doc(
         "accepted_commit": b.accepted, "brief": case.task, "base_time_us": as_of,
         "stratum": case.executor.known().cloned().unwrap_or_else(|| "unknown".into())}),
     )
-}
-
-/// Hook point for the weaknesses no kit can address: each is to be filed as a source card on the Kordlet repository
-/// through the controller's eval channel (the `FileSourceCard` op, being added there). Until that op exists nothing
-/// is filed, in any mode; the call stays where the role ranks the weaknesses, so the filing lands in one place.
-/// Answers the weaknesses that would be filed.
-fn file_source_cards(scope: &str, mode: Mode, weaknesses: &[WeaknessRow]) -> Vec<String> {
-    let _ = (scope, mode);
-    weaknesses
-        .iter()
-        .filter(|w| w.source_card)
-        .map(|w| w.key.clone())
-        .collect()
 }
 
 /// A kit's success rate on the sealed set, as the role's sealed replays scored it; read from the sealed directory
@@ -3134,6 +3174,9 @@ pub fn run_with(grant: LiveGrant, config: &Path, lane: LaneFactory<'_>, material
     let mut observer = Observer::new(store, parsed.custody).with_metered_eval_usd(parsed.metered_eval_usd);
     if let Some(run_dir) = parsed.controller_run_dir.as_deref() {
         observer = observer.with_kit_channel(Box::new(crate::kit_channel::ControllerKits::new(run_dir)));
+        if let Some(project) = parsed.source_card_project.as_deref() {
+            observer = observer.with_source_cards(run_dir, project);
+        }
     }
     match improver_model(&parsed, &grant) {
         Ok(Some(model)) => observer = observer.with_improver_model(model),
@@ -3198,6 +3241,52 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A weakness no kit can address is filed as a source card only in `shadow` or `auto`, once per pass call, on the
+    // configured project; `observe` and `off` file nothing, and a kit-addressable weakness is never filed.
+    #[test]
+    fn source_cards_are_filed_only_in_shadow_or_auto() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let endpoint = kordlet_net::ipc::Endpoint::in_dir(run.path(), crate::kit_channel::ENDPOINT_NAME);
+        let listener = kordlet_net::ipc::bind(&endpoint).unwrap();
+        let stopper = listener.stopper();
+        let seen = calls.clone();
+        std::thread::spawn(move || {
+            kordlet_net::ipc::serve(
+                listener,
+                kordlet_net::ipc::PeerRule::same_user(),
+                move |_: &kordlet_proc::PeerCred, req: Value| {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(req["op"], "file-source-card");
+                    assert_eq!(req["card"]["project"], "kordlet");
+                    serde_json::json!({"ok": true, "card_id": "card-1", "filed": true})
+                },
+            )
+        });
+        let o = Observer::new(auto_store(&tmp.path().join("eval"), "global"), Custody::Isolated)
+            .with_source_cards(run.path(), "kordlet");
+        let row = |key: &str, source_card: bool| WeaknessRow {
+            key: key.into(),
+            count: 3,
+            cost: 9.0,
+            score: 9.0,
+            source_card,
+        };
+        let rows = [row("failure:code.panic", true), row("failure:prompt.vague", false)];
+        assert!(o.file_source_cards(Mode::Observe, &rows).is_empty());
+        assert!(o.file_source_cards(Mode::Off, &rows).is_empty());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(o.file_source_cards(Mode::Shadow, &rows), ["failure:code.panic"]);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let unconfigured = Observer::new(auto_store(&tmp.path().join("eval2"), "global"), Custody::Isolated);
+        assert!(unconfigured.file_source_cards(Mode::Auto, &rows).is_empty());
+        assert!(parse_config("eval_dir = \"/x\"\nsource_card_project = \"bad project\"\n").is_err());
+        let c = parse_config("eval_dir = \"/x\"\nsource_card_project = \"kordlet\"\n").unwrap();
+        assert_eq!(c.source_card_project.as_deref(), Some("kordlet"));
+        stopper.stop();
+    }
 
     #[test]
     fn the_role_fails_closed_on_custody_and_creates_no_gate_on_a_shared_host() {
