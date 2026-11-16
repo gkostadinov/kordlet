@@ -75,18 +75,11 @@ pub(crate) fn register_with(
         .filter(|p| p.iter().all(|v| v.as_str().is_some_and(|s| enrolled.contains_key(s))))
         .ok_or_else(|| bad("Worker advertised an unenrolled project"))?;
     let project_ids: BTreeSet<&str> = projects.iter().filter_map(Value::as_str).collect();
-    if let Some(allowlist) = ctx
-        .config
-        .get("worker_projects")
-        .and_then(|w| w.get(&worker_id))
-        .filter(|a| !a.is_null())
-    {
-        let allowed: BTreeSet<&str> = allowlist
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
+    // v1 checks `config["worker_projects"]` after `projects.initialize` granted every owner-managed project to its
+    // selected workers; the file's allowlist alone refuses a selected worker that advertises a managed project.
+    let effective = crate::projects::effective_worker_projects(ctx.view, ctx.config, ctx.now);
+    if let Some(allowlist) = effective.get(&worker_id) {
+        let allowed: BTreeSet<&str> = allowlist.iter().map(String::as_str).collect();
         if !project_ids.is_subset(&allowed) {
             return Err(forbidden("Worker is not authorized for that project"));
         }
@@ -425,6 +418,29 @@ mod tests {
         let worker = w.view.worker("worker-1").unwrap();
         assert!(worker.update.is_absent());
         assert!(worker.version.is_null());
+    }
+
+    // v1 grants every owner-managed project to its selected workers at start (`projects.initialize`), so a selected
+    // worker whose file allowlist predates the project may advertise it; a worker not selected still may not.
+    #[test]
+    fn a_selected_worker_may_advertise_its_managed_project() {
+        let mut w = World::new();
+        w.config = crate::config::Config::from_v1(&json!({"projects": {"demo": {}},
+            "worker_tokens": {"worker-1": "p"}, "worker_projects": {"worker-1": ["demo"]}}));
+        let managed = |selected: &str| {
+            json!({"repo-x": {"id": "repo-x", "managed": true, "selected_workers": [selected],
+                "github_repo": "owner/x", "test_commands": [["true"]]}})
+        };
+        w.view.put_setting(crate::config::MANAGED_PROJECTS, managed("worker-1"));
+        let decision = reg(&mut w, with("projects", json!(["demo", "repo-x"]))).unwrap();
+        w.commit(&decision);
+        let worker = dict(&w.view.worker("worker-1").unwrap());
+        assert_eq!(worker["projects"], json!(["demo", "repo-x"]));
+        w.view.put_setting(crate::config::MANAGED_PROJECTS, managed("worker-2"));
+        assert_eq!(
+            reg(&mut w, with("projects", json!(["demo", "repo-x"]))).unwrap_err(),
+            Rejection::Forbidden("Worker is not authorized for that project".into())
+        );
     }
 
     #[test]

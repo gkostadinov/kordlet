@@ -25,6 +25,9 @@ function defaultProject() {
   return (state.projects.find((p) => p.managed && !needsSetup(p)) || state.projects.find((p) => !needsSetup(p)) || state.projects[0])?.id || '';
 }
 
+/** A status message as a sentence: the readiness texts carry no closing punctuation. */
+function sentence(text) { const t = String(text).trim(); return /[.!?…]$/.test(t) ? t : t + '.'; }
+
 /**
  * options: mode, onAsk(text, project) → Promise (Home renders a thread), onDone(), autofocus
  */
@@ -85,7 +88,7 @@ export function createComposer({ mode = 'auto', onAsk = null, onDone = null, aut
     const p = selectedProject();
     const blocked = current === 'auto' && needsSetup(p);
     warning.hidden = !blocked && !(current !== 'ask' && !state.projects.length && state.projectsLoaded);
-    warning.textContent = blocked ? (p?.readiness?.message || 'Finish this project’s setup before starting work.') + ' You can still add it to To do.' : 'Add a project first (Settings › Projects).';
+    warning.textContent = blocked ? sentence(p?.readiness?.message || 'Finish this project’s setup before starting work.') + ' You can still add it to To do.' : 'Add a project first (Settings › Projects).';
     submit.disabled = busy || blocked || (current !== 'ask' && !project.value);
   }
   function setMode(next, focus = false) {

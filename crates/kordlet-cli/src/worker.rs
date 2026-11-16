@@ -1315,8 +1315,12 @@ mod live {
             let body = self.advertise();
             let ready = advertised_ready(&body);
             self.advertised_hub.lock().unwrap_or_else(|p| p.into_inner()).1 = Some(Instant::now());
-            if self.client.register(&body).is_ok() {
-                self.advertised_hub.lock().unwrap_or_else(|p| p.into_inner()).0 = Some(ready);
+            match self.client.register(&body) {
+                Ok(_) => self.advertised_hub.lock().unwrap_or_else(|p| p.into_inner()).0 = Some(ready),
+                Err(e) => tracing::warn!(
+                    status = e.status,
+                    "the controller refused the worker's new advertisement"
+                ),
             }
         }
 
