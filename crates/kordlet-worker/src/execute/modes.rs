@@ -330,8 +330,9 @@ pub fn session_sandbox(
     } else {
         mode
     };
-    // An imported enrollment keeps v1's isolation for evidence-only work: the CLI's own isolation flags, no profile.
-    let read_denial = stage == "evidence_answer" && !imported;
+    // An imported enrollment keeps v1's isolation for evidence-only work: the CLI's own isolation flags, no profile. A
+    // model call's workspace always needs Kordlet's profile, whatever the enrollment: without it, it does not run.
+    let read_denial = (stage == "evidence_answer" && !imported) || stage == kordlet_types::model_call::STAGE;
     let Some(layer) = SandboxLayer::choose(
         bypass && !read_denial,
         node.provider_tool_attested,

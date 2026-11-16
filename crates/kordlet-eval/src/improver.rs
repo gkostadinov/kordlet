@@ -329,12 +329,15 @@ pub fn run_session(model: &dyn ImproverModel, input: &SessionInput<'_>) -> Sessi
 
 /// The improver over a worker's harness login (`improver = "codex-login"`, `crate::model_calls`): one workspace model
 /// call per attempt instead of a tool loop. The trace tree goes to the worker as read-only files, and the proposal
-/// comes back as the JSON object `kit_propose` takes (with `"action": "propose"`), or `{"action": "finish"}`.
+/// comes back as the JSON object `kit_propose` takes (with `"action": "propose"`), or `{"action": "finish"}`. Nothing
+/// here waits for a call: [`improve_workspace`] queues one and collects it on a later pass.
 pub trait WorkspaceModel: Send + Sync {
     /// What the proposal records as its model.
     fn id(&self) -> String;
-    /// Runs one workspace call under the idempotency key `key` and answers its `out/result.json`.
-    fn run(&self, key: &str, prompt: &str, files: &BTreeMap<String, String>) -> Result<Value, String>;
+    /// Queues one workspace call under the idempotency key `key` and answers its id, without waiting for it.
+    fn submit(&self, key: &str, prompt: &str, files: &BTreeMap<String, String>) -> Result<String, String>;
+    /// The call's outcome once it is over (its `out/result.json`, or why it failed); `None` while it waits or runs.
+    fn poll(&self, job: &str) -> Result<Option<Result<Value, String>>, String>;
 }
 
 /// The workspace prompt template.
@@ -420,90 +423,257 @@ pub fn workspace_prompt(
         .replace("{rejected}", &rejected)
 }
 
-/// Runs one improver session as workspace model calls: each attempt hands the bounded trace tree and the prompt to
-/// the model and reads back one proposal (or a finish). A proposal goes through the same checks as `kit_propose`
-/// (the selected parent, then [`crate::mutate::check`]); a rejected one is tried again with the reasons, up to
-/// [`MAX_REJECTIONS`] attempts in all. `key` names the session; each attempt's idempotency key is `<key>:<n>`.
-pub fn run_workspace_session(model: &dyn WorkspaceModel, input: &SessionInput<'_>, key: &str) -> SessionOutcome {
-    let (files, omitted) = bundle(input.fs);
-    let mut out = SessionOutcome {
+/// What a workspace answer decides.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Judged {
+    Finished(String),
+    Proposed(Box<Candidate>),
+    /// A proposal the checks refused: tried again with the reason.
+    Rejected(String),
+    /// An answer that is no proposal and no finish: the session ends.
+    Refused(String),
+}
+
+/// Judges one workspace answer as `kit_propose` would: a proposal from the selected parent that passes
+/// [`crate::mutate::check`], a finish, or neither.
+pub fn judge(answer: &Value, input: &SessionInput<'_>) -> Judged {
+    let Some(obj) = answer.as_object() else {
+        return Judged::Refused("the answer is not a JSON object".into());
+    };
+    let action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or(if obj.contains_key("operator") { "propose" } else { "" });
+    match action {
+        "finish" => Judged::Finished(
+            obj.get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .chars()
+                .take(2_000)
+                .collect(),
+        ),
+        "propose" => {
+            let mut fields = obj.clone();
+            fields.remove("action");
+            let checked = serde_json::from_value::<Proposal>(Value::Object(fields))
+                .map_err(|e| format!("kit_propose takes parent, operator, patch, hypothesis and weakness: {e}"))
+                .and_then(|p| {
+                    if p.parent != input.parent {
+                        Err(format!(
+                            "propose from the selected parent {} only, not {}",
+                            input.parent, p.parent
+                        ))
+                    } else {
+                        crate::mutate::check(&p, input.scope, input.base, input.policy)
+                    }
+                });
+            match checked {
+                Ok(candidate) => Judged::Proposed(Box::new(candidate)),
+                Err(why) => Judged::Rejected(why),
+            }
+        }
+        other => Judged::Refused(format!("the answer's action is propose or finish, not {other:?}")),
+    }
+}
+
+/// A workspace session in flight, kept in `eval.db` as [`pending_key`] between passes.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PendingCall {
+    /// The controller's id of the call.
+    pub job: String,
+    /// The session's name; each attempt's idempotency key is `<key>:<attempt>`.
+    pub key: String,
+    pub attempt: usize,
+    pub parent: String,
+    pub seed: u64,
+    /// Why the session's earlier proposals were rejected.
+    pub rejections: Vec<String>,
+    /// When the attempt was queued.
+    pub queued_us: i64,
+}
+
+/// The loop fact a scope's workspace session in flight is kept under.
+pub fn pending_key(scope: &str) -> String {
+    format!("loop:improver_call:{scope}")
+}
+
+/// The scope's workspace session in flight, if any.
+pub fn pending(store: &EvalStore, scope: &str) -> Option<PendingCall> {
+    store
+        .meta(&pending_key(scope))
+        .and_then(|t| serde_json::from_str(&t).ok())
+}
+
+/// Forgets the scope's workspace session in flight.
+pub fn forget_pending(store: &EvalStore, scope: &str) -> Result<(), String> {
+    store
+        .record_fact(&pending_key(scope), "null")
+        .map_err(|e| e.to_string())
+}
+
+fn keep_pending(store: &EvalStore, scope: &str, call: &PendingCall) -> Result<(), String> {
+    let text = serde_json::to_string(call).map_err(|e| e.to_string())?;
+    store.record_fact(&pending_key(scope), &text).map_err(|e| e.to_string())
+}
+
+/// What one pass of [`improve_workspace`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorkspaceStep {
+    /// The mode or the host does not allow the improver: nothing was queued, and a session in flight was dropped.
+    NotAllowed,
+    /// Nothing to work on.
+    Idle(String),
+    /// An attempt was queued as this call.
+    Queued { job: String, attempt: usize },
+    /// The attempt in flight is not over yet.
+    Waiting { job: String },
+    /// The session ended; the variant it proposed, if any, is in the proposal store.
+    Ran(Run),
+    /// The attempt in flight did not end within the wait, or could not be read: the session is dropped.
+    Abandoned(String),
+}
+
+/// One pass of the improver on a worker's harness login, never waiting for a model call: with no session in flight it
+/// selects a parent with `seed`, sends the scope's trace tree ([`bundle`]) with the prompt as one workspace call and
+/// keeps it in flight ([`PendingCall`]); with one in flight it asks once whether the call is over. A finished call is
+/// judged ([`judge`]): a proposal that passes the checks is recorded as [`improve`] records one, a rejected one is
+/// queued again with the reasons (up to [`MAX_REJECTIONS`] attempts), anything else ends the session. An attempt older
+/// than `wait_us` is dropped. The gates are [`improve`]'s: nothing is queued in `observe` or `off` or on a shared host.
+#[allow(clippy::too_many_arguments)]
+pub fn improve_workspace(
+    store: &EvalStore,
+    scope: &str,
+    mode: Mode,
+    custody: Custody,
+    model: &dyn WorkspaceModel,
+    seed: u64,
+    now_us: i64,
+    wait_us: i64,
+) -> Result<WorkspaceStep, String> {
+    let in_flight = pending(store, scope);
+    if !allowed(mode, custody, store.hidden().is_some()) {
+        if in_flight.is_some() {
+            forget_pending(store, scope)?;
+        }
+        return Ok(WorkspaceStep::NotAllowed);
+    }
+    let weaknesses = addressable(store, scope)?;
+    let mut archive = Archive::load(store, scope);
+    if archive.is_empty() {
+        archive.add(&builtin_root(), None, None);
+    }
+    let policy = Policy::from_env().map_err(|e| e.to_string())?;
+    let Some(mut call) = in_flight else {
+        if weaknesses.is_empty() {
+            return Ok(WorkspaceStep::Idle("no weakness a kit can address".into()));
+        }
+        let Some(parent) = archive.select_parent(seed) else {
+            return Ok(WorkspaceStep::Idle(
+                "every variant of the archive is quarantined".into(),
+            ));
+        };
+        let call = PendingCall {
+            job: String::new(),
+            key: format!("improve-{seed:016x}"),
+            attempt: 0,
+            parent,
+            seed,
+            rejections: Vec::new(),
+            queued_us: now_us,
+        };
+        return submit_attempt(store, scope, &archive, &weaknesses, model, call, now_us);
+    };
+    let answer = match model.poll(&call.job) {
+        Ok(None) | Err(_) if now_us.saturating_sub(call.queued_us) > wait_us => {
+            forget_pending(store, scope)?;
+            return Ok(WorkspaceStep::Abandoned(format!(
+                "the model call {} did not finish in time",
+                call.job
+            )));
+        }
+        Ok(None) | Err(_) => return Ok(WorkspaceStep::Waiting { job: call.job }),
+        Ok(Some(answer)) => answer,
+    };
+    let base = layer_tree(store, &call.parent);
+    let fs = TraceFs::new();
+    let input = SessionInput {
+        scope,
+        parent: &call.parent,
+        base: &base,
+        fs: &fs,
+        weaknesses: &weaknesses,
+        policy: &policy,
+    };
+    let mut outcome = SessionOutcome {
         candidate: None,
-        rejections: Vec::new(),
+        rejections: call.rejections.clone(),
         refusals: Vec::new(),
-        turns: 0,
+        turns: call.attempt,
         ended: Ended::Refused(format!("{MAX_REJECTIONS} proposals were rejected")),
     };
-    while out.turns < MAX_REJECTIONS {
-        out.turns += 1;
-        let prompt = workspace_prompt(input.scope, input.parent, input.weaknesses, omitted, &out.rejections);
-        let answer = match model.run(&format!("{key}:{}", out.turns), &prompt, &files) {
-            Ok(a) => a,
-            Err(e) => {
-                out.ended = Ended::ModelError(e);
-                return out;
-            }
-        };
-        let Some(obj) = answer.as_object() else {
-            out.ended = Ended::Refused("the answer is not a JSON object".into());
-            return out;
-        };
-        let action = obj
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or(if obj.contains_key("operator") { "propose" } else { "" });
-        match action {
-            "finish" => {
-                let summary = obj.get("summary").and_then(Value::as_str).unwrap_or_default();
-                out.ended = Ended::Finished(summary.chars().take(2_000).collect());
-                return out;
-            }
-            "propose" => {
-                let mut fields = obj.clone();
-                fields.remove("action");
-                let checked = serde_json::from_value::<Proposal>(Value::Object(fields))
-                    .map_err(|e| format!("kit_propose takes parent, operator, patch, hypothesis and weakness: {e}"))
-                    .and_then(|p| {
-                        if p.parent != input.parent {
-                            Err(format!(
-                                "propose from the selected parent {} only, not {}",
-                                input.parent, p.parent
-                            ))
-                        } else {
-                            crate::mutate::check(&p, input.scope, input.base, input.policy)
-                        }
-                    });
-                match checked {
-                    Ok(candidate) => {
-                        out.candidate = Some(candidate);
-                        out.ended = Ended::Proposed;
-                        return out;
-                    }
-                    Err(why) => out.rejections.push(why),
-                }
-            }
-            other => {
-                let why = format!("the answer's action is propose or finish, not {other:?}");
-                out.refusals.push(why.clone());
-                out.ended = Ended::Refused(why);
-                return out;
+    match answer.map(|a| judge(&a, &input)) {
+        Err(why) => outcome.ended = Ended::ModelError(why),
+        Ok(Judged::Finished(summary)) => outcome.ended = Ended::Finished(summary),
+        Ok(Judged::Refused(why)) => {
+            outcome.refusals.push(why.clone());
+            outcome.ended = Ended::Refused(why);
+        }
+        Ok(Judged::Proposed(candidate)) => {
+            outcome.candidate = Some(*candidate);
+            outcome.ended = Ended::Proposed;
+        }
+        Ok(Judged::Rejected(why)) => {
+            outcome.rejections.push(why.clone());
+            call.rejections.push(why);
+            if call.attempt < MAX_REJECTIONS {
+                return submit_attempt(store, scope, &archive, &weaknesses, model, call, now_us);
             }
         }
     }
-    out
+    forget_pending(store, scope)?;
+    let (parent, seed) = (call.parent.clone(), call.seed);
+    conclude(store, scope, archive, &parent, seed, &model.id(), now_us, outcome).map(WorkspaceStep::Ran)
 }
 
-/// The improver's model: a tool loop over an API provider, or workspace calls on a worker's harness login.
-#[derive(Clone, Copy)]
-pub enum Improver<'a> {
-    Turns(&'a dyn ImproverModel),
-    Workspace(&'a dyn WorkspaceModel),
-}
-
-impl Improver<'_> {
-    fn id(&self) -> String {
-        match self {
-            Improver::Turns(m) => m.id(),
-            Improver::Workspace(m) => m.id(),
+/// Queues the next attempt of a workspace session and keeps it in flight.
+fn submit_attempt(
+    store: &EvalStore,
+    scope: &str,
+    archive: &Archive,
+    weaknesses: &[WeaknessRow],
+    model: &dyn WorkspaceModel,
+    mut call: PendingCall,
+    now_us: i64,
+) -> Result<WorkspaceStep, String> {
+    let fs = trace_tree(store, scope, archive, weaknesses)?;
+    let (files, omitted) = bundle(&fs);
+    let prompt = workspace_prompt(scope, &call.parent, weaknesses, omitted, &call.rejections);
+    call.attempt += 1;
+    match model.submit(&format!("{}:{}", call.key, call.attempt), &prompt, &files) {
+        Ok(job) => {
+            call.job = job.clone();
+            call.queued_us = now_us;
+            keep_pending(store, scope, &call)?;
+            Ok(WorkspaceStep::Queued {
+                job,
+                attempt: call.attempt,
+            })
+        }
+        Err(why) => {
+            // Refused (the caps, a backoff) or unreachable: the session ends now, tried again after the interval.
+            forget_pending(store, scope)?;
+            let outcome = SessionOutcome {
+                candidate: None,
+                rejections: call.rejections.clone(),
+                refusals: Vec::new(),
+                turns: call.attempt,
+                ended: Ended::ModelError(why),
+            };
+            Ok(WorkspaceStep::Ran(Run::Ran {
+                outcome: Box::new(outcome),
+                variant: None,
+            }))
         }
     }
 }
@@ -613,6 +783,18 @@ pub fn builtin_root() -> String {
     ROOT.get_or_init(|| kordlet_kit::Kit::load_embedded().hash()).clone()
 }
 
+/// The scope's weaknesses a kit can address: code-like keys only, never a source card or the unclassified rest.
+fn addressable(store: &EvalStore, scope: &str) -> Result<Vec<WeaknessRow>, String> {
+    Ok(store
+        .weaknesses(scope)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        // Only code-like keys reach the prompt and `/weaknesses/ranked.json`; anything else is unclassified, a code
+        // defect (`crate::mine`).
+        .filter(|w| !w.source_card && crate::mine::is_code_like(&w.key) && w.key != crate::mine::UNCLASSIFIED)
+        .collect())
+}
+
 /// One improver step for a scope: checks the mode and the host, selects a parent from the scope's archive with
 /// `seed`, runs a session over the scope's trace tree, and records an accepted proposal in `eval.db` only.
 pub fn improve(
@@ -624,33 +806,10 @@ pub fn improve(
     seed: u64,
     now_us: i64,
 ) -> Result<Run, String> {
-    improve_with(store, scope, mode, custody, model.map(Improver::Turns), seed, now_us)
-}
-
-/// [`improve`] with either kind of model: a tool loop ([`run_session`]) or workspace calls on a worker's harness
-/// login ([`run_workspace_session`], its calls keyed by the seed). Every gate is the same: nothing runs in `observe`
-/// or `off`, on a shared host, or without a kit-addressable weakness, and an accepted proposal is recorded only in
-/// `eval.db`.
-pub fn improve_with(
-    store: &EvalStore,
-    scope: &str,
-    mode: Mode,
-    custody: Custody,
-    model: Option<Improver<'_>>,
-    seed: u64,
-    now_us: i64,
-) -> Result<Run, String> {
     if !allowed(mode, custody, store.hidden().is_some()) {
         return Ok(Run::NotAllowed);
     }
-    let weaknesses: Vec<WeaknessRow> = store
-        .weaknesses(scope)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        // Only code-like keys reach the prompt and `/weaknesses/ranked.json`; anything else is unclassified, a code
-        // defect (`crate::mine`).
-        .filter(|w| !w.source_card && crate::mine::is_code_like(&w.key) && w.key != crate::mine::UNCLASSIFIED)
-        .collect();
+    let weaknesses = addressable(store, scope)?;
     if weaknesses.is_empty() {
         return Ok(Run::Idle("no weakness a kit can address".into()));
     }
@@ -667,18 +826,33 @@ pub fn improve_with(
     let base = layer_tree(store, &parent);
     let fs = trace_tree(store, scope, &archive, &weaknesses)?;
     let policy = Policy::from_env().map_err(|e| e.to_string())?;
-    let input = SessionInput {
-        scope,
-        parent: &parent,
-        base: &base,
-        fs: &fs,
-        weaknesses: &weaknesses,
-        policy: &policy,
-    };
-    let outcome = match model {
-        Improver::Turns(m) => run_session(m, &input),
-        Improver::Workspace(m) => run_workspace_session(m, &input, &format!("improve-{seed:016x}")),
-    };
+    let outcome = run_session(
+        model,
+        &SessionInput {
+            scope,
+            parent: &parent,
+            base: &base,
+            fs: &fs,
+            weaknesses: &weaknesses,
+            policy: &policy,
+        },
+    );
+    conclude(store, scope, archive, &parent, seed, &model.id(), now_us, outcome)
+}
+
+/// Records how a session ended: an accepted candidate goes to the proposal store, the loop facts and the archive
+/// (once per variant); anything else only saves the archive.
+#[allow(clippy::too_many_arguments)]
+fn conclude(
+    store: &EvalStore,
+    scope: &str,
+    mut archive: Archive,
+    parent: &str,
+    seed: u64,
+    model_id: &str,
+    now_us: i64,
+    outcome: SessionOutcome,
+) -> Result<Run, String> {
     let Some(candidate) = &outcome.candidate else {
         archive.save(store, scope)?;
         return Ok(Run::Ran {
@@ -696,15 +870,15 @@ pub fn improve_with(
     let variant = candidate.variant.clone();
     let id = format!("prop-{}", &variant[..16]);
     let files: BTreeMap<String, String> = candidate.files();
-    let body = json!({"id": id, "scope": scope, "parent": parent, "seed": seed, "model": model.id(),
+    let body = json!({"id": id, "scope": scope, "parent": parent, "seed": seed, "model": model_id,
         "at_us": now_us, "proposal": candidate.proposal, "layer": files});
     store
         .record_fact(&variant_key(&variant), &body.to_string())
         .map_err(|e| e.to_string())?;
     store
-        .record_proposal(&id, scope, &variant, Some(&parent), now_us)
+        .record_proposal(&id, scope, &variant, Some(parent), now_us)
         .map_err(|e| e.to_string())?;
-    archive.add(&variant, Some(&parent), Some(&candidate.proposal.operator));
+    archive.add(&variant, Some(parent), Some(&candidate.proposal.operator));
     archive.save(store, scope)?;
     Ok(Run::Ran {
         outcome: Box::new(outcome),
@@ -1178,12 +1352,15 @@ pub(crate) mod tests {
         assert_eq!(names, expected);
     }
 
-    /// A scripted workspace model: answers each call with the next scripted result, and records what it was given.
     /// One call a scripted workspace model was given: its key, prompt and files.
     pub(crate) type SeenCall = (String, String, BTreeMap<String, String>);
 
+    /// A scripted workspace model: each call it is given takes the next scripted answer, which a poll returns unless the
+    /// model holds its calls running. It records what it was given.
     pub(crate) struct ScriptedWorkspace {
         answers: Mutex<Vec<Value>>,
+        done: Mutex<BTreeMap<String, Value>>,
+        pub(crate) running: std::sync::atomic::AtomicBool,
         pub(crate) seen: Mutex<Vec<SeenCall>>,
     }
 
@@ -1191,6 +1368,8 @@ pub(crate) mod tests {
         pub(crate) fn new(answers: Vec<Value>) -> ScriptedWorkspace {
             ScriptedWorkspace {
                 answers: Mutex::new(answers),
+                done: Mutex::new(BTreeMap::new()),
+                running: std::sync::atomic::AtomicBool::new(false),
                 seen: Mutex::new(Vec::new()),
             }
         }
@@ -1201,16 +1380,23 @@ pub(crate) mod tests {
             "codex-login/codex".into()
         }
 
-        fn run(&self, key: &str, prompt: &str, files: &BTreeMap<String, String>) -> Result<Value, String> {
-            self.seen
-                .lock()
-                .unwrap()
-                .push((key.to_string(), prompt.to_string(), files.clone()));
+        fn submit(&self, key: &str, prompt: &str, files: &BTreeMap<String, String>) -> Result<String, String> {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push((key.to_string(), prompt.to_string(), files.clone()));
+            let job = format!("job-{}", seen.len());
             let mut answers = self.answers.lock().unwrap();
             if answers.is_empty() {
                 return Err("the script ran out".into());
             }
-            Ok(answers.remove(0))
+            self.done.lock().unwrap().insert(job.clone(), answers.remove(0));
+            Ok(job)
+        }
+
+        fn poll(&self, job: &str) -> Result<Option<Result<Value, String>>, String> {
+            if self.running.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(None);
+            }
+            Ok(self.done.lock().unwrap().get(job).cloned().map(Ok))
         }
     }
 
@@ -1229,11 +1415,27 @@ pub(crate) mod tests {
         }
     }
 
-    // On a worker's harness login the improver sends the trace tree the tool loop could read (the dev split, the
-    // archive, the weaknesses) as files and takes the proposal from the call's result through the same checks into the
-    // proposal store; a gate or sealed case never reaches a payload.
+    const WAIT_US: i64 = 1_000_000;
+
+    fn pass(store: &EvalStore, mode: Mode, model: &ScriptedWorkspace, seed: u64, now_us: i64) -> WorkspaceStep {
+        improve_workspace(
+            store,
+            "project:demo",
+            mode,
+            Custody::Isolated,
+            model,
+            seed,
+            now_us,
+            WAIT_US,
+        )
+        .unwrap()
+    }
+
+    // On a worker's harness login the improver queues the trace tree the tool loop could read (the dev split, the
+    // archive, the weaknesses) as one workspace call and returns; a later pass collects the call's result and takes the
+    // proposal through the same checks into the proposal store. A gate or sealed case never reaches a payload.
     #[test]
-    fn a_workspace_session_proposes_through_the_same_checks_and_ships_no_hidden_case() {
+    fn a_workspace_session_is_queued_then_collected_and_ships_no_hidden_case() {
         let dir = tempfile::tempdir().unwrap();
         let store = isolated_store(dir.path());
         store.record_case(&case("dev-1", "dev", "the dev task"), 1).unwrap();
@@ -1247,24 +1449,24 @@ pub(crate) mod tests {
         let mut proposal = propose(&root, "guardrails.md", GUARD);
         proposal["action"] = json!("propose");
         let model = ScriptedWorkspace::new(vec![proposal]);
-        let run = improve_with(
-            &store,
-            "project:demo",
-            Mode::Shadow,
-            Custody::Isolated,
-            Some(Improver::Workspace(&model)),
-            42,
-            100,
-        )
-        .unwrap();
-        let Run::Ran {
+        assert_eq!(
+            pass(&store, Mode::Shadow, &model, 42, 100),
+            WorkspaceStep::Queued {
+                job: "job-1".into(),
+                attempt: 1
+            }
+        );
+        assert_eq!(store.proposal_count().unwrap(), 0, "nothing is waited for");
+        assert!(pending(&store, "project:demo").is_some());
+        let WorkspaceStep::Ran(Run::Ran {
             outcome,
             variant: Some(variant),
-        } = run
+        }) = pass(&store, Mode::Shadow, &model, 43, 200)
         else {
-            panic!("{run:?}")
+            panic!("the call is collected")
         };
         assert_eq!(outcome.ended, Ended::Proposed);
+        assert!(pending(&store, "project:demo").is_none());
         assert_eq!(store.proposal_count().unwrap(), 1);
         assert_eq!(
             layer_tree(&store, &variant)
@@ -1273,6 +1475,7 @@ pub(crate) mod tests {
             Some(GUARD)
         );
         let seen = model.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
         let (key, prompt, files) = &seen[0];
         assert_eq!(key, &format!("improve-{:016x}:1", 42));
         assert!(prompt.contains("failure:implement.env.tool_missing") && prompt.contains(&root));
@@ -1293,10 +1496,11 @@ pub(crate) mod tests {
         }
     }
 
-    // A rejected proposal is tried again with the reason, within the rejection bound; a finish ends the session with
-    // nothing recorded; an unreadable answer is refused.
+    // A rejected proposal is queued again with the reason as a new call on the next pass, within the rejection bound; a
+    // finish ends the session with nothing recorded; an unreadable answer is refused; a call still running is never
+    // waited for and is dropped after the wait; `observe` queues nothing and drops a call in flight.
     #[test]
-    fn a_workspace_session_retries_a_rejected_proposal_and_finishes_without_recording() {
+    fn a_workspace_session_retries_rejections_on_later_passes_and_never_waits() {
         let dir = tempfile::tempdir().unwrap();
         let store = isolated_store(dir.path());
         let root = builtin_root();
@@ -1306,52 +1510,60 @@ pub(crate) mod tests {
             wrong_parent,
             json!({"action": "finish", "summary": "needs a code change"}),
         ]);
-        let run = improve_with(
-            &store,
-            "project:demo",
-            Mode::Shadow,
-            Custody::Isolated,
-            Some(Improver::Workspace(&model)),
-            7,
-            100,
-        )
-        .unwrap();
-        let Run::Ran { outcome, variant: None } = run else {
-            panic!("{run:?}")
+        assert!(matches!(
+            pass(&store, Mode::Shadow, &model, 7, 100),
+            WorkspaceStep::Queued { .. }
+        ));
+        assert_eq!(
+            pass(&store, Mode::Shadow, &model, 8, 200),
+            WorkspaceStep::Queued {
+                job: "job-2".into(),
+                attempt: 2
+            },
+            "the rejected proposal is tried again as a new call"
+        );
+        let WorkspaceStep::Ran(Run::Ran { outcome, variant: None }) = pass(&store, Mode::Shadow, &model, 9, 300) else {
+            panic!()
         };
         assert_eq!(outcome.ended, Ended::Finished("needs a code change".into()));
-        assert_eq!(outcome.rejections.len(), 1);
-        assert_eq!(outcome.turns, 2);
-        let seen = model.seen.lock().unwrap();
-        assert!(seen[1].1.contains("were rejected") && seen[1].1.contains(&root));
-        assert_eq!(seen[1].0, format!("improve-{:016x}:2", 7));
+        assert_eq!((outcome.rejections.len(), outcome.turns), (1, 2));
+        {
+            let seen = model.seen.lock().unwrap();
+            assert!(seen[1].1.contains("were rejected") && seen[1].1.contains(&root));
+            assert_eq!(seen[1].0, format!("improve-{:016x}:2", 7));
+        }
         assert_eq!(store.proposal_count().unwrap(), 0);
         let odd = ScriptedWorkspace::new(vec![json!(["not", "an", "object"])]);
-        let run = improve_with(
-            &store,
-            "project:demo",
-            Mode::Shadow,
-            Custody::Isolated,
-            Some(Improver::Workspace(&odd)),
-            8,
-            100,
-        )
-        .unwrap();
-        let Run::Ran { outcome, .. } = run else { panic!() };
+        pass(&store, Mode::Shadow, &odd, 10, 400);
+        let WorkspaceStep::Ran(Run::Ran { outcome, .. }) = pass(&store, Mode::Shadow, &odd, 11, 500) else {
+            panic!()
+        };
         assert!(matches!(outcome.ended, Ended::Refused(_)));
-        // In observe nothing is sent at all.
-        let quiet = ScriptedWorkspace::new(vec![]);
-        let run = improve_with(
-            &store,
-            "project:demo",
-            Mode::Observe,
-            Custody::Isolated,
-            Some(Improver::Workspace(&quiet)),
-            9,
-            100,
-        )
-        .unwrap();
-        assert_eq!(run, Run::NotAllowed);
-        assert!(quiet.seen.lock().unwrap().is_empty());
+        // Still running: the pass answers at once; past the wait the call is dropped.
+        let slow = ScriptedWorkspace::new(vec![json!({"action": "finish", "summary": "late"})]);
+        slow.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        pass(&store, Mode::Shadow, &slow, 12, 1_000);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            pass(&store, Mode::Shadow, &slow, 13, 1_000 + WAIT_US / 2),
+            WorkspaceStep::Waiting { job: "job-1".into() }
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(matches!(
+            pass(&store, Mode::Shadow, &slow, 14, 2_000 + WAIT_US),
+            WorkspaceStep::Abandoned(_)
+        ));
+        assert!(pending(&store, "project:demo").is_none());
+        // In observe nothing is queued, and a call in flight is dropped.
+        let held = ScriptedWorkspace::new(vec![json!({"action": "finish", "summary": "late"})]);
+        held.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        pass(&store, Mode::Shadow, &held, 15, 10 * WAIT_US);
+        assert!(pending(&store, "project:demo").is_some());
+        assert_eq!(
+            pass(&store, Mode::Observe, &held, 16, 10 * WAIT_US),
+            WorkspaceStep::NotAllowed
+        );
+        assert_eq!(held.seen.lock().unwrap().len(), 1, "nothing queued in observe");
+        assert!(pending(&store, "project:demo").is_none());
     }
 }

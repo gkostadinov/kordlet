@@ -1145,6 +1145,20 @@ impl WorkerHost {
             self.node,
         )
         .map_err(|e| StageError::new(&e, "sandbox", "sandbox"))?;
+        // A model call's workspace reads only what its OS profile leaves it: never without Kordlet's layer.
+        if call.stage == kordlet_types::model_call::STAGE && sandbox.layer != SandboxLayer::KordletOs {
+            return Err(StageError::new(
+                "A model call's workspace runs only under Kordlet's OS sandbox, which this worker cannot apply",
+                "sandbox",
+                "sandbox",
+            ));
+        }
+        if let (Some(confine), Some(profile)) = (&call.confine, sandbox.profile.as_mut()) {
+            for path in &confine.allow {
+                *profile = profile.clone().allow_path(path);
+            }
+            profile.deny_paths.extend(confine.deny.iter().cloned());
+        }
         // P2-10: the app project's root for the Codex app-server, the egress proxy of a confined session (held until
         // the session ends), and the job's own variables (v1 `_job_environment`) carried with the child's environment.
         sandbox.app_root = call.app_root.clone();
@@ -1551,6 +1565,7 @@ impl WorkerHost {
                     stall: job_stall(spec),
                     tree: checkout.tree_recorder(),
                     job_id: job.id.clone(),
+                    confine: None,
                 },
                 ctx,
             )
@@ -1633,6 +1648,16 @@ pub(crate) struct SessionCall<'a> {
     pub tree: Option<kordlet_targets::worktree::wtlock::TreeRecorder>,
     /// The job the session runs for; a driver that labels the provider's own session list with it (Paseo) reads it.
     pub job_id: String,
+    /// What the session's OS profile also denies and gives back (a model call's workspace, `super::model_call`).
+    pub confine: Option<Confinement>,
+}
+
+/// Paths a session's OS profile denies besides its standard ones, and denied ones it may read after all (the
+/// provider's own login store, which the CLI reads to sign in).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Confinement {
+    pub deny: Vec<PathBuf>,
+    pub allow: Vec<PathBuf>,
 }
 
 /// The hosts a provider's CLI reaches by default, when its enrollment names none (`api_hosts`): its model API and the

@@ -4,9 +4,10 @@ package = "MC-01"
 
 [added]
 kordlet-types = 2
-kordlet-domain = 5
+kordlet-domain = 8
 kordlet-controller = 3
-kordlet-worker = 7
-kordlet-exec = 1
+kordlet-worker = 9
+kordlet-exec = 2
 kordlet-eval = 4
 kordlet-cli = 1
+kordlet-compat-v1 = 1

@@ -841,9 +841,12 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 "evidence_answer" if !probe::evidence_supported(&cli, &cfg, &self.opts.env, runner) => {
                     return Err(code(FailureClass::Env, "preflight_failed"));
                 }
-                "brainstorm" | "model_call"
-                    if probe::isolation(&cli, probe::Isolation::Brainstorm, &binary, runner).is_err() =>
-                {
+                "brainstorm" if probe::isolation(&cli, probe::Isolation::Brainstorm, &binary, runner).is_err() => {
+                    return Err(code(FailureClass::Env, "preflight_failed"));
+                }
+                // A model call needs a context-only answer's flags (no saved session, no rules) and a brainstorm's
+                // feature switches.
+                "model_call" if probe::model_call_isolation(&cli, &binary, runner).is_err() => {
                     return Err(code(FailureClass::Env, "preflight_failed"));
                 }
                 _ => {}

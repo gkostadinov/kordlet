@@ -17,11 +17,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-/// How long a queue call waits for the controller: longer than it waits for its writer (30 s) plus storing the
-/// payload.
-pub const QUEUE_WAIT: Duration = Duration::from_secs(60);
-/// How long the improver waits for a call by default: the workspace session's bound, the time a call may wait for a
-/// worker, and a margin.
+/// How long a queue request waits for the controller's answer: a pass never waits longer for a model call.
+pub const QUEUE_WAIT: Duration = Duration::from_secs(15);
+/// How long a call may stay in flight before the improver drops it (its answer is collected on later passes, never
+/// waited for): the workspace session's bound, the time a call may wait for a worker, and a margin.
 pub const DEFAULT_WAIT: Duration =
     Duration::from_secs(kordlet_types::model_call::DEFAULT_WORKSPACE_TIMEOUT_S + 1_800 + 120);
 /// The improver's configuration name for this route.
@@ -110,12 +109,12 @@ impl ModelCallChannel for ControllerModelCalls {
     }
 }
 
-/// The improver's model over workspace calls on a worker's harness login.
+/// The improver's model over workspace calls on a worker's harness login: it queues a call and reads it back, each in
+/// one short request to the controller, and never waits for the call itself (`crate::improver::improve_workspace`
+/// collects it on a later pass).
 pub struct WorkspaceImprover {
     channel: Arc<dyn ModelCallChannel>,
     harness: String,
-    wait: Duration,
-    poll: Duration,
 }
 
 impl WorkspaceImprover {
@@ -123,16 +122,7 @@ impl WorkspaceImprover {
         WorkspaceImprover {
             channel,
             harness: "codex".into(),
-            wait: DEFAULT_WAIT,
-            poll: Duration::from_secs(5),
         }
-    }
-
-    /// The improver with another wait for each call and poll interval.
-    pub fn with_wait(mut self, wait: Duration, poll: Duration) -> WorkspaceImprover {
-        self.wait = wait;
-        self.poll = poll;
-        self
     }
 }
 
@@ -141,25 +131,26 @@ impl crate::improver::WorkspaceModel for WorkspaceImprover {
         format!("{CODEX_LOGIN}/{}", self.harness)
     }
 
-    fn run(&self, key: &str, prompt: &str, files: &BTreeMap<String, String>) -> Result<Value, String> {
+    fn submit(&self, key: &str, prompt: &str, files: &BTreeMap<String, String>) -> Result<String, String> {
         let call = json!({"mode": "workspace", "prompt": prompt, "files": files, "purpose": "improve",
             "idempotency_key": key});
-        let job = self.channel.queue(&call)?;
-        let deadline = std::time::Instant::now() + self.wait;
-        loop {
-            let answer = self.channel.result(&job)?;
-            if answer.finished {
-                if answer.succeeded {
-                    return answer.output.ok_or_else(|| "the model call has no output".into());
-                }
-                let (category, message) = answer.failure.unwrap_or_else(|| ("runtime".into(), String::new()));
-                return Err(format!("the model call {job} failed ({category}): {message}"));
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(format!("the model call {job} did not finish in time"));
-            }
-            std::thread::sleep(self.poll);
+        self.channel.queue(&call)
+    }
+
+    fn poll(&self, job: &str) -> Result<Option<Result<Value, String>>, String> {
+        let answer = self.channel.result(job)?;
+        if !answer.finished {
+            return Ok(None);
         }
+        if answer.succeeded {
+            return Ok(Some(
+                answer.output.ok_or_else(|| "the model call has no output".to_string()),
+            ));
+        }
+        let (category, message) = answer.failure.unwrap_or_else(|| ("runtime".into(), String::new()));
+        Ok(Some(Err(format!(
+            "the model call {job} failed ({category}): {message}"
+        ))))
     }
 }
 
@@ -243,18 +234,31 @@ pub(crate) mod tests {
             Ok(json!({"action": "finish", "summary": "nothing"})),
             Err(("quota".into(), "usage limit".into())),
         ]);
-        let model = WorkspaceImprover::new(fake.clone()).with_wait(Duration::from_secs(1), Duration::from_millis(1));
+        let model = WorkspaceImprover::new(fake.clone());
         let mut files = BTreeMap::new();
         files.insert("weaknesses/ranked.json".to_string(), "[]".to_string());
-        let first = model.run("improve-1:1", "p", &files).unwrap();
-        assert_eq!(first["action"], "finish");
+        let job = model.submit("improve-1:1", "p", &files).unwrap();
         assert_eq!(
-            model.run("improve-1:1", "p", &files).unwrap(),
-            first,
+            model.submit("improve-1:1", "p", &files).unwrap(),
+            job,
             "the same key, the same call"
         );
-        let failed = model.run("improve-1:2", "p", &files).unwrap_err();
+        let first = model.poll(&job).unwrap().unwrap().unwrap();
+        assert_eq!(first["action"], "finish");
+        let other = model.submit("improve-1:2", "p", &files).unwrap();
+        let failed = model.poll(&other).unwrap().unwrap().unwrap_err();
         assert!(failed.contains("quota"), "{failed}");
+        let running = FakeCalls::default();
+        running
+            .done
+            .lock()
+            .unwrap()
+            .insert("job-x".into(), CallAnswer::default());
+        assert_eq!(
+            WorkspaceImprover::new(Arc::new(running)).poll("job-x").unwrap(),
+            None,
+            "still running"
+        );
         let queued = fake.queued.lock().unwrap();
         assert_eq!(queued.len(), 2);
         assert_eq!(queued[0]["mode"], "workspace");

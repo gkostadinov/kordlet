@@ -39,6 +39,8 @@ fn controller(data: &std::path::Path, run: &std::path::Path, extra: Value) -> Ha
         section[k] = v;
     }
     cfg.domain = kordlet_domain::config::Config::from_v1(&json!({"model_calls": section}));
+    // Model-call workers attest their user in link beats.
+    cfg.flags.set(kordlet_types::Flag::LinkV2, true);
     start(journal, clock, cfg, Extensions::default())
 }
 
@@ -60,6 +62,32 @@ async fn register(h: &Handle) {
         },
     )
     .await;
+    // Its link beat attests the user it runs as (not the controller's) and a host of its own.
+    let beat = kordlet_domain::command::link::Cmd::Beat {
+        worker_id: "worker-1".into(),
+        boot: 1,
+        sequence: 1,
+        telemetry: json!({"model_calls": {"uid": 4_000_001u64, "boot": "another-host-boot"}}),
+        held: Vec::new(),
+    };
+    h.submit(Submission::new(Command::Link(beat), Actor::new("node:worker-1")))
+        .await
+        .expect("accepted");
+    // The controller records its own user and host at start.
+    for _ in 0..200 {
+        if h.live()
+            .volatile(
+                kordlet_domain::model_call::HOST_KIND,
+                kordlet_domain::model_call::HOST_ID,
+                kordlet_domain::model_call::HOST_FACT,
+            )
+            .is_some()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the controller recorded its own user");
 }
 
 /// worker-1 claims the next job; its claim reply as the claim route sends it (with the payload attached).

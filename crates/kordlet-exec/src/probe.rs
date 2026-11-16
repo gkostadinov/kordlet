@@ -255,6 +255,14 @@ pub fn isolation(
 
 /// Whether a context-only answer is supported (`adapters.evidence_supported`): not switched off, not disabled, no
 /// extra enrollment argv (it could weaken the isolation), and the isolation probe passes. Any error is `false`.
+/// Whether a CLI can run a model call's workspace session (`kordlet_types::model_call`): a context-only answer's
+/// flags (no user configuration, no execution rules, no saved session) and a brainstorm's feature switches. Fails
+/// closed like [`isolation`].
+pub fn model_call_isolation(cli: &CliSpec, binary: &Path, runner: &dyn ProbeRunner) -> Result<(), ProbeFailure> {
+    isolation(cli, Isolation::Evidence, binary, runner)?;
+    isolation(cli, Isolation::Brainstorm, binary, runner)
+}
+
 pub fn evidence_supported(cli: &CliSpec, cfg: &ExecutorConfig, env: &Env, runner: &dyn ProbeRunner) -> bool {
     // The private opt-out precedes any binary or help probing.
     if !cfg.context_only_enabled || !cfg.enabled || !cfg.args.is_empty() {
@@ -419,6 +427,35 @@ mod tests {
                 missing: "memories".into()
             }
         );
+    }
+
+    // A model call's session needs the flags that keep it from being saved or ruled (`--ephemeral`,
+    // `--ignore-rules`): a CLI without them runs none.
+    #[test]
+    fn a_model_call_needs_the_ephemeral_and_rule_free_flags() {
+        let cli = codex().cli.unwrap();
+        let features = cli
+            .evidence_features
+            .iter()
+            .map(|f| format!("{f}  stable  true"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let probe = |help: String| {
+            fake(vec![
+                (vec!["exec", "--help"], Some(help)),
+                (vec!["features", "list"], Some(features.clone())),
+            ])
+        };
+        let full = cli.evidence_flags.join(" ");
+        assert!(model_call_isolation(&cli, Path::new("codex"), &probe(full.clone())).is_ok());
+        for flag in ["--ephemeral", "--ignore-rules"] {
+            let without = full.replace(flag, "");
+            assert!(
+                model_call_isolation(&cli, Path::new("codex"), &probe(without.clone())).is_err(),
+                "{flag}"
+            );
+            assert!(isolation(&cli, Isolation::Brainstorm, Path::new("codex"), &probe(without)).is_ok());
+        }
     }
 
     #[test]

@@ -147,6 +147,9 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             // `WorkflowTemplates`: a template run whose phase approval was decided without its reaction resumes here.
             let resumed = on_top(ctx, &decision.events, crate::workflow::engine::sweep);
             decision.events.extend(resumed);
+            // A model call that waited past its deadline is failed, so it never runs late or holds the queue.
+            let expired = on_top(ctx, &decision.events, crate::model_call::expire);
+            decision.events.extend(expired);
             Ok(decision)
         }
         Cmd::Started { last_alive } => {

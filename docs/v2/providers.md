@@ -177,8 +177,16 @@ user. It queues a `model_call` step instead, and only a worker the owner allowli
   private directory with no repository and no tools (the isolation of a context-only answer). It checks the answer
   against the schema and returns the JSON.
 - `workspace` mode also sends a bundle of text files (at most 1000 files and 4 MiB). The worker writes them read-only
-  under `input/`, gives the session one writable `out/` directory and returns `out/result.json` only (at most 64 KiB).
-  A session that changed anything outside `out/` is refused.
+  under `input/`, gives the session one writable `out/` directory and returns `out/result.json` only (at most 64 KiB,
+  read without following a link). A session that changed anything outside `out/` is refused.
+
+Every call runs with no saved session (`--ephemeral`), no execution rules and no user configuration, so nothing of it
+stays in the worker's Codex history. A workspace session runs only under Kordlet's OS profile; a worker that cannot
+apply it runs none. The profile lets the session write its own directory and nothing else, not even `/tmp`. Under the
+home directory it reads only its directory, Codex's login store and the Codex installation. It cannot read the
+worker's state, the other calls' and worktrees' directories or any project. Codex must read its own login, so the
+session could read it too. An output that holds a credential-shaped key, a secret-shaped value or any value of the
+login file is therefore refused whole. The worker removes leftover call directories when it starts.
 
 The payload stays in the controller's content store, and the step names only its digest. The worker that claims the
 step receives the payload with its claim and nothing else.
@@ -188,18 +196,24 @@ A call is offered only to a worker that meets all of these conditions:
 - `[policy.model_calls] workers` names it.
 - It opted in locally (`model_calls = true` in its own configuration).
 - It offers the harness and is online.
-- It does not run as the controller's own OS user on the controller's host. A worker whose `machine` is
-  `controller_machine` must attest a dedicated user of its own.
+- Its link beat, at most a minute old, attests the OS user it runs as and its host's boot identity. Model-call workers
+  therefore need link v2.
+- It does not run as root, and not as the controller's own OS user on the controller's host. The controller records its
+  own user and boot identity at start, and compares hosts by boot identity, not by name. A worker whose `machine` is
+  `controller_machine` also counts as on the controller's host.
+
+A call that waits past its deadline (its session's bound plus `queue_wait_s`) is failed by the controller and holds no
+place in the queue.
 
 | Key | Meaning |
 |---|---|
 | `workers` | The worker ids a model call may run on. Required |
-| `controller_machine` | The controller's host, as workers name their `machine`. Required |
+| `controller_machine` | The controller's host, as workers name their `machine`: also treated as the controller's host. Optional |
 | `harness` | `codex` (the only harness for now). Default `codex` |
 | `max_per_hour`, `max_per_day` | Calls queued per rolling hour and day, whatever became of them. Default 20 and 100 |
 | `max_concurrent` | Calls running at once. Default 1 |
 | `backoff_s`, `backoff_max_s` | After a usage or rate limit, no call is queued or started for `backoff_s`. Each further limit in a row doubles the pause, up to `backoff_max_s`. A success resets the count. Default 1800 and 21600 |
-| `queue_wait_s` | How long a call may wait for a worker before the worker refuses it unrun. Default 1800 |
+| `queue_wait_s` | How long a call may wait for a worker before the controller fails it unrun. Default 1800 |
 
 The subscription is shared with the owner's own use, so the caps are conservative. Spend counts as subscription use,
 never dollars. Each call's token usage is in its step result. The admin socket's `model-calls` op shows the caps,
@@ -209,14 +223,15 @@ The consolidator uses model calls when they are configured and no `model_provide
 improver uses them with `improver = "codex-login"` in the eval configuration, which also needs `controller_run_dir`.
 Each improver attempt is one `workspace` call. The files are the trace tree the improver may read: the dev split, the
 archive and the weaknesses, never a gate or sealed case. The worker returns the proposal in the JSON shape
-`kit_propose` takes, and it then goes through the same checks. As before, the improver runs only in `shadow` or `auto`
-on a custody-isolated host, so `observe` and `off` issue no call.
+`kit_propose` takes, and it then goes through the same checks. The eval role never waits for a call: a pass queues it,
+later passes collect it, and a rejected proposal is queued again with the reasons, up to three attempts. A call still
+in flight after `[model_calls] wait_s` is dropped. As before, the improver runs only in `shadow` or `auto` on a
+custody-isolated host, so `observe` and `off` issue no call.
 
 ```toml
 # kordlet.toml
 [policy.model_calls]
 workers = ["worker-ubuntu"]
-controller_machine = "ctl-host"
 max_per_hour = 20
 max_per_day = 100
 max_concurrent = 1

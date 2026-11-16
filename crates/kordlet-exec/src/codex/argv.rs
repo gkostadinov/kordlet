@@ -55,8 +55,10 @@ pub fn exec(spec: &ExecArgv<'_>) -> Result<Vec<String>, ArgvError> {
     }
     let evidence = stage == "evidence_answer";
     // A model call's workspace session (`kordlet_types::model_call`) keeps its tools but nothing of the owner's
-    // configuration: a brainstorm's isolation, in a workspace-write sandbox of its private directory.
-    let brainstorm = stage == "brainstorm" || stage == kordlet_types::model_call::STAGE;
+    // configuration, no execution rules and no saved session: a brainstorm's features off, a context-only answer's
+    // flags, in a workspace-write sandbox of its private directory that writes no temporary directory.
+    let model_call = stage == kordlet_types::model_call::STAGE;
+    let brainstorm = stage == "brainstorm" || model_call;
     if brainstorm && !spec.args.is_empty() {
         return Err(ArgvError(
             "Brainstorm isolation does not accept additional harness arguments".into(),
@@ -83,7 +85,7 @@ pub fn exec(spec: &ExecArgv<'_>) -> Result<Vec<String>, ArgvError> {
     }
     argv.extend(["-C".into(), spec.cwd.to_string_lossy().into_owned()]);
     if evidence || brainstorm {
-        if evidence {
+        if evidence || model_call {
             argv.extend(
                 [
                     "--ignore-user-config",
@@ -117,6 +119,17 @@ pub fn exec(spec: &ExecArgv<'_>) -> Result<Vec<String>, ArgvError> {
             ]
             .map(String::from),
         );
+        if model_call {
+            argv.extend(
+                [
+                    "-c",
+                    "sandbox_workspace_write.exclude_slash_tmp=true",
+                    "-c",
+                    "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                ]
+                .map(String::from),
+            );
+        }
     }
     if let Some(model) = spec.model.filter(|m| !m.is_empty()) {
         argv.extend(["--model".into(), model.to_string()]);
@@ -211,9 +224,13 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--sandbox", "workspace-write"]), "{a:?}");
         for flag in [
             "--ignore-user-config",
+            "--ignore-rules",
+            "--ephemeral",
             "--strict-config",
             "mcp_servers={}",
             "web_search=\"disabled\"",
+            "sandbox_workspace_write.exclude_slash_tmp=true",
+            "sandbox_workspace_write.exclude_tmpdir_env_var=true",
         ] {
             assert!(a.contains(&flag.to_string()), "{flag}");
         }

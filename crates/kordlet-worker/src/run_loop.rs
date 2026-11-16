@@ -693,6 +693,9 @@ pub(crate) struct Linked {
     replay: Option<Arc<ReplayAttester>>,
     /// What the beats attest of the node's routes.
     routes: Option<Arc<RouteAttester>>,
+    /// The owner opted this worker in to model calls: the beats attest its OS user and host
+    /// (`crate::execute::model_call::attestation`).
+    model_calls: bool,
     /// Set, for good, once the controller answered that it has no link v2.
     v1: AtomicBool,
     held: Mutex<BTreeMap<String, HeldJob>>,
@@ -1396,6 +1399,7 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
                     capacity,
                     replay: l.replay,
                     routes: l.routes,
+                    model_calls: cfg.model_calls(),
                     v1: AtomicBool::new(false),
                     held: Mutex::new(BTreeMap::new()),
                     down: Mutex::new(VecDeque::new()),
@@ -1727,6 +1731,9 @@ fn renew(sup: &Supervisor, linked: &Linked) {
     if let Some(attester) = &linked.replay {
         attester.refresh_if_due(sup.clock.now().0);
         telemetry["replay"] = attester.telemetry();
+    }
+    if linked.model_calls {
+        telemetry["model_calls"] = crate::execute::model_call::attestation();
     }
     if let Some(routes) = &linked.routes {
         routes.refresh_if_due(sup.clock.now().0.div_euclid(1_000_000));

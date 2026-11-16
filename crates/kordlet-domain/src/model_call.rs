@@ -2,8 +2,8 @@
 //! one, and the backoff after a usage limit.
 //!
 //! **Configuration.** `[policy.model_calls]` in the controller's configuration ([`Settings`]): the workers a model call
-//! may run on (`workers`, an explicit allowlist), the harness (`codex`), the controller's own machine as workers name
-//! theirs (`controller_machine`), and the caps that keep the owner's shared subscription usable for the owner:
+//! may run on (`workers`, an explicit allowlist), the harness (`codex`), optionally the controller's own machine as
+//! workers name theirs (`controller_machine`), and the caps that keep the owner's shared subscription usable:
 //! `max_per_hour` (20), `max_per_day` (100), `max_concurrent` (1), and the first backoff after a usage limit
 //! (`backoff_s`, 1800, doubling per consecutive limit up to `backoff_max_s`, 6 h). Without the section no model call
 //! is queued or offered.
@@ -14,14 +14,17 @@
 //! store; the step names its digest only. [`queue`] refuses while a backoff is in force, once [`MAX_QUEUED`] are
 //! waiting, and once the hour's or the day's cap is reached (every queued call counts, whatever became of it; an
 //! idempotent repeat does not). A call is one run of kind [`RUN_KIND`] with one step, one attempt, no project and no
-//! checkout, in the background lane; it is never retried.
+//! checkout, in the background lane; it is never retried. A call still waiting at its `expires_at` (its session's
+//! bound plus `queue_wait_s` after it was queued) is failed by the controller's tick ([`expire`]) and offered to no
+//! worker; only unexpired calls count toward [`MAX_QUEUED`].
 //!
 //! **Who takes it** ([`gate`], [`worker_allows`]): nothing while a backoff is in force or `max_concurrent` calls run;
 //! then only an online worker that is in `workers`, names [`kordlet_types::model_call::CAPABILITY`] in its
-//! registration (the worker's own opt-in), offers the harness, is enabled, has a free slot, and is not the
-//! controller's own OS user on the controller's host: a worker whose machine is `controller_machine` must attest (in
-//! its link beat's replay attestation, at most a minute old) a dedicated user other than the controller's
-//! ([`HOST_KIND`], recorded by the controller at start), or it takes none.
+//! registration (the worker's own opt-in), offers the harness, is enabled, has a free slot, and attests in its link
+//! beat (at most a minute old, [`ATTESTED`]) the OS user it runs as and its host's boot identity. Root never takes one,
+//! and a worker on the controller's host (the same boot identity as the controller's own record, [`HOST_KIND`], or the
+//! machine named `controller_machine`) takes one only as another user than the controller's. Without the controller's
+//! record, or the worker's attestation, no worker takes one.
 //!
 //! **Backoff** ([`after_failure`]): a call that failed with the `quota` category (the harness reported a usage or
 //! rate limit) starts or extends the backoff; a success ends the run of limits ([`after_success`]).
@@ -51,13 +54,20 @@ pub const SUBMISSIONS: &str = "model_calls";
 pub const MAX_QUEUED: usize = 8;
 /// The longest idempotency key.
 pub const IDEM_KEY_MAX: usize = 128;
-/// Where the controller records its own OS user for [`worker_allows`]: a volatile value
-/// (`model_call_host`/`controller`/`uid`), `{"uid": <n>}`.
+/// Where the controller records its own OS user and host for [`worker_allows`]: a volatile value
+/// (`model_call_host`/`controller`/`uid`), `{"uid": <n>, "boot": <the host's boot identity>}`.
 pub const HOST_KIND: EntityKind = EntityKind::new("model_call_host");
 /// See [`HOST_KIND`].
 pub const HOST_ID: &str = "controller";
 /// See [`HOST_KIND`].
 pub const HOST_FACT: &str = "uid";
+/// The volatile key (`link`/`<worker id>`) of what a worker's last link beat attests for model calls: `{"uid", "boot",
+/// "at"}` (`crate::command::link`).
+pub const ATTESTED: &str = "model_calls_attested";
+/// How old that attestation may be.
+pub const ATTESTATION_MAX_AGE_US: i64 = 60 * 1_000_000;
+/// How far apart two boot times may be and still name one host's boot (as the worker's boot identity compares them).
+pub const BOOT_SLACK_S: i64 = 120;
 
 const HOUR_US: i64 = 3_600 * 1_000_000;
 const DAY_US: i64 = 24 * HOUR_US;
@@ -67,7 +77,7 @@ const DAY_US: i64 = 24 * HOUR_US;
 pub struct Settings {
     pub workers: Vec<String>,
     pub harness: String,
-    pub controller_machine: String,
+    pub controller_machine: Option<String>,
     pub max_per_hour: u32,
     pub max_per_day: u32,
     pub max_concurrent: u32,
@@ -117,12 +127,17 @@ impl Settings {
             Some(Value::String(h)) if HARNESSES.contains(&h.as_str()) => h.clone(),
             Some(_) => return Err("model_calls.harness must be \"codex\"".into()),
         };
-        let controller_machine = obj
-            .get("controller_machine")
-            .and_then(Value::as_str)
-            .filter(|m| crate::sched::eligible::is_identifier(m))
-            .ok_or("model_calls.controller_machine must name the controller's host as workers name their machine")?
-            .to_string();
+        let controller_machine = match obj.get("controller_machine") {
+            None => None,
+            Some(v) => Some(
+                v.as_str()
+                    .filter(|m| crate::sched::eligible::is_identifier(m))
+                    .ok_or(
+                        "model_calls.controller_machine must name the controller's host as workers name their machine",
+                    )?
+                    .to_string(),
+            ),
+        };
         let number = |key: &str, default: u64, range: std::ops::RangeInclusive<u64>| -> Result<u64, String> {
             match obj.get(key) {
                 None => Ok(default),
@@ -265,7 +280,11 @@ pub fn admits(view: &dyn View, config: &Config, now: TsUs) -> Result<Settings, R
                 .unwrap_or("the harness reported a limit")
         )));
     }
-    let queued = view.queued_steps().iter().filter(|s| s.stage() == STAGE).count();
+    let queued = view
+        .queued_steps()
+        .iter()
+        .filter(|s| s.stage() == STAGE && !expired(&s.to_v1(), now))
+        .count();
     if queued >= MAX_QUEUED {
         return Err(Rejection::Conflict(
             "As many model calls are waiting as may be; wait for some to finish".into(),
@@ -416,12 +435,66 @@ pub fn queue(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, R
     Ok(decision)
 }
 
-/// Why no worker may take a model call now, if none may: not configured, a backoff in force, or `max_concurrent`
-/// calls running (`running` holds the running steps' documents).
-pub fn gate(view: &dyn View, config: &Config, running: &[Value], now: TsUs) -> Option<String> {
+/// Whether the model call `job` (its step document) waited past its `expires_at`.
+pub fn expired(job: &Value, now: TsUs) -> bool {
+    job.pointer(&format!("/{STEP_FIELD}/expires_at"))
+        .and_then(Value::as_f64)
+        .is_none_or(|t| t <= crate::lease::v1_time(now))
+}
+
+/// Fails every queued model call that waited past its `expires_at`, and finishes its run: the controller's tick
+/// (`command::system::Cmd::Tick`), so a call whose worker went away never fills the queue or runs late.
+pub fn expire(ctx: &mut Ctx<'_>) -> Vec<NewEvent> {
+    let mut out = Vec::new();
+    let due: Vec<_> = ctx
+        .view
+        .queued_steps()
+        .into_iter()
+        .filter(|s| s.stage() == STAGE && expired(&s.to_v1(), ctx.now))
+        .collect();
+    for step in due {
+        let Some(run) = ctx.view.run(step.run_id()) else {
+            continue;
+        };
+        let summary = "The model call waited past its deadline for a worker; it was not run.";
+        let mut set = Map::new();
+        set.insert("status".into(), Value::from("failed"));
+        set.insert(
+            "result".into(),
+            json!({"ok": false, "summary": summary, "error": "model_call_expired",
+                "data": {"failure": {"category": "runtime", "message": summary}}}),
+        );
+        set.insert("finished_at".into(), Value::from(crate::lease::v1_now(ctx.now)));
+        let mut events = vec![crate::view::fields_set(
+            crate::entities::step::KIND,
+            step.id(),
+            set,
+            vec![],
+        )];
+        let mut data = Map::new();
+        data.insert("job_id".into(), Value::from(step.id()));
+        data.insert("stage".into(), Value::from(STAGE));
+        data.insert("summary".into(), Value::from(summary));
+        events.extend(v1_event("job.failed", data, Some(run.id())));
+        let all: Vec<NewEvent> = out.iter().chain(events.iter()).cloned().collect();
+        let finished = crate::engine::on_top(ctx, &all, |c| {
+            crate::pipeline::finish_run(c, &run, crate::entities::run::RunStatus::Failed, summary, None)
+        });
+        out.extend(events);
+        out.extend(finished);
+    }
+    out
+}
+
+/// Why no worker may take the model call `job` now, if none may: not configured, past its `expires_at`, a backoff
+/// in force, or `max_concurrent` calls running (`running` holds the running steps' documents).
+pub fn gate(view: &dyn View, config: &Config, job: &Value, running: &[Value], now: TsUs) -> Option<String> {
     let Some(settings) = Settings::of(config) else {
         return Some("model calls are not configured".into());
     };
+    if expired(job, now) {
+        return Some("the model call waited past its deadline".into());
+    }
     if let Some(until) = State::of(view).backing_off(now) {
         return Some(format!(
             "model calls back off until {}",
@@ -478,9 +551,12 @@ pub fn worker_allows(
         return Err("the worker's node is disabled".into());
     }
     let machine = w.get("machine").and_then(Value::as_str).unwrap_or_default();
-    if machine.is_empty() || machine.eq_ignore_ascii_case(&settings.controller_machine) {
-        another_user_on_the_controller_host(view, id, now)?;
-    }
+    let named = machine.is_empty()
+        || settings
+            .controller_machine
+            .as_deref()
+            .is_some_and(|m| machine.eq_ignore_ascii_case(m));
+    not_the_controllers_user(view, id, named, now)?;
     match crate::sched::eligible::last_seen(view, w) {
         Some(seen) if now.0 as f64 / 1e6 - seen <= config.fresh_seconds as f64 => {}
         _ => return Err("the worker is offline".into()),
@@ -498,31 +574,51 @@ pub fn worker_allows(
     Ok(())
 }
 
-/// A worker on the controller's host takes a model call only when its fresh replay attestation says it runs as a
-/// dedicated user that is not the controller's own.
-fn another_user_on_the_controller_host(view: &dyn View, worker_id: &str, now: TsUs) -> Result<(), String> {
-    let controller = view
+/// Whether two boot identities name one host's boot: the same kernel boot id, or two boot times (`up:<secs>`) within
+/// [`BOOT_SLACK_S`]. An empty or unreadable one matches anything (fails closed: treated as the controller's host).
+pub fn same_boot(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    match (a.strip_prefix("up:"), b.strip_prefix("up:")) {
+        (Some(x), Some(y)) => match (x.parse::<i64>(), y.parse::<i64>()) {
+            (Ok(x), Ok(y)) => x.abs_diff(y) <= BOOT_SLACK_S as u64,
+            _ => true,
+        },
+        _ => a == b,
+    }
+}
+
+/// Every model-call worker attests, in a link beat at most [`ATTESTATION_MAX_AGE_US`] old, the uid it runs as and its
+/// host's boot identity. Root never takes a call; a worker on the controller's host (the same boot identity as the
+/// controller's own record, or `named` so) takes one only as another user than the controller's. Without the
+/// controller's record or the worker's attestation, it takes none.
+fn not_the_controllers_user(view: &dyn View, worker_id: &str, named: bool, now: TsUs) -> Result<(), String> {
+    let host = view
         .volatile(HOST_KIND, HOST_ID, HOST_FACT)
-        .and_then(|f| f.get("uid").and_then(Value::as_u64))
-        .ok_or("the worker is on the controller's host and the controller has not recorded its own user")?;
+        .ok_or("the controller has not recorded its own user and host")?;
+    let controller_uid = host
+        .get("uid")
+        .and_then(Value::as_u64)
+        .ok_or("the controller has not recorded its own user")?;
+    let controller_boot = host.get("boot").and_then(Value::as_str).unwrap_or_default();
     let attested = view
-        .volatile(
-            crate::command::link::LINK,
-            worker_id,
-            crate::command::link::REPLAY_ATTESTED,
-        )
+        .volatile(crate::command::link::LINK, worker_id, ATTESTED)
         .filter(|a| {
             a.get("at")
                 .and_then(Value::as_i64)
-                .is_some_and(|at| now.0.saturating_sub(at) <= crate::sched::eligible::REPLAY_ATTESTATION_MAX_AGE_US)
+                .is_some_and(|at| now.0.saturating_sub(at) <= ATTESTATION_MAX_AGE_US)
         })
-        .ok_or("the worker is on the controller's host and attests no OS user of its own")?;
+        .ok_or("the worker attests no OS user and host of its own (it needs link v2)")?;
     let uid = attested
         .get("uid")
         .and_then(Value::as_u64)
-        .filter(|_| attested.get("dedicated_user") == Some(&Value::Bool(true)))
-        .ok_or("the worker is on the controller's host and does not run as a dedicated user")?;
-    if uid == controller {
+        .ok_or("the worker attests no OS user")?;
+    if uid == 0 {
+        return Err("the worker runs as root".into());
+    }
+    let boot = attested.get("boot").and_then(Value::as_str).unwrap_or_default();
+    if (named || same_boot(controller_boot, boot)) && uid == controller_uid {
         return Err("the worker runs as the controller's own user on the controller's host".into());
     }
     Ok(())
@@ -584,12 +680,31 @@ mod tests {
 
     const DIGEST: &str = "ab";
 
+    /// The controller's own record: uid 990 on the host booted as `boot-ctl`.
     fn configured(w: &mut World, extra: Value) {
         let mut section = json!({"workers": ["worker-1"], "controller_machine": "ctl-host"});
         for (k, v) in extra.as_object().cloned().unwrap_or_default() {
             section[k] = v;
         }
         w.config.v1.insert(CONFIG_KEY.into(), section);
+        w.view.volatile.insert(
+            (HOST_KIND.as_str().into(), HOST_ID.into(), HOST_FACT.into()),
+            json!({"uid": 990, "boot": "boot-ctl"}),
+        );
+    }
+
+    /// What `worker`'s link beat attests now: its uid and its host's boot.
+    fn attest(w: &mut World, worker: &str, uid: u64, boot: &str) {
+        w.view.volatile.insert(
+            ("link".into(), worker.into(), ATTESTED.into()),
+            json!({"uid": uid, "boot": boot, "at": w.now.0}),
+        );
+    }
+
+    /// worker-1 is online and attests afresh, as uid 1001 on another host.
+    fn fresh(w: &mut World) {
+        w.view.seen.insert("worker-1".into(), w.now);
+        attest(w, "worker-1", 1001, "boot-b");
     }
 
     fn call(requester: &str) -> Value {
@@ -625,12 +740,13 @@ mod tests {
         )
     }
 
-    /// An allowlisted worker that opted in and offers codex, on another machine than the controller.
+    /// A worker that opted in and offers codex, online, attesting uid 1001 on a host of its own.
     fn opted_in(w: &mut World, id: &str, machine: &str) {
         let doc = json!({"id": id, "machine": machine, "harnesses": ["codex"], "projects": [], "capacity": 1,
             "capabilities": [CAPABILITY], "registered_at": "2023-11-14T22:00:00+00:00"});
         w.view.put(&Worker::from_v1(&doc).unwrap());
         w.view.seen.insert(id.to_string(), w.now);
+        attest(w, id, 1001, &format!("boot-{id}"));
     }
 
     fn claim(w: &mut World, worker: &str) -> Option<Value> {
@@ -652,22 +768,23 @@ mod tests {
         w.commit(&d);
     }
 
-    // The settings are read strictly: an allowlist and the controller's machine are required, the caps default to
-    // 20 an hour, 100 a day and 1 at a time.
+    // The settings are read strictly: an allowlist is required, the controller's machine is optional, the caps
+    // default to 20 an hour, 100 a day and 1 at a time.
     #[test]
-    fn the_settings_need_an_allowlist_and_the_controllers_machine_and_default_conservatively() {
+    fn the_settings_need_an_allowlist_and_default_conservatively() {
         assert_eq!(Settings::from_section(None), Ok(None));
-        let s = Settings::from_section(Some(&json!({"workers": ["w1"], "controller_machine": "ctl"})))
+        let s = Settings::from_section(Some(&json!({"workers": ["w1"]})))
             .unwrap()
             .unwrap();
         assert_eq!(
             (s.max_per_hour, s.max_per_day, s.max_concurrent, s.harness.as_str()),
             (20, 100, 1, "codex")
         );
+        assert_eq!(s.controller_machine, None);
         for bad in [
             json!({"controller_machine": "ctl"}),
             json!({"workers": [], "controller_machine": "ctl"}),
-            json!({"workers": ["w1"]}),
+            json!({"workers": ["w1"], "controller_machine": "not a name"}),
             json!({"workers": ["w1"], "controller_machine": "ctl", "harness": "omp"}),
             json!({"workers": ["w1"], "controller_machine": "ctl", "max_concurrent": 0}),
             json!({"workers": ["w1"], "controller_machine": "ctl", "backoff_s": 600, "backoff_max_s": 60}),
@@ -790,30 +907,14 @@ mod tests {
             "capacity": 1, "capabilities": [], "registered_at": "2023-11-14T22:00:00+00:00"});
         w.view.put(&Worker::from_v1(&doc).unwrap());
         w.view.seen.insert("worker-2".into(), w.now);
+        // worker-3, named the controller's machine, runs as the controller's own user: refused. Another user is
+        // taken, below, once worker-1 is busy and gone.
         opted_in(&mut w, "worker-3", "CTL-host");
+        attest(&mut w, "worker-3", 990, "boot-w3");
         let (job, run) = queued(&mut w, EVAL_ACTOR, call(EVAL_ACTOR));
         for worker in ["worker-0", "worker-2", "worker-3"] {
             assert!(claim(&mut w, worker).is_none(), "{worker}");
         }
-        // The controller's host: refused without its own recorded user, and while the worker attests the
-        // controller's user; taken once it attests a dedicated user of its own.
-        let attest = |w: &mut World, uid: u64| {
-            w.view.volatile.insert(
-                (
-                    "link".into(),
-                    "worker-3".into(),
-                    crate::command::link::REPLAY_ATTESTED.into(),
-                ),
-                json!({"dedicated_user": true, "uid": uid, "at": w.now.0}),
-            );
-        };
-        attest(&mut w, 990);
-        assert!(claim(&mut w, "worker-3").is_none(), "no recorded controller user");
-        w.view.volatile.insert(
-            (HOST_KIND.as_str().into(), HOST_ID.into(), HOST_FACT.into()),
-            json!({"uid": 990}),
-        );
-        assert!(claim(&mut w, "worker-3").is_none(), "the controller's own user");
         opted_in(&mut w, "worker-1", "host-b");
         let job1 = claim(&mut w, "worker-1").expect("the allowlisted worker takes it");
         assert_eq!(job1["id"], job.as_str());
@@ -821,7 +922,7 @@ mod tests {
         assert_eq!(job1["project_config"], json!({}));
         assert!(job1.get("dispatch_workspace").is_none());
         // One at a time: a second call waits while the first runs, even for another eligible worker.
-        attest(&mut w, 991);
+        attest(&mut w, "worker-3", 991, "boot-w3");
         queued(&mut w, EVAL_ACTOR, call(EVAL_ACTOR));
         assert!(claim(&mut w, "worker-3").is_none(), "max_concurrent is 1");
         finish(
@@ -834,10 +935,98 @@ mod tests {
         assert_eq!(w.view.run(&run).unwrap().to_v1()["status"], "completed");
         // worker-1 goes offline, so the next call's route names worker-3.
         w.view.seen.insert("worker-1".into(), TsUs(0));
+        w.view.seen.insert("worker-3".into(), w.now);
         assert!(
             claim(&mut w, "worker-3").is_some(),
-            "a dedicated user on the controller's host"
+            "another user on the controller's host"
         );
+    }
+
+    // Every model-call worker attests its uid and host in a fresh link beat; the host is compared by boot identity, not
+    // by name: a worker on the controller's host under another machine name, as the controller's own user, is refused,
+    // and so is root anywhere, a stale or missing attestation, and every worker before the controller recorded its own.
+    #[test]
+    fn the_controllers_host_is_known_by_its_boot_and_every_worker_attests_its_user() {
+        let mut w = World::new();
+        configured(&mut w, json!({"workers": ["worker-1"], "max_per_hour": 50}));
+        opted_in(&mut w, "worker-1", "another-name");
+        let (job, _) = queued(&mut w, EVAL_ACTOR, call(EVAL_ACTOR));
+        let doc = w.view.step(&job).unwrap().to_v1();
+        let allows = |w: &World| {
+            let me = w.view.worker("worker-1").unwrap().to_v1();
+            worker_allows(&w.view, &w.config, &doc, &me, &[], w.now)
+        };
+        assert!(allows(&w).is_ok());
+        for (uid, boot, why) in [(990, "boot-ctl", "the controller's own user"), (0, "boot-b", "root")] {
+            attest(&mut w, "worker-1", uid, boot);
+            assert!(allows(&w).unwrap_err().contains(why), "{uid} {boot}");
+        }
+        // A boot time within the slack is the same host; one far apart is another.
+        w.view.volatile.insert(
+            (HOST_KIND.as_str().into(), HOST_ID.into(), HOST_FACT.into()),
+            json!({"uid": 990, "boot": "up:1000"}),
+        );
+        attest(&mut w, "worker-1", 990, "up:1100");
+        assert!(allows(&w).is_err());
+        attest(&mut w, "worker-1", 990, "up:9000");
+        assert!(allows(&w).is_ok(), "the same uid on another host");
+        assert!(same_boot("", "x") && same_boot("up:1", "up:100") && !same_boot("a", "b"));
+        // Stale, missing, or no controller record: none.
+        attest(&mut w, "worker-1", 1001, "boot-b");
+        w.advance(61.0);
+        w.view.seen.insert("worker-1".into(), w.now);
+        assert!(allows(&w).unwrap_err().contains("attests no"));
+        w.view
+            .volatile
+            .remove(&("link".into(), "worker-1".into(), ATTESTED.into()));
+        assert!(allows(&w).is_err());
+        attest(&mut w, "worker-1", 1001, "boot-b");
+        w.view
+            .volatile
+            .remove(&(HOST_KIND.as_str().into(), HOST_ID.into(), HOST_FACT.into()));
+        assert!(allows(&w).unwrap_err().contains("not recorded"));
+    }
+
+    // A call still waiting at its deadline is failed by the tick and its run finished; it is offered to no worker, and
+    // it no longer holds a place in the queue.
+    #[test]
+    fn the_tick_expires_a_call_that_waited_past_its_deadline_and_frees_the_queue() {
+        let mut w = World::new();
+        configured(
+            &mut w,
+            json!({"max_per_hour": 100, "max_per_day": 100, "queue_wait_s": 60}),
+        );
+        let mut jobs = Vec::new();
+        for _ in 0..MAX_QUEUED {
+            jobs.push(queued(&mut w, EVAL_ACTOR, call(EVAL_ACTOR)));
+        }
+        assert!(
+            submit(&mut w, EVAL_ACTOR, call(EVAL_ACTOR)).is_err(),
+            "the queue is full"
+        );
+        // Past the session's bound and the queue wait: refused to every worker, and no place in the queue.
+        w.advance((Mode::Answer.timeout_s(None) + 61) as f64);
+        opted_in(&mut w, "worker-1", "host-b");
+        assert!(
+            claim(&mut w, "worker-1").is_none(),
+            "an expired call is offered to no worker"
+        );
+        assert!(admits(&w.view, &w.config, w.now).is_ok(), "expired calls hold no place");
+        let tick = decide(
+            &mut w.ctx(),
+            Submission::new(Command::System(Cmd::Tick), Actor::new("system")),
+        )
+        .unwrap();
+        w.commit(&tick);
+        for (job, run) in &jobs {
+            let step = w.view.step(job).unwrap().to_v1();
+            assert_eq!(
+                (step["status"].as_str(), step["result"]["error"].as_str()),
+                (Some("failed"), Some("model_call_expired"))
+            );
+            assert_eq!(w.view.run(run).unwrap().to_v1()["status"], "failed");
+        }
+        assert_eq!(status(&w.view, &w.config, w.now)["queued"], 0);
     }
 
     // A usage-limit failure backs off: nothing is queued or offered until it ends, consecutive limits double it up to
@@ -868,14 +1057,14 @@ mod tests {
         ));
         assert!(claim(&mut w, "worker-1").is_none(), "held during the backoff");
         w.advance(601.0);
-        w.view.seen.insert("worker-1".into(), w.now);
+        fresh(&mut w);
         let next = claim(&mut w, "worker-1").unwrap();
         assert_eq!(next["id"], waiting.as_str());
         finish(&mut w, "worker-1", &next, limit.clone());
         // The second limit in a row doubles to 1200 s, held at the 1000 s ceiling.
         assert_eq!(State::of(&w.view).backoff_until_us, Some(w.now.0 + 1_000_000_000));
         w.advance(1_001.0);
-        w.view.seen.insert("worker-1".into(), w.now);
+        fresh(&mut w);
         queued(&mut w, EVAL_ACTOR, call(EVAL_ACTOR));
         let ok = claim(&mut w, "worker-1").unwrap();
         finish(

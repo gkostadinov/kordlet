@@ -20,7 +20,7 @@ use std::time::Duration;
 use kordlet_domain::command::system::Cmd as SystemCmd;
 use kordlet_domain::model_call::{CONTROLLER_ACTOR, HOST_FACT, HOST_ID, HOST_KIND, Settings};
 use kordlet_domain::{Actor, Command, Reply, Submission, View};
-use kordlet_types::model_call::{MAX_OUTPUT_BYTES, Mode, PAYLOAD_FIELD, Payload, STAGE, STEP_FIELD};
+use kordlet_types::model_call::{Mode, PAYLOAD_FIELD, Payload, STAGE, STEP_FIELD, check_output};
 use serde_json::{Map, Value, json};
 
 use crate::startup::{Handle, ServiceDeps, ServiceHandle};
@@ -108,8 +108,8 @@ pub fn queue(handle: &Handle, rt: &tokio::runtime::Handle, requester: &str, req:
 
 /// The outcome of the model call `job_id` for its requester: `{"ok": true, "job_id", "status", "finished",
 /// "succeeded", "summary", "output"?, "usage"?, "failure"?}`. Another requester's call, or a step that is no model
-/// call, is answered as unknown. The output is the worker's, at most `MAX_OUTPUT_BYTES` (a larger one reads as a
-/// failure).
+/// call, is answered as unknown. The output is the worker's, measured as the worker measures it (`check_output`): a
+/// larger one reads as a failure.
 pub fn result(handle: &Handle, requester: &str, job_id: &str) -> Value {
     let live = handle.live();
     let Some(step) = live.step(job_id).filter(|s| s.stage() == STAGE) else {
@@ -137,7 +137,7 @@ pub fn result(handle: &Handle, requester: &str, job_id: &str) -> Value {
         "succeeded": succeeded, "summary": summary});
     if succeeded {
         match doc.pointer("/result/data/model_call/output") {
-            Some(output) if output.to_string().len() <= MAX_OUTPUT_BYTES => out["output"] = output.clone(),
+            Some(output) if check_output(output, None).is_ok() => out["output"] = output.clone(),
             _ => {
                 out["succeeded"] = Value::Bool(false);
                 out["failure"] = json!({"category": "integrity", "message": "the worker returned no usable output"});
@@ -291,14 +291,15 @@ impl kordlet_memory::consolidate::Model for ModelCallModel {
     }
 }
 
-/// Records the controller's own OS user for the deciders (`kordlet_domain::model_call::HOST_KIND`): a worker on the
-/// controller's host that runs as this user takes no model call.
+/// Records the controller's own OS user and its host's boot identity (`kordlet_targets::worktree::wtlock::boot_id`, the
+/// one a worker attests too) for the deciders (`kordlet_domain::model_call::HOST_KIND`): a worker on the controller's
+/// host that runs as this user takes no model call.
 pub fn record_host(handle: &Handle) -> Result<(), String> {
     #[cfg(unix)]
     let uid = kordlet_proc::posix::euid();
     #[cfg(not(unix))]
     let uid: u32 = u32::MAX;
-    let value = json!({"uid": uid});
+    let value = json!({"uid": uid, "boot": kordlet_targets::worktree::wtlock::boot_id()});
     handle
         .journal()
         .writer()

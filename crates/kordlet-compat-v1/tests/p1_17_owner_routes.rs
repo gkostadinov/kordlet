@@ -435,3 +435,24 @@ async fn nodes_are_enrolled_with_a_private_credential_file_and_scoped_for_a_brai
     assert_eq!(text(&removed), r#"{"ok": true, "revoked": true}"#);
     server.stop().await;
 }
+
+// A model call's run belongs to no project: only the owner reads it; a brain with `runs:read` gets nothing, as for a
+// run it does not know.
+#[tokio::test]
+async fn a_model_call_run_is_the_owners_alone() {
+    let mut docs = seed();
+    docs.push(doc::<Run>(
+        json!({"id": "run-mc", "project": "", "status": "running", "cycle": 0,
+            "kind": kordlet_domain::model_call::RUN_KIND, "created_at": "2027-01-15T07:40:00+00:00",
+            "summary": "Model call queued", "idea": "Model call job-mc"}),
+    ));
+    let server = Server::start(docs).await;
+    assert_eq!(server.get("/api/v1/runs/run-mc", ADMIN).await.status, StatusCode::OK);
+    assert_eq!(
+        server.get("/api/v1/runs/run-mc", BRAIN).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let scoped = json_of(&server.get("/api/v1/snapshot", BRAIN).await);
+    assert!(!scoped.to_string().contains("run-mc"));
+    server.stop().await;
+}

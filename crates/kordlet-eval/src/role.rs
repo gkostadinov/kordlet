@@ -825,6 +825,8 @@ pub struct Observer {
     improver: Option<Arc<dyn crate::improver::ImproverModel>>,
     /// The improver over a worker's harness login (`improver = "codex-login"`), when it has no API model.
     workspace_improver: Option<Arc<dyn crate::improver::WorkspaceModel>>,
+    /// How long a workspace call may stay in flight.
+    model_call_wait_us: i64,
     /// Dollars the eval plane may spend on metered keys per window (improver sessions and replays together, kept in
     /// [`METERED_LEDGER_FACT`]); zero unless the owner raised it.
     metered_eval_usd: f64,
@@ -1214,6 +1216,7 @@ impl Observer {
             observed_all_us: None,
             improver: None,
             workspace_improver: None,
+            model_call_wait_us: 0,
             metered_eval_usd: 0.0,
             waive_g4: false,
             eval_spent: Default::default(),
@@ -1391,9 +1394,16 @@ impl Observer {
 
     /// The observer with the improver on a worker's harness login (`crate::model_calls`): workspace model calls the
     /// controller queues on an allowlisted worker, within the owner's caps. It runs where the API model would (scopes
-    /// in `shadow` or `auto` on a custody-isolated host) and only when no API model is set.
-    pub fn with_workspace_improver(mut self, model: Arc<dyn crate::improver::WorkspaceModel>) -> Observer {
+    /// in `shadow` or `auto` on a custody-isolated host) and only when no API model is set. A pass never waits for a
+    /// call: it queues one and collects it on a later pass (`crate::improver::improve_workspace`), dropping one still
+    /// in flight after `wait`.
+    pub fn with_workspace_improver(
+        mut self,
+        model: Arc<dyn crate::improver::WorkspaceModel>,
+        wait: Duration,
+    ) -> Observer {
         self.workspace_improver = Some(model);
+        self.model_call_wait_us = i64::try_from(wait.as_micros()).unwrap_or(i64::MAX);
         self
     }
 
@@ -1429,7 +1439,13 @@ impl Observer {
     fn improve_scope(&self, scope: &str, now_us: i64, source: &mut dyn JournalSource) -> Result<bool, String> {
         use crate::improver::{IMPROVE_EVERY_US, Run, improve, seed_for};
         let mode = self.learning_mode(scope);
+        // A workspace call in flight is collected on every pass, whatever the interval; in `observe` or `off` it is
+        // dropped and nothing is asked of the controller.
+        let in_flight = self.workspace_improver.is_some() && crate::improver::pending(&self.store, scope).is_some();
         if !mode.needs_gate() {
+            if in_flight {
+                crate::improver::forget_pending(&self.store, scope)?;
+            }
             return Ok(false);
         }
         let key = format!("loop:improver:{scope}");
@@ -1439,7 +1455,7 @@ impl Observer {
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
         let last = fact.get("at_us").and_then(Value::as_i64);
-        if last.is_some_and(|t| now_us.saturating_sub(t) < IMPROVE_EVERY_US) {
+        if !in_flight && last.is_some_and(|t| now_us.saturating_sub(t) < IMPROVE_EVERY_US) {
             return Ok(false);
         }
         let bump = |fact: &mut Map<String, Value>, k: &str| {
@@ -1454,20 +1470,40 @@ impl Observer {
         let seed = seed_for(scope, now_us);
         let run = match self.improver.as_deref() {
             // On a worker's harness login: the subscription's spend is governed by the controller's caps and
-            // backoff for model calls (`kordlet_domain::model_call`), not by an account of the eval budget.
+            // backoff for model calls (`kordlet_domain::model_call`), not by an account of the eval budget. A pass
+            // queues or collects one call and never waits for it.
             None if self.workspace_improver.is_some() => {
+                use crate::improver::WorkspaceStep;
                 fact.insert("account".into(), crate::model_calls::CODEX_LOGIN.into());
-                crate::improver::improve_with(
+                fact.insert("mode".into(), mode.as_str().into());
+                let model = self.workspace_improver.as_deref().ok_or("no workspace improver")?;
+                let step = crate::improver::improve_workspace(
                     &self.store,
                     scope,
                     mode,
                     self.custody,
-                    self.workspace_improver
-                        .as_deref()
-                        .map(crate::improver::Improver::Workspace),
+                    model,
                     seed,
                     now_us,
-                )
+                    self.model_call_wait_us,
+                );
+                match step {
+                    Ok(WorkspaceStep::Queued { job, attempt }) => {
+                        fact.insert("last".into(), format!("queued: {job} (attempt {attempt})").into());
+                        keep(fact)?;
+                        return Ok(false);
+                    }
+                    Ok(WorkspaceStep::Waiting { job }) => {
+                        fact.insert("last".into(), format!("waiting: {job}").into());
+                        keep(fact)?;
+                        return Ok(false);
+                    }
+                    Ok(WorkspaceStep::Abandoned(why)) => Err(why),
+                    Ok(WorkspaceStep::NotAllowed) => Ok(Run::NotAllowed),
+                    Ok(WorkspaceStep::Idle(why)) => Ok(Run::Idle(why)),
+                    Ok(WorkspaceStep::Ran(run)) => Ok(run),
+                    Err(e) => Err(e),
+                }
             }
             None => improve(&self.store, scope, mode, self.custody, None, seed, now_us),
             // A local model spends no metered allowance and no subscription window: no account, no budget to keep.
@@ -1846,8 +1882,23 @@ impl Observer {
             scopes.extend(self.store.case_scopes().map_err(|e| e.to_string())?);
             self.observed_all_us = Some(now_us);
         }
+        let observed = scopes.clone();
         for scope in scopes {
             self.observe_scope(&scope, now_us, source)?;
+        }
+        // A workspace model call in flight is collected on every pass, also in a scope nothing changed in: one short
+        // request each, never a wait (`crate::improver::improve_workspace`).
+        if self.workspace_improver.is_some() {
+            let in_flight: Vec<String> = self
+                .store
+                .facts("loop:improver_call:")
+                .into_iter()
+                .filter_map(|(key, _)| key.strip_prefix("loop:improver_call:").map(str::to_string))
+                .filter(|scope| !observed.contains(scope) && crate::improver::pending(&self.store, scope).is_some())
+                .collect();
+            for scope in in_flight {
+                let _ = self.improve_scope(&scope, now_us, source);
+            }
         }
         if all_due {
             self.replay_routes(now_us)?;
@@ -3517,10 +3568,10 @@ pub fn run_with(grant: LiveGrant, config: &Path, lane: LaneFactory<'_>, material
         && let Some(run_dir) = parsed.controller_run_dir.as_deref()
     {
         let channel = Arc::new(crate::model_calls::ControllerModelCalls::new(run_dir));
-        observer = observer.with_workspace_improver(Arc::new(
-            crate::model_calls::WorkspaceImprover::new(channel)
-                .with_wait(parsed.model_call_wait, Duration::from_secs(5)),
-        ));
+        observer = observer.with_workspace_improver(
+            Arc::new(crate::model_calls::WorkspaceImprover::new(channel)),
+            parsed.model_call_wait,
+        );
     }
     match improver_model(&parsed, &grant) {
         Ok(Some(model)) => observer = observer.with_improver_model(model),
@@ -5278,14 +5329,23 @@ mod tests {
             "weakness": "failure:implement.tests_failed"})]));
         let tmp = tempfile::tempdir().unwrap();
         let store = EvalStore::open(tmp.path(), Custody::Isolated, IsolationLevel::OsUser).unwrap();
-        let mut o = Observer::new(store, Custody::Isolated).with_workspace_improver(model.clone());
+        let mut o =
+            Observer::new(store, Custody::Isolated).with_workspace_improver(model.clone(), Duration::from_secs(3_600));
         o.pass(&mut Rows(failed(1, "r1")), now).unwrap();
         assert_eq!(o.learning_mode("project:demo"), Mode::Observe);
         assert!(model.seen.lock().unwrap().is_empty(), "observe issues no model call");
+        // Shadow: the call is queued and the pass goes on; a later pass, with nothing new in the journal, collects it.
         let mut rows = failed(3, "r2");
         rows.push(mode(5, "project:demo", "shadow"));
+        model.running.store(true, std::sync::atomic::Ordering::SeqCst);
         o.pass(&mut Rows(rows), now + 1).unwrap();
         assert_eq!(model.seen.lock().unwrap().len(), 1);
+        assert_eq!(o.store().proposal_count().unwrap(), 0, "the pass did not wait");
+        o.pass(&mut Rows(Vec::new()), now + 2).unwrap();
+        assert_eq!(o.store().proposal_count().unwrap(), 0, "still running");
+        model.running.store(false, std::sync::atomic::Ordering::SeqCst);
+        o.pass(&mut Rows(Vec::new()), now + 3).unwrap();
+        assert_eq!(model.seen.lock().unwrap().len(), 1, "collected, not queued again");
         assert_eq!(o.store().proposal_count().unwrap(), 1);
         let fact: Value = serde_json::from_str(&o.store().meta("loop:improver:project:demo").unwrap()).unwrap();
         assert_eq!(fact["account"], crate::model_calls::CODEX_LOGIN);

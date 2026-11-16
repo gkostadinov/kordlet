@@ -564,6 +564,11 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     host.imported = imported;
     host.evidence_answers = cfg.evidence_answers();
     host.model_calls = cfg.model_calls();
+    // No call runs yet: what a stopped worker left of its model calls' private directories goes.
+    let swept = kordlet_worker::execute::model_call::sweep(&host.worktrees);
+    if swept > 0 {
+        tracing::info!(target: "kordlet::model_calls", swept, "removed leftover model-call directories");
+    }
     host.secrets = secrets.clone();
     host.runtime_preflight = cfg.runtime_preflight.clone();
     let upload_client = client.clone();

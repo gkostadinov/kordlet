@@ -162,6 +162,10 @@ async fn get_run(
     if caller.is_brain() {
         use kordlet_domain::View;
         let run = live.run(&id).ok_or(ApiError::NotFound)?;
+        // A model call (`kordlet_domain::model_call`) is no project's: only the owner reads it, never a brain.
+        if run.to_v1().get("kind").and_then(serde_json::Value::as_str) == Some(kordlet_domain::model_call::RUN_KIND) {
+            return Err(ApiError::NotFound);
+        }
         caller.scope(&state, "runs:read", Some(run.project()))?;
     }
     // v1 brings the run's linked actions up to date before it answers; the refresh is a command, and only a run

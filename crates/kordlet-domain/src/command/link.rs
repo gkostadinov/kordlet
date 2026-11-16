@@ -149,6 +149,18 @@ fn replay_attestation(telemetry: &Value, now: TsUs) -> Option<Value> {
     )
 }
 
+/// What a beat's telemetry attests for model calls, `{"model_calls": {"uid", "boot"}}`, as kept with the time of the
+/// beat; `None` when the beat attests nothing well-formed.
+fn model_call_attestation(telemetry: &Value, now: TsUs) -> Option<Value> {
+    let m = telemetry.get("model_calls")?;
+    let uid = m.get("uid").and_then(Value::as_u64)?;
+    let boot = m
+        .get("boot")
+        .and_then(Value::as_str)
+        .filter(|b| !b.is_empty() && b.len() <= 64 && !b.chars().any(char::is_control))?;
+    Some(json!({"uid": uid, "boot": boot, "at": now.0}))
+}
+
 /// The most routes one beat may attest, and the most reasons kept per route.
 pub const MAX_ROUTES: usize = 16;
 /// See [`MAX_ROUTES`].
@@ -332,6 +344,14 @@ fn beat(
         id: worker_id.to_string(),
         key: REPLAY_ATTESTED.into(),
         value: replay_attestation(&telemetry, ctx.now),
+    });
+    // What the worker attests for model calls (`crate::model_call::worker_allows`): the uid it runs as and its host's
+    // boot identity, refreshed by every beat and cleared by a beat without it.
+    d.volatile.push(VolatileOp {
+        kind: LINK,
+        id: worker_id.to_string(),
+        key: crate::model_call::ATTESTED.into(),
+        value: model_call_attestation(&telemetry, ctx.now),
     });
     // P5-01, behind `QuotaDispatch` (route eligibility belongs with account-aware dispatch): the routes the worker
     // attested, journaled as `node.route_attested` when one changed or its record is older than an attestation lasts.
@@ -640,6 +660,41 @@ mod tests {
             json!({"replay": {"os": "linux"}}),
             json!({"replay": {"os": "linux", "egress_enforced": "yes"}}),
             json!({"replay": {"os": "x".repeat(40), "egress_enforced": true}}),
+        ] {
+            assert_eq!(attested(bad.clone()), None, "{bad}");
+        }
+    }
+
+    // A beat keeps what the worker attests for model calls (its uid and host boot), with the beat's time; a beat
+    // without it, or with a malformed one, clears it.
+    #[test]
+    fn a_beat_keeps_the_workers_model_call_attestation() {
+        let flags = Flags::from_iter([Flag::LinkV2]);
+        let view = world();
+        let attested = |telemetry: Value| {
+            let cmd = Cmd::Beat {
+                worker_id: "w1".into(),
+                boot: 1,
+                sequence: 1,
+                telemetry,
+                held: Vec::new(),
+            };
+            let d = decide(&view, &flags, cmd).expect("a beat");
+            d.volatile
+                .into_iter()
+                .find(|v| v.key == crate::model_call::ATTESTED)
+                .expect("the attestation is always written")
+                .value
+        };
+        assert_eq!(
+            attested(json!({"model_calls": {"uid": 1001, "boot": "b-1"}})),
+            Some(json!({"uid": 1001, "boot": "b-1", "at": NOW}))
+        );
+        for bad in [
+            json!({}),
+            json!({"model_calls": {"uid": "x", "boot": "b"}}),
+            json!({"model_calls": {"uid": 1, "boot": ""}}),
+            json!({"model_calls": {"uid": 1, "boot": "b".repeat(80)}}),
         ] {
             assert_eq!(attested(bad.clone()), None, "{bad}");
         }

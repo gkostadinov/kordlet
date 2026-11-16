@@ -389,7 +389,7 @@ impl<'a> Pool<'a> {
             }
         }
         if self.model_call()
-            && let Some(reason) = crate::model_call::gate(self.view, self.config, &self.running, self.now)
+            && let Some(reason) = crate::model_call::gate(self.view, self.config, &self.job, &self.running, self.now)
         {
             return Ok(Some(reason));
         }
