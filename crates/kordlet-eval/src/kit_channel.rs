@@ -16,6 +16,11 @@
 //! document, refreshed after every command the controller took. Once a refresh fails, the channel takes no more
 //! commands until the next refresh works, so the pass stops short and the next one picks up where it stopped.
 //!
+//! The gate pass queues its candidate replays through the same endpoint ([`KitChannel::queue_replay`],
+//! `queue-replay`) and reads them back ([`KitChannel::replay_result`], `replay-result`): the controller keeps a
+//! replay's case and oracle apart from the step, offers it only to an attested worker while custody is isolated, and
+//! answers each replicate's cost as its custody session settled it, never as the worker reported it.
+//!
 //! [`outcome_of`] turns a finished card's record into what the monitors count, and [`lineage_of`] reads a scope's
 //! champion lineage from its document for the sealed audit.
 
@@ -42,6 +47,63 @@ pub trait KitChannel: KitJournal + Send {
     /// Puts `variant`'s files into the controller's content store for `scope` (`kit-put`), so a promotion can name
     /// it. Idempotent by hash; an error means the controller does not hold the variant.
     fn put_kit(&mut self, scope: &str, variant: &str, tree: &KitTree) -> Result<(), String>;
+
+    /// Queues one candidate replay (`queue-replay`): `replay` is `{project, case, oracle, kit_hash, replicates,
+    /// model, terms}` (`kordlet_domain::command::system::queue_replay`). Answers the replay step's id. A channel that
+    /// runs no replays refuses every one.
+    fn queue_replay(&mut self, replay: &Value) -> Result<String, String> {
+        let _ = replay;
+        Err(NO_REPLAYS.into())
+    }
+
+    /// Reads a queued replay back (`replay-result`).
+    fn replay_result(&mut self, job_id: &str) -> Result<ReplayAnswer, String> {
+        let _ = job_id;
+        Err(NO_REPLAYS.into())
+    }
+}
+
+/// Why a channel without a replay lane refuses a replay.
+pub const NO_REPLAYS: &str = "this channel runs no replays";
+
+/// A queued replay as the controller answers it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ReplayAnswer {
+    /// The step's status (`queued`, `running`, `succeeded`, `failed`, ...).
+    pub status: String,
+    /// The step is no longer queued or running.
+    pub finished: bool,
+    /// The step's custody sessions have all ended and their usage is settled: each record's `cost_usd` is final.
+    pub settled: bool,
+    /// The replicates' records (`{replicate, oracle_passed, findings, cost_usd, wall_s, violations, judge,
+    /// model_version}`), each costed as its custody session settled (`null` where that is not known).
+    pub records: Vec<Value>,
+}
+
+impl ReplayAnswer {
+    /// Reads the `replay-result` answer.
+    pub fn from_wire(answer: &Value) -> ReplayAnswer {
+        let status = answer
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        ReplayAnswer {
+            finished: !status.is_empty() && !matches!(status.as_str(), "queued" | "running"),
+            settled: answer.get("settled").is_some_and(|s| !s.is_null()),
+            records: answer
+                .get("records")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            status,
+        }
+    }
+
+    /// Whether the replay is over and its records final: finished, and settled unless it produced no record.
+    pub fn done(&self) -> bool {
+        self.finished && (self.settled || self.records.is_empty())
+    }
 }
 
 /// The controller's eval endpoint.
@@ -119,6 +181,20 @@ impl KitChannel for ControllerKits {
         self.call(&json!({"op": "kit-put", "scope": scope, "variant": variant, "files": files}))
             .map(|_| ())
     }
+
+    fn queue_replay(&mut self, replay: &Value) -> Result<String, String> {
+        let answer = self.call(&json!({"op": "queue-replay", "replay": replay}))?;
+        answer
+            .get("job_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "the controller named no replay step".to_string())
+    }
+
+    fn replay_result(&mut self, job_id: &str) -> Result<ReplayAnswer, String> {
+        self.call(&json!({"op": "replay-result", "job_id": job_id}))
+            .map(|a| ReplayAnswer::from_wire(&a))
+    }
 }
 
 /// Where the role finds the controller's eval endpoint: its run directory.
@@ -159,8 +235,9 @@ pub fn outcome_of(card: &CardRecord) -> CardOutcome {
 
 /// A scope's champion lineage from its `kit` document, oldest first and the champion last: each pointer move to a
 /// variant, with when it moved. Sealed scores are not in the document; they stay with the sealed material, so each
-/// [`Ancestor::sealed`] is none here and the audit compares nothing until they are scored. A scope whose latest move
-/// left it with no champion has no lineage to audit.
+/// [`Ancestor::sealed`] is none here: the role fills it from the scores its sealed replays left there
+/// (`crate::role`), and the audit compares nothing for a kit not scored yet. A scope whose latest move left it with
+/// no champion has no lineage to audit.
 pub fn lineage_of(doc: Option<&Value>) -> Vec<Ancestor> {
     let Some(history) = doc.and_then(|d| d.get("history")).and_then(Value::as_array) else {
         return Vec::new();
@@ -316,5 +393,28 @@ mod tests {
         let mut kits = ControllerKits::new(dir.path());
         assert!(kits.refresh("project:demo").is_err());
         assert_eq!(kits.doc("project:demo"), None);
+        assert!(kits.queue_replay(&json!({"project": "demo"})).is_err());
+        assert!(kits.replay_result("job-1").is_err());
+    }
+
+    #[test]
+    fn a_replay_is_done_once_finished_and_settled_or_without_records() {
+        let running =
+            ReplayAnswer::from_wire(&json!({"ok": true, "status": "running", "records": [], "settled": null}));
+        assert!(!running.finished && !running.done());
+        let unsettled = ReplayAnswer::from_wire(&json!({"ok": true, "status": "succeeded",
+            "records": [{"replicate": 0, "oracle_passed": true, "cost_usd": null}], "settled": null}));
+        assert!(
+            unsettled.finished && !unsettled.done(),
+            "its sessions' cost is not final yet"
+        );
+        let settled = ReplayAnswer::from_wire(&json!({"ok": true, "status": "succeeded",
+            "records": [{"replicate": 0, "oracle_passed": true, "cost_usd": 0.2}], "settled": {"cost_usd": 0.2}}));
+        assert!(settled.done() && settled.records.len() == 1);
+        let failed = ReplayAnswer::from_wire(&json!({"ok": true, "status": "failed", "records": [], "settled": null}));
+        assert!(
+            failed.done(),
+            "a replay that failed before any session has nothing to settle"
+        );
     }
 }

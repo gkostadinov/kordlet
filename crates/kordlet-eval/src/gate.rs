@@ -406,6 +406,21 @@ pub fn decide(
     Ok(gate(champion, candidate, &input))
 }
 
+/// Whether `variant` already took its one shot in the gate epoch of `now_us` ([`decide`] would fail it on G6).
+pub fn shot_taken(store: &EvalStore, variant: &str, now_us: i64) -> bool {
+    store.meta(&format!("{SHOT}{}:{variant}", epoch_of(now_us))).is_some()
+}
+
+/// The gate queries `scope` has left in the gate epoch of `now_us` ([`decide`] refuses the scope past them).
+pub fn queries_left(store: &EvalStore, scope: &str, now_us: i64) -> usize {
+    let used = store
+        .facts(&format!("{SHOT}{}:", epoch_of(now_us)))
+        .iter()
+        .filter(|(_, s)| s == scope)
+        .count();
+    QUERIES_PER_EPOCH.saturating_sub(used)
+}
+
 /// The improvement the power test plants: the +15 point arm of the acceptance tests.
 pub const POWER_EFFECT: f64 = 0.15;
 /// The power one gate window of a scope's volume must reach before the scope may enter `auto`.
@@ -861,6 +876,9 @@ mod tests {
             assert!(matches!(d, GateDecision::Pass { .. }), "{d:?}");
         }
         let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        // The role reads the same record before it spends any replay on a variant or a scope.
+        assert!(shot_taken(&store, "v1", now) && !shot_taken(&store, "v2", now));
+        assert_eq!(queries_left(&store, "project:demo", now), QUERIES_PER_EPOCH - 1);
         let again = decide(&store, "project:demo", &champ, &better, &input("v1"), now).unwrap();
         assert!(reasons(&again).starts_with("G6"), "after a restart: {again:?}");
         let other_scope = decide(&store, "project:other", &champ, &better, &input("v1"), now).unwrap();
@@ -875,6 +893,8 @@ mod tests {
         for n in 2..=QUERIES_PER_EPOCH {
             decide(&store, "project:demo", &champ, &champ, &input(&format!("v{n}")), now).unwrap();
         }
+        assert_eq!(queries_left(&store, "project:demo", now), 0);
+        assert_eq!(queries_left(&store, "project:other", now), QUERIES_PER_EPOCH);
         let over = decide(&store, "project:demo", &champ, &better, &input("v99"), now).unwrap();
         assert!(matches!(over, GateDecision::Inconclusive { .. }) && reasons(&over).contains("gate queries"));
         assert!(

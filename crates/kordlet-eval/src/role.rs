@@ -29,7 +29,7 @@
 //! with its interval and effective sample size or an inconclusive answer, is the loop fact
 //! `loop:routing_replay:<scope>`. Observe level only: nothing is promoted and no kit command is sent.
 //!
-//! Every scope is observed here. The role never gates and never writes to the journal itself: with the
+//! Every scope is observed here. The role never writes to the journal itself: with the
 //! controller's run directory (`controller_run_dir`) it sends the loop's kit commands to the controller's eval
 //! endpoint (`crate::kit_channel`), which journals them as `eval` and refuses any other kind. Through it the role
 //! drives each scope in `auto`, and each scope with an open rollout, once per pass ([`crate::canary::drive`]): the
@@ -44,11 +44,23 @@
 //! the owner's `metered_eval_usd` (zero by default), and it yields the account between turns the moment a production
 //! step waits for it. A scope the journal set to `shadow` or `auto` is refused on a
 //! host without custody isolation (and stays `observe`, recorded as refused); `auto` is refused too while the
-//! scope's stored power curve does not reach the target at its observed volume (`crate::modes::PowerEvidence`); on
-//! an isolated host its observations are otherwise recorded as not served yet, since candidate replays and the gate
-//! (P7-04, P7-05) are not wired into this loop. A gate decision reaches the canary as the loop fact
-//! `loop:gate:<scope>` ([`record_gate_decision`]); nothing records one until replays are wired, so no new canary
-//! starts yet. A passing decision in an `auto` scope is offered once: the candidate's files go to the controller's
+//! scope's stored power curve does not reach the target at its observed volume (`crate::modes::PowerEvidence`).
+//!
+//! **The gate pass.** With a kit channel and a replay configuration (`[replay]`, [`ReplaySettings`];
+//! [`Observer::with_replays`]), each scope in `shadow` or `auto` gates the oldest proposal waiting in the proposal
+//! store ([`Observer::gate_pass`]): the pre-registered case set is the scope's admitted gate replay cases whose hidden
+//! material the role holds, the champion and the candidate each replay every case through the controller
+//! (`queue-replay`, read back with `replay-result`), the records are held to the case budget and the ledger identity
+//! (`crate::ledger`), and [`crate::gate::decide`] decides; the decision goes to the proposal store, the archive and
+//! [`record_gate_decision`]. A replicate the cache already holds is not queued again (`crate::cache`). Nothing is
+//! queued in `observe` or `off`, while the controller's custody fact for the mode is known not to be `isolated`, when
+//! the replays' account has no surplus (`crate::budget`), or for a variant or scope the gate's one-shot rule and query
+//! budget would refuse anyway. In `auto`, with no proposal waiting, the kits of the champion lineage are scored on the
+//! sealed set the same way, so the sealed audit has scores to compare; those scores, and every replay run's per-case
+//! results, stay in the hidden directories, never in `eval.db`.
+//!
+//! A gate decision reaches the canary as the loop fact `loop:gate:<scope>` ([`record_gate_decision`]). A passing
+//! decision in an `auto` scope is offered once: the candidate's files go to the controller's
 //! content store first ([`crate::kit_channel::KitChannel::put_kit`]), then [`crate::canary::drive`] proposes the
 //! promotion; a decision in a scope that is not `auto`, older than a day, gated against a champion that has since
 //! moved, or for a kit the scope rolled back before is dropped, never kept for later. With a
@@ -103,6 +115,117 @@ pub struct EvalConfig {
     /// The improver's provider (`improver`, one of the configuration's `model_providers` allowed the `improver`
     /// role; `kordlet_exec::apiloop::transport`). Without it the improver is skipped for want of a model.
     pub improver: Option<kordlet_exec::apiloop::transport::ApiProvider>,
+    /// What candidate replays run with (`[replay]`). Without it no replay is queued and no proposal is gated.
+    pub replay: Option<ReplaySettings>,
+}
+
+/// What the gate pass runs candidate replays with (`[replay]` in the role's configuration).
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaySettings {
+    /// The provider whose custody sessions the replays lease (`terms.provider`), and whose accounts' surplus they
+    /// spend (`crate::budget::pick`).
+    pub provider: String,
+    /// The one controller account the replays are charged to, when the owner names one.
+    #[serde(default)]
+    pub account: Option<String>,
+    /// The session's wire (`anthropic` or `openai`) and model.
+    pub wire: String,
+    pub model: String,
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u64,
+    #[serde(default = "default_turn_timeout_s")]
+    pub turn_timeout_s: u64,
+    /// What one replicate of one case may spend (`crate::ledger::CaseBudget`): a run past it is unscored.
+    pub case_usd: f64,
+    #[serde(default = "default_case_wall_s")]
+    pub case_wall_s: f64,
+    /// Replicates per case and arm.
+    #[serde(default = "default_replicates")]
+    pub replicates: u32,
+    /// The most cases one replay run takes per arm (the scope's G0 minimum is the fewest).
+    #[serde(default = "default_max_cases")]
+    pub max_cases: usize,
+}
+
+fn default_max_tokens() -> u64 {
+    8_192
+}
+
+fn default_turn_timeout_s() -> u64 {
+    600
+}
+
+fn default_case_wall_s() -> f64 {
+    3_600.0
+}
+
+fn default_replicates() -> u32 {
+    crate::gate::REPLICATES
+}
+
+fn default_max_cases() -> usize {
+    24
+}
+
+impl ReplaySettings {
+    /// Refuses settings the controller would refuse on every replay, or a budget that is not a budget.
+    pub fn check(&self) -> Result<(), String> {
+        if self.provider.is_empty() || self.model.is_empty() {
+            return Err("replay.provider and replay.model are needed".into());
+        }
+        if !matches!(self.wire.as_str(), "anthropic" | "openai") {
+            return Err("replay.wire is anthropic or openai".into());
+        }
+        if !(1..=65_536).contains(&self.max_tokens) || !(10..=3_600).contains(&self.turn_timeout_s) {
+            return Err("replay.max_tokens is 1 to 65536 and replay.turn_timeout_s 10 to 3600".into());
+        }
+        let replicates = u64::from(self.replicates);
+        if !(1..=kordlet_domain::command::system::REPLAY_MAX_REPLICATES).contains(&replicates) {
+            return Err("replay.replicates is 1 to 5".into());
+        }
+        let cap = self.case_usd * f64::from(self.replicates);
+        if !self.case_usd.is_finite() || self.case_usd <= 0.0 || cap > 1_000.0 {
+            return Err("replay.case_usd is a positive number of dollars, at most 1000 for all replicates".into());
+        }
+        if !self.case_wall_s.is_finite() || self.case_wall_s <= 0.0 {
+            return Err("replay.case_wall_s is a positive number of seconds".into());
+        }
+        if self.max_cases == 0 {
+            return Err("replay.max_cases is at least 1".into());
+        }
+        Ok(())
+    }
+
+    /// One replicate's budget.
+    pub fn case_budget(&self) -> crate::ledger::CaseBudget {
+        crate::ledger::CaseBudget {
+            usd: self.case_usd,
+            wall_s: self.case_wall_s,
+        }
+    }
+
+    /// The account the replays spend.
+    pub fn charged(&self) -> crate::improver::ModelAccount {
+        match &self.account {
+            Some(a) => crate::improver::ModelAccount::Named(a.clone()),
+            None => crate::improver::ModelAccount::Provider(self.provider.clone()),
+        }
+    }
+
+    /// The dollars a run of `jobs` replays may spend at most.
+    fn cost_of(&self, jobs: usize) -> f64 {
+        jobs as f64 * f64::from(self.replicates) * self.case_usd
+    }
+}
+
+/// The oracle material of a replay case, for the controller: the accepted commit's test files and the project's
+/// trusted checks, in the wire form of `kordlet_types::link::ReplayOracle` (`{files: [{path, hex}], checks: [{name,
+/// argv}]}`). The binary reads them from the project's mirror (it holds the verifier lane's tools); the role hands
+/// them only to the controller, which keeps them apart from the step.
+pub trait ReplayMaterial: Send {
+    /// The oracle of the case whose hidden bundle (`crate::corpus::oracle::OracleBundle`) is `bundle`, in `project`.
+    fn oracle(&mut self, project: &str, bundle: &Value) -> Result<Value, String>;
 }
 
 /// A project's oracle source: its mirror and the project's trusted checks (`{test_file}` in an argument runs the
@@ -150,6 +273,8 @@ struct RawConfig {
     model_providers: Option<toml::Table>,
     #[serde(default)]
     improver: Option<String>,
+    #[serde(default)]
+    replay: Option<ReplaySettings>,
 }
 
 /// Parses the role's configuration file.
@@ -191,6 +316,9 @@ pub fn parse_config(text: &str) -> Result<EvalConfig, String> {
         }
     }
     let improver = improver_of(raw.model_providers.as_ref(), raw.improver.as_deref())?;
+    if let Some(r) = &raw.replay {
+        r.check()?;
+    }
     Ok(EvalConfig {
         eval_dir: raw.eval_dir,
         custody: Custody::parse(raw.custody.as_deref().unwrap_or("")),
@@ -202,6 +330,7 @@ pub fn parse_config(text: &str) -> Result<EvalConfig, String> {
         metered_eval_usd,
         controller_run_dir: raw.controller_run_dir,
         improver,
+        replay: raw.replay,
     })
 }
 
@@ -394,6 +523,8 @@ struct Folded {
     /// Per run, the journal time of its latest run or step event.
     quiet_since: BTreeMap<String, i64>,
     modes: BTreeMap<String, Mode>,
+    /// Per scope, the controller's custody fact its latest mode was set under (`eval.mode_set`'s `custody`).
+    mode_custody: BTreeMap<String, String>,
     modes_dirty: BTreeSet<String>,
     dirty: BTreeSet<String>,
 }
@@ -485,6 +616,10 @@ impl Folded {
                 let mode = p.get("mode").and_then(Value::as_str).and_then(Mode::parse);
                 if let (Some(scope), Some(mode)) = (scope, mode) {
                     self.modes.insert(scope.to_string(), mode);
+                    match p.get("custody").and_then(Value::as_str) {
+                        Some(c) => self.mode_custody.insert(scope.to_string(), c.to_string()),
+                        None => self.mode_custody.remove(scope),
+                    };
                     self.modes_dirty.insert(scope.to_string());
                 }
             }
@@ -635,7 +770,20 @@ pub struct Observer {
     /// the outcome each was queued with: a card that finishes again with another outcome is queued again and
     /// replaces its first one. Kept in `eval.db` ([`QUEUED_FACT`]), so a restart does not queue them twice.
     canary_queued: BTreeMap<String, Value>,
+    /// What the gate pass replays with; without it no replay is queued.
+    replays: Option<Replays>,
 }
+
+/// The gate pass's replay lane: its settings, the oracle material, and the cache that keeps a replicate from running
+/// twice.
+struct Replays {
+    settings: ReplaySettings,
+    material: Box<dyn ReplayMaterial>,
+    cache: crate::cache::EvalCache,
+}
+
+/// Per scope, the controller's custody fact the scope's mode was set under.
+pub const MODE_CUSTODY_FACT: &str = "loop:mode_custody:";
 
 /// A scope's last power test reported to the controller (`{points, volume, passes, at_us}`).
 pub const POWER_REPORTED_FACT: &str = "loop:power_reported:";
@@ -977,6 +1125,11 @@ impl Observer {
                 folded.modes.insert(scope.to_string(), mode);
             }
         }
+        for (key, value) in store.facts(MODE_CUSTODY_FACT) {
+            if let Some(scope) = key.strip_prefix(MODE_CUSTODY_FACT).filter(|_| !value.is_empty()) {
+                folded.mode_custody.insert(scope.to_string(), value);
+            }
+        }
         Observer {
             store,
             custody,
@@ -993,7 +1146,28 @@ impl Observer {
             kits: None,
             finished,
             canary_queued,
+            replays: None,
         }
+    }
+
+    /// The observer with a replay lane: each scope in `shadow` or `auto` gates its proposals on candidate replays
+    /// queued through the kit channel ([`Observer::gate_pass`]), and in `auto` scores its champion lineage on the
+    /// sealed set. Replicates are cached in memory unless [`Observer::with_replay_cache`] gives a cache on disk.
+    pub fn with_replays(mut self, settings: ReplaySettings, material: Box<dyn ReplayMaterial>) -> Observer {
+        self.replays = Some(Replays {
+            settings,
+            material,
+            cache: crate::cache::EvalCache::in_memory(),
+        });
+        self
+    }
+
+    /// The replay lane's cache (`crate::cache::EvalCache::at` in the eval directory).
+    pub fn with_replay_cache(mut self, cache: crate::cache::EvalCache) -> Observer {
+        if let Some(r) = self.replays.as_mut() {
+            r.cache = cache;
+        }
+        self
     }
 
     /// The observer with the controller's eval endpoint: in a scope in `auto` it drives the canary, the monitors
@@ -1297,9 +1471,14 @@ impl Observer {
                     Some("auto: refused, the power test does not pass at this scope's volume".into()),
                 )
             }
+            // Served once the gate can run: a kit channel to queue replays through and a replay lane.
+            Some(m) if self.kits.is_some() && self.replays.is_some() => (m, None),
             Some(m) => (
                 Mode::Observe,
-                Some(format!("{}: not served by this release", m.as_str())),
+                Some(format!(
+                    "{}: not served, no replay lane or controller channel is configured to gate with",
+                    m.as_str()
+                )),
             ),
         }
     }
@@ -1481,11 +1660,16 @@ impl Observer {
             self.replay_routes(now_us)?;
         }
         self.report_power(now_us);
+        self.gate_pass(now_us)?;
         self.drive_kits(now_us)?;
         for scope in std::mem::take(&mut self.folded.modes_dirty) {
             if let Some(mode) = self.folded.modes.get(&scope) {
                 self.store
                     .record_fact(&format!("loop:mode:{scope}"), mode.as_str())
+                    .map_err(|e| e.to_string())?;
+                let custody = self.folded.mode_custody.get(&scope).map_or("", String::as_str);
+                self.store
+                    .record_fact(&format!("{MODE_CUSTODY_FACT}{scope}"), custody)
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -1619,8 +1803,9 @@ impl Observer {
     /// document cannot be read is not driven this pass; its cards wait. A gate decision not offered yet
     /// ([`GATE_FACT`]) is offered once: in `auto`, a passing one's candidate is put into the controller's content
     /// store first and then proposed for promotion, with the champion's history ([`HISTORY_FACT`]) as the monitors'
-    /// baseline; in any other mode, or when it is stale (`Observer::offer_refused`), it is dropped. Candidate replays
-    /// are not wired, so nothing records a decision yet. What each pass did is the loop fact `loop:kits:<scope>`.
+    /// baseline; in any other mode, or when it is stale (`Observer::offer_refused`), it is dropped. The gate pass
+    /// ([`Observer::gate_pass`]) records the decisions. What each pass did is the loop fact `loop:kits:<scope>`.
+    /// The sealed audit compares the lineage's sealed scores, read from the sealed directory ([`sealed_score`]).
     fn drive_kits(&mut self, now_us: i64) -> Result<(), String> {
         let Some(mut kits) = self.kits.take() else {
             return Ok(());
@@ -1657,7 +1842,10 @@ impl Observer {
                 }
                 continue;
             }
-            let lineage = crate::kit_channel::lineage_of(kits.doc(&scope).as_ref());
+            let mut lineage = crate::kit_channel::lineage_of(kits.doc(&scope).as_ref());
+            for a in &mut lineage {
+                a.sealed = sealed_score(&self.store, &a.kit);
+            }
             let finished = self.finished.get(&scope).cloned().unwrap_or_default();
             // The monitors' baseline at a promotion: the champion's recent cards, gathered across passes by the kit
             // that served each. Kept only once this pass's drive succeeded: a failed one hands the same cards over
@@ -1827,6 +2015,14 @@ impl Observer {
                     }
                 }
                 .map_err(|e| e.to_string())?;
+                // What a replay of a hidden case starts from (its brief is task text) stays with its oracle.
+                if split != Split::Dev
+                    && let Some(doc) = replay_case_doc(case, card, &b)
+                {
+                    self.store
+                        .hide_oracle(split_name, &case_material_id(&case.id), &doc)
+                        .map_err(|e| e.to_string())?;
+                }
             }
         }
         Ok(cases.len())
@@ -1930,6 +2126,8 @@ impl Observer {
         let mut weaknesses: Vec<WeaknessRow> = by.into_values().collect();
         weaknesses.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
         o.weaknesses = weaknesses.len() as u64;
+        // A weakness no kit can address is filed as a source card on the Kordlet repository: the hook point.
+        let _ = file_source_cards(scope, mode, &weaknesses);
         // Describing a weakness in plain words is a model step: with no model configured it is skipped, not failed.
         o.skipped_model_steps = o.weaknesses;
         self.store
@@ -1948,6 +2146,823 @@ impl Observer {
             o.skipped_model_steps += 1;
         }
         self.store.record_observed(scope, &o).map_err(|e| e.to_string())
+    }
+}
+
+// ---- The gate pass: candidate replays, the gate, and the sealed scores. ----
+
+/// A scope's replay run as the Learning view may see it (`{at_us, mode, ...}`): what the gate pass did or waits
+/// for, with counts only. A run's cases and per-case results stay in the hidden directories.
+pub const GATE_RUN_FACT: &str = "loop:gate_run:";
+/// The kit of a scope's lineage whose sealed scoring last scored nothing, and when (`{kit, at_us}`).
+const SEALED_TRIED_FACT: &str = "loop:sealed_tried:";
+/// How long a run may take: past it, a replay not queued or not finished is counted as unscored, and the run ends.
+pub const REPLAY_RUN_MAX_US: i64 = 7 * DAY_US;
+/// How long a sealed scoring that scored nothing waits before the same kit is tried again.
+pub const SEALED_RETRY_US: i64 = DAY_US;
+
+/// One replay of a run: one case on one kit, all its replicates.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct ReplayJob {
+    case_id: String,
+    card_id: String,
+    stratum: String,
+    /// `champion`, `candidate` or `sealed`.
+    arm: String,
+    kit: String,
+    /// The controller's replay step, once queued.
+    job_id: Option<String>,
+    done: bool,
+    /// Why it ended without records, when it did.
+    note: Option<String>,
+    /// The replicates' records (`crate::kit_channel::ReplayAnswer::records`).
+    records: Vec<Value>,
+    /// Answered from the cache, never queued.
+    cached: bool,
+}
+
+/// A gate run (a candidate and its champion on the scope's gate cases) or a sealed scoring (one kit of the lineage
+/// on the sealed cases). Kept in the split's hidden directory, never in `eval.db`.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct ReplayRun {
+    proposal: Option<String>,
+    candidate: Option<String>,
+    /// The champion the candidate is gated against (`None`: the less specific layers).
+    champion: Option<String>,
+    /// The kit a sealed scoring scores.
+    kit: Option<String>,
+    planned_at_us: i64,
+    jobs: Vec<ReplayJob>,
+}
+
+/// What planning a run came to.
+enum Planned {
+    Run(ReplayRun),
+    Wait(String),
+    Decided(Value),
+}
+
+/// The hidden file of a case's replay material (`<case>-case.json` beside its oracle).
+fn case_material_id(case_id: &str) -> String {
+    format!("{case_id}-case")
+}
+
+/// A short hex name for a hidden file named by free text (a scope, a kit).
+fn hidden_name(prefix: &str, text: &str) -> String {
+    format!("{prefix}-{}", &kordlet_types::hash::sha256_hex(text.as_bytes())[..32])
+}
+
+/// What a replay of a hidden case starts from: the controller's case (`kordlet_domain::command::system::replay_case`)
+/// with the project and the stratum the gate judges it in. `None` when the project or the as-of time is unknown.
+fn replay_case_doc(
+    case: &crate::corpus::oracle::EvalCase,
+    card: &CardRecord,
+    b: &crate::corpus::oracle::OracleBundle,
+) -> Option<Value> {
+    if case.kind != CaseKind::ReplayImplement {
+        return None;
+    }
+    let project = card.project.known()?;
+    let as_of = case.base.as_of_us.known()?;
+    Some(
+        json!({"case_id": case.id, "card_id": card.card_id, "project": project, "base_commit": b.base,
+        "accepted_commit": b.accepted, "brief": case.task, "base_time_us": as_of,
+        "stratum": case.executor.known().cloned().unwrap_or_else(|| "unknown".into())}),
+    )
+}
+
+/// Hook point for the weaknesses no kit can address: each is to be filed as a source card on the Kordlet repository
+/// through the controller's eval channel (the `FileSourceCard` op, being added there). Until that op exists nothing
+/// is filed, in any mode; the call stays where the role ranks the weaknesses, so the filing lands in one place.
+/// Answers the weaknesses that would be filed.
+fn file_source_cards(scope: &str, mode: Mode, weaknesses: &[WeaknessRow]) -> Vec<String> {
+    let _ = (scope, mode);
+    weaknesses
+        .iter()
+        .filter(|w| w.source_card)
+        .map(|w| w.key.clone())
+        .collect()
+}
+
+/// A kit's success rate on the sealed set, as the role's sealed replays scored it; read from the sealed directory
+/// (the score never enters `eval.db`). `None` when it was never scored.
+pub fn sealed_score(store: &EvalStore, kit: &str) -> Option<f64> {
+    let (_, sealed) = store.hidden()?;
+    let path = sealed.join(format!("{}.json", hidden_name("score", kit)));
+    let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    if v.get("kit")?.as_str()? != kit {
+        return None;
+    }
+    v.get("success")?.as_f64().filter(|s| s.is_finite())
+}
+
+/// The always-on characters of the builtin kit with `kit`'s layer over it (the gate's G5 compares them).
+fn always_on_chars(store: &EvalStore, kit: Option<&str>) -> usize {
+    let mut tree = kordlet_kit::load::embedded_tree();
+    if let Some(kit) = kit {
+        for (path, file) in crate::improver::layer_tree(store, kit).iter() {
+            tree.insert(path.to_string(), file.clone());
+        }
+    }
+    kordlet_kit::format::ALWAYS_ON
+        .iter()
+        .filter_map(|p| tree.get(p))
+        .filter_map(|f| f.as_str())
+        .map(|t| t.chars().count())
+        .sum()
+}
+
+/// The ledger label of one replicate of a job.
+fn label(job: &ReplayJob, replicate: u32) -> String {
+    format!("{}:{}:{}:r{replicate}", job.case_id, job.arm, job.kit)
+}
+
+/// A replay record as the gate scores it: the role's case and card, each replicate held to its case budget. A cost
+/// the custody process did not settle cannot be held to the budget, so that replicate is unscored.
+fn run_record(job: &ReplayJob, r: &Value, budget: &crate::ledger::CaseBudget) -> crate::score::RunRecord {
+    let cost = r.get("cost_usd").and_then(Value::as_f64).filter(|c| c.is_finite());
+    let small = |k: &str| r.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+    let mut run = crate::score::RunRecord {
+        case_id: job.case_id.clone(),
+        card_id: job.card_id.clone(),
+        replicate: small("replicate").unwrap_or(u32::MAX),
+        oracle_passed: r.get("oracle_passed").and_then(Value::as_bool),
+        findings: small("findings").unwrap_or(0),
+        cost_usd: cost.unwrap_or(0.0),
+        wall_s: r.get("wall_s").and_then(Value::as_f64).unwrap_or(0.0),
+        violations: r
+            .get("violations")
+            .and_then(Value::as_array)
+            .map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
+        judge: r.get("judge").and_then(Value::as_str).unwrap_or_default().to_string(),
+        model_version: r
+            .get("model_version")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    };
+    if cost.is_none() {
+        run.oracle_passed = None;
+    }
+    crate::ledger::hold_to_budget(&mut run, budget);
+    run
+}
+
+/// The cache key of one replicate of a case on a kit, as of the run's start (`crate::cache::session_key`'s parts:
+/// the brief as the prompt, the base and its as-of time as the context tree).
+fn replicate_key(
+    settings: &ReplaySettings,
+    case: &Value,
+    kit: &str,
+    replicate: u32,
+    at_us: i64,
+) -> crate::cache::CacheKey {
+    let text = |k: &str| case.get(k).map(Value::to_string).unwrap_or_default();
+    let sha = |s: &str| kordlet_types::hash::sha256_hex(s.as_bytes());
+    crate::cache::CacheKey {
+        provider: settings.provider.clone(),
+        account_class: format!("replay:{}", settings.wire),
+        model_version: crate::cache::model_version_key(&settings.model, None, at_us),
+        prompt_sha256: sha(&text("brief")),
+        context_tree_sha256: sha(&format!("{}\n{}", text("base_commit"), text("base_time_us"))),
+        kit_hash: kit.to_string(),
+        replicate,
+    }
+}
+
+/// Whether a refused replay may be queued later: the controller is busy, out of reach, or not isolated right now.
+fn retry_later(error: &str) -> bool {
+    error.contains("Conflict")
+        || error.contains("Forbidden")
+        || error.contains("in time")
+        || error.starts_with("the controller")
+}
+
+/// Keeps a finished replay's replicates in the cache: only one scored, within its budget, with no violation, on the
+/// configured model (one that reports another model version than the key's is not cached).
+fn cache_records(replays: &mut Replays, case: &Value, job: &ReplayJob, at_us: i64) {
+    let budget = replays.settings.case_budget();
+    for r in &job.records {
+        let record = run_record(job, r, &budget);
+        let on_model = record.model_version.is_empty() || record.model_version == replays.settings.model;
+        if record.oracle_passed.is_none() || !record.violations.is_empty() || !on_model {
+            continue;
+        }
+        let key = replicate_key(&replays.settings, case, &job.kit, record.replicate, at_us);
+        let cost = record.cost_usd;
+        let _ = replays.cache.get_or_run(&key, || {
+            Ok(crate::cache::Cached {
+                output: r.clone(),
+                cost_usd: cost,
+            })
+        });
+    }
+}
+
+/// The distinct cases of a run.
+fn cases_of(run: &ReplayRun) -> usize {
+    run.jobs
+        .iter()
+        .map(|j| j.case_id.as_str())
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+/// A run in flight, in counts only.
+fn progress(split: &str, run: &ReplayRun) -> Value {
+    let count = |f: &dyn Fn(&ReplayJob) -> bool| run.jobs.iter().filter(|j| f(j)).count();
+    let mut note = json!({"running": split, "cases": cases_of(run), "replays": run.jobs.len(),
+        "queued": count(&|j| j.job_id.is_some()), "done": count(&|j| j.done), "cached": count(&|j| j.cached),
+        "planned_at_us": run.planned_at_us});
+    if let Some(p) = &run.proposal {
+        note["proposal"] = json!(p);
+    }
+    if let Some(k) = &run.kit {
+        note["kit"] = json!(crate::rollback::short(k));
+    }
+    note
+}
+
+impl Observer {
+    /// The gate pass, once per pass with a kit channel and a replay lane: for each scope in `shadow` or `auto`, the
+    /// gate run in flight goes on, or the oldest proposal waiting in the proposal store starts one; in `auto` with
+    /// nothing to gate, the champion lineage is scored on the sealed set. What it did is the loop fact
+    /// [`GATE_RUN_FACT`]. In `observe` and `off` nothing is queued, read or recorded.
+    pub fn gate_pass(&mut self, now_us: i64) -> Result<(), String> {
+        let Some(mut kits) = self.kits.take() else {
+            return Ok(());
+        };
+        let Some(mut replays) = self.replays.take() else {
+            self.kits = Some(kits);
+            return Ok(());
+        };
+        let scopes: Vec<String> = self.folded.modes.keys().cloned().collect();
+        let mut outcome = Ok(());
+        for scope in scopes {
+            let mode = self.learning_mode(&scope);
+            if !mode.needs_gate() {
+                continue;
+            }
+            let mut note = match self.gate_scope(&scope, mode, kits.as_mut(), &mut replays, now_us) {
+                Ok(note) => note,
+                Err(e) => {
+                    outcome = Err(e.clone());
+                    json!({"error": e})
+                }
+            };
+            if let Some(o) = note.as_object_mut() {
+                o.insert("at_us".into(), json!(now_us));
+                o.insert("mode".into(), json!(mode.as_str()));
+            }
+            if let Err(e) = self
+                .store
+                .record_fact(&format!("{GATE_RUN_FACT}{scope}"), &note.to_string())
+            {
+                outcome = Err(e.to_string());
+            }
+        }
+        self.kits = Some(kits);
+        self.replays = Some(replays);
+        outcome
+    }
+
+    fn gate_scope(
+        &mut self,
+        scope: &str,
+        mode: Mode,
+        kits: &mut dyn crate::kit_channel::KitChannel,
+        replays: &mut Replays,
+        now_us: i64,
+    ) -> Result<Value, String> {
+        // The controller took the mode under its custody fact; a mode set under anything but isolation runs nothing
+        // (the controller refuses such a replay too, and demotes such a scope to `observe`).
+        if let Some(custody) = self.folded.mode_custody.get(scope).filter(|c| *c != "isolated") {
+            return Ok(json!({"waiting": format!("the mode was set under custody {custody}, not isolated")}));
+        }
+        let run = match self.load_run("gate", scope) {
+            Some(run) => run,
+            None => {
+                let waiting = self.store.proposals(scope, "proposed").map_err(|e| e.to_string())?;
+                let Some(proposal) = waiting.into_iter().next() else {
+                    return self.sealed_scope(scope, mode, kits, replays, now_us);
+                };
+                match self.plan_gate(scope, &proposal, kits, replays, now_us)? {
+                    Planned::Run(run) => run,
+                    Planned::Wait(why) => return Ok(json!({"proposal": proposal.id, "waiting": why})),
+                    Planned::Decided(note) => return Ok(note),
+                }
+            }
+        };
+        let run = self.advance(run, "gate", kits, replays, now_us);
+        if run.jobs.iter().all(|j| j.done) {
+            return self.finish_gate(scope, &run, &replays.settings, now_us);
+        }
+        self.save_run("gate", scope, &run)?;
+        Ok(progress("gate", &run))
+    }
+
+    /// Plans a gate run of `proposal`: the scope's gate cases, both arms. A variant that already took its shot this
+    /// epoch is failed at once (G6) without a replay; anything else that would keep the gate from deciding waits,
+    /// spending nothing.
+    fn plan_gate(
+        &self,
+        scope: &str,
+        proposal: &crate::store::ProposalRow,
+        kits: &mut dyn crate::kit_channel::KitChannel,
+        replays: &Replays,
+        now_us: i64,
+    ) -> Result<Planned, String> {
+        let candidate = proposal.variant.as_str();
+        if let Err(e) = kits.refresh(scope) {
+            return Ok(Planned::Wait(format!("the kit document cannot be read: {e}")));
+        }
+        let champion = kits
+            .doc(scope)
+            .and_then(|d| d.get("champion").and_then(Value::as_str).map(str::to_string));
+        if crate::gate::shot_taken(&self.store, candidate, now_us) {
+            let input = self.gate_input(scope, candidate, champion.as_deref(), BTreeMap::new(), now_us);
+            let decision =
+                crate::gate::decide(&self.store, scope, &[], &[], &input, now_us).map_err(|e| e.to_string())?;
+            return self
+                .conclude(scope, &proposal.id, candidate, champion.as_deref(), &decision, now_us)
+                .map(Planned::Decided);
+        }
+        if crate::gate::queries_left(&self.store, scope, now_us) == 0 {
+            return Ok(Planned::Wait("the scope used its gate queries in this epoch".into()));
+        }
+        let settings = &replays.settings;
+        let need = min_cases(scope) as usize;
+        let mut cases = self.replay_cases(scope, "gate", settings.max_cases)?;
+        if cases.len() < need {
+            return Ok(Planned::Wait(format!(
+                "{} gate cases can be replayed, {need} needed",
+                cases.len()
+            )));
+        }
+        let (budget, _) = match self.eval_budget(&settings.charged(), now_us) {
+            Ok(b) => b,
+            Err(why) => return Ok(Planned::Wait(why)),
+        };
+        if budget.metered() {
+            let fits = (budget.metered_usd / settings.cost_of(2)).floor().max(0.0) as usize;
+            if fits < need {
+                return Ok(Planned::Wait(format!(
+                    "a gate run of {need} cases may spend ${:.2}, more than the ${:.2} metered evals may",
+                    settings.cost_of(2 * need),
+                    budget.metered_usd
+                )));
+            }
+            cases.truncate(fits);
+        }
+        let tree = crate::improver::layer_tree(&self.store, candidate);
+        if tree.is_empty() {
+            let decision = crate::gate::GateDecision::Inconclusive {
+                reasons: vec!["the eval store does not hold the candidate's files".into()],
+            };
+            return self
+                .conclude(scope, &proposal.id, candidate, champion.as_deref(), &decision, now_us)
+                .map(Planned::Decided);
+        }
+        if let Err(e) = kits.put_kit(scope, candidate, &tree) {
+            return Ok(Planned::Wait(format!(
+                "the controller does not hold the candidate: {e}"
+            )));
+        }
+        let champion_kit = champion.clone().unwrap_or_else(crate::improver::builtin_root);
+        let mut jobs = Vec::new();
+        for (case_id, card_id, stratum) in cases {
+            for (arm, kit) in [("champion", champion_kit.as_str()), ("candidate", candidate)] {
+                jobs.push(ReplayJob {
+                    case_id: case_id.clone(),
+                    card_id: card_id.clone(),
+                    stratum: stratum.clone(),
+                    arm: arm.into(),
+                    kit: kit.into(),
+                    ..ReplayJob::default()
+                });
+            }
+        }
+        Ok(Planned::Run(ReplayRun {
+            proposal: Some(proposal.id.clone()),
+            candidate: Some(candidate.to_string()),
+            champion,
+            kit: None,
+            planned_at_us: now_us,
+            jobs,
+        }))
+    }
+
+    /// The gate's input for `candidate` against `champion` on cases of `strata`.
+    fn gate_input(
+        &self,
+        scope: &str,
+        candidate: &str,
+        champion: Option<&str>,
+        strata: BTreeMap<String, String>,
+        planned_at_us: i64,
+    ) -> crate::gate::GateInput {
+        crate::gate::GateInput {
+            min_cases: min_cases(scope) as usize,
+            strata,
+            // The incident regression set is not built: its rules (a run that collected no test, a blocked final
+            // message, a sandbox denial with no edits) are how the verifier lane scores each run.
+            incidents_passed: true,
+            context: (
+                always_on_chars(&self.store, champion),
+                always_on_chars(&self.store, Some(candidate)),
+            ),
+            evaluated: BTreeSet::new(),
+            variant: candidate.to_string(),
+            seed: crate::improver::seed_for(scope, planned_at_us),
+        }
+    }
+
+    /// The scope's admitted replay cases of `split` whose hidden material the role holds, by case id (the
+    /// pre-registered order), at most `max`: `(case, card, stratum)`.
+    fn replay_cases(&self, scope: &str, split: &str, max: usize) -> Result<Vec<(String, String, String)>, String> {
+        let mut rows = self.store.cases(scope, &[split]).map_err(|e| e.to_string())?;
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(rows
+            .into_iter()
+            .filter(|c| c.split == split && c.kind == CaseKind::ReplayImplement.as_str() && c.state == "admitted")
+            .filter_map(|c| {
+                let (case, _) = self.case_material(split, &c.id)?;
+                let stratum = case
+                    .get("stratum")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                Some((c.id, c.card, stratum))
+            })
+            .take(max)
+            .collect())
+    }
+
+    fn hidden_path(&self, split: &str, id: &str) -> Option<PathBuf> {
+        let (gate, sealed) = self.store.hidden()?;
+        Some(if split == "gate" { gate } else { sealed }.join(format!("{id}.json")))
+    }
+
+    fn read_hidden(&self, split: &str, id: &str) -> Option<Value> {
+        serde_json::from_slice(&std::fs::read(self.hidden_path(split, id)?).ok()?).ok()
+    }
+
+    /// A hidden case's replay material and its oracle bundle.
+    fn case_material(&self, split: &str, case_id: &str) -> Option<(Value, Value)> {
+        let case = self.read_hidden(split, &case_material_id(case_id))?;
+        let bundle = self.read_hidden(split, case_id)?;
+        Some((case, bundle))
+    }
+
+    fn load_run(&self, split: &str, scope: &str) -> Option<ReplayRun> {
+        let run: ReplayRun = serde_json::from_value(self.read_hidden(split, &hidden_name("run", scope))?).ok()?;
+        (!run.jobs.is_empty()).then_some(run)
+    }
+
+    fn save_run(&self, split: &str, scope: &str, run: &ReplayRun) -> Result<(), String> {
+        let value = serde_json::to_value(run).map_err(|e| e.to_string())?;
+        match self.store.hide_oracle(split, &hidden_name("run", scope), &value) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("this host holds no hidden material".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Queues the run's replays not queued yet (from the cache where it holds every replicate) and reads back the
+    /// ones queued. Nothing new is queued while the replays' account has no surplus or the controller is busy; past
+    /// [`REPLAY_RUN_MAX_US`] a replay not queued or not finished is done with no record (unscored).
+    fn advance(
+        &self,
+        mut run: ReplayRun,
+        split: &str,
+        kits: &mut dyn crate::kit_channel::KitChannel,
+        replays: &mut Replays,
+        now_us: i64,
+    ) -> ReplayRun {
+        let expired = now_us.saturating_sub(run.planned_at_us) > REPLAY_RUN_MAX_US;
+        let replicates = replays.settings.replicates;
+        let mut blocked = if run.jobs.iter().any(|j| !j.done && j.job_id.is_none()) {
+            self.eval_budget(&replays.settings.charged(), now_us).err()
+        } else {
+            None
+        };
+        for job in run.jobs.iter_mut().filter(|j| !j.done) {
+            let material = self.case_material(split, &job.case_id);
+            let Some(id) = job.job_id.clone() else {
+                if expired {
+                    job.done = true;
+                    job.note = Some("it was not queued before the run's deadline".into());
+                    continue;
+                }
+                let Some((case, bundle)) = material else {
+                    job.done = true;
+                    job.note = Some("its hidden material is gone".into());
+                    continue;
+                };
+                let hits: Vec<Value> = (0..replicates)
+                    .filter_map(|r| {
+                        let key = replicate_key(&replays.settings, &case, &job.kit, r, run.planned_at_us);
+                        replays
+                            .cache
+                            .get_or_run(&key, || Err(("not cached".into(), 0.0)))
+                            .ok()
+                            .map(|(v, _)| v)
+                    })
+                    .collect();
+                if hits.len() == replicates as usize {
+                    job.records = hits;
+                    job.done = true;
+                    job.cached = true;
+                    continue;
+                }
+                if blocked.is_some() {
+                    continue;
+                }
+                let project = case
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let oracle = match replays.material.oracle(&project, &bundle) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        job.done = true;
+                        job.note = Some(format!("its oracle cannot be read: {e}"));
+                        continue;
+                    }
+                };
+                let s = &replays.settings;
+                let mut controller_case = case.clone();
+                if let Some(o) = controller_case.as_object_mut() {
+                    o.remove("project");
+                    o.remove("stratum");
+                }
+                let request = json!({"project": project, "case": controller_case, "oracle": oracle,
+                    "kit_hash": job.kit, "replicates": replicates,
+                    "model": {"wire": s.wire, "model": s.model, "max_tokens": s.max_tokens,
+                        "turn_timeout_s": s.turn_timeout_s},
+                    "terms": {"provider": s.provider, "models": [s.model], "spend_cap_usd": s.cost_of(1)}});
+                match kits.queue_replay(&request) {
+                    Ok(id) => job.job_id = Some(id),
+                    Err(e) if retry_later(&e) => blocked = Some(e),
+                    Err(e) => {
+                        job.done = true;
+                        job.note = Some(format!("the controller refused the replay: {e}"));
+                    }
+                }
+                continue;
+            };
+            match kits.replay_result(&id) {
+                Ok(answer) if answer.done() => {
+                    job.done = true;
+                    if answer.records.is_empty() {
+                        job.note = Some(format!("the replay ended {} with no record", answer.status));
+                    }
+                    job.records = answer.records;
+                    if let Some((case, _)) = &material {
+                        cache_records(replays, case, job, run.planned_at_us);
+                    }
+                }
+                Err(e) if e.contains("no replay step") => {
+                    job.done = true;
+                    job.note = Some(e);
+                }
+                _ if expired => {
+                    job.done = true;
+                    job.note = Some("it did not finish before the run's deadline".into());
+                }
+                _ => {}
+            }
+        }
+        run
+    }
+
+    /// Decides a finished gate run: the records held to the case budget and the ledger identity, then the gate.
+    fn finish_gate(
+        &self,
+        scope: &str,
+        run: &ReplayRun,
+        settings: &ReplaySettings,
+        now_us: i64,
+    ) -> Result<Value, String> {
+        let candidate = run.candidate.clone().unwrap_or_default();
+        let proposal = run.proposal.clone().unwrap_or_default();
+        let budget = settings.case_budget();
+        // Every planned replicate is a label; each produced one must be planned and produced at most once (one
+        // that was never produced is a missing replicate, which the gate counts as unscored for the candidate).
+        let mut planned = crate::ledger::Ledger::default();
+        for job in &run.jobs {
+            for r in 0..settings.replicates {
+                planned.plan(&label(job, r));
+            }
+        }
+        let mut once = crate::ledger::Ledger::default();
+        let mut produced = Vec::new();
+        let (mut champion, mut challenger) = (Vec::new(), Vec::new());
+        let mut strata = BTreeMap::new();
+        let mut broken = None;
+        for job in &run.jobs {
+            strata.insert(job.case_id.clone(), job.stratum.clone());
+            for r in &job.records {
+                let record = run_record(job, r, &budget);
+                let l = label(job, record.replicate);
+                if let Err(e) = planned.produced(&l) {
+                    broken.get_or_insert(e.to_string());
+                }
+                once.plan(&l);
+                produced.push(l);
+                if job.arm == "candidate" {
+                    challenger.push(record);
+                } else {
+                    champion.push(record);
+                }
+            }
+        }
+        for l in &produced {
+            if let Err(e) = once.produced(l) {
+                broken.get_or_insert(e.to_string());
+            }
+        }
+        if let Err(e) = once.close() {
+            broken.get_or_insert(e.to_string());
+        }
+        // A replicate produced twice means one run overwrote another: the run fails, and no shot is spent on it.
+        let decision = match broken {
+            Some(why) => crate::gate::GateDecision::Inconclusive {
+                reasons: vec![format!("ledger: {why}")],
+            },
+            None => {
+                let input = self.gate_input(scope, &candidate, run.champion.as_deref(), strata, run.planned_at_us);
+                crate::gate::decide(&self.store, scope, &champion, &challenger, &input, now_us)
+                    .map_err(|e| e.to_string())?
+            }
+        };
+        let mut note = self.conclude(scope, &proposal, &candidate, run.champion.as_deref(), &decision, now_us)?;
+        note["cases"] = json!(cases_of(run));
+        note["replays"] = json!(run.jobs.iter().filter(|j| !j.cached).count());
+        note["cached"] = json!(run.jobs.iter().filter(|j| j.cached).count());
+        note["unrecorded"] = json!(run.jobs.iter().filter(|j| j.records.is_empty()).count());
+        self.save_run("gate", scope, &ReplayRun::default())?;
+        Ok(note)
+    }
+
+    /// Records a gate decision on a proposal: the proposal store, the archive (a quarantining failure quarantines the
+    /// variant's clade) and the loop fact the canary reads ([`record_gate_decision`]).
+    fn conclude(
+        &self,
+        scope: &str,
+        proposal: &str,
+        candidate: &str,
+        champion: Option<&str>,
+        decision: &crate::gate::GateDecision,
+        now_us: i64,
+    ) -> Result<Value, String> {
+        use crate::archive::{Archive, Outcome};
+        use crate::gate::GateDecision;
+        let (verdict, reasons, outcome) = match decision {
+            GateDecision::Pass { reasons } => ("pass", reasons, Outcome::Pass),
+            GateDecision::Fail { reasons, .. } => ("fail", reasons, Outcome::Fail),
+            GateDecision::Inconclusive { reasons } => ("inconclusive", reasons, Outcome::Inconclusive),
+        };
+        self.store
+            .record_decision(&format!("dec-{proposal}-{now_us}"), proposal, verdict, reasons, now_us)
+            .map_err(|e| e.to_string())?;
+        let mut archive = Archive::load(&self.store, scope);
+        archive.record(candidate, outcome);
+        if matches!(decision, GateDecision::Fail { quarantine: true, .. }) {
+            archive.quarantine(candidate);
+        }
+        archive.save(&self.store, scope)?;
+        record_gate_decision(&self.store, scope, candidate, decision, champion, now_us)?;
+        Ok(json!({"proposal": proposal, "candidate": candidate, "verdict": verdict, "reasons": reasons}))
+    }
+
+    /// In `auto` with nothing to gate: the newest kit of the champion lineage without a sealed score is scored on
+    /// the scope's sealed cases, so the monthly audit has scores to compare.
+    fn sealed_scope(
+        &mut self,
+        scope: &str,
+        mode: Mode,
+        kits: &mut dyn crate::kit_channel::KitChannel,
+        replays: &mut Replays,
+        now_us: i64,
+    ) -> Result<Value, String> {
+        if mode != Mode::Auto {
+            return Ok(json!({"idle": "no proposal waits for the gate"}));
+        }
+        let run = match self.load_run("sealed", scope) {
+            Some(run) => run,
+            None => match self.plan_sealed(scope, kits, replays, now_us)? {
+                Planned::Run(run) => run,
+                Planned::Wait(why) => return Ok(json!({"idle": why})),
+                Planned::Decided(note) => return Ok(note),
+            },
+        };
+        let run = self.advance(run, "sealed", kits, replays, now_us);
+        if !run.jobs.iter().all(|j| j.done) {
+            self.save_run("sealed", scope, &run)?;
+            return Ok(progress("sealed", &run));
+        }
+        let kit = run.kit.clone().unwrap_or_default();
+        let budget = replays.settings.case_budget();
+        let mut by_case: BTreeMap<&str, Vec<crate::score::RunRecord>> = BTreeMap::new();
+        for job in &run.jobs {
+            let records = by_case.entry(job.case_id.as_str()).or_default();
+            records.extend(job.records.iter().map(|r| run_record(job, r, &budget)));
+        }
+        let scores: Vec<f64> = by_case
+            .values()
+            .filter_map(|rs| crate::score::case_success(&rs.iter().collect::<Vec<_>>()))
+            .collect();
+        let short = crate::rollback::short(&kit);
+        let note = if scores.is_empty() {
+            let tried = json!({"kit": kit, "at_us": now_us});
+            self.store
+                .record_fact(&format!("{SEALED_TRIED_FACT}{scope}"), &tried.to_string())
+                .map_err(|e| e.to_string())?;
+            json!({"sealed": format!("kit {short} scored no sealed case; it is tried again later")})
+        } else {
+            let success = scores.iter().sum::<f64>() / scores.len() as f64;
+            let score = json!({"kit": kit, "success": success, "cases": scores.len(), "at_us": now_us});
+            let written = self
+                .store
+                .hide_oracle("sealed", &hidden_name("score", &kit), &score)
+                .map_err(|e| e.to_string())?;
+            if !written {
+                return Err("this host holds no hidden material".into());
+            }
+            json!({"sealed": format!("kit {short} is scored on {} sealed cases", scores.len())})
+        };
+        self.save_run("sealed", scope, &ReplayRun::default())?;
+        Ok(note)
+    }
+
+    fn plan_sealed(
+        &self,
+        scope: &str,
+        kits: &mut dyn crate::kit_channel::KitChannel,
+        replays: &Replays,
+        now_us: i64,
+    ) -> Result<Planned, String> {
+        if let Err(e) = kits.refresh(scope) {
+            return Ok(Planned::Wait(format!("the kit document cannot be read: {e}")));
+        }
+        let tried: Value = self
+            .store
+            .meta(&format!("{SEALED_TRIED_FACT}{scope}"))
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        let recently_tried = |kit: &str| {
+            tried.get("kit").and_then(Value::as_str) == Some(kit)
+                && tried
+                    .get("at_us")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|t| now_us.saturating_sub(t) < SEALED_RETRY_US)
+        };
+        let lineage = crate::kit_channel::lineage_of(kits.doc(scope).as_ref());
+        let Some(kit) = lineage
+            .iter()
+            .rev()
+            .map(|a| a.kit.clone())
+            .find(|k| sealed_score(&self.store, k).is_none() && !recently_tried(k))
+        else {
+            return Ok(Planned::Wait(
+                "every kit of the champion lineage has a sealed score".into(),
+            ));
+        };
+        let settings = &replays.settings;
+        let mut cases = self.replay_cases(scope, "sealed", settings.max_cases)?;
+        if cases.is_empty() {
+            return Ok(Planned::Wait("no sealed case can be replayed".into()));
+        }
+        let (budget, _) = match self.eval_budget(&settings.charged(), now_us) {
+            Ok(b) => b,
+            Err(why) => return Ok(Planned::Wait(why)),
+        };
+        if budget.metered() {
+            cases.truncate((budget.metered_usd / settings.cost_of(1)).floor().max(0.0) as usize);
+            if cases.is_empty() {
+                return Ok(Planned::Wait("metered evals may not spend a sealed replay".into()));
+            }
+        }
+        let jobs = cases
+            .into_iter()
+            .map(|(case_id, card_id, stratum)| ReplayJob {
+                case_id,
+                card_id,
+                stratum,
+                arm: "sealed".into(),
+                kit: kit.clone(),
+                ..ReplayJob::default()
+            })
+            .collect();
+        Ok(Planned::Run(ReplayRun {
+            kit: Some(kit),
+            planned_at_us: now_us,
+            jobs,
+            ..ReplayRun::default()
+        }))
     }
 }
 
@@ -2068,9 +3083,19 @@ pub fn run(grant: LiveGrant, config: &Path) -> ExitCode {
     run_with_lane(grant, config, &|_| Ok(None))
 }
 
+/// Builds what reads a replay case's oracle material, from the role's configuration; `None` queues no replay.
+pub type MaterialFactory<'a> = &'a dyn Fn(&EvalConfig) -> Result<Option<Box<dyn ReplayMaterial>>, String>;
+
 /// Runs the eval role with a grant issued by the binary; `lane` builds the verifier lane (the binary wires the
-/// worker's, which this crate cannot depend on).
+/// worker's, which this crate cannot depend on). No replay is queued.
 pub fn run_with_lane(grant: LiveGrant, config: &Path, lane: LaneFactory<'_>) -> ExitCode {
+    run_with(grant, config, lane, &|_| Ok(None))
+}
+
+/// Runs the eval role with a grant issued by the binary: `lane` builds the verifier lane and `material` what reads
+/// replay cases' oracles from the projects' mirrors. With a `[replay]` section, a kit channel and the material, the
+/// gate pass queues candidate replays ([`Observer::gate_pass`]), caching replicates in `<eval_dir>/replay-cache`.
+pub fn run_with(grant: LiveGrant, config: &Path, lane: LaneFactory<'_>, material: MaterialFactory<'_>) -> ExitCode {
     let _ = grant.reason();
     let text = match std::fs::read_to_string(config) {
         Ok(t) => t,
@@ -2124,6 +3149,25 @@ pub fn run_with_lane(grant: LiveGrant, config: &Path, lane: LaneFactory<'_>) -> 
         Err(e) => {
             eprintln!("kordlet eval: the verifier lane cannot start: {e}");
             return ExitCode::FAILURE;
+        }
+    }
+    if let Some(settings) = parsed.replay.clone() {
+        match material(&parsed) {
+            Ok(Some(m)) => {
+                let cache = match crate::cache::EvalCache::at(&parsed.eval_dir.join("replay-cache")) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("kordlet eval: the replay cache cannot be made ({:?})", e.kind());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                observer = observer.with_replays(settings, m).with_replay_cache(cache);
+            }
+            Ok(None) => eprintln!("kordlet eval: [replay] is set but no oracle source can read a replay's oracle"),
+            Err(e) => {
+                eprintln!("kordlet eval: the replay material cannot start: {e}");
+                return ExitCode::FAILURE;
+            }
         }
     }
     match serve(&mut observer, &mut source, &wall_us, parsed.poll, &stop) {
@@ -4163,5 +5207,374 @@ mod tests {
             o.eval_budget(&ModelAccount::Local, now).is_err(),
             "a local model is never budgeted"
         );
+    }
+
+    // ---- The gate pass. ----
+
+    /// The replay lane behind a fake channel: each replay is checked as the controller checks it and has finished by
+    /// its first read, one record per replicate, settled at a tenth of a dollar. The builtin passes the cases whose id
+    /// ends in an even digit, every other kit all of them.
+    #[derive(Default)]
+    struct UnitLane {
+        jobs: Vec<Value>,
+        /// Refused as a busy controller refuses once this many are queued.
+        busy_at: Option<usize>,
+        /// Every replicate is answered twice.
+        duplicate: bool,
+    }
+
+    impl UnitLane {
+        fn queue(&mut self, replay: &Value) -> Result<String, String> {
+            if self.busy_at.is_some_and(|n| self.jobs.len() >= n) {
+                return Err("rejected: Conflict(\"As many replays are queued as may be\")".into());
+            }
+            kordlet_types::link::ReplayOracle::from_json(&replay["oracle"])?;
+            kordlet_domain::command::system::replay_case(&replay["case"]).map_err(|e| format!("rejected: {e:?}"))?;
+            assert!(replay["case"].get("project").is_none() && replay["case"].get("stratum").is_none());
+            self.jobs.push(replay.clone());
+            Ok(format!("job-{}", self.jobs.len() - 1))
+        }
+
+        fn result(&mut self, id: &str) -> Result<crate::kit_channel::ReplayAnswer, String> {
+            let n: usize = id
+                .trim_start_matches("job-")
+                .parse()
+                .map_err(|_| "no replay step has that id")?;
+            let replay = self.jobs.get(n).ok_or("no replay step has that id")?;
+            let case = replay["case"]["case_id"].as_str().unwrap();
+            let passed = replay["kit_hash"] != crate::improver::builtin_root().as_str()
+                || case.ends_with(['0', '2', '4', '6', '8']);
+            let mut records = Vec::new();
+            for r in 0..replay["replicates"].as_u64().unwrap() {
+                let record = json!({"replicate": r, "oracle_passed": passed, "findings": 0, "cost_usd": 0.1,
+                    "wall_s": 30.0, "violations": [], "judge": "oracle", "model_version": ""});
+                if self.duplicate {
+                    records.push(record.clone());
+                }
+                records.push(record);
+            }
+            Ok(crate::kit_channel::ReplayAnswer {
+                status: "succeeded".into(),
+                finished: true,
+                settled: true,
+                records,
+            })
+        }
+    }
+
+    struct LaneKits {
+        kits: FakeKits,
+        lane: Arc<std::sync::Mutex<UnitLane>>,
+    }
+
+    impl crate::canary::KitJournal for LaneKits {
+        fn doc(&self, scope: &str) -> Option<Value> {
+            self.kits.doc(scope)
+        }
+        fn submit(&mut self, cmd: kordlet_domain::command::kit::Cmd) -> Result<(), String> {
+            self.kits.submit(cmd)
+        }
+    }
+
+    impl crate::kit_channel::KitChannel for LaneKits {
+        fn refresh(&mut self, scope: &str) -> Result<(), String> {
+            self.kits.refresh(scope)
+        }
+        fn put_kit(&mut self, scope: &str, variant: &str, tree: &kordlet_kit::format::KitTree) -> Result<(), String> {
+            self.kits.put_kit(scope, variant, tree)
+        }
+        fn queue_replay(&mut self, replay: &Value) -> Result<String, String> {
+            self.lane.lock().unwrap().queue(replay)
+        }
+        fn replay_result(&mut self, job_id: &str) -> Result<crate::kit_channel::ReplayAnswer, String> {
+            self.lane.lock().unwrap().result(job_id)
+        }
+    }
+
+    struct UnitOracle;
+
+    impl ReplayMaterial for UnitOracle {
+        fn oracle(&mut self, project: &str, bundle: &Value) -> Result<Value, String> {
+            assert_eq!(project, "demo");
+            assert_eq!(bundle["accepted"], "d".repeat(40));
+            Ok(json!({"files": [], "checks": [{"name": "t", "argv": ["true"]}]}))
+        }
+    }
+
+    fn unit_settings() -> ReplaySettings {
+        ReplaySettings {
+            provider: "fake".into(),
+            account: None,
+            wire: "openai".into(),
+            model: "small".into(),
+            max_tokens: 4096,
+            turn_timeout_s: 60,
+            case_usd: 0.5,
+            case_wall_s: 600.0,
+            replicates: 2,
+            max_cases: 12,
+        }
+    }
+
+    /// `n` admitted gate replay cases of `scope`, each of its own card, with their hidden material as the role
+    /// writes it.
+    fn plant_gate_cases(store: &EvalStore, scope: &str, n: usize) {
+        for i in 0..n {
+            let id = format!("case{i:02}");
+            let row = CaseRow {
+                id: id.clone(),
+                scope: scope.into(),
+                card: format!("card-{i}"),
+                kind: "replay.implement".into(),
+                split: "gate".into(),
+                state: "admitted".into(),
+                reason: None,
+                kit: "k".into(),
+                closed_us: 1,
+                doc: json!({}),
+            };
+            store.record_case(&row, 1).unwrap();
+            let bundle = json!({"case_id": id, "base": "b".repeat(40), "accepted": "d".repeat(40),
+                "test_files": ["tests/a.rs"], "checks": [], "sha256": "x"});
+            assert!(store.hide_oracle("gate", &id, &bundle).unwrap());
+            let case = json!({"case_id": id, "card_id": format!("card-{i}"), "project": "demo",
+                "base_commit": "b".repeat(40), "accepted_commit": "d".repeat(40), "brief": format!("Do task {i}."),
+                "base_time_us": 5, "stratum": "codex"});
+            assert!(store.hide_oracle("gate", &case_material_id(&id), &case).unwrap());
+        }
+    }
+
+    struct GateWorld {
+        _tmp: tempfile::TempDir,
+        kits: Arc<std::sync::Mutex<crate::rollback::journal::Kits>>,
+        lane: Arc<std::sync::Mutex<UnitLane>>,
+        candidates: Vec<String>,
+    }
+
+    /// An isolated store with twelve gate cases of `scope` and two proposals waiting, and the role over it with a
+    /// replay lane.
+    fn gate_world(scope: &str, now: i64) -> (GateWorld, Observer) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(&tmp.path().join("eval"), Custody::Isolated, IsolationLevel::OsUser).unwrap();
+        plant_gate_cases(&store, scope, 12);
+        let candidates = vec![
+            stored_candidate(&store, "Check the tests twice."),
+            stored_candidate(&store, "Name the failing test."),
+        ];
+        for (n, c) in candidates.iter().enumerate() {
+            store
+                .record_proposal(&format!("p{}", n + 1), scope, c, None, n as i64 + 1)
+                .unwrap();
+        }
+        let cas = kordlet_journal::Cas::open(&tmp.path().join("cas")).unwrap();
+        let kits = Arc::new(std::sync::Mutex::new(crate::rollback::journal::Kits::new()));
+        let lane = Arc::new(std::sync::Mutex::new(UnitLane::default()));
+        let channel = LaneKits {
+            kits: FakeKits {
+                kits: kits.clone(),
+                now,
+                down: false,
+                cas: Some(cas),
+                refuse: false,
+            },
+            lane: lane.clone(),
+        };
+        let o = Observer::new(store, Custody::Isolated)
+            .with_kit_channel(Box::new(channel))
+            .with_replays(unit_settings(), Box::new(UnitOracle));
+        let world = GateWorld {
+            _tmp: tmp,
+            kits,
+            lane,
+            candidates,
+        };
+        (world, o)
+    }
+
+    fn gate_run(o: &Observer, scope: &str) -> Value {
+        serde_json::from_str(&o.store().meta(&format!("{GATE_RUN_FACT}{scope}")).unwrap_or_default())
+            .unwrap_or(Value::Null)
+    }
+
+    const MINUTE: i64 = 60_000_000;
+
+    // In `shadow` a proposal is gated on replays of both arms through the channel: queued in one pass, read back and
+    // decided in the next, the decision in the proposal store, and dropped by the canary pass (only `auto` serves).
+    // The next proposal the same day reuses the champion's replicates from the cache.
+    #[test]
+    fn in_shadow_a_proposal_is_gated_on_replays_and_the_next_reuses_the_cached_champion() {
+        let now = 1_800_000_000_000_000;
+        let scope = "project:demo";
+        let (w, mut o) = gate_world(scope, now);
+        let mut rows = Rows(vec![
+            mode_row(1, scope, "shadow"),
+            fields(2, "account", "lab", lab_account(now), None),
+        ]);
+        o.pass(&mut rows, now).unwrap();
+        assert_eq!(o.learning_mode(scope), Mode::Shadow);
+        let run = gate_run(&o, scope);
+        assert_eq!(
+            (run["running"].clone(), run["queued"].clone()),
+            (json!("gate"), json!(24)),
+            "{run}"
+        );
+        assert_eq!(w.lane.lock().unwrap().jobs.len(), 24);
+        assert_eq!(
+            o.store().proposals(scope, "proposed").unwrap().len(),
+            2,
+            "nothing decided yet"
+        );
+
+        o.pass(&mut rows, now + MINUTE).unwrap();
+        let run = gate_run(&o, scope);
+        assert_eq!(
+            (run["proposal"].clone(), run["verdict"].clone()),
+            (json!("p1"), json!("pass")),
+            "{run}"
+        );
+        let passed = o.store().proposals(scope, "pass").unwrap();
+        assert_eq!(passed.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p1"]);
+        let gate: Value = serde_json::from_str(&o.store().meta(&format!("{GATE_FACT}{scope}")).unwrap()).unwrap();
+        assert_eq!(gate["verdict"], "pass");
+        assert!(gate["outcome"].as_str().unwrap().contains("not auto"), "{gate}");
+        assert_eq!(
+            w.kits.lock().unwrap().pointer(scope).champion,
+            None,
+            "shadow never serves"
+        );
+        assert!(crate::gate::shot_taken(o.store(), &w.candidates[0], now));
+
+        // The second proposal: the champion's replicates are the cache's, only the candidate's are queued.
+        o.pass(&mut rows, now + 2 * MINUTE).unwrap();
+        let run = gate_run(&o, scope);
+        assert_eq!(
+            (run["cached"].clone(), run["queued"].clone()),
+            (json!(12), json!(12)),
+            "{run}"
+        );
+        assert_eq!(w.lane.lock().unwrap().jobs.len(), 36);
+        o.pass(&mut rows, now + 3 * MINUTE).unwrap();
+        let run = gate_run(&o, scope);
+        assert_eq!(
+            (run["proposal"].clone(), run["verdict"].clone()),
+            (json!("p2"), json!("pass")),
+            "{run}"
+        );
+        assert_eq!(
+            (run["replays"].clone(), run["cached"].clone()),
+            (json!(12), json!(12)),
+            "{run}"
+        );
+        assert!(o.store().proposals(scope, "proposed").unwrap().is_empty());
+        // Nothing waits: the next pass queues nothing (shadow scores no sealed lineage).
+        o.pass(&mut rows, now + 4 * MINUTE).unwrap();
+        assert_eq!(w.lane.lock().unwrap().jobs.len(), 36);
+        assert!(gate_run(&o, scope)["idle"].is_string());
+    }
+
+    // Replays spend surplus only: with no account of the provider known the run waits, spending nothing; a busy
+    // controller takes the rest on a later pass.
+    #[test]
+    fn a_gate_run_waits_for_surplus_and_queues_the_rest_once_the_controller_has_room() {
+        let now = 1_800_000_000_000_000;
+        let scope = "project:demo";
+        let (w, mut o) = gate_world(scope, now);
+        let mut rows = Rows(vec![mode_row(1, scope, "shadow")]);
+        o.pass(&mut rows, now).unwrap();
+        let run = gate_run(&o, scope);
+        assert!(run["waiting"].as_str().unwrap().contains("no account of fake"), "{run}");
+        assert!(w.lane.lock().unwrap().jobs.is_empty());
+        assert!(
+            !crate::gate::shot_taken(o.store(), &w.candidates[0], now),
+            "no shot spent waiting"
+        );
+
+        rows.0.push(fields(2, "account", "lab", lab_account(now), None));
+        w.lane.lock().unwrap().busy_at = Some(5);
+        o.pass(&mut rows, now + MINUTE).unwrap();
+        assert_eq!(gate_run(&o, scope)["queued"], 5);
+        w.lane.lock().unwrap().busy_at = None;
+        o.pass(&mut rows, now + 2 * MINUTE).unwrap();
+        let run = gate_run(&o, scope);
+        assert_eq!(
+            (run["queued"].clone(), run["done"].clone()),
+            (json!(24), json!(5)),
+            "{run}"
+        );
+        o.pass(&mut rows, now + 3 * MINUTE).unwrap();
+        assert_eq!(gate_run(&o, scope)["verdict"], "pass");
+        assert_eq!(w.lane.lock().unwrap().jobs.len(), 24, "each replay queued once");
+    }
+
+    // A replicate answered twice breaks the ledger identity: the run is inconclusive and the variant's shot is not
+    // spent on it.
+    #[test]
+    fn a_replicate_produced_twice_makes_the_run_inconclusive_without_spending_the_shot() {
+        let now = 1_800_000_000_000_000;
+        let scope = "project:demo";
+        let (w, mut o) = gate_world(scope, now);
+        w.lane.lock().unwrap().duplicate = true;
+        let mut rows = Rows(vec![
+            mode_row(1, scope, "shadow"),
+            fields(2, "account", "lab", lab_account(now), None),
+        ]);
+        o.pass(&mut rows, now).unwrap();
+        o.pass(&mut rows, now + MINUTE).unwrap();
+        let run = gate_run(&o, scope);
+        assert_eq!(run["verdict"], "inconclusive", "{run}");
+        assert!(run["reasons"][0].as_str().unwrap().starts_with("ledger:"), "{run}");
+        assert_eq!(o.store().proposals(scope, "inconclusive").unwrap().len(), 1);
+        assert!(!crate::gate::shot_taken(o.store(), &w.candidates[0], now));
+    }
+
+    // A mode the controller took under any custody but isolation queues nothing, and neither does `observe`.
+    #[test]
+    fn no_replay_runs_under_a_shared_custody_fact_or_in_observe() {
+        let now = 1_800_000_000_000_000;
+        let scope = "project:demo";
+        let (w, mut o) = gate_world(scope, now);
+        let mut shared = mode_row(1, scope, "shadow");
+        shared.payload["custody"] = json!("shared_user");
+        let mut rows = Rows(vec![shared, fields(2, "account", "lab", lab_account(now), None)]);
+        o.pass(&mut rows, now).unwrap();
+        let run = gate_run(&o, scope);
+        assert!(run["waiting"].as_str().unwrap().contains("shared_user"), "{run}");
+        assert!(w.lane.lock().unwrap().jobs.is_empty());
+        assert_eq!(
+            o.store().meta(&format!("{MODE_CUSTODY_FACT}{scope}")).as_deref(),
+            Some("shared_user"),
+            "kept for a restart"
+        );
+        rows.0.push(mode_row(3, scope, "observe"));
+        o.pass(&mut rows, now + MINUTE).unwrap();
+        assert_eq!(o.learning_mode(scope), Mode::Observe);
+        assert_eq!(gate_run(&o, scope)["at_us"], now, "observe records nothing");
+        assert!(w.lane.lock().unwrap().jobs.is_empty());
+        assert_eq!(o.store().proposals(scope, "proposed").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_replay_section_is_read_and_checked() {
+        let base = "eval_dir = \"/x\"\n[replay]\nprovider = \"p\"\nwire = \"openai\"\nmodel = \"small\"\n";
+        let cfg = parse_config(&format!("{base}case_usd = 0.5\n")).unwrap();
+        let replay = cfg.replay.expect("the replay settings");
+        assert_eq!((replay.replicates, replay.max_cases), (crate::gate::REPLICATES, 24));
+        assert_eq!(replay.charged(), crate::improver::ModelAccount::Provider("p".into()));
+        let named = parse_config(&format!("{base}case_usd = 0.5\naccount = \"lab\"\n")).unwrap();
+        assert_eq!(
+            named.replay.unwrap().charged(),
+            crate::improver::ModelAccount::Named("lab".into())
+        );
+        assert!(parse_config("eval_dir = \"/x\"\n").unwrap().replay.is_none());
+        for bad in [
+            format!("{base}case_usd = 0.0\n"),
+            format!("{base}case_usd = 0.5\nreplicates = 9\n"),
+            format!("{base}case_usd = 0.5\nmax_cases = 0\n"),
+            format!("{base}case_usd = 0.5\nturn_timeout_s = 1\n"),
+            format!("{base}case_usd = 0.5\nsecret = 1\n"),
+            base.replace("openai", "grpc") + "case_usd = 0.5\n",
+        ] {
+            assert!(parse_config(&bad).is_err(), "{bad}");
+        }
     }
 }

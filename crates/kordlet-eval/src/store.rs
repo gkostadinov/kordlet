@@ -277,6 +277,32 @@ impl EvalStore {
             .map_err(|e| StoreError::Db(e.to_string()))
     }
 
+    /// The proposals of `scope` whose status is `status` (`proposed`: not decided yet; else the verdict that decided
+    /// it), oldest first.
+    pub fn proposals(&self, scope: &str, status: &str) -> Result<Vec<ProposalRow>, StoreError> {
+        let db = |e: rusqlite::Error| StoreError::Db(e.to_string());
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, scope, variant, parent, at_us, status FROM proposals WHERE scope = ?1 AND status = ?2
+                 ORDER BY at_us, id",
+            )
+            .map_err(db)?;
+        let rows = stmt
+            .query_map(params![scope, status], |r| {
+                Ok(ProposalRow {
+                    id: r.get(0)?,
+                    scope: r.get(1)?,
+                    variant: r.get(2)?,
+                    parent: r.get(3)?,
+                    at_us: r.get(4)?,
+                    status: r.get(5)?,
+                })
+            })
+            .map_err(db)?;
+        rows.collect::<Result<_, _>>().map_err(db)
+    }
+
     /// Records a gate decision (the `gate.decide` write-back).
     pub fn record_decision(
         &self,
@@ -301,6 +327,19 @@ impl EvalStore {
             .map(|_| ())
             .map_err(|e| StoreError::Db(e.to_string()))
     }
+}
+
+/// One kit proposal of the proposal store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProposalRow {
+    pub id: String,
+    pub scope: String,
+    /// The candidate's variant hash.
+    pub variant: String,
+    pub parent: Option<String>,
+    pub at_us: i64,
+    /// `proposed` until the gate decided it, then the verdict (`pass`, `fail`, `inconclusive`).
+    pub status: String,
 }
 
 /// One row of the report query: proposal id, scope, proposed at, decided at, verdict.
@@ -793,6 +832,17 @@ mod tests {
         assert_eq!((r[0].proposed, r[0].decided, r[0].passed), (2, 1, 0));
         assert_eq!(r[0].median_decision_s, Some(2.0));
         assert_eq!(r[0].power_curve, [(20, 0.4), (40, 0.8)]);
+        // The gate reads the proposals waiting for it, oldest first, and a decided one leaves that list.
+        s.record_proposal("p0", "project:demo", &"c".repeat(64), Some("root"), 2)
+            .unwrap();
+        let waiting = s.proposals("project:demo", "proposed").unwrap();
+        assert_eq!(waiting.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p0", "p2"]);
+        assert_eq!(waiting[0].parent.as_deref(), Some("root"));
+        assert_eq!(waiting[0].variant, "c".repeat(64));
+        let failed = s.proposals("project:demo", "fail").unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!((failed[0].id.as_str(), failed[0].status.as_str()), ("p1", "fail"));
+        assert!(s.proposals("project:other", "proposed").unwrap().is_empty());
     }
 
     #[test]

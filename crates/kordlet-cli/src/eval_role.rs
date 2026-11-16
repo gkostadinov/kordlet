@@ -6,10 +6,11 @@ use std::process::ExitCode;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use kordlet_eval::corpus::admit::CheckResult;
 use kordlet_eval::replay::runner::{OracleLane, OracleRequest};
-use kordlet_eval::role::{EvalConfig, OracleSource};
+use kordlet_eval::role::{EvalConfig, OracleSource, ReplayMaterial};
 use kordlet_net::LiveGrant;
 use kordlet_targets::worktree::checkout::Git;
 use kordlet_worker::{canary, verifier_lane};
+use serde_json::{Value, json};
 
 /// The `eval` command.
 pub fn command() -> Command {
@@ -47,7 +48,12 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
         return crate::owner::eval::run(report);
     }
     match matches.get_one::<PathBuf>("config") {
-        Some(config) => kordlet_eval::role::run_with_lane(LiveGrant::issue("eval role entry"), config, &oracle_lane),
+        Some(config) => kordlet_eval::role::run_with(
+            LiveGrant::issue("eval role entry"),
+            config,
+            &oracle_lane,
+            &replay_material,
+        ),
         None => {
             eprintln!("kordlet eval: --config is required to run the eval role");
             ExitCode::from(2)
@@ -195,6 +201,95 @@ fn oracle_lane(config: &EvalConfig) -> Result<Option<Box<dyn OracleLane + Send>>
     Ok(Some(Box::new(worker)))
 }
 
+/// Reads a replay case's oracle from its project's mirror (P7-04, the gate pass): the accepted commit's test files,
+/// and the project's trusted checks expanded per test file as the verifier lane expands them, kept to the checks the
+/// case's oracle measured. A test file the accepted commit deleted is not part of the oracle. Git runs as the trusted
+/// runner, read only, in the mirror.
+struct MirrorMaterial {
+    sources: Vec<OracleSource>,
+    git: Git,
+}
+
+impl ReplayMaterial for MirrorMaterial {
+    fn oracle(&mut self, project: &str, bundle: &Value) -> Result<Value, String> {
+        let source = self
+            .sources
+            .iter()
+            .find(|s| s.project == project)
+            .ok_or_else(|| "no oracle source is configured for the project".to_string())?;
+        let accepted = bundle
+            .get("accepted")
+            .and_then(Value::as_str)
+            .filter(|c| kordlet_targets::worktree::checkout::is_revision(c))
+            .ok_or("the oracle names no accepted commit")?;
+        let held = self
+            .git
+            .try_git(&source.mirror, &["cat-file", "-e", &format!("{accepted}^{{commit}}")])
+            .map_err(|e| format!("git: {e:?}"))?;
+        if !held.ok() {
+            return Err("the mirror does not hold the accepted commit".into());
+        }
+        let test_files: Vec<String> = bundle
+            .get("test_files")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let mut files = Vec::new();
+        for f in &test_files {
+            if !kordlet_types::link::oracle_path_ok(f) {
+                return Err("an oracle file path leaves the checkout".into());
+            }
+            let out = self
+                .git
+                .try_git(&source.mirror, &["show", &format!("{accepted}:{f}")])
+                .map_err(|e| format!("git: {e:?}"))?;
+            if out.ok() {
+                files.push(json!({"path": f, "hex": hex::encode(out.stdout.as_bytes())}));
+            }
+        }
+        let measured: std::collections::BTreeSet<&str> = bundle
+            .get("checks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.get("name").and_then(Value::as_str))
+            .collect();
+        let checks: Vec<verifier_lane::OracleCheck> = source
+            .checks
+            .iter()
+            .map(|c| verifier_lane::OracleCheck {
+                name: c.name.clone(),
+                argv: c.argv.clone(),
+            })
+            .collect();
+        let checks: Vec<Value> = verifier_lane::expand(&checks, &test_files)
+            .into_iter()
+            .filter(|c| measured.is_empty() || measured.contains(c.name.as_str()))
+            .map(|c| json!({"name": c.name, "argv": c.argv}))
+            .collect();
+        if checks.is_empty() {
+            return Err("none of the project's checks is the case's oracle".into());
+        }
+        Ok(json!({"files": files, "checks": checks}))
+    }
+}
+
+/// Builds the replay material when the configuration names oracle sources.
+fn replay_material(config: &EvalConfig) -> Result<Option<Box<dyn ReplayMaterial>>, String> {
+    if config.oracles.is_empty() {
+        return Ok(None);
+    }
+    let work_root = config
+        .lane_dir
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("kordlet-verifier-{}", std::process::id())));
+    private_lane_dir(&work_root).map_err(|e| format!("the lane directory: {e}"))?;
+    Ok(Some(Box::new(MirrorMaterial {
+        sources: config.oracles.clone(),
+        git: Git::new(&work_root.join("material-git-state")),
+    })))
+}
+
 /// Makes the lane's directory private: created owner-only (0700), an existing one set to 0700, and a symbolic link
 /// or a non-directory refused. The accepted commits it holds stay out of other users' reach; replay sessions deny
 /// it in their profile (`ReplayEnv::lane_dir`).
@@ -280,6 +375,76 @@ mod tests {
         // A stale pass is renewed at once.
         assert_eq!(w.ready_at(t2 + canary::FRESH_US + 1), Ok(()));
         assert_eq!(runs.load(Ordering::SeqCst), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replays_oracle_is_the_accepted_commits_test_files_and_the_checks_the_case_measured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path().join("mirror");
+        std::fs::create_dir_all(mirror.join("tests")).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&mirror)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(mirror.join("tests/a_test.sh"), "exit 0\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "accepted"]);
+        let accepted = git(&["rev-parse", "HEAD"]);
+        let mut material = MirrorMaterial {
+            sources: vec![OracleSource {
+                project: "demo".into(),
+                mirror: mirror.clone(),
+                checks: vec![
+                    kordlet_eval::role::OracleCheckSpec {
+                        name: "file".into(),
+                        argv: vec!["/bin/sh".into(), "{test_file}".into()],
+                    },
+                    kordlet_eval::role::OracleCheckSpec {
+                        name: "lint".into(),
+                        argv: vec!["true".into()],
+                    },
+                ],
+            }],
+            git: Git::new(&tmp.path().join("git-state")),
+        };
+        let bundle = json!({"accepted": accepted, "test_files": ["tests/a_test.sh", "tests/gone.sh"],
+            "checks": [{"name": "file:tests/a_test.sh"}]});
+        let oracle = material.oracle("demo", &bundle).unwrap();
+        // The deleted file is left out; the check the case did not measure too; the rest reads as the wire form.
+        assert_eq!(
+            oracle["files"],
+            json!([{"path": "tests/a_test.sh", "hex": hex::encode("exit 0\n")}])
+        );
+        assert_eq!(
+            oracle["checks"],
+            json!([{"name": "file:tests/a_test.sh", "argv": ["/bin/sh", "tests/a_test.sh"]}])
+        );
+        assert!(kordlet_types::link::ReplayOracle::from_json(&oracle).is_ok());
+        assert!(material.oracle("other", &bundle).is_err(), "no source for the project");
+        let unknown = json!({"accepted": "0".repeat(40), "test_files": [], "checks": []});
+        assert!(
+            material
+                .oracle("demo", &unknown)
+                .unwrap_err()
+                .contains("accepted commit")
+        );
+        let escape = json!({"accepted": accepted, "test_files": ["../x"], "checks": []});
+        assert!(material.oracle("demo", &escape).is_err());
     }
 
     #[cfg(unix)]

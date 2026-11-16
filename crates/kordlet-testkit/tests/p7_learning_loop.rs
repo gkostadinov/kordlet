@@ -7,20 +7,24 @@
 //! to the controller. The owner then sets `auto` through the real command (`kordlet_api::v2::learning::set_mode`,
 //! what `POST /api/v2/learning/mode` runs), which the controller decides on its journaled custody fact and that
 //! report. The next pass runs the improver over a scripted provider on a loopback fake server through the API-loop
-//! transport, which proposes a variant of the plan prompt. A passing gate decision is recorded by hand (candidate
-//! replays are not wired); the next pass puts the variant into the controller's content store over the eval channel
+//! transport, which proposes a variant of the plan prompt. The same pass plans the proposal's gate run and queues the
+//! champion's and the candidate's replays of the scope's gate cases through the eval channel (a fake replay lane
+//! behind the channel stands in for the controller's `queue-replay` and the workers that run them); the next pass
+//! reads them back, the gate decides, and the passing decision puts the variant into the controller's content store
 //! and starts its canary. A card submitted afterwards in the canary's slice is planned from the variant's prompt and
 //! claimed with its kit recorded, one outside it from the builtin's. The candidate's cards then regress, the canary's
 //! monitors trip, and the rollout rolls the pointer back through the channel: a card submitted after that is planned
 //! from the builtin again.
 //!
 //! The observe-mode counterpart runs the same journal with no mode set: nothing is proposed, put or promoted, the
-//! provider is never asked, and only counts are recorded (and the power test reported to the controller).
+//! provider is never asked, no replay is queued though a proposal waits, and only counts are recorded (and the power
+//! test reported to the controller). A candidate whose replays fail is rejected by the gate, recorded as failed in
+//! the proposal store and the archive, and never promoted.
 //!
 //! The finished cards are written straight into the journal (driving workers through their completions is out of
 //! scope here; the candidate's are appended while the controller is stopped), and the controller's custody fact is
 //! journaled as isolated through its own `record_custody` (a single-user test host checks as shared_user). The
-//! gate's decision is recorded with `record_gate_decision`, which is what the replay lane will call.
+//! replays are charged to a metered account of their provider, within the owner's metered allowance.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,8 +34,9 @@ use kordlet_controller::Config;
 use kordlet_controller::startup::{Extensions, Handle, StartOptions, try_start_with};
 use kordlet_domain::{Actor, Command, Reply, Submission};
 use kordlet_eval::isolation::IsolationLevel;
+use kordlet_eval::kit_channel::ReplayAnswer;
 use kordlet_eval::modes::{Custody, Mode};
-use kordlet_eval::role::{JournalFile, Observer, record_gate_decision};
+use kordlet_eval::role::{JournalFile, Observer, ReplayMaterial, ReplaySettings};
 use kordlet_eval::store::EvalStore;
 use kordlet_journal::{Journal, OpenOpts};
 use kordlet_types::events::fields::FieldsSet;
@@ -189,10 +194,104 @@ fn history(timed: bool) -> Vec<NewEvent> {
 /// The cards of the history.
 const HISTORY_CARDS: usize = 140;
 
-/// The controller's eval endpoint, with one failure on demand: the next command is lost, as a drive that fails.
+/// Whether a replay of a case (the second argument) on a kit (the first) passes.
+type Passes = Box<dyn Fn(&str, &str) -> bool + Send>;
+
+/// The replay lane behind the fake channel: a replay is checked as the controller checks it, and on its first read
+/// it has finished with one record per replicate, passing as `passes(kit, case)` says, each settled at a tenth of a
+/// dollar.
+struct FakeReplays {
+    passes: Passes,
+    jobs: Vec<Value>,
+}
+
+type Replays = Arc<std::sync::Mutex<FakeReplays>>;
+
+fn replays(passes: impl Fn(&str, &str) -> bool + Send + 'static) -> Replays {
+    Arc::new(std::sync::Mutex::new(FakeReplays {
+        passes: Box::new(passes),
+        jobs: Vec::new(),
+    }))
+}
+
+impl FakeReplays {
+    fn queue(&mut self, replay: &Value) -> Result<String, String> {
+        kordlet_domain::command::system::replay_case(&replay["case"]).map_err(|e| format!("rejected: {e:?}"))?;
+        kordlet_types::link::ReplayOracle::from_json(&replay["oracle"])?;
+        assert_eq!(replay["project"], "demo");
+        assert_eq!(replay["terms"]["provider"], "p");
+        self.jobs.push(replay.clone());
+        Ok(format!("job-{}", self.jobs.len() - 1))
+    }
+
+    fn result(&mut self, job: &str) -> Result<ReplayAnswer, String> {
+        let n: usize = job
+            .strip_prefix("job-")
+            .and_then(|n| n.parse().ok())
+            .ok_or("no replay step has that id")?;
+        let replay = self.jobs.get(n).ok_or("no replay step has that id")?;
+        let kit = replay["kit_hash"].as_str().unwrap();
+        let case = replay["case"]["case_id"].as_str().unwrap();
+        let passed = (self.passes)(kit, case);
+        let records = (0..replay["replicates"].as_u64().unwrap())
+            .map(|r| {
+                json!({"replicate": r, "oracle_passed": passed, "findings": 0, "cost_usd": 0.1, "wall_s": 60.0,
+                    "violations": [], "judge": "oracle", "model_version": ""})
+            })
+            .collect();
+        Ok(ReplayAnswer {
+            status: "succeeded".into(),
+            finished: true,
+            settled: true,
+            records,
+        })
+    }
+
+    /// The replays queued on `kit`.
+    fn on(&self, kit: &str) -> usize {
+        self.jobs.iter().filter(|j| j["kit_hash"] == kit).count()
+    }
+}
+
+/// A replay case's oracle as the mirror would give it.
+struct FixedOracle;
+
+impl ReplayMaterial for FixedOracle {
+    fn oracle(&mut self, project: &str, bundle: &Value) -> Result<Value, String> {
+        assert_eq!(project, "demo");
+        assert_eq!(bundle["accepted"], "d".repeat(40));
+        Ok(
+            json!({"files": [{"path": "tests/a_test.rs", "hex": hex::encode("#[test] fn a() {}\n")}],
+            "checks": [{"name": "t", "argv": ["cargo", "test"]}]}),
+        )
+    }
+}
+
+/// The replay lane's settings: two replicates of at most 16 gate cases per arm, on a metered account of provider `p`.
+fn replay_settings() -> ReplaySettings {
+    ReplaySettings {
+        provider: "p".into(),
+        account: None,
+        wire: "openai".into(),
+        model: "small".into(),
+        max_tokens: 4096,
+        turn_timeout_s: 60,
+        case_usd: 0.5,
+        case_wall_s: 900.0,
+        replicates: 2,
+        max_cases: 16,
+    }
+}
+
+/// The owner's metered allowance for evals: enough for one gate run of 16 cases.
+const METERED_EVAL_USD: f64 = 40.0;
+
+/// The controller's eval endpoint, with one failure on demand: the next command is lost, as a drive that fails. Its
+/// replays go to the fake replay lane.
 struct Flaky {
     inner: kordlet_eval::kit_channel::ControllerKits,
     fail_next: Arc<std::sync::atomic::AtomicBool>,
+    replays: Replays,
 }
 
 impl kordlet_eval::canary::KitJournal for Flaky {
@@ -213,6 +312,12 @@ impl kordlet_eval::kit_channel::KitChannel for Flaky {
     }
     fn put_kit(&mut self, scope: &str, variant: &str, tree: &kordlet_kit::format::KitTree) -> Result<(), String> {
         self.inner.put_kit(scope, variant, tree)
+    }
+    fn queue_replay(&mut self, replay: &Value) -> Result<String, String> {
+        self.replays.lock().unwrap().queue(replay)
+    }
+    fn replay_result(&mut self, job_id: &str) -> Result<ReplayAnswer, String> {
+        self.replays.lock().unwrap().result(job_id)
     }
 }
 
@@ -337,7 +442,13 @@ fn world(timed: bool) -> (World, Journal) {
         .submit(move |tx| tx.put_entity(&project))
         .wait()
         .expect("the project");
-    let seed = history(timed);
+    let mut seed = history(timed);
+    // The replays' provider account: metered, so evals spend only the owner's allowance on it.
+    seed.push(fields(
+        "account",
+        "acct-p",
+        json!({"id": "acct-p", "provider": "p", "cost_basis": "metered"}),
+    ));
     append(&journal, seed, T0 - DAY);
     let w = World {
         clock,
@@ -361,31 +472,36 @@ async fn a_baseline_without_finish_times_still_rolls_back_end_to_end() {
     learning_loop(false).await;
 }
 
-async fn learning_loop(timed: bool) {
-    let (w, journal) = world(timed);
-    let forge_dir = tempfile::tempdir().unwrap();
-    let forge = provider(forge_dir.path());
-    let h = start(journal, w.clock.clone(), &w.run);
+/// The role as the binary builds it: the improver over the transport, the controller's eval endpoint (with the fake
+/// replay lane behind it), the replay settings and the owner's metered allowance.
+fn role(w: &World, forge: &str, fail_next: &Arc<std::sync::atomic::AtomicBool>, lane: &Replays) -> Observer {
     let store = EvalStore::open(&w.eval, Custody::Isolated, IsolationLevel::OsUser).unwrap();
-    let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let channel = || {
-        Box::new(Flaky {
+    Observer::new(store, Custody::Isolated)
+        .with_improver_model(improver(forge))
+        .with_kit_channel(Box::new(Flaky {
             inner: kordlet_eval::kit_channel::ControllerKits::new(&w.run),
             fail_next: fail_next.clone(),
-        })
-    };
-    let mut o = Observer::new(store, Custody::Isolated)
-        .with_improver_model(improver(&forge.url()))
-        .with_kit_channel(channel());
+            replays: lane.clone(),
+        }))
+        .with_replays(replay_settings(), Box::new(FixedOracle))
+        .with_metered_eval_usd(METERED_EVAL_USD)
+}
 
+/// Steps 1 and 2 of the loop: the role observes, the owner sets `auto`, and the improver proposes a variant. Answers
+/// the role and the candidate.
+async fn to_auto(
+    w: &World,
+    h: &Handle,
+    forge: &kordlet_testkit::fake_endpoint::ForgeServer,
+    o: Observer,
+) -> (Observer, String) {
+    let mut o = o;
     // 1. The role admits the cards in `observe` and reports the scope's power test to the controller. The owner
     //    sets `auto` through the real command, which the controller decides on its custody fact and that report.
     o = pass(o, &w.data, T0);
     assert_eq!(o.learning_mode(SCOPE), Mode::Observe);
     assert!(forge.requests().is_empty(), "no improver in observe");
-    let refused = kordlet_api::v2::learning::set_mode(&h, SCOPE, "auto")
-        .await
-        .unwrap_err();
+    let refused = kordlet_api::v2::learning::set_mode(h, SCOPE, "auto").await.unwrap_err();
     assert!(
         refused.message().contains("has not checked custody"),
         "{}",
@@ -398,9 +514,9 @@ async fn learning_loop(timed: bool) {
         reason: None,
     })
     .await;
-    let modes = kordlet_api::v2::learning::modes_answer(&h);
+    let modes = kordlet_api::v2::learning::modes_answer(h);
     assert_eq!(modes["scopes"][0]["power"]["passes"], true, "{modes}");
-    let set = kordlet_api::v2::learning::set_mode(&h, SCOPE, "auto").await.unwrap();
+    let set = kordlet_api::v2::learning::set_mode(h, SCOPE, "auto").await.unwrap();
     assert_eq!(set, json!({"scope": SCOPE, "mode": "auto", "previous": "observe"}));
     let last = h.journal().readers().event(h.live().last_seq()).unwrap().unwrap();
     assert_eq!(
@@ -441,15 +557,76 @@ async fn learning_loop(timed: bool) {
             .and_then(|f| f.as_str())
             .is_some_and(|t| t.contains(MARKER))
     );
-    assert_eq!(kit_doc(&h), Value::Null, "nothing promoted without a gate decision");
+    assert_eq!(kit_doc(h), Value::Null, "nothing promoted without a gate decision");
+    (o, candidate)
+}
 
-    // 3. The gate passes it (by hand: replays are not wired); the next pass puts it and starts its canary.
+/// The proposals of the scope with `status`.
+fn proposals(o: &Observer, status: &str) -> Vec<kordlet_eval::store::ProposalRow> {
+    o.store().proposals(SCOPE, status).unwrap()
+}
+
+async fn learning_loop(timed: bool) {
+    let (w, journal) = world(timed);
+    let forge_dir = tempfile::tempdir().unwrap();
+    let forge = provider(forge_dir.path());
+    let h = start(journal, w.clock.clone(), &w.run);
+    let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The champion (the builtin) passes about half of the cases, the candidate every one.
+    let builtin = kordlet_eval::improver::builtin_root();
+    let lane = replays(move |kit, case| kit != builtin || case.ends_with(['0', '2', '4', '6', '8', 'a', 'c', 'e']));
+    let o = role(&w, &forge.url(), &fail_next, &lane);
+    let (mut o, candidate) = to_auto(&w, &h, &forge, o).await;
+
+    // 3. The pass that proposed it planned its gate run: both arms of the scope's gate cases are queued through the
+    //    channel, nothing decided yet. The next pass reads them back, the gate passes it, the decision goes to the
+    //    proposal store, and the canary pass puts the variant and starts its canary.
+    let run = fact(&o, &format!("{}{SCOPE}", kordlet_eval::role::GATE_RUN_FACT));
+    assert_eq!(run["running"], "gate", "{run}");
+    assert_eq!(
+        (run["cases"].clone(), run["queued"].clone()),
+        (json!(16), json!(32)),
+        "{run}"
+    );
+    {
+        let lane = lane.lock().unwrap();
+        assert_eq!((lane.on(&candidate), lane.jobs.len()), (16, 32));
+        assert!(
+            lane.jobs
+                .iter()
+                .all(|j| j["replicates"] == 2 && j["terms"]["spend_cap_usd"] == 1.0)
+        );
+    }
+    assert!(
+        !run.to_string()
+            .contains(&lane.lock().unwrap().jobs[0]["case"]["case_id"].as_str().unwrap()[..12]),
+        "the run's cases stay hidden: {run}"
+    );
+    assert_eq!(proposals(&o, "proposed").len(), 1);
     w.clock.advance(10 * MINUTE);
-    let gated = kordlet_eval::gate::GateDecision::Pass {
-        reasons: vec!["G2a: the candidate passed more replays".into()],
-    };
-    assert!(record_gate_decision(o.store(), SCOPE, &candidate, &gated, None, w.clock.us()).unwrap());
     o = pass(o, &w.data, w.clock.us());
+    let run = fact(&o, &format!("{}{SCOPE}", kordlet_eval::role::GATE_RUN_FACT));
+    assert_eq!(run["verdict"], "pass", "{run}");
+    assert_eq!(
+        (run["replays"].clone(), run["unrecorded"].clone()),
+        (json!(32), json!(0)),
+        "{run}"
+    );
+    assert!(proposals(&o, "proposed").is_empty());
+    assert_eq!(proposals(&o, "pass").len(), 1);
+    let gate = fact(&o, &format!("{}{SCOPE}", kordlet_eval::role::GATE_FACT));
+    assert_eq!(
+        (gate["candidate"].clone(), gate["verdict"].clone()),
+        (json!(candidate), json!("pass")),
+        "{gate}"
+    );
+    assert_eq!(
+        kordlet_eval::archive::Archive::load(o.store(), SCOPE)
+            .node(&candidate)
+            .unwrap()
+            .passes,
+        1
+    );
     let doc = kit_doc(&h);
     assert_eq!(doc["champion"], json!(candidate), "{doc}");
     assert_eq!(doc["canary"]["phase"], "canary", "{doc}");
@@ -599,14 +776,21 @@ async fn learning_loop(timed: bool) {
     // is whole after the rollback.
     assert_eq!(histories(&o).of(Some(&candidate)).len(), 10);
     assert_eq!(histories(&o).of(None).len(), HISTORY_CARDS);
+    // With nothing left to gate, the champion was scored on the sealed set over those two passes (queued, then read
+    // back), so the monthly audit has its score; the score stays in the sealed directory, never in eval.db.
+    let sealed = kordlet_eval::role::sealed_score(o.store(), &candidate).expect("the champion has a sealed score");
+    assert_eq!(sealed, 1.0, "the candidate passes every replay");
+    assert!(
+        lane.lock().unwrap().on(&candidate) > 16,
+        "sealed replays of the champion"
+    );
     // A restart over the same eval directory queues no held card again and counts none twice.
     let rollout_before = fact(&o, &format!("loop:rollout:{SCOPE}"));
+    let queued_before = lane.lock().unwrap().jobs.len();
     release(o);
-    let store = EvalStore::open(&w.eval, Custody::Isolated, IsolationLevel::OsUser).unwrap();
-    let mut o = Observer::new(store, Custody::Isolated)
-        .with_improver_model(improver(&forge.url()))
-        .with_kit_channel(channel());
+    let mut o = role(&w, &forge.url(), &fail_next, &lane);
     o = pass(o, &w.data, w.clock.us() + 2);
+    assert_eq!(lane.lock().unwrap().jobs.len(), queued_before, "nothing left to replay");
     assert_eq!(histories(&o).of(Some(&candidate)).len(), 10);
     assert_eq!(histories(&o).of(None).len(), HISTORY_CARDS);
     assert_eq!(
@@ -657,16 +841,22 @@ async fn in_observe_the_loop_only_counts() {
     let forge_dir = tempfile::tempdir().unwrap();
     let forge = provider(forge_dir.path());
     let h = start(journal, w.clock.clone(), &w.run);
-    let store = EvalStore::open(&w.eval, Custody::Isolated, IsolationLevel::OsUser).unwrap();
-    let mut o = Observer::new(store, Custody::Isolated)
-        .with_improver_model(improver(&forge.url()))
-        .with_kit_channel(Box::new(kordlet_eval::kit_channel::ControllerKits::new(&w.run)));
+    let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lane = replays(|_, _| true);
+    let mut o = role(&w, &forge.url(), &fail_next, &lane);
+    // A proposal waits in the store (one made in `shadow` before the owner went back to `observe`, say).
+    o.store()
+        .record_proposal("prop-waiting", SCOPE, &"e".repeat(64), None, T0 - DAY)
+        .unwrap();
     let before = h.live().last_seq();
     o = pass(o, &w.data, T0);
     o = pass(o, &w.data, T0 + 7 * 3_600_000_000);
     assert_eq!(o.learning_mode(SCOPE), Mode::Observe);
     assert!(forge.requests().is_empty(), "the provider is never asked");
-    assert_eq!(o.store().proposal_count().unwrap(), 0);
+    assert!(lane.lock().unwrap().jobs.is_empty(), "no replay is queued in observe");
+    assert_eq!(proposals(&o, "proposed").len(), 1, "the proposal waits, ungated");
+    assert!(o.store().facts(kordlet_eval::role::GATE_RUN_FACT).is_empty());
+    assert_eq!(o.store().proposal_count().unwrap(), 1);
     assert!(o.store().facts("loop:variant:").is_empty());
     let observed = fact(&o, &format!("observed:{SCOPE}"));
     assert_eq!(observed["mode"], "observe");
@@ -698,6 +888,53 @@ async fn in_observe_the_loop_only_counts() {
         kordlet_api::v2::learning::modes_answer(&h)["scopes"][0]["mode"],
         "observe"
     );
+    release(o);
+    h.shutdown().await;
+}
+
+/// A candidate that fails its replays where the champion passes them is rejected by the gate: recorded as failed in
+/// the proposal store and the archive, offered to the canary pass, and never promoted. It is never gated again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidate_that_fails_its_replays_is_rejected_and_recorded() {
+    let (w, journal) = world(true);
+    let forge_dir = tempfile::tempdir().unwrap();
+    let forge = provider(forge_dir.path());
+    let h = start(journal, w.clock.clone(), &w.run);
+    let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let builtin = kordlet_eval::improver::builtin_root();
+    let lane = replays(move |kit, _| kit == builtin);
+    let o = role(&w, &forge.url(), &fail_next, &lane);
+    let (mut o, candidate) = to_auto(&w, &h, &forge, o).await;
+    assert_eq!(
+        lane.lock().unwrap().on(&candidate),
+        16,
+        "the candidate's replays are queued"
+    );
+    w.clock.advance(10 * MINUTE);
+    o = pass(o, &w.data, w.clock.us());
+    let run = fact(&o, &format!("{}{SCOPE}", kordlet_eval::role::GATE_RUN_FACT));
+    assert_eq!(run["verdict"], "fail", "{run}");
+    assert!(run["reasons"][0].as_str().unwrap().starts_with("G2"), "{run}");
+    assert_eq!(proposals(&o, "fail").len(), 1);
+    assert!(proposals(&o, "proposed").is_empty());
+    let node = kordlet_eval::archive::Archive::load(o.store(), SCOPE)
+        .node(&candidate)
+        .cloned()
+        .unwrap();
+    assert_eq!((node.passes, node.fails, node.quarantined), (0, 1, false));
+    let gate = fact(&o, &format!("{}{SCOPE}", kordlet_eval::role::GATE_FACT));
+    assert_eq!(gate["verdict"], "fail", "{gate}");
+    assert!(
+        gate["offered_us"].is_i64(),
+        "the canary pass took the decision once: {gate}"
+    );
+    assert!(kit_doc(&h)["champion"].is_null(), "nothing promoted: {}", kit_doc(&h));
+    // Later passes gate nothing again: the proposal is decided.
+    let queued = lane.lock().unwrap().jobs.len();
+    w.clock.advance(MINUTE);
+    o = pass(o, &w.data, w.clock.us());
+    assert_eq!(lane.lock().unwrap().jobs.len(), queued);
+    assert!(kit_doc(&h)["champion"].is_null());
     release(o);
     h.shutdown().await;
 }
