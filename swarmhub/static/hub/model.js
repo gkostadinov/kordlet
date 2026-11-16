@@ -417,7 +417,7 @@ export function sessionInfo(job, active = null) {
   const id = session?.session_id || session?.id || active?.session_id || job?.result?.session_id || job?.session_id || null;
   if (!id && !links.remote_url) return null;
   const harness = session?.harness || active?.harness || job?.harness;
-  const command = session?.copy_command || links.resume_command || (session?.resume_argv ? session.resume_argv.join(' ') : !id ? '' : harness === 'claude' ? 'claude --resume ' + id : 'codex resume ' + id);
+  const command = session?.copy_command || links.resume_command || (session?.resume_argv ? session.resume_argv.join(' ') : !id || harness === 'omp' || harness === 'paseo' ? '' : harness === 'claude' ? 'claude --resume ' + id : 'codex resume ' + id);
   return { id, harness, command, machine: links.machine || session?.machine || active?.machine || job?.machine || job?.worker_id || '',
     hint: session?.desktop_hint || '', appUrl: links.app_url || null, remoteUrl: links.remote_url || null };
 }

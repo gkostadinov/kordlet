@@ -26,9 +26,11 @@ use crate::view::{View, put, v1_event};
 
 /// v1's `_rehome_unserved_harness(wait_s=600)`: how long no online worker may offer a step's harness before it moves.
 pub const REHOME_WAIT_S: f64 = 600.0;
-/// The harnesses v1's fallback may move a step between (`controller.py:563, 579`).
-pub const FALLBACK_HARNESSES: [&str; 2] = ["codex", "claude"];
-/// v1's default `allowed_harnesses`.
+/// The harnesses the fallback may move a step between (v1's two at `controller.py:563, 579`, then omp and Paseo).
+/// A step only ever moves to a harness its project allows, and a project allows omp or Paseo only when the owner
+/// chose them, so a Codex and Claude project falls back exactly as v1 does.
+pub const FALLBACK_HARNESSES: [&str; 4] = crate::worker_reg::HARNESSES;
+/// v1's default `allowed_harnesses`; omp and Paseo are never allowed by default.
 pub const DEFAULT_ALLOWED_HARNESSES: [&str; 2] = ["codex", "claude"];
 /// The reason `_fallback_unavailable_harness` records.
 pub const UNAVAILABLE_REASON: &str = "requested_harness_unavailable_on_matching_fleet";
@@ -451,6 +453,26 @@ mod tests {
         let change = fallback(&fixture::view(&s), &fixture::config(project()), "job-1").unwrap();
         assert_eq!(change.step.to_v1()["requested_harness"], json!("claude"));
         assert!(change.step.to_v1().get("routing_pending").is_none());
+    }
+
+    // A Paseo step falls back to an allowed agent the fleet offers, and a step moves to Paseo only when the project
+    // allows it: the default list never does.
+    #[test]
+    fn omp_and_paseo_fall_back_only_within_the_projects_allowed_agents() {
+        let mut config = project();
+        config["demo"]["allowed_harnesses"] = json!(["paseo", "codex"]);
+        let s = json!({"runs": [run()], "jobs": [job("job-1", "plan", Some("paseo"))],
+            "workers": [worker("codex-node", &["codex"])]});
+        let change = fallback(&fixture::view(&s), &fixture::config(config.clone()), "job-1").unwrap();
+        assert_eq!(harness(&change), json!("codex"));
+        let s = json!({"runs": [run()], "jobs": [job("job-1", "plan", Some("codex"))],
+            "workers": [worker("paseo-node", &["paseo"])]});
+        let change = fallback(&fixture::view(&s), &fixture::config(config), "job-1").unwrap();
+        assert_eq!(harness(&change), json!("paseo"));
+        assert!(fallback(&fixture::view(&s), &fixture::config(project()), "job-1").is_none());
+        let s = json!({"runs": [run()], "jobs": [job("job-1", "plan", Some("claude"))],
+            "workers": [worker("omp-node", &["omp"])]});
+        assert!(fallback(&fixture::view(&s), &fixture::config(project()), "job-1").is_none());
     }
 
     #[test]

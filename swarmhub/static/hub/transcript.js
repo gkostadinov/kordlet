@@ -294,7 +294,8 @@ export function createTranscript(jobId, { compact = false, maxNodes = compact ? 
 /** One line for copyable session resume commands. */
 export function resumeDisclosure(session) {
   if (!session) return null;
-  const app = session.harness === 'claude' ? 'Claude' : 'Codex';
+  const app = { claude: 'Claude', omp: 'OMP', paseo: 'Paseo' }[session.harness] || 'Codex';
+  const product = { claude: 'Claude Code', omp: 'OMP', paseo: 'Paseo' }[session.harness] || 'Codex';
   return h('div', { class: 'resume' },
     h('div', { class: 'resume-links' },
       session.remoteUrl ? h('a', { class: 'btn sm', href: session.remoteUrl, target: '_blank', rel: 'noopener noreferrer' }, icon('external'), h('span', { text: 'Open session remotely' })) : null,
@@ -303,7 +304,7 @@ export function resumeDisclosure(session) {
       session.command ? h('details', { class: 'resume-more' },
         h('summary', null, icon('terminal'), h('span', { text: 'Resume in a terminal' })),
         h('div', { class: 'resume-body' },
-          h('p', { class: 'muted small', text: 'Continue this exact ' + (session.harness === 'claude' ? 'Claude Code' : 'Codex') + ' session on ' + (session.machine || 'its machine') + '.' }),
+          h('p', { class: 'muted small', text: 'Continue this exact ' + product + ' session on ' + (session.machine || 'its machine') + '.' }),
           h('div', { class: 'resume-cmd' }, h('code', { class: 'mono', text: session.command }),
             h('button', { class: 'icon-btn sm', type: 'button', 'aria-label': 'Copy resume command', title: 'Copy', on: { click: () => copyText(session.command) } }, icon('copy'))),
           session.id ? h('p', { class: 'muted small' }, 'Session ', h('code', { class: 'mono', text: session.id })) : null,

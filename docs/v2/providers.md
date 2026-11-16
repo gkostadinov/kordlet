@@ -51,6 +51,20 @@ thinking = "high"                           # optional: when the job sets no rea
 archive_on_close = false                    # optional: archive the agent in Paseo when the session ends
 ```
 
+### Choosing omp or Paseo for a project
+
+The controller accepts `codex`, `claude`, `omp` and `paseo` wherever it takes an agent: in a worker's registration
+(its harnesses, evidence harnesses and local profiles), in a project's `allowed_harnesses`, as its lead
+(`planner_harness`), on a card and in retry failover. A project allows Codex and Claude unless the owner chose
+otherwise, so omp and Paseo take work only in projects that allow them; choosing one as a managed project's lead adds
+it to the allowed agents. Fallback between agents stays inside the project's allowed list. The owner's workspace
+defaults and per-machine execution profiles cover Codex and Claude; an omp or Paseo session runs with the worker's
+own `[harnesses.<name>]` settings.
+
+A worker that registers with an older controller, which knows only Codex and Claude and refuses the registration
+over another harness, registers once more without the harnesses that controller does not know, and logs which it
+left out.
+
 ## Attested routes
 
 A route is a machine, an account, a provider, a model and an effort. It becomes eligible only after a real

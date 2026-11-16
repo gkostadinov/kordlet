@@ -243,9 +243,24 @@ impl V1Client {
         self.transport.request(path, body)
     }
 
-    /// Advertises the worker (`POST /api/v1/workers/register`).
+    /// Advertises the worker (`POST /api/v1/workers/register`). A controller that predates omp and Paseo refuses
+    /// the whole registration over a harness it does not know; the worker then registers once more with v1's
+    /// harnesses only, so it keeps working there with Codex and Claude instead of exiting.
     pub fn register(&self, body: &Value) -> Result<Value, ControllerError> {
-        self.request("/api/v1/workers/register", Some(body))
+        const PATH: &str = "/api/v1/workers/register";
+        match self.request(PATH, Some(body)) {
+            Err(e) if refused_unknown_harness(&e) => match v1_harnesses_only(body) {
+                Some((narrowed, dropped)) => {
+                    tracing::warn!(
+                        dropped = %dropped.join(", "),
+                        "the controller does not know these harnesses; registering without them"
+                    );
+                    self.request(PATH, Some(&narrowed))
+                }
+                None => Err(e),
+            },
+            other => other,
+        }
     }
 
     /// Heartbeat; with a lease in `body` it also keeps that lease.
@@ -305,6 +320,51 @@ impl V1Client {
     pub fn release(&self) -> Result<Value, ControllerError> {
         self.request("/api/v1/release", None)
     }
+}
+
+/// The harnesses every controller knows.
+const V1_HARNESSES: [&str; 2] = ["codex", "claude"];
+
+/// A registration refused because it names a harness the controller does not know (v1's two texts).
+fn refused_unknown_harness(e: &ControllerError) -> bool {
+    e.status == Some(400)
+        && (e.message.contains("Invalid worker harnesses") || e.message.contains("Invalid local harness profiles"))
+}
+
+/// `body` with only v1's harnesses in `harnesses`, `evidence_harnesses` and `local_harness_profiles`, and the
+/// harnesses it left out; `None` when it names no other harness, so there is nothing to try again.
+fn v1_harnesses_only(body: &Value) -> Option<(Value, Vec<String>)> {
+    let mut narrowed = body.clone();
+    let mut dropped: Vec<String> = Vec::new();
+    let mut note = |name: &str| {
+        if !dropped.iter().any(|d| d == name) {
+            dropped.push(name.to_string());
+        }
+    };
+    for key in ["harnesses", "evidence_harnesses"] {
+        if let Some(list) = narrowed.get_mut(key).and_then(Value::as_array_mut) {
+            list.retain(|h| {
+                let known = h.as_str().is_some_and(|h| V1_HARNESSES.contains(&h));
+                if !known {
+                    note(h.as_str().unwrap_or("?"));
+                }
+                known
+            });
+        }
+    }
+    if let Some(profiles) = narrowed
+        .get_mut("local_harness_profiles")
+        .and_then(Value::as_object_mut)
+    {
+        profiles.retain(|h, _| {
+            let known = V1_HARNESSES.contains(&h.as_str());
+            if !known {
+                note(h);
+            }
+            known
+        });
+    }
+    (!dropped.is_empty()).then_some((narrowed, dropped))
 }
 
 /// A scripted controller for the tests of this crate.
@@ -409,6 +469,60 @@ mod tests {
             "Controller rejected worker request (403: nope)"
         );
         assert!(ControllerError::transport().transient);
+    }
+
+    // An older controller refuses omp and Paseo; the worker registers once more with Codex and Claude only.
+    #[test]
+    fn an_older_controller_gets_a_registration_without_the_harnesses_it_does_not_know() {
+        let fake = fake::FakeController::new();
+        let refused = || Err(ControllerError::rejected(400, "Invalid worker harnesses"));
+        fake.answer("/register", refused());
+        fake.answer("/register", Ok(json!({"worker": {}})));
+        let client = V1Client::new(fake.clone(), "worker-1");
+        let body = json!({"id": "worker-1", "harnesses": ["codex", "omp", "paseo"], "evidence_harnesses": ["paseo"],
+            "local_harness_profiles": {"codex": {}, "omp": {}, "paseo": {}}, "projects": ["demo"]});
+        assert_eq!(client.register(&body), Ok(json!({"worker": {}})));
+        let sent = fake.bodies("/register");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], body);
+        assert_eq!(
+            sent[1],
+            json!({"id": "worker-1", "harnesses": ["codex"], "evidence_harnesses": [],
+                "local_harness_profiles": {"codex": {}}, "projects": ["demo"]})
+        );
+        // Only once, and never for a registration that names v1's harnesses only or another refusal.
+        let fake = fake::FakeController::new();
+        fake.answer("/register", refused());
+        fake.answer("/register", refused());
+        let client = V1Client::new(fake.clone(), "worker-1");
+        assert_eq!(client.register(&body), refused());
+        assert_eq!(fake.bodies("/register").len(), 2);
+        let fake = fake::FakeController::new();
+        fake.answer("/register", refused());
+        fake.answer(
+            "/register",
+            Err(ControllerError::rejected(400, "Invalid worker capacity")),
+        );
+        let client = V1Client::new(fake.clone(), "worker-1");
+        assert_eq!(client.register(&json!({"harnesses": ["codex"]})), refused());
+        assert_eq!(
+            client.register(&body),
+            Err(ControllerError::rejected(400, "Invalid worker capacity"))
+        );
+        assert_eq!(fake.bodies("/register").len(), 2);
+        // A refused profile alone (the harness itself did not resolve) is retried the same way.
+        let fake = fake::FakeController::new();
+        fake.answer(
+            "/register",
+            Err(ControllerError::rejected(400, "Invalid local harness profiles")),
+        );
+        let client = V1Client::new(fake.clone(), "worker-1");
+        let body = json!({"harnesses": ["claude"], "local_harness_profiles": {"claude": {}, "paseo": {}}});
+        assert!(client.register(&body).is_ok());
+        assert_eq!(
+            fake.bodies("/register")[1],
+            json!({"harnesses": ["claude"], "local_harness_profiles": {"claude": {}}})
+        );
     }
 
     #[test]

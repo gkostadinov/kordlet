@@ -399,7 +399,7 @@ pub fn decide_recovery_with(
             (!costs.is_empty()).then(|| costs.iter().fold(PyNum::Int(0), |sum, (_, n)| sum.plus(*n)))
         }
     };
-    let origin_harness = if in_strs(j.get("harness").unwrap_or(&Value::Null), &["codex", "claude"])? {
+    let origin_harness = if in_strs(j.get("harness").unwrap_or(&Value::Null), &crate::worker_reg::HARNESSES)? {
         j.get("harness").and_then(Value::as_str).map(str::to_string)
     } else {
         None

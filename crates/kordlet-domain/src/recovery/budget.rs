@@ -67,7 +67,7 @@ fn harness_list(value: &Value) -> Result<Vec<String>, PyError> {
     let mut out = Vec::new();
     for member in members {
         match member.as_str() {
-            Some(h @ ("codex" | "claude")) => out.push(h.to_string()),
+            Some(h) if crate::worker_reg::HARNESSES.contains(&h) => out.push(h.to_string()),
             _ => return Err(invalid()),
         }
     }
@@ -218,14 +218,16 @@ pub fn project_policy(project: &Value) -> Result<Value, String> {
     Ok(Value::Object(policy))
 }
 
-/// `isinstance(x, list) and set(x) <= {"codex", "claude"}`; an unhashable member is v1's `TypeError`, reported as
-/// the same refusal text.
+/// `isinstance(x, list) and set(x) <= {"codex", "claude"}`, omp and Paseo known too (a project allows them only when
+/// the owner chose them); an unhashable member is v1's `TypeError`, reported as the same refusal text.
 fn only_known_harnesses(value: &Value) -> Result<bool, String> {
     if !value.is_array() {
         return Ok(false);
     }
     let members = set_of(value).map_err(|e| e.message)?;
-    Ok(members.iter().all(|m| matches!(m.as_str(), Some("codex" | "claude"))))
+    Ok(members
+        .iter()
+        .all(|m| m.as_str().is_some_and(|h| crate::worker_reg::HARNESSES.contains(&h))))
 }
 
 /// `[h for h in items if h in allowed]` with Python's `in` on the allowed container.
@@ -416,6 +418,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(narrowed["failover_harnesses"], json!(["claude"]));
+        // A project that allows Paseo keeps a valid recovery policy that may fail over to it.
+        let paseo = project_policy(&json!({"allowed_harnesses": ["paseo", "codex"]})).unwrap();
+        assert_eq!(paseo["allowed_harnesses"], json!(["paseo", "codex"]));
+        assert_eq!(paseo["failover_harnesses"], json!(["paseo", "codex"]));
+        assert!(parse_policy(&paseo).is_ok());
     }
 
     #[test]

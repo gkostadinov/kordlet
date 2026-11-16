@@ -215,7 +215,9 @@ export function firstSentence(value, length = 150) {
   const match = text.match(/^(.{20,}?[.!?])(\s|$)/);
   return short(match ? match[1] : text, length);
 }
-export const harnessLabel = (name) => ({ codex: 'Codex', claude: 'Claude' }[name] || (name ? String(name) : 'Agent'));
+export const harnessLabel = (name) => ({ codex: 'Codex', claude: 'Claude', omp: 'OMP', paseo: 'Paseo' }[name] || (name ? String(name) : 'Agent'));
+/** Every agent a project may allow or lead with; Codex and Claude are the default pair. */
+export const HARNESSES = ['codex', 'claude', 'omp', 'paseo'];
 export const human = (value) => String(value ?? '').replaceAll('_', ' ').replace(/^\w/, (c) => c.toUpperCase());
 export const plural = (count, word, many = word + 's') => count + ' ' + (count === 1 ? word : many);
 export function fmtTokens(value) {

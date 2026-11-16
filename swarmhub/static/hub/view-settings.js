@@ -1,7 +1,7 @@
 // Settings: projects (add / edit with GitHub preview), sign-in & devices, and Trash.
 // Routes: #/settings[/projects[/new|/<id>]] · #/settings/access · #/trash
 
-import { h, icon, chip, pill, emptyState, loadingState, errorState, toast, harnessLabel, fmtDateTime, human, withMenu, fill } from './ui.js';
+import { h, icon, chip, pill, emptyState, loadingState, errorState, toast, harnessLabel, HARNESSES, fmtDateTime, human, withMenu, fill } from './ui.js';
 import { state, on, loadProjects, loadNodes, projectName, loadBoard } from './store.js';
 import { previewProject, saveProject, loadTrash, restoreCard, loadDeletedDrafts, restoreDraft, loadArchivedProjects, restoreProject } from './actions.js';
 import { projectMenuItems } from './menus.js';
@@ -84,8 +84,15 @@ export function mount(root, route, { setTitle }) {
     const repo = h('input', { class: 'input', type: 'text', required: !existing, readOnly: !!existing, value: existing?.github_repo ? 'https://github.com/' + existing.github_repo : '', placeholder: 'owner/repository or https://github.com/owner/repository', autocomplete: 'off', spellcheck: 'false' });
     const preview = h('p', { class: 'muted small', role: 'status', text: existing ? [existing.github_repo, existing.default_branch ? 'Default branch ' + existing.default_branch : ''].filter(Boolean).join(' · ') : 'Uses your machines’ existing GitHub access to read the repository.' });
     const name = h('input', { class: 'input', type: 'text', maxlength: 120, value: existing?.name || '' });
-    const lead = h('select', { class: 'select' }, ['codex', 'claude'].map((id) => h('option', { value: id, text: harnessLabel(id) })));
+    const lead = h('select', { class: 'select' }, HARNESSES.map((id) => h('option', { value: id, text: harnessLabel(id) })));
     lead.value = existing?.planner_harness || 'codex';
+    // The agents tasks may use. The lead is always one of them; the list is sent only when the owner changed it.
+    const initialAllowed = existing?.allowed_harnesses || ['codex', 'claude'];
+    const agents = h('div', { class: 'choices' }, HARNESSES.map((id) => h('label', { class: 'choice compact' },
+      h('input', { type: 'checkbox', value: id, checked: initialAllowed.includes(id) }), h('span', { text: harnessLabel(id) }))));
+    const allowedNow = () => [...agents.querySelectorAll('input:checked')].map((input) => input.value);
+    const syncAgents = () => { for (const input of agents.querySelectorAll('input')) { const isLead = input.value === lead.value; if (isLead) input.checked = true; input.disabled = isLead; } };
+    lead.addEventListener('change', syncAgents); syncAgents();
     const checks = h('textarea', { class: 'input mono', rows: 3, value: existing?.test_command || '', placeholder: 'npm test', spellcheck: 'false' });
     const install = h('input', { type: 'checkbox', checked: existing ? existing.auto_install_dependencies !== false : true });
     const initialMode = existing?.publication?.mode || (existing ? (existing.completion_action === 'verify' ? 'verify' : 'manual_merge') : 'auto_merge');
@@ -123,7 +130,9 @@ export function mount(root, route, { setTitle }) {
     const form = h('form', { class: 'panel form' },
       field('GitHub repository', repo, preview),
       field('Name', name),
-      field('Lead agent', lead, h('p', { class: 'muted small', text: 'Plans and reviews. Implementation tasks can use either allowed agent.' })),
+      field('Lead agent', lead, h('p', { class: 'muted small', text: 'Plans and reviews. Implementation tasks can use any allowed agent.' })),
+      h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Allowed agents' }), agents,
+        h('p', { class: 'muted small', text: 'A machine takes a task only with an agent it runs. OMP and Paseo need a machine set up for them.' })),
       field('Verification commands', checks, h('p', { class: 'muted small', text: 'One command per line. These trusted checks run after implementation.' })),
       h('label', { class: 'check' }, install, h('span', { text: 'Install dependencies automatically before checks' })),
       field('When a task is done', publication, publicationNote),
@@ -139,6 +148,8 @@ export function mount(root, route, { setTitle }) {
       if (name.value.trim()) payload.name = name.value.trim();
       if (!existing) payload.github_repo = repo.value.trim();
       if (!existing || publication.value !== initialMode) payload.publication = { mode: publication.value };
+      const allowed = allowedNow();
+      if (allowed.length !== initialAllowed.length || allowed.some((id) => !initialAllowed.includes(id))) payload.allowed_harnesses = allowed;
       save.disabled = true; error.textContent = '';
       try {
         const result = await saveProject(existing, payload);

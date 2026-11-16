@@ -61,7 +61,11 @@ pub fn filter(job: &Value, candidates: &[Value], policy: &RecoveryPolicy, stage:
         let harness = c.get("harness").cloned().unwrap_or(Value::Null);
         if stage != "test" {
             let allowed = policy.allowed_harnesses.iter().any(|h| eq(&harness, &json!(h)));
-            if !allowed || !matches!(harness.as_str(), Some("codex" | "claude")) {
+            if !allowed
+                || !harness
+                    .as_str()
+                    .is_some_and(|h| crate::worker_reg::HARNESSES.contains(&h))
+            {
                 continue;
             }
         }

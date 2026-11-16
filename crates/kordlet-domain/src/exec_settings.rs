@@ -24,7 +24,7 @@ use crate::projects::support::{Draft, Init, casefold, identifier, invalid, py_du
 use crate::reply::Reply;
 use crate::view::View;
 
-/// The two harnesses.
+/// The harnesses the owner's workspace defaults and node overrides cover (v1's two).
 pub const HARNESS_NAMES: [&str; 2] = ["codex", "claude"];
 /// The setting that holds the workspace defaults.
 pub const DEFAULTS_KEY: &str = "execution_defaults";
@@ -36,16 +36,18 @@ pub const MAX_MODEL_CACHE: u64 = 10 * 1024 * 1024;
 pub fn reasoning_efforts(harness: &str) -> &'static [&'static str] {
     match harness {
         "codex" => &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+        "omp" => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+        // Paseo's thinking option ids of the providers it runs.
+        "paseo" => &["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"],
         _ => &["low", "medium", "high", "xhigh", "max"],
     }
 }
 
 /// `worker_modes.DEFAULT_PERMISSION_MODES`.
 pub fn default_permission_mode(harness: &str) -> &'static str {
-    if harness == "codex" {
-        "full_access"
-    } else {
-        "bypass_permissions"
+    match harness {
+        "codex" | "omp" | "paseo" => "full_access",
+        _ => "bypass_permissions",
     }
 }
 
@@ -67,6 +69,28 @@ fn mode_table(harness: &str) -> &'static [(&'static str, &'static str, &'static 
                 "read_only",
                 "Read only",
                 "Keep coding sessions in the Codex read-only sandbox.",
+            ),
+        ],
+        // The worker's own tables (`execute::modes` of the worker): omp runs with every tool or the reading tools
+        // only; the Paseo daemon runs its agent unattended or in the provider's planning mode.
+        "omp" => &[
+            (
+                "full_access",
+                "Full access",
+                "Run omp sessions with every tool and no approval prompts from Kordlet.",
+            ),
+            ("read_only", "Read only", "Give omp sessions the reading tools only."),
+        ],
+        "paseo" => &[
+            (
+                "full_access",
+                "Full access",
+                "Run the agent in the Paseo daemon in its provider's unattended mode, outside Kordlet's sandbox.",
+            ),
+            (
+                "read_only",
+                "Read only",
+                "Run the agent in its provider's planning mode; a provider without one cannot take the session.",
             ),
         ],
         _ => &[
@@ -105,13 +129,19 @@ pub fn permission_modes() -> Value {
     Value::Object(out)
 }
 
+/// A harness the owner's stored defaults and node overrides may name.
 fn is_harness(harness: &str) -> bool {
     HARNESS_NAMES.contains(&harness)
 }
 
+/// A harness a worker may run: one whose profile is checked and whose effective profile a claim carries.
+fn is_known(harness: &str) -> bool {
+    crate::worker_reg::HARNESSES.contains(&harness)
+}
+
 /// `worker_modes.validate_permission_mode`: `None` or `null` means the harness's default.
 pub fn validate_permission_mode(harness: &str, value: Option<&Value>) -> Result<String, Rejection> {
-    if !is_harness(harness) {
+    if !is_known(harness) {
         return Err(invalid("Unsupported permission harness"));
     }
     let table = mode_table(harness);
@@ -129,7 +159,7 @@ pub fn validate_permission_mode(harness: &str, value: Option<&Value>) -> Result<
 }
 
 fn check_harness(harness: &str) -> Result<(), Rejection> {
-    if is_harness(harness) {
+    if is_known(harness) {
         Ok(())
     } else {
         Err(invalid("Unsupported execution harness"))
@@ -969,6 +999,30 @@ mod tests {
             validate_profile("other", &json!({})),
             Err(Rejection::BadRequest("Unsupported execution harness".into()))
         );
+    }
+
+    // A worker's omp or Paseo profile is checked against that harness's own modes and efforts, and a claim of an
+    // omp or Paseo step carries an empty profile (the worker's local one stays in force). The owner's workspace
+    // defaults and node overrides still cover only Codex and Claude.
+    #[test]
+    fn omp_and_paseo_profiles_are_checked_and_claimed_without_workspace_defaults() {
+        let mut world = world();
+        for harness in ["omp", "paseo"] {
+            assert_eq!(validate_permission_mode(harness, None), Ok("full_access".into()));
+            assert_eq!(
+                validate_permission_mode(harness, Some(&json!("read_only"))),
+                Ok("read_only".into())
+            );
+            assert!(validate_permission_mode(harness, Some(&json!("bypass_permissions"))).is_err());
+            assert_eq!(validate_reasoning_effort(harness, &json!("off")), Ok(json!("off")));
+            assert!(validate_reasoning_effort(harness, &json!("ultra")).is_err());
+            assert_eq!(effective(&world, harness), json!({}));
+            assert!(matches!(
+                set_defaults(&mut world, json!({"defaults": {harness: {"model": "m"}}})),
+                Err(Rejection::BadRequest(_))
+            ));
+        }
+        assert_eq!(permission_modes().as_object().map(|m| m.len()), Some(2));
     }
 
     #[test]

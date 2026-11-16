@@ -160,7 +160,7 @@ fn answer_harnesses(project: &Value, requested: &str) -> Vec<String> {
     harnesses.extend(
         failover
             .into_iter()
-            .filter(|h| permitted.contains(h) && matches!(h.as_str(), "codex" | "claude") && h != requested),
+            .filter(|h| permitted.contains(h) && crate::worker_reg::HARNESSES.contains(&h.as_str()) && h != requested),
     );
     harnesses
 }
@@ -1829,5 +1829,8 @@ mod tests {
         assert_eq!(answer_harnesses(&project, "codex"), ["codex", "claude"]);
         assert_eq!(answer_harnesses(&project, "claude"), ["claude", "codex"]);
         assert_eq!(answer_harnesses(&json!({}), "gemini"), ["codex", "claude"]);
+        assert_eq!(answer_harnesses(&json!({}), "paseo"), ["codex", "claude"]);
+        let paseo = json!({"allowed_harnesses": ["paseo", "codex"]});
+        assert_eq!(answer_harnesses(&paseo, "codex"), ["codex", "paseo"]);
     }
 }

@@ -43,20 +43,25 @@ pub const ARCHIVED_PROJECTS: &str = "archived_projects";
 /// The key under which the shell hands `create` and `preview` the GitHub read (see the module documentation).
 pub const GITHUB_PREVIEW_KEY: &str = "github_preview";
 
-const HARNESSES: [&str; 2] = ["codex", "claude"];
-const CREATE_KEYS: [&str; 8] = [
+use crate::worker_reg::HARNESSES;
+/// The agents a managed project allows when the owner names none: v1's two.
+const DEFAULT_ALLOWED: [&str; 2] = ["codex", "claude"];
+const LEAD_ERROR: &str = "Choose Codex, Claude, OMP or Paseo as lead";
+const CREATE_KEYS: [&str; 9] = [
     "github_repo",
     "name",
     "planner_harness",
+    "allowed_harnesses",
     "test_command",
     "worker_ids",
     "idempotency_key",
     "auto_install_dependencies",
     "publication",
 ];
-const EDIT_KEYS: [&str; 8] = [
+const EDIT_KEYS: [&str; 9] = [
     "name",
     "planner_harness",
+    "allowed_harnesses",
     "test_command",
     "worker_ids",
     "idempotency_key",
@@ -64,6 +69,40 @@ const EDIT_KEYS: [&str; 8] = [
     "publication",
     "direct_push",
 ];
+
+/// The owner's `allowed_harnesses` for a managed project: a non-empty list of distinct known agents.
+fn allowed_choice(value: &Value) -> Result<Vec<String>, Rejection> {
+    let bad = || invalid("Allow one or more of Codex, Claude, OMP and Paseo");
+    let items = value.as_array().filter(|a| !a.is_empty()).ok_or_else(bad)?;
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        match item.as_str().filter(|h| HARNESSES.contains(h)) {
+            Some(h) if !out.iter().any(|o| o == h) => out.push(h.to_string()),
+            _ => return Err(bad()),
+        }
+    }
+    Ok(out)
+}
+
+/// The agents a managed project allows with `planner` as its lead. A lead outside a list the owner chose in this
+/// request is refused; one outside the list the project already had (or the default) joins it, so choosing omp or
+/// Paseo as lead allows it without changing what Codex and Claude projects allow.
+fn allowed_with_lead(planner: &str, chosen: Option<Vec<String>>, current: Option<&Value>) -> Result<Value, Rejection> {
+    let explicit = chosen.is_some();
+    let mut allowed = match chosen {
+        Some(list) => list,
+        None => current
+            .map(support::strings)
+            .unwrap_or_else(|| DEFAULT_ALLOWED.iter().map(|h| h.to_string()).collect()),
+    };
+    if !allowed.iter().any(|h| h == planner) {
+        if explicit {
+            return Err(invalid("The lead agent must be one of the allowed agents"));
+        }
+        allowed.push(planner.to_string());
+    }
+    Ok(json!(allowed))
+}
 
 pub mod support {
     //! Helpers the six modules of this package share. Nothing here is part of the decider contract.
@@ -2361,8 +2400,10 @@ pub fn create(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, 
     let planner = match body.get("planner_harness") {
         None => "codex".to_string(),
         Some(Value::String(p)) if HARNESSES.contains(&p.as_str()) => p.clone(),
-        Some(_) => return Err(invalid("Choose Codex or Claude as lead")),
+        Some(_) => return Err(invalid(LEAD_ERROR)),
     };
+    let chosen = body.get("allowed_harnesses").map(allowed_choice).transpose()?;
+    let allowed = allowed_with_lead(&planner, chosen, None)?;
     let (command, argv) = parse_commands(body.get("test_command"))?;
     let auto_install = match body.get("auto_install_dependencies") {
         None => true,
@@ -2398,7 +2439,7 @@ pub fn create(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, 
         ("github_repo", json!(repo)),
         ("default_branch", json!(default_branch)),
         ("planner_harness", json!(planner)),
-        ("allowed_harnesses", json!(["codex", "claude"])),
+        ("allowed_harnesses", allowed),
         ("review_harness", json!(planner)),
         ("completion_action", json!("verify")),
         ("merge_policy", json!("never")),
@@ -2708,7 +2749,25 @@ pub fn update(ctx: &mut Ctx<'_>, project_id: &str, body: &Map<String, Value>) ->
                 project.insert("planner_harness".to_string(), json!(planner));
                 project.insert("review_harness".to_string(), json!(planner));
             }
-            None => return Err(invalid("Choose Codex or Claude as lead")),
+            None => return Err(invalid(LEAD_ERROR)),
+        }
+    }
+    let chosen = body.get("allowed_harnesses").map(allowed_choice).transpose()?;
+    if chosen.is_some() || body.contains_key("planner_harness") {
+        let planner = project
+            .get("planner_harness")
+            .and_then(Value::as_str)
+            .unwrap_or("codex")
+            .to_string();
+        let current = project.get("allowed_harnesses");
+        let lead_allowed = current
+            .map(support::strings)
+            .unwrap_or_else(|| DEFAULT_ALLOWED.iter().map(|h| h.to_string()).collect())
+            .contains(&planner);
+        // A lead the project already allows leaves its list as it is.
+        if chosen.is_some() || !lead_allowed {
+            let allowed = allowed_with_lead(&planner, chosen, current)?;
+            project.insert("allowed_harnesses".to_string(), allowed);
         }
     }
     if let Some(command) = body.get("test_command") {
@@ -3504,6 +3563,69 @@ mod tests {
             Err(bad(
                 "Edit accepts project settings and enrolled publication policy; repository identity and private commands are immutable"
             ))
+        );
+    }
+
+    // omp and Paseo are selectable: as the lead (which then joins the allowed agents) or in the allowed list. A
+    // Codex or Claude lead leaves the default list as it was.
+    #[test]
+    fn a_managed_project_may_lead_with_or_allow_omp_and_paseo() {
+        let mut world = world();
+        let created = create(&mut world, json!({"planner_harness": "paseo"})).expect("created");
+        assert_eq!(created["project"]["planner_harness"], json!("paseo"));
+        assert_eq!(
+            created["project"]["allowed_harnesses"],
+            json!(["codex", "claude", "paseo"])
+        );
+        let id = created["project"]["id"].as_str().expect("an id").to_string();
+        let update = |world: &mut World, body: Value| {
+            world.answer(Command::Project(Cmd::Update {
+                project_id: id.clone(),
+                body: obj(body),
+            }))
+        };
+        let edited = update(&mut world, json!({"planner_harness": "codex"})).expect("edited");
+        assert_eq!(
+            edited["project"]["allowed_harnesses"],
+            json!(["codex", "claude", "paseo"])
+        );
+        let edited = update(&mut world, json!({"allowed_harnesses": ["omp", "codex"]})).expect("edited");
+        assert_eq!(edited["project"]["allowed_harnesses"], json!(["omp", "codex"]));
+        let edited = update(&mut world, json!({"planner_harness": "paseo"})).expect("edited");
+        assert_eq!(edited["project"]["allowed_harnesses"], json!(["omp", "codex", "paseo"]));
+        let definitions = world.setting(MANAGED_PROJECTS).expect("definitions");
+        assert_eq!(definitions[&id]["review_harness"], json!("paseo"));
+        for (body, error) in [
+            (
+                json!({"allowed_harnesses": ["codex"]}),
+                "The lead agent must be one of the allowed agents",
+            ),
+            (
+                json!({"allowed_harnesses": []}),
+                "Allow one or more of Codex, Claude, OMP and Paseo",
+            ),
+            (
+                json!({"allowed_harnesses": ["gemini"]}),
+                "Allow one or more of Codex, Claude, OMP and Paseo",
+            ),
+            (
+                json!({"allowed_harnesses": ["omp", "omp"]}),
+                "Allow one or more of Codex, Claude, OMP and Paseo",
+            ),
+            (json!({"planner_harness": "gemini"}), LEAD_ERROR),
+        ] {
+            assert_eq!(update(&mut world, body.clone()), Err(bad(error)), "{body}");
+        }
+        // A Claude lead on a new project keeps v1's list.
+        let mut fresh = self::world();
+        let created = create(&mut fresh, json!({"planner_harness": "claude"})).expect("created");
+        assert_eq!(created["project"]["allowed_harnesses"], json!(["codex", "claude"]));
+        assert_eq!(
+            create(
+                &mut self::world(),
+                json!({"planner_harness": "omp", "allowed_harnesses": ["paseo"]})
+            ),
+            Err(bad("The lead agent must be one of the allowed agents"))
         );
     }
 

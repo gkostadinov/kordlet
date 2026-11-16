@@ -12,8 +12,8 @@ use crate::entities::worker::Worker;
 use crate::lease::{self, Seams, Wired, Work, clip, dict, identifier, obj, py_str, seen_op, v1_now, v1_time};
 use crate::reply::Reply;
 
-/// The harnesses v1 knows.
-pub const HARNESSES: [&str; 2] = ["codex", "claude"];
+/// The harnesses a worker may advertise and a project may allow: v1's two, then the ones only Kordlet's workers run.
+pub const HARNESSES: [&str; 4] = ["codex", "claude", "omp", "paseo"];
 
 /// v1 `register_worker` (`controller.py:385-444`), including the reconciliation of fenced jobs at 438-443.
 /// `worker_id` is the id the worker credential authenticated.
@@ -418,6 +418,32 @@ mod tests {
         let worker = w.view.worker("worker-1").unwrap();
         assert!(worker.update.is_absent());
         assert!(worker.version.is_null());
+    }
+
+    // A worker running omp or Paseo advertises them, with their local profiles, and is accepted like any other.
+    #[test]
+    fn a_worker_may_advertise_omp_and_paseo() {
+        let mut w = World::new();
+        let mut body = with("harnesses", json!(["codex", "omp", "paseo"]));
+        body["local_harness_profiles"] = json!({"omp": {"permission_mode": "full_access"},
+            "paseo": {"permission_mode": "read_only", "model": "provider/model-1"}});
+        body["evidence_answers"] = json!(true);
+        body["evidence_harnesses"] = json!(["paseo"]);
+        let decision = reg(&mut w, body).unwrap();
+        let Reply::V1(reply) = &decision.reply else { panic!() };
+        assert_eq!(reply["worker"]["harnesses"], json!(["codex", "omp", "paseo"]));
+        assert_eq!(reply["worker"]["evidence_harnesses"], json!(["paseo"]));
+        // The real profile check knows their modes too.
+        for (harness, profile) in [
+            ("omp", json!({"permission_mode": "read_only"})),
+            ("paseo", json!({"model": null})),
+        ] {
+            assert!(
+                crate::exec_settings::validate_profile(harness, &profile).is_ok(),
+                "{harness}"
+            );
+        }
+        assert!(crate::exec_settings::validate_profile("paseo", &json!({"permission_mode": "accept_edits"})).is_err());
     }
 
     // v1 grants every owner-managed project to its selected workers at start (`projects.initialize`), so a selected
