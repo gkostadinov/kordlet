@@ -15,6 +15,7 @@ resume, subagents, structured output, sandbox modes, efforts), where its usage c
 | `codex-appserver` | JSON-RPC over stdio: threads and turns, steer, interrupt, deltas, rate limits | Lead sessions, reviewers |
 | `codex-exec` | One process per turn | Fallback |
 | `omp-rpc` | An oh-my-pi style agent harness over RPC | Agents configured as `omp` |
+| `paseo-bridge` | A Node bridge to the local Paseo daemon, JSON lines in and out | Agents configured as `paseo` |
 | `api-loop` | Kordlet's own tool loop over an Anthropic or OpenAI-compatible API | Controller roles (answers, judges, summaries) |
 
 Every driver maps its output into one vocabulary of transcript entries and passes a conformance suite before it is
@@ -25,6 +26,30 @@ leave `git status` clean and the provider's global configuration and login files
 An agent whose approvals happen outside Kordlet (an executor that asks its owner through a channel of its own) is
 configured on the worker's harness with `approvals = "external"`. Kordlet then never answers such an approval on the
 owner's behalf and records none.
+
+### Paseo
+
+A `paseo` harness runs its agent (Claude Code, Codex or oh-my-pi) in the owner's local Paseo daemon, so the agent
+shows in the Paseo apps and stays there after the session. Kordlet's session process is only a small Node bridge that
+uses the installed Paseo client and the daemon's local credential; it never starts, stops or reconfigures the daemon.
+The daemon, not Kordlet, runs the agent, so no sandbox of Kordlet's confines it: the registry marks the provider
+`agent_host = "external_daemon"`, the session's sandbox profile reads `external_daemon:<mode>`, and the harness runs
+only where the owner declared sessions unconfined (a project enrolled with `sandbox = "bypass"`, or a worker with
+`sandbox_default = "bypass"`). A writing stage runs in the provider's unattended mode, a read-only stage in its
+planning mode (a provider without one cannot take it). Permission requests are denied by the bridge and shown
+declined, or with `approvals = "external"` left to the owner in Paseo.
+
+```toml
+[harnesses.paseo]
+binary = "/absolute/path/to/node"           # the Node the Paseo CLI runs on
+package_dir = "/absolute/path/to/paseo-cli" # holds node_modules/@getpaseo
+home = "~/.paseo"                           # optional: the daemon's home
+provider = "claude"                         # claude, codex or omp; a model "omp/<model>" picks its own
+model = "sonnet"                            # optional
+mode = "bypassPermissions"                  # optional: a writing stage's mode
+thinking = "high"                           # optional: when the job sets no reasoning effort
+archive_on_close = false                    # optional: archive the agent in Paseo when the session ends
+```
 
 ## Attested routes
 

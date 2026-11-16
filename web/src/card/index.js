@@ -14,11 +14,13 @@ import { createTranscript, deliveryText } from "../transcript/index.js";
 /** @typedef {import("../../core/types").RunView} RunView */
 
 /** The agents a card can be pinned to, by harness id. `omp` is an oh-my-pi agent (such as Swifty), whose approvals
- * happen in its own channel: Kordlet opens none for it and answers none on the owner's behalf. */
+ * happen in its own channel: Kordlet opens none for it and answers none on the owner's behalf. `paseo` is an agent
+ * the owner's Paseo daemon runs, outside Kordlet's sandbox, and that stays in the Paseo app afterwards. */
 export const AGENTS = /** @type {const} */ ([
   ["claude", "Claude Code"],
   ["codex", "Codex"],
   ["omp", "oh-my-pi agent (approvals in its own channel)"],
+  ["paseo", "Paseo agent (runs in the Paseo daemon, unsandboxed)"],
 ]);
 
 /** The card id in the address, if any. */

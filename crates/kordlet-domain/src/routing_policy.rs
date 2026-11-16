@@ -649,6 +649,21 @@ mod tests {
         assert_eq!(crate::claim::ACCOUNT_KEY, "account_id");
     }
 
+    // The registry's provider of each harness the worker runs: `claude` is `claude-code`, the others share their name.
+    #[test]
+    fn every_worker_harness_maps_to_its_registry_provider_and_back() {
+        for (harness, provider) in [
+            ("claude", "claude-code"),
+            ("codex", "codex"),
+            ("omp", "omp"),
+            ("paseo", "paseo"),
+        ] {
+            assert_eq!(provider_of(harness), provider);
+            assert_eq!(harness_of(provider), harness);
+        }
+        assert_eq!(candidate("paseo").executor, Known::Value("paseo".to_string()));
+    }
+
     fn cand(id: &str, provider: &str, model: &str) -> RouteCandidate {
         RouteCandidate {
             id: id.into(),

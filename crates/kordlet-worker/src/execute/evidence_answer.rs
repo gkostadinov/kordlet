@@ -260,6 +260,7 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
             stall: crate::execute::agent::job_stall(spec),
             // No worktree: no lock records the session's processes.
             tree: None,
+            job_id: job.id.clone(),
         },
         ctx,
     );

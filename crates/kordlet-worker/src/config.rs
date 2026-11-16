@@ -313,7 +313,7 @@ impl WorkerConfig {
         if !self
             .harnesses
             .keys()
-            .all(|h| matches!(h.as_str(), "codex" | "claude" | "omp"))
+            .all(|h| matches!(h.as_str(), "codex" | "claude" | "omp" | "paseo"))
         {
             return err("Unsupported worker harness");
         }
@@ -511,6 +511,16 @@ mod tests {
             serde_json::json!({"demo": {"root": "/src/demo", "reservation_command": ["reserve"]}}),
         );
         assert!(parse(m).unwrap_err().0.contains("together"));
+    }
+
+    #[test]
+    fn a_worker_may_enroll_every_known_harness_paseo_included() {
+        for harness in crate::execute::modes::HARNESSES {
+            let mut m = base();
+            m.insert("harnesses".into(), serde_json::json!({harness: {}}));
+            assert!(parse(m).is_ok(), "{harness}");
+        }
+        assert!(crate::execute::modes::HARNESSES.contains(&"paseo"));
     }
 
     #[test]

@@ -89,6 +89,10 @@ pub fn try_retry_step(
     Ok(out)
 }
 
+/// The harnesses a retry may fail over to, when the project allows them: v1's, oh-my-pi (`omp`) and Paseo
+/// (`paseo`).
+pub const RETRY_HARNESSES: [&str; 4] = ["codex", "claude", "omp", "paseo"];
+
 /// `_retry` on a run and a step that are being changed.
 ///
 /// Known parity gaps, pending seams outside this package: v1 `_retry` also calls `settle_transcript(job)`
@@ -196,7 +200,7 @@ pub fn retry_rows(
         };
         let allowed: Vec<String> = failover
             .into_iter()
-            .filter(|h| permitted.contains(h) && matches!(h.as_str(), "codex" | "claude" | "omp"))
+            .filter(|h| permitted.contains(h) && RETRY_HARNESSES.contains(&h.as_str()))
             .collect();
         let harness = job.str("harness").to_string();
         if preserve_harness
@@ -1532,6 +1536,17 @@ mod tests {
         );
         assert_eq!(failover_harness(&alternatives, &[], &[], false), None);
         assert_eq!(failover_harness(&["codex".into()], &both, &[], true), None);
+    }
+
+    #[test]
+    fn a_retry_may_fail_over_to_a_paseo_agent_a_worker_offers() {
+        assert!(RETRY_HARNESSES.contains(&"paseo") && RETRY_HARNESSES.contains(&"omp"));
+        let workers = [obj(json!({"id": "mac", "harnesses": ["codex", "paseo"]}))];
+        assert_eq!(
+            failover_harness(&["paseo".into()], &workers, &[], false),
+            Some("paseo".into())
+        );
+        assert_eq!(failover_harness(&["omp".into()], &workers, &[], false), None);
     }
 
     #[test]

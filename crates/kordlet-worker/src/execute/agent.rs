@@ -131,6 +131,13 @@ impl DriverFactory for SystemDrivers {
                 opts.child_env = sandbox.env.clone();
                 Ok(Box::new(kordlet_exec::omp::rpc::OmpRpc::new(opts)))
             }
+            // The Paseo daemon runs the agent: the bridge is the only process Kordlet starts, and the driver refuses
+            // any sandbox layer, since none would reach the agent.
+            "paseo" => {
+                let mut opts = kordlet_exec::paseo::driver::PaseoOptions::system(config, sandbox.layer);
+                opts.child_env = sandbox.env.clone();
+                Ok(Box::new(kordlet_exec::paseo::driver::PaseoBridge::new(opts)))
+            }
             _ => Err("Requested harness is not locally enrolled".into()),
         }
     }
@@ -142,6 +149,7 @@ pub fn executor_config(harness: &str, settings: &Value) -> Result<ExecutorConfig
         "claude" => "claude-code",
         "codex" => "codex",
         "omp" => "omp",
+        "paseo" => "paseo",
         _ => return Err("Requested harness is not locally enrolled".into()),
     };
     let mut cfg = ExecutorConfig::new(provider);
@@ -174,6 +182,15 @@ pub fn executor_config(harness: &str, settings: &Value) -> Result<ExecutorConfig
         Some(v) if v == "external" => kordlet_exec::registry::Approvals::External,
         Some(_) => return Err("approvals must be `kordlet` or `external`".into()),
     };
+    // The Paseo driver's own keys (`package_dir`, `home`, `provider`, `mode`, `thinking`, `archive_on_close`), checked
+    // by its `validate`.
+    if harness == "paseo" {
+        for key in kordlet_exec::paseo::wire::SETTINGS_KEYS {
+            if let Some(value) = settings.get(key) {
+                cfg.driver_settings.insert(key.to_string(), value.clone());
+            }
+        }
+    }
     Ok(cfg)
 }
 
@@ -1146,6 +1163,7 @@ impl WorkerHost {
         // `TokenDeltas`: the driver streams the session's text as it is written; never a private answer's.
         config.token_deltas = call.token_deltas && !call.private;
         config.permission_envelope = call.permission.clone();
+        config.job_id = Some(call.job_id.clone());
         // `WarmWorktrees`: the lock of the session's warm worktree names the session's own process tree, not this
         // worker, so the card's next attempt stops whatever of it is left before it reuses the worktree.
         if let Some(recorder) = call.tree.clone() {
@@ -1185,6 +1203,12 @@ impl WorkerHost {
             .collect();
         spec.deadline = Some(call.timeout);
         spec.start = session_start(call.harness, &config, call.stage, &sandbox.label);
+        if !exec.manifest().confined_by_kordlet() {
+            // A daemon outside Kordlet runs the agent (Paseo): whatever layer the session's own process got, nothing
+            // of Kordlet's confines the agent, and the record must not read as if it did.
+            let mode = sandbox.label.rsplit(':').next().unwrap_or("bypass");
+            spec.start.sandbox_profile = Known::Value(format!("external_daemon:{mode}"));
+        }
         if let Some(id) = &call.retrieval_id {
             spec.start.retrieval_id = Known::Value(id.clone());
         }
@@ -1519,6 +1543,7 @@ impl WorkerHost {
                     token_deltas: spec.get(TOKEN_DELTAS_KEY) == Some(&Value::Bool(true)),
                     stall: job_stall(spec),
                     tree: checkout.tree_recorder(),
+                    job_id: job.id.clone(),
                 },
                 ctx,
             )
@@ -1599,6 +1624,8 @@ pub(crate) struct SessionCall<'a> {
     /// `WarmWorktrees`: records each process tree the session starts in its warm worktree's lock
     /// (`Checkout::tree_recorder`); `None` (v1's checkout) records nothing.
     pub tree: Option<kordlet_targets::worktree::wtlock::TreeRecorder>,
+    /// The job the session runs for; a driver that labels the provider's own session list with it (Paseo) reads it.
+    pub job_id: String,
 }
 
 /// The hosts a provider's CLI reaches by default, when its enrollment names none (`api_hosts`): its model API and the
@@ -3640,6 +3667,37 @@ pub(crate) mod tests {
         assert_eq!(cfg.effort.as_deref(), Some("high"));
         assert!(executor_config("other", &json!({})).is_err());
         assert!(executor_config("claude", &json!({"args": [1]})).is_err());
+    }
+
+    #[test]
+    fn a_paseo_enrollment_carries_its_own_keys_to_a_driver_that_is_not_confined() {
+        let settings = json!({"binary": "/nonexistent/node", "package_dir": "/nonexistent/paseo", "provider": "omp",
+            "model": "omp/local-model", "mode": "full", "archive_on_close": true, "permission_mode": "full_access"});
+        let cfg = executor_config("paseo", &settings).unwrap();
+        assert_eq!(cfg.provider, "paseo");
+        assert_eq!(cfg.binary.as_deref(), Some("/nonexistent/node"));
+        assert_eq!(cfg.model.as_deref(), Some("omp/local-model"));
+        let keys: Vec<&str> = cfg.driver_settings.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["archive_on_close", "mode", "package_dir", "provider"]);
+        // Another harness carries none of them.
+        assert!(executor_config("codex", &settings).unwrap().driver_settings.is_empty());
+        // The project's enrollment declares its sessions unconfined.
+        let sandbox = modes::session_sandbox(
+            &json!({"sandbox": "bypass"}),
+            false,
+            "implement",
+            kordlet_exec::contract::SandboxMode::Bypass,
+            Path::new("/work/demo"),
+            Vec::new(),
+            modes::NodeSandbox::default(),
+        )
+        .unwrap();
+        let drivers = SystemDrivers {
+            helper: PathBuf::from("/nonexistent/kordlet"),
+        };
+        let exec = drivers.driver("paseo", cfg.clone(), &sandbox).unwrap();
+        assert!(!exec.manifest().confined_by_kordlet());
+        assert!(exec.validate(&cfg).is_ok(), "{:?}", exec.validate(&cfg));
     }
 
     #[test]

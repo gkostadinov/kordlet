@@ -217,6 +217,25 @@ pub struct ProviderSpec {
     /// Present for an agent CLI.
     #[serde(default)]
     pub cli: Option<CliSpec>,
+    /// Who runs the agent's process.
+    #[serde(default)]
+    pub agent_host: AgentHost,
+}
+
+/// Who runs an agent's process, and so whether Kordlet's isolation reaches it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentHost {
+    /// A process tree Kordlet starts for the session, under the sandbox layer and environment the worker chose, and
+    /// stops when the session ends.
+    #[default]
+    Session,
+    /// A long-lived daemon outside Kordlet starts and runs the agent (Paseo); Kordlet's session process only talks to
+    /// that daemon. No sandbox layer of Kordlet's confines the agent, its environment and credentials are the
+    /// daemon's, stopping the session only asks the daemon to stop it, and the agent stays in the daemon's list after
+    /// the session. Its driver runs only under no sandbox layer, and its session's sandbox profile is recorded as
+    /// `external_daemon:<mode>`, so nothing reads such a session as confined.
+    ExternalDaemon,
 }
 
 impl ProviderSpec {
@@ -228,6 +247,12 @@ impl ProviderSpec {
     /// Whether the provider can run `mode`.
     pub fn supports_sandbox(&self, mode: SandboxMode) -> bool {
         self.caps.sandbox.contains(&mode)
+    }
+
+    /// Whether a session of this provider runs under the isolation Kordlet applies: false for an agent an external
+    /// daemon runs ([`AgentHost::ExternalDaemon`]), whatever sandbox layer its session process was given.
+    pub fn confined_by_kordlet(&self) -> bool {
+        self.agent_host == AgentHost::Session
     }
 }
 
@@ -266,6 +291,15 @@ pub struct ExecutorConfig {
     /// outside Kordlet (Swifty); Kordlet then never answers an approval on the owner's behalf and records none.
     #[serde(default)]
     pub approvals: Approvals,
+    /// Keys of the enrollment that only one driver reads, kept as the enrollment gave them and checked by that
+    /// driver's `validate` (the Paseo driver's `package_dir`, `home`, `provider`, `mode`, `thinking` and
+    /// `archive_on_close`). Empty for the other drivers.
+    #[serde(default)]
+    pub driver_settings: serde_json::Map<String, serde_json::Value>,
+    /// The job the session runs for, set by the worker, never from the enrollment file; a driver that labels the
+    /// provider's own session list with it (Paseo) reads it.
+    #[serde(skip)]
+    pub job_id: Option<String>,
     /// The arguments the session's kit surface adds (`kordlet_kit::InstallReceipt::flags`, for example Claude's
     /// `--settings <session kit>`), appended after the enrollment's own. Set by the worker from the installed kit,
     /// never from the enrollment file, and not held to the enrollment's argument rules: they are the worker's.
@@ -373,6 +407,8 @@ impl ExecutorConfig {
             inherit_permission: false,
             permission_envelope: None,
             approvals: Approvals::Kordlet,
+            driver_settings: serde_json::Map::new(),
+            job_id: None,
             kit_args: Vec::new(),
             token_deltas: false,
             on_spawn: SpawnObserver::default(),
@@ -393,7 +429,14 @@ pub enum RegistryError {
     Parse(String),
 }
 
-const DRIVERS: [&str; 5] = ["claude-cli", "codex-appserver", "codex-exec", "api-loop", "omp-rpc"];
+const DRIVERS: [&str; 6] = [
+    "claude-cli",
+    "codex-appserver",
+    "codex-exec",
+    "api-loop",
+    "omp-rpc",
+    "paseo-bridge",
+];
 
 /// Checks one spec: a well-formed id, a known driver that fits the kind, plain HTTP only when allowed, an agent CLI
 /// with its [`CliSpec`], at least one role, no repeated effort.
@@ -514,6 +557,7 @@ pub fn claude_code() -> ProviderSpec {
                 flags: strings(&["--input-format", "--replay-user-messages", "--session-id"]),
             }),
         }),
+        agent_host: AgentHost::Session,
     }
 }
 
@@ -559,6 +603,87 @@ pub fn omp() -> ProviderSpec {
             native_transport: Some("rpc".into()),
             native_probe: None,
         }),
+        agent_host: AgentHost::Session,
+    }
+}
+
+/// An agent provider a Paseo daemon runs for Kordlet: the mode it runs in without a permission prompt (the bridge
+/// grants none on the owner's behalf) and, where it has one, the mode that keeps it to reading and planning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaseoProvider {
+    /// Paseo's provider id.
+    pub id: &'static str,
+    pub unattended_mode: &'static str,
+    pub read_only_mode: Option<&'static str>,
+}
+
+/// The providers the Paseo driver accepts; the first is the default when the enrollment names none.
+pub const PASEO_PROVIDERS: [PaseoProvider; 3] = [
+    PaseoProvider {
+        id: "claude",
+        unattended_mode: "bypassPermissions",
+        read_only_mode: Some("plan"),
+    },
+    PaseoProvider {
+        id: "codex",
+        unattended_mode: "full-access",
+        read_only_mode: None,
+    },
+    PaseoProvider {
+        id: "omp",
+        unattended_mode: "full",
+        read_only_mode: None,
+    },
+];
+
+/// The built-in spec of a Paseo daemon (`paseo-bridge`): Kordlet's bridge asks the local daemon to run one agent
+/// (Claude Code, Codex or oh-my-pi) and streams its timeline. The daemon, not Kordlet, runs the agent
+/// ([`AgentHost::ExternalDaemon`]), so the only sandbox modes are the daemon's own: unconfined, or a provider's
+/// planning mode for a read-only stage.
+pub fn paseo() -> ProviderSpec {
+    ProviderSpec {
+        id: "paseo".into(),
+        kind: ProviderKind::AgentCli,
+        driver: "paseo-bridge".into(),
+        caps: Caps {
+            steer: SteerCap::Native,
+            deltas: true,
+            resume: false,
+            subagents: true,
+            per_turn_permission: true,
+            structured_output: StructuredOutput::PostHoc,
+            sandbox: vec![SandboxMode::ReadOnly, SandboxMode::Bypass],
+            tools: ToolsKind::Native,
+            vision: true,
+            context_window: None,
+            efforts: strings(&["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"]),
+        },
+        usage_source: UsageSource::Stream,
+        cost_basis: CostBasis::Subscription,
+        transport: Transport::LoopbackHttp,
+        allow_plain_http: false,
+        roles_allowed: Role::ALL.into_iter().filter(|r| !matches!(r, Role::Router)).collect(),
+        cli: Some(CliSpec {
+            harness: "paseo".into(),
+            binary: "node".into(),
+            preferred_paths: Vec::new(),
+            fallback_paths: Vec::new(),
+            persistence_off_flag: String::new(),
+            resume_argv: strings(&["paseo", "attach", "{id}"]),
+            resume_hint: "The agent stays in the Paseo app on {machine}; open it there, or attach to it from a \
+                          terminal on that machine."
+                .into(),
+            documentation_url: None,
+            isolation_help_args: Vec::new(),
+            evidence_flags: Vec::new(),
+            brainstorm_flags: Vec::new(),
+            features_args: Vec::new(),
+            evidence_features: Vec::new(),
+            brainstorm_features: Vec::new(),
+            native_transport: Some("paseo-bridge".into()),
+            native_probe: None,
+        }),
+        agent_host: AgentHost::ExternalDaemon,
     }
 }
 
@@ -633,6 +758,7 @@ pub fn codex() -> ProviderSpec {
             native_transport: Some("app-server".into()),
             native_probe: Some(NativeProbe::UsageLine { subcommand: "app-server".into() }),
         }),
+        agent_host: AgentHost::Session,
     }
 }
 
@@ -675,6 +801,7 @@ fn api(
             Role::Improver,
         ],
         cli: None,
+        agent_host: AgentHost::Session,
     }
 }
 
@@ -780,7 +907,7 @@ impl Registry {
     /// The built-in providers.
     pub fn builtin() -> Registry {
         let mut specs = BTreeMap::new();
-        for spec in [claude_code(), codex(), omp()] {
+        for spec in [claude_code(), codex(), omp(), paseo()] {
             specs.insert(spec.id.clone(), spec);
         }
         Registry { specs }
@@ -851,6 +978,31 @@ mod tests {
         assert_eq!(r.by_harness("claude").map(|s| s.id.as_str()), Some("claude-code"));
         assert_eq!(r.by_harness("codex").map(|s| s.id.as_str()), Some("codex"));
         assert!(r.by_harness("other").is_none());
+    }
+
+    #[test]
+    fn only_an_agent_an_external_daemon_runs_is_unconfined_by_kordlet() {
+        let r = Registry::builtin();
+        let paseo = r.by_harness("paseo").expect("the paseo spec");
+        assert_eq!(paseo.agent_host, AgentHost::ExternalDaemon);
+        assert!(!paseo.confined_by_kordlet());
+        assert!(!paseo.supports_sandbox(SandboxMode::WorkspaceWrite));
+        for spec in r.all().filter(|s| s.id != "paseo") {
+            assert!(spec.confined_by_kordlet(), "{}", spec.id);
+        }
+        // A table that does not say who runs the agent runs it as a session process.
+        let mut other = codex();
+        other.id = "other".into();
+        let text = toml::to_string(&Table2 { provider: vec![other] }).unwrap();
+        let text: String = text
+            .lines()
+            .filter(|l| !l.starts_with("agent_host"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("agent_host"));
+        let r = Registry::from_toml(&text).unwrap();
+        assert_eq!(r.get("other").map(|s| s.agent_host), Some(AgentHost::Session));
+        assert!(PASEO_PROVIDERS.iter().all(|p| !p.unattended_mode.is_empty()));
     }
 
     #[test]

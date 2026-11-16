@@ -500,8 +500,9 @@ const STAGES: &[&str] = &["plan", "implement", "test", "review", "merge", "deplo
 /// v1's harnesses (`swarmhub/config.py:93`): what a project allows when it names none.
 const HARNESSES: &[&str] = &["codex", "claude"];
 
-/// Every harness a project may name: v1's and oh-my-pi (`omp`), which only an explicit list enables.
-const KNOWN_HARNESSES: &[&str] = &["codex", "claude", "omp"];
+/// Every harness a project may name: v1's, oh-my-pi (`omp`) and Paseo (`paseo`), which only an explicit list
+/// enables.
+const KNOWN_HARNESSES: &[&str] = &["codex", "claude", "omp", "paseo"];
 
 // ------------------------------------------------------------------------------------------------ the validated
 
@@ -794,7 +795,10 @@ fn project(base: &Path, id: &str, table: &toml::Table) -> Result<Map<String, Val
                 .all(|h| h.as_str().is_some_and(|h| KNOWN_HARNESSES.contains(&h)))
         });
         if !ok {
-            return Err(bad(at("allowed_harnesses"), "may name only codex, claude and omp"));
+            return Err(bad(
+                at("allowed_harnesses"),
+                "may name only codex, claude, omp and paseo",
+            ));
         }
     }
     Ok(policy)
@@ -1734,6 +1738,23 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_project_may_allow_the_omp_and_paseo_harnesses_by_name() {
+        let project = |list: &str| {
+            format!(
+                "{}[projects.demo]\nauthorization = \"x\"\nallowed_harnesses = {list}\n",
+                minimal()
+            )
+        };
+        let ok = parse(&project("[\"claude\", \"paseo\"]")).expect("paseo is a known harness");
+        let policy = ok.domain_config().project("demo").cloned().expect("enrolled");
+        assert_eq!(policy["allowed_harnesses"], serde_json::json!(["claude", "paseo"]));
+        assert!(parse(&project("[\"omp\"]")).is_ok());
+        let refused = rejected(&project("[\"paseo-x\"]"));
+        assert_eq!(key_of(&refused), "projects.demo.allowed_harnesses");
+        assert!(refused.to_string().contains("paseo"), "{refused}");
     }
 
     #[test]

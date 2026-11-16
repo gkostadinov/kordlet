@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use crate::run_loop::{Job, JobCtx, JobResult};
 
 /// The harnesses a v1 controller names.
-pub const HARNESSES: [&str; 3] = ["codex", "claude", "omp"];
+pub const HARNESSES: [&str; 4] = ["codex", "claude", "omp", "paseo"];
 
 /// The default permission mode of each harness (v1 `DEFAULT_PERMISSION_MODES`).
 pub fn default_permission_mode(harness: &str) -> Option<&'static str> {
@@ -28,6 +28,7 @@ pub fn default_permission_mode(harness: &str) -> Option<&'static str> {
         "codex" => Some("full_access"),
         "claude" => Some("bypass_permissions"),
         "omp" => Some("full_access"),
+        "paseo" => Some("full_access"),
         _ => None,
     }
 }
@@ -76,6 +77,20 @@ fn modes(harness: &str) -> &'static [(&'static str, &'static str, &'static str)]
                 "Run omp sessions with every tool and no approval prompts from Kordlet.",
             ),
             ("read_only", "Read only", "Give omp sessions the reading tools only."),
+        ],
+        // The Paseo daemon runs the agent outside any sandbox of Kordlet's: it runs unattended, or in the provider's
+        // planning mode where the provider has one.
+        "paseo" => &[
+            (
+                "full_access",
+                "Full access",
+                "Run the agent in the Paseo daemon in its provider's unattended mode, outside Kordlet's sandbox.",
+            ),
+            (
+                "read_only",
+                "Read only",
+                "Run the agent in its provider's planning mode; a provider without one cannot take the session.",
+            ),
         ],
         _ => &[],
     }
@@ -170,6 +185,8 @@ fn efforts(harness: &str) -> &'static [&'static str] {
         "codex" => &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
         "claude" => &["low", "medium", "high", "xhigh", "max"],
         "omp" => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+        // Paseo's thinking option ids of the providers it runs.
+        "paseo" => &["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"],
         _ => &[],
     }
 }
@@ -387,6 +404,34 @@ mod tests {
         assert_eq!(sandbox_mode("plan"), SandboxMode::ReadOnly);
         assert_eq!(sandbox_mode("read_only"), SandboxMode::ReadOnly);
         assert_eq!(permission_modes()["codex"]["default"], "full_access");
+    }
+
+    #[test]
+    fn paseo_is_a_harness_with_full_access_by_default_and_read_only_stages() {
+        assert_eq!(permission_modes()["paseo"]["default"], "full_access");
+        assert_eq!(
+            effective_permission_mode("paseo", None, "implement").unwrap(),
+            "full_access"
+        );
+        assert_eq!(sandbox_mode("full_access"), SandboxMode::Bypass);
+        for stage in ["plan", "review", "evidence_answer"] {
+            assert_eq!(
+                effective_permission_mode("paseo", Some(&json!("full_access")), stage).unwrap(),
+                "read_only"
+            );
+        }
+        assert!(validate_permission_mode("paseo", Some(&json!("workspace_write"))).is_err());
+        assert_eq!(
+            validate_reasoning_effort("paseo", &json!("max")).unwrap(),
+            Some("max".to_string())
+        );
+        assert!(validate_reasoning_effort("paseo", &json!("ultra")).is_err());
+        let mut harnesses = std::collections::BTreeMap::new();
+        harnesses.insert("paseo".to_string(), json!({"binary": "/opt/fake/node"}));
+        assert_eq!(
+            local_profiles(&harnesses).unwrap()["paseo"]["permission_mode"],
+            "full_access"
+        );
     }
 
     // tests/test_worker_profiles.py: only owner profile fields apply, each validated, on a detached copy.
