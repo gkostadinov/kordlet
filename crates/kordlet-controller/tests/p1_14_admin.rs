@@ -672,3 +672,87 @@ async fn the_eval_channel_queues_a_replay_and_reads_it_back() {
     assert_eq!(other["ok"], false);
     h.shutdown().await;
 }
+
+/// P7-08: the eval channel files a weakness's source card once: a backlog card journaled as `eval` with autopilot off
+/// and neither merge nor deploy allowed; filing the same weakness again answers that card. The domain refuses the
+/// command from any other actor, the owner's admin socket does not serve the op, and a request past the wire limit is
+/// refused before it reaches the writer while a long body within it is clipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_eval_channel_files_a_weakness_source_card_once() {
+    use kordlet_domain::Command;
+    use kordlet_domain::command::system;
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let clock = ManualClock::at(T0);
+    let journal = open_journal(data.path(), clock.clone());
+    let mut cfg = config();
+    cfg.run_dir = Some(run.path().to_path_buf());
+    cfg.domain = kordlet_domain::config::Config::from_v1(
+        &json!({"projects": {"kordlet": {"allowed_harnesses": ["codex"], "max_attempts": 2}}}),
+    );
+    let h = start(journal, clock, cfg, Extensions::default());
+    let dir = run.path().to_path_buf();
+    let card = json!({"project": "kordlet", "weakness_key": "failure:code.controller_panic",
+        "title": "The controller panics on a malformed beat", "body": "Seen 4 times in the window.",
+        "evidence": ["case-1", "step-9"]});
+
+    let filed = eval_call(dir.clone(), json!({"op": "file-source-card", "card": card})).await;
+    assert_eq!((&filed["ok"], &filed["filed"]), (&json!(true), &json!(true)), "{filed}");
+    let card_id = filed["card_id"].as_str().unwrap().to_string();
+    let doc = h.live().card(&card_id).unwrap().to_v1();
+    assert_eq!(
+        (&doc["lane"], &doc["autopilot"], &doc["created_by"]),
+        (&json!("backlog"), &json!(false), &json!("eval"))
+    );
+    assert_eq!(doc["terminal_permissions"], json!({"merge": false, "deploy": false}));
+    assert!(doc["description"].as_str().unwrap().contains("- step-9"), "{doc}");
+
+    let mut again = card.clone();
+    again["body"] = json!("Seen 9 times in the window.");
+    let twice = eval_call(dir.clone(), json!({"op": "file-source-card", "card": again})).await;
+    assert_eq!(twice, json!({"ok": true, "card_id": card_id, "filed": false}));
+
+    // Any other actor is refused by the domain, and the owner's admin socket does not serve the op.
+    for actor in ["owner", "system", "node:worker-1", "brain:a", "custody"] {
+        let cmd = Command::System(system::Cmd::FileSourceCard {
+            body: card.as_object().cloned().unwrap(),
+        });
+        let refused = h
+            .submit(kordlet_domain::Submission::new(cmd, kordlet_domain::Actor::new(actor)))
+            .await;
+        assert!(refused.is_err(), "{actor}");
+    }
+    let owner = call(dir.clone(), json!({"op": "file-source-card", "card": card})).await;
+    assert_eq!(owner["ok"], false, "{owner}");
+
+    // A long body is clipped; a request past the wire limit, extra fields and malformed cards are refused.
+    let mut long = card.clone();
+    long["weakness_key"] = json!("unclassified");
+    long["body"] = json!("x".repeat(system::SOURCE_CARD_BODY_MAX * 2));
+    let clipped = eval_call(dir.clone(), json!({"op": "file-source-card", "card": long})).await;
+    assert_eq!(clipped["filed"], true, "{clipped}");
+    let text = h.live().card(clipped["card_id"].as_str().unwrap()).unwrap().to_v1()["description"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(text.ends_with("Evidence:\n- case-1\n- step-9") && text.contains(system::SOURCE_CARD_CLIPPED));
+    assert!(text.len() < system::SOURCE_CARD_BODY_MAX + 200);
+    let seq = h.live().last_seq();
+    let mut huge = card.clone();
+    huge["weakness_key"] = json!("failure:huge");
+    huge["body"] = json!("y".repeat(system::SOURCE_CARD_WIRE_MAX));
+    for bad in [
+        json!({"op": "file-source-card", "card": huge}),
+        json!({"op": "file-source-card", "card": card, "by": "owner"}),
+        json!({"op": "file-source-card"}),
+        json!({"op": "file-source-card", "card": {"project": "kordlet", "weakness_key": "Not A Key",
+            "title": "t", "body": "b"}}),
+        json!({"op": "file-source-card", "card": {"project": "nowhere", "weakness_key": "failure:x",
+            "title": "t", "body": "b"}}),
+    ] {
+        let answer = eval_call(dir.clone(), bad.clone()).await;
+        assert_eq!(answer["ok"], false, "{bad}");
+    }
+    assert_eq!(h.live().last_seq(), seq, "a refused card journals nothing");
+    h.shutdown().await;
+}

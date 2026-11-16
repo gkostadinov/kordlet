@@ -524,8 +524,9 @@ fn refuse_custody_fields(allowed: Option<&str>, events: &[NewEvent]) -> Result<(
     Ok(())
 }
 
-/// The commands only one actor may submit: a replay is queued by the eval role only (`eval`), and a replay's spending
-/// is recorded by the controller's custody sessions only (`custody`), whatever channel the submission came through.
+/// The commands only one actor may submit: a replay is queued and a weakness's source card filed by the eval role
+/// only (`eval`), and a replay's spending is recorded by the controller's custody sessions only (`custody`), whatever
+/// channel the submission came through.
 fn refuse_wrong_actor(command: &Command, actor: &str) -> Result<(), Rejection> {
     use command::system::{CUSTODY_ACTOR, Cmd, EVAL_ACTOR};
     // `WorkflowTemplates`: an acceptance is decided by the submission's authenticated actor, never by the actor the
@@ -541,6 +542,9 @@ fn refuse_wrong_actor(command: &Command, actor: &str) -> Result<(), Rejection> {
     }
     let (only, what) = match command {
         Command::System(Cmd::QueueReplay { .. }) => (EVAL_ACTOR, "Only the eval role queues a replay"),
+        Command::System(Cmd::FileSourceCard { .. }) => {
+            (EVAL_ACTOR, "Only the eval role files a weakness's source card")
+        }
         Command::System(Cmd::RecordReplaySpend { .. }) => {
             (CUSTODY_ACTOR, "Only the custody sessions record a replay's spending")
         }

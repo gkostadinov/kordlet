@@ -229,6 +229,78 @@ pub fn signals(card: &crate::corpus::oracle::CardRecord) -> Vec<Signal> {
     out
 }
 
+/// A source card for a weakness no kit can address ([`Weakness::source_card`]), as the controller files it
+/// (`kordlet_domain::command::system::file_source_card`): on `project` (the loop's `self_project`), once per
+/// `weakness_key`, in Backlog with autopilot off. The controller clips `title` and `body` and refuses more than
+/// `SOURCE_CARD_EVIDENCE_MAX` evidence references.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceCard {
+    pub project: String,
+    pub weakness_key: String,
+    pub title: String,
+    pub body: String,
+    /// Case ids, step ids or failure fingerprints the weakness was mined from.
+    pub evidence: Vec<String>,
+}
+
+impl SourceCard {
+    /// The card of a mined weakness on `project`: its title and body say only what the miner counted (describing it
+    /// in plain words is a model step, left to the improver).
+    pub fn of(w: &Weakness, project: &str, evidence: Vec<String>) -> SourceCard {
+        SourceCard {
+            project: project.to_string(),
+            weakness_key: w.key.clone(),
+            title: format!("Weakness {} needs a code change", w.key),
+            body: format!(
+                "The learning loop mined the weakness {} {} times at a cost of {:.1}. No kit change can address it, \
+                 so it needs a change to Kordlet itself.",
+                w.key, w.count, w.cost
+            ),
+            evidence,
+        }
+    }
+
+    /// The eval channel's `file-source-card` request.
+    pub fn request(&self) -> serde_json::Value {
+        serde_json::json!({"op": "file-source-card", "card": {"project": self.project,
+            "weakness_key": self.weakness_key, "title": self.title, "body": self.body, "evidence": self.evidence}})
+    }
+}
+
+/// What the controller answered a filed source card: the card, and whether this call filed it (`false` when the
+/// weakness had a card already, which is answered instead).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FiledCard {
+    pub card_id: String,
+    pub filed: bool,
+}
+
+/// Files `card` through the controller's eval endpoint in its run directory `run_dir`
+/// (`kordlet_controller::admin_sock`, `file-source-card`). Idempotent by the weakness key. The role calls it for each
+/// ranked weakness with `source_card` set, e.g. `mine::file_source_card(&channel.run_dir, &SourceCard::of(&w,
+/// self_project, refs))`; an error (the controller refused or did not answer) is tried again on the next pass.
+pub fn file_source_card(run_dir: &std::path::Path, card: &SourceCard) -> Result<FiledCard, String> {
+    let endpoint = kordlet_net::ipc::Endpoint::in_dir(run_dir, crate::kit_channel::ENDPOINT_NAME);
+    let answer = kordlet_net::ipc::call(&endpoint, &card.request()).map_err(|e| format!("the controller: {e}"))?;
+    if answer.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err(answer
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("the controller refused the source card")
+            .to_string());
+    }
+    let card_id = answer
+        .get("card_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("the controller answered no card")?
+        .to_string();
+    let filed = answer
+        .get("filed")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Ok(FiledCard { card_id, filed })
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -424,5 +496,55 @@ mod tests {
             kit_addressable: true,
         }]);
         assert_eq!((w[0].key.as_str(), w[0].source_card), (UNCLASSIFIED, true));
+    }
+
+    // The role files a mined code defect's source card over the eval endpoint: the request names the weakness and
+    // its evidence, the controller's answer comes back typed, and a refusal is an error with the controller's cause.
+    #[test]
+    fn a_source_card_is_filed_over_the_eval_endpoint() {
+        let w = mine(&[Signal {
+            key: "failure:code.controller_panic".into(),
+            cost: 30.0,
+            kit_addressable: false,
+        }]);
+        let card = SourceCard::of(&w[0], "kordlet", vec!["case-1".into()]);
+        let req = card.request();
+        assert_eq!(req["op"], "file-source-card");
+        assert_eq!(req["card"]["weakness_key"], "failure:code.controller_panic");
+        assert_eq!(req["card"]["evidence"], serde_json::json!(["case-1"]));
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = kordlet_net::ipc::Endpoint::in_dir(dir.path(), crate::kit_channel::ENDPOINT_NAME);
+        let listener = kordlet_net::ipc::bind(&endpoint).unwrap();
+        let stopper = listener.stopper();
+        std::thread::spawn(move || {
+            kordlet_net::ipc::serve(
+                listener,
+                kordlet_net::ipc::PeerRule::same_user(),
+                |_: &kordlet_proc::PeerCred, req: serde_json::Value| {
+                    if req["card"]["project"] == "kordlet" {
+                        serde_json::json!({"ok": true, "card_id": "card-7", "filed": true})
+                    } else {
+                        serde_json::json!({"ok": false, "error": "Project is not enrolled"})
+                    }
+                },
+            )
+        });
+        let filed = file_source_card(dir.path(), &card).unwrap();
+        assert_eq!(
+            filed,
+            FiledCard {
+                card_id: "card-7".into(),
+                filed: true
+            }
+        );
+        let elsewhere = SourceCard {
+            project: "nowhere".into(),
+            ..card
+        };
+        assert_eq!(
+            file_source_card(dir.path(), &elsewhere).unwrap_err(),
+            "Project is not enrolled"
+        );
+        stopper.stop();
     }
 }

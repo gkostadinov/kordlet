@@ -68,6 +68,90 @@ pub fn ope(
     }
 }
 
+// ---- The effect of a candidate decision policy (the recovery, review and retrieval evaluators). ----
+
+/// What a candidate decision policy would have earned on logged decisions, against what the logging policy earned
+/// on the same decisions (`crate::decision::{recovery, review, retrieval}`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PolicyEffect {
+    /// Decisions the estimator used.
+    pub used: usize,
+    /// Decisions without a usable logged propensity for their chosen action: excluded and counted, never assumed
+    /// uniform.
+    pub excluded: usize,
+    /// Decisions whose outcome gives no reward (the evaluator says when): left out and counted.
+    pub unscored: usize,
+    /// Used decisions on which the candidate weighs an action the logging policy gave no propensity: the log cannot
+    /// say what that action earns there, so the estimate leans on the reward model.
+    pub unsupported: usize,
+    /// Kish effective sample size of the importance weights: `(sum w)^2 / sum w^2`.
+    pub ess: f64,
+    /// The mean reward the logging policies earned on the used decisions; `None` when none was used.
+    pub logged_value: Option<f64>,
+    /// The inverse-propensity estimate of the candidate's value.
+    pub ips: Option<f64>,
+    /// The doubly robust estimate of the candidate's value (the reward model is the mean logged reward per action).
+    pub value: Option<f64>,
+    /// `value - logged_value`: what the candidate would change.
+    pub effect: Option<f64>,
+}
+
+/// Estimates a candidate policy's effect with [`ope`]: each decision is a logged decision with the candidate's
+/// probability of each of its actions (in the logged order; a missing entry is 0). `unscored` is passed through.
+pub fn policy_effect(decisions: &[(Logged, Vec<f64>)], unscored: usize) -> PolicyEffect {
+    let usable =
+        |l: &Logged| l.propensities.len() == l.actions.len() && l.propensities.get(l.chosen).is_some_and(|p| *p > 0.0);
+    let mut sums: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+    let (mut total, mut count) = (0.0, 0.0);
+    for (l, _) in decisions.iter().filter(|(l, _)| usable(l)) {
+        let e = sums.entry(l.actions[l.chosen].as_str()).or_default();
+        e.0 += l.reward;
+        e.1 += 1.0;
+        total += l.reward;
+        count += 1.0;
+    }
+    let overall = if count > 0.0 { total / count } else { 0.0 };
+    let model = |l: &Logged, a: usize| {
+        l.actions
+            .get(a)
+            .and_then(|id| sums.get(id.as_str()))
+            .map_or(overall, |(s, n)| s / n)
+    };
+    let (mut ips, mut dr, mut used, mut excluded, mut unsupported) = (0.0, 0.0, 0usize, 0usize, 0usize);
+    let (mut sw, mut sw2) = (0.0, 0.0);
+    for (l, pi) in decisions {
+        let p = |a: usize| pi.get(a).copied().filter(|p| p.is_finite() && *p > 0.0).unwrap_or(0.0);
+        let e = ope(std::slice::from_ref(l), &|_, a| p(a), &model);
+        if e.used == 0 {
+            excluded += e.excluded;
+            continue;
+        }
+        if (0..l.actions.len()).any(|a| p(a) > 0.0 && l.propensities[a] <= 0.0) {
+            unsupported += 1;
+        }
+        let w = p(l.chosen) / l.propensities[l.chosen];
+        sw += w;
+        sw2 += w * w;
+        ips += e.ips;
+        dr += e.doubly_robust;
+        used += 1;
+    }
+    let n = used as f64;
+    let logged_value = (used > 0).then_some(total / count.max(1.0));
+    let value = (used > 0).then(|| dr / n);
+    PolicyEffect {
+        used,
+        excluded,
+        unscored,
+        unsupported,
+        ess: if sw2 > 0.0 { sw * sw / sw2 } else { 0.0 },
+        logged_value,
+        ips: (used > 0).then(|| ips / n),
+        value,
+        effect: value.zip(logged_value).map(|(v, l)| v - l),
+    }
+}
+
 // ---- Decision-policy replay of the routing table. ----
 
 /// The utility inputs of one routed decision: what its chosen route earned on the attempts that count.
@@ -511,6 +595,26 @@ mod tests {
         assert_eq!(e.excluded, 1, "never assumed uniform");
         assert!((e.ips - 0.8).abs() < 0.05, "{e:?}");
         assert!((e.doubly_robust - 0.8).abs() < 0.05, "{e:?}");
+    }
+
+    // A candidate that weighs an action the logger never offered is counted as unsupported; nothing used answers no
+    // estimate.
+    #[test]
+    fn a_policy_effect_counts_unsupported_decisions_and_answers_nothing_when_nothing_is_used() {
+        let logged = |chosen: usize, reward: f64| Logged {
+            actions: vec!["a".into(), "b".into()],
+            propensities: vec![1.0, 0.0],
+            chosen,
+            reward,
+        };
+        let e = policy_effect(&[(logged(0, 0.5), vec![0.5, 0.5]), (logged(0, 0.7), vec![1.0])], 3);
+        assert_eq!((e.used, e.excluded, e.unscored, e.unsupported), (2, 0, 3, 1));
+        assert_eq!(e.logged_value, Some(0.6));
+        let none = policy_effect(&[(logged(1, 1.0), vec![0.0, 1.0])], 0);
+        assert_eq!(
+            (none.used, none.excluded, none.value, none.effect, none.ess),
+            (0, 1, None, None, 0.0)
+        );
     }
 
     use serde_json::json;

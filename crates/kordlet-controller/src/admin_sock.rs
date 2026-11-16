@@ -28,6 +28,12 @@
 //! | `{"op": "kit-command", "command": <kordlet_domain kit command, wire form>}` | `{"ok": true}` |
 //! | `{"op": "queue-replay", "replay": {project, case, oracle, kit_hash, replicates, model, terms}}` | `{"ok": true, "run_id", "job_id"}` |
 //! | `{"op": "replay-result", "job_id"}` | `{"ok": true, "status", "attempt", "result", "records", "replicates", "settled"}` |
+//! | `{"op": "file-source-card", "card": {project, weakness_key, title, body, evidence?}}` | `{"ok": true, "card_id", "filed"}` |
+//!
+//! `file-source-card` files a backlog card for a weakness no kit can address (`kordlet_eval::mine`), as
+//! `system::Cmd::FileSourceCard` by `eval`: autopilot off, no merge or deploy, the body clipped, once per weakness key
+//! (filing it again answers the same card with `filed` false). The eval side calls it through
+//! `kordlet_eval::mine::file_source_card`.
 //!
 //! `queue-replay` keeps the replay's hidden material (the case and the oracle, `kordlet_types::link::ReplayOracle`)
 //! in the content store apart from the step ([`put_hidden`]), then submits `system::Cmd::QueueReplay` as `eval`,
@@ -186,6 +192,7 @@ pub fn handle_eval_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &V
         "kit-put" => kit_put(handle, rt, req),
         "queue-replay" => queue_replay(handle, rt, req),
         "replay-result" => replay_result(handle, req),
+        "file-source-card" => file_source_card(handle, rt, req),
         "" => error("the request has no op"),
         other => error(format!("the eval channel does not serve {other:?}")),
     }
@@ -226,6 +233,37 @@ fn queue_replay(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Va
     body.insert(HIDDEN_FIELD.into(), Value::String(hidden));
     let cmd = kordlet_domain::command::system::Cmd::QueueReplay { body };
     let sub = Submission::new(Command::System(cmd), Actor::new(EVAL_ACTOR));
+    let submitted = rt.block_on(async { tokio::time::timeout(COMMAND_TIMEOUT, handle.submit_detailed(sub)).await });
+    match submitted {
+        Ok(Ok(Reply::V1(reply))) => reply,
+        Ok(Ok(other)) => error(format!("unexpected reply: {other:?}")),
+        Ok(Err(e)) => error(e),
+        Err(_) => error("the writer did not answer in time"),
+    }
+}
+
+/// `file-source-card`: the eval role files a backlog card for a weakness no kit can address, as
+/// `system::Cmd::FileSourceCard` by the actor `eval` (the domain refuses it from any other actor, and checks, clips
+/// and files it once per weakness). A request larger than `system::SOURCE_CARD_WIRE_MAX` is refused here, before it
+/// reaches the writer.
+fn file_source_card(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Value {
+    use kordlet_domain::command::system;
+    let Some(card) = req.get("card").and_then(Value::as_object).cloned() else {
+        return error("file-source-card needs a card");
+    };
+    if req
+        .as_object()
+        .is_some_and(|o| o.keys().any(|k| k != "op" && k != "card"))
+    {
+        return error("file-source-card takes a card only");
+    }
+    if req.to_string().len() > system::SOURCE_CARD_WIRE_MAX {
+        return error("the source card is too large");
+    }
+    let sub = Submission::new(
+        Command::System(system::Cmd::FileSourceCard { body: card }),
+        Actor::new(EVAL_ACTOR),
+    );
     let submitted = rt.block_on(async { tokio::time::timeout(COMMAND_TIMEOUT, handle.submit_detailed(sub)).await });
     match submitted {
         Ok(Ok(Reply::V1(reply))) => reply,

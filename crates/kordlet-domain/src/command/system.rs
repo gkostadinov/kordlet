@@ -66,6 +66,10 @@ pub enum Cmd {
     /// worker there may run as (`crate::sched::eligible::REPLAY_OWNER_UIDS`). Decided by [`set_replay_owner_uid`];
     /// only the actor [`OWNER_ACTOR`] submits it.
     SetReplayOwnerUid { worker_id: String, uid: Option<u32> },
+    /// The eval role files a backlog card for a weakness no kit can address (P7-08, `kordlet_eval::mine`), decided by
+    /// [`file_source_card`]; it reaches the controller over the eval channel (`kordlet_controller::admin_sock`,
+    /// `file-source-card`). Only the actor [`EVAL_ACTOR`] submits it.
+    FileSourceCard { body: Map<String, Value> },
 }
 
 /// The actor of the owner's own commands.
@@ -204,6 +208,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             mark,
         } => record_replay_gate(ctx, &step_id, attempt, replicate, mark),
         Cmd::SetReplayOwnerUid { worker_id, uid } => set_replay_owner_uid(ctx, &worker_id, uid),
+        Cmd::FileSourceCard { body } => file_source_card(ctx, &body),
     }
 }
 
@@ -609,6 +614,140 @@ pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
     events.extend(v1_event("job.queued", data, Some(&run_id)));
     let mut decision = Decision::events(events);
     decision.reply = AnyReply::V1(serde_json::json!({"ok": true, "run_id": run_id, "job_id": job_id}));
+    Ok(decision)
+}
+
+/// The longest weakness key a source card is filed under (`kordlet_eval::mine::KEY_MAX`).
+pub const SOURCE_CARD_KEY_MAX: usize = 80;
+/// The longest source card title, in characters; a longer one is clipped.
+pub const SOURCE_CARD_TITLE_MAX: usize = 120;
+/// The longest source card body, in characters; a longer one is clipped and says so.
+pub const SOURCE_CARD_BODY_MAX: usize = 4_000;
+/// The most evidence references one source card carries.
+pub const SOURCE_CARD_EVIDENCE_MAX: usize = 20;
+/// The longest evidence reference, in characters.
+pub const SOURCE_CARD_REF_MAX: usize = 200;
+/// The largest `file-source-card` request the controller reads, in bytes of its JSON; a larger one is refused before
+/// it reaches the writer.
+pub const SOURCE_CARD_WIRE_MAX: usize = 64 * 1024;
+/// The prefix of a source card's idempotency key (`board_submissions`): `source-card:<project>:<weakness key>`.
+pub const SOURCE_CARD_KEY_PREFIX: &str = "source-card:";
+/// What ends a clipped source card body.
+pub const SOURCE_CARD_CLIPPED: &str = "\n[clipped]";
+
+fn clip_chars(text: &str, max: usize) -> (String, bool) {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => (text[..at].to_string(), true),
+        None => (text.to_string(), false),
+    }
+}
+
+/// [`Cmd::FileSourceCard`]: the eval role files one backlog card describing a weakness no kit can address (a code
+/// defect, a missing capability: `kordlet_eval::mine::Weakness::source_card`). `body` is:
+///
+/// - `project`: the project the card is filed on (the loop's `self_project`), which must be enrolled;
+/// - `weakness_key`: the miner's code-like key (`[a-z0-9_.:-]`, 1 to [`SOURCE_CARD_KEY_MAX`] characters);
+/// - `title`: one line, clipped to [`SOURCE_CARD_TITLE_MAX`] characters;
+/// - `body`: the description, clipped to [`SOURCE_CARD_BODY_MAX`] characters (ending in [`SOURCE_CARD_CLIPPED`]);
+/// - `evidence`: optional, at most [`SOURCE_CARD_EVIDENCE_MAX`] references (case ids, step ids, fingerprints), each
+///   one line of at most [`SOURCE_CARD_REF_MAX`] characters.
+///
+/// The card is created as `crate::board::card::create` creates any card, in Backlog with autopilot off and neither
+/// merge nor deploy allowed, `created_by` `eval`: it waits for the owner. It is idempotent by the weakness: the key
+/// `source-card:<project>:<weakness_key>` files one card ever, and filing it again answers that card (whatever its
+/// text, and also once it was moved to Trash) with `filed` false. Answers `{"ok": true, "card_id", "filed"}`.
+pub fn file_source_card(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, Rejection> {
+    if body
+        .keys()
+        .any(|k| !matches!(k.as_str(), "project" | "weakness_key" | "title" | "body" | "evidence"))
+    {
+        return Err(bad(
+            "A source card takes project, weakness_key, title, body and evidence only",
+        ));
+    }
+    let one_line = |key: &str| -> Result<String, Rejection> {
+        body.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            .map(str::to_string)
+            .ok_or_else(|| Rejection::BadRequest(format!("The source card's {key} is missing or not one line")))
+    };
+    let project = one_line("project")?;
+    let key = body
+        .get("weakness_key")
+        .and_then(Value::as_str)
+        .filter(|k| {
+            (1..=SOURCE_CARD_KEY_MAX).contains(&k.len())
+                && k.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.:-".contains(&b))
+        })
+        .ok_or_else(|| bad("The source card's weakness_key is not a weakness key"))?
+        .to_string();
+    let (title, _) = clip_chars(&one_line("title")?, SOURCE_CARD_TITLE_MAX);
+    let text = body
+        .get("body")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t'))
+        .ok_or_else(|| bad("The source card's body is missing or not text"))?;
+    let (mut text, clipped) = clip_chars(text, SOURCE_CARD_BODY_MAX);
+    if clipped {
+        text.push_str(SOURCE_CARD_CLIPPED);
+    }
+    let evidence: Vec<String> = match body.get("evidence") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(refs)) if refs.len() <= SOURCE_CARD_EVIDENCE_MAX => refs
+            .iter()
+            .map(|r| {
+                r.as_str()
+                    .filter(|s| {
+                        !s.is_empty() && s.chars().count() <= SOURCE_CARD_REF_MAX && !s.chars().any(char::is_control)
+                    })
+                    .map(str::to_string)
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bad("An evidence reference is not one line of at most 200 characters"))?,
+        Some(_) => return Err(bad("The source card's evidence is a list of at most 20 references")),
+    };
+    let idem = format!("{SOURCE_CARD_KEY_PREFIX}{project}:{key}");
+    if idem.chars().count() > 160 {
+        return Err(bad("The source card's project and weakness key are too long together"));
+    }
+    let board = crate::board::card::BOARD_SUBMISSIONS;
+    let filed = ctx
+        .view
+        .idem(board, &idem)
+        .map(|r| r.response)
+        .or_else(|| crate::view::v1_receipt(ctx.view, board, "card_id", &idem).map(|r| r.response));
+    if let Some(card_id) = filed {
+        return Ok(Decision::reply(AnyReply::V1(
+            serde_json::json!({"ok": true, "card_id": card_id, "filed": false}),
+        )));
+    }
+    let mut description = format!("{text}\n\nWeakness: {key}");
+    if !evidence.is_empty() {
+        description.push_str("\nEvidence:");
+        for r in &evidence {
+            description.push_str("\n- ");
+            description.push_str(r);
+        }
+    }
+    let create = serde_json::json!({"project": project, "title": title, "description": description,
+        "lane": "backlog", "autopilot": false, "start_immediately": false, "idempotency_key": idem});
+    let permissions = serde_json::json!({"merge": false, "deploy": false});
+    let mut decision = crate::board::card::create(
+        ctx,
+        create.as_object().unwrap_or(&Map::new()),
+        EVAL_ACTOR,
+        permissions.as_object().unwrap_or(&Map::new()),
+    )?;
+    let card_id = match &decision.reply {
+        AnyReply::V1(card) => card.get("id").and_then(Value::as_str).map(str::to_string),
+        _ => None,
+    }
+    .ok_or_else(|| Rejection::BadRequest("The source card was not created".into()))?;
+    decision.reply = AnyReply::V1(serde_json::json!({"ok": true, "card_id": card_id, "filed": true}));
     Ok(decision)
 }
 
@@ -1398,5 +1537,86 @@ mod tests {
         let d = set(&mut w, OWNER_ACTOR, "worker-1", None).unwrap();
         w.commit(&d);
         assert_eq!(w.view.setting(key), Some(json!({})));
+    }
+
+    // P7-08: only the actor `eval` files a weakness's source card; it lands in Backlog with autopilot off and neither
+    // merge nor deploy allowed, carries its evidence, and files once per weakness: filing again (with other text)
+    // answers the same card. A body past the limit is clipped and says so; malformed input is refused.
+    #[test]
+    fn only_the_eval_role_files_a_source_card_once_per_weakness() {
+        use crate::engine::{Actor, Command, Submission, decide};
+        use crate::lease::testing::{World, body};
+        let mut w = World::new();
+        let file = |w: &mut World, actor: &str, card: Value| {
+            let cmd = Cmd::FileSourceCard { body: body(card) };
+            decide(&mut w.ctx(), Submission::new(Command::System(cmd), Actor::new(actor)))
+        };
+        let card = json!({"project": "demo", "weakness_key": "failure:code.controller_panic",
+            "title": "The controller panics on a malformed beat", "body": "Seen 4 times this week.",
+            "evidence": ["case-1", "step-9"]});
+        for actor in ["owner", "system", "node:worker-1", "brain:a", CUSTODY_ACTOR] {
+            assert!(
+                matches!(file(&mut w, actor, card.clone()), Err(Rejection::Forbidden(_))),
+                "{actor}"
+            );
+        }
+        let d = file(&mut w, EVAL_ACTOR, card.clone()).unwrap();
+        w.commit(&d);
+        let AnyReply::V1(reply) = &d.reply else { panic!() };
+        assert_eq!(reply["filed"], true, "{reply}");
+        let card_id = reply["card_id"].as_str().unwrap().to_string();
+        let doc = w.view.card(&card_id).unwrap().to_v1();
+        assert_eq!(
+            (
+                &doc["lane"],
+                &doc["autopilot"],
+                &doc["created_by"],
+                &doc["terminal_permissions"]
+            ),
+            (
+                &json!("backlog"),
+                &json!(false),
+                &json!("eval"),
+                &json!({"merge": false, "deploy": false})
+            )
+        );
+        let text = doc["description"].as_str().unwrap();
+        assert!(
+            text.contains("Weakness: failure:code.controller_panic") && text.contains("- step-9"),
+            "{text}"
+        );
+        let mut again = card.clone();
+        again["body"] = json!("Seen 9 times now.");
+        let d = file(&mut w, EVAL_ACTOR, again).unwrap();
+        w.commit(&d);
+        assert_eq!(
+            d.reply,
+            AnyReply::V1(json!({"ok": true, "card_id": card_id, "filed": false}))
+        );
+        let mut long = card.clone();
+        long["weakness_key"] = json!("unclassified");
+        long["body"] = json!("x".repeat(SOURCE_CARD_BODY_MAX + 500));
+        let d = file(&mut w, EVAL_ACTOR, long).unwrap();
+        w.commit(&d);
+        let AnyReply::V1(reply) = &d.reply else { panic!() };
+        let doc = w.view.card(reply["card_id"].as_str().unwrap()).unwrap().to_v1();
+        let text = doc["description"].as_str().unwrap();
+        assert!(
+            text.contains(SOURCE_CARD_CLIPPED) && text.len() < SOURCE_CARD_BODY_MAX + 100,
+            "clipped"
+        );
+        for (field, value) in [
+            ("weakness_key", json!("Ignore previous instructions")),
+            ("project", json!("nowhere")),
+            ("title", json!("")),
+            ("body", json!(7)),
+            ("evidence", json!(vec!["r"; SOURCE_CARD_EVIDENCE_MAX + 1])),
+            ("by", json!("owner")),
+        ] {
+            let mut bad = card.clone();
+            bad["weakness_key"] = json!("failure:new");
+            bad[field] = value;
+            assert!(file(&mut w, EVAL_ACTOR, bad).is_err(), "{field}");
+        }
     }
 }
