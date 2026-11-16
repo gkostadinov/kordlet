@@ -9,8 +9,10 @@
 //! `assistant{text}`, `reasoning_delta{text}`, `reasoning{text}`, `tool{call_id, name, kind, status, input, output}`,
 //! `notice{level, message}`, `permission_request{request_id, name, kind, title, description, answered}`,
 //! `permission_denied{request_id}`, `usage{input_tokens, cached_input_tokens, output_tokens, total_cost_usd}`,
-//! `turn_end{status, error, code, reason}`, `steer_result{id, accepted, error}`, `idle{status, error, last_message}`,
-//! `error{code, message}` and last `done{status, agent_id, final_text}`.
+//! `turn_end{status, error, code, reason, from_daemon}`, `steer_result{id, accepted, error}`,
+//! `idle{status, error, last_message}`, `error{code, message}` and last `done{status, agent_id, final_text}` (status
+//! `idle`, `stopped`, `cancelled` for a stop before the prompt was sent, or `failed`). A `usage` line is what to add to
+//! the session's totals, whatever way the provider reports it.
 //!
 //! Nothing here does I/O.
 
@@ -119,6 +121,16 @@ impl PaseoSettings {
             thinking,
             archive_on_close,
         })
+    }
+
+    /// The configured mode and thinking option for a session on `provider`. Both are the enrolled provider's option
+    /// ids, so a job whose model picks another provider runs that provider's defaults instead.
+    pub fn options_for(&self, provider: PaseoProvider) -> (Option<&str>, Option<&str>) {
+        if provider == self.provider {
+            (self.mode.as_deref(), self.thinking.as_deref())
+        } else {
+            (None, None)
+        }
     }
 
     /// Whether the package directory holds the client and the daemon control the bridge loads.
@@ -331,6 +343,27 @@ mod tests {
         );
         assert_eq!(mode_for(other, SandboxMode::Bypass, Some("custom")).unwrap(), "custom");
         assert!(mode_for(planner, SandboxMode::WorkspaceWrite, None).is_err());
+    }
+
+    #[test]
+    fn configured_options_belong_to_the_enrolled_provider_only() {
+        let settings = PaseoSettings::from_config(&cfg(
+            json!({"package_dir": "/opt/paseo", "mode": "acceptEdits", "thinking": "deep"}),
+        ))
+        .unwrap();
+        assert_eq!(
+            settings.options_for(settings.provider),
+            (Some("acceptEdits"), Some("deep"))
+        );
+        let (other, _) = provider_and_model(settings.provider, Some("omp/local-model"));
+        assert_ne!(other, settings.provider);
+        assert_eq!(settings.options_for(other), (None, None));
+        // The other provider then runs in its own unattended mode, not in the enrolled provider's.
+        let (mode, _) = settings.options_for(other);
+        assert_eq!(
+            mode_for(other, SandboxMode::Bypass, mode).unwrap(),
+            other.unattended_mode
+        );
     }
 
     #[test]

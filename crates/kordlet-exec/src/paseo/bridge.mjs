@@ -10,10 +10,16 @@
 // driver, never instructions.
 //
 // Input lines: start{...} (first, exactly once), steer{id, text, interrupt}, note{id, text}, interrupt, stop.
-// Standard input closing while the agent is idle ends the session.
+// Standard input closing while the agent is idle ends the session. A stop (or standard input closing) before the
+// prompt was sent ends the session without prompting the agent (`done` status `cancelled`). However the session ends,
+// the agent is cancelled first, so nothing the bridge sent keeps running without it.
 //
 // Output lines: started, session, turn_start, assistant_delta, assistant, reasoning_delta, reasoning, tool, notice,
 // permission_request, permission_denied, usage, turn_end, steer_result, idle, error, done.
+//
+// A read-only stage runs in the provider's planning mode, where Claude proposes its plan in an ExitPlanMode
+// permission request. The bridge denies it and asks for the plan as plain text; the proposed plan is the session's
+// answer unless the agent's later text is at least as long.
 //
 // Exit codes: 0 done; 1 failed; 2 bad start or missing package; 3 daemon unreachable; 4 daemon refused the
 // credential; 5 deadline; 6 the daemon refused to create the agent.
@@ -36,8 +42,13 @@ const CANCEL_MS = 3000;
 const ARCHIVE_MS = 1500;
 const CLOSE_MS = 1000;
 const PERMISSION_MS = 30000;
+const PERMISSION_POLL_MS = 250;
+// How long a message the daemon accepted may take to start its turn before the daemon's "idle" is trusted.
+const TURN_START_MS = 10000;
 const DENY_MESSAGE =
   "This agent runs unattended for Kordlet, which grants no permission requests. Continue without this action, or explain in your answer why it is needed.";
+const PLAN_DENY_MESSAGE =
+  "Kordlet runs this stage read-only and unattended, so plan mode is not left and the plan is not approved here. Do not call ExitPlanMode again: answer with the complete plan as plain text.";
 
 // ------------------------------------------------------------------------------------------------- output
 
@@ -56,6 +67,14 @@ function clip(text, limit, tail = false) {
   const value = typeof text === "string" ? text : text == null ? "" : String(text);
   if (value.length <= limit) return value;
   return tail ? value.slice(value.length - limit) : value.slice(0, limit);
+}
+
+function json(value) {
+  try {
+    return JSON.stringify(value ?? null) ?? "null";
+  } catch {
+    return String(value);
+  }
 }
 
 function message(error) {
@@ -97,6 +116,15 @@ const queue = [];
 let wake = null;
 let inputClosed = false;
 let state = "starting"; // starting | running | idle | closing
+
+// Never leaves "closing": once the session is closing, nothing may start or prompt the agent again.
+function setState(next) {
+  if (state !== "closing") state = next;
+}
+
+function closing() {
+  return state === "closing";
+}
 
 function notify() {
   const w = wake;
@@ -153,10 +181,20 @@ let archiveOnClose = false;
 let denyPermissions = true;
 let connectionLost = false;
 let turnActive = false;
+let turnsStarted = 0;
+// A turn ended (or was cancelled) since the last message the daemon accepted.
+let turnEndedSinceSend = true;
+// The last message the daemon accepted, until its turn starts: {behavior, until}.
+let awaitedTurn = null;
 let inflight = 0;
-let lastUsage = null;
 let lastAssistant = "";
+let assistantSeq = 0;
+// The plan a planning-mode agent proposed in a permission request the bridge denied (Claude's ExitPlanMode), and the
+// number of assistant texts seen when it was proposed.
+let planText = "";
+let planSeq = 0;
 const pending = new Set();
+const answered = new Set();
 let textKind = null;
 let textId = null;
 let textBuffer = "";
@@ -164,11 +202,21 @@ let textBuffer = "";
 function flushText() {
   if (textKind && textBuffer.trim().length > 0) {
     emit({ type: textKind, text: clip(textBuffer, TEXT_LIMIT) });
-    if (textKind === "assistant") lastAssistant = textBuffer;
+    if (textKind === "assistant") {
+      lastAssistant = textBuffer;
+      assistantSeq += 1;
+    }
   }
   textKind = null;
   textId = null;
   textBuffer = "";
+}
+
+// The session's answer: the last assistant text, or the plan the agent proposed when nothing after it says as much.
+function finalText() {
+  if (!planText.trim()) return lastAssistant;
+  const after = assistantSeq > planSeq ? lastAssistant : "";
+  return after.trim().length >= planText.trim().length ? after : planText;
 }
 
 function appendText(kind, text, id) {
@@ -177,45 +225,121 @@ function appendText(kind, text, id) {
   textKind = kind;
   textId = id ?? textId;
   textBuffer = clip(textBuffer + text, TEXT_LIMIT * 2, true);
-  emit({ type: `${kind}_delta`, text });
+  emit({ type: `${kind}_delta`, text: clip(text, TEXT_LIMIT) });
 }
 
-function usageLine(usage) {
-  if (!usage || typeof usage !== "object") return null;
-  const pick = (key) => (typeof usage[key] === "number" && Number.isFinite(usage[key]) ? usage[key] : undefined);
+// ------------------------------------------------------------------------------------------------- usage
+//
+// Providers report usage differently, and Kordlet adds up every `usage` line it gets: Claude reports the turn's usage
+// on `turn_completed`; Codex reports each model call's own usage (`last`) on `usage_updated`, so the turn's is their
+// sum; oh-my-pi reports the session's running totals on `usage_updated`, so each line is the growth since the last.
+
+const USAGE_KEYS = ["inputTokens", "cachedInputTokens", "outputTokens", "totalCostUsd"];
+let usageMode = "turn"; // turn | per_call | cumulative
+const usage = { sum: null, latest: null, reported: null, sawUpdate: false };
+
+function number(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function addUsage(left, right) {
+  const out = { ...(left ?? {}) };
+  for (const key of USAGE_KEYS) {
+    const v = number(right?.[key]);
+    if (v !== undefined) out[key] = (out[key] ?? 0) + v;
+  }
+  return out;
+}
+
+function growth(total) {
+  if (!total || typeof total !== "object") return null;
+  const out = {};
+  for (const key of USAGE_KEYS) {
+    const v = number(total[key]);
+    if (v !== undefined) out[key] = Math.max(0, v - (number(usage.reported?.[key]) ?? 0));
+  }
+  usage.reported = { ...(usage.reported ?? {}), ...total };
+  return out;
+}
+
+function onUsageUpdated(update) {
+  if (!update || typeof update !== "object") return;
+  usage.sawUpdate = true;
+  if (usageMode === "per_call") usage.sum = addUsage(usage.sum, update);
+  else usage.latest = update;
+}
+
+// The usage of the turn that just ended.
+function takeTurnUsage(eventUsage) {
+  if (usageMode === "per_call") {
+    const taken = usage.sum ?? (usage.sawUpdate ? null : eventUsage);
+    usage.sum = null;
+    return taken;
+  }
+  if (usageMode === "cumulative") return growth(eventUsage ?? usage.latest);
+  const taken = eventUsage ?? usage.latest;
+  usage.latest = null;
+  return taken;
+}
+
+// Usage reported after its turn ended (oh-my-pi publishes its final totals after `turn_completed`).
+function takeLateUsage() {
+  if (usageMode === "per_call") {
+    const taken = usage.sum;
+    usage.sum = null;
+    return taken;
+  }
+  if (usageMode === "cumulative") return growth(usage.latest);
+  return null;
+}
+
+function usageLine(value) {
+  if (!value || typeof value !== "object") return null;
   const line = {
     type: "usage",
-    input_tokens: pick("inputTokens"),
-    cached_input_tokens: pick("cachedInputTokens"),
-    output_tokens: pick("outputTokens"),
-    total_cost_usd: pick("totalCostUsd"),
+    input_tokens: number(value.inputTokens),
+    cached_input_tokens: number(value.cachedInputTokens),
+    output_tokens: number(value.outputTokens),
+    total_cost_usd: number(value.totalCostUsd),
   };
-  return Object.values(line).filter((v) => v !== undefined).length > 1 ? line : null;
+  return Object.values(line).some((v) => typeof v === "number" && v > 0) ? line : null;
 }
+
+function emitUsage(value) {
+  const line = usageLine(value);
+  if (line) emit(line);
+}
+
+// ------------------------------------------------------------------------------------------------- timeline
 
 function toolInput(detail) {
   const d = detail && typeof detail === "object" ? detail : {};
+  const field = (value) => clip(value ?? "", OUTPUT_LIMIT);
   switch (d.type) {
     case "shell":
-      return { command: d.command ?? "" };
+      return { command: field(d.command) };
     case "read":
     case "edit":
     case "write":
-      return { file_path: d.filePath ?? "" };
+      return { file_path: field(d.filePath) };
     case "search":
-      return { pattern: d.query ?? "" };
+      return { pattern: field(d.query) };
     case "fetch":
-      return { url: d.url ?? "" };
+      return { url: field(d.url) };
     case "sub_agent":
-      return { description: d.description ?? d.subAgentType ?? "" };
+      return { description: field(d.description ?? d.subAgentType) };
     case "plan":
-      return { plan: clip(d.text, OUTPUT_LIMIT) };
+      return { plan: field(d.text) };
     case "plain_text":
-      return { text: clip(d.text ?? d.label ?? "", OUTPUT_LIMIT) };
+      return { text: field(d.text ?? d.label) };
     case "worktree_setup":
-      return { path: d.worktreePath ?? "" };
-    case "unknown":
-      return d.input && typeof d.input === "object" ? d.input : { input: clip(JSON.stringify(d.input ?? null), OUTPUT_LIMIT) };
+      return { path: field(d.worktreePath) };
+    case "unknown": {
+      // Whatever the tool took, bounded: an input too large to pass whole is passed as clipped JSON text.
+      const text = json(d.input);
+      const whole = d.input && typeof d.input === "object" && !Array.isArray(d.input) && text.length <= OUTPUT_LIMIT;
+      return whole ? d.input : { input: clip(text, OUTPUT_LIMIT) };
+    }
     default:
       return {};
   }
@@ -273,8 +397,8 @@ function onItem(item, turnId) {
     case "tool_call":
       emit({
         type: "tool",
-        call_id: String(item.callId ?? ""),
-        name: String(item.name ?? "tool"),
+        call_id: clip(item.callId ?? "", 200),
+        name: clip(item.name ?? "tool", 200),
         kind: item.detail?.type ?? "unknown",
         status: item.status ?? "running",
         input: toolInput(item.detail),
@@ -308,25 +432,54 @@ function onItem(item, turnId) {
   }
 }
 
+function requestIdOf(request) {
+  const id = request?.id;
+  if (typeof id === "string" && id.length > 0) return id;
+  if (typeof id === "number" && Number.isFinite(id)) return String(id);
+  return null;
+}
+
+function isPlanRequest(request) {
+  return request.kind === "plan" || request.name === "ExitPlanMode";
+}
+
+// The plan a planning-mode request carries: Claude's ExitPlanMode puts it in `metadata.planText` and `input.plan`.
+function capturePlan(request) {
+  const found = [request.metadata?.planText, request.input?.plan, request.detail?.type === "plan" ? request.detail.text : null].find(
+    (v) => typeof v === "string" && v.trim().length > 0,
+  );
+  if (!found) return;
+  flushText(); // what the agent wrote before proposing the plan is not an answer to the denial
+  planText = clip(found, TEXT_LIMIT);
+  planSeq = assistantSeq;
+}
+
 async function onPermission(request) {
-  if (!request || typeof request !== "object" || typeof request.id !== "string") return;
-  pending.add(request.id);
+  if (!request || typeof request !== "object") return;
+  const id = requestIdOf(request);
+  if (id !== null && answered.has(id)) return;
+  const plan = isPlanRequest(request);
+  if (plan) capturePlan(request);
+  if (id === null) {
+    emit({ type: "notice", level: "warning", message: "A permission request without an id could not be answered." });
+    return;
+  }
+  answered.add(id);
+  pending.add(id);
   emit({
     type: "permission_request",
-    request_id: request.id,
+    request_id: clip(id, 200),
     name: clip(request.name ?? "", 200),
-    kind: request.kind ?? "other",
+    kind: clip(request.kind ?? "other", 40),
     title: clip(request.title ?? "", 400),
     description: clip(request.description ?? "", NOTE_LIMIT),
     answered: denyPermissions ? "denied" : "left_to_owner",
   });
   if (!denyPermissions) return;
+  const text = plan ? PLAN_DENY_MESSAGE : DENY_MESSAGE;
   try {
-    await withTimeout(
-      client.respondToPermission(agentId, request.id, { behavior: "deny", message: DENY_MESSAGE, interrupt: false }),
-      PERMISSION_MS,
-    );
-    emit({ type: "permission_denied", request_id: request.id });
+    await withTimeout(client.respondToPermission(agentId, id, { behavior: "deny", message: text, interrupt: false }), PERMISSION_MS);
+    emit({ type: "permission_denied", request_id: clip(id, 200) });
   } catch (error) {
     await fail("permission_unanswered", `The permission request could not be denied: ${message(error)}`, EXIT.failed);
   }
@@ -341,20 +494,23 @@ function onEvent(event) {
     case "turn_started":
       flushText();
       turnActive = true;
-      lastUsage = null;
+      turnsStarted += 1;
+      awaitedTurn = null;
+      planText = "";
       emit({ type: "turn_start" });
       return;
     case "usage_updated":
-      lastUsage = event.usage ?? lastUsage;
+      onUsageUpdated(event.usage);
       return;
     case "turn_completed":
     case "turn_failed":
     case "turn_canceled": {
       flushText();
       turnActive = false;
-      const usage = usageLine(event.usage ?? lastUsage);
-      lastUsage = null;
-      if (usage) emit(usage);
+      turnEndedSinceSend = true;
+      // A steer joins the running turn, so that turn's end answers it; an interrupting message's turn is still to come.
+      if (event.type !== "turn_canceled" && awaitedTurn && awaitedTurn.behavior !== "interrupt") awaitedTurn = null;
+      emitUsage(takeTurnUsage(event.usage));
       const status =
         event.type === "turn_completed" ? "completed" : event.type === "turn_failed" ? "failed" : "canceled";
       const line = { type: "turn_end", status };
@@ -372,9 +528,11 @@ function onEvent(event) {
     case "permission_requested":
       void onPermission(event.request);
       return;
-    case "permission_resolved":
-      pending.delete(event.requestId);
+    case "permission_resolved": {
+      const id = requestIdOf({ id: event.requestId });
+      if (id !== null) pending.delete(id);
       return;
+    }
     default:
       return; // mode, model and thinking changes and attention notices are the app's
   }
@@ -400,15 +558,33 @@ function onTimeline(update) {
   }
 }
 
-async function send(text, behavior, id) {
+// Sends one message to the agent. Until its turn starts (or, for a steer that joins the running turn, until that turn
+// ends), the daemon's "idle" is not trusted: an interrupting message cancels the running turn before the daemon starts
+// the one that replaces it.
+async function deliver(text, behavior) {
+  const mark = { behavior: behavior ?? null, until: Date.now() + TURN_START_MS };
+  const endedBefore = turnEndedSinceSend;
+  awaitedTurn = mark;
+  turnEndedSinceSend = false;
   inflight += 1;
   try {
     await client.sendMessage(agentId, text, behavior ? { activeTurnBehavior: behavior } : {});
+  } catch (error) {
+    if (awaitedTurn === mark) awaitedTurn = null;
+    turnEndedSinceSend = endedBefore;
+    throw error;
+  } finally {
+    inflight -= 1;
+  }
+}
+
+async function send(text, behavior, id) {
+  if (closing()) return;
+  try {
+    await deliver(text, behavior);
     emit({ type: "steer_result", id: id ?? null, accepted: true });
   } catch (error) {
     emit({ type: "steer_result", id: id ?? null, accepted: false, error: clip(message(error), NOTE_LIMIT) });
-  } finally {
-    inflight -= 1;
   }
 }
 
@@ -429,24 +605,38 @@ async function act(command) {
       }
       return;
     case "stop":
-      await close("stopped", EXIT.ok, true);
+      await close("stopped", EXIT.ok);
       return;
     default:
       emit({ type: "notice", level: "warning", message: "An unknown command was ignored." });
   }
 }
 
-async function close(status, code, cancel) {
-  if (state === "closing") return;
+async function cancelAgent() {
+  try {
+    await withTimeout(client.cancelAgent(agentId), CANCEL_MS);
+  } catch {
+    // An idle agent has nothing to cancel.
+  }
+}
+
+async function until(condition, ms) {
+  const end = Date.now() + ms;
+  while (!condition() && Date.now() < end) await sleep(50);
+}
+
+// Ends the session. The agent is always cancelled (a no-op when it is idle), so nothing the bridge sent keeps running
+// once the bridge is gone: a message still on its way is let through first and its turn cancelled once it starts.
+async function close(status, code) {
+  if (closing()) return;
   state = "closing";
   flushText();
   if (client && agentId && !connectionLost) {
-    if (cancel) {
-      try {
-        await withTimeout(client.cancelAgent(agentId), CANCEL_MS);
-      } catch {
-        // An idle agent has nothing to cancel.
-      }
+    await until(() => inflight === 0, CANCEL_MS);
+    await cancelAgent();
+    if (awaitedTurn || inflight > 0) {
+      await until(() => awaitedTurn === null && inflight === 0, CANCEL_MS);
+      await cancelAgent();
     }
     if (archiveOnClose) {
       try {
@@ -456,7 +646,8 @@ async function close(status, code, cancel) {
       }
     }
   }
-  emit({ type: "done", status, agent_id: agentId, final_text: clip(lastAssistant, TEXT_LIMIT) });
+  emitUsage(takeLateUsage());
+  emit({ type: "done", status, agent_id: agentId, final_text: clip(finalText(), TEXT_LIMIT) });
   try {
     if (subscription) subscription();
   } catch {
@@ -471,35 +662,63 @@ async function close(status, code, cancel) {
 }
 
 async function fail(code, text, exitCode) {
-  if (state === "closing") return;
+  if (closing()) return;
   emit({ type: "error", code, message: clip(text, 4000) });
-  await close("failed", exitCode, Boolean(agentId));
+  await close("failed", exitCode);
 }
 
 async function permissionsSettled() {
-  const until = Date.now() + PERMISSION_MS;
-  while (pending.size > 0 && (Date.now() < until || !denyPermissions)) await sleep(250);
+  const end = Date.now() + PERMISSION_MS;
+  while (pending.size > 0 && !closing() && (Date.now() < end || !denyPermissions)) await sleep(PERMISSION_POLL_MS);
   if (pending.size > 0 && denyPermissions) {
     await fail("permission_unanswered", "A permission request stayed open after it was denied.", EXIT.failed);
   }
 }
 
+// The daemon says the agent is idle but the stream never ended its turn: end it as the daemon reports it, so a turn
+// that finished is not read as one that did not.
+function endTurnFromDaemon(result) {
+  const status = result?.status === "idle" ? "completed" : result?.status === "error" ? "failed" : null;
+  if (status === null) return;
+  flushText();
+  turnActive = false;
+  turnEndedSinceSend = true;
+  emitUsage(takeTurnUsage(null));
+  const line = { type: "turn_end", status, from_daemon: true };
+  if (status === "failed") line.error = clip(result.error ?? "", 4000);
+  emit(line);
+}
+
 async function waitIdle() {
   let quiet = 0;
   for (;;) {
-    if (state === "closing") return null;
+    if (closing()) return null;
+    const startedBefore = turnsStarted;
     const result = await client.waitForFinish(agentId, 0);
-    if (result.status === "permission") {
+    if (closing()) return null;
+    if (result?.status === "permission") {
+      // Answer what the daemon lists as waiting, also a request whose event the stream missed, and never ask again
+      // at once: the daemon answers "permission" immediately for as long as a request is open.
+      const listed = Array.isArray(result.final?.pendingPermissions) ? result.final.pendingPermissions : [];
+      await Promise.all(listed.map((request) => onPermission(request)));
       await permissionsSettled();
+      await sleep(PERMISSION_POLL_MS);
       continue;
     }
     await sleep(SETTLE_MS);
+    if (closing()) return null;
     if (inflight > 0) continue;
+    // A message was accepted and its turn has not started yet: the daemon's "idle" is from before it.
+    if (awaitedTurn && Date.now() < awaitedTurn.until) continue;
+    // A turn started since the daemon answered: its answer (and last message) is from before that turn.
+    if (turnsStarted !== startedBefore) continue;
+    awaitedTurn = null;
     if (turnActive && quiet < 3) {
       // The daemon says idle but the stream has not ended the turn yet: give it a moment, then trust the daemon.
       quiet += 1;
       continue;
     }
+    if (turnActive || !turnEndedSinceSend) endTurnFromDaemon(result);
     turnActive = false;
     return result;
   }
@@ -556,6 +775,10 @@ async function main() {
     setTimeout(() => void fail("deadline", "The session's time limit passed.", EXIT.deadline), deadline);
   }
 
+  usageMode = provider === "codex" ? "per_call" : provider === "omp" ? "cumulative" : "turn";
+
+  // From here on, a stop, the deadline or a signal may close the session during any wait: after each one the session
+  // goes on only if it is not closing, and the prompt is never sent to an agent of a closed session.
   let paseo;
   try {
     paseo = await loadPaseo(packageDir);
@@ -563,16 +786,19 @@ async function main() {
     emit({ type: "error", code: "package_missing", message: clip(`Paseo packages not found: ${message(error)}`, 4000) });
     return exit(EXIT.config);
   }
+  if (closing()) return;
   const home = text(start.home) ? paseo.resolvePaseoHome({ PASEO_HOME: text(start.home) }) : paseo.resolvePaseoHome(process.env);
 
   let listen;
   try {
     listen = (await paseo.waitForDaemonReady(home, { timeoutMs: CONNECT_MS })).listen;
   } catch (error) {
+    if (closing()) return;
     const code = error?.code === "DAEMON_NOT_RUNNING" ? "daemon_not_running" : "daemon_unreachable";
     emit({ type: "error", code, message: clip(message(error), 4000) });
     return exit(EXIT.unreachable);
   }
+  if (closing()) return;
   const password = text(process.env.PASEO_PASSWORD);
   client = paseo.createHostClient(listen, {
     clientId: `cid_kordlet_${randomUUID().replace(/-/g, "")}`,
@@ -587,6 +813,7 @@ async function main() {
   try {
     await client.connect();
   } catch (error) {
+    if (closing()) return;
     const reason = message(error);
     const auth = error?.name === "DaemonAuthenticationError" || /password/i.test(reason);
     emit({ type: "error", code: auth ? "auth" : "daemon_unreachable", message: clip(reason, 4000) });
@@ -597,8 +824,9 @@ async function main() {
     }
     return exit(auth ? EXIT.auth : EXIT.unreachable);
   }
+  if (closing()) return;
   client.subscribeConnectionStatus((status) => {
-    if (state !== "closing" && (status?.status === "disconnected" || status?.status === "disposed")) {
+    if (!closing() && (status?.status === "disconnected" || status?.status === "disposed")) {
       connectionLost = true; // the agent cannot be reached to cancel or archive it
       void fail("daemon_unreachable", "The connection to the Paseo daemon was lost.", EXIT.unreachable);
     }
@@ -616,6 +844,7 @@ async function main() {
   try {
     agent = await client.createAgent(request);
   } catch (error) {
+    if (closing()) return;
     emit({ type: "error", code: "create_failed", message: clip(message(error), 4000) });
     state = "closing";
     try {
@@ -625,6 +854,8 @@ async function main() {
     }
     return exit(EXIT.create);
   }
+  // Closed while the agent was being created: it stays idle, never prompted.
+  if (closing()) return;
   agentId = agent.id;
   emit({
     type: "started",
@@ -635,36 +866,42 @@ async function main() {
   });
   subscription = client.subscribeAgentTimeline(agentId, onTimeline);
   await subscription.ready;
+  if (closing()) return;
 
-  state = "running";
-  for (const command of queue.splice(0)) void act(command);
-  inflight += 1;
+  // A stop that came while the agent was being made (or the driver going away) ends the session before the prompt.
+  if (inputClosed || queue.some((command) => command?.type === "stop")) {
+    queue.length = 0;
+    return close("cancelled", EXIT.ok);
+  }
+  setState("running");
   try {
-    await client.sendMessage(agentId, start.prompt);
+    await deliver(start.prompt);
   } catch (error) {
-    inflight -= 1;
     return fail("send_failed", message(error), EXIT.failed);
   }
-  inflight -= 1;
+  if (closing()) return;
+  for (const command of queue.splice(0)) void act(command);
 
   for (;;) {
     const result = await waitIdle();
-    if (result === null) return;
-    if (state === "closing") return;
+    if (result === null || closing()) return;
     flushText();
     if (typeof result.lastMessage === "string" && result.lastMessage.trim()) lastAssistant = result.lastMessage;
-    state = "idle";
+    emitUsage(takeLateUsage());
+    setState("idle");
     emit({
       type: "idle",
       status: result.status,
       error: result.error ? clip(result.error, 4000) : null,
-      last_message: clip(lastAssistant, TEXT_LIMIT),
+      last_message: clip(finalText(), TEXT_LIMIT),
     });
     const command = await nextCommand();
-    if (command === null) return close("idle", EXIT.ok, false);
-    state = "running";
-    if (command.type === "stop") return close("stopped", EXIT.ok, false);
+    if (closing()) return;
+    if (command === null) return close("idle", EXIT.ok);
+    if (command.type === "stop") return close("stopped", EXIT.ok);
+    setState("running");
     await act(command);
+    if (closing()) return;
     for (const more of queue.splice(0)) void act(more);
   }
 }

@@ -555,3 +555,467 @@ fn the_bridge_is_valid_javascript() {
         .expect("node runs");
     assert!(status.success());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_enrolled_providers_mode_and_thinking_never_go_to_another_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let (script, log) = fake_node(dir.path());
+    let mut settings = settings();
+    settings["mode"] = json!("acceptEdits");
+    settings["thinking"] = json!("deep");
+    let mut opts = live_options(dir.path(), &script);
+    opts.config = config(&script, settings);
+    let mut exec = PaseoBridge::new(opts);
+    let mut stream = exec.events();
+    let mut spec = implement();
+    spec.model = Some(format!("{}/local-model", PASEO_PROVIDERS[2].id));
+    exec.start(&test_grant(), spec).await.expect("the fake bridge starts");
+    while let Some(event) = stream.recv().await {
+        if matches!(&event, ExecEvent::Entry(e) if e.kind == EntryKind::Message) {
+            break;
+        }
+    }
+    exec.close(Close::Kill).await;
+    let log = std::fs::read_to_string(&log).unwrap();
+    let start: Value = serde_json::from_str(log.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(start["provider"], PASEO_PROVIDERS[2].id);
+    assert_eq!(start["model"], "local-model");
+    assert_eq!(start["mode"], PASEO_PROVIDERS[2].unattended_mode, "{start}");
+    assert!(start.get("thinking").is_none(), "{start}");
+}
+
+/// The real bridge, run with the `node` on `PATH` (skipped without one) against fake `@getpaseo/client` and
+/// `@getpaseo/server` packages that mimic the 0.15.4 surface the bridge uses. No Paseo daemon or agent is touched.
+#[cfg(unix)]
+mod real_bridge {
+    use std::io::{BufRead, BufReader, Write};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::mpsc::{Receiver, channel};
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+
+    const DAEMON_CONTROL: &str = r#"
+export const resolvePaseoHome = (env) => env.PASEO_HOME ?? "/nonexistent/paseo-home";
+export async function waitForDaemonReady() { return { listen: "127.0.0.1:1" }; }
+export function readLocalCredentialForTarget() { return undefined; }
+"#;
+
+    /// A fake host client: one agent whose turns each scenario scripts from the messages it is sent.
+    const CLIENT: &str = r#"
+import { appendFileSync } from "node:fs";
+const scenario = process.env.FAKE_PASEO_SCENARIO;
+const log = (entry) => appendFileSync(process.env.FAKE_PASEO_LOG, JSON.stringify(entry) + "\n");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const PLAN = "1. Read the parser.\n2. Split the tokenizer out.\n3. Add tests for both.";
+
+export function createHostClient() {
+  let handler = () => {};
+  let busy = false;
+  let open = null;
+  let lastMessage = null;
+  let waiters = [];
+  let onCancel = () => {};
+  let afterAnswer = () => {};
+  let sent = 0;
+  let provider = null;
+  const usage = (value) => stream({ type: "usage_updated", usage: value });
+  const wake =() => { const w = waiters; waiters = []; for (const f of w) f(); };
+  const stream = (event) => handler({ type: "agent_stream", payload: { event } });
+  const begin = () => { busy = true; stream({ type: "turn_started" }); };
+  const say = (text) => { lastMessage = text; stream({ type: "timeline", item: { type: "assistant_message", text } }); };
+  const complete = (usage) => { stream({ type: "turn_completed", usage }); busy = false; wake(); };
+  const ask = (request, announce) => { open = request; if (announce) stream({ type: "permission_requested", request }); wake(); };
+  return {
+    async connect() { log({ call: "connect" }); },
+    subscribeConnectionStatus() { return () => {}; },
+    async createAgent(request) {
+      log({ call: "createAgent", request });
+      provider = request.provider;
+      if (scenario === "stop_during_create") await sleep(500);
+      return { id: "agent-1", provider: request.provider, currentModeId: request.modeId ?? null };
+    },
+    subscribeAgentTimeline(_id, h) {
+      handler = h;
+      const release = () => {};
+      release.ready = scenario === "sigterm_during_ready"
+        ? new Promise((resolve) => { onCancel = resolve; log({ call: "ready_pending" }); })
+        : Promise.resolve();
+      return release;
+    },
+    async sendMessage(_id, text, options = {}) {
+      sent += 1;
+      log({ call: "sendMessage", text, options });
+      if (scenario === "plan") {
+        begin();
+        say("I will propose a plan.");
+        afterAnswer = () => { say("Understood."); complete({ inputTokens: 10, outputTokens: 5 }); };
+        ask({ id: "perm-plan", provider: "claude", name: "ExitPlanMode", kind: "plan", input: { plan: PLAN },
+              metadata: { planText: PLAN } }, true);
+      } else if (scenario === "interrupt" && sent === 1) {
+        begin();
+        say("Working");
+      } else if (scenario === "interrupt") {
+        // The running turn is cancelled and the daemon is idle for a moment before the replacement turn starts.
+        stream({ type: "turn_canceled", reason: "interrupted" });
+        busy = false;
+        wake();
+        setTimeout(() => { begin(); say("Changed course"); setTimeout(() => complete({}), 100); }, 1000);
+      } else if (scenario === "usage" && provider === "codex") {
+        // Codex reports each model call's own usage; turn_completed repeats only the last call's.
+        begin();
+        usage({ inputTokens: 100, outputTokens: 10 });
+        usage({ inputTokens: 100, outputTokens: 10 });
+        say("done");
+        complete({ inputTokens: 100, outputTokens: 10 });
+      } else if (scenario === "usage") {
+        // oh-my-pi reports the session's running totals, the last of a turn after turn_completed.
+        begin();
+        usage({ inputTokens: sent === 1 ? 100 : 400, totalCostUsd: sent === 1 ? 0.1 : 0.4 });
+        say("done");
+        complete(undefined);
+        if (sent === 1) usage({ inputTokens: 150, totalCostUsd: 0.15 });
+      } else if (scenario === "permission_loop") {
+        begin();
+        // One request announced with a numeric id, one only listed by the daemon (its event was missed).
+        stream({ type: "permission_requested", request: { id: 7, provider: "claude", name: "Bash", kind: "tool" } });
+        afterAnswer = () => setTimeout(() => { say("done"); complete({}); }, 100);
+        ask({ id: "perm-x", provider: "claude", name: "Write", kind: "tool" }, false);
+      } else {
+        begin();
+        say("done");
+        complete({});
+      }
+      return {};
+    },
+    async waitForFinish() {
+      log({ call: "waitForFinish" });
+      for (;;) {
+        if (open) return { status: "permission", final: { pendingPermissions: [open] }, error: null, lastMessage };
+        if (!busy) return { status: "idle", final: {}, error: null, lastMessage };
+        await new Promise((r) => waiters.push(r));
+      }
+    },
+    async respondToPermission(_id, requestId, response) {
+      log({ call: "respondToPermission", requestId, response });
+      stream({ type: "permission_resolved", requestId });
+      if (open && open.id === requestId) { open = null; afterAnswer(); }
+    },
+    async cancelAgent() {
+      log({ call: "cancelAgent" });
+      onCancel();
+      if (busy) { stream({ type: "turn_canceled", reason: "cancelled" }); busy = false; wake(); }
+    },
+    async archiveAgent() { log({ call: "archiveAgent" }); },
+    async close() { log({ call: "close" }); await sleep(300); },
+  };
+}
+"#;
+
+    fn node() -> Option<PathBuf> {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|p| p.join("node"))
+            .find(|p| p.is_file())
+    }
+
+    fn package(dir: &Path, name: &str, export: &str, file: &str, body: &str) {
+        let at = dir.join("node_modules/@getpaseo").join(name);
+        std::fs::create_dir_all(&at).unwrap();
+        let manifest = json!({"name": format!("@getpaseo/{name}"), "version": "0.15.4", "type": "module",
+            "exports": {export: format!("./{file}")}});
+        std::fs::write(at.join("package.json"), manifest.to_string()).unwrap();
+        std::fs::write(at.join(file), body).unwrap();
+    }
+
+    struct Bridge {
+        child: Child,
+        stdin: Option<ChildStdin>,
+        lines: Receiver<Value>,
+        seen: Vec<Value>,
+        log: PathBuf,
+        dir: tempfile::TempDir,
+    }
+
+    impl Bridge {
+        /// Starts the bridge for `scenario` and sends its start line; `None` without a `node`.
+        fn start(scenario: &str) -> Option<Bridge> {
+            Bridge::start_on(scenario, "claude")
+        }
+
+        fn start_on(scenario: &str, provider: &str) -> Option<Bridge> {
+            let node = node()?;
+            let dir = tempfile::tempdir().unwrap();
+            let pkg = dir.path().join("pkg");
+            package(&pkg, "client", "./node", "node.mjs", CLIENT);
+            package(&pkg, "server", "./daemon-control", "daemon-control.mjs", DAEMON_CONTROL);
+            let bridge = dir.path().join("bridge.mjs");
+            std::fs::write(&bridge, kordlet_exec::paseo::BRIDGE).unwrap();
+            let log = dir.path().join("calls.log");
+            std::fs::write(&log, "").unwrap();
+            let mut child = Command::new(node)
+                .arg(&bridge)
+                .current_dir(dir.path())
+                .env("FAKE_PASEO_SCENARIO", scenario)
+                .env("FAKE_PASEO_LOG", &log)
+                .env_remove("PASEO_PASSWORD")
+                .env_remove("PASEO_HOME")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("node runs");
+            let stdout = child.stdout.take().unwrap();
+            let (tx, lines) = channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if let Ok(value) = serde_json::from_str::<Value>(&line)
+                        && tx.send(value).is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+            let start = json!({"type": "start", "package_dir": pkg.to_string_lossy(), "provider": provider,
+                "mode": "plan", "cwd": dir.path().to_string_lossy(), "title": "Card", "labels": {},
+                "prompt": "THE PROMPT", "archive_on_close": false, "permissions": "deny", "deadline_ms": 60000});
+            let mut bridge = Bridge {
+                stdin: child.stdin.take(),
+                child,
+                lines,
+                seen: Vec::new(),
+                log,
+                dir,
+            };
+            bridge.send(start);
+            Some(bridge)
+        }
+
+        fn send(&mut self, line: Value) {
+            let stdin = self.stdin.as_mut().expect("standard input is open");
+            writeln!(stdin, "{line}").unwrap();
+            stdin.flush().unwrap();
+        }
+
+        fn close_input(&mut self) {
+            self.stdin.take();
+        }
+
+        /// Reads lines until one of `kind`; panics after ten seconds.
+        fn until(&mut self, kind: &str) -> Value {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                match self.lines.recv_timeout(left) {
+                    Ok(line) => {
+                        self.seen.push(line.clone());
+                        if line["type"] == kind {
+                            return line;
+                        }
+                    }
+                    Err(_) => panic!(
+                        "no `{kind}` line in {}; saw {:?}; calls {:?}",
+                        self.dir.path().display(),
+                        self.seen,
+                        self.calls()
+                    ),
+                }
+            }
+        }
+
+        fn calls(&self) -> Vec<Value> {
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect()
+        }
+
+        fn count(&self, call: &str) -> usize {
+            self.calls().iter().filter(|c| c["call"] == call).count()
+        }
+
+        fn wait_for_call(&self, call: &str) {
+            let end = Instant::now() + Duration::from_secs(10);
+            while self.count(call) == 0 {
+                assert!(Instant::now() < end, "no `{call}` call: {:?}", self.calls());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// Waits for the bridge to exit and returns its exit code; panics after ten seconds.
+        fn exit(&mut self) -> Option<i32> {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    return status.code();
+                }
+                assert!(
+                    Instant::now() < end,
+                    "the bridge did not exit; saw {:?}; calls {:?}",
+                    self.seen,
+                    self.calls()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn prompted(&self) -> bool {
+            self.calls()
+                .iter()
+                .any(|c| c["call"] == "sendMessage" && c["text"] == "THE PROMPT")
+        }
+    }
+
+    impl Drop for Bridge {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn a_stop_before_the_agent_exists_never_sends_the_prompt() {
+        let Some(mut bridge) = Bridge::start("stop_during_create") else {
+            return;
+        };
+        bridge.send(json!({"type": "stop"}));
+        let done = bridge.until("done");
+        assert_eq!(done["status"], "cancelled", "{done}");
+        assert_eq!(bridge.exit(), Some(0));
+        assert!(!bridge.prompted(), "{:?}", bridge.calls());
+        assert!(
+            bridge.count("cancelAgent") >= 1,
+            "the idle agent is cancelled all the same"
+        );
+    }
+
+    #[test]
+    fn a_signal_while_the_timeline_subscribes_never_sends_the_prompt() {
+        let Some(mut bridge) = Bridge::start("sigterm_during_ready") else {
+            return;
+        };
+        bridge.wait_for_call("ready_pending");
+        let pid = bridge.child.id().to_string();
+        assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+        let done = bridge.until("done");
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(bridge.exit(), Some(1));
+        // The subscription became ready while the bridge was closing; the bridge must not have gone on to prompt.
+        assert!(!bridge.prompted(), "{:?}", bridge.calls());
+    }
+
+    #[test]
+    fn an_interrupting_steer_waits_for_the_turn_that_replaces_the_running_one() {
+        let Some(mut bridge) = Bridge::start("interrupt") else {
+            return;
+        };
+        bridge.until("assistant_delta");
+        bridge.send(json!({"type": "steer", "id": "s1", "text": "change course", "interrupt": true}));
+        let idle = bridge.until("idle");
+        let starts = bridge.seen.iter().filter(|l| l["type"] == "turn_start").count();
+        assert_eq!(starts, 2, "idle came before the replacement turn: {:?}", bridge.seen);
+        assert_eq!(idle["last_message"], "Changed course");
+        bridge.close_input();
+        let done = bridge.until("done");
+        assert_eq!(done["final_text"], "Changed course");
+        assert_eq!(bridge.exit(), Some(0));
+        let steer = bridge
+            .calls()
+            .into_iter()
+            .find(|c| c["text"] == "change course")
+            .unwrap();
+        assert_eq!(steer["options"]["activeTurnBehavior"], "interrupt");
+        assert!(bridge.count("cancelAgent") >= 1, "closing always cancels the agent");
+    }
+
+    #[test]
+    fn a_denied_plan_is_the_answer_of_a_planning_stage() {
+        let Some(mut bridge) = Bridge::start("plan") else {
+            return;
+        };
+        let idle = bridge.until("idle");
+        let plan = idle["last_message"].as_str().unwrap().to_string();
+        assert!(
+            plan.starts_with("1. Read the parser.") && plan.contains("3. Add tests"),
+            "{idle}"
+        );
+        let answer = bridge
+            .calls()
+            .into_iter()
+            .find(|c| c["call"] == "respondToPermission")
+            .unwrap();
+        assert_eq!(answer["requestId"], "perm-plan");
+        assert_eq!(answer["response"]["behavior"], "deny");
+        assert!(answer["response"]["message"].as_str().unwrap().contains("plain text"));
+        assert!(
+            bridge
+                .seen
+                .iter()
+                .any(|l| l["type"] == "usage" && l["input_tokens"] == 10)
+        );
+        bridge.close_input();
+        assert_eq!(bridge.until("done")["final_text"], plan);
+        assert_eq!(bridge.exit(), Some(0));
+    }
+
+    fn input_tokens(lines: &[Value]) -> f64 {
+        lines
+            .iter()
+            .filter(|l| l["type"] == "usage")
+            .filter_map(|l| l["input_tokens"].as_f64())
+            .sum()
+    }
+
+    #[test]
+    fn usage_adds_up_as_each_provider_reports_it() {
+        // Codex: the turn is the sum of its calls, not the last call alone.
+        let Some(mut codex) = Bridge::start_on("usage", "codex") else {
+            return;
+        };
+        codex.until("idle");
+        assert_eq!(input_tokens(&codex.seen), 200.0, "{:?}", codex.seen);
+        codex.close_input();
+        codex.until("done");
+        assert_eq!(input_tokens(&codex.seen), 200.0, "{:?}", codex.seen);
+        // oh-my-pi: running totals become growth, so two turns add up to the session's total.
+        let mut omp = Bridge::start_on("usage", "omp").unwrap();
+        omp.until("idle");
+        assert_eq!(input_tokens(&omp.seen), 150.0, "{:?}", omp.seen);
+        omp.send(json!({"type": "steer", "id": "s2", "text": "go on", "interrupt": false}));
+        omp.until("idle");
+        omp.close_input();
+        omp.until("done");
+        assert_eq!(input_tokens(&omp.seen), 400.0, "{:?}", omp.seen);
+        let cost: f64 = omp.seen.iter().filter_map(|l| l["total_cost_usd"].as_f64()).sum();
+        assert!((cost - 0.4).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn an_open_permission_is_answered_without_spinning() {
+        let Some(mut bridge) = Bridge::start("permission_loop") else {
+            return;
+        };
+        bridge.until("idle");
+        let answered: Vec<Value> = bridge
+            .calls()
+            .into_iter()
+            .filter(|c| c["call"] == "respondToPermission")
+            .map(|c| c["requestId"].clone())
+            .collect();
+        assert!(answered.contains(&json!("7")), "a numeric id is answered: {answered:?}");
+        assert!(
+            answered.contains(&json!("perm-x")),
+            "a listed request is answered: {answered:?}"
+        );
+        assert!(
+            bridge.count("waitForFinish") < 20,
+            "{} waits",
+            bridge.count("waitForFinish")
+        );
+        bridge.close_input();
+        bridge.until("done");
+        assert_eq!(bridge.exit(), Some(0));
+    }
+}

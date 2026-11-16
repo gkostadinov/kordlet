@@ -69,8 +69,9 @@ const MIN_TURN_SECONDS: f64 = 30.0;
 /// The bridge ends the session itself this long before the runner's deadline, so the agent is stopped in the daemon
 /// rather than left running when the runner kills the bridge.
 const BRIDGE_MARGIN_MS: u64 = 15_000;
-/// The stages a Paseo session runs. A context-only answer is not among them: Paseo cannot promise a session without
-/// tools.
+/// The stages a Paseo session runs. A context-only answer (`evidence_answer`, the only stage a private answer runs in)
+/// is not among them: Paseo cannot promise a session without tools, and every agent it runs stays in Paseo's history
+/// and phone app.
 const STAGES: [&str; 5] = ["implement", "plan", "review", "answer", "brainstorm"];
 
 /// What the configuration and the environment give the driver.
@@ -846,7 +847,8 @@ impl PaseoBridge {
         let mode = effective_mode(&spec.stage, spec.sandbox);
         let model = spec.model.as_deref().or(cfg.model.as_deref());
         let (provider, _) = wire::provider_and_model(settings.provider, model);
-        let mode = wire::mode_for(provider, mode, settings.mode.as_deref())?;
+        let (configured_mode, _) = settings.options_for(provider);
+        let mode = wire::mode_for(provider, mode, configured_mode)?;
         Ok((settings, mode))
     }
 
@@ -937,7 +939,14 @@ impl Executor for PaseoBridge {
             let stage = spec.stage.clone();
             let (provider, model) =
                 wire::provider_and_model(settings.provider, spec.model.as_deref().or(cfg.model.as_deref()));
-            let thinking = spec.effort.clone().or(cfg.effort.clone()).or(settings.thinking.clone());
+            // The enrollment's effort and thinking option are the enrolled provider's; the job's own effort goes to any.
+            let enrolled = provider == settings.provider;
+            let (_, configured_thinking) = settings.options_for(provider);
+            let thinking = spec
+                .effort
+                .clone()
+                .or(cfg.effort.clone().filter(|_| enrolled))
+                .or(configured_thinking.map(str::to_string));
             let cwd_text = spec.cwd.to_string_lossy().into_owned();
             let deadline = spec.deadline.unwrap_or(DEFAULT_DEADLINE);
             let deadline_ms = deadline.as_millis().min(u64::MAX as u128) as u64;
