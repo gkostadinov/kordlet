@@ -327,6 +327,187 @@ pub fn run_session(model: &dyn ImproverModel, input: &SessionInput<'_>) -> Sessi
     out
 }
 
+/// The improver over a worker's harness login (`improver = "codex-login"`, `crate::model_calls`): one workspace model
+/// call per attempt instead of a tool loop. The trace tree goes to the worker as read-only files, and the proposal
+/// comes back as the JSON object `kit_propose` takes (with `"action": "propose"`), or `{"action": "finish"}`.
+pub trait WorkspaceModel: Send + Sync {
+    /// What the proposal records as its model.
+    fn id(&self) -> String;
+    /// Runs one workspace call under the idempotency key `key` and answers its `out/result.json`.
+    fn run(&self, key: &str, prompt: &str, files: &BTreeMap<String, String>) -> Result<Value, String>;
+}
+
+/// The workspace prompt template.
+pub const WORKSPACE_PROMPT: &str = include_str!("../prompts/improver_workspace.md");
+
+/// The files of a trace tree for a workspace call: `/weaknesses/`, then `/archive/`, then `/corpus/dev/`, each as its
+/// path without the leading slash and its text as `trace_read` answers it, within the model call's bounds
+/// (`kordlet_types::model_call`). Only what the tree mounts is there, so never a gate or sealed case; a path a
+/// workspace cannot hold is left out. Answers the files and how many were left out.
+pub fn bundle(fs: &TraceFs) -> (BTreeMap<String, String>, usize) {
+    use kordlet_types::model_call::{MAX_BUNDLE_BYTES, MAX_FILE_BYTES, MAX_FILES, valid_path};
+    let mut out = BTreeMap::new();
+    let mut omitted = 0usize;
+    let mut total = 0usize;
+    for root in ["/weaknesses", "/archive", "/corpus/dev"] {
+        let mut stack = vec![root.to_string()];
+        let mut files = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in fs.list(&dir).unwrap_or_default() {
+                match entry.strip_suffix('/') {
+                    Some(sub) => stack.push(format!("{dir}/{sub}")),
+                    None => files.push(format!("{dir}/{entry}")),
+                }
+            }
+        }
+        files.sort();
+        for path in files {
+            let rel = path.trim_start_matches('/').to_string();
+            let Ok(text) = fs.read(&path) else {
+                omitted += 1;
+                continue;
+            };
+            if !valid_path(&rel)
+                || text.len() > MAX_FILE_BYTES
+                || out.len() >= MAX_FILES
+                || total + text.len() > MAX_BUNDLE_BYTES
+            {
+                omitted += 1;
+                continue;
+            }
+            total += text.len();
+            out.insert(rel, text);
+        }
+    }
+    (out, omitted)
+}
+
+/// The workspace prompt for a scope, a parent and its weaknesses (as [`prompt`] lists them), the number of files left
+/// out of the bundle, and the reasons earlier proposals of the session were rejected.
+pub fn workspace_prompt(
+    scope: &str,
+    parent: &str,
+    weaknesses: &[WeaknessRow],
+    omitted: usize,
+    rejected: &[String],
+) -> String {
+    let listed: Vec<String> = weaknesses
+        .iter()
+        .filter(|w| !w.source_card && crate::mine::is_code_like(&w.key))
+        .take(PROMPT_WEAKNESSES)
+        .map(|w| json!({"key": w.key, "count": w.count, "cost_minutes": (w.cost * 10.0).round() / 10.0}).to_string())
+        .collect();
+    let omitted = if omitted == 0 {
+        String::new()
+    } else {
+        format!(" {omitted} files of the tree did not fit and are not there.")
+    };
+    let rejected = if rejected.is_empty() {
+        String::new()
+    } else {
+        let reasons: Vec<String> = rejected.iter().map(|r| format!("- {r}")).collect();
+        format!(
+            "\n\nYour earlier proposals in this session were rejected (propose again within the rules, or finish):\n{}",
+            reasons.join("\n")
+        )
+    };
+    WORKSPACE_PROMPT
+        .replace("{scope}", scope)
+        .replace("{parent}", parent)
+        .replace("{operators}", &OPERATORS.join(", "))
+        .replace("{weaknesses}", &listed.join("\n"))
+        .replace("{omitted}", &omitted)
+        .replace("{rejected}", &rejected)
+}
+
+/// Runs one improver session as workspace model calls: each attempt hands the bounded trace tree and the prompt to
+/// the model and reads back one proposal (or a finish). A proposal goes through the same checks as `kit_propose`
+/// (the selected parent, then [`crate::mutate::check`]); a rejected one is tried again with the reasons, up to
+/// [`MAX_REJECTIONS`] attempts in all. `key` names the session; each attempt's idempotency key is `<key>:<n>`.
+pub fn run_workspace_session(model: &dyn WorkspaceModel, input: &SessionInput<'_>, key: &str) -> SessionOutcome {
+    let (files, omitted) = bundle(input.fs);
+    let mut out = SessionOutcome {
+        candidate: None,
+        rejections: Vec::new(),
+        refusals: Vec::new(),
+        turns: 0,
+        ended: Ended::Refused(format!("{MAX_REJECTIONS} proposals were rejected")),
+    };
+    while out.turns < MAX_REJECTIONS {
+        out.turns += 1;
+        let prompt = workspace_prompt(input.scope, input.parent, input.weaknesses, omitted, &out.rejections);
+        let answer = match model.run(&format!("{key}:{}", out.turns), &prompt, &files) {
+            Ok(a) => a,
+            Err(e) => {
+                out.ended = Ended::ModelError(e);
+                return out;
+            }
+        };
+        let Some(obj) = answer.as_object() else {
+            out.ended = Ended::Refused("the answer is not a JSON object".into());
+            return out;
+        };
+        let action = obj
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or(if obj.contains_key("operator") { "propose" } else { "" });
+        match action {
+            "finish" => {
+                let summary = obj.get("summary").and_then(Value::as_str).unwrap_or_default();
+                out.ended = Ended::Finished(summary.chars().take(2_000).collect());
+                return out;
+            }
+            "propose" => {
+                let mut fields = obj.clone();
+                fields.remove("action");
+                let checked = serde_json::from_value::<Proposal>(Value::Object(fields))
+                    .map_err(|e| format!("kit_propose takes parent, operator, patch, hypothesis and weakness: {e}"))
+                    .and_then(|p| {
+                        if p.parent != input.parent {
+                            Err(format!(
+                                "propose from the selected parent {} only, not {}",
+                                input.parent, p.parent
+                            ))
+                        } else {
+                            crate::mutate::check(&p, input.scope, input.base, input.policy)
+                        }
+                    });
+                match checked {
+                    Ok(candidate) => {
+                        out.candidate = Some(candidate);
+                        out.ended = Ended::Proposed;
+                        return out;
+                    }
+                    Err(why) => out.rejections.push(why),
+                }
+            }
+            other => {
+                let why = format!("the answer's action is propose or finish, not {other:?}");
+                out.refusals.push(why.clone());
+                out.ended = Ended::Refused(why);
+                return out;
+            }
+        }
+    }
+    out
+}
+
+/// The improver's model: a tool loop over an API provider, or workspace calls on a worker's harness login.
+#[derive(Clone, Copy)]
+pub enum Improver<'a> {
+    Turns(&'a dyn ImproverModel),
+    Workspace(&'a dyn WorkspaceModel),
+}
+
+impl Improver<'_> {
+    fn id(&self) -> String {
+        match self {
+            Improver::Turns(m) => m.id(),
+            Improver::Workspace(m) => m.id(),
+        }
+    }
+}
+
 /// Whether the improver may run: a `shadow` or `auto` scope on a custody-isolated host with its hidden material.
 pub fn allowed(mode: Mode, custody: Custody, hidden_material: bool) -> bool {
     mode.needs_gate() && custody == Custody::Isolated && hidden_material
@@ -443,6 +624,22 @@ pub fn improve(
     seed: u64,
     now_us: i64,
 ) -> Result<Run, String> {
+    improve_with(store, scope, mode, custody, model.map(Improver::Turns), seed, now_us)
+}
+
+/// [`improve`] with either kind of model: a tool loop ([`run_session`]) or workspace calls on a worker's harness
+/// login ([`run_workspace_session`], its calls keyed by the seed). Every gate is the same: nothing runs in `observe`
+/// or `off`, on a shared host, or without a kit-addressable weakness, and an accepted proposal is recorded only in
+/// `eval.db`.
+pub fn improve_with(
+    store: &EvalStore,
+    scope: &str,
+    mode: Mode,
+    custody: Custody,
+    model: Option<Improver<'_>>,
+    seed: u64,
+    now_us: i64,
+) -> Result<Run, String> {
     if !allowed(mode, custody, store.hidden().is_some()) {
         return Ok(Run::NotAllowed);
     }
@@ -470,17 +667,18 @@ pub fn improve(
     let base = layer_tree(store, &parent);
     let fs = trace_tree(store, scope, &archive, &weaknesses)?;
     let policy = Policy::from_env().map_err(|e| e.to_string())?;
-    let outcome = run_session(
-        model,
-        &SessionInput {
-            scope,
-            parent: &parent,
-            base: &base,
-            fs: &fs,
-            weaknesses: &weaknesses,
-            policy: &policy,
-        },
-    );
+    let input = SessionInput {
+        scope,
+        parent: &parent,
+        base: &base,
+        fs: &fs,
+        weaknesses: &weaknesses,
+        policy: &policy,
+    };
+    let outcome = match model {
+        Improver::Turns(m) => run_session(m, &input),
+        Improver::Workspace(m) => run_workspace_session(m, &input, &format!("improve-{seed:016x}")),
+    };
     let Some(candidate) = &outcome.candidate else {
         archive.save(store, scope)?;
         return Ok(Run::Ran {
@@ -533,6 +731,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::isolation::IsolationLevel;
     use crate::mine::{Signal, mine};
+    use crate::store::CaseRow;
 
     /// A scripted fake model: answers each turn with the next scripted tool call, and records what it was offered.
     pub(crate) struct Scripted {
@@ -977,5 +1176,182 @@ pub(crate) mod tests {
             .collect();
         let expected: Vec<&str> = tools.iter().map(|(name, _)| *name).collect();
         assert_eq!(names, expected);
+    }
+
+    /// A scripted workspace model: answers each call with the next scripted result, and records what it was given.
+    /// One call a scripted workspace model was given: its key, prompt and files.
+    pub(crate) type SeenCall = (String, String, BTreeMap<String, String>);
+
+    pub(crate) struct ScriptedWorkspace {
+        answers: Mutex<Vec<Value>>,
+        pub(crate) seen: Mutex<Vec<SeenCall>>,
+    }
+
+    impl ScriptedWorkspace {
+        pub(crate) fn new(answers: Vec<Value>) -> ScriptedWorkspace {
+            ScriptedWorkspace {
+                answers: Mutex::new(answers),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl WorkspaceModel for ScriptedWorkspace {
+        fn id(&self) -> String {
+            "codex-login/codex".into()
+        }
+
+        fn run(&self, key: &str, prompt: &str, files: &BTreeMap<String, String>) -> Result<Value, String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((key.to_string(), prompt.to_string(), files.clone()));
+            let mut answers = self.answers.lock().unwrap();
+            if answers.is_empty() {
+                return Err("the script ran out".into());
+            }
+            Ok(answers.remove(0))
+        }
+    }
+
+    fn case(id: &str, split: &str, secret: &str) -> CaseRow {
+        CaseRow {
+            id: id.into(),
+            scope: "project:demo".into(),
+            card: format!("card-{id}"),
+            kind: "replay.implement".into(),
+            split: split.into(),
+            state: "admitted".into(),
+            reason: None,
+            kit: "k".into(),
+            closed_us: 1,
+            doc: json!({"task": secret}),
+        }
+    }
+
+    // On a worker's harness login the improver sends the trace tree the tool loop could read (the dev split, the
+    // archive, the weaknesses) as files and takes the proposal from the call's result through the same checks into the
+    // proposal store; a gate or sealed case never reaches a payload.
+    #[test]
+    fn a_workspace_session_proposes_through_the_same_checks_and_ships_no_hidden_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = isolated_store(dir.path());
+        store.record_case(&case("dev-1", "dev", "the dev task"), 1).unwrap();
+        store
+            .record_case(&case("gate-1", "gate", "GATE-ONLY-TASK-TEXT"), 1)
+            .unwrap();
+        store
+            .record_case(&case("sealed-1", "sealed", "SEALED-ONLY-TASK-TEXT"), 1)
+            .unwrap();
+        let root = builtin_root();
+        let mut proposal = propose(&root, "guardrails.md", GUARD);
+        proposal["action"] = json!("propose");
+        let model = ScriptedWorkspace::new(vec![proposal]);
+        let run = improve_with(
+            &store,
+            "project:demo",
+            Mode::Shadow,
+            Custody::Isolated,
+            Some(Improver::Workspace(&model)),
+            42,
+            100,
+        )
+        .unwrap();
+        let Run::Ran {
+            outcome,
+            variant: Some(variant),
+        } = run
+        else {
+            panic!("{run:?}")
+        };
+        assert_eq!(outcome.ended, Ended::Proposed);
+        assert_eq!(store.proposal_count().unwrap(), 1);
+        assert_eq!(
+            layer_tree(&store, &variant)
+                .get("guardrails.md")
+                .and_then(KitFile::as_str),
+            Some(GUARD)
+        );
+        let seen = model.seen.lock().unwrap();
+        let (key, prompt, files) = &seen[0];
+        assert_eq!(key, &format!("improve-{:016x}:1", 42));
+        assert!(prompt.contains("failure:implement.env.tool_missing") && prompt.contains(&root));
+        assert!(prompt.contains("out/result.json"));
+        assert!(files.contains_key("weaknesses/ranked.json"));
+        assert!(
+            files.keys().any(|p| p.starts_with("corpus/dev/dev-1/")),
+            "{:?}",
+            files.keys()
+        );
+        assert!(files.keys().all(|p| visible(&format!("/{p}"))));
+        let shipped = serde_json::to_string(files).unwrap();
+        for hidden in ["GATE-ONLY-TASK-TEXT", "SEALED-ONLY-TASK-TEXT", "gate-1", "sealed-1"] {
+            assert!(
+                !shipped.contains(hidden) && !prompt.contains(hidden),
+                "{hidden} reached the payload"
+            );
+        }
+    }
+
+    // A rejected proposal is tried again with the reason, within the rejection bound; a finish ends the session with
+    // nothing recorded; an unreadable answer is refused.
+    #[test]
+    fn a_workspace_session_retries_a_rejected_proposal_and_finishes_without_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = isolated_store(dir.path());
+        let root = builtin_root();
+        let mut wrong_parent = propose("someone-else", "guardrails.md", GUARD);
+        wrong_parent["action"] = json!("propose");
+        let model = ScriptedWorkspace::new(vec![
+            wrong_parent,
+            json!({"action": "finish", "summary": "needs a code change"}),
+        ]);
+        let run = improve_with(
+            &store,
+            "project:demo",
+            Mode::Shadow,
+            Custody::Isolated,
+            Some(Improver::Workspace(&model)),
+            7,
+            100,
+        )
+        .unwrap();
+        let Run::Ran { outcome, variant: None } = run else {
+            panic!("{run:?}")
+        };
+        assert_eq!(outcome.ended, Ended::Finished("needs a code change".into()));
+        assert_eq!(outcome.rejections.len(), 1);
+        assert_eq!(outcome.turns, 2);
+        let seen = model.seen.lock().unwrap();
+        assert!(seen[1].1.contains("were rejected") && seen[1].1.contains(&root));
+        assert_eq!(seen[1].0, format!("improve-{:016x}:2", 7));
+        assert_eq!(store.proposal_count().unwrap(), 0);
+        let odd = ScriptedWorkspace::new(vec![json!(["not", "an", "object"])]);
+        let run = improve_with(
+            &store,
+            "project:demo",
+            Mode::Shadow,
+            Custody::Isolated,
+            Some(Improver::Workspace(&odd)),
+            8,
+            100,
+        )
+        .unwrap();
+        let Run::Ran { outcome, .. } = run else { panic!() };
+        assert!(matches!(outcome.ended, Ended::Refused(_)));
+        // In observe nothing is sent at all.
+        let quiet = ScriptedWorkspace::new(vec![]);
+        let run = improve_with(
+            &store,
+            "project:demo",
+            Mode::Observe,
+            Custody::Isolated,
+            Some(Improver::Workspace(&quiet)),
+            9,
+            100,
+        )
+        .unwrap();
+        assert_eq!(run, Run::NotAllowed);
+        assert!(quiet.seen.lock().unwrap().is_empty());
     }
 }

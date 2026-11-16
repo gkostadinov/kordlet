@@ -15,6 +15,7 @@ pub mod ids;
 pub mod index;
 pub mod jsonrpc;
 pub mod link;
+pub mod model_call;
 pub mod receipt;
 pub mod session;
 pub mod tier;

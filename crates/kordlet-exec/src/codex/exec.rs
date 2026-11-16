@@ -744,7 +744,7 @@ impl<K: Kind> CodexDriver<K> {
         }
         if !matches!(
             spec.stage.as_str(),
-            "implement" | "plan" | "review" | "answer" | "brainstorm" | "evidence_answer"
+            "implement" | "plan" | "review" | "answer" | "brainstorm" | "evidence_answer" | "model_call"
         ) {
             return Some(format!("the `{}` stage does not run an agent session", spec.stage));
         }
@@ -754,7 +754,7 @@ impl<K: Kind> CodexDriver<K> {
         if spec.stage == "evidence_answer" && (!cfg.context_only_enabled || !cfg.args.is_empty()) {
             return Some("Installed harness cannot safely answer from evidence without tools".into());
         }
-        if spec.stage == "brainstorm" && !cfg.args.is_empty() {
+        if matches!(spec.stage.as_str(), "brainstorm" | "model_call") && !cfg.args.is_empty() {
             return Some("Brainstorm isolation does not accept additional harness arguments".into());
         }
         if let Some(resume) = &spec.resume
@@ -841,7 +841,9 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 "evidence_answer" if !probe::evidence_supported(&cli, &cfg, &self.opts.env, runner) => {
                     return Err(code(FailureClass::Env, "preflight_failed"));
                 }
-                "brainstorm" if probe::isolation(&cli, probe::Isolation::Brainstorm, &binary, runner).is_err() => {
+                "brainstorm" | "model_call"
+                    if probe::isolation(&cli, probe::Isolation::Brainstorm, &binary, runner).is_err() =>
+                {
                     return Err(code(FailureClass::Env, "preflight_failed"));
                 }
                 _ => {}

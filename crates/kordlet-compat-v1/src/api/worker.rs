@@ -135,6 +135,8 @@ async fn claim(state: &AppState, worker: &str, interactive: bool) -> Result<Resp
     // With `MemoryBriefs` on, the job carries its scope-checked memory brief (P6-02); otherwise it is unchanged.
     if let Reply::Claim { job: Some(job) } = &mut reply {
         kordlet_controller::memory_svc::attach_brief(&state.controller, job).await;
+        // A model call gets its payload from the content store, in this reply to the new lease holder only.
+        kordlet_controller::model_calls::attach_payload(&state.controller, job).await;
     }
     reply_response(reply)
 }

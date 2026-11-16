@@ -140,6 +140,15 @@ pub fn effective_permission_mode(harness: &str, value: Option<&Value>, stage: &s
     if stage == "evidence_answer" {
         return Ok(strict.into());
     }
+    // A model call's workspace session writes its private directory only, whatever the owner chose for coding work:
+    // never full access, never the provider's bypass.
+    if stage == kordlet_types::model_call::STAGE {
+        return match harness {
+            "codex" => Ok("workspace_write".into()),
+            "claude" => Ok("accept_edits".into()),
+            _ => Err("This harness cannot run a model call's workspace".into()),
+        };
+    }
     let requested = validate_permission_mode(harness, value)?;
     if matches!(stage, "plan" | "review" | "answer" | "brainstorm") {
         return Ok(strict.into());

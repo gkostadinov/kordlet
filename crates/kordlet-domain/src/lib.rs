@@ -31,6 +31,7 @@ pub mod landing;
 pub mod lease;
 pub mod ledger;
 pub mod liveness;
+pub mod model_call;
 pub mod nodes;
 pub mod operator;
 pub mod permit;

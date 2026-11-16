@@ -291,7 +291,8 @@ fn scan(
         if !dependencies_done(work, &job) {
             continue;
         }
-        if !is_set(&job, "evidence_only") {
+        // A context-only answer and a model call open no checkout.
+        if !is_set(&job, "evidence_only") && step.stage() != kordlet_types::model_call::STAGE {
             let decision = work.with(|c| seams.workspace(c.view, c.config, &step));
             if let WorkspaceDecision::Refused(message) = decision {
                 block_dispatch(work, &run, &step, &message, seams);
@@ -522,7 +523,10 @@ fn grant(
         }
     }
     let evidence = is_set(&job, "evidence_only");
-    let workspace = if evidence {
+    // A model call (`crate::model_call`) is no project's work: like a context-only answer it gets no checkout, no
+    // project settings and no recorded context.
+    let bare = evidence || step.stage() == kordlet_types::model_call::STAGE;
+    let workspace = if bare {
         Value::Object(Map::new())
     } else {
         let typed: Step = crate::lease::typed(&job);
@@ -537,7 +541,7 @@ fn grant(
             }
         }
     };
-    let project_settings = if evidence {
+    let project_settings = if bare {
         Map::new()
     } else {
         dict(&work.with(|c| crate::config::effective_project(c.view, c.config, run.project()))?)
@@ -626,7 +630,7 @@ fn grant(
         run_doc.insert("summary".into(), Value::from("Checking the existing GitHub PR"));
         work.put::<Run>(run.id(), &run_doc);
     }
-    if !evidence {
+    if !bare {
         job.insert("dispatch_workspace".into(), workspace.clone());
     }
     let mut recovery = object(&run_doc, "recovery");
@@ -775,7 +779,7 @@ fn grant(
         envelope["granted"] = Value::from(granted);
         claimed.insert("permission_envelope".into(), envelope);
     }
-    if evidence {
+    if bare {
         claimed.insert("project_config".into(), Value::Object(Map::new()));
         claimed.insert("context".into(), Value::Array(Vec::new()));
     } else {

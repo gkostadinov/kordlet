@@ -968,6 +968,17 @@ pub fn advertise(
         Vec::new()
     };
     let private_history = cfg.private_history.get("enabled") == Some(&Value::Bool(true));
+    // The system it runs on: a replay attestation names it too, and the controller checks they agree. A worker the
+    // owner opted in to model calls says so; the controller still sends one only to a worker its allowlist names.
+    let mut capabilities = vec![
+        "git-bundle-v1".to_string(),
+        "trusted-commands-v1".to_string(),
+        hub.to_string(),
+        format!("os:{}", std::env::consts::OS),
+    ];
+    if cfg.model_calls() {
+        capabilities.push(kordlet_types::model_call::CAPABILITY.to_string());
+    }
     json!({
         "id": cfg.id, "machine": cfg.machine, "harnesses": available,
         "local_harness_profiles": {},
@@ -987,8 +998,7 @@ pub fn advertise(
         "publication_scopes": [],
         "projects": projects,
         "capacity": 1,
-        // The system it runs on: a replay attestation names it too, and the controller checks they agree.
-        "capabilities": ["git-bundle-v1", "trusted-commands-v1", hub, format!("os:{}", std::env::consts::OS)],
+        "capabilities": capabilities,
     })
 }
 
@@ -1813,6 +1823,31 @@ pub(crate) mod tests {
         assert!(
             body["capabilities"].as_array().unwrap().iter().any(|c| c == &json!(os)),
             "{body}"
+        );
+        assert!(!body.to_string().contains(kordlet_types::model_call::CAPABILITY));
+    }
+
+    // The owner's local opt-in to model calls is an explicit boolean; it alone may enroll a worker with no project,
+    // and the registration says so.
+    #[test]
+    fn a_worker_opted_in_to_model_calls_says_so_and_needs_no_project() {
+        let base = "id = \"w\"\nmachine = \"m\"\ncontroller = \"http://127.0.0.1:8080\"\ntoken_file = \"/t\"\n\
+                    state_dir = \"/s\"\n";
+        let cfg = WorkerConfig::from_toml(&format!("{base}model_calls = true\n")).unwrap();
+        assert!(cfg.model_calls());
+        let body = advertise(&cfg, &[], &[], "v", false);
+        assert!(
+            body["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == kordlet_types::model_call::CAPABILITY),
+            "{body}"
+        );
+        assert!(WorkerConfig::from_toml(&format!("{base}model_calls = \"yes\"\n")).is_err());
+        assert!(
+            WorkerConfig::from_toml(base).is_err(),
+            "nothing to do without an opt-in or a project"
         );
     }
 

@@ -70,6 +70,10 @@ pub enum Cmd {
     /// [`file_source_card`]; it reaches the controller over the eval channel (`kordlet_controller::admin_sock`,
     /// `file-source-card`). Only the actor [`EVAL_ACTOR`] submits it.
     FileSourceCard { body: Map<String, Value> },
+    /// The eval role or one of the controller's own clients queues a model call on a worker's harness login, decided
+    /// by [`crate::model_call::queue`]. Only the actors [`EVAL_ACTOR`] and [`crate::model_call::CONTROLLER_ACTOR`]
+    /// submit it, each naming itself as the `requester` (`crate::engine`).
+    QueueModelCall { body: Map<String, Value> },
 }
 
 /// The actor of the owner's own commands.
@@ -209,6 +213,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         } => record_replay_gate(ctx, &step_id, attempt, replicate, mark),
         Cmd::SetReplayOwnerUid { worker_id, uid } => set_replay_owner_uid(ctx, &worker_id, uid),
         Cmd::FileSourceCard { body } => file_source_card(ctx, &body),
+        Cmd::QueueModelCall { body } => crate::model_call::queue(ctx, &body),
     }
 }
 

@@ -238,7 +238,8 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 
 /// Starts the consolidator (P6-03) beside the briefs on its own connection to `memory.db`; answers where finished
 /// cards go, or `None` when it does not run. Its model is the cheapest `model_providers` entry allowed the
-/// `consolidator` role; without one it runs its deterministic steps only and says why.
+/// `consolidator` role; without one, model calls on a worker's harness login when `[policy.model_calls]` is set
+/// (`crate::model_calls::ModelCallModel`); without either it runs its deterministic steps only and says why.
 fn consolidation(
     deps: &crate::ServiceDeps,
     path: &std::path::Path,
@@ -253,13 +254,7 @@ fn consolidation(
             return None;
         }
     };
-    // A provider the owner configured for the `consolidator` role (`model_providers`); without one, as before, the
-    // deterministic steps only. Its turns block on this runtime from the consolidator's blocking task.
-    let model = crate::consolidator::configured_model(
-        &deps.config.domain,
-        &deps.grant,
-        Some(tokio::runtime::Handle::current()),
-    );
+    let model = consolidation_model(&deps.handle, &deps.grant, tokio::runtime::Handle::current());
     if let Err(why) = &model {
         tracing::info!(target: "kordlet::memory", reason = %why, "memory consolidation runs its deterministic steps only");
     }
@@ -273,6 +268,23 @@ fn consolidation(
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(crate::consolidator::run(consolidator, rx));
     Some(tx)
+}
+
+/// The consolidator's model: a provider the owner configured for the `consolidator` role (`model_providers`), its
+/// turns blocking on `runtime` from the consolidator's blocking task; without one, model calls on an allowlisted
+/// worker's harness login when the owner set them up (`[policy.model_calls]`, `crate::model_calls`); without either,
+/// why there is none (the deterministic steps only).
+pub fn consolidation_model(
+    handle: &crate::Handle,
+    grant: &kordlet_net::LiveGrant,
+    runtime: tokio::runtime::Handle,
+) -> Result<Arc<dyn kordlet_memory::consolidate::Model>, String> {
+    let config = handle.config();
+    crate::consolidator::configured_model(&config.domain, grant, Some(runtime.clone())).or_else(|why| {
+        crate::model_calls::ModelCallModel::new(handle.clone(), runtime, "consolidate")
+            .map(|m| Arc::new(m) as Arc<dyn kordlet_memory::consolidate::Model>)
+            .ok_or(why)
+    })
 }
 
 /// The most events one episode batch holds, and how long the writer waits for more before it writes one.

@@ -256,6 +256,19 @@ pub fn try_on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<N
     if run_row.get("kind") == &json!("brainstorm") && stage == "brainstorm" {
         return Ok(crate::brainstorm::failure(ctx, run, step));
     }
+    if run_row.get("kind") == &json!(crate::model_call::RUN_KIND) && stage == kordlet_types::model_call::STAGE {
+        // A model call is not retried or recovered: its requester reads the failure, and a usage limit backs every
+        // model call off.
+        let mut events = crate::model_call::after_failure(ctx, &job.value());
+        events.extend(crate::pipeline::finish_run(
+            ctx,
+            run,
+            crate::entities::run::RunStatus::Failed,
+            &summary,
+            None,
+        ));
+        return Ok(events);
+    }
     if run_row.get("kind") == &json!(crate::command::system::REPLAY_RUN_KIND)
         && stage == crate::entities::step::REPLAY_STAGE
     {

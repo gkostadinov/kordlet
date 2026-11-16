@@ -54,7 +54,9 @@ pub fn exec(spec: &ExecArgv<'_>) -> Result<Vec<String>, ArgvError> {
         ));
     }
     let evidence = stage == "evidence_answer";
-    let brainstorm = stage == "brainstorm";
+    // A model call's workspace session (`kordlet_types::model_call`) keeps its tools but nothing of the owner's
+    // configuration: a brainstorm's isolation, in a workspace-write sandbox of its private directory.
+    let brainstorm = stage == "brainstorm" || stage == kordlet_types::model_call::STAGE;
     if brainstorm && !spec.args.is_empty() {
         return Err(ArgvError(
             "Brainstorm isolation does not accept additional harness arguments".into(),
@@ -199,6 +201,47 @@ mod tests {
         );
         assert!(a.contains(&"mcp_servers={}".to_string()) && a.contains(&"web_search=\"disabled\"".to_string()));
         assert_eq!(a.last().map(String::as_str), Some("-"));
+    }
+
+    // A model call's workspace session writes its own directory with its tools on, and nothing of the owner's
+    // configuration: no user config, no MCP servers, no web search, the brainstorm features off.
+    #[test]
+    fn a_model_call_workspace_is_isolated_and_writes_only_its_directory() {
+        let a = argv(kordlet_types::model_call::STAGE, |_| {});
+        assert!(a.windows(2).any(|w| w == ["--sandbox", "workspace-write"]), "{a:?}");
+        for flag in [
+            "--ignore-user-config",
+            "--strict-config",
+            "mcp_servers={}",
+            "web_search=\"disabled\"",
+        ] {
+            assert!(a.contains(&flag.to_string()), "{flag}");
+        }
+        let spec = codex();
+        for feature in &spec.cli.as_ref().unwrap().brainstorm_features {
+            assert!(
+                a.windows(2).any(|w| w[0] == "--disable" && &w[1] == feature),
+                "{feature}"
+            );
+        }
+        assert!(
+            !a.windows(2).any(|w| w == ["--disable", "shell_tool"]),
+            "it reads its files with its tools"
+        );
+        let cli = spec.cli.as_ref().unwrap();
+        let extra = ["--foo".to_string()];
+        let refused = exec(&ExecArgv {
+            cli,
+            stage: kordlet_types::model_call::STAGE,
+            sandbox: SandboxMode::WorkspaceWrite,
+            layer: SandboxLayer::ProviderTool,
+            cwd: Path::new("/work"),
+            model: None,
+            effort: None,
+            resume: None,
+            args: &extra,
+        });
+        assert!(refused.is_err());
     }
 
     #[test]

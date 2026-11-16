@@ -418,6 +418,7 @@ const POLICY: &[(&str, Kind)] = &[
     ("hub_intake", Kind::Table),
     ("jev", Kind::Table),
     ("min_free_disk_gb", Kind::Number),
+    ("model_calls", Kind::Table),
     ("model_providers", Kind::Table),
     ("private_history", Kind::Table),
     ("project_management", Kind::Table),
@@ -1153,6 +1154,11 @@ impl Kordlet {
                 kordlet_exec::apiloop::transport::ApiProviders::from_section(Some(&json))
                     .map_err(|why| bad("policy.model_providers", why))?;
             }
+            if key == "model_calls" {
+                // Checked here too: an allowlist or a cap the deciders cannot read would leave model calls off.
+                kordlet_domain::model_call::Settings::from_section(Some(&json))
+                    .map_err(|why| bad("policy.model_calls", why))?;
+            }
             v1.insert(key.clone(), json);
         }
         let mut passthrough = Vec::new();
@@ -1866,6 +1872,26 @@ mod tests {
         assert!(!error.to_string().contains("api.example.com"), "{error}");
     }
 
+    // `[policy.model_calls]` (model calls on a worker's harness login) is kept for the deciders, and a section they
+    // could not read (no allowlist, a cap out of range) stops the load with its place.
+    #[test]
+    fn model_calls_are_kept_and_checked_at_load() {
+        let c = parse(&format!(
+            "{}[policy.model_calls]\nworkers = [\"w1\"]\ncontroller_machine = \"ctl\"\nmax_per_hour = 5\n",
+            minimal()
+        ))
+        .expect("parses");
+        let settings = kordlet_domain::model_call::Settings::of(&c.domain_config()).expect("kept");
+        assert_eq!((settings.workers, settings.max_per_hour), (vec!["w1".to_string()], 5));
+        for bad in [
+            "[policy.model_calls]\ncontroller_machine = \"ctl\"\n",
+            "[policy.model_calls]\nworkers = [\"w1\"]\ncontroller_machine = \"ctl\"\nmax_concurrent = 99\n",
+        ] {
+            let error = rejected(&format!("{}{bad}", minimal()));
+            assert_eq!(key_of(&error), "policy.model_calls", "{bad}");
+        }
+    }
+
     #[test]
     fn policy_values_are_checked_for_their_kind_and_kept_verbatim() {
         let c = parse(&format!(
@@ -2101,8 +2127,9 @@ mod tests {
     }
 
     /// The `[policy]` keys v1's `controller.json` never had, so its translator (`kordlet_compat_v1::config_v1`)
-    /// carries none of them: `model_providers` (the API-loop providers, `kordlet_exec::apiloop::transport`).
-    const V2_POLICY: &[&str] = &["model_providers"];
+    /// carries none of them: `model_providers` (the API-loop providers, `kordlet_exec::apiloop::transport`) and
+    /// `model_calls` (model calls on a worker's harness login, `kordlet_domain::model_call`).
+    const V2_POLICY: &[&str] = &["model_calls", "model_providers"];
 
     #[test]
     fn the_key_lists_agree_with_the_translator() {

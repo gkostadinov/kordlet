@@ -10,6 +10,7 @@ pub mod evidence_answer;
 pub mod external;
 pub mod landing;
 pub mod merge;
+pub mod model_call;
 pub mod modes;
 
 use crate::run_loop::{Job, JobCtx, JobResult};
@@ -28,6 +29,7 @@ pub fn run(job: &Job, ctx: &mut JobCtx) -> JobResult {
         "capture" => capture::run(job, ctx),
         "archive" => archive::run(job, ctx),
         "replay" => crate::replay_session::run_job(job, ctx),
+        "model_call" => model_call::run(job, ctx),
         _ => modes::run(job, ctx),
     }
 }

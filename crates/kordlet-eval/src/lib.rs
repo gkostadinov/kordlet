@@ -15,6 +15,7 @@ pub mod isolation;
 pub mod kit_channel;
 pub mod ledger;
 pub mod mine;
+pub mod model_calls;
 pub mod modes;
 pub mod monitor;
 pub mod mutate;
@@ -48,6 +49,7 @@ pub fn projections() -> Vec<Box<dyn kordlet_journal::Projection>> {
     all.extend(mutate::projection());
     all.extend(mine::projection());
     all.extend(improver::projection());
+    all.extend(model_calls::projection());
     all.extend(budget::projection());
     all.extend(cache::projection());
     all.extend(modes::projection());
@@ -78,6 +80,7 @@ pub fn async_projections() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     all.extend(mutate::async_projection());
     all.extend(mine::async_projection());
     all.extend(improver::async_projection());
+    all.extend(model_calls::async_projection());
     all.extend(budget::async_projection());
     all.extend(cache::async_projection());
     all.extend(modes::async_projection());

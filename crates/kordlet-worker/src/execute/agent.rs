@@ -404,6 +404,8 @@ pub struct WorkerHost {
     pub imported: bool,
     /// Local opt-in for context-only answers.
     pub evidence_answers: bool,
+    /// Local opt-in for model calls (`super::model_call`).
+    pub model_calls: bool,
     /// The worker's own `runtime_preflight` settings (a bool or an object); `Null` when not configured.
     pub runtime_preflight: Value,
     pub node: NodeSandbox,
@@ -473,6 +475,7 @@ impl WorkerHost {
             harnesses: parts.harnesses,
             imported: true,
             evidence_answers: false,
+            model_calls: false,
             runtime_preflight: Value::Null,
             node: NodeSandbox::default(),
             grant: parts.grant,
@@ -548,6 +551,10 @@ impl WorkerHost {
                 steering: None,
             };
             return super::archive::run(job, &mut own);
+        }
+        if job.stage == kordlet_types::model_call::STAGE {
+            // A model call (`super::model_call`): no project, no checkout; its own lease and payload checks.
+            return super::model_call::execute(self, job, ctx);
         }
         if let Err(e) = self.validate(spec) {
             return e.to_result(None, &self.secret_refs());

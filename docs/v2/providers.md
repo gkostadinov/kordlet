@@ -167,6 +167,70 @@ roles_allowed = ["improver"]
 account = "example-account"
 ```
 
+## Model calls on a worker's login
+
+Without a provider key, the consolidator and the improver can run on a worker's existing harness login (a Codex
+subscription). The controller never runs a harness itself, since that would run an agent as the controller's own OS
+user. It queues a `model_call` step instead, and only a worker the owner allowlisted takes it.
+
+- `answer` mode sends a prompt and an optional JSON schema. The worker runs Codex non-interactively in a fresh, empty,
+  private directory with no repository and no tools (the isolation of a context-only answer). It checks the answer
+  against the schema and returns the JSON.
+- `workspace` mode also sends a bundle of text files (at most 1000 files and 4 MiB). The worker writes them read-only
+  under `input/`, gives the session one writable `out/` directory and returns `out/result.json` only (at most 64 KiB).
+  A session that changed anything outside `out/` is refused.
+
+The payload stays in the controller's content store, and the step names only its digest. The worker that claims the
+step receives the payload with its claim and nothing else.
+
+A call is offered only to a worker that meets all of these conditions:
+
+- `[policy.model_calls] workers` names it.
+- It opted in locally (`model_calls = true` in its own configuration).
+- It offers the harness and is online.
+- It does not run as the controller's own OS user on the controller's host. A worker whose `machine` is
+  `controller_machine` must attest a dedicated user of its own.
+
+| Key | Meaning |
+|---|---|
+| `workers` | The worker ids a model call may run on. Required |
+| `controller_machine` | The controller's host, as workers name their `machine`. Required |
+| `harness` | `codex` (the only harness for now). Default `codex` |
+| `max_per_hour`, `max_per_day` | Calls queued per rolling hour and day, whatever became of them. Default 20 and 100 |
+| `max_concurrent` | Calls running at once. Default 1 |
+| `backoff_s`, `backoff_max_s` | After a usage or rate limit, no call is queued or started for `backoff_s`. Each further limit in a row doubles the pause, up to `backoff_max_s`. A success resets the count. Default 1800 and 21600 |
+| `queue_wait_s` | How long a call may wait for a worker before the worker refuses it unrun. Default 1800 |
+
+The subscription is shared with the owner's own use, so the caps are conservative. Spend counts as subscription use,
+never dollars. Each call's token usage is in its step result. The admin socket's `model-calls` op shows the caps,
+what was used and any backoff.
+
+The consolidator uses model calls when they are configured and no `model_providers` entry is allowed the role. The
+improver uses them with `improver = "codex-login"` in the eval configuration, which also needs `controller_run_dir`.
+Each improver attempt is one `workspace` call. The files are the trace tree the improver may read: the dev split, the
+archive and the weaknesses, never a gate or sealed case. The worker returns the proposal in the JSON shape
+`kit_propose` takes, and it then goes through the same checks. As before, the improver runs only in `shadow` or `auto`
+on a custody-isolated host, so `observe` and `off` issue no call.
+
+```toml
+# kordlet.toml
+[policy.model_calls]
+workers = ["worker-ubuntu"]
+controller_machine = "ctl-host"
+max_per_hour = 20
+max_per_day = 100
+max_concurrent = 1
+
+# the worker's configuration
+model_calls = true
+
+# the eval configuration
+improver = "codex-login"
+controller_run_dir = "/path/to/controller/run"
+[model_calls]
+wait_s = 3600
+```
+
 ## Accounts and quota
 
 Each account has quota windows (five-hour, seven-day, requests or tokens per minute, credits). Headroom is read

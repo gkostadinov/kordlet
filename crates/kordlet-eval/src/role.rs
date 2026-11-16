@@ -39,7 +39,10 @@
 //! ([`Observer::with_improver_model`]; the configuration's `improver` names one of its `model_providers`, which
 //! [`improver_model`] carries over HTTP) its accepted proposals go to `eval.db`'s proposal store for the gate, and
 //! without one the step is skipped and counted (`skipped_model_steps`, and the loop fact `loop:improver:<scope>`).
-//! In `observe` and `off` the improver never runs. An improver session spends surplus only (`crate::budget`): the
+//! In `observe` and `off` the improver never runs. With `improver = "codex-login"` (and `controller_run_dir`) the
+//! improver runs instead on an allowlisted worker's harness login ([`Observer::with_workspace_improver`],
+//! `crate::model_calls`): each attempt is one workspace model call the controller queues within the owner's caps and
+//! backoff for model calls, so it needs no account of the eval budget. An API improver session spends surplus only (`crate::budget`): the
 //! account of its provider with the most surplus that no production step waits for, metered dollars only as far as
 //! the owner's `metered_eval_usd` (zero by default) leaves in its window after every earlier session and replay
 //! ([`METERED_LEDGER_FACT`]), and it yields the account between turns the moment a production step waits for it. A
@@ -130,6 +133,12 @@ pub struct EvalConfig {
     /// The improver's provider (`improver`, one of the configuration's `model_providers` allowed the `improver`
     /// role; `kordlet_exec::apiloop::transport`). Without it the improver is skipped for want of a model.
     pub improver: Option<kordlet_exec::apiloop::transport::ApiProvider>,
+    /// `improver = "codex-login"`: the improver runs as workspace model calls on an allowlisted worker's harness login
+    /// (`crate::model_calls`, through the controller's eval endpoint), with no provider key. Needs
+    /// `controller_run_dir`.
+    pub improver_login: bool,
+    /// How long the improver waits for one model call (`[model_calls] wait_s`).
+    pub model_call_wait: Duration,
     /// What candidate replays run with (`[replay]`). Without it no replay is queued and no proposal is gated.
     pub replay: Option<ReplaySettings>,
     /// The project a weakness no kit can address is filed on as a Backlog card (`source_card_project`, the Kordlet
@@ -294,11 +303,21 @@ struct RawConfig {
     #[serde(default)]
     improver: Option<String>,
     #[serde(default)]
+    model_calls: Option<RawModelCalls>,
+    #[serde(default)]
     replay: Option<ReplaySettings>,
     #[serde(default)]
     source_card_project: Option<String>,
     #[serde(default)]
     waive_g4: Option<bool>,
+}
+
+/// `[model_calls]` of the role's configuration.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawModelCalls {
+    #[serde(default)]
+    wait_s: Option<u64>,
 }
 
 /// Parses the role's configuration file.
@@ -339,7 +358,20 @@ pub fn parse_config(text: &str) -> Result<EvalConfig, String> {
             ));
         }
     }
-    let improver = improver_of(raw.model_providers.as_ref(), raw.improver.as_deref())?;
+    // `codex-login` is no provider: the improver runs on a worker's harness login through the controller.
+    let improver_login = raw.improver.as_deref() == Some(crate::model_calls::CODEX_LOGIN);
+    if improver_login && raw.controller_run_dir.is_none() {
+        return Err("improver = \"codex-login\" needs controller_run_dir".into());
+    }
+    let improver = improver_of(
+        raw.model_providers.as_ref(),
+        raw.improver.as_deref().filter(|_| !improver_login),
+    )?;
+    let model_call_wait = match raw.model_calls.as_ref().and_then(|m| m.wait_s) {
+        None => crate::model_calls::DEFAULT_WAIT,
+        Some(s) if (60..=86_400).contains(&s) => Duration::from_secs(s),
+        Some(_) => return Err("model_calls.wait_s must be from 60 to 86400".into()),
+    };
     if let Some(r) = &raw.replay {
         r.check()?;
     }
@@ -360,6 +392,8 @@ pub fn parse_config(text: &str) -> Result<EvalConfig, String> {
         waive_g4: raw.waive_g4.unwrap_or(false),
         controller_run_dir: raw.controller_run_dir,
         improver,
+        improver_login,
+        model_call_wait,
         replay: raw.replay,
         source_card_project: raw.source_card_project,
     })
@@ -789,6 +823,8 @@ pub struct Observer {
     observed_all_us: Option<i64>,
     /// The improver's model; without one an improver step in `shadow` or `auto` is skipped and counted.
     improver: Option<Arc<dyn crate::improver::ImproverModel>>,
+    /// The improver over a worker's harness login (`improver = "codex-login"`), when it has no API model.
+    workspace_improver: Option<Arc<dyn crate::improver::WorkspaceModel>>,
     /// Dollars the eval plane may spend on metered keys per window (improver sessions and replays together, kept in
     /// [`METERED_LEDGER_FACT`]); zero unless the owner raised it.
     metered_eval_usd: f64,
@@ -1177,6 +1213,7 @@ impl Observer {
             waiting: BTreeMap::new(),
             observed_all_us: None,
             improver: None,
+            workspace_improver: None,
             metered_eval_usd: 0.0,
             waive_g4: false,
             eval_spent: Default::default(),
@@ -1352,6 +1389,14 @@ impl Observer {
         self
     }
 
+    /// The observer with the improver on a worker's harness login (`crate::model_calls`): workspace model calls the
+    /// controller queues on an allowlisted worker, within the owner's caps. It runs where the API model would (scopes
+    /// in `shadow` or `auto` on a custody-isolated host) and only when no API model is set.
+    pub fn with_workspace_improver(mut self, model: Arc<dyn crate::improver::WorkspaceModel>) -> Observer {
+        self.workspace_improver = Some(model);
+        self
+    }
+
     /// The learning mode the improver may act in for a scope: `shadow` or `auto` as the journal set it, when the
     /// host's custody isolation allows it (and, for `auto`, the power test passes); otherwise `observe` or `off`.
     pub fn learning_mode(&self, scope: &str) -> Mode {
@@ -1408,6 +1453,22 @@ impl Observer {
         };
         let seed = seed_for(scope, now_us);
         let run = match self.improver.as_deref() {
+            // On a worker's harness login: the subscription's spend is governed by the controller's caps and
+            // backoff for model calls (`kordlet_domain::model_call`), not by an account of the eval budget.
+            None if self.workspace_improver.is_some() => {
+                fact.insert("account".into(), crate::model_calls::CODEX_LOGIN.into());
+                crate::improver::improve_with(
+                    &self.store,
+                    scope,
+                    mode,
+                    self.custody,
+                    self.workspace_improver
+                        .as_deref()
+                        .map(crate::improver::Improver::Workspace),
+                    seed,
+                    now_us,
+                )
+            }
             None => improve(&self.store, scope, mode, self.custody, None, seed, now_us),
             // A local model spends no metered allowance and no subscription window: no account, no budget to keep.
             Some(model) if model.account() == crate::improver::ModelAccount::Local => {
@@ -3452,6 +3513,15 @@ pub fn run_with(grant: LiveGrant, config: &Path, lane: LaneFactory<'_>, material
             observer = observer.with_source_cards(run_dir, project);
         }
     }
+    if parsed.improver_login
+        && let Some(run_dir) = parsed.controller_run_dir.as_deref()
+    {
+        let channel = Arc::new(crate::model_calls::ControllerModelCalls::new(run_dir));
+        observer = observer.with_workspace_improver(Arc::new(
+            crate::model_calls::WorkspaceImprover::new(channel)
+                .with_wait(parsed.model_call_wait, Duration::from_secs(5)),
+        ));
+    }
     match improver_model(&parsed, &grant) {
         Ok(Some(model)) => observer = observer.with_improver_model(model),
         Ok(None) => {}
@@ -5164,6 +5234,70 @@ mod tests {
         assert_eq!(o.learning_mode("project:demo"), Mode::Observe);
         assert_eq!(model.turns(), 0);
         assert_eq!(o.store().proposal_count().unwrap(), 0);
+    }
+
+    // On a worker's harness login (`improver = "codex-login"`): observe issues no model call at all; shadow on an
+    // isolated host issues one workspace call, needs no eval account, and records the proposal it returns.
+    #[test]
+    fn the_codex_login_improver_issues_nothing_in_observe_and_proposes_in_shadow() {
+        use crate::improver::tests::{GUARD, ScriptedWorkspace};
+        let mode = |seq: i64, scope: &str, m: &str| JournalRow {
+            seq,
+            ts_us: seq,
+            kind: "eval.mode_set".into(),
+            stream: format!("eval:mode:{scope}"),
+            cause: None,
+            payload: serde_json::json!({"scope": scope, "mode": m, "previous": "observe", "custody": "isolated",
+                "by": "owner", "at_us": seq}),
+        };
+        let failed = |seq: i64, run: &str| {
+            vec![
+                fields(
+                    seq,
+                    "run",
+                    run,
+                    serde_json::json!({"project": "demo", "idea": "x", "status": "failed",
+                        "updated_at": 1_700_000_000}),
+                    None,
+                ),
+                fields(
+                    seq + 1,
+                    "step",
+                    &format!("{run}-s"),
+                    serde_json::json!({"run_id": run, "stage": "implement", "status": "failed",
+                        "result": {"ok": false, "error": "tests_failed"}}),
+                    None,
+                ),
+            ]
+        };
+        let now = 1_800_000_000_000_000;
+        let root = crate::improver::builtin_root();
+        let model = Arc::new(ScriptedWorkspace::new(vec![serde_json::json!({"action": "propose",
+            "parent": root, "operator": "guardrail.add", "patch": [{"path": "guardrails.md", "content": GUARD}],
+            "hypothesis": "Checking the test command first avoids tests_failed.",
+            "weakness": "failure:implement.tests_failed"})]));
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::Isolated, IsolationLevel::OsUser).unwrap();
+        let mut o = Observer::new(store, Custody::Isolated).with_workspace_improver(model.clone());
+        o.pass(&mut Rows(failed(1, "r1")), now).unwrap();
+        assert_eq!(o.learning_mode("project:demo"), Mode::Observe);
+        assert!(model.seen.lock().unwrap().is_empty(), "observe issues no model call");
+        let mut rows = failed(3, "r2");
+        rows.push(mode(5, "project:demo", "shadow"));
+        o.pass(&mut Rows(rows), now + 1).unwrap();
+        assert_eq!(model.seen.lock().unwrap().len(), 1);
+        assert_eq!(o.store().proposal_count().unwrap(), 1);
+        let fact: Value = serde_json::from_str(&o.store().meta("loop:improver:project:demo").unwrap()).unwrap();
+        assert_eq!(fact["account"], crate::model_calls::CODEX_LOGIN);
+        assert_eq!(fact["proposals"], 1, "{fact}");
+        // The configuration names the route, which needs the controller's run directory.
+        assert!(parse_config("eval_dir = \"/x\"\nimprover = \"codex-login\"\n").is_err());
+        let cfg = parse_config(
+            "eval_dir = \"/x\"\ncontroller_run_dir = \"/run\"\nimprover = \"codex-login\"\n[model_calls]\nwait_s = 600\n",
+        )
+        .unwrap();
+        assert!(cfg.improver_login && cfg.improver.is_none());
+        assert_eq!(cfg.model_call_wait, Duration::from_secs(600));
     }
 
     #[test]

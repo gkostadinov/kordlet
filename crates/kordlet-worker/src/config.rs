@@ -50,6 +50,11 @@ pub struct WorkerConfig {
     pub ca_file: Option<PathBuf>,
     #[serde(default = "false_value")]
     pub evidence_answers: Value,
+    /// The owner's local opt-in to model calls (`kordlet_types::model_call`): Kordlet's own model work run on this
+    /// worker's harness login, in a fresh private directory with no repository. The controller sends one only to a
+    /// worker its own allowlist names too. v1 ignores the key.
+    #[serde(default = "false_value")]
+    pub model_calls: Value,
     #[serde(default = "default_true")]
     pub interactive_lane: Value,
     #[serde(default)]
@@ -236,6 +241,9 @@ impl WorkerConfig {
         if !self.evidence_answers.is_boolean() {
             return err("evidence_answers must be an explicit boolean");
         }
+        if !self.model_calls.is_boolean() {
+            return err("model_calls must be an explicit boolean");
+        }
         if let Some(mode) = &self.sandbox_default
             && mode != "bypass"
             && mode != "sandboxed"
@@ -298,7 +306,7 @@ impl WorkerConfig {
         }
         let managed = self.managed_projects == Value::Bool(true)
             || self.managed_projects.get("enabled") == Some(&Value::Bool(true));
-        if self.projects.is_empty() && !self.evidence_answers() && !managed {
+        if self.projects.is_empty() && !self.evidence_answers() && !self.model_calls() && !managed {
             return err("Worker requires an enrolled project or explicit managed-project/evidence-answer opt-in");
         }
         for (name, project) in &self.projects {
@@ -369,6 +377,11 @@ impl WorkerConfig {
 
     pub fn evidence_answers(&self) -> bool {
         self.evidence_answers == Value::Bool(true)
+    }
+
+    /// The owner opted this worker in to model calls.
+    pub fn model_calls(&self) -> bool {
+        self.model_calls == Value::Bool(true)
     }
 
     /// The interactive lane serves only context-only answers, so it needs evidence answers.

@@ -489,6 +489,29 @@ fn refuse_replay_fields(queues_replay: bool, events: &[NewEvent]) -> Result<(), 
     Ok(())
 }
 
+/// The step fields only the model-call queue (`command::system::Cmd::QueueModelCall`) writes: what a model call runs
+/// on and who asked. Any other decision that sets one is refused here, so no other path (a requeue, an operator's
+/// edit, a plan) makes a step that the model-call workers take.
+pub const MODEL_CALL_ONLY_FIELDS: [&str; 1] = [kordlet_types::model_call::STEP_FIELD];
+
+pub(crate) fn refuse_model_call_fields(queues_call: bool, events: &[NewEvent]) -> Result<(), Rejection> {
+    if queues_call {
+        return Ok(());
+    }
+    let sets = events.iter().any(|e| match &e.event {
+        Event::Fields(fields) => {
+            fields.kind == entities::step::KIND && MODEL_CALL_ONLY_FIELDS.iter().any(|f| fields.set.contains_key(*f))
+        }
+        _ => false,
+    });
+    if sets {
+        return Err(Rejection::BadRequest(
+            "only the model-call queue sets a step's model call".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// The step fields only the controller's custody records write: what a replay attempt spent
 /// (`command::system::Cmd::RecordReplaySpend`) and its replicates' marks (`Cmd::RecordReplayGate`). Any other decision
 /// that sets one is refused here, so no other path lowers what an attempt counts as spent or releases an oracle again.
@@ -540,6 +563,17 @@ fn refuse_wrong_actor(command: &Command, actor: &str) -> Result<(), Rejection> {
             ))
         };
     }
+    // A model call is queued by the eval role or the controller's own clients, each under its own name.
+    if let Command::System(Cmd::QueueModelCall { body }) = command {
+        let requester = body.get("requester").and_then(serde_json::Value::as_str);
+        return if [EVAL_ACTOR, crate::model_call::CONTROLLER_ACTOR].contains(&actor) && requester == Some(actor) {
+            Ok(())
+        } else {
+            Err(Rejection::Forbidden(
+                "Only the eval role and the controller's own clients queue a model call, each as itself".to_string(),
+            ))
+        };
+    }
     let (only, what) = match command {
         Command::System(Cmd::QueueReplay { .. }) => (EVAL_ACTOR, "Only the eval role queues a replay"),
         Command::System(Cmd::FileSourceCard { .. }) => {
@@ -573,9 +607,14 @@ fn decide_with(ctx: &mut Ctx<'_>, sub: Submission, spans: &mut SpansFn<'_>) -> R
     refuse_wrong_actor(&sub.command, &actor)?;
     let queues_replay = matches!(&sub.command, Command::System(command::system::Cmd::QueueReplay { .. }));
     let custody_field = custody_field_of(&sub.command);
+    let queues_call = matches!(
+        &sub.command,
+        Command::System(command::system::Cmd::QueueModelCall { .. })
+    );
     let mut decision = dispatch(ctx, sub.command)?;
     refuse_plaintext_tokens(&decision.events)?;
     refuse_replay_fields(queues_replay, &decision.events)?;
+    refuse_model_call_fields(queues_call, &decision.events)?;
     refuse_custody_fields(custody_field, &decision.events)?;
     fill_actor(&mut decision.events, &actor);
     let mut after = Overlay::new(ctx.view);

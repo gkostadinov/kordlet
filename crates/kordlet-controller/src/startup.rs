@@ -359,6 +359,11 @@ impl Handle {
         self.core.live.clone()
     }
 
+    /// The controller's clock now: the time its deciders see.
+    pub fn now(&self) -> kordlet_types::TsUs {
+        self.core.engine.clock.now()
+    }
+
     /// The journal.
     pub fn journal(&self) -> &Journal {
         &self.core.journal

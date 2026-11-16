@@ -563,6 +563,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     });
     host.imported = imported;
     host.evidence_answers = cfg.evidence_answers();
+    host.model_calls = cfg.model_calls();
     host.secrets = secrets.clone();
     host.runtime_preflight = cfg.runtime_preflight.clone();
     let upload_client = client.clone();

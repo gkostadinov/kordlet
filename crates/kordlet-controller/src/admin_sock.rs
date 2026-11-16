@@ -30,6 +30,15 @@
 //! | `{"op": "queue-replay", "replay": {project, case, oracle, kit_hash, replicates, model, terms, idempotency_key?}}` | `{"ok": true, "run_id", "job_id", "new"}` |
 //! | `{"op": "replay-result", "job_id"}` | `{"ok": true, "status", "attempt", "result", "records", "replicates", "settled"}` |
 //! | `{"op": "file-source-card", "card": {project, weakness_key, title, body, evidence?}}` | `{"ok": true, "card_id", "filed"}` |
+//! | `{"op": "queue-model-call", "call": {mode, prompt, schema?, files?, purpose, timeout_s?, idempotency_key?}}` | `{"ok": true, "run_id", "job_id", "new", "used"}` |
+//! | `{"op": "model-call-result", "job_id"}` | `{"ok": true, "status", "finished", "succeeded", "output"?, "usage"?, "failure"?}` |
+//!
+//! `queue-model-call` queues a model call on an allowlisted worker's harness login as the eval role
+//! (`crate::model_calls::queue`, `kordlet_domain::model_call`): the payload is checked against its bounds and kept in
+//! the content store, the step names its digest only, and the owner's caps and the usage-limit backoff decide whether
+//! it is queued at all. A call queued under the eval role's idempotency key answers that call again. `model-call-result`
+//! answers the eval role's own calls only. The admin endpoint answers `{"op": "model-calls"}` with the caps, what was
+//! used and the backoff (`kordlet_domain::model_call::status`).
 //!
 //! `file-source-card` files a backlog card for a weakness no kit can address (`kordlet_eval::mine`), as
 //! `system::Cmd::FileSourceCard` by `eval`: autopilot off, no merge or deploy, the body clipped, once per weakness key
@@ -194,6 +203,22 @@ pub fn handle_eval_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &V
         "queue-replay" => queue_replay(handle, rt, req),
         "replay-result" => replay_result(handle, req),
         "file-source-card" => file_source_card(handle, rt, req),
+        "queue-model-call" => {
+            if req
+                .as_object()
+                .is_some_and(|o| o.keys().any(|k| k != "op" && k != "call"))
+            {
+                return error("queue-model-call takes a call only");
+            }
+            match req.get("call") {
+                Some(call) => crate::model_calls::queue(handle, rt, EVAL_ACTOR, call),
+                None => error("queue-model-call needs a call"),
+            }
+        }
+        "model-call-result" => match req.get("job_id").and_then(Value::as_str) {
+            Some(job) => crate::model_calls::result(handle, EVAL_ACTOR, job),
+            None => error("model-call-result needs a job_id"),
+        },
         "" => error("the request has no op"),
         other => error(format!("the eval channel does not serve {other:?}")),
     }
@@ -565,6 +590,8 @@ pub fn handle_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value)
     let op = req.get("op").and_then(Value::as_str).unwrap_or_default();
     match op {
         "status" => status(handle),
+        "model-calls" => json!({"ok": true, "model_calls": kordlet_domain::model_call::status(
+            &*handle.live(), &handle.config().domain, handle.now())}),
         "pause" | "resume" => {
             let mut body = Map::new();
             body.insert("paused".into(), Value::Bool(op == "pause"));

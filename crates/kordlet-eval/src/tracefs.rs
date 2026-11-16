@@ -1,6 +1,9 @@
 //! The improver's read-only trace tree (`ARCHITECTURE.md` 7.4, 7.6, P7-02). A frozen safety surface (F6).
 //!
-//! A virtual tree served through API-loop tools, never written as real files a worker can reach:
+//! A virtual tree served through API-loop tools. The one exception is the improver on a worker's harness login
+//! (`crate::improver::bundle`, owner decision 2026-11-16): the same tree is then sent as the read-only files of a
+//! workspace model call to a worker in the controller's model-call allowlist, which deletes them after the call. Gate
+//! and sealed cases are never in it, either way:
 //!
 //! ```text
 //! /corpus/dev/<case>/{task.md, kit/, transcript.jsonl, diff.patch, checks.json, review.json, owner_actions.json,

@@ -1405,6 +1405,13 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
         let summary = py::str(gv(job_row.get("result"), "summary"));
         return Ok(finish_run(ctx, run, RunStatus::Completed, &summary, None));
     }
+    if run_row.get("kind") == &json!(crate::model_call::RUN_KIND) && stage == kordlet_types::model_call::STAGE {
+        // A model call is one step: its answer is in its result, for the requester to read.
+        let summary = py::str(gv(job_row.get("result"), "summary"));
+        let mut events = crate::model_call::after_success(ctx);
+        events.extend(finish_run(ctx, run, RunStatus::Completed, &summary, None));
+        return Ok(events);
+    }
     if stage == "answer" {
         let summary = py::str(gv(job_row.get("result"), "summary"));
         let source = if job_row.get("evidence_only") == &Value::Bool(true) || job_row.truthy("evidence_only") {
@@ -2284,6 +2291,13 @@ pub fn validate_git(view: &dyn View, config: &Config, step: &Step, result: &Map<
         // An archive import (P6-06) opens no checkout: it has no source, commands or artifacts to show.
         if py::truthy(g(result, "artifacts")) || py::truthy(g(&data, "git")) || py::truthy(g(&data, "commands")) {
             return Err("An archive import cannot supply source, command, or artifact receipts".into());
+        }
+        return Ok(());
+    }
+    if stage == kordlet_types::model_call::STAGE {
+        // A model call opens no checkout and runs no command: it has no source, commands or artifacts to show.
+        if py::truthy(g(result, "artifacts")) || py::truthy(g(&data, "git")) || py::truthy(g(&data, "commands")) {
+            return Err("A model call cannot supply source, command, or artifact receipts".into());
         }
         return Ok(());
     }

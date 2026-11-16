@@ -338,10 +338,18 @@ impl<'a> Pool<'a> {
         interactive_job(&self.job)
     }
 
+    /// A model call (`crate::model_call`): no project, no checkout, its own rules for who takes it.
+    fn model_call(&self) -> bool {
+        field(&self.job, "stage").as_str() == Some(kordlet_types::model_call::STAGE)
+    }
+
     /// The project policy v1 reads: `config["projects"].get(project, {})` for evidence steps, `self.project(id)`
     /// (which raises for a project that is not enrolled) otherwise.
     fn policy(&self) -> Result<Value, Raised> {
         let project = field(&self.run, "project").as_str().unwrap_or_default();
+        if self.model_call() {
+            return Ok(Value::Object(Map::new()));
+        }
         match self.projects.get(project) {
             Some(policy) => Ok(policy.clone()),
             None if self.evidence() => Ok(Value::Object(Map::new())),
@@ -380,6 +388,11 @@ impl<'a> Pool<'a> {
                 return Ok(Some("automatic recovery is disabled for this project".to_string()));
             }
         }
+        if self.model_call()
+            && let Some(reason) = crate::model_call::gate(self.view, self.config, &self.running, self.now)
+        {
+            return Ok(Some(reason));
+        }
         let evidence = self.evidence();
         if evidence
             && (field(job, "stage").as_str() != Some("answer") || !truthy(field(job, "evidence_context_sha256")))
@@ -414,6 +427,10 @@ impl<'a> Pool<'a> {
         let stage = field(job, "stage").as_str().unwrap_or_default();
         if stage == crate::entities::step::REPLAY_STAGE {
             replay_allows(self.view, id, self.now)?;
+        }
+        if self.model_call() {
+            // A model call is no project's work: the allowlist, the worker's opt-in and the controller's host decide.
+            return crate::model_call::worker_allows(self.view, self.config, job, w, &self.running, self.now);
         }
         if stage == "merge" && truthy(field(&policy, "managed")) {
             let policy_name = field(&policy, "merge_policy");
