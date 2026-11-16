@@ -8,8 +8,8 @@
 //! The cause of one stopped step comes from a typed table, `policy/attention.toml`, keyed by failure reason, error
 //! and category. v1 matched free-text summaries; those rules stay in the table only as rows marked `compat`, so a
 //! step imported from v1 without a typed reason still reads as it did. Everything this module reads comes from the
-//! view: it never reads the clock (the one time-dependent value, the retry advice, is computed by the caller of
-//! the seam).
+//! view: it never reads the clock (the time-dependent values, the retry advice and how long a queued step has
+//! waited for an agent, are measured against the `now` the caller passes).
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -817,6 +817,34 @@ fn waiting(view: &dyn View, card: &Value) -> Value {
             "path": format!("{path}/move"), "body": {"lane": "plan"}}, delete]})
 }
 
+/// A step that has waited past the rehome window for an agent no online machine of its project runs: without this
+/// the card would only read as queued, however long it waits.
+fn unserved(waiting: &crate::sched::fallback::Unserved) -> Value {
+    let agent = crate::sched::fallback::agent_label(&waiting.harness);
+    let stage = stage_label(&waiting.stage)
+        .map(str::to_lowercase)
+        .unwrap_or_else(|| "next".to_string());
+    let minutes = (waiting.waited_s / 60.0).floor() as i64;
+    let lift = if waiting.pinned {
+        format!("Start {agent} on a machine that works on this project, or choose another agent for this task.")
+    } else {
+        format!(
+            "Start {agent} on a machine that works on this project, or allow another agent those machines run in Edit project."
+        )
+    };
+    let mut actions = vec![primary(
+        client(action("open-machines", "Check machines"), "open-machines"),
+        true,
+    )];
+    if waiting.pinned {
+        actions.push(client(action("edit", "Edit task"), "edit-task"));
+    }
+    json!({"level": "warning", "title": format!("No online machine runs {agent}"),
+        "explanation": format!("No online machine runs {agent} for this project, so the {stage} step has waited {minutes} minutes. {lift}"),
+        "job_id": waiting.step_id,
+        "actions": actions.into_iter().map(Value::Object).collect::<Vec<_>>()})
+}
+
 /// v1 `ci_recovery.stopped_by_moved_destination(run, job)`: a merge that stopped, before anything was pushed,
 /// because its destination had moved. Pure, so it is kept here as v1 keeps the call.
 pub fn stopped_by_moved_destination(run: &Run, job: &Step) -> bool {
@@ -937,7 +965,9 @@ pub fn for_card(
         if text(card, "status") == "waiting_dependencies" {
             return Some(waiting(view, card));
         }
-        return None;
+        return run
+            .and_then(|run| crate::sched::fallback::unserved_step(view, config, now, run.id()))
+            .map(|waiting| unserved(&waiting));
     };
     let jobs = view.steps_of_run(run.id());
     let advice = retry_advice(view, config, run, now);
@@ -2017,6 +2047,44 @@ mod tests {
         );
         let a = for_draft(&view, &blocked(json!({"available": false, "job_id": null}))).expect("attention");
         assert_eq!(a["explanation"], "The planning round did not finish.");
+    }
+
+    // A running task whose queued step waits past the rehome window for an agent no online machine runs says so,
+    // instead of reading as queued forever; before the window, nothing needs the owner.
+    #[test]
+    fn a_step_waiting_for_an_agent_no_machine_runs_needs_the_owner() {
+        let at = 1_800_000_000;
+        let mut view = MemView::new();
+        view.put(
+            &Run::from_v1(&json!({"id": "run-1", "project": "demo", "status": "planning", "card_id": "card-1"}))
+                .expect("a run"),
+        );
+        view.put(&step(
+            json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "plan",
+            "status": "queued", "harness": "paseo", "requirements": {},
+            "created_at": crate::sched::fallback::v1_now(TsUs::from_secs(at))}),
+        ));
+        let worker = |seen: i64| {
+            crate::entities::worker::Worker::from_v1(&json!({"id": "codex-node", "machine": "host-a",
+                "harnesses": ["codex"], "projects": ["demo"], "last_seen": seen}))
+            .expect("a worker")
+        };
+        view.put(&worker(at + 599));
+        let card = json!({"id": "card-1", "lane": "plan", "status": "planning"});
+        let run = view.run("run-1").expect("run");
+        let config = Config::default();
+        assert!(for_card(&view, &config, &card, Some(&run), TsUs::from_secs(at + 599), &advice).is_none());
+        view.put(&worker(at + 600));
+        let a = for_card(&view, &config, &card, Some(&run), TsUs::from_secs(at + 600), &advice).expect("attention");
+        assert_eq!(a["level"], "warning");
+        assert_eq!(a["title"], "No online machine runs Paseo");
+        assert_eq!(
+            a["explanation"],
+            "No online machine runs Paseo for this project, so the planning step has waited 10 minutes. Start Paseo \
+             on a machine that works on this project, or allow another agent those machines run in Edit project."
+        );
+        assert_eq!(a["job_id"], "job-1");
+        assert_eq!(a["actions"][0]["client"], "open-machines");
     }
 
     #[test]

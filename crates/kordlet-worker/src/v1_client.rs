@@ -364,7 +364,13 @@ fn v1_harnesses_only(body: &Value) -> Option<(Value, Vec<String>)> {
             known
         });
     }
-    (!dropped.is_empty()).then_some((narrowed, dropped))
+    // A worker that runs only harnesses this controller does not know has nothing to register with there: the
+    // controller's refusal stands rather than a registration with no harness at all.
+    let none_left = narrowed
+        .get("harnesses")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    (!dropped.is_empty() && !none_left).then_some((narrowed, dropped))
 }
 
 /// A scripted controller for the tests of this crate.
@@ -523,6 +529,19 @@ mod tests {
             fake.bodies("/register")[1],
             json!({"harnesses": ["claude"], "local_harness_profiles": {"claude": {}}})
         );
+    }
+
+    // A worker with only omp and Paseo gets the older controller's refusal, not a registration with no harness.
+    #[test]
+    fn a_worker_with_only_new_harnesses_keeps_the_refusal_of_an_older_controller() {
+        let fake = fake::FakeController::new();
+        let refused = || Err(ControllerError::rejected(400, "Invalid worker harnesses"));
+        fake.answer("/register", refused());
+        fake.answer("/register", Ok(json!({"worker": {}})));
+        let client = V1Client::new(fake.clone(), "worker-1");
+        let body = json!({"id": "worker-1", "harnesses": ["omp", "paseo"], "local_harness_profiles": {"omp": {}}});
+        assert_eq!(client.register(&body), refused());
+        assert_eq!(fake.bodies("/register"), vec![body]);
     }
 
     #[test]

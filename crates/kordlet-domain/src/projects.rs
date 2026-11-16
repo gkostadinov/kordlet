@@ -43,6 +43,7 @@ pub const ARCHIVED_PROJECTS: &str = "archived_projects";
 /// The key under which the shell hands `create` and `preview` the GitHub read (see the module documentation).
 pub const GITHUB_PREVIEW_KEY: &str = "github_preview";
 
+use crate::sched::fallback::agent_label;
 use crate::worker_reg::HARNESSES;
 /// The agents a managed project allows when the owner names none: v1's two.
 const DEFAULT_ALLOWED: [&str; 2] = ["codex", "claude"];
@@ -1740,6 +1741,11 @@ pub fn public(view: &dyn View, config: &Config, now: TsUs, project_id: &str, pro
     let managed = project.get("managed") == Some(&Value::Bool(true));
     let catalog = project.get("catalog") == Some(&Value::Bool(true));
     let selected: Vec<String> = if managed { selected_workers(project) } else { Vec::new() };
+    // A worker is ready only with an agent this project allows (v1's two when the owner chose none).
+    let allowed: Vec<String> = project
+        .get("allowed_harnesses")
+        .map(support::strings)
+        .unwrap_or_else(|| DEFAULT_ALLOWED.iter().map(|h| h.to_string()).collect());
     let mut details: Vec<Value> = Vec::new();
     for worker_id in &selected {
         let worker = view.worker(worker_id).map(|w| w.to_v1()).unwrap_or(Value::Null);
@@ -1755,7 +1761,7 @@ pub fn public(view: &dyn View, config: &Config, now: TsUs, project_id: &str, pro
             .is_some_and(|p| support::strings(p).iter().any(|x| x == project_id));
         let has_harness = worker
             .get("harnesses")
-            .is_some_and(|h| support::strings(h).iter().any(|x| HARNESSES.contains(&x.as_str())));
+            .is_some_and(|h| support::strings(h).iter().any(|x| allowed.contains(x)));
         let ready = online && advertised && has_harness;
         let hub_unavailable = worker
             .get("capabilities")
@@ -1770,9 +1776,15 @@ pub fn public(view: &dyn View, config: &Config, now: TsUs, project_id: &str, pro
         } else {
             report.get("status").cloned().unwrap_or_else(|| json!("connecting"))
         };
+        // Connected, but none of the agents the project allows runs there: say that rather than "connecting".
+        let reason = if online && advertised && !has_harness {
+            json!("no_allowed_agent")
+        } else {
+            report.get("reason").cloned().unwrap_or_else(|| json!(""))
+        };
         details.push(
             json!({"id": worker_id, "online": online, "enabled": enabled, "ready": ready, "status": status,
-            "reason": report.get("reason").cloned().unwrap_or_else(|| json!(""))}),
+            "reason": reason}),
         );
     }
     let detail_status = |item: &Value| {
@@ -1819,6 +1831,12 @@ pub fn public(view: &dyn View, config: &Config, now: TsUs, project_id: &str, pro
             "Waiting for a selected worker to connect the repository using its existing GitHub access".to_string();
         if details.iter().any(|d| d["reason"] == "hub_unavailable") {
             message = "Selected workers are waiting for their required Agent Hub connection".to_string();
+        } else if details.iter().any(|d| d["reason"] == "no_allowed_agent") {
+            let names: Vec<&str> = allowed.iter().map(|h| agent_label(h)).collect();
+            message = format!(
+                "No selected worker runs an agent this project allows ({}); start one there or allow another agent in Edit project",
+                names.join(", ")
+            );
         } else if details.iter().any(|d| detail_status(d) == "error") {
             message =
                 "A worker could not connect the repository; check its existing GitHub access or select another worker"
@@ -2397,12 +2415,17 @@ pub fn create(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, 
     } = checked_preview(&repo, &metadata)?;
     let default_name = Value::String(default_name);
     let name = bounded_text(Some(body.get("name").unwrap_or(&default_name)), "project name", 120)?;
-    let planner = match body.get("planner_harness") {
-        None => "codex".to_string(),
-        Some(Value::String(p)) if HARNESSES.contains(&p.as_str()) => p.clone(),
+    let lead = match body.get("planner_harness") {
+        None => None,
+        Some(Value::String(p)) if HARNESSES.contains(&p.as_str()) => Some(p.clone()),
         Some(_) => return Err(invalid(LEAD_ERROR)),
     };
     let chosen = body.get("allowed_harnesses").map(allowed_choice).transpose()?;
+    // Codex leads unless the owner named a lead, or allowed agents without Codex: then the first of them leads.
+    let planner = lead.unwrap_or_else(|| match &chosen {
+        Some(list) if !list.iter().any(|h| h == "codex") => list.first().cloned().unwrap_or_else(|| "codex".into()),
+        _ => "codex".to_string(),
+    });
     let allowed = allowed_with_lead(&planner, chosen, None)?;
     let (command, argv) = parse_commands(body.get("test_command"))?;
     let auto_install = match body.get("auto_install_dependencies") {
@@ -3627,6 +3650,66 @@ mod tests {
             ),
             Err(bad("The lead agent must be one of the allowed agents"))
         );
+    }
+
+    // Without a lead, Codex leads unless the owner allowed agents without it: then the first of them does.
+    #[test]
+    fn a_project_without_a_lead_is_led_by_codex_or_its_first_allowed_agent() {
+        for (allowed, lead) in [
+            (json!(["omp", "paseo"]), "omp"),
+            (json!(["paseo"]), "paseo"),
+            (json!(["claude", "codex"]), "codex"),
+            (json!(["claude"]), "claude"),
+        ] {
+            let created = create(&mut world(), json!({"allowed_harnesses": allowed.clone()})).expect("created");
+            assert_eq!(created["project"]["planner_harness"], json!(lead), "{allowed}");
+            assert_eq!(created["project"]["allowed_harnesses"], allowed);
+        }
+        let created = create(&mut world(), json!({})).expect("created");
+        assert_eq!(created["project"]["planner_harness"], json!("codex"));
+        assert_eq!(created["project"]["allowed_harnesses"], json!(["codex", "claude"]));
+    }
+
+    // A worker is ready for a project only with an agent the project allows: a Paseo-only project is not ready on a
+    // Codex machine, and an omp-only machine does not make a Codex and Claude project ready.
+    #[test]
+    fn readiness_counts_only_the_agents_the_project_allows() {
+        let readiness = |world: &World, id: &str| {
+            list(&world.view, &world.config, world.now, false)["projects"]
+                .as_array()
+                .and_then(|a| a.iter().find(|p| p["id"] == json!(id)).cloned())
+                .map(|p| p["readiness"].clone())
+                .expect("listed")
+        };
+        let mut world = world();
+        let id = create(
+            &mut world,
+            json!({"test_command": "npm test", "allowed_harnesses": ["paseo"]}),
+        )
+        .expect("created")["project"]["id"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        world.worker("one", &["fixture", &id], &["codex"]);
+        let shown = readiness(&world, &id);
+        assert_eq!(shown["status"], json!("connecting"));
+        assert_eq!(
+            shown["message"],
+            json!(
+                "No selected worker runs an agent this project allows (Paseo); start one there or allow another agent in Edit project"
+            )
+        );
+        world.worker("one", &["fixture", &id], &["codex", "paseo"]);
+        assert_eq!(readiness(&world, &id)["status"], json!("ready"));
+        let mut world = self::world();
+        let id = create(&mut world, json!({"test_command": "npm test"})).expect("created")["project"]["id"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        world.worker("one", &["fixture", &id], &["omp"]);
+        assert_eq!(readiness(&world, &id)["status"], json!("connecting"));
+        world.worker("one", &["fixture", &id], &["omp", "claude"]);
+        assert_eq!(readiness(&world, &id)["status"], json!("ready"));
     }
 
     #[test]

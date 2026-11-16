@@ -580,6 +580,15 @@ pub fn decide_recovery_with(
         (RecoveryAction::Retry, "infrastructure", stage.as_str(), None)
     };
     let mut pool = candidates::filter(job, candidates, &limits, target_stage)?;
+    // omp and Paseo run with their worker's own settings, not the owner's profile: a step that failed on a sandbox
+    // or ran under a stricter mode never recovers onto them.
+    if target_stage != "test" && crate::exec_settings::keeps_owner_limits(job) {
+        pool.retain(|c| {
+            !c.get("harness")
+                .and_then(Value::as_str)
+                .is_some_and(|h| crate::exec_settings::UNPROFILED.contains(&h))
+        });
+    }
     let current = (
         j.get("worker_id").cloned().unwrap_or(Value::Null),
         j.get("harness").cloned().unwrap_or(Value::Null),
@@ -997,6 +1006,31 @@ mod tests {
                 .unwrap();
             assert_eq!(only["action"], json!("wait"));
         }
+    }
+
+    // omp and Paseo run with their worker's own settings: a step that failed on a sandbox, or that the owner's
+    // profile ran in a stricter mode, never recovers onto them.
+    #[test]
+    fn a_sandboxed_or_stricter_step_never_recovers_onto_omp_or_paseo() {
+        let mut fx = Fx::new();
+        let policy = super::super::budget::project_policy(&json!({"allowed_harnesses": ["claude", "omp", "paseo"]}))
+            .expect("a policy");
+        let pool = [
+            candidate("worker-o", "omp", json!({})),
+            candidate("worker-p", "paseo", json!({})),
+        ];
+        let decide = |fx: &Fx| {
+            fx.decide_with(json!(1010), &[], Some(&pool), None, policy.clone())
+                .unwrap()
+        };
+        fx.infrastructure("network", "transport_unavailable");
+        assert_eq!(decide(&fx)["target"]["harness"], json!("omp"));
+        fx.job["harness_profile"] = json!({"permission_mode": "accept_edits"});
+        assert_eq!(decide(&fx)["action"], json!("wait"));
+        fx.job["harness_profile"] = json!({"permission_mode": "bypass_permissions"});
+        assert_eq!(decide(&fx)["target"]["harness"], json!("omp"));
+        fx.infrastructure("sandbox", "specific_provider_code");
+        assert_eq!(decide(&fx)["action"], json!("wait"));
     }
 
     #[test]

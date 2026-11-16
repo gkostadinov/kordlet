@@ -140,6 +140,9 @@ pub fn retry_rows(
         });
     }
     let prior = job.get("result").as_object().cloned().unwrap_or_default();
+    // A step that failed on a sandbox or ran under a stricter mode than full access never moves onto omp or Paseo,
+    // which run with their worker's own settings rather than the owner's profile.
+    let keeps_limits = crate::exec_settings::keeps_owner_limits(&Value::Object(job.cur.clone()));
     let summary = match prior.get("summary") {
         Some(Value::String(s)) => py::clip(s, 4000).to_string(),
         _ => String::new(),
@@ -198,11 +201,12 @@ pub fn retry_rows(
             Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::to_string).collect(),
             _ => permitted.clone(),
         };
+        let harness = job.str("harness").to_string();
         let allowed: Vec<String> = failover
             .into_iter()
             .filter(|h| permitted.contains(h) && RETRY_HARNESSES.contains(&h.as_str()))
+            .filter(|h| !(keeps_limits && *h != harness && crate::exec_settings::UNPROFILED.contains(&h.as_str())))
             .collect();
-        let harness = job.str("harness").to_string();
         if preserve_harness
             || harness.is_empty()
             || !allowed.contains(&harness)
@@ -1547,6 +1551,49 @@ mod tests {
             Some("paseo".into())
         );
         assert_eq!(failover_harness(&["omp".into()], &workers, &[], false), None);
+    }
+
+    // A retry moves a failed step onto Paseo only when the owner's profile ran it with full access and it did not
+    // fail on a sandbox: Paseo runs with its worker's own settings, outside Kordlet's sandbox.
+    #[test]
+    fn a_retry_never_moves_a_sandboxed_or_stricter_step_onto_paseo() {
+        let retried = |profile: Value, failure: Value| {
+            let mut world = World::new();
+            world
+                .project_mut()
+                .insert("allowed_harnesses".into(), json!(["codex", "paseo"]));
+            let seen = world.now.0 / 1_000_000;
+            world.view.put(
+                &crate::entities::worker::Worker::from_v1(&json!({"id": "mac", "machine": "mac-host",
+                    "harnesses": ["paseo"], "projects": ["demo"], "capabilities": [], "capacity": 1, "last_seen": seen}))
+                .unwrap(),
+            );
+            let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+            world.plan(&run_id, one_task());
+            let code = world.step_of(&run_id, "implement");
+            let mut row = crate::pipeline::Row::of_step(&code);
+            row.set("harness_profile", profile);
+            let mut out = Vec::new();
+            row.put(&mut out);
+            world.apply(&out);
+            world.finish(
+                code.id(),
+                json!({"ok": false, "summary": "Compiler error", "data": {"failure": failure}}),
+            );
+            let body = obj(json!({"job_id": code.id(), "idempotency_key": "retry-1"}));
+            world.decide(Command::Operator(Cmd::Retry { run_id, body })).unwrap();
+            world.view.step(code.id()).unwrap().to_v1()["harness"].clone()
+        };
+        let full = json!({"permission_mode": "full_access"});
+        assert_eq!(retried(full.clone(), json!({})), json!("paseo"));
+        assert_eq!(
+            retried(json!({"permission_mode": "read_only"}), json!({})),
+            json!("codex")
+        );
+        assert_eq!(
+            retried(full, json!({"category": "sandbox", "reason": "denied"})),
+            json!("codex")
+        );
     }
 
     #[test]

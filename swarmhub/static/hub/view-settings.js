@@ -91,7 +91,18 @@ export function mount(root, route, { setTitle }) {
     const agents = h('div', { class: 'choices' }, HARNESSES.map((id) => h('label', { class: 'choice compact' },
       h('input', { type: 'checkbox', value: id, checked: initialAllowed.includes(id) }), h('span', { text: harnessLabel(id) }))));
     const allowedNow = () => [...agents.querySelectorAll('input:checked')].map((input) => input.value);
-    const syncAgents = () => { for (const input of agents.querySelectorAll('input')) { const isLead = input.value === lead.value; if (isLead) input.checked = true; input.disabled = isLead; } };
+    // A box ticked only because its agent became the lead is unticked again when the lead moves on; a box the owner
+    // ticked by hand stays ticked.
+    const autoTicked = new Set();
+    const syncAgents = () => {
+      for (const input of agents.querySelectorAll('input')) {
+        const isLead = input.value === lead.value;
+        if (isLead && !input.checked) { input.checked = true; autoTicked.add(input.value); }
+        else if (!isLead && autoTicked.has(input.value)) { input.checked = false; autoTicked.delete(input.value); }
+        input.disabled = isLead;
+      }
+    };
+    agents.addEventListener('change', (event) => autoTicked.delete(event.target.value));
     lead.addEventListener('change', syncAgents); syncAgents();
     const checks = h('textarea', { class: 'input mono', rows: 3, value: existing?.test_command || '', placeholder: 'npm test', spellcheck: 'false' });
     const install = h('input', { type: 'checkbox', checked: existing ? existing.auto_install_dependencies !== false : true });

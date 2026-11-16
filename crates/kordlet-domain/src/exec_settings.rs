@@ -51,6 +51,37 @@ pub fn default_permission_mode(harness: &str) -> &'static str {
     }
 }
 
+/// The agents whose claims carry no owner profile: they run with their worker's own settings (full access unless
+/// the worker set otherwise), Paseo outside Kordlet's sandbox.
+pub const UNPROFILED: [&str; 2] = ["omp", "paseo"];
+
+/// Whether a failed step must not move onto an [`UNPROFILED`] agent: it failed on a sandbox, or the owner's profile
+/// recorded on its claim ran it in a mode stricter than its harness's unrestricted one. Moving it there would run it
+/// with access the owner did not give it.
+pub fn keeps_owner_limits(job: &Value) -> bool {
+    let sandbox = job.pointer("/result/data/failure/category").and_then(Value::as_str) == Some("sandbox");
+    let harness = job.get("harness").and_then(Value::as_str).unwrap_or_default();
+    let stricter = job
+        .pointer("/harness_profile/permission_mode")
+        .and_then(Value::as_str)
+        .is_some_and(|mode| mode != default_permission_mode(harness));
+    sandbox || stricter
+}
+
+/// The permission mode an omp or Paseo session on this worker runs in: the worker's own reported mode, else its
+/// harness's default (full access). `None` for any other harness, whose mode the owner's profiles decide.
+pub fn unprofiled_mode(worker: &Value, harness: &str) -> Option<String> {
+    if !UNPROFILED.contains(&harness) {
+        return None;
+    }
+    let reported = worker
+        .get("local_harness_profiles")
+        .and_then(|p| p.get(harness))
+        .and_then(|p| p.get("permission_mode"))
+        .and_then(Value::as_str);
+    Some(reported.unwrap_or_else(|| default_permission_mode(harness)).to_string())
+}
+
 /// `worker_modes._MODES`: id, label and description of each mode.
 fn mode_table(harness: &str) -> &'static [(&'static str, &'static str, &'static str)] {
     match harness {
@@ -1023,6 +1054,30 @@ mod tests {
             ));
         }
         assert_eq!(permission_modes().as_object().map(|m| m.len()), Some(2));
+    }
+
+    // A step keeps the owner's limits after a sandbox failure or a mode stricter than its harness's unrestricted one;
+    // omp and Paseo report the worker's own mode, full access unless it said otherwise.
+    #[test]
+    fn owner_limits_and_the_mode_of_omp_and_paseo() {
+        let job = |harness: &str, mode: Value, category: &str| {
+            json!({"harness": harness, "harness_profile": {"permission_mode": mode},
+                "result": {"data": {"failure": {"category": category}}}})
+        };
+        assert!(!keeps_owner_limits(&job("codex", json!("full_access"), "network")));
+        assert!(!keeps_owner_limits(&job(
+            "claude",
+            json!("bypass_permissions"),
+            "network"
+        )));
+        assert!(!keeps_owner_limits(&json!({"harness": "codex"})));
+        assert!(keeps_owner_limits(&job("codex", json!("workspace_write"), "network")));
+        assert!(keeps_owner_limits(&job("claude", json!("default"), "network")));
+        assert!(keeps_owner_limits(&job("codex", json!("full_access"), "sandbox")));
+        assert_eq!(unprofiled_mode(&json!({}), "paseo"), Some("full_access".into()));
+        let worker = json!({"local_harness_profiles": {"omp": {"permission_mode": "read_only"}}});
+        assert_eq!(unprofiled_mode(&worker, "omp"), Some("read_only".into()));
+        assert_eq!(unprofiled_mode(&worker, "codex"), None);
     }
 
     #[test]

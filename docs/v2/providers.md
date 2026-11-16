@@ -59,7 +59,13 @@ The controller accepts `codex`, `claude`, `omp` and `paseo` wherever it takes an
 otherwise, so omp and Paseo take work only in projects that allow them; choosing one as a managed project's lead adds
 it to the allowed agents. Fallback between agents stays inside the project's allowed list. The owner's workspace
 defaults and per-machine execution profiles cover Codex and Claude; an omp or Paseo session runs with the worker's
-own `[harnesses.<name>]` settings.
+own `[harnesses.<name>]` settings, and the Machines view shows that mode (full access unless the worker reported
+another) and counts it toward the bypass badge. A step that failed on a sandbox, or ran in a mode stricter than full
+access, never fails over or recovers onto omp or Paseo. A project that allows only agents no online machine runs is not
+ready, and a step left waiting past the ten-minute rehome window for such an agent says so on its card.
+
+v1 does not understand omp or Paseo projects: before a `kordlet admin handback`, switch every project that leads with
+or allows omp or Paseo back to Codex and Claude.
 
 A worker that registers with an older controller, which knows only Codex and Claude and refuses the registration
 over another harness, registers once more without the harnesses that controller does not know, and logs which it

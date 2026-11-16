@@ -65,6 +65,13 @@ fn has(list: &Value, item: &str) -> bool {
     strs(list).contains(&item)
 }
 
+/// Whether a step may move onto `harness`: never onto omp or Paseo, which run with their worker's own settings,
+/// when it failed on a sandbox or ran under a stricter mode than full access
+/// ([`crate::exec_settings::keeps_owner_limits`]).
+fn may_move_onto(job: &Value, harness: &str) -> bool {
+    !(crate::exec_settings::UNPROFILED.contains(&harness) && crate::exec_settings::keeps_owner_limits(job))
+}
+
 /// The card document of a lane run, `None` for an unknown card or an id v1 refuses.
 fn card_of(view: &dyn View, run: &Value) -> Option<Value> {
     let id = field(run, "card_id").as_str()?;
@@ -168,6 +175,7 @@ pub fn fallback_unavailable_harness(
         *harness != requested
             && has(&allowed, harness)
             && FALLBACK_HARNESSES.contains(harness)
+            && may_move_onto(&job, harness)
             && matching.iter().any(|w| available(w).iter().any(|h| h == harness))
     })?;
     let mut after = job.clone();
@@ -238,7 +246,7 @@ pub fn take_free_harness(
     let previous = harness.as_str().unwrap_or_default().to_string();
     for candidate in failover.as_array().into_iter().flatten() {
         let Some(name) = candidate.as_str() else { continue };
-        if !(has(&allowed, name) && name != previous && has(caller_harnesses, name)) {
+        if !(has(&allowed, name) && name != previous && has(caller_harnesses, name) && may_move_onto(&job, name)) {
             continue;
         }
         let mut probe = job.clone();
@@ -358,7 +366,8 @@ pub fn rehome_unserved_after(view: &dyn View, config: &Config, now: TsUs, wait_s
             .cloned()
             .unwrap_or_else(|| allowed.clone());
         let offered = failover.as_array().into_iter().flatten().find(|h| {
-            h.as_str().is_some_and(|name| has(&allowed, name))
+            h.as_str()
+                .is_some_and(|name| has(&allowed, name) && may_move_onto(&job, name))
                 && *h != harness
                 && serving
                     .iter()
@@ -387,6 +396,101 @@ pub fn rehome_unserved_after(view: &dyn View, config: &Config, now: TsUs, wait_s
         events.extend(changed(&step, after, event).map(|c| c.events).unwrap_or_default());
     }
     events
+}
+
+/// The name the owner sees for an agent.
+pub fn agent_label(harness: &str) -> &str {
+    match harness {
+        "codex" => "Codex",
+        "claude" => "Claude",
+        "omp" => "OMP",
+        "paseo" => "Paseo",
+        other => other,
+    }
+}
+
+/// A queued step that waits on an agent no online machine of its project runs (see [`unserved_step`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unserved {
+    pub step_id: String,
+    pub stage: String,
+    pub harness: String,
+    /// The owner chose the card's agent, so the step waits for it rather than moving.
+    pub pinned: bool,
+    pub waited_s: f64,
+}
+
+/// The first queued step of `run_id` whose agent no online machine serving its project has run for at least
+/// [`REHOME_WAIT_S`]: the wait [`rehome_unserved`] could not end, because the owner pinned the agent or no machine
+/// runs another agent the project allows. The same steps `rehome_unserved` considers; the wait starts at its marker,
+/// or, for a pinned step (which keeps none), when the step was created or a machine last ran the agent, whichever
+/// is later.
+pub fn unserved_step(view: &dyn View, config: &Config, now: TsUs, run_id: &str) -> Option<Unserved> {
+    let now_s = seconds(now);
+    let run = view.run(run_id)?.to_v1();
+    if is_terminal_text(field(&run, "status").as_str()) {
+        return None;
+    }
+    let project = field(&run, "project").clone();
+    let workers: Vec<Value> = view
+        .workers()
+        .iter()
+        .map(V1Entity::to_v1)
+        .filter(|w| crate::sched::eligible::py::contains(field(w, "projects"), &project))
+        .collect();
+    let online = |w: &&Value| {
+        now_s - last_seen(view, w).unwrap_or(0.0) <= config.fresh_seconds as f64 && !is_false(field(w, "enabled"))
+    };
+    let serving: Vec<&Value> = workers.iter().filter(online).collect();
+    if serving.is_empty() {
+        return None;
+    }
+    for step in view.steps_of_run(run_id) {
+        let job = step.to_v1();
+        let harness = field(&job, "harness");
+        if field(&job, "status").as_str() != Some("queued")
+            || !matches!(field(&job, "stage").as_str(), Some("plan" | "implement" | "review"))
+            || truthy(field(&job, "recovery_target"))
+            || truthy(field(map_of(field(&job, "requirements")), "worker_id"))
+            || truthy(field(&job, "evidence_only"))
+            || !harness.as_str().is_some_and(|h| !h.is_empty())
+            || serving
+                .iter()
+                .any(|w| crate::sched::eligible::py::contains(field(w, "harnesses"), harness))
+        {
+            continue;
+        }
+        let pinned = owner_chose(view, &run, &job);
+        let since = match job.get("harness_unserved_since").and_then(Value::as_f64) {
+            Some(marker) if !pinned => Some(marker),
+            _ => {
+                let created = field(&job, "created_at")
+                    .as_str()
+                    .and_then(crate::projects::support::parse_iso)
+                    .map(seconds);
+                let last_ran = workers
+                    .iter()
+                    .filter(|w| crate::sched::eligible::py::contains(field(w, "harnesses"), harness))
+                    .filter_map(|w| last_seen(view, w))
+                    .fold(None, |most: Option<f64>, s| Some(most.map_or(s, |m| m.max(s))));
+                match (created, last_ran) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                }
+            }
+        };
+        let Some(since) = since else { continue };
+        if now_s - since >= REHOME_WAIT_S {
+            return Some(Unserved {
+                step_id: step.id().to_string(),
+                stage: field(&job, "stage").as_str().unwrap_or_default().to_string(),
+                harness: harness.as_str().unwrap_or_default().to_string(),
+                pinned,
+                waited_s: now_s - since,
+            });
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -690,6 +794,77 @@ mod tests {
         let doc = view.step("job-1").unwrap().to_v1();
         assert!(doc.get("harness_unserved_since").is_none());
         assert_eq!(doc["harness"], json!("claude"));
+    }
+
+    // A step whose agent no online machine of its project runs is reported once it has waited the rehome window and
+    // could not move: a Paseo-only project with a Codex machine, and a card pinned to an agent whose machine left.
+    #[test]
+    fn a_step_left_waiting_for_an_agent_nobody_runs_is_reported_after_the_rehome_window() {
+        let mut config = project();
+        config["demo"]["allowed_harnesses"] = json!(["paseo"]);
+        let config = fixture::config(config);
+        let mut planned = job("job-1", "plan", Some("paseo"));
+        planned["created_at"] = json!(v1_now(TsUs::from_secs(NOW)));
+        let mut codex = worker("codex-node", &["codex"]);
+        let s = json!({"runs": [run()], "jobs": [planned], "workers": [codex.clone()]});
+        let mut view = fixture::view(&s);
+        tick(&mut view, &config, NOW);
+        assert_eq!(unserved_step(&view, &config, TsUs::from_secs(NOW + 599), "run-1"), None);
+        codex["last_seen"] = json!(NOW + 600);
+        view.put(&Worker::from_v1(&codex).unwrap());
+        assert!(
+            v1_events(&tick(&mut view, &config, NOW + 600)).is_empty(),
+            "nothing to move to"
+        );
+        let waiting = unserved_step(&view, &config, TsUs::from_secs(NOW + 600), "run-1").expect("reported");
+        assert_eq!(
+            (waiting.step_id.as_str(), waiting.harness.as_str(), waiting.pinned),
+            ("job-1", "paseo", false)
+        );
+        let mut paseo = worker("paseo-node", &["paseo"]);
+        paseo["last_seen"] = json!(NOW + 600);
+        view.put(&Worker::from_v1(&paseo).unwrap());
+        assert_eq!(unserved_step(&view, &config, TsUs::from_secs(NOW + 600), "run-1"), None);
+        // Pinned: no marker, so the wait starts when a machine last ran the agent (or the step was created).
+        let mut s = lane(true);
+        let mut pinned = job("job-1", "implement", Some("claude"));
+        pinned["created_at"] = json!(v1_now(TsUs::from_secs(NOW - 3600)));
+        s["jobs"] = json!([pinned]);
+        let mut codex = worker("codex-node", &["codex"]);
+        codex["last_seen"] = json!(NOW + 600);
+        s["workers"] = json!([codex, worker("claude-node", &["claude"])]);
+        let view = fixture::view(&s);
+        let config = fixture::config(project());
+        assert_eq!(unserved_step(&view, &config, TsUs::from_secs(NOW + 599), "run-1"), None);
+        let waiting = unserved_step(&view, &config, TsUs::from_secs(NOW + 600), "run-1").expect("reported");
+        assert!(waiting.pinned && waiting.harness == "claude");
+        assert_eq!(agent_label("paseo"), "Paseo");
+    }
+
+    // A step that failed on a sandbox, or ran in a stricter mode than full access, never falls back onto omp or
+    // Paseo, which run with their worker's own settings; Codex and Claude still take it.
+    #[test]
+    fn a_sandboxed_or_stricter_step_never_falls_back_onto_omp_or_paseo() {
+        let mut config = project();
+        config["demo"]["allowed_harnesses"] = json!(["codex", "paseo", "claude"]);
+        let config = fixture::config(config);
+        let mut step = job("job-1", "plan", Some("codex"));
+        step["harness_profile"] = json!({"permission_mode": "read_only"});
+        let s = json!({"runs": [run()], "jobs": [step.clone()], "workers": [worker("paseo-node", &["paseo"])]});
+        assert!(fallback(&fixture::view(&s), &config, "job-1").is_none());
+        step["harness_profile"] = json!({"permission_mode": "full_access"});
+        let s = json!({"runs": [run()], "jobs": [step.clone()], "workers": [worker("paseo-node", &["paseo"])]});
+        assert_eq!(
+            harness(&fallback(&fixture::view(&s), &config, "job-1").unwrap()),
+            json!("paseo")
+        );
+        step["result"] = json!({"ok": false, "data": {"failure": {"category": "sandbox", "reason": "denied"}}});
+        let s = json!({"runs": [run()], "jobs": [step.clone()],
+            "workers": [worker("paseo-node", &["paseo"]), worker("claude-node", &["claude"])]});
+        assert_eq!(
+            harness(&fallback(&fixture::view(&s), &config, "job-1").unwrap()),
+            json!("claude")
+        );
     }
 
     #[test]

@@ -38,7 +38,8 @@ pub fn machine_json(
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
     // A harness the controller has no settings for, or settings it cannot read, is `unknown`: never a claim either
-    // way about its checks.
+    // way about its checks. omp and Paseo run with the worker's own settings: the mode it reported, else their
+    // default, full access.
     let mut modes = Map::new();
     for h in &harnesses {
         let mode = if kordlet_domain::exec_settings::HARNESS_NAMES.contains(&h.as_str()) {
@@ -46,6 +47,8 @@ pub fn machine_json(
                 .ok()
                 .and_then(|p| p.get("permission_mode").and_then(Value::as_str).map(str::to_string))
                 .unwrap_or_else(|| "unknown".to_string())
+        } else if let Some(mode) = kordlet_domain::exec_settings::unprofiled_mode(doc, h) {
+            mode
         } else {
             "unknown".to_string()
         };
@@ -237,5 +240,22 @@ mod tests {
             (pending["status"].as_str(), pending["online"].as_bool()),
             (Some("pending"), Some(false))
         );
+    }
+
+    // omp and Paseo run with the worker's own settings: their default full access counts toward the badge, and a
+    // mode the worker reported is shown instead of `unknown`.
+    #[test]
+    fn omp_and_paseo_show_the_workers_own_mode_and_count_toward_the_bypass_badge() {
+        let view = MemView::default();
+        let config = kordlet_domain::config::Config::default();
+        let at = kordlet_types::TsUs(0);
+        let m = machine_json(&view, &config, at, &json!({"id": "p", "harnesses": ["paseo"]}));
+        assert_eq!(m["permission_modes"]["paseo"], "full_access");
+        assert_eq!(m["bypass"], true);
+        let doc = json!({"id": "o", "harnesses": ["omp", "paseo"],
+            "local_harness_profiles": {"omp": {"permission_mode": "read_only"}, "paseo": {"permission_mode": "read_only"}}});
+        let m = machine_json(&view, &config, at, &doc);
+        assert_eq!(m["permission_modes"], json!({"omp": "read_only", "paseo": "read_only"}));
+        assert_eq!(m["bypass"], false);
     }
 }
