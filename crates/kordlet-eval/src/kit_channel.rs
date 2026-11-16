@@ -49,8 +49,9 @@ pub trait KitChannel: KitJournal + Send {
     fn put_kit(&mut self, scope: &str, variant: &str, tree: &KitTree) -> Result<(), String>;
 
     /// Queues one candidate replay (`queue-replay`): `replay` is `{project, case, oracle, kit_hash, replicates,
-    /// model, terms}` (`kordlet_domain::command::system::queue_replay`). Answers the replay step's id. A channel that
-    /// runs no replays refuses every one.
+    /// model, terms, idempotency_key}` (`kordlet_domain::command::system::queue_replay`). Answers the replay step's
+    /// id; a replay queued before under the same key answers that step. A channel that runs no replays refuses every
+    /// one.
     fn queue_replay(&mut self, replay: &Value) -> Result<String, String> {
         let _ = replay;
         Err(NO_REPLAYS.into())
@@ -62,6 +63,10 @@ pub trait KitChannel: KitJournal + Send {
         Err(NO_REPLAYS.into())
     }
 }
+
+/// How long a `queue-replay` call waits for the controller's answer: longer than the controller waits for its writer
+/// (`kordlet_controller::admin_sock::COMMAND_TIMEOUT`, 30 s) plus the time it takes to store the hidden material.
+pub const QUEUE_REPLAY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Why a channel without a replay lane refuses a replay.
 pub const NO_REPLAYS: &str = "this channel runs no replays";
@@ -78,6 +83,8 @@ pub struct ReplayAnswer {
     /// The replicates' records (`{replicate, oracle_passed, findings, cost_usd, wall_s, violations, judge,
     /// model_version}`), each costed as its custody session settled (`null` where that is not known).
     pub records: Vec<Value>,
+    /// What the attempt's custody sessions spent in all, once settled (`settled.cost_usd`); `None` until then.
+    pub settled_usd: Option<f64>,
 }
 
 impl ReplayAnswer {
@@ -96,6 +103,10 @@ impl ReplayAnswer {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
+            settled_usd: answer
+                .pointer("/settled/cost_usd")
+                .and_then(Value::as_f64)
+                .filter(|c| c.is_finite() && *c >= 0.0),
             status,
         }
     }
@@ -125,7 +136,12 @@ impl ControllerKits {
     }
 
     fn call(&self, req: &Value) -> Result<Value, String> {
-        let answer = kordlet_net::ipc::call(&self.endpoint, req).map_err(|e| format!("the controller: {e}"))?;
+        self.call_within(req, kordlet_net::ipc::IO_TIMEOUT)
+    }
+
+    fn call_within(&self, req: &Value, wait: std::time::Duration) -> Result<Value, String> {
+        let answer =
+            kordlet_net::ipc::call_within(&self.endpoint, req, wait).map_err(|e| format!("the controller: {e}"))?;
         if answer.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(answer)
         } else {
@@ -183,7 +199,10 @@ impl KitChannel for ControllerKits {
     }
 
     fn queue_replay(&mut self, replay: &Value) -> Result<String, String> {
-        let answer = self.call(&json!({"op": "queue-replay", "replay": replay}))?;
+        // The controller stores the hidden material and then waits for its writer (up to its own command timeout):
+        // this call waits longer, so a slow writer's answer is read rather than lost. One that is lost anyway is
+        // asked for again under the replay's idempotency key and answers the same step.
+        let answer = self.call_within(&json!({"op": "queue-replay", "replay": replay}), QUEUE_REPLAY_WAIT)?;
         answer
             .get("job_id")
             .and_then(Value::as_str)
@@ -411,6 +430,7 @@ mod tests {
         let settled = ReplayAnswer::from_wire(&json!({"ok": true, "status": "succeeded",
             "records": [{"replicate": 0, "oracle_passed": true, "cost_usd": 0.2}], "settled": {"cost_usd": 0.2}}));
         assert!(settled.done() && settled.records.len() == 1);
+        assert_eq!((settled.settled_usd, unsettled.settled_usd), (Some(0.2), None));
         let failed = ReplayAnswer::from_wire(&json!({"ok": true, "status": "failed", "records": [], "settled": null}));
         assert!(
             failed.done(),

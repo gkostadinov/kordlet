@@ -84,8 +84,18 @@ pub struct PolicyEffect {
     /// Used decisions on which the candidate weighs an action the logging policy gave no propensity: the log cannot
     /// say what that action earns there, so the estimate leans on the reward model.
     pub unsupported: usize,
-    /// Kish effective sample size of the importance weights: `(sum w)^2 / sum w^2`.
+    /// Kish effective sample size of the (clipped) importance weights: `(sum w)^2 / sum w^2`.
     pub ess: f64,
+    /// The cap each importance weight was clipped to ([`DEFAULT_WEIGHT_CLIP`] unless the caller set one).
+    #[serde(default)]
+    pub weight_clip: f64,
+    /// Used decisions whose importance weight was past the cap and clipped to it.
+    #[serde(default)]
+    pub clipped: usize,
+    /// Decisions on which the candidate's probabilities are not a distribution (not finite and non-negative, or not
+    /// summing to 1 within [`DISTRIBUTION_TOLERANCE`]): refused, left out and counted.
+    #[serde(default)]
+    pub refused: usize,
     /// The mean reward the logging policies earned on the used decisions; `None` when none was used.
     pub logged_value: Option<f64>,
     /// The inverse-propensity estimate of the candidate's value.
@@ -96,9 +106,44 @@ pub struct PolicyEffect {
     pub effect: Option<f64>,
 }
 
-/// Estimates a candidate policy's effect with [`ope`]: each decision is a logged decision with the candidate's
-/// probability of each of its actions (in the logged order; a missing entry is 0). `unscored` is passed through.
+/// The default cap of one importance weight (`pi / mu`): a candidate that weighs an action the logging policy rarely
+/// took cannot let that one decision outweigh the rest.
+pub const DEFAULT_WEIGHT_CLIP: f64 = 20.0;
+/// How far a candidate's probabilities on one decision may sum from 1.
+pub const DISTRIBUTION_TOLERANCE: f64 = 1e-6;
+
+/// Whether `pi` is a distribution over `actions` actions: as many entries (a missing one is 0), each finite and
+/// non-negative, summing to 1 within [`DISTRIBUTION_TOLERANCE`].
+fn is_distribution(pi: &[f64], actions: usize) -> bool {
+    pi.len() <= actions
+        && pi.iter().all(|p| p.is_finite() && *p >= 0.0)
+        && (pi.iter().sum::<f64>() - 1.0).abs() <= DISTRIBUTION_TOLERANCE
+}
+
+/// Estimates a candidate policy's effect with [`policy_effect_clipped`] at [`DEFAULT_WEIGHT_CLIP`].
 pub fn policy_effect(decisions: &[(Logged, Vec<f64>)], unscored: usize) -> PolicyEffect {
+    policy_effect_clipped(decisions, unscored, DEFAULT_WEIGHT_CLIP)
+}
+
+/// Estimates a candidate policy's effect (inverse-propensity and doubly robust, as [`ope`]): each decision is a
+/// logged decision with the candidate's probability of each of its actions (in the logged order; a missing entry is
+/// 0). A decision whose candidate probabilities are not a distribution is refused and counted. Each importance weight
+/// is clipped to `clip` (a cap that is not a positive number is [`DEFAULT_WEIGHT_CLIP`]) and the clipped ones are
+/// counted; the effective sample size is of the clipped weights. `unscored` is passed through.
+pub fn policy_effect_clipped(decisions: &[(Logged, Vec<f64>)], unscored: usize, clip: f64) -> PolicyEffect {
+    let clip = if clip.is_finite() && clip > 0.0 {
+        clip
+    } else {
+        DEFAULT_WEIGHT_CLIP
+    };
+    let refused = decisions
+        .iter()
+        .filter(|(l, pi)| !is_distribution(pi, l.actions.len()))
+        .count();
+    let decisions: Vec<&(Logged, Vec<f64>)> = decisions
+        .iter()
+        .filter(|(l, pi)| is_distribution(pi, l.actions.len()))
+        .collect();
     let usable =
         |l: &Logged| l.propensities.len() == l.actions.len() && l.propensities.get(l.chosen).is_some_and(|p| *p > 0.0);
     let mut sums: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
@@ -118,22 +163,26 @@ pub fn policy_effect(decisions: &[(Logged, Vec<f64>)], unscored: usize) -> Polic
             .map_or(overall, |(s, n)| s / n)
     };
     let (mut ips, mut dr, mut used, mut excluded, mut unsupported) = (0.0, 0.0, 0usize, 0usize, 0usize);
-    let (mut sw, mut sw2) = (0.0, 0.0);
+    let (mut sw, mut sw2, mut clipped) = (0.0, 0.0, 0usize);
     for (l, pi) in decisions {
-        let p = |a: usize| pi.get(a).copied().filter(|p| p.is_finite() && *p > 0.0).unwrap_or(0.0);
-        let e = ope(std::slice::from_ref(l), &|_, a| p(a), &model);
-        if e.used == 0 {
-            excluded += e.excluded;
+        if !usable(l) {
+            excluded += 1;
             continue;
         }
+        let p = |a: usize| pi.get(a).copied().filter(|p| p.is_finite() && *p > 0.0).unwrap_or(0.0);
         if (0..l.actions.len()).any(|a| p(a) > 0.0 && l.propensities[a] <= 0.0) {
             unsupported += 1;
         }
-        let w = p(l.chosen) / l.propensities[l.chosen];
+        let raw = p(l.chosen) / l.propensities[l.chosen];
+        if raw > clip {
+            clipped += 1;
+        }
+        let w = raw.min(clip);
         sw += w;
         sw2 += w * w;
-        ips += e.ips;
-        dr += e.doubly_robust;
+        ips += w * l.reward;
+        let direct: f64 = (0..l.actions.len()).map(|a| p(a) * model(l, a)).sum();
+        dr += direct + w * (l.reward - model(l, l.chosen));
         used += 1;
     }
     let n = used as f64;
@@ -145,6 +194,9 @@ pub fn policy_effect(decisions: &[(Logged, Vec<f64>)], unscored: usize) -> Polic
         unscored,
         unsupported,
         ess: if sw2 > 0.0 { sw * sw / sw2 } else { 0.0 },
+        weight_clip: clip,
+        clipped,
+        refused,
         logged_value,
         ips: (used > 0).then(|| ips / n),
         value,
@@ -614,6 +666,42 @@ mod tests {
         assert_eq!(
             (none.used, none.excluded, none.value, none.effect, none.ess),
             (0, 1, None, None, 0.0)
+        );
+    }
+
+    // A candidate whose probabilities on a decision are not a distribution is refused there; each importance weight is
+    // clipped to the cap, counted, and the effective sample size is of the clipped weights.
+    #[test]
+    fn a_policy_effect_refuses_a_non_distribution_and_clips_large_weights() {
+        let logged = |p: f64, chosen: usize, reward: f64| Logged {
+            actions: vec!["a".into(), "b".into()],
+            propensities: vec![1.0 - p, p],
+            chosen,
+            reward,
+        };
+        let refused = policy_effect(
+            &[
+                (logged(0.5, 0, 1.0), vec![0.5, 0.6]),
+                (logged(0.5, 0, 1.0), vec![0.3]),
+                (logged(0.5, 0, 1.0), vec![f64::NAN, 1.0]),
+                (logged(0.5, 0, 1.0), vec![1.0, 0.0, 0.0]),
+                (logged(0.5, 0, 1.0), vec![0.5, 0.5 + 1e-9]),
+            ],
+            0,
+        );
+        assert_eq!((refused.refused, refused.used), (4, 1), "{refused:?}");
+        // The rare action (logged at 1%) taken once with reward 1: its raw weight 100 is clipped to the cap.
+        let mut decisions = vec![(logged(0.01, 1, 1.0), vec![0.0, 1.0])];
+        decisions.extend((0..9).map(|_| (logged(0.01, 0, 0.0), vec![0.0, 1.0])));
+        let e = policy_effect(&decisions, 0);
+        assert_eq!((e.used, e.clipped, e.weight_clip), (10, 1, DEFAULT_WEIGHT_CLIP));
+        assert!((e.ips.unwrap() - DEFAULT_WEIGHT_CLIP / 10.0).abs() < 1e-9, "{e:?}");
+        assert!((e.ess - 1.0).abs() < 1e-9, "one non-zero weight: {e:?}");
+        let tight = policy_effect_clipped(&decisions, 0, 5.0);
+        assert!((tight.ips.unwrap() - 0.5).abs() < 1e-9, "{tight:?}");
+        assert_eq!(
+            policy_effect_clipped(&decisions, 0, -1.0).weight_clip,
+            DEFAULT_WEIGHT_CLIP
         );
     }
 

@@ -26,7 +26,7 @@
 //! | `{"op": "kit-doc", "scope"}` | `{"ok": true, "doc": <the kit:<scope> document or null>}` |
 //! | `{"op": "kit-put", "scope", "variant", "files": {<path>: <text>}}` | `{"ok": true, "variant", "new"}` |
 //! | `{"op": "kit-command", "command": <kordlet_domain kit command, wire form>}` | `{"ok": true}` |
-//! | `{"op": "queue-replay", "replay": {project, case, oracle, kit_hash, replicates, model, terms}}` | `{"ok": true, "run_id", "job_id"}` |
+//! | `{"op": "queue-replay", "replay": {project, case, oracle, kit_hash, replicates, model, terms, idempotency_key?}}` | `{"ok": true, "run_id", "job_id", "new"}` |
 //! | `{"op": "replay-result", "job_id"}` | `{"ok": true, "status", "attempt", "result", "records", "replicates", "settled"}` |
 //! | `{"op": "file-source-card", "card": {project, weakness_key, title, body, evidence?}}` | `{"ok": true, "card_id", "filed"}` |
 //!
@@ -210,6 +210,17 @@ fn queue_replay(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Va
         .is_some_and(|o| o.keys().any(|k| k != "op" && k != "replay"))
     {
         return error("queue-replay takes a replay only");
+    }
+    // A replay queued under its key before answers that replay, before anything is checked or stored: the eval role
+    // asks again when an earlier answer did not reach it. The domain answers it again in the writer too.
+    if let Some(key) = body.get("idempotency_key").filter(|k| !k.is_null()) {
+        let key = match kordlet_domain::command::system::replay_idem_key(key) {
+            Ok(key) => key,
+            Err(e) => return error(format!("rejected: {e:?}")),
+        };
+        if let Some(prior) = kordlet_domain::command::system::queued_replay(&*handle.live(), &key) {
+            return prior;
+        }
     }
     let case = match kordlet_domain::command::system::replay_case(body.get("case").unwrap_or(&Value::Null)) {
         Ok(case) => case,

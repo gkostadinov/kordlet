@@ -504,23 +504,34 @@ pub fn replay_admits(view: &dyn View, config: &Config, project: &str) -> Result<
 /// - `kit_hash`, `replicates` (1 to [`REPLAY_MAX_REPLICATES`]);
 /// - `model`: `{wire: "anthropic" | "openai", model, max_tokens, turn_timeout_s}`, what the session asks for;
 /// - `terms`: `{provider, models, spend_cap_usd}`, the lease the controller opens the attempt's custody session with
-///   (`replay_terms`, read by `kordlet_controller::fx_sessions`).
+///   (`replay_terms`, read by `kordlet_controller::fx_sessions`);
+/// - `idempotency_key`: optional, the eval role's name for this replay ([`replay_idem_key`]). A replay queued under a
+///   key answers that replay's step again (`new` false), whatever else the request says and before the caps are
+///   checked: an answer the eval role lost (its call gave up before the writer answered) never queues the replay
+///   twice. The key is kept as a receipt in [`REPLAY_SUBMISSIONS`].
 ///
 /// Only while custody is isolated (`crate::sched::eligible::custody_isolated`), and at most
 /// [`REPLAY_MAX_PER_PROJECT`] replays of a project and [`REPLAY_MAX_TOTAL`] in all queued or running. The step carries
 /// `replay_job` (the kit, the replicates, the model, the blob) and `replay_terms`; it is offered only as
 /// `crate::sched::eligible::replay_allows` says. Nothing is run here: the step is only the schedule. Answers
-/// `{"ok": true, "run_id", "job_id"}`.
+/// `{"ok": true, "run_id", "job_id", "new"}`.
 pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, Rejection> {
     if body.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "project" | "hidden_sha256" | "kit_hash" | "replicates" | "model" | "terms"
+            "project" | "hidden_sha256" | "kit_hash" | "replicates" | "model" | "terms" | "idempotency_key"
         )
     }) {
         return Err(bad(
-            "A replay takes project, hidden_sha256, kit_hash, replicates, model and terms only",
+            "A replay takes project, hidden_sha256, kit_hash, replicates, model, terms and idempotency_key only",
         ));
+    }
+    let idem = match body.get("idempotency_key") {
+        None | Some(Value::Null) => None,
+        Some(key) => Some(replay_idem_key(key)?),
+    };
+    if let Some(prior) = idem.as_deref().and_then(|k| queued_replay(ctx.view, k)) {
+        return Ok(Decision::reply(AnyReply::V1(prior)));
     }
     let project = body
         .get("project")
@@ -613,8 +624,43 @@ pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
     data.insert("title".into(), Value::from(title));
     events.extend(v1_event("job.queued", data, Some(&run_id)));
     let mut decision = Decision::events(events);
-    decision.reply = AnyReply::V1(serde_json::json!({"ok": true, "run_id": run_id, "job_id": job_id}));
+    decision.reply = AnyReply::V1(serde_json::json!({"ok": true, "run_id": run_id, "job_id": job_id, "new": true}));
+    if let Some(key) = idem {
+        let canonical = Value::Object(body.clone()).to_string();
+        decision.idem = Some(crate::engine::IdemRecord {
+            scope: REPLAY_SUBMISSIONS.to_string(),
+            key,
+            receipt: kordlet_types::IdemReceipt {
+                digest: kordlet_types::hash::sha256_hex(canonical.as_bytes()).into_bytes(),
+                response: serde_json::json!({"run_id": run_id, "job_id": job_id}).to_string(),
+                expires: None,
+            },
+        });
+    }
     Ok(decision)
+}
+
+/// The idempotency scope of queued replays: the eval role's key, answered with the replay's `{run_id, job_id}`.
+pub const REPLAY_SUBMISSIONS: &str = "eval_replays";
+/// The longest replay idempotency key.
+pub const REPLAY_IDEM_KEY_MAX: usize = 128;
+
+/// A replay's idempotency key: 1 to [`REPLAY_IDEM_KEY_MAX`] ASCII letters, digits, `:`, `_`, `.` or `-`.
+pub fn replay_idem_key(key: &Value) -> Result<String, Rejection> {
+    key.as_str()
+        .filter(|k| {
+            (1..=REPLAY_IDEM_KEY_MAX).contains(&k.len())
+                && k.bytes().all(|b| b.is_ascii_alphanumeric() || b":_.-".contains(&b))
+        })
+        .map(str::to_string)
+        .ok_or_else(|| bad("A replay's idempotency_key is 1 to 128 letters, digits, ':', '_', '.' or '-'"))
+}
+
+/// The answer to a replay already queued under `key` (`{"ok": true, "run_id", "job_id", "new": false}`), if one was.
+pub fn queued_replay(view: &dyn View, key: &str) -> Option<Value> {
+    let receipt = view.idem(REPLAY_SUBMISSIONS, key)?;
+    let ids: Value = serde_json::from_str(&receipt.response).ok()?;
+    Some(serde_json::json!({"ok": true, "run_id": ids.get("run_id")?, "job_id": ids.get("job_id")?, "new": false}))
 }
 
 /// The longest weakness key a source card is filed under (`kordlet_eval::mine::KEY_MAX`).
@@ -1401,6 +1447,73 @@ mod tests {
             w.commit(&d);
         }
         assert!(matches!(queue(&mut w, EVAL_ACTOR), Err(Rejection::Conflict(_))));
+    }
+
+    // A replay queued under an idempotency key is queued once: the same key answers the same step (also once the caps
+    // are full), a malformed key is refused, and another key queues another replay.
+    #[test]
+    fn a_replay_queued_under_an_idempotency_key_is_queued_once() {
+        use crate::engine::{Actor, Command, Submission, decide};
+        use crate::lease::testing::{World, body};
+        let mut w = World::new();
+        isolated(&mut w);
+        let queue = |w: &mut World, key: Value| {
+            let mut b = replay_body();
+            b["idempotency_key"] = key;
+            let cmd = Cmd::QueueReplay { body: body(b) };
+            decide(
+                &mut w.ctx(),
+                Submission::new(Command::System(cmd), Actor::new(EVAL_ACTOR)),
+            )
+        };
+        let commit = |w: &mut World, d: &Decision| {
+            w.commit(d);
+            if let Some(rec) = &d.idem {
+                w.view
+                    .idem
+                    .insert((rec.scope.clone(), rec.key.clone()), rec.receipt.clone());
+            }
+        };
+        let reply = |d: &Decision| match &d.reply {
+            AnyReply::V1(r) => r.clone(),
+            other => panic!("{other:?}"),
+        };
+        for bad in [
+            json!(""),
+            json!("a b"),
+            json!(7),
+            json!("x".repeat(REPLAY_IDEM_KEY_MAX + 1)),
+        ] {
+            assert!(matches!(queue(&mut w, bad), Err(Rejection::BadRequest(_))));
+        }
+        let first = queue(&mut w, json!("replay:run-1:case-1:candidate")).unwrap();
+        commit(&mut w, &first);
+        let first = reply(&first);
+        assert_eq!(first["new"], true);
+        let again = queue(&mut w, json!("replay:run-1:case-1:candidate")).unwrap();
+        assert!(
+            again.events.is_empty() && again.idem.is_none(),
+            "nothing journaled again"
+        );
+        let again = reply(&again);
+        assert_eq!(
+            (&again["job_id"], &again["run_id"], &again["new"]),
+            (&first["job_id"], &first["run_id"], &json!(false))
+        );
+        for _ in 1..REPLAY_MAX_PER_PROJECT {
+            let d = queue(&mut w, Value::Null).unwrap();
+            commit(&mut w, &d);
+        }
+        let full = queue(&mut w, json!("replay:run-1:case-1:candidate")).unwrap();
+        assert_eq!(
+            reply(&full)["job_id"],
+            first["job_id"],
+            "answered though the caps are full"
+        );
+        assert!(matches!(
+            queue(&mut w, json!("replay:run-1:case-2:candidate")),
+            Err(Rejection::Conflict(_))
+        ));
     }
 
     // A replicate's marks are journaled on its step by the controller only: replicates start in order and one at a

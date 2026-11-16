@@ -670,6 +670,23 @@ async fn the_eval_channel_queues_a_replay_and_reads_it_back() {
     assert_eq!(read["records"][0]["oracle_passed"], true);
     let other = eval_call(dir.clone(), json!({"op": "replay-result", "job_id": "job-none"})).await;
     assert_eq!(other["ok"], false);
+    // A replay queued under an idempotency key is queued once: asked again (an answer the eval role lost), the
+    // channel answers the same step and journals nothing.
+    let mut keyed = replay.clone();
+    keyed["idempotency_key"] = json!("replay:run-1:case-secret-1:candidate");
+    let first = eval_call(dir.clone(), json!({"op": "queue-replay", "replay": keyed})).await;
+    assert_eq!((&first["ok"], &first["new"]), (&json!(true), &json!(true)), "{first}");
+    let seq = h.live().last_seq();
+    let again = eval_call(dir.clone(), json!({"op": "queue-replay", "replay": keyed})).await;
+    assert_eq!(
+        (&again["job_id"], &again["run_id"], &again["new"]),
+        (&first["job_id"], &first["run_id"], &json!(false)),
+        "{again}"
+    );
+    assert_eq!(h.live().last_seq(), seq, "nothing journaled again");
+    keyed["idempotency_key"] = json!("not a key");
+    let refused = eval_call(dir.clone(), json!({"op": "queue-replay", "replay": keyed})).await;
+    assert_eq!(refused["ok"], false, "{refused}");
     h.shutdown().await;
 }
 

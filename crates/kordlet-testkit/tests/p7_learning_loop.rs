@@ -24,7 +24,9 @@
 //! The finished cards are written straight into the journal (driving workers through their completions is out of
 //! scope here; the candidate's are appended while the controller is stopped), and the controller's custody fact is
 //! journaled as isolated through its own `record_custody` (a single-user test host checks as shared_user). The
-//! replays are charged to a metered account of their provider, within the owner's metered allowance.
+//! replays are paid from the metered custody key, each reserving its worst case in the role's metered ledger within
+//! the owner's allowance for the window and settling at its settled cost. No incident regression set exists, so the
+//! owner's G4 waiver (`waive_g4`) is what lets the passing decision reach the canary.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -220,6 +222,12 @@ impl FakeReplays {
         kordlet_types::link::ReplayOracle::from_json(&replay["oracle"])?;
         assert_eq!(replay["project"], "demo");
         assert_eq!(replay["terms"]["provider"], "p");
+        // The controller answers a replay queued under its key with that replay's step.
+        let key = &replay["idempotency_key"];
+        assert!(key.is_string(), "every replay is queued under its key");
+        if let Some(n) = self.jobs.iter().position(|j| &j["idempotency_key"] == key) {
+            return Ok(format!("job-{n}"));
+        }
         self.jobs.push(replay.clone());
         Ok(format!("job-{}", self.jobs.len() - 1))
     }
@@ -238,11 +246,12 @@ impl FakeReplays {
                 json!({"replicate": r, "oracle_passed": passed, "findings": 0, "cost_usd": 0.1, "wall_s": 60.0,
                     "violations": [], "judge": "oracle", "model_version": ""})
             })
-            .collect();
+            .collect::<Vec<Value>>();
         Ok(ReplayAnswer {
             status: "succeeded".into(),
             finished: true,
             settled: true,
+            settled_usd: Some(0.1 * records.len() as f64),
             records,
         })
     }
@@ -485,6 +494,7 @@ fn role(w: &World, forge: &str, fail_next: &Arc<std::sync::atomic::AtomicBool>, 
         }))
         .with_replays(replay_settings(), Box::new(FixedOracle))
         .with_metered_eval_usd(METERED_EVAL_USD)
+        .with_g4_waiver(true)
 }
 
 /// Steps 1 and 2 of the loop: the role observes, the owner sets `auto`, and the improver proposes a variant. Answers
@@ -619,6 +629,18 @@ async fn learning_loop(timed: bool) {
         (gate["candidate"].clone(), gate["verdict"].clone()),
         (json!(candidate), json!("pass")),
         "{gate}"
+    );
+    let reasons = gate["reasons"].to_string();
+    assert!(
+        reasons.contains(kordlet_eval::role::G4_NOT_EVALUATED) && reasons.contains(kordlet_eval::role::G4_WAIVED),
+        "{gate}"
+    );
+    // Every replay reserved its worst case ($1) before it was queued and settled at what it settled ($0.20).
+    let ledger = fact(&o, kordlet_eval::role::METERED_LEDGER_FACT);
+    assert_eq!(ledger["reserved"], json!({}), "{ledger}");
+    assert!(
+        (ledger["settled_usd"].as_f64().unwrap() - 32.0 * 0.2).abs() < 1e-9,
+        "{ledger}"
     );
     assert_eq!(
         kordlet_eval::archive::Archive::load(o.store(), SCOPE)
