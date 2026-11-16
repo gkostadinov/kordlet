@@ -31,6 +31,28 @@ use serde_json::Value;
 
 use crate::improver::{ImproverModel, Usage};
 
+/// What a candidate replay costs the eval budget, by where it runs (`crate::role::ReplayRoute`).
+///
+/// A replay on a custody-leased key is metered: the gate pass reserves its worst case in the role's metered ledger
+/// before it is queued and settles it at what the custody process settled, within `metered_eval_usd` per window. A
+/// replay on an allowlisted worker's own Codex login is subscription surplus, treated as the improver's model calls on
+/// the login are: it takes no account's window share (the login reports no window reading the budget could read, and
+/// unknown stays unknown here), it never touches the metered ledger, and no dollar is charged for it; what bounds it is
+/// the owner's caps for model calls (per hour and day, counted per session, `max_concurrent`) and the backoff after a
+/// usage limit, which the controller enforces when it is queued and offered (`kordlet_domain::model_call`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayCost {
+    Metered,
+    Subscription,
+}
+
+impl ReplayCost {
+    /// Whether the replay reserves and settles in the metered ledger.
+    pub fn metered(self) -> bool {
+        self == ReplayCost::Metered
+    }
+}
+
 /// What an eval run may spend on one account.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Budget {

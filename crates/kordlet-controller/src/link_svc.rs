@@ -252,6 +252,14 @@ pub fn worker_kit(
 ) -> Result<Value, KitRefusal> {
     use kordlet_kit::format::Layer;
     let live = handle.live();
+    // A replay on a worker's login names its session's kit in its job (`session_kit`: the replay's variant on its
+    // scope's layer, merged over the builtin), not as a card's attempt does.
+    let session_kit = |s: &Value| {
+        kordlet_types::model_call::login_replay(s)
+            .then(|| s.pointer("/replay_job/session_kit/hash").and_then(Value::as_str))
+            .flatten()
+            .map(str::to_string)
+    };
     let step = live
         .running_steps()
         .into_iter()
@@ -259,27 +267,42 @@ pub fn worker_kit(
         .find(|s| {
             let text = |k: &str| s.get(k).and_then(Value::as_str);
             text("worker_id") == Some(worker)
-                && text("kit_hash") == Some(hash)
+                && (text("kit_hash") == Some(hash) || session_kit(s).as_deref() == Some(hash))
                 && text("id")
                     .and_then(|id| live.lease(id))
                     .is_some_and(|l| l.lease_until_us as i64 > now.0)
         })
         .ok_or(KitRefusal::NotLeased)?;
+    let replay = session_kit(&step).is_some_and(|h| h == hash);
     let step = step.as_object().cloned().unwrap_or_default();
     let unavailable = |why: &str| KitRefusal::Unavailable(why.to_string());
-    let run = step
-        .get("run_id")
-        .and_then(Value::as_str)
-        .and_then(|id| live.run(id))
-        .and_then(|r| r.to_v1().as_object().cloned())
-        .ok_or_else(|| unavailable("the attempt's run is gone"))?;
-    let executor = kordlet_domain::prompts::marker(&step).ok_or_else(|| unavailable("the attempt names no kit"))?;
-    let at = step
-        .get("created_at")
-        .and_then(Value::as_str)
-        .and_then(|t| kordlet_types::parse_rfc3339(&t.replace('Z', "+00:00")))
-        .unwrap_or(kordlet_types::TsUs(0));
-    let layers = kordlet_domain::command::kit::step_layers(&*live, &run, executor, at);
+    let layers = if replay {
+        let doc = Value::Object(step.clone());
+        let layer = doc
+            .pointer("/replay_job/session_kit/layer")
+            .and_then(Value::as_u64)
+            .and_then(|l| u8::try_from(l).ok())
+            .ok_or_else(|| unavailable("the replay's kit names no layer"))?;
+        let variant = doc
+            .pointer("/replay_job/kit_hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| unavailable("the replay names no kit"))?;
+        vec![(layer, variant.to_string())]
+    } else {
+        let run = step
+            .get("run_id")
+            .and_then(Value::as_str)
+            .and_then(|id| live.run(id))
+            .and_then(|r| r.to_v1().as_object().cloned())
+            .ok_or_else(|| unavailable("the attempt's run is gone"))?;
+        let executor = kordlet_domain::prompts::marker(&step).ok_or_else(|| unavailable("the attempt names no kit"))?;
+        let at = step
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(|t| kordlet_types::parse_rfc3339(&t.replace('Z', "+00:00")))
+            .unwrap_or(kordlet_types::TsUs(0));
+        kordlet_domain::command::kit::step_layers(&*live, &run, executor, at)
+    };
     let variants: Vec<(Layer, String)> = layers
         .iter()
         .map(|(n, v)| Layer::ALL.get(usize::from(*n)).copied().map(|l| (l, v.clone())))

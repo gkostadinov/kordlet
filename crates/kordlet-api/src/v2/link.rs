@@ -31,6 +31,11 @@
 //!   hidden case (its brief, base commit, base time, and the accepted commit the runner checks the candidate's
 //!   repository does not hold), to the worker that holds the attempt's live lease. The case lives in the controller's
 //!   content store apart from the step (`kordlet_controller::admin_sock`); its id and card never reach the worker.
+//! * `POST .../attempts/<step>/session-started` `{attempt, lease_token, replicate}`: a replay on the worker's own
+//!   harness login (`kordlet_types::model_call::login_replay`) starts a replicate's session; journaled as its start
+//!   (as a custody replay's first relayed turn is). A replay on the login relays no model turn (403), has no custody
+//!   session, and every route checks again that the worker is one model calls may run on
+//!   (`kordlet_domain::model_call::replay_worker`).
 //! * `POST .../attempts/<step>/session-ended` `{attempt, lease_token, replicate, workspace_destroyed}`: a replicate's
 //!   session ended (its custody session is ended at once and its settled usage kept), and then its workspace is gone.
 //! * `POST .../attempts/<step>/oracle` `{attempt, lease_token, replicate}`: the replicate's oracle, once, only after
@@ -400,6 +405,7 @@ async fn post_deltas(
 /// journal.
 fn held_replay(
     live: &kordlet_controller::LiveState,
+    config: &kordlet_controller::Config,
     id: &str,
     step: &str,
     token: &str,
@@ -419,7 +425,18 @@ fn held_replay(
     }
     kordlet_domain::sched::eligible::replay_allows(live, id, now)
         .map_err(|why| ApiError::Forbidden(format!("The worker may not run replays now: {why}")))?;
+    // A replay on the worker's own login: the worker must still be one model calls may run on, as dispatch required.
+    let doc = held.to_v1();
+    if kordlet_types::model_call::login_replay(&doc) {
+        kordlet_domain::model_call::replay_worker(live, &config.domain, &doc, id, now)
+            .map_err(|why| ApiError::Forbidden(format!("The worker may not run replays on its login now: {why}")))?;
+    }
     Ok((held, deadline))
+}
+
+/// Whether the replay attempt `held` runs on the worker's own login.
+fn on_login(held: &kordlet_domain::entities::step::Step) -> bool {
+    kordlet_types::model_call::login_replay(&held.to_v1())
 }
 
 /// The attempt, lease token and replicate of a replay attempt request (`replicate` 0 when it names none).
@@ -486,9 +503,11 @@ async fn post_model_turn(
         .cloned()
         .ok_or_else(|| ApiError::BadRequest("body is required".into()))?;
     let (live, now, wait) = (state.controller.live(), state.auth.now(), turns.wait);
+    let cfg = state.controller.config();
     let checked = {
-        let (live, id, step, token, ready) = (
+        let (live, cfg, id, step, token, ready) = (
             live.clone(),
+            cfg.clone(),
             id.clone(),
             step.clone(),
             token.clone(),
@@ -499,7 +518,13 @@ async fn post_model_turn(
             if !ready() {
                 return Err(ApiError::NotFound);
             }
-            let (held, _) = held_replay(&live, &id, &step, &token, attempt, now)?;
+            let (held, _) = held_replay(&live, &cfg, &id, &step, &token, attempt, now)?;
+            // A replay on the worker's own login runs its sessions there: no turn of it is relayed to custody.
+            if on_login(&held) {
+                return Err(ApiError::Forbidden(
+                    "A replay on the worker's login relays no model turns".into(),
+                ));
+            }
             // The replicate's journaled marks: in order, one at a time, not once ended, and none once an oracle of
             // the attempt is out.
             let doc = held.to_v1();
@@ -521,7 +546,12 @@ async fn post_model_turn(
         .await?;
     }
     let relayed = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        let (held, deadline) = held_replay(&live, &id, &step, &token, attempt, now)?;
+        let (held, deadline) = held_replay(&live, &cfg, &id, &step, &token, attempt, now)?;
+        if on_login(&held) {
+            return Err(ApiError::Forbidden(
+                "A replay on the worker's login relays no model turns".into(),
+            ));
+        }
         let doc = held.to_v1();
         kordlet_domain::command::system::GateMarks::of(&doc, attempt)
             .turn_allowed(replicate, kordlet_domain::command::system::replicates_of(&doc))?;
@@ -565,10 +595,10 @@ async fn post_replay_case(
     require_worker(&caller, &id)?;
     hub(&state)?;
     let (attempt, token, _) = attempt_request(&req)?;
-    let (live, now) = (state.controller.live(), state.auth.now());
+    let (live, cfg, now) = (state.controller.live(), state.controller.config(), state.auth.now());
     let cas = state.controller.journal().cas();
     let answer = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        let (held, _) = held_replay(&live, &id, &step, &token, attempt, now)?;
+        let (held, _) = held_replay(&live, &cfg, &id, &step, &token, attempt, now)?;
         let hidden = kordlet_controller::admin_sock::hidden_of(&cas, &held.to_v1())
             .map_err(|_| ApiError::Conflict("The controller does not hold the replay's case".into()))?;
         let c = &hidden.case;
@@ -596,12 +626,14 @@ async fn post_session_ended(
     hub(&state)?;
     let (attempt, token, replicate) = attempt_request(&req)?;
     let destroyed = req.get("workspace_destroyed").and_then(Value::as_bool).unwrap_or(false);
-    let (live, now) = (state.controller.live(), state.auth.now());
+    let (live, cfg, now) = (state.controller.live(), state.controller.config(), state.auth.now());
     let checked = {
         let (id, step, token) = (id.clone(), step.clone(), token.clone());
-        tokio::task::spawn_blocking(move || held_replay(&live, &id, &step, &token, attempt, now).map(|_| ()))
+        tokio::task::spawn_blocking(move || {
+            held_replay(&live, &cfg, &id, &step, &token, attempt, now).map(|(held, _)| on_login(&held))
+        })
     };
-    checked.await.map_err(|_| ApiError::Internal)??;
+    let login = checked.await.map_err(|_| ApiError::Internal)??;
     use kordlet_domain::command::system::GateMark;
     let mark = if destroyed {
         GateMark::Destroyed
@@ -609,13 +641,55 @@ async fn post_session_ended(
         GateMark::Ended
     };
     record_gate(&state, &step, attempt, replicate, mark).await?;
-    // Ended once, also when the report is sent again: the custody process keeps the replicate's usage.
-    if let Some(sessions) = fx_sessions(&state) {
+    // Ended once, also when the report is sent again: the custody process keeps the replicate's usage. A replay on
+    // the worker's login has no custody session.
+    if !login && let Some(sessions) = fx_sessions(&state) {
         let attempt = kordlet_types::link::AttemptRef { step_id: step, attempt };
         tokio::task::spawn_blocking(move || sessions.end_replicate(&attempt, replicate))
             .await
             .map_err(|_| ApiError::Internal)?;
     }
+    Ok(json_reply(StatusCode::OK, &json!({"ok": true})))
+}
+
+/// `POST .../attempts/<step>/session-started` `{attempt, lease_token, replicate}`: a replay on the worker's own login
+/// is about to start `replicate`'s session (it relays no turn whose first would mark it). Journaled as the replicate's
+/// start before the worker runs anything (`system::Cmd::RecordReplayGate`), so replicates start in order, one at a time,
+/// and none once an oracle of the attempt is out, as with relayed turns. Refused (403) for a custody replay.
+async fn post_session_started(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path((id, step)): Path<(String, String)>,
+    axum::Json(req): axum::Json<Value>,
+) -> Result<Response, ApiError> {
+    require_worker(&caller, &id)?;
+    hub(&state)?;
+    let (attempt, token, replicate) = attempt_request(&req)?;
+    let (live, cfg, now) = (state.controller.live(), state.controller.config(), state.auth.now());
+    let checked = {
+        let (id, step, token) = (id.clone(), step.clone(), token.clone());
+        tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+            let (held, _) = held_replay(&live, &cfg, &id, &step, &token, attempt, now)?;
+            if !on_login(&held) {
+                return Err(ApiError::Forbidden(
+                    "A custody replay's session starts with its first relayed turn".into(),
+                ));
+            }
+            let doc = held.to_v1();
+            kordlet_domain::command::system::GateMarks::of(&doc, attempt)
+                .turn_allowed(replicate, kordlet_domain::command::system::replicates_of(&doc))?;
+            Ok(())
+        })
+    };
+    checked.await.map_err(|_| ApiError::Internal)??;
+    record_gate(
+        &state,
+        &step,
+        attempt,
+        replicate,
+        kordlet_domain::command::system::GateMark::Started,
+    )
+    .await?;
     Ok(json_reply(StatusCode::OK, &json!({"ok": true})))
 }
 
@@ -631,12 +705,12 @@ async fn post_oracle(
     require_worker(&caller, &id)?;
     hub(&state)?;
     let (attempt, token, replicate) = attempt_request(&req)?;
-    let (live, now) = (state.controller.live(), state.auth.now());
+    let (live, cfg, now) = (state.controller.live(), state.controller.config(), state.auth.now());
     let cas = state.controller.journal().cas();
     let read = {
         let (id, step, token) = (id.clone(), step.clone(), token.clone());
-        tokio::task::spawn_blocking(move || -> Result<kordlet_types::link::ReplayOracle, ApiError> {
-            let (held, _) = held_replay(&live, &id, &step, &token, attempt, now)?;
+        tokio::task::spawn_blocking(move || -> Result<(kordlet_types::link::ReplayOracle, bool), ApiError> {
+            let (held, _) = held_replay(&live, &cfg, &id, &step, &token, attempt, now)?;
             let doc = held.to_v1();
             // Checked before the attempt is closed to turns; the writer decides it again.
             if replicate >= kordlet_domain::command::system::replicates_of(&doc) {
@@ -645,13 +719,14 @@ async fn post_oracle(
             kordlet_domain::command::system::GateMarks::of(&doc, attempt).may_release(replicate)?;
             let hidden = kordlet_controller::admin_sock::hidden_of(&cas, &doc)
                 .map_err(|_| ApiError::Conflict("The controller does not hold the replay's oracle".into()))?;
-            Ok(hidden.oracle)
+            Ok((hidden.oracle, on_login(&held)))
         })
     };
-    let oracle = read.await.map_err(|_| ApiError::Internal)??;
+    let (oracle, login) = read.await.map_err(|_| ApiError::Internal)??;
     // The attempt is closed to turns before its oracle goes out, under the lock the relay's session check takes, so a
     // turn that passed the route's checks just before cannot run alongside it; one in flight now refuses the release.
-    if let Some(sessions) = fx_sessions(&state) {
+    // A replay on the worker's login has no custody session to close: its marks alone order it.
+    if !login && let Some(sessions) = fx_sessions(&state) {
         let at = kordlet_types::link::AttemptRef {
             step_id: step.clone(),
             attempt,
@@ -709,6 +784,10 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .route(
             "/api/v2/workers/{id}/attempts/{step}/replay-case",
             post(post_replay_case),
+        )
+        .route(
+            "/api/v2/workers/{id}/attempts/{step}/session-started",
+            post(post_session_started),
         )
         .route(
             "/api/v2/workers/{id}/attempts/{step}/session-ended",

@@ -29,6 +29,16 @@ pub const PAYLOAD_FIELD: &str = "model_call_payload";
 pub const CAPABILITY: &str = "model-calls-v1";
 /// The harnesses a model call may run on.
 pub const HARNESSES: &[&str] = &["codex"];
+/// The route of a candidate replay that runs as a session on an allowlisted model-call worker's own harness login
+/// (`replay_job.route`), instead of the API loop on a custody-leased provider key.
+pub const LOGIN_REPLAY_ROUTE: &str = "codex-login";
+/// The longest one replicate's session of a replay on a worker's login may run, in seconds.
+pub const LOGIN_REPLAY_SESSION_S: u64 = 2_700;
+
+/// Whether a replay step's `replay_job` (its v1 document's field) runs on a worker's login ([`LOGIN_REPLAY_ROUTE`]).
+pub fn login_replay(step: &Value) -> bool {
+    step.pointer("/replay_job/route").and_then(Value::as_str) == Some(LOGIN_REPLAY_ROUTE)
+}
 
 /// The longest prompt, in bytes.
 pub const MAX_PROMPT_BYTES: usize = 512 * 1024;

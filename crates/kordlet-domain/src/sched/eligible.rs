@@ -393,6 +393,14 @@ impl<'a> Pool<'a> {
         {
             return Ok(Some(reason));
         }
+        // A replay on a worker's login waits as a model call does: the backoff, `max_concurrent`, its deadline.
+        if field(job, "stage").as_str() == Some(crate::entities::step::REPLAY_STAGE)
+            && kordlet_types::model_call::login_replay(job)
+            && let Some(reason) =
+                crate::model_call::replay_gate(self.view, self.config, &self.job, &self.running, self.now)
+        {
+            return Ok(Some(reason));
+        }
         let evidence = self.evidence();
         if evidence
             && (field(job, "stage").as_str() != Some("answer") || !truthy(field(job, "evidence_context_sha256")))
@@ -427,6 +435,19 @@ impl<'a> Pool<'a> {
         let stage = field(job, "stage").as_str().unwrap_or_default();
         if stage == crate::entities::step::REPLAY_STAGE {
             replay_allows(self.view, id, self.now)?;
+            // On a worker's login: also allowlisted, opted in and attested as a model-call worker.
+            if kordlet_types::model_call::login_replay(job) {
+                crate::model_call::login_worker(
+                    self.view,
+                    self.config,
+                    field(map_of(field(job, "replay_job")), "model")
+                        .get("harness")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    w,
+                    self.now,
+                )?;
+            }
         }
         if self.model_call() {
             // A model call is no project's work: the allowlist, the worker's opt-in and the controller's host decide.

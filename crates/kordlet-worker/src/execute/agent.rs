@@ -2206,6 +2206,11 @@ pub fn install(host: Arc<WorkerHost>) {
     let _ = HOST.set(host);
 }
 
+/// The installed host, if any (a replay on the worker's own login runs its sessions through it).
+pub(crate) fn installed() -> Option<Arc<WorkerHost>> {
+    HOST.get().cloned()
+}
+
 /// Registration point: runs a job of this stage kind through the installed host; without one it fails closed.
 pub fn run(job: &Job, ctx: &mut JobCtx) -> JobResult {
     match HOST.get() {

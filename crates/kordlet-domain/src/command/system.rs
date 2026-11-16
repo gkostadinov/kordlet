@@ -513,6 +513,8 @@ pub fn replay_admits(view: &dyn View, config: &Config, project: &str) -> Result<
 /// - `model`: `{wire: "anthropic" | "openai", model, max_tokens, turn_timeout_s}`, what the session asks for;
 /// - `terms`: `{provider, models, spend_cap_usd}`, the lease the controller opens the attempt's custody session with
 ///   (`replay_terms`, read by `kordlet_controller::fx_sessions`);
+/// - `route`: optional; `codex-login` runs the replay on an allowlisted worker's own harness login instead
+///   ([`queue_login_replay`]: `model` is `{harness, model}`, no `terms`, an optional `session_kit`);
 /// - `idempotency_key`: optional, the eval role's name for this replay ([`replay_idem_key`]). A replay queued under a
 ///   key answers that replay's step again (`new` false), whatever else the request says and before the caps are
 ///   checked: an answer the eval role lost (its call gave up before the writer answered) never queues the replay
@@ -527,11 +529,20 @@ pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
     if body.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "project" | "hidden_sha256" | "kit_hash" | "replicates" | "model" | "terms" | "idempotency_key"
+            "project"
+                | "hidden_sha256"
+                | "kit_hash"
+                | "replicates"
+                | "model"
+                | "terms"
+                | "idempotency_key"
+                | "route"
+                | "session_kit"
         )
     }) {
         return Err(bad(
-            "A replay takes project, hidden_sha256, kit_hash, replicates, model, terms and idempotency_key only",
+            "A replay takes project, hidden_sha256, kit_hash, replicates, model, terms, route, session_kit and \
+             idempotency_key only",
         ));
     }
     let idem = match body.get("idempotency_key") {
@@ -563,6 +574,17 @@ pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
         .get("model")
         .filter(|m| m.is_object())
         .ok_or_else(|| bad("A replay names its model"))?;
+    let login = match body.get("route") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(r)) if r == kordlet_types::model_call::LOGIN_REPLAY_ROUTE => true,
+        Some(_) => return Err(bad("A replay's route is codex-login, or none for a custody-leased key")),
+    };
+    if login {
+        return queue_login_replay(ctx, body, project, hidden, kit_hash, replicates, model, idem);
+    }
+    if body.get("session_kit").is_some_and(|k| !k.is_null()) {
+        return Err(bad("Only a replay on a worker's login names its session's kit"));
+    }
     let wire = text_field(model, "wire", 16)?;
     if !matches!(wire.as_str(), "anthropic" | "openai") {
         return Err(bad("The model's wire is anthropic or openai"));
@@ -596,6 +618,81 @@ pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
         .ok_or_else(|| bad("The terms' spend_cap_usd is 0 to 1000 dollars"))?;
     let terms = serde_json::json!({"provider": text_field(terms, "provider", 64)?, "models": models,
         "spend_cap_usd": cap});
+    let job = serde_json::json!({"hidden_sha256": hidden, "kit_hash": kit_hash, "replicates": replicates,
+        "model": model});
+    Ok(replay_decision(ctx, body, &project, job, Some(terms), Vec::new(), idem))
+}
+
+/// [`queue_replay`] with route `codex-login` (`kordlet_types::model_call::LOGIN_REPLAY_ROUTE`): the replay runs as one
+/// harness session per replicate on an allowlisted model-call worker's own login, not the API loop on a custody key.
+/// It carries no lease terms (no custody session is opened and no dollar is charged: the subscription pays, and the
+/// owner's caps for model calls bound it, `crate::model_call::replay_admits`); `model` is `{harness, model}`, the same
+/// pinned model for every arm; `session_kit` is the kit the session runs on (`{hash, layer}`: the replay's variant
+/// on its scope's layer over the builtin, its merged hash the controller computed from its content store), or null
+/// for the builtin kit alone. Its replicates count toward the replays' caps when it is queued, and a queued one is
+/// failed unrun past `replay_job.expires_at` (`crate::model_call::expire`).
+#[allow(clippy::too_many_arguments)]
+fn queue_login_replay(
+    ctx: &mut Ctx<'_>,
+    body: &Map<String, Value>,
+    project: String,
+    hidden: String,
+    kit_hash: String,
+    replicates: u64,
+    model: &Value,
+    idem: Option<String>,
+) -> Result<Decision, Rejection> {
+    if body.get("terms").is_some_and(|t| !t.is_null()) {
+        return Err(bad(
+            "A replay on a worker's login carries no lease terms: no custody key pays for it",
+        ));
+    }
+    let harness = text_field(model, "harness", 32)?;
+    if !kordlet_types::model_call::HARNESSES.contains(&harness.as_str()) {
+        return Err(bad("A replay on a worker's login runs on codex"));
+    }
+    if model
+        .as_object()
+        .is_some_and(|m| m.keys().any(|k| k != "harness" && k != "model"))
+    {
+        return Err(bad("A replay on a worker's login names its harness and model only"));
+    }
+    let model = serde_json::json!({"harness": harness, "model": text_field(model, "model", 200)?});
+    let session_kit = match body.get("session_kit") {
+        None | Some(Value::Null) => Value::Null,
+        Some(k) => {
+            let hash = k
+                .get("hash")
+                .and_then(Value::as_str)
+                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+                .ok_or_else(|| bad("The session kit's hash is a SHA-256 in hex"))?;
+            let layer = k
+                .get("layer")
+                .and_then(Value::as_u64)
+                .filter(|l| (1..=4).contains(l))
+                .ok_or_else(|| bad("The session kit's layer is 1 to 4"))?;
+            serde_json::json!({"hash": hash, "layer": layer})
+        }
+    };
+    let settings = crate::model_call::replay_admits(ctx.view, ctx.config, ctx.now, replicates as u32)?;
+    let job = serde_json::json!({"hidden_sha256": hidden, "kit_hash": kit_hash, "replicates": replicates,
+        "model": model, "route": kordlet_types::model_call::LOGIN_REPLAY_ROUTE, "session_kit": session_kit,
+        "expires_at": crate::model_call::replay_expires_at(&settings, ctx.now)});
+    let counted = crate::model_call::count_replay(ctx.view, ctx.now, replicates as u32);
+    Ok(replay_decision(ctx, body, &project, job, None, vec![counted], idem))
+}
+
+/// The run and the one queued step of a replay, with `job` as its `replay_job` and `terms` as its `replay_terms`
+/// (none on a worker's login), `extra` events after them, and the idempotency receipt under `idem`.
+fn replay_decision(
+    ctx: &mut Ctx<'_>,
+    body: &Map<String, Value>,
+    project: &str,
+    job: Value,
+    terms: Option<Value>,
+    extra: Vec<NewEvent>,
+    idem: Option<String>,
+) -> Decision {
     let now = crate::lease::v1_now(ctx.now);
     let run_id = crate::pipeline::uid(ctx, "run");
     let job_id = crate::pipeline::uid(ctx, "job");
@@ -605,13 +702,15 @@ pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
         "execution_mode": REPLAY_RUN_KIND, "status": "running", "idea": title, "cycle": 0, "base_commit": null,
         "terminal_permissions": {"merge": false, "deploy": false}, "completion_action": "verify",
         "summary": "Replay queued", "created_at": now, "updated_at": now});
-    let step = serde_json::json!({"id": job_id, "run_id": run_id, "project": project,
+    let mut step = serde_json::json!({"id": job_id, "run_id": run_id, "project": project,
         "stage": crate::entities::step::REPLAY_STAGE, "title": title, "prompt": title, "harness": null,
         "requested_harness": null, "status": "queued", "depends_on": [], "result": {}, "attempt": 0,
         "max_attempts": 1, "worker_id": null, "lease_token": null, "lease_until": null, "created_at": now,
         "cycle": 0, "limits": {"timeout_s": REPLAY_TIMEOUT_S}, "requirements": {"lane": "background"},
-        "replay_job": {"hidden_sha256": hidden, "kit_hash": kit_hash, "replicates": replicates, "model": model},
-        "replay_terms": terms});
+        "replay_job": job});
+    if let Some(terms) = terms {
+        step["replay_terms"] = terms;
+    }
     let mut events = vec![
         crate::view::fields_set(
             crate::entities::run::KIND,
@@ -631,6 +730,7 @@ pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
     data.insert("stage".into(), Value::from(crate::entities::step::REPLAY_STAGE));
     data.insert("title".into(), Value::from(title));
     events.extend(v1_event("job.queued", data, Some(&run_id)));
+    events.extend(extra);
     let mut decision = Decision::events(events);
     decision.reply = AnyReply::V1(serde_json::json!({"ok": true, "run_id": run_id, "job_id": job_id, "new": true}));
     if let Some(key) = idem {
@@ -645,7 +745,7 @@ pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
             },
         });
     }
-    Ok(decision)
+    decision
 }
 
 /// The idempotency scope of queued replays: the eval role's key, answered with the replay's `{run_id, job_id}`.

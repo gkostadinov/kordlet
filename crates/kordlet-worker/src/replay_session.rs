@@ -35,6 +35,12 @@
 //! link), and no driver the session defined (a filter, an external diff) is configured then. The runner
 //! (`kordlet_eval::replay::runner`) destroys the workspace after the session, and only then does the verifier lane see
 //! the patch.
+//!
+//! A replay on the worker's own harness login (`replay_job.route = "codex-login"`, [`LoginJob`]) relays no turn: the
+//! composition reports each replicate's start ([`AttemptLink::started`]), runs the session on the login
+//! (`crate::execute::model_call::replay_session`), and takes its patch exactly as above ([`take_patch`]); its end, the
+//! workspace's destruction and the oracle follow the same routes. [`RunReplay::run_in`] gives the composition the
+//! job's context the session runs under.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -399,6 +405,26 @@ pub fn git_argv<'a>(workspace: &'a Path, path: &str, args: &[&'a str]) -> Vec<St
     argv
 }
 
+/// The patch of a session that ran outside this module (a replay on the worker's own harness login): taken exactly as
+/// [`run`] takes it, through `runner` (the sandboxed runner under the replay profile in production, refused before
+/// anything runs when that profile is not [`confined`]) wrapped in [`ReplayRunner`], once `git`'s configuration is put
+/// back.
+pub fn take_patch(
+    spec: &ReplaySpec,
+    git: &GitState,
+    runner: Arc<dyn Runner>,
+    cancel: &CancelToken,
+) -> Result<String, String> {
+    let env = session_env(spec);
+    let path = env[0].trim_start_matches("PATH=").to_string();
+    let runner: Arc<dyn Runner> = Arc::new(ReplayRunner {
+        inner: runner,
+        workspace: spec.workspace.clone(),
+        env,
+    });
+    patch(&spec.workspace, &path, git, &runner, cancel)
+}
+
 /// The session's change as a binary patch against the base commit, taken inside the sandbox once the repository's
 /// configuration is put back.
 fn patch(
@@ -443,6 +469,19 @@ pub struct ReplayJob {
     pub model: String,
     pub max_tokens: u32,
     pub turn_timeout: Duration,
+    /// Set when the replay runs on this worker's own harness login (`replay_job.route = "codex-login"`): no turn is
+    /// relayed and no custody session pays; `wire`, `max_tokens` and `turn_timeout` are then unused.
+    pub login: Option<LoginJob>,
+}
+
+/// What a replay on the worker's own harness login runs with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoginJob {
+    /// The harness whose login runs the sessions (`codex`).
+    pub harness: String,
+    /// The merged hash of the kit the sessions run on (the replay's variant over the builtin), fetched for the lease
+    /// (`GET /api/v2/workers/<id>/kits/<hash>`); `None` for the builtin kit alone, which installs nothing.
+    pub session_kit: Option<String>,
 }
 
 impl ReplayJob {
@@ -456,14 +495,48 @@ impl ReplayJob {
                 .ok_or_else(|| format!("the replay job has no {what}"))
         };
         let model = job.get("model").ok_or("the replay job names no model")?;
+        let number = |v: Option<&Value>, what: &str| {
+            v.and_then(Value::as_u64)
+                .ok_or_else(|| format!("the replay job has no {what}"))
+        };
+        if kordlet_types::model_call::login_replay(spec) {
+            let harness = text(model.get("harness"), "harness")?;
+            if !kordlet_types::model_call::HARNESSES.contains(&harness.as_str()) {
+                return Err("the replay job's harness is not one a login replay runs on".into());
+            }
+            let session_kit = match job.get("session_kit") {
+                None | Some(Value::Null) => None,
+                Some(k) => Some(
+                    k.get("hash")
+                        .and_then(Value::as_str)
+                        .filter(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+                        .ok_or("the replay job's session kit is not a kit hash")?
+                        .to_string(),
+                ),
+            };
+            return Ok(ReplayJob {
+                step_id: text(spec.get("id"), "step id")?,
+                attempt: spec
+                    .get("attempt")
+                    .and_then(Value::as_i64)
+                    .ok_or("the step has no attempt")?,
+                project: text(spec.get("project"), "project")?,
+                kit_hash: text(job.get("kit_hash"), "kit")?,
+                replicates: u32::try_from(number(job.get("replicates"), "replicates")?)
+                    .ok()
+                    .filter(|r| (1..=5).contains(r))
+                    .ok_or("the replay job's replicates are 1 to 5")?,
+                wire: Wire::OpenAi,
+                model: text(model.get("model"), "model")?,
+                max_tokens: 0,
+                turn_timeout: Duration::ZERO,
+                login: Some(LoginJob { harness, session_kit }),
+            });
+        }
         let wire = match model.get("wire").and_then(Value::as_str) {
             Some("anthropic") => Wire::Anthropic,
             Some("openai") => Wire::OpenAi,
             _ => return Err("the replay job's wire is not anthropic or openai".into()),
-        };
-        let number = |v: Option<&Value>, what: &str| {
-            v.and_then(Value::as_u64)
-                .ok_or_else(|| format!("the replay job has no {what}"))
         };
         Ok(ReplayJob {
             step_id: text(spec.get("id"), "step id")?,
@@ -482,6 +555,7 @@ impl ReplayJob {
             max_tokens: u32::try_from(number(model.get("max_tokens"), "max_tokens")?)
                 .map_err(|_| "the replay job's max_tokens is too large".to_string())?,
             turn_timeout: Duration::from_secs(number(model.get("turn_timeout_s"), "turn timeout")?),
+            login: None,
         })
     }
 }
@@ -583,6 +657,13 @@ impl AttemptLink {
         })
     }
 
+    /// Reports, on a replay on this worker's own login, that `replicate`'s session starts now: the controller journals
+    /// its start (in order, one at a time, none once an oracle is out) before the worker runs anything.
+    pub fn started(&self, replicate: u32) -> Result<(), String> {
+        self.post("session-started", json!({"replicate": replicate}))
+            .map(|_| ())
+    }
+
     /// Reports that `replicate`'s session ended (`destroyed`: and its workspace is gone). The first report ends the
     /// attempt's custody session.
     pub fn ended(&self, replicate: u32, destroyed: bool) -> Result<(), String> {
@@ -668,6 +749,20 @@ pub trait RunReplay: Send + Sync {
         link: &AttemptLink,
         cancel: &CancelToken,
     ) -> Result<Value, String>;
+
+    /// [`RunReplay::run`] with the job's context, which a replay on the worker's own login runs its harness sessions
+    /// under (their start records, the job's runtime).
+    fn run_in(
+        &self,
+        job: &ReplayJob,
+        case: &SessionCase,
+        link: &AttemptLink,
+        cancel: &CancelToken,
+        ctx: &crate::run_loop::JobCtx,
+    ) -> Result<Value, String> {
+        let _ = ctx;
+        self.run(job, case, link, cancel)
+    }
 }
 
 /// The hook a worker runs `replay` jobs through: its link to the controller and the composition.
@@ -720,7 +815,7 @@ pub fn run_job(job: &crate::run_loop::Job, ctx: &mut crate::run_loop::JobCtx) ->
             }
         })
     };
-    let outcome = jobs.runner.run(&replay, &case, &link, &cancel);
+    let outcome = jobs.runner.run_in(&replay, &case, &link, &cancel, ctx);
     done.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = watcher.join();
     match outcome {
@@ -1250,6 +1345,49 @@ mod tests {
     }
 
     // The `replay` stage runs nothing without the hook; the hook is installed once; a malformed step is refused; a
+    // MC-02: a replay on the worker's own login reads its harness, its pinned model and its session kit, and needs
+    // neither a wire nor a token bound; its start is reported on its own route. A malformed one is refused.
+    #[test]
+    fn a_replay_on_the_login_is_read_with_its_harness_model_and_kit() {
+        let spec = json!({"id": "job-1", "stage": "replay", "attempt": 1, "project": "demo",
+            "replay_job": {"hidden_sha256": "c".repeat(64), "kit_hash": "kit-1", "replicates": 2,
+                "route": "codex-login", "session_kit": {"hash": "d".repeat(64), "layer": 3},
+                "model": {"harness": "codex", "model": "gpt-codex"}}});
+        let job = ReplayJob::from_spec(&spec).unwrap();
+        assert_eq!(
+            job.login,
+            Some(LoginJob {
+                harness: "codex".into(),
+                session_kit: Some("d".repeat(64)),
+            })
+        );
+        assert_eq!((job.model.as_str(), job.replicates), ("gpt-codex", 2));
+        for (pointer, bad) in [
+            ("/replay_job/model/harness", json!("claude")),
+            ("/replay_job/session_kit/hash", json!("not-a-hash")),
+            ("/replay_job/model/model", json!("")),
+        ] {
+            let mut b = spec.clone();
+            *b.pointer_mut(pointer).unwrap() = bad;
+            assert!(ReplayJob::from_spec(&b).is_err(), "{pointer}");
+        }
+        let link = Arc::new(Link {
+            posts: Default::default(),
+            answer: Ok(json!({"ok": true})),
+        });
+        let attempt = AttemptLink {
+            transport: link.clone(),
+            worker_id: "worker-1".into(),
+            step_id: "job-1".into(),
+            attempt: 1,
+            lease_token: "lease-token-0123456789abcdef".into(),
+        };
+        attempt.started(1).unwrap();
+        let posts = link.posts.lock().unwrap();
+        assert_eq!(posts[0].0, "/api/v2/workers/worker-1/attempts/job-1/session-started");
+        assert_eq!(posts[0].1["replicate"], 1);
+    }
+
     // claimed step gets its case from the controller under its lease and runs through the hook, its records the job's
     // result data.
     #[test]

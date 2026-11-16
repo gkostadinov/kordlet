@@ -250,6 +250,27 @@ pub struct JobCtx {
 }
 
 impl JobCtx {
+    /// A context whose events go nowhere, with no deadline and no steering: for a stage run outside the supervisor
+    /// (a composition's own tests).
+    pub fn detached(runtime: tokio::runtime::Handle) -> JobCtx {
+        let (events, _) = sync_channel(1);
+        JobCtx {
+            runtime,
+            cancel: CancelSignal::new(
+                Arc::new(kordlet_proc::clock::SystemClock),
+                9.0e9,
+                Arc::new(AtomicBool::new(false)),
+            ),
+            emitter: Emitter {
+                transcript: Arc::new(TranscriptBuffer::default()),
+                posting: Arc::new(AtomicBool::new(false)),
+                events,
+                deltas: None,
+            },
+            steering: None,
+        }
+    }
+
     /// Whether the job must stop now.
     pub fn cancelled(&self) -> bool {
         self.cancel.is_cancelled()

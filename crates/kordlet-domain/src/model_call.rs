@@ -28,8 +28,18 @@
 //!
 //! **Backoff** ([`after_failure`]): a call that failed with the `quota` category (the harness reported a usage or
 //! rate limit) starts or extends the backoff; a success ends the run of limits ([`after_success`]).
+//!
+//! **Candidate replays on the login.** A replay step with `replay_job.route = "codex-login"`
+//! (`crate::command::system::queue_replay`) runs one harness session per replicate on such a worker instead of the
+//! API loop on a custody-leased key. It shares the allowlist, the opt-in, the attestation, `max_concurrent` (calls
+//! and replays running together) and the backoff (a usage limit a replay hit pauses calls too, and the other way
+//! round) with the calls, but has caps of its own counted per replicate session ([`replay_admits`]:
+//! `replay_max_per_hour`, 6, and `replay_max_per_day`, 40), so a gate run never starves the improver or the
+//! consolidator of their calls. A queued one is failed unrun after `queue_wait_s` ([`expire`]). Such a replay is offered
+//! only to a worker [`replay_worker`] admits that also passes every check a replay worker passes
+//! (`crate::sched::eligible::replay_allows`).
 
-use kordlet_types::model_call::{CAPABILITY, HARNESSES, Mode, STAGE, STEP_FIELD};
+use kordlet_types::model_call::{CAPABILITY, HARNESSES, Mode, STAGE, STEP_FIELD, login_replay};
 use kordlet_types::{EntityKind, NewEvent, TsUs};
 use serde_json::{Map, Value, json};
 
@@ -85,6 +95,10 @@ pub struct Settings {
     pub backoff_max_s: u64,
     /// How long a call may wait for a worker before the worker refuses it unrun.
     pub queue_wait_s: u64,
+    /// Candidate replay sessions on a worker's login (`replay_job.route` `codex-login`) queued per rolling hour and
+    /// day, counted per replicate (each is one harness session). Their own caps, apart from the calls'.
+    pub replay_max_per_hour: u32,
+    pub replay_max_per_day: u32,
 }
 
 impl Settings {
@@ -94,7 +108,7 @@ impl Settings {
             return Ok(None);
         };
         let obj = section.as_object().ok_or("model_calls must be a table")?;
-        const KEYS: [&str; 9] = [
+        const KEYS: [&str; 11] = [
             "workers",
             "harness",
             "controller_machine",
@@ -104,6 +118,8 @@ impl Settings {
             "backoff_s",
             "backoff_max_s",
             "queue_wait_s",
+            "replay_max_per_hour",
+            "replay_max_per_day",
         ];
         if let Some(k) = obj.keys().find(|k| !KEYS.contains(&k.as_str())) {
             return Err(format!("model_calls.{k} is not a setting"));
@@ -156,6 +172,8 @@ impl Settings {
             return Err("model_calls.backoff_max_s must not be below backoff_s".into());
         }
         let queue_wait_s = number("queue_wait_s", 1_800, 60..=86_400)?;
+        let replay_max_per_hour = number("replay_max_per_hour", 6, 1..=200)?;
+        let replay_max_per_day = number("replay_max_per_day", 40, 1..=2_000)?;
         Ok(Some(Settings {
             workers,
             harness,
@@ -166,6 +184,8 @@ impl Settings {
             backoff_s,
             backoff_max_s,
             queue_wait_s,
+            replay_max_per_hour: replay_max_per_hour as u32,
+            replay_max_per_day: replay_max_per_day as u32,
         }))
     }
 
@@ -185,6 +205,9 @@ pub struct State {
     pub backoff_reason: Option<String>,
     /// Usage-limit failures in a row.
     pub limits_in_a_row: u32,
+    /// When each replay session on a worker's login of the last day was queued (one entry per replicate), oldest
+    /// first.
+    pub replays: Vec<i64>,
 }
 
 impl State {
@@ -205,12 +228,25 @@ impl State {
                 .and_then(Value::as_u64)
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(0),
+            replays: v
+                .get("replays")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_i64).collect())
+                .unwrap_or_default(),
         }
     }
 
     pub fn to_json(&self) -> Value {
         json!({"recent": self.recent, "backoff_until_us": self.backoff_until_us,
-            "backoff_reason": self.backoff_reason, "limits_in_a_row": self.limits_in_a_row})
+            "backoff_reason": self.backoff_reason, "limits_in_a_row": self.limits_in_a_row,
+            "replays": self.replays})
+    }
+
+    /// Replay sessions on a worker's login queued in the hour and the day before `now`.
+    pub fn replays_used(&self, now: TsUs) -> (usize, usize) {
+        let hour = self.replays.iter().filter(|t| now.0 - **t < HOUR_US).count();
+        let day = self.replays.iter().filter(|t| now.0 - **t < DAY_US).count();
+        (hour, day)
     }
 
     /// Calls queued in the hour and the day before `now`.
@@ -235,10 +271,21 @@ pub fn status(view: &dyn View, config: &Config, now: TsUs) -> Value {
     let (hour, day) = state.used(now);
     let running = view.running_steps().iter().filter(|s| s.stage() == STAGE).count();
     let queued = view.queued_steps().iter().filter(|s| s.stage() == STAGE).count();
+    let login = |steps: Vec<crate::entities::step::Step>| {
+        steps
+            .iter()
+            .filter(|s| s.stage() == crate::entities::step::REPLAY_STAGE && login_replay(&s.to_v1()))
+            .count()
+    };
+    let (replay_hour, replay_day) = state.replays_used(now);
     json!({"configured": true, "workers": settings.workers, "harness": settings.harness,
         "cost_basis": "subscription",
         "caps": {"max_per_hour": settings.max_per_hour, "max_per_day": settings.max_per_day,
             "max_concurrent": settings.max_concurrent},
+        "replays": {"caps": {"max_per_hour": settings.replay_max_per_hour,
+                "max_per_day": settings.replay_max_per_day},
+            "used": {"hour": replay_hour, "day": replay_day},
+            "running": login(view.running_steps()), "queued": login(view.queued_steps())},
         "used": {"hour": hour, "day": day}, "running": running, "queued": queued,
         "backoff_until_us": state.backing_off(now), "backoff_reason": state.backoff_reason,
         "limits_in_a_row": state.limits_in_a_row})
@@ -304,6 +351,98 @@ pub fn admits(view: &dyn View, config: &Config, now: TsUs) -> Result<Settings, R
         )));
     }
     Ok(settings)
+}
+
+/// Whether a candidate replay of `replicates` sessions may be queued on a worker's login now
+/// (`crate::command::system::queue_replay` with route `codex-login`): model calls are configured, no backoff
+/// is in force (a usage limit any call or replay hit pauses them all: they share one subscription), and the
+/// replays' own caps ([`Settings::replay_max_per_hour`], [`Settings::replay_max_per_day`], counted per replicate)
+/// leave room for all of them.
+pub fn replay_admits(view: &dyn View, config: &Config, now: TsUs, replicates: u32) -> Result<Settings, Rejection> {
+    let settings = Settings::of(config).ok_or_else(|| {
+        Rejection::Forbidden("Replays on a worker's login need model calls configured ([policy.model_calls])".into())
+    })?;
+    let state = State::of(view);
+    if let Some(until) = state.backing_off(now) {
+        return Err(Rejection::Conflict(format!(
+            "Model calls and replays on a worker's login back off until {} after a usage limit",
+            kordlet_types::rfc3339(TsUs(until))
+        )));
+    }
+    let (hour, day) = state.replays_used(now);
+    let n = replicates as usize;
+    if hour + n > settings.replay_max_per_hour as usize {
+        return Err(Rejection::Conflict(format!(
+            "The hour's cap of replay sessions on a worker's login ({}) is reached",
+            settings.replay_max_per_hour
+        )));
+    }
+    if day + n > settings.replay_max_per_day as usize {
+        return Err(Rejection::Conflict(format!(
+            "The day's cap of replay sessions on a worker's login ({}) is reached",
+            settings.replay_max_per_day
+        )));
+    }
+    Ok(settings)
+}
+
+/// The caps' ledger with `replicates` replay sessions queued at `now` ([`replay_admits`] passed): the event that
+/// records them.
+pub fn count_replay(view: &dyn View, now: TsUs, replicates: u32) -> NewEvent {
+    let mut state = State::of(view);
+    state.replays.retain(|t| now.0 - *t < DAY_US);
+    state.replays.extend(std::iter::repeat_n(now.0, replicates as usize));
+    crate::entities::settings::put(STATE_SETTING, state.to_json())
+}
+
+/// When a queued replay on a worker's login stops waiting for a worker (`replay_job.expires_at`, v1 seconds): it is
+/// queued for at most `queue_wait_s`.
+pub fn replay_expires_at(settings: &Settings, now: TsUs) -> f64 {
+    crate::lease::v1_time(now) + settings.queue_wait_s as f64
+}
+
+/// Whether the replay on a worker's login `job` (its step document) waited past its `replay_job.expires_at`.
+pub fn replay_expired(job: &Value, now: TsUs) -> bool {
+    job.pointer("/replay_job/expires_at")
+        .and_then(Value::as_f64)
+        .is_none_or(|t| t <= crate::lease::v1_time(now))
+}
+
+/// The running sessions on a worker's login among `running` (the running steps' documents): model calls and replays
+/// on the login, which share `max_concurrent`.
+fn login_busy(running: &[Value]) -> usize {
+    running
+        .iter()
+        .filter(|j| {
+            let stage = j.get("stage").and_then(Value::as_str);
+            stage == Some(STAGE) || (stage == Some(crate::entities::step::REPLAY_STAGE) && login_replay(j))
+        })
+        .count()
+}
+
+/// Why no worker may take the replay on a worker's login `job` now, if none may: not configured, past its
+/// `expires_at`, a backoff in force, or `max_concurrent` sessions on the login (calls and replays together) running.
+pub fn replay_gate(view: &dyn View, config: &Config, job: &Value, running: &[Value], now: TsUs) -> Option<String> {
+    let Some(settings) = Settings::of(config) else {
+        return Some("model calls are not configured".into());
+    };
+    if replay_expired(job, now) {
+        return Some("the replay waited past its deadline".into());
+    }
+    if let Some(until) = State::of(view).backing_off(now) {
+        return Some(format!(
+            "model calls back off until {}",
+            kordlet_types::rfc3339(TsUs(until))
+        ));
+    }
+    let busy = login_busy(running);
+    if busy >= settings.max_concurrent as usize {
+        return Some(format!(
+            "{busy} of {} sessions on a worker's login are running",
+            settings.max_concurrent
+        ));
+    }
+    None
 }
 
 /// [`command::system::Cmd::QueueModelCall`](crate::command::system::Cmd::QueueModelCall): one model call as a run
@@ -450,18 +589,29 @@ pub fn expire(ctx: &mut Ctx<'_>) -> Vec<NewEvent> {
         .view
         .queued_steps()
         .into_iter()
-        .filter(|s| s.stage() == STAGE && expired(&s.to_v1(), ctx.now))
+        .filter(|s| {
+            let doc = s.to_v1();
+            (s.stage() == STAGE && expired(&doc, ctx.now))
+                || (s.stage() == crate::entities::step::REPLAY_STAGE
+                    && login_replay(&doc)
+                    && replay_expired(&doc, ctx.now))
+        })
         .collect();
     for step in due {
         let Some(run) = ctx.view.run(step.run_id()) else {
             continue;
         };
-        let summary = "The model call waited past its deadline for a worker; it was not run.";
+        let stage = step.stage().to_string();
+        let summary = if stage == STAGE {
+            "The model call waited past its deadline for a worker; it was not run."
+        } else {
+            "The replay waited past its deadline for a worker on its login; it was not run."
+        };
         let mut set = Map::new();
         set.insert("status".into(), Value::from("failed"));
         set.insert(
             "result".into(),
-            json!({"ok": false, "summary": summary, "error": "model_call_expired",
+            json!({"ok": false, "summary": summary, "error": if stage == STAGE { "model_call_expired" } else { "replay_expired" },
                 "data": {"failure": {"category": "runtime", "message": summary}}}),
         );
         set.insert("finished_at".into(), Value::from(crate::lease::v1_now(ctx.now)));
@@ -473,7 +623,7 @@ pub fn expire(ctx: &mut Ctx<'_>) -> Vec<NewEvent> {
         )];
         let mut data = Map::new();
         data.insert("job_id".into(), Value::from(step.id()));
-        data.insert("stage".into(), Value::from(STAGE));
+        data.insert("stage".into(), Value::from(stage.as_str()));
         data.insert("summary".into(), Value::from(summary));
         events.extend(v1_event("job.failed", data, Some(run.id())));
         let all: Vec<NewEvent> = out.iter().chain(events.iter()).cloned().collect();
@@ -501,10 +651,8 @@ pub fn gate(view: &dyn View, config: &Config, job: &Value, running: &[Value], no
             kordlet_types::rfc3339(TsUs(until))
         ));
     }
-    let busy = running
-        .iter()
-        .filter(|j| j.get("stage").and_then(Value::as_str) == Some(STAGE))
-        .count();
+    // Calls and replays on the login share it: both count toward `max_concurrent`.
+    let busy = login_busy(running);
     if busy >= settings.max_concurrent as usize {
         return Some(format!("{busy} of {} model calls are running", settings.max_concurrent));
     }
@@ -528,35 +676,13 @@ pub fn worker_allows(
     running: &[Value],
     now: TsUs,
 ) -> Result<(), String> {
-    let settings = Settings::of(config).ok_or("model calls are not configured")?;
-    let id = w.get("id").and_then(Value::as_str).unwrap_or_default();
-    if !settings.workers.iter().any(|x| x == id) {
-        return Err("the worker is not one model calls may run on".into());
-    }
-    if !strings(w.get("capabilities")).contains(&CAPABILITY) {
-        return Err("the worker has not opted in to model calls".into());
-    }
     let harness = job
         .get(STEP_FIELD)
         .and_then(|m| m.get("harness"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if harness != settings.harness || !strings(w.get("harnesses")).contains(&harness) {
-        return Err(format!("the worker does not offer {harness}"));
-    }
-    if let Some(node) = view.node(id).map(|n| n.to_v1())
-        && (node.get("revoked").is_some_and(crate::entities::run::truthy)
-            || node.get("enabled") == Some(&Value::Bool(false)))
-    {
-        return Err("the worker's node is disabled".into());
-    }
-    let machine = w.get("machine").and_then(Value::as_str).unwrap_or_default();
-    let named = machine.is_empty()
-        || settings
-            .controller_machine
-            .as_deref()
-            .is_some_and(|m| machine.eq_ignore_ascii_case(m));
-    not_the_controllers_user(view, id, named, now)?;
+    login_worker(view, config, harness, w, now)?;
+    let id = w.get("id").and_then(Value::as_str).unwrap_or_default();
     match crate::sched::eligible::last_seen(view, w) {
         Some(seen) if now.0 as f64 / 1e6 - seen <= config.fresh_seconds as f64 => {}
         _ => return Err("the worker is offline".into()),
@@ -572,6 +698,52 @@ pub fn worker_allows(
         return Err("the worker is at capacity".into());
     }
     Ok(())
+}
+
+/// Whether the worker `w` (its registration document) may run sessions on its `harness` login for Kordlet:
+/// allowlisted, opted in locally, offering `harness` (the configured one), its node enabled, and not root or the
+/// controller's own OS user on the controller's host, as its fresh link beat attests. Neither whether it is online nor
+/// its capacity: [`worker_allows`] and the scheduler check those.
+pub fn login_worker(view: &dyn View, config: &Config, harness: &str, w: &Value, now: TsUs) -> Result<(), String> {
+    let settings = Settings::of(config).ok_or("model calls are not configured")?;
+    let id = w.get("id").and_then(Value::as_str).unwrap_or_default();
+    if !settings.workers.iter().any(|x| x == id) {
+        return Err("the worker is not one model calls may run on".into());
+    }
+    if !strings(w.get("capabilities")).contains(&CAPABILITY) {
+        return Err("the worker has not opted in to model calls".into());
+    }
+    if harness != settings.harness || !strings(w.get("harnesses")).contains(&harness) {
+        return Err(format!("the worker does not offer {harness}"));
+    }
+    if let Some(node) = view.node(id).map(|n| n.to_v1())
+        && (node.get("revoked").is_some_and(crate::entities::run::truthy)
+            || node.get("enabled") == Some(&Value::Bool(false)))
+    {
+        return Err("the worker's node is disabled".into());
+    }
+    let machine = w.get("machine").and_then(Value::as_str).unwrap_or_default();
+    let named = machine.is_empty()
+        || settings
+            .controller_machine
+            .as_deref()
+            .is_some_and(|m| machine.eq_ignore_ascii_case(m));
+    not_the_controllers_user(view, id, named, now)
+}
+
+/// Whether the worker `worker_id` may run the replay on its login `job` (its step document): [`login_worker`] for the
+/// replay's harness. The scheduler asks it besides `crate::sched::eligible::replay_allows` (a replay worker's own
+/// attestation: dedicated user, egress, canary), and every attempt route asks it again.
+pub fn replay_worker(view: &dyn View, config: &Config, job: &Value, worker_id: &str, now: TsUs) -> Result<(), String> {
+    let harness = job
+        .pointer("/replay_job/model/harness")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let w = view
+        .worker(worker_id)
+        .map(|w| w.to_v1())
+        .ok_or("the worker is not registered")?;
+    login_worker(view, config, harness, &w, now)
 }
 
 /// Whether two boot identities name one host's boot: the same kernel boot id, or two boot times (`up:<secs>`) within
@@ -1085,5 +1257,187 @@ mod tests {
         );
         assert_eq!(State::of(&w.view).backing_off(w.now), None);
         assert_eq!(status(&w.view, &w.config, w.now)["used"]["hour"], 4);
+    }
+
+    // ---- MC-02: candidate replays on a worker's login. ----
+
+    /// Isolated custody, and the controller's record of the owner's login uid (501) on worker-1's and worker-2's hosts.
+    fn replay_world(extra: Value) -> World {
+        let mut w = World::new();
+        configured(&mut w, extra);
+        use crate::sched::eligible::{CUSTODY_FACT, CUSTODY_ID, CUSTODY_KIND, REPLAY_OWNER_UIDS};
+        w.view.volatile.insert(
+            (CUSTODY_KIND.as_str().into(), CUSTODY_ID.into(), CUSTODY_FACT.into()),
+            json!({"isolation": "isolated", "reason": null}),
+        );
+        w.commit(&Decision::events(vec![crate::entities::settings::put(
+            REPLAY_OWNER_UIDS,
+            json!({"worker-1": 501, "worker-2": 501}),
+        )]));
+        w
+    }
+
+    /// `id` is an attested replay worker on macOS enrolled for `demo` (dedicated user 1001, egress, a fresh canary),
+    /// and, with `login`, opted in to model calls and attesting its user and host for them.
+    fn replay_worker(w: &mut World, id: &str, login: bool) {
+        let mut capabilities = vec![json!("os:macos")];
+        if login {
+            capabilities.push(json!(CAPABILITY));
+        }
+        let doc = json!({"id": id, "machine": format!("host-{id}"), "harnesses": ["codex"], "projects": ["demo"],
+            "capacity": 1, "capabilities": capabilities, "registered_at": "2023-11-14T22:00:00+00:00"});
+        w.view.put(&Worker::from_v1(&doc).unwrap());
+        w.view.seen.insert(id.to_string(), w.now);
+        w.view.volatile.insert(
+            ("link".into(), id.into(), crate::command::link::REPLAY_ATTESTED.into()),
+            json!({"os": "macos", "egress_enforced": true, "canary_at_us": w.now.0 - 3_600_000_000,
+                "dedicated_user": true, "uid": 1001, "at": w.now.0}),
+        );
+        if login {
+            attest(w, id, 1001, &format!("boot-{id}"));
+        }
+    }
+
+    fn login_replay(key: &str) -> Value {
+        json!({"project": "demo", "hidden_sha256": "c".repeat(64), "kit_hash": "kit-1", "replicates": 2,
+            "model": {"harness": "codex", "model": "gpt-codex"}, "route": "codex-login", "idempotency_key": key})
+    }
+
+    fn queue_replay(w: &mut World, b: Value) -> Result<Decision, Rejection> {
+        decide(
+            &mut w.ctx(),
+            Submission::new(
+                Command::System(Cmd::QueueReplay { body: body(b) }),
+                Actor::new(EVAL_ACTOR),
+            ),
+        )
+    }
+
+    fn replay_queued(w: &mut World, b: Value) -> String {
+        let d = queue_replay(w, b).unwrap();
+        w.commit(&d);
+        if let Some(idem) = &d.idem {
+            w.view
+                .idem
+                .insert((idem.scope.clone(), idem.key.clone()), idem.receipt.clone());
+        }
+        let AnyReply::V1(reply) = &d.reply else { panic!() };
+        reply["job_id"].as_str().unwrap().to_string()
+    }
+
+    // The route is chosen by the request: a replay on a worker's login carries no lease terms, names its harness and
+    // pinned model only, waits at most `queue_wait_s`, and counts its replicates against the replays' own caps (never
+    // the calls'); nothing is queued without model calls configured; only it names a session kit.
+    #[test]
+    fn a_replay_on_a_workers_login_is_queued_without_terms_within_its_own_caps() {
+        let mut w = replay_world(json!({}));
+        w.config.v1.remove(CONFIG_KEY);
+        assert!(matches!(
+            queue_replay(&mut w, login_replay("r:0")),
+            Err(Rejection::Forbidden(_))
+        ));
+        let mut w = replay_world(json!({"replay_max_per_hour": 3, "queue_wait_s": 600}));
+        let mut with_terms = login_replay("r:1");
+        with_terms["terms"] = json!({"provider": "p", "models": ["m"], "spend_cap_usd": 1.0});
+        let mut wired = login_replay("r:1");
+        wired["model"]["wire"] = json!("openai");
+        let mut custody_kit = login_replay("r:1");
+        custody_kit.as_object_mut().unwrap().remove("route");
+        custody_kit["session_kit"] = json!({"hash": "a".repeat(64), "layer": 3});
+        let mut other_route = login_replay("r:1");
+        other_route["route"] = json!("api-key");
+        for bad in [with_terms, wired, custody_kit, other_route] {
+            assert!(queue_replay(&mut w, bad.clone()).is_err(), "{bad}");
+        }
+        let job = replay_queued(&mut w, login_replay("r:1"));
+        let step = w.view.step(&job).unwrap().to_v1();
+        assert_eq!(
+            step["replay_job"]["route"],
+            kordlet_types::model_call::LOGIN_REPLAY_ROUTE
+        );
+        assert_eq!(
+            step["replay_job"]["model"],
+            json!({"harness": "codex", "model": "gpt-codex"})
+        );
+        assert!(step.get("replay_terms").is_none(), "{step}");
+        assert_eq!(
+            step["replay_job"]["expires_at"].as_f64(),
+            Some(crate::lease::v1_time(w.now) + 600.0)
+        );
+        let state = State::of(&w.view);
+        assert_eq!((state.replays_used(w.now), state.used(w.now)), ((2, 2), (0, 0)));
+        // A repeat under its key is the same replay, counted once; two more sessions would pass the hour's cap of 3.
+        assert_eq!(replay_queued(&mut w, login_replay("r:1")), job);
+        assert!(matches!(
+            queue_replay(&mut w, login_replay("r:2")),
+            Err(Rejection::Conflict(t)) if t.contains("hour")
+        ));
+        w.advance(3_601.0);
+        replay_queued(&mut w, login_replay("r:2"));
+        assert_eq!(status(&w.view, &w.config, w.now)["replays"]["used"]["day"], 4);
+    }
+
+    // A replay on a worker's login goes only to a worker that passes every replay check and is also allowlisted,
+    // opted in and attested as a model-call worker; it shares `max_concurrent` with the model calls; it relays no turn
+    // to custody, so it opens no custody session; a usage limit it reports backs every call and replay off; one that
+    // waits past its deadline is failed unrun by the tick.
+    #[test]
+    fn a_replay_on_a_workers_login_goes_to_an_allowlisted_attested_worker_and_shares_the_backoff() {
+        let mut w = replay_world(json!({"workers": ["worker-1"], "backoff_s": 600, "max_per_hour": 50}));
+        replay_worker(&mut w, "worker-2", true);
+        replay_worker(&mut w, "worker-1", false);
+        let job = replay_queued(&mut w, login_replay("r:1"));
+        assert!(claim(&mut w, "worker-2").is_none(), "not allowlisted");
+        assert!(claim(&mut w, "worker-1").is_none(), "not opted in to model calls");
+        replay_worker(&mut w, "worker-1", true);
+        let held = claim(&mut w, "worker-1").expect("an allowlisted, attested replay worker takes it");
+        assert_eq!(held["id"], job.as_str());
+        assert!(crate::sched::eligible::replay_allows(&w.view, "worker-1", w.now).is_ok());
+        // While it runs on the login, no model call starts (max_concurrent 1).
+        queued(&mut w, EVAL_ACTOR, call(EVAL_ACTOR));
+        opted_in(&mut w, "worker-3", "host-c");
+        w.config.v1.insert(
+            CONFIG_KEY.into(),
+            json!({"workers": ["worker-1", "worker-3"], "controller_machine": "ctl-host", "backoff_s": 600,
+                "max_per_hour": 50}),
+        );
+        assert!(
+            claim(&mut w, "worker-3").is_none(),
+            "the login's one session is the replay"
+        );
+        // The worker reports the replay with a usage limit: every call and replay backs off.
+        finish(
+            &mut w,
+            "worker-1",
+            &held,
+            json!({"ok": true, "summary": "Replayed 0 of 2 replicates.",
+                "data": {"records": [], "cost_basis": "subscription",
+                    "failure": {"category": "quota", "message": "a session hit a usage limit"}}}),
+        );
+        assert_eq!(w.view.step(&job).unwrap().to_v1()["status"], "succeeded");
+        assert!(State::of(&w.view).backing_off(w.now).is_some());
+        assert!(matches!(
+            queue_replay(&mut w, login_replay("r:2")),
+            Err(Rejection::Conflict(t)) if t.contains("back off")
+        ));
+        assert!(
+            claim(&mut w, "worker-3").is_none(),
+            "the call waits through the backoff"
+        );
+        // After the backoff, a replay that then waits past its deadline is failed unrun.
+        w.advance(601.0);
+        let late = replay_queued(&mut w, login_replay("r:3"));
+        w.advance(1_801.0);
+        let tick = decide(
+            &mut w.ctx(),
+            Submission::new(Command::System(Cmd::Tick), Actor::new("system")),
+        )
+        .unwrap();
+        w.commit(&tick);
+        let step = w.view.step(&late).unwrap().to_v1();
+        assert_eq!(
+            (step["status"].as_str(), step["result"]["error"].as_str()),
+            (Some("failed"), Some("replay_expired"))
+        );
     }
 }

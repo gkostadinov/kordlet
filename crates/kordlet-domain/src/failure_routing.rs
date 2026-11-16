@@ -272,14 +272,22 @@ pub fn try_on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<N
     if run_row.get("kind") == &json!(crate::command::system::REPLAY_RUN_KIND)
         && stage == crate::entities::step::REPLAY_STAGE
     {
-        // A candidate replay is not retried or recovered: an unscored replay is the eval role's to judge.
-        return Ok(crate::pipeline::finish_run(
+        // A candidate replay is not retried or recovered: an unscored replay is the eval role's to judge. One on a
+        // worker's login that hit a usage limit backs every model call and replay off, as a model call does.
+        let doc = job.value();
+        let mut events = if kordlet_types::model_call::login_replay(&doc) {
+            crate::model_call::after_failure(ctx, &doc)
+        } else {
+            Vec::new()
+        };
+        events.extend(crate::pipeline::finish_run(
             ctx,
             run,
             crate::entities::run::RunStatus::Failed,
             &summary,
             None,
         ));
+        return Ok(events);
     }
     if run_row.get("kind") == &json!(crate::command::system::ARCHIVE_RUN_KIND) && stage == "archive" {
         // An archive import (P6-06) is not retried: its result says what was missing.

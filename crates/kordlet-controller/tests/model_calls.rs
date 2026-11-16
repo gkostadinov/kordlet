@@ -311,3 +311,118 @@ async fn a_usage_limit_backs_off_the_next_call() {
     assert!(refused["error"].as_str().unwrap().contains("back off"), "{refused}");
     h.shutdown().await;
 }
+
+/// A variant kit of layer L3 with one rubric: its hash and its files as `kit-put` sends them.
+fn l3_variant() -> (String, Value) {
+    use kordlet_kit::format::{KitFile, KitTree};
+    let mut files = serde_json::Map::new();
+    files.insert(
+        "kit.toml".into(),
+        json!(format!(
+            "id = \"demo\"\nlayer = \"L3\"\nparent = \"{}\"\ncontext_cost = 0\n",
+            "a".repeat(64)
+        )),
+    );
+    files.insert("review/rubric.md".into(), json!("Check the tests."));
+    let mut tree = KitTree::new();
+    for (path, text) in &files {
+        tree.insert(path.clone(), KitFile::text(text.as_str().unwrap()));
+    }
+    (kordlet_kit::hash::tree_hash(&tree), Value::Object(files))
+}
+
+// MC-02: a replay on a worker's login queued over the eval channel: its hidden material stays in the content store
+// as a custody replay's does; the controller names the session's kit itself (the candidate variant on its scope's
+// layer over the builtin, by the hash that merge resolves to; none for the builtin kit); a replay of the custody route
+// may not name a kit scope; no lease terms reach the step; and before it ran, `replay-result` settles nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_on_a_workers_login_names_its_session_kit_and_keeps_its_case_hidden() {
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let clock = ManualClock::at(T0);
+    let journal = open_journal(data.path(), clock.clone());
+    let mut cfg = config();
+    cfg.run_dir = Some(run.path().to_path_buf());
+    cfg.domain = kordlet_domain::config::Config::from_v1(&json!({
+        "projects": {"demo": {"allowed_harnesses": ["codex"]}},
+        "model_calls": {"workers": ["worker-1"], "controller_machine": "ctl-host"}}));
+    let h = start(journal.clone(), clock, cfg, Extensions::default());
+    let isolated = kordlet_secrets::custody::CustodyCheck {
+        isolation: kordlet_secrets::custody::CustodyIsolation::Isolated,
+        reason: None,
+    };
+    kordlet_controller::release::record_custody(&journal, isolated, kordlet_types::TsUs(T0)).unwrap();
+    let dir = run.path().to_path_buf();
+    let (variant, files) = l3_variant();
+    let put = eval_call(
+        dir.clone(),
+        json!({"op": "kit-put", "scope": "project:demo", "variant": variant, "files": files}),
+    )
+    .await;
+    assert_eq!(put["ok"], true, "{put}");
+    let replay = |kit: &str, key: &str| {
+        json!({"project": "demo", "kit_hash": kit, "kit_scope": "project:demo", "replicates": 1,
+            "route": "codex-login", "idempotency_key": key,
+            "case": {"case_id": "case-hidden-9", "card_id": "card-9", "base_commit": "b".repeat(40),
+                "accepted_commit": "d".repeat(40), "brief": "The hidden brief 93.", "base_time_us": 5},
+            "oracle": {"files": [], "checks": [{"name": "t", "argv": ["true"]}]},
+            "model": {"harness": "codex", "model": "gpt-codex"}})
+    };
+    let queued = eval_call(
+        dir.clone(),
+        json!({"op": "queue-replay", "replay": replay(&variant, "r:1")}),
+    )
+    .await;
+    assert_eq!(queued["ok"], true, "{queued}");
+    let step = h.live().step(queued["job_id"].as_str().unwrap()).unwrap().to_v1();
+    let store = kordlet_kit::store::KitStore::new(h.journal().cas());
+    let merged = kordlet_kit::layers::resolve_variants(&[(kordlet_kit::format::Layer::L3, variant.clone())], &store)
+        .unwrap()
+        .hash;
+    assert_eq!(
+        step["replay_job"]["session_kit"],
+        json!({"hash": merged, "layer": 3}),
+        "{step}"
+    );
+    assert!(step.get("replay_terms").is_none());
+    let text = step.to_string();
+    assert!(
+        !text.contains("hidden brief 93") && !text.contains("case-hidden-9"),
+        "{text}"
+    );
+    let hidden = admin_sock::hidden_of(&h.journal().cas(), &step).unwrap();
+    assert_eq!(hidden.case["brief"], "The hidden brief 93.");
+
+    // The builtin kit needs no session kit; a custody replay names no kit scope; the controller names the session kit.
+    let builtin = kordlet_kit::Kit::load_embedded().hash();
+    let plain = eval_call(
+        dir.clone(),
+        json!({"op": "queue-replay", "replay": replay(&builtin, "r:2")}),
+    )
+    .await;
+    let step = h.live().step(plain["job_id"].as_str().unwrap()).unwrap().to_v1();
+    assert_eq!(step["replay_job"]["session_kit"], Value::Null, "{step}");
+    let mut custody = replay(&builtin, "r:3");
+    custody.as_object_mut().unwrap().remove("route");
+    custody["model"] = json!({"wire": "openai", "model": "m", "max_tokens": 10, "turn_timeout_s": 60});
+    custody["terms"] = json!({"provider": "p", "models": ["m"], "spend_cap_usd": 1.0});
+    let refused = eval_call(dir.clone(), json!({"op": "queue-replay", "replay": custody})).await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    let mut forged = replay(&builtin, "r:4");
+    forged["session_kit"] = json!({"hash": "e".repeat(64), "layer": 3});
+    let refused = eval_call(dir.clone(), json!({"op": "queue-replay", "replay": forged})).await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    let unheld = eval_call(
+        dir.clone(),
+        json!({"op": "queue-replay", "replay": replay(&"f".repeat(64), "r:5")}),
+    )
+    .await;
+    assert_eq!(unheld["ok"], false, "a kit the controller does not hold: {unheld}");
+    let read = eval_call(dir.clone(), json!({"op": "replay-result", "job_id": queued["job_id"]})).await;
+    assert_eq!(
+        (&read["status"], &read["settled"]),
+        (&json!("queued"), &Value::Null),
+        "{read}"
+    );
+    h.shutdown().await;
+}

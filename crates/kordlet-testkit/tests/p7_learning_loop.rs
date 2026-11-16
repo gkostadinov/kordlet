@@ -221,7 +221,14 @@ impl FakeReplays {
         kordlet_domain::command::system::replay_case(&replay["case"]).map_err(|e| format!("rejected: {e:?}"))?;
         kordlet_types::link::ReplayOracle::from_json(&replay["oracle"])?;
         assert_eq!(replay["project"], "demo");
-        assert_eq!(replay["terms"]["provider"], "p");
+        if replay["route"] == "codex-login" {
+            // On a worker's login: no lease terms, the pinned model for both arms, the kit named with its scope.
+            assert!(replay.get("terms").is_none(), "{replay}");
+            assert_eq!(replay["model"], json!({"harness": "codex", "model": "gpt-codex"}));
+            assert_eq!(replay["kit_scope"], SCOPE);
+        } else {
+            assert_eq!(replay["terms"]["provider"], "p");
+        }
         // The controller answers a replay queued under its key with that replay's step.
         let key = &replay["idempotency_key"];
         assert!(key.is_string(), "every replay is queued under its key");
@@ -241,9 +248,11 @@ impl FakeReplays {
         let kit = replay["kit_hash"].as_str().unwrap();
         let case = replay["case"]["case_id"].as_str().unwrap();
         let passed = (self.passes)(kit, case);
+        // The controller answers a replay on a worker's login at no cost, settled as subscription use.
+        let each = if replay["route"] == "codex-login" { 0.0 } else { 0.1 };
         let records = (0..replay["replicates"].as_u64().unwrap())
             .map(|r| {
-                json!({"replicate": r, "oracle_passed": passed, "findings": 0, "cost_usd": 0.1, "wall_s": 60.0,
+                json!({"replicate": r, "oracle_passed": passed, "findings": 0, "cost_usd": each, "wall_s": 60.0,
                     "violations": [], "judge": "oracle", "model_version": ""})
             })
             .collect::<Vec<Value>>();
@@ -251,7 +260,7 @@ impl FakeReplays {
             status: "succeeded".into(),
             finished: true,
             settled: true,
-            settled_usd: Some(0.1 * records.len() as f64),
+            settled_usd: Some(each * records.len() as f64),
             records,
         })
     }
@@ -279,6 +288,7 @@ impl ReplayMaterial for FixedOracle {
 /// The replay lane's settings: two replicates of at most 16 gate cases per arm, on a metered account of provider `p`.
 fn replay_settings() -> ReplaySettings {
     ReplaySettings {
+        route: kordlet_eval::role::ReplayRoute::Custody,
         provider: "p".into(),
         account: None,
         wire: "openai".into(),
@@ -957,6 +967,70 @@ async fn a_candidate_that_fails_its_replays_is_rejected_and_recorded() {
     o = pass(o, &w.data, w.clock.us());
     assert_eq!(lane.lock().unwrap().jobs.len(), queued);
     assert!(kit_doc(&h)["champion"].is_null());
+    release(o);
+    h.shutdown().await;
+}
+
+/// MC-02: the same loop with `[replay] route = "codex-login"` and no metered allowance at all: the improver proposes,
+/// every replay of both arms goes to an allowlisted worker's own Codex login (the fake lane checks each request: the
+/// route, the same pinned model, the kit's scope, no lease terms), the gate passes the candidate on the records, the
+/// owner's G4 waiver lets the decision through, and the canary starts in `auto`; the metered ledger is never written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_learning_loop_gates_on_replays_on_a_workers_login_end_to_end() {
+    let (w, journal) = world(true);
+    let forge_dir = tempfile::tempdir().unwrap();
+    let forge = provider(forge_dir.path());
+    let h = start(journal, w.clock.clone(), &w.run);
+    let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let builtin = kordlet_eval::improver::builtin_root();
+    let lane = replays(move |kit, case| kit != builtin || case.ends_with(['0', '2', '4', '6', '8', 'a', 'c', 'e']));
+    let settings = ReplaySettings {
+        route: kordlet_eval::role::ReplayRoute::CodexLogin,
+        provider: String::new(),
+        wire: String::new(),
+        model: "gpt-codex".into(),
+        case_usd: 0.0,
+        ..replay_settings()
+    };
+    settings.check().expect("login replay settings");
+    let o = role(&w, &forge.url(), &fail_next, &lane)
+        .with_replays(settings, Box::new(FixedOracle))
+        .with_metered_eval_usd(0.0);
+    let (mut o, candidate) = to_auto(&w, &h, &forge, o).await;
+
+    let run = fact(&o, &format!("{}{SCOPE}", kordlet_eval::role::GATE_RUN_FACT));
+    assert_eq!(
+        (run["running"].clone(), run["queued"].clone()),
+        (json!("gate"), json!(32)),
+        "{run}"
+    );
+    {
+        let lane = lane.lock().unwrap();
+        assert_eq!(lane.on(&candidate), 16);
+        assert!(
+            lane.jobs
+                .iter()
+                .all(|j| j["route"] == "codex-login" && j.get("terms").is_none())
+        );
+    }
+    w.clock.advance(10 * MINUTE);
+    o = pass(o, &w.data, w.clock.us());
+    let run = fact(&o, &format!("{}{SCOPE}", kordlet_eval::role::GATE_RUN_FACT));
+    assert_eq!(run["verdict"], "pass", "{run}");
+    assert_eq!(proposals(&o, "pass").len(), 1);
+    let gate = fact(&o, &format!("{}{SCOPE}", kordlet_eval::role::GATE_FACT));
+    assert!(
+        gate["reasons"].to_string().contains(kordlet_eval::role::G4_WAIVED),
+        "{gate}"
+    );
+    assert_eq!(
+        fact(&o, kordlet_eval::role::METERED_LEDGER_FACT),
+        Value::Null,
+        "replays on the login never touch the metered ledger"
+    );
+    let doc = kit_doc(&h);
+    assert_eq!(doc["champion"], json!(candidate), "{doc}");
+    assert_eq!(doc["canary"]["phase"], "canary", "{doc}");
     release(o);
     h.shutdown().await;
 }

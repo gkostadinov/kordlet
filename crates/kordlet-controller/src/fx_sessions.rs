@@ -134,11 +134,12 @@ impl Terms {
     }
 }
 
-/// The running replay attempts, each with its terms (`None` when its document holds none).
+/// The running replay attempts, each with its terms (`None` when its document holds none). A replay on a worker's own
+/// harness login (`kordlet_types::model_call::login_replay`) is never one: no custody session is opened for it.
 pub fn running_replays(view: &dyn View) -> Vec<(AttemptRef, Option<Terms>)> {
     view.running_steps()
         .into_iter()
-        .filter(|s| s.stage() == REPLAY_STAGE)
+        .filter(|s| s.stage() == REPLAY_STAGE && !kordlet_types::model_call::login_replay(&s.to_v1()))
         .map(|s| {
             let attempt = AttemptRef {
                 step_id: s.id().to_string(),

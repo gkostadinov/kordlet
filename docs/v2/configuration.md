@@ -67,7 +67,8 @@ flags the controller behaves as v1 did. `[policy.model_providers.<id>]` is v2's 
 controller's background roles (the memory consolidator) may use, with their endpoint, model, roles and credential
 file ([providers](providers.md#api-loop-providers-for-background-roles)). `[policy.model_calls]` is v2's own too. It
 names the workers whose harness login runs Kordlet's own model calls when no provider key is set, and the caps on
-them ([providers](providers.md#model-calls-on-a-workers-login)).
+them ([providers](providers.md#model-calls-on-a-workers-login)), including the caps on candidate replays that run on
+that login ([providers](providers.md#candidate-replays-on-a-workers-login)).
 
 ## Workers
 

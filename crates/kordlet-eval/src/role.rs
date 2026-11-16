@@ -62,7 +62,12 @@
 //! replay from a metered custody key, so a replay is metered spend whatever accounts its provider has: it reserves its
 //! worst case in the metered ledger ([`METERED_LEDGER_FACT`]) before it is queued, nothing is queued past what
 //! `metered_eval_usd` leaves in the window (nothing at all at zero), and it settles at what its custody sessions
-//! settled. Each replay is queued under an idempotency key, so an answer the role lost never queues it twice. A run
+//! settled. With `[replay] route = "codex-login"` ([`ReplayRoute::CodexLogin`]) each replay instead runs one Codex
+//! session per replicate on an allowlisted model-call worker's own login with the same pinned model for both arms and
+//! the arm's kit (named with its scope, `kit_scope`): no lease terms, no reservation, nothing settled in the metered
+//! ledger (`crate::budget::ReplayCost::Subscription`), so it runs at a metered allowance of zero; the controller's caps
+//! and backoff for model calls bound it. Each replay is queued under an idempotency key, so an answer the role lost
+//! never queues it twice. A run
 //! where an arm has no scored replicate is inconclusive without spending the variant's shot. In `auto`, with no
 //! proposal waiting, the kits of the champion lineage are scored on the sealed set the same way, so the sealed audit
 //! has scores to compare; those scores, every replay run's per-case results and the replicate cache stay in the
@@ -150,22 +155,31 @@ pub struct EvalConfig {
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReplaySettings {
+    /// Where the replays run ([`ReplayRoute`]): on a custody-leased provider key (the default), or on an allowlisted
+    /// worker's own Codex login (`route = "codex-login"`).
+    #[serde(default)]
+    pub route: ReplayRoute,
     /// The provider whose custody sessions the replays lease (`terms.provider`). The controller pays every replay from
     /// that provider's metered custody key, so replays spend only `metered_eval_usd` (the role's metered ledger),
-    /// never a subscription's surplus.
+    /// never a subscription's surplus. Not used on the login route.
+    #[serde(default)]
     pub provider: String,
     /// The controller account the owner names for the replays' provider ([`ReplaySettings::charged`]). It names the
     /// account; it does not change what pays: replays are budgeted as metered spend whatever this account is.
     #[serde(default)]
     pub account: Option<String>,
-    /// The session's wire (`anthropic` or `openai`) and model.
+    /// The session's wire (`anthropic` or `openai`; not used on the login route) and model (on the login route, the
+    /// Codex model every arm's sessions are pinned to).
+    #[serde(default)]
     pub wire: String,
     pub model: String,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u64,
     #[serde(default = "default_turn_timeout_s")]
     pub turn_timeout_s: u64,
-    /// What one replicate of one case may spend (`crate::ledger::CaseBudget`): a run past it is unscored.
+    /// What one replicate of one case may spend (`crate::ledger::CaseBudget`): a run past it is unscored. On the login
+    /// route a replay costs no dollar, so this bounds nothing there and may be left out.
+    #[serde(default)]
     pub case_usd: f64,
     #[serde(default = "default_case_wall_s")]
     pub case_wall_s: f64,
@@ -175,6 +189,21 @@ pub struct ReplaySettings {
     /// The most cases one replay run takes per arm (the scope's G0 minimum is the fewest).
     #[serde(default = "default_max_cases")]
     pub max_cases: usize,
+}
+
+/// Where candidate replays run (`[replay] route`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+pub enum ReplayRoute {
+    /// The API loop on a provider key the controller leases per attempt through its custody process: metered spend,
+    /// reserved and settled in the role's metered ledger against `metered_eval_usd`.
+    #[default]
+    #[serde(rename = "custody")]
+    Custody,
+    /// One Codex session per replicate on an allowlisted model-call worker's own login (the owner's subscription):
+    /// no lease, no key and no dollar; the controller's caps and backoff for model calls bound it
+    /// (`kordlet_domain::model_call::replay_admits`), and the metered ledger is never touched.
+    #[serde(rename = "codex-login")]
+    CodexLogin,
 }
 
 fn default_max_tokens() -> u64 {
@@ -200,22 +229,39 @@ fn default_max_cases() -> usize {
 impl ReplaySettings {
     /// Refuses settings the controller would refuse on every replay, or a budget that is not a budget.
     pub fn check(&self) -> Result<(), String> {
-        if self.provider.is_empty() || self.model.is_empty() {
-            return Err("replay.provider and replay.model are needed".into());
-        }
-        if !matches!(self.wire.as_str(), "anthropic" | "openai") {
-            return Err("replay.wire is anthropic or openai".into());
-        }
-        if !(1..=65_536).contains(&self.max_tokens) || !(10..=3_600).contains(&self.turn_timeout_s) {
-            return Err("replay.max_tokens is 1 to 65536 and replay.turn_timeout_s 10 to 3600".into());
+        if self.model.is_empty() {
+            return Err("replay.model is needed".into());
         }
         let replicates = u64::from(self.replicates);
         if !(1..=kordlet_domain::command::system::REPLAY_MAX_REPLICATES).contains(&replicates) {
             return Err("replay.replicates is 1 to 5".into());
         }
-        let cap = self.case_usd * f64::from(self.replicates);
-        if !self.case_usd.is_finite() || self.case_usd <= 0.0 || cap > 1_000.0 {
-            return Err("replay.case_usd is a positive number of dollars, at most 1000 for all replicates".into());
+        if self.login() {
+            // No key, no wire and no dollar: the controller's caps for model calls bound these replays.
+            if !self.provider.is_empty() || !self.wire.is_empty() || self.account.is_some() {
+                return Err(
+                    "replay.provider, replay.wire and replay.account name a custody key, which a replay on \
+                            a worker's login does not use"
+                        .into(),
+                );
+            }
+            if !self.case_usd.is_finite() || self.case_usd < 0.0 {
+                return Err("replay.case_usd is a number of dollars".into());
+            }
+        } else {
+            if self.provider.is_empty() {
+                return Err("replay.provider and replay.model are needed".into());
+            }
+            if !matches!(self.wire.as_str(), "anthropic" | "openai") {
+                return Err("replay.wire is anthropic or openai".into());
+            }
+            if !(1..=65_536).contains(&self.max_tokens) || !(10..=3_600).contains(&self.turn_timeout_s) {
+                return Err("replay.max_tokens is 1 to 65536 and replay.turn_timeout_s 10 to 3600".into());
+            }
+            let cap = self.case_usd * f64::from(self.replicates);
+            if !self.case_usd.is_finite() || self.case_usd <= 0.0 || cap > 1_000.0 {
+                return Err("replay.case_usd is a positive number of dollars, at most 1000 for all replicates".into());
+            }
         }
         if !self.case_wall_s.is_finite() || self.case_wall_s <= 0.0 {
             return Err("replay.case_wall_s is a positive number of seconds".into());
@@ -245,6 +291,21 @@ impl ReplaySettings {
     /// The dollars a run of `jobs` replays may spend at most.
     fn cost_of(&self, jobs: usize) -> f64 {
         jobs as f64 * f64::from(self.replicates) * self.case_usd
+    }
+
+    /// Whether the replays run on a worker's own login ([`ReplayRoute::CodexLogin`]): subscription use, never metered
+    /// spend.
+    pub fn login(&self) -> bool {
+        self.route == ReplayRoute::CodexLogin
+    }
+
+    /// What a replay costs as the eval budget sees it (`crate::budget::ReplayCost`).
+    pub fn cost_basis(&self) -> crate::budget::ReplayCost {
+        if self.login() {
+            crate::budget::ReplayCost::Subscription
+        } else {
+            crate::budget::ReplayCost::Metered
+        }
     }
 }
 
@@ -2572,9 +2633,15 @@ fn replicate_key(
 ) -> crate::cache::CacheKey {
     let text = |k: &str| case.get(k).map(Value::to_string).unwrap_or_default();
     let sha = |s: &str| kordlet_types::hash::sha256_hex(s.as_bytes());
+    // A replicate on a worker's login is its own class: never answered from a custody replicate, nor the other way.
+    let (provider, class) = if settings.login() {
+        ("codex-login".to_string(), "replay:codex-login".to_string())
+    } else {
+        (settings.provider.clone(), format!("replay:{}", settings.wire))
+    };
     crate::cache::CacheKey {
-        provider: settings.provider.clone(),
-        account_class: format!("replay:{}", settings.wire),
+        provider,
+        account_class: class,
         model_version: crate::cache::model_version_key(&settings.model, None, at_us),
         prompt_sha256: sha(&text("brief")),
         context_tree_sha256: sha(&format!("{}\n{}", text("base_commit"), text("base_time_us"))),
@@ -2785,21 +2852,24 @@ impl Observer {
                 cases.len()
             )));
         }
-        // The controller pays every replay from a metered custody key: the run must fit what the window's metered
-        // allowance has left, whatever subscription the provider also has.
-        let left = match self.metered_left(now_us) {
-            Ok(left) => left,
-            Err(why) => return Ok(Planned::Wait(why)),
-        };
-        let fits = (left / settings.cost_of(2)).floor().max(0.0) as usize;
-        if fits < need {
-            return Ok(Planned::Wait(format!(
-                "a gate run of {need} cases may spend ${:.2} on the metered replay key, more than the ${left:.2} \
-                 metered_eval_usd leaves in this window",
-                settings.cost_of(2 * need),
-            )));
+        // On a custody key the controller pays every replay as metered spend: the run must fit what the window's
+        // metered allowance has left, whatever subscription the provider also has. On a worker's login the
+        // subscription pays and the controller's caps bound the sessions: no dollar is planned.
+        if settings.cost_basis().metered() {
+            let left = match self.metered_left(now_us) {
+                Ok(left) => left,
+                Err(why) => return Ok(Planned::Wait(why)),
+            };
+            let fits = (left / settings.cost_of(2)).floor().max(0.0) as usize;
+            if fits < need {
+                return Ok(Planned::Wait(format!(
+                    "a gate run of {need} cases may spend ${:.2} on the metered replay key, more than the ${left:.2} \
+                     metered_eval_usd leaves in this window",
+                    settings.cost_of(2 * need),
+                )));
+            }
+            cases.truncate(fits);
         }
-        cases.truncate(fits);
         let tree = crate::improver::layer_tree(&self.store, candidate);
         if tree.is_empty() {
             let decision = crate::gate::GateDecision::Inconclusive {
@@ -2979,12 +3049,19 @@ impl Observer {
         let expired = now_us.saturating_sub(run.planned_at_us) > REPLAY_RUN_MAX_US;
         let replicates = replays.settings.replicates;
         let worst = replays.settings.cost_of(1);
-        let mut ledger = self.metered_ledger();
-        let mut blocked = if self.metered_eval_usd <= 0.0 && run.jobs.iter().any(|j| !j.done && j.job_id.is_none()) {
-            self.metered_left(now_us).err()
+        // A replay on a worker's login is subscription use: the metered ledger is neither read nor written for it.
+        let metered = replays.settings.cost_basis().metered();
+        let mut ledger = if metered {
+            self.metered_ledger()
         } else {
-            None
+            Err("a replay on a worker's login is not metered".to_string())
         };
+        let mut blocked =
+            if metered && self.metered_eval_usd <= 0.0 && run.jobs.iter().any(|j| !j.done && j.job_id.is_none()) {
+                self.metered_left(now_us).err()
+            } else {
+                None
+            };
         // A replay that is over settles its reservation: at its settled cost, or whole when that is unknown (a replay
         // that may still run, or one a lost answer may have queued, is never free). A key never reserved settles
         // nothing.
@@ -3054,25 +3131,27 @@ impl Observer {
                         continue;
                     }
                 };
-                match ledger.as_mut() {
-                    Err(e) => {
-                        blocked = Some(e.clone());
-                        continue;
-                    }
-                    Ok(l) => match l.reserve(&key, worst, self.metered_eval_usd, now_us) {
-                        Err(why) => {
-                            blocked = Some(why.into());
+                if metered {
+                    match ledger.as_mut() {
+                        Err(e) => {
+                            blocked = Some(e.clone());
                             continue;
                         }
-                        Ok(true) => {
-                            if let Err(e) = self.save_metered(l) {
-                                l.release(&key);
-                                blocked = Some(e);
+                        Ok(l) => match l.reserve(&key, worst, self.metered_eval_usd, now_us) {
+                            Err(why) => {
+                                blocked = Some(why.into());
                                 continue;
                             }
-                        }
-                        Ok(false) => {}
-                    },
+                            Ok(true) => {
+                                if let Err(e) = self.save_metered(l) {
+                                    l.release(&key);
+                                    blocked = Some(e);
+                                    continue;
+                                }
+                            }
+                            Ok(false) => {}
+                        },
+                    }
                 }
                 let s = &replays.settings;
                 let mut controller_case = case.clone();
@@ -3080,12 +3159,22 @@ impl Observer {
                     o.remove("project");
                     o.remove("stratum");
                 }
-                let request = json!({"project": project, "case": controller_case, "oracle": oracle,
-                    "kit_hash": job.kit, "replicates": replicates,
-                    "model": {"wire": s.wire, "model": s.model, "max_tokens": s.max_tokens,
-                        "turn_timeout_s": s.turn_timeout_s},
-                    "terms": {"provider": s.provider, "models": [s.model], "spend_cap_usd": worst},
-                    "idempotency_key": key});
+                let request = if metered {
+                    json!({"project": project, "case": controller_case, "oracle": oracle,
+                        "kit_hash": job.kit, "replicates": replicates,
+                        "model": {"wire": s.wire, "model": s.model, "max_tokens": s.max_tokens,
+                            "turn_timeout_s": s.turn_timeout_s},
+                        "terms": {"provider": s.provider, "models": [s.model], "spend_cap_usd": worst},
+                        "idempotency_key": key})
+                } else {
+                    // On a worker's login: the same pinned model for both arms, the kit named with its scope (the
+                    // controller resolves the session's kit), no lease terms.
+                    json!({"project": project, "case": controller_case, "oracle": oracle,
+                        "kit_hash": job.kit, "kit_scope": scope, "replicates": replicates,
+                        "route": kordlet_types::model_call::LOGIN_REPLAY_ROUTE,
+                        "model": {"harness": "codex", "model": s.model},
+                        "idempotency_key": key})
+                };
                 match kits.queue_replay(&request) {
                     Ok(id) => {
                         job.job_id = Some(id);
@@ -3352,17 +3441,20 @@ impl Observer {
         if cases.is_empty() {
             return Ok(Planned::Wait("no sealed case can be replayed".into()));
         }
-        let left = match self.metered_left(now_us) {
-            Ok(left) => left,
-            Err(why) => return Ok(Planned::Wait(why)),
-        };
-        cases.truncate((left / settings.cost_of(1)).floor().max(0.0) as usize);
-        if cases.is_empty() {
-            return Ok(Planned::Wait(format!(
-                "a sealed replay may spend ${:.2} on the metered replay key, more than the ${left:.2} metered_eval_usd \
-                 leaves in this window",
-                settings.cost_of(1)
-            )));
+        // On a worker's login no dollar is planned: the controller's caps bound the sessions.
+        if settings.cost_basis().metered() {
+            let left = match self.metered_left(now_us) {
+                Ok(left) => left,
+                Err(why) => return Ok(Planned::Wait(why)),
+            };
+            cases.truncate((left / settings.cost_of(1)).floor().max(0.0) as usize);
+            if cases.is_empty() {
+                return Ok(Planned::Wait(format!(
+                    "a sealed replay may spend ${:.2} on the metered replay key, more than the ${left:.2} \
+                     metered_eval_usd leaves in this window",
+                    settings.cost_of(1)
+                )));
+            }
         }
         let jobs = cases
             .into_iter()
@@ -5907,7 +5999,12 @@ mod tests {
                 }
                 records.push(record);
             }
-            let settled_usd = Some(0.1 * replay["replicates"].as_u64().unwrap() as f64);
+            // On a worker's login the controller answers every record at no cost, settled as subscription use.
+            let each = if replay["route"] == "codex-login" { 0.0 } else { 0.1 };
+            for r in &mut records {
+                r["cost_usd"] = json!(each);
+            }
+            let settled_usd = Some(each * replay["replicates"].as_u64().unwrap() as f64);
             Ok(crate::kit_channel::ReplayAnswer {
                 status: "succeeded".into(),
                 finished: true,
@@ -5959,6 +6056,7 @@ mod tests {
 
     fn unit_settings() -> ReplaySettings {
         ReplaySettings {
+            route: ReplayRoute::Custody,
             provider: "fake".into(),
             account: None,
             wire: "openai".into(),
@@ -6010,6 +6108,11 @@ mod tests {
     /// An isolated store with twelve gate cases of `scope` and two proposals waiting, and the role over it with a
     /// replay lane.
     fn gate_world(scope: &str, now: i64) -> (GateWorld, Observer) {
+        gate_world_with(scope, now, unit_settings())
+    }
+
+    /// [`gate_world`] with the replay lane's `settings`.
+    fn gate_world_with(scope: &str, now: i64, settings: ReplaySettings) -> (GateWorld, Observer) {
         let tmp = tempfile::tempdir().unwrap();
         let store = EvalStore::open(&tmp.path().join("eval"), Custody::Isolated, IsolationLevel::OsUser).unwrap();
         plant_gate_cases(&store, scope, 12);
@@ -6037,7 +6140,7 @@ mod tests {
         };
         let o = Observer::new(store, Custody::Isolated)
             .with_kit_channel(Box::new(channel))
-            .with_replays(unit_settings(), Box::new(UnitOracle))
+            .with_replays(settings, Box::new(UnitOracle))
             .with_metered_eval_usd(1_000.0);
         let world = GateWorld {
             _tmp: tmp,
@@ -6457,8 +6560,107 @@ mod tests {
             format!("{base}case_usd = 0.5\nturn_timeout_s = 1\n"),
             format!("{base}case_usd = 0.5\nsecret = 1\n"),
             base.replace("openai", "grpc") + "case_usd = 0.5\n",
+            base.replace("provider = \"p\"\n", "") + "case_usd = 0.5\n",
         ] {
             assert!(parse_config(&bad).is_err(), "{bad}");
         }
+    }
+
+    // MC-02: `route = "codex-login"` selects replays on a worker's login: a model and no key, wire or dollar budget;
+    // naming a custody key there is refused, and the custody route stays the default.
+    #[test]
+    fn the_replay_route_is_chosen_by_configuration() {
+        let login = parse_config("eval_dir = \"/x\"\n[replay]\nroute = \"codex-login\"\nmodel = \"gpt-codex\"\n")
+            .unwrap()
+            .replay
+            .expect("the replay settings");
+        assert!(login.login());
+        assert_eq!(login.cost_basis(), crate::budget::ReplayCost::Subscription);
+        let custody = parse_config(
+            "eval_dir = \"/x\"\n[replay]\nprovider = \"p\"\nwire = \"openai\"\nmodel = \"m\"\ncase_usd = 1.0\n",
+        )
+        .unwrap()
+        .replay
+        .unwrap();
+        assert_eq!(custody.route, ReplayRoute::Custody);
+        assert!(custody.cost_basis().metered());
+        for bad in [
+            "route = \"codex-login\"\n",
+            "route = \"codex-login\"\nmodel = \"m\"\nprovider = \"p\"\n",
+            "route = \"codex-login\"\nmodel = \"m\"\nwire = \"openai\"\n",
+            "route = \"api-key\"\nmodel = \"m\"\n",
+        ] {
+            assert!(
+                parse_config(&format!("eval_dir = \"/x\"\n[replay]\n{bad}")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// The replay lane's settings on a worker's login.
+    fn login_settings() -> ReplaySettings {
+        ReplaySettings {
+            route: ReplayRoute::CodexLogin,
+            provider: String::new(),
+            account: None,
+            wire: String::new(),
+            model: "gpt-codex".into(),
+            max_tokens: 4096,
+            turn_timeout_s: 60,
+            case_usd: 0.0,
+            case_wall_s: 600.0,
+            replicates: 2,
+            max_cases: 12,
+        }
+    }
+
+    // MC-02: on a worker's login every replay is queued with the route, the same pinned model for both arms, the kit's
+    // scope and no lease terms, also at a metered allowance of zero; the metered ledger is never read or written; the
+    // gate decides from the records as before and spends the variant's shot.
+    #[test]
+    fn replays_on_a_workers_login_spend_no_metered_allowance_and_are_gated_as_before() {
+        let now = 1_800_000_000_000_000;
+        let scope = "project:demo";
+        let (w, o) = gate_world_with(scope, now, login_settings());
+        let mut o = o.with_metered_eval_usd(0.0);
+        let mut rows = Rows(vec![mode_row(1, scope, "shadow")]);
+        o.pass(&mut rows, now).unwrap();
+        let run = gate_run(&o, scope);
+        assert_eq!(run["queued"], 24, "{run}");
+        let jobs = w.lane.lock().unwrap().jobs.clone();
+        for job in &jobs {
+            assert_eq!(job["route"], "codex-login", "{job}");
+            assert_eq!(job["model"], json!({"harness": "codex", "model": "gpt-codex"}), "{job}");
+            assert_eq!(job["kit_scope"], scope);
+            assert!(job.get("terms").is_none(), "no lease terms: {job}");
+        }
+        let arms: BTreeSet<&str> = jobs.iter().filter_map(|j| j["kit_hash"].as_str()).collect();
+        assert!(arms.contains(w.candidates[0].as_str()) && arms.contains(crate::improver::builtin_root().as_str()));
+        assert!(o.store().meta(METERED_LEDGER_FACT).is_none(), "nothing reserved");
+        o.pass(&mut rows, now + MINUTE).unwrap();
+        let run = gate_run(&o, scope);
+        assert_eq!(run["verdict"], "pass", "{run}");
+        assert!(crate::gate::shot_taken(o.store(), &w.candidates[0], now));
+        assert!(o.store().meta(METERED_LEDGER_FACT).is_none(), "nothing settled");
+    }
+
+    // MC-02: on a worker's login, an arm whose replays all came back unscored (a usage limit stopped them) makes the
+    // run inconclusive without spending the variant's shot, and `observe` queues nothing.
+    #[test]
+    fn unscored_login_replays_are_inconclusive_and_observe_queues_none() {
+        let now = 1_800_000_000_000_000;
+        let scope = "project:demo";
+        let (w, mut o) = gate_world_with(scope, now, login_settings());
+        let mut rows = Rows(vec![mode_row(1, scope, "observe")]);
+        o.pass(&mut rows, now).unwrap();
+        assert!(w.lane.lock().unwrap().jobs.is_empty(), "observe queues nothing");
+        w.lane.lock().unwrap().unscored = true;
+        rows.0.push(mode_row(2, scope, "shadow"));
+        o.pass(&mut rows, now + MINUTE).unwrap();
+        o.pass(&mut rows, now + 2 * MINUTE).unwrap();
+        let run = gate_run(&o, scope);
+        assert_eq!(run["verdict"], "inconclusive", "{run}");
+        assert!(!crate::gate::shot_taken(o.store(), &w.candidates[0], now));
+        assert!(o.store().meta(METERED_LEDGER_FACT).is_none());
     }
 }

@@ -56,6 +56,12 @@
 //! its custody sessions ended, the usage the custody process settled, from the journaled spend record
 //! (`crate::fx_sessions`): a replay's cost is that, never what the worker reported, and it survives a restart.
 //!
+//! A replay with `route: "codex-login"` (and `kit_scope`, the scope its `kit_hash` variant is on; no `terms`) runs on
+//! an allowlisted model-call worker's own harness login instead (`kordlet_domain::model_call`): the controller names
+//! its session kit (`login_session_kit`), opens no custody session for it (`crate::fx_sessions` passes it over), and
+//! `replay-result` answers each record at cost `0` and `settled` as `{cost_usd: 0, cost_basis: "subscription"}`.
+//! Its hidden material is kept and given out exactly as a custody replay's.
+//!
 //! `kit-put` stores a variant's content in the controller's content store: at most
 //! `kordlet_kit::store::ADMIT_MAX_FILES` text files and `ADMIT_MAX_BYTES` in all, hashing to `variant`, admitted for
 //! the scope's layer by `KitStore::admit` (the kit validator; the frozen bounds clamp; recovery ladders and the
@@ -261,6 +267,12 @@ fn queue_replay(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Va
     if let Err(e) = kordlet_domain::command::system::replay_admits(&*handle.live(), &handle.config().domain, project) {
         return error(format!("rejected: {e:?}"));
     }
+    // A replay on a worker's login runs its session on the replay's kit: the variant on its scope's layer over the
+    // builtin, named by its merged hash, which the worker fetches for its lease (`crate::link_svc::worker_kit`).
+    match login_session_kit(handle, &mut body) {
+        Ok(()) => {}
+        Err(e) => return error(e),
+    }
     let hidden = match put_hidden(&handle.journal().cas(), &Hidden { case, oracle }) {
         Ok(digest) => digest,
         Err(e) => return error(e),
@@ -277,6 +289,48 @@ fn queue_replay(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Va
         Ok(Err(e)) => error(e),
         Err(_) => error("the writer did not answer in time"),
     }
+}
+
+/// The session kit of a replay on a worker's login (`route = "codex-login"`): its `kit_scope` (taken out of the body)
+/// names the layer its `kit_hash` variant is on; the builtin kit's own hash needs none (the session runs on the
+/// builtin kit alone). Otherwise the controller must hold the variant: `session_kit` becomes `{hash, layer}`, the hash
+/// the variant merged over the builtin resolves to, which is what the worker checks the kit it fetches against. A
+/// replay of the custody route takes no `kit_scope`.
+fn login_session_kit(handle: &Handle, body: &mut Map<String, Value>) -> Result<(), String> {
+    let login = body.get("route").and_then(Value::as_str) == Some(kordlet_types::model_call::LOGIN_REPLAY_ROUTE);
+    let scope = body.remove("kit_scope");
+    if body.contains_key("session_kit") {
+        return Err("rejected: the controller names a replay's session kit itself".into());
+    }
+    if !login {
+        return match scope {
+            None | Some(Value::Null) => Ok(()),
+            Some(_) => Err("rejected: only a replay on a worker's login names its kit's scope".into()),
+        };
+    }
+    let kit = body
+        .get("kit_hash")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if kit == kordlet_kit::Kit::load_embedded().hash() {
+        body.insert("session_kit".into(), Value::Null);
+        return Ok(());
+    }
+    let layer = scope
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(kordlet_domain::command::kit::scope_layer)
+        .ok_or("rejected: a replay on a worker's login names its kit's scope")?;
+    let at = kordlet_kit::format::Layer::ALL
+        .get(usize::from(layer))
+        .copied()
+        .ok_or("rejected: unknown kit scope")?;
+    let store = kordlet_kit::store::KitStore::new(handle.journal().cas());
+    let resolved = kordlet_kit::layers::resolve_variants(&[(at, kit)], &store)
+        .map_err(|_| "the controller does not hold the replay's kit".to_string())?;
+    body.insert("session_kit".into(), json!({"hash": resolved.hash, "layer": layer}));
+    Ok(())
 }
 
 /// `file-source-card`: the eval role files a backlog card for a weakness no kit can address, as
@@ -329,8 +383,11 @@ fn replay_result(handle: &Handle, req: &Value) -> Value {
     };
     let doc = step.to_v1();
     let status = doc.get("status").cloned().unwrap_or(Value::Null);
-    let account = crate::fx_sessions::AttemptAccount::journaled(&doc, step.attempt());
     let finished = !matches!(status.as_str(), Some("queued" | "running"));
+    if kordlet_types::model_call::login_replay(&doc) {
+        return login_replay_result(&doc, step.attempt(), status, finished);
+    }
+    let account = crate::fx_sessions::AttemptAccount::journaled(&doc, step.attempt());
     let settled = account
         .as_ref()
         .filter(|a| finished && a.open_cap_usd.is_none() && a.sessions > 0)
@@ -371,6 +428,38 @@ fn replay_result(handle: &Handle, req: &Value) -> Value {
     json!({"ok": true, "status": status, "attempt": step.attempt(),
         "result": doc.get("result").cloned().unwrap_or(Value::Null), "records": records,
         "replicates": replicates, "settled": settled.unwrap_or(Value::Null)})
+}
+
+/// `replay-result` of a replay on a worker's login: no custody session ran and no dollar was spent (the owner's
+/// subscription paid, bounded by the caps for model calls), so each record costs `0` and, once the step finished,
+/// `settled` is `{cost_usd: 0, cost_basis: "subscription", sessions}`. Records are read as for the custody route: each
+/// names its replicate once.
+fn login_replay_result(doc: &Value, attempt: i64, status: Value, finished: bool) -> Value {
+    let mut records: Vec<Value> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for r in doc
+        .pointer("/result/data/records")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(replicate) = r.get("replicate").and_then(Value::as_u64) else {
+            return error("a replay record names no replicate");
+        };
+        if !seen.insert(replicate) {
+            return error("two replay records name one replicate");
+        }
+        let mut r = r.clone();
+        if let Some(o) = r.as_object_mut() {
+            o.insert("cost_usd".into(), json!(0.0));
+        }
+        records.push(r);
+    }
+    let settled = finished
+        .then(|| json!({"cost_usd": 0.0, "cost_basis": "subscription", "sessions": records.len(), "capped": false}));
+    json!({"ok": true, "status": status, "attempt": attempt,
+        "result": doc.get("result").cloned().unwrap_or(Value::Null), "records": records,
+        "replicates": {}, "settled": settled.unwrap_or(Value::Null)})
 }
 
 /// The most distinct variants the eval plane may put for one scope ([`kit_put`]).

@@ -1398,7 +1398,19 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
     {
         // A candidate replay is one step: its records are in its result, for the eval role to read.
         let summary = py::str(gv(job_row.get("result"), "summary"));
-        return Ok(finish_run(ctx, run, RunStatus::Completed, &summary, None));
+        // On a worker's login, a session that hit a usage limit (the result's failure category `quota`, the later
+        // replicates skipped) backs every model call and replay off; one that did not ends the run of limits.
+        let mut events = Vec::new();
+        let doc = step.to_v1();
+        if kordlet_types::model_call::login_replay(&doc) {
+            events = if doc.pointer("/result/data/failure/category").and_then(Value::as_str) == Some("quota") {
+                crate::model_call::after_failure(ctx, &doc)
+            } else {
+                crate::model_call::after_success(ctx)
+            };
+        }
+        events.extend(finish_run(ctx, run, RunStatus::Completed, &summary, None));
+        return Ok(events);
     }
     if run_row.get("kind") == &json!(crate::command::system::ARCHIVE_RUN_KIND) && stage == "archive" {
         // An archive import (P6-06) is one step: its counts are the run's summary.

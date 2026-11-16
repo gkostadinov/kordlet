@@ -214,6 +214,7 @@ place in the queue.
 | `max_concurrent` | Calls running at once. Default 1 |
 | `backoff_s`, `backoff_max_s` | After a usage or rate limit, no call is queued or started for `backoff_s`. Each further limit in a row doubles the pause, up to `backoff_max_s`. A success resets the count. Default 1800 and 21600 |
 | `queue_wait_s` | How long a call may wait for a worker before the controller fails it unrun. Default 1800 |
+| `replay_max_per_hour`, `replay_max_per_day` | Candidate replay sessions on the login queued per rolling hour and day, counted per replicate ([below](#candidate-replays-on-a-workers-login)). Default 6 and 40 |
 
 The subscription is shared with the owner's own use, so the caps are conservative. Spend counts as subscription use,
 never dollars. Each call's token usage is in its step result. The admin socket's `model-calls` op shows the caps,
@@ -244,6 +245,69 @@ improver = "codex-login"
 controller_run_dir = "/path/to/controller/run"
 [model_calls]
 wait_s = 3600
+```
+
+### Candidate replays on a worker's login
+
+The eval role's gate pass replays each candidate and its champion on the scope's gate cases. By default a replay
+runs the API loop on a provider key that the controller leases per attempt through its custody process, and the
+eval role budgets it as metered spend. With `route = "codex-login"` in the eval configuration's `[replay]` section,
+each replicate runs instead as one Codex session on an allowlisted model-call worker's own login. No lease is opened
+and no key is used.
+
+- **Who runs it.** A replay on the login is offered only to a worker that passes every check a replay worker passes
+  (custody isolated, a dedicated OS user that is not the owner's, egress enforcement, a fresh canary, macOS or Linux)
+  and every check a model-call worker passes (named in `[policy.model_calls] workers`, `model_calls = true` locally,
+  offering Codex, a fresh attestation of its user and host, and not root or the controller's own user on the
+  controller's host). Each attempt route checks this again. The worker also needs `[replay]` settings and the
+  project enrolled, since the session's repository is built from the project's mirror.
+- **The session.** It runs as Kordlet's `model_call` stage: ephemeral, with no rules, no user configuration and no
+  MCP servers. It runs only under Kordlet's OS profile, writes only the replay's fresh repository at the case's base,
+  and reaches only the provider's hosts through the egress proxy. Under the home directory it reads only that
+  repository, the session's kit, and Codex's login and installation. It cannot read the worker's state, worktrees or
+  project roots, the mirror, the verifier lane, the base copy or the other replicates' directories. The model is
+  pinned to `[replay] model` for both arms. The kit is the arm's variant on its scope's layer over the builtin kit.
+  The controller names it by its merged hash, and it is installed for that session alone (`kordlet_worker::kit_surface`);
+  the builtin arm installs nothing. The worker takes the patch under the replay profile as the API route does, reports
+  the session's end and the workspace's destruction, and only then gets the oracle. The verifier lane scores it as
+  before.
+- **Hidden material.** The case's brief and accepted commit stay in the controller's content store. The worker that
+  holds the lease receives them only for the session. The brief reaches the session's prompt and nothing else: the
+  session is private (no transcript, delta or text is emitted, only its start record), a failure carries its category
+  but never the session's text, the step names the case by the step's id, and the oracle goes out only after the
+  workspace is gone. Nothing of the case reaches the journal in clear, `eval.db` or the board.
+- **Caps and backoff.** Replays on the login have their own caps, counted per replicate session when queued:
+  `replay_max_per_hour` (default 6) and `replay_max_per_day` (default 40) in `[policy.model_calls]`. They share
+  `max_concurrent` with model calls (by default one session on the login at a time) and they share the backoff: a usage
+  limit that any call or replay hits pauses both. After a session hits a limit, the replay's later replicates are not
+  run. A replay that waits past `queue_wait_s` is failed unrun.
+- **Accounting.** The subscription pays. No dollar is charged and the role's metered ledger is never read or written,
+  so these replays run even at `metered_eval_usd = 0`. `replay-result` answers every record at cost 0, and `settled` as
+  `{cost_usd: 0, cost_basis: "subscription"}`. The token usage of each replicate is in the step's result. The gate's
+  one-shot rule (G6), inconclusive runs (an arm with no scored replicate spends no shot) and `observe`/`off` (nothing
+  queued) are unchanged.
+
+| `[replay]` key | Meaning |
+|---|---|
+| `route` | `custody` (default: the API loop on a custody-leased key) or `codex-login` |
+| `model` | The model every session of both arms runs on. Required |
+| `provider`, `wire`, `account`, `max_tokens`, `turn_timeout_s` | The custody route only; refused with `codex-login` (`max_tokens` and `turn_timeout_s` are ignored there) |
+| `case_usd` | The custody route's dollar budget per replicate (required there); optional with `codex-login`, where a replay costs nothing |
+| `case_wall_s`, `replicates`, `max_cases` | As on the custody route |
+
+```toml
+# kordlet.toml
+[policy.model_calls]
+workers = ["worker-ubuntu"]
+replay_max_per_hour = 6
+replay_max_per_day = 40
+
+# the eval configuration
+controller_run_dir = "/path/to/controller/run"
+[replay]
+route = "codex-login"
+model = "example-codex-model"
+replicates = 2
 ```
 
 ## Accounts and quota
