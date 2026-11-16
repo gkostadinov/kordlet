@@ -13,12 +13,18 @@
 //! and a hub session never hold the same lock; a lock the lease refuses is not taken. Releasing the lock releases an
 //! active lease; an expired one stays for the owner's release. `Channel` keeps the share's `AGENTS.md` and
 //! `machines.json` for the verbs that read them.
+//!
+//! **Cutover adoption.** From the moment the authority starts until it serves its first exclusive verb
+//! ([`EXCLUSIVE_VERBS`]), the share's exclusive state (active and blocked tasks with their claims, resource locks)
+//! is adopted as it is, as `Apply`s of the verb [`ADOPT_VERB`]. `CloseAdoption` ends that window for good
+//! (`hub.adoption_closed` on `hub:authority`, with what the records then held); an `adopt` after it is refused. A
+//! journal that recorded an exclusive verb before this rule existed counts as closed.
 
 use crate::config::Config;
 use crate::engine::{Ctx, Decision, Rejection, Submission};
 use crate::view::View;
 use kordlet_types::api::hub::{HubRecordChange, HubState};
-use kordlet_types::events::hub::{HubEvent, HubLease, IndexSummary};
+use kordlet_types::events::hub::{AdoptionCounts, HubEvent, HubLease, IndexSummary};
 use kordlet_types::events::resource::{ResourceDefined, ResourceEvent};
 use kordlet_types::{EntityDoc, EntityKind, Envelope, Event, Flags, IndexArg, IndexSpec, NewEvent, TsUs};
 use serde_json::{Map, Value, json};
@@ -43,6 +49,19 @@ pub const STALE_REVISION: &str = "the hub changed since this was computed";
 pub const LOCK_HELD: &str = "the lock's resource is held";
 /// The longest `AGENTS.md` kept.
 pub const AGENTS_MD_MAX: usize = 256 * 1024;
+/// The verb of an `Apply` that adopts the share's state during the cutover's adoption window.
+pub const ADOPT_VERB: &str = "adopt";
+/// The conflict of an adoption after the window closed.
+pub const ADOPTION_CLOSED: &str = "the adoption window is closed";
+/// The verbs that change exclusive state: the first one served closes the adoption window.
+pub const EXCLUSIVE_VERBS: &[&str] = &[
+    "claim",
+    "task-update",
+    "complete",
+    "release",
+    "resource-acquire",
+    "resource-release",
+];
 
 /// What the authority applies: the records one verb (or one import) changed.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +98,8 @@ pub enum Cmd {
         agents_md: Option<String>,
         machines: Option<Value>,
     },
+    /// Ends the cutover's adoption window (nothing new when it is already closed).
+    CloseAdoption(Box<AdoptionCounts>),
 }
 
 /// Replies of the `hub` family.
@@ -120,6 +141,13 @@ pub fn revision(view: &dyn View) -> u64 {
     view.entity(KIND, AUTHORITY)
         .and_then(|d| d.get("rev").and_then(Value::as_u64))
         .unwrap_or(0)
+}
+
+/// Whether the cutover's adoption window is still open: no `hub.adoption_closed` and no exclusive verb recorded.
+pub fn adoption_open(view: &dyn View) -> bool {
+    view.entity(KIND, AUTHORITY)
+        .and_then(|d| d.get("adoption_closed").and_then(Value::as_bool))
+        != Some(true)
 }
 
 /// Every record the authority holds, in id order.
@@ -254,6 +282,9 @@ fn apply_records(ctx: &mut Ctx<'_>, a: Apply) -> Result<Decision, Rejection> {
             "an applied change names its verb, machine and sender".into(),
         ));
     }
+    if a.verb == ADOPT_VERB && !adoption_open(ctx.view) {
+        return Err(Rejection::Conflict(ADOPTION_CLOSED.into()));
+    }
     let mut events: Vec<NewEvent> = Vec::new();
     for change in a.changes {
         let id = format!("{}/{}", change.kind(), change.key());
@@ -340,6 +371,12 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                 HubEvent::Channel { agents_md, machines },
             )]))
         }
+        Cmd::CloseAdoption(counts) => {
+            if !adoption_open(ctx.view) {
+                return Ok(reply(Vec::new()));
+            }
+            Ok(reply(vec![event_on(AUTHORITY, HubEvent::AdoptionClosed(counts))]))
+        }
         Cmd::Indexed(summary) => {
             let mut events = Vec::new();
             // A pass completed: the share answers, whatever the record said before (a restart during an outage).
@@ -412,6 +449,9 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &HubEvent) {
             );
         }
         HubEvent::Applied { rev, verb, machine } => {
+            if EXCLUSIVE_VERBS.contains(&verb.as_str()) {
+                map.insert("adoption_closed".into(), json!(true));
+            }
             map.insert("rev".into(), json!(rev));
             map.insert("verb".into(), json!(verb));
             map.insert("machine".into(), json!(machine));
@@ -419,6 +459,13 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &HubEvent) {
         HubEvent::Channel { agents_md, machines } => {
             map.insert("agents_md".into(), json!(agents_md));
             map.insert("machines".into(), machines.clone().unwrap_or(Value::Null));
+        }
+        HubEvent::AdoptionClosed(counts) => {
+            map.insert("adoption_closed".into(), json!(true));
+            map.insert(
+                "adoption".into(),
+                serde_json::to_value(counts.as_ref()).unwrap_or(Value::Null),
+            );
         }
         HubEvent::Indexed(s) => {
             map.insert(
@@ -688,6 +735,40 @@ mod tests {
             decide(&mut view, channel("# p"), 17).unwrap(),
             crate::Reply::Hub(Reply::Done { changed: false })
         );
+    }
+
+    #[test]
+    fn the_adoption_window_closes_once_and_for_good_and_an_adoption_after_it_is_refused() {
+        let mut view = MemView::new();
+        assert!(adoption_open(&view));
+        assert_eq!(
+            apply(&mut view, 0, ADOPT_VERB, "share", vec![lock("a1", "demo:main")], 10).unwrap(),
+            1
+        );
+        let close = |tasks: u32| {
+            Command::Hub(Cmd::CloseAdoption(Box::new(AdoptionCounts {
+                tasks,
+                ..AdoptionCounts::default()
+            })))
+        };
+        assert_eq!(
+            decide(&mut view, close(3), 11).unwrap(),
+            crate::Reply::Hub(Reply::Done { changed: true })
+        );
+        assert!(!adoption_open(&view));
+        assert_eq!(view.entity(KIND, AUTHORITY).unwrap()["adoption"]["tasks"], 3);
+        assert_eq!(
+            decide(&mut view, close(9), 12).unwrap(),
+            crate::Reply::Hub(Reply::Done { changed: false }),
+            "closed once"
+        );
+        assert_eq!(view.entity(KIND, AUTHORITY).unwrap()["adoption"]["tasks"], 3);
+        let late = apply(&mut view, 1, ADOPT_VERB, "share", vec![lock("b2", "demo:late")], 13);
+        assert_eq!(late, Err(Rejection::Conflict(ADOPTION_CLOSED.into())));
+        // A journal that served an exclusive verb before the window existed counts as closed.
+        let mut older = MemView::new();
+        apply(&mut older, 0, "resource-acquire", "a1", vec![lock("a1", "demo:x")], 14).unwrap();
+        assert!(!adoption_open(&older));
     }
 
     fn summary(agents: u32, at_us: i64) -> Cmd {

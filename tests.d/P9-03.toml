@@ -2,8 +2,8 @@
 package = "P9-03"
 
 [added]
-kordlet-hub = 13
+kordlet-hub = 15
 kordlet-types = 1
-kordlet-domain = 1
-kordlet-controller = 1
+kordlet-domain = 2
+kordlet-controller = 6
 kordlet-proc = 1

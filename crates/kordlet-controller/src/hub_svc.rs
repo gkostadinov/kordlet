@@ -24,15 +24,29 @@
 //! the records back into the share as a valid hub-v1 tree (write-behind, with its watermark). Each share operation
 //! runs on a blocking thread under [`PASS_BOUND`]; a pass never starts while the last one still runs. Conflicts on
 //! the share (claims and locks the records do not hold) are counted for the owner and never imported or removed.
+//!
+//! **Cutover adoption.** From the moment the authority starts until it serves its first exclusive verb (claim,
+//! task-update, complete, release, resource-acquire, resource-release), every sync pass adopts the share's exclusive
+//! state exactly as it is (`kordlet_hub::reverse_sync::adopt`: active and blocked tasks with their claims, every
+//! lock with its holder, stale ones too) and the mirror takes over the files the records now hold. Right before the
+//! first exclusive verb, under the verb lock, one final adoption runs and the window closes for good
+//! (`hub.adoption_closed`); if that adoption cannot complete, the verb answers the channel's "unavailable" (exit 3)
+//! and nothing is recorded. A restart during the window keeps adopting; after it, the window stays closed. Share
+//! operations wait for one another, so a pass in flight never makes the first exclusive verb fail.
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kordlet_domain::command::hub::{Apply, CHANNEL, Cmd, KIND, LOCK_HELD, STALE_REVISION, hub_state, revision};
+use kordlet_domain::command::hub::{
+    ADOPT_VERB, Apply, CHANNEL, Cmd, EXCLUSIVE_VERBS, KIND, LOCK_HELD, STALE_REVISION, adoption_open, hub_state,
+    revision,
+};
 use kordlet_domain::engine::{Actor, Command, Rejection, Submission};
 use kordlet_domain::view::View;
+use kordlet_types::api::hub::{HubResourceLock, HubState};
+use kordlet_types::events::hub::AdoptionCounts;
 
 use crate::writer_loop::SubmitError;
 use kordlet_hub::controller_backend::{CallContext, SystemSource, imported_changes, lease_holds, serve};
@@ -229,15 +243,81 @@ pub const SYNC_GAP: Duration = Duration::from_secs(2);
 pub const VERB_TRIES: usize = 3;
 
 /// What the last sync pass did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SyncReport {
     pub at_us: i64,
     pub imported: usize,
     pub mirrored: usize,
     pub conflicts: usize,
     pub unreadable: usize,
+    /// What the adoption window did, while it is open.
+    pub adoption: Option<AdoptionReport>,
+    /// What the mirror pass did.
+    pub mirror: Option<kordlet_hub::mirror::MirrorReport>,
     /// Why the pass stopped, naming no path.
     pub error: Option<String>,
+}
+
+/// What one adoption did: the records as they then were, and what it left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdoptionReport {
+    /// Changes journaled (the ordinary imports included).
+    pub applied: usize,
+    pub tasks: usize,
+    /// Active or blocked.
+    pub active_tasks: usize,
+    pub claims: usize,
+    pub locks: usize,
+    /// Locks the file backend calls stale: still held by their holder.
+    pub stale_locks: usize,
+    pub registrations: usize,
+    /// Files and folders the mirror took over in this adoption.
+    pub owned: usize,
+    /// Exclusive state on the share the records do not hold (a lock whose Kordlet resource a run holds included).
+    pub conflicts: usize,
+    pub unreadable: usize,
+}
+
+impl AdoptionReport {
+    /// The counts `hub.adoption_closed` keeps.
+    pub fn counts(&self) -> AdoptionCounts {
+        let n = |x: usize| u32::try_from(x).unwrap_or(u32::MAX);
+        AdoptionCounts {
+            tasks: n(self.tasks),
+            active_tasks: n(self.active_tasks),
+            claims: n(self.claims),
+            locks: n(self.locks),
+            registrations: n(self.registrations),
+            conflicts: n(self.conflicts),
+            unreadable: n(self.unreadable),
+        }
+    }
+}
+
+/// Whether the call is an exclusive verb (the first one served closes the adoption window).
+pub fn is_exclusive(argv: &[String]) -> bool {
+    kordlet_hub::verbs::parse(argv).is_ok_and(|v| EXCLUSIVE_VERBS.contains(&v.name()))
+}
+
+/// Whether a Kordlet lease other than the one this change keeps or replaces holds the lock's resource: such a lock
+/// is not adopted (the lease would refuse it) and stays a conflict.
+fn lease_blocks(view: &dyn View, records: &HubState, lock: &HubResourceLock) -> bool {
+    let id = format!("hub.{}", kordlet_types::api::hub::lock_key(&lock.resource));
+    let doc = view
+        .entity(kordlet_domain::entities::resource::KIND, &id)
+        .unwrap_or_default();
+    let held = records.locks.iter().find(|r| r.resource == lock.resource);
+    kordlet_domain::resource::leases_of(&doc)
+        .into_iter()
+        .filter(|l| l.state == "active" || l.state == "expired_unreleased")
+        .any(|l| {
+            let backed = match (l.holder.strip_prefix("external:"), held) {
+                // The record's own lease: kept for the same holder, released first for a new one when active.
+                (Some(agent), Some(r)) if r.agent == agent => agent == lock.agent || l.state == "active",
+                _ => false,
+            };
+            !backed
+        })
 }
 
 /// The controller holding the hub (stage H4).
@@ -248,6 +328,8 @@ pub struct HubAuthority {
     state_dir: PathBuf,
     /// One verb or import at a time.
     lock: tokio::sync::Mutex<()>,
+    /// One operation on the share at a time (they wait for one another; never taken before `lock`).
+    share: tokio::sync::Mutex<()>,
     wake: tokio::sync::Notify,
     busy: Arc<std::sync::atomic::AtomicBool>,
     last: std::sync::Mutex<SyncReport>,
@@ -279,6 +361,7 @@ impl HubAuthority {
             channel,
             state_dir,
             lock: tokio::sync::Mutex::new(()),
+            share: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
             busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last: std::sync::Mutex::new(SyncReport::default()),
@@ -294,6 +377,17 @@ impl HubAuthority {
     /// authenticated (`worker:<name>` or `owner`).
     pub async fn verb(&self, req: VerbRequest, by: &str) -> VerbAnswer {
         let _one = self.lock.lock().await;
+        // The first exclusive verb: the share's exclusive state is adopted one last time and the window closes, or
+        // the verb is not served.
+        if is_exclusive(&req.argv) && adoption_open(&*self.handle.live()) {
+            match self.close_adoption().await {
+                Ok(report) => tracing::info!(?report, "the hub adoption window closed"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "the final hub adoption did not complete; the verb is not served");
+                    return kordlet_hub::cli::unavailable().into();
+                }
+            }
+        }
         for _ in 0..VERB_TRIES {
             let live = self.handle.live();
             let view: &dyn View = &*live;
@@ -364,6 +458,7 @@ impl HubAuthority {
     /// earlier operation on the share has still not returned (the share is never worked on twice at once).
     async fn bounded<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
         use std::sync::atomic::Ordering;
+        let _share = self.share.lock().await;
         if self.busy.swap(true, Ordering::SeqCst) {
             return None;
         }
@@ -380,6 +475,114 @@ impl HubAuthority {
             f()
         });
         tokio::time::timeout(PASS_BOUND, task).await.ok()?.ok()
+    }
+
+    /// Adopts the share's exclusive state as it is and hands the mirror what the records then hold. `verb_lock_held`
+    /// when the caller already holds the verb lock (the final adoption).
+    async fn adopt_step(&self, verb_lock_held: bool) -> Result<AdoptionReport, String> {
+        for _ in 0..VERB_TRIES {
+            let (state, rev) = {
+                let live = self.handle.live();
+                (hub_state(&*live), revision(&*live))
+            };
+            let (root, channel, state_dir, known) = (
+                self.root.clone(),
+                self.channel.clone(),
+                self.state_dir.clone(),
+                state.clone(),
+            );
+            let scanned = self
+                .bounded(move || {
+                    let (_, written) = kordlet_hub::mirror::written(&state_dir, &channel)?;
+                    kordlet_hub::reverse_sync::adopt(&root, &channel, &known, &written)
+                })
+                .await;
+            let adoption = match scanned {
+                None => return Err("the share did not answer".into()),
+                Some(Err(e)) => return Err(reason(&e)),
+                Some(Ok(a)) => a,
+            };
+            let mut changes = adoption.all_changes(&state);
+            let mut blocked = 0;
+            changes.retain(|c| match c {
+                HubRecordChange::Lock(l) if lease_blocks(&*self.handle.live(), &state, l) => {
+                    blocked += 1;
+                    false
+                }
+                _ => true,
+            });
+            let applied = changes.len();
+            if !changes.is_empty() {
+                let apply = Apply {
+                    base_rev: rev,
+                    verb: ADOPT_VERB.into(),
+                    machine: "share".into(),
+                    agent: None,
+                    changes,
+                    by: "system".into(),
+                };
+                let sub = Submission::new(Command::Hub(Cmd::Apply(Box::new(apply))), Actor::new("system"));
+                let result = if verb_lock_held {
+                    self.handle.submit_detailed(sub).await
+                } else {
+                    let _one = self.lock.lock().await;
+                    self.handle.submit_detailed(sub).await
+                };
+                match result {
+                    Ok(_) => {}
+                    Err(SubmitError::Rejected(Rejection::Conflict(t))) if t == STALE_REVISION => continue,
+                    Err(SubmitError::Rejected(r)) => return Err(format!("the adoption was refused: {r:?}")),
+                    Err(_) => return Err("the adoption could not be recorded".into()),
+                }
+            }
+            // The mirror takes over exactly what the records now hold.
+            let records = hub_state(&*self.handle.live());
+            let owned = adoption.owned(&records);
+            let (channel, state_dir) = (self.channel.clone(), self.state_dir.clone());
+            let owned_new = if owned.is_empty() {
+                0
+            } else {
+                match self
+                    .bounded(move || kordlet_hub::mirror::adopt(&state_dir, &channel, &owned))
+                    .await
+                {
+                    None => return Err("the share did not answer".into()),
+                    Some(Err(e)) => return Err(reason(&e)),
+                    Some(Ok(n)) => n,
+                }
+            };
+            return Ok(AdoptionReport {
+                applied,
+                tasks: records.tasks.len(),
+                active_tasks: records
+                    .tasks
+                    .iter()
+                    .filter(|t| t.status == "active" || t.status == "blocked")
+                    .count(),
+                claims: records.tasks.iter().filter(|t| t.claim.is_some()).count(),
+                locks: records.locks.len(),
+                stale_locks: kordlet_hub::reverse_sync::stale_locks(&records, now_us()),
+                registrations: records.registrations.len(),
+                owned: owned_new,
+                conflicts: adoption.imports.conflicts.len() + blocked,
+                unreadable: adoption.imports.unreadable.len(),
+            });
+        }
+        Err("the hub kept changing during the adoption".into())
+    }
+
+    /// The final adoption, then the window closed (the caller holds the verb lock).
+    async fn close_adoption(&self) -> Result<AdoptionReport, String> {
+        let report = self.adopt_step(true).await?;
+        let sub = Submission::new(
+            Command::Hub(Cmd::CloseAdoption(Box::new(report.counts()))),
+            Actor::new("system"),
+        );
+        self.handle
+            .submit(sub)
+            .await
+            .map_err(|_| "the adoption window could not be closed".to_string())?;
+        Ok(report)
     }
 
     /// One sync pass: the share's own files, then legacy writes imported, then the records mirrored.
@@ -436,7 +639,33 @@ impl HubAuthority {
             .submit(Submission::new(Command::Hub(channel_files), Actor::new("system")))
             .await;
 
-        // Reverse sync: legacy writes the records do not hold.
+        // The adoption window: the share's exclusive state taken as it is (the ordinary imports with it).
+        if adoption_open(&*self.handle.live()) {
+            match self.adopt_step(false).await {
+                Ok(a) => {
+                    report.imported = a.applied;
+                    report.conflicts = a.conflicts;
+                    report.unreadable = a.unreadable;
+                    report.adoption = Some(a);
+                }
+                Err(e) => {
+                    let down = e == "the share did not answer";
+                    fail(report, &e);
+                    return if down { None } else { Some(()) };
+                }
+            }
+        } else if !self.import(report).await? {
+            return Some(());
+        }
+        self.mirror_pass(report).await
+    }
+
+    /// Reverse sync after the adoption window: legacy writes the records do not hold. `None` when the share did not
+    /// answer, `Some(false)` when the pass stops here.
+    async fn import(&self, report: &mut SyncReport) -> Option<bool> {
+        let fail = |report: &mut SyncReport, why: &str| {
+            report.error = Some(why.to_string());
+        };
         let (state, rev) = {
             let live = self.handle.live();
             (hub_state(&*live), revision(&*live))
@@ -460,7 +689,7 @@ impl HubAuthority {
             }
             Some(Err(e)) => {
                 fail(report, &reason(&e));
-                return Some(());
+                return Some(false);
             }
             Some(Ok(i)) => i,
         };
@@ -484,8 +713,14 @@ impl HubAuthority {
                 report.imported = 0;
             }
         }
+        Some(true)
+    }
 
-        // The mirror: the records as they are now, written behind.
+    /// The mirror: the records as they are now, written behind.
+    async fn mirror_pass(&self, report: &mut SyncReport) -> Option<()> {
+        let fail = |report: &mut SyncReport, why: &str| {
+            report.error = Some(why.to_string());
+        };
         let (state, rev) = {
             let live = self.handle.live();
             (hub_state(&*live), revision(&*live))
@@ -506,6 +741,7 @@ impl HubAuthority {
             Some(Ok(m)) => {
                 report.mirrored = m.written + m.removed;
                 report.conflicts += m.conflicts.len();
+                report.mirror = Some(m);
                 Some(())
             }
         }

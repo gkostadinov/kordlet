@@ -20,6 +20,12 @@
 //! record is still the mirror's; a failure is a conflict for that folder, never the end of the pass. Writes inside a
 //! task folder take its `.mutation` lock and the publication hint takes `messages/.mutation`, as hub-v1 clients do;
 //! the hint keeps the ids already in it. A corrupt mirror state fails the pass instead of starting from nothing.
+//!
+//! **Adoption.** At the cutover the files the records adopted from the share become the mirror's: [`adopt`] records
+//! the hash of the bytes each was adopted from, and its claim or lock folder, as if the mirror had written them, so
+//! a later change of the records is mirrored over them (temp file and rename, as always). It writes only the
+//! mirror's state, never the tree; a file that changed since it was read no longer holds those bytes and stays
+//! someone else's.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -145,7 +151,7 @@ fn bytes_of(value: &Json) -> Vec<u8> {
     text.into_bytes()
 }
 
-fn sha(bytes: &[u8]) -> String {
+pub(crate) fn sha(bytes: &[u8]) -> String {
     use sha2::Digest;
     hex::encode(sha2::Sha256::digest(bytes))
 }
@@ -160,7 +166,7 @@ pub struct Written {
 }
 
 /// The hash of a claim record's fields other than its heartbeat.
-fn claim_stable(doc: &Json) -> String {
+pub(crate) fn claim_stable(doc: &Json) -> String {
     let field = |k: &str| doc[k].as_str().unwrap_or_default().to_string();
     sha(format!("{}\n{}\n{}", field("agent"), field("machine"), field("claimed_at")).as_bytes())
 }
@@ -244,6 +250,47 @@ fn save_state(file: &Path, st: &MirrorState) -> Result<(), HubError> {
 pub fn written(state_dir: &Path, channel_id: &str) -> Result<(u64, Written), HubError> {
     let st = load_state(&state_file(state_dir, channel_id))?;
     Ok((st.watermark, st.written))
+}
+
+/// What the mirror takes over at the cutover, by path relative to the root: each file with the hash of the bytes the
+/// records were adopted from, the claim and lock folders, and each claim file's stable hash.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Adopted {
+    pub files: Vec<(String, String)>,
+    pub dirs: Vec<String>,
+    pub claims: Vec<(String, String)>,
+}
+
+impl Adopted {
+    /// Whether there is nothing to take over.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.dirs.is_empty() && self.claims.is_empty()
+    }
+}
+
+/// Records `adopted` in the mirror's state as the mirror's own (the tree is not touched). Answers how many files and
+/// folders were new to it.
+pub fn adopt(state_dir: &Path, channel_id: &str, adopted: &Adopted) -> Result<usize, HubError> {
+    let file = state_file(state_dir, channel_id);
+    let mut st = load_state(&file)?;
+    let mut new = 0;
+    for (path, hash) in &adopted.files {
+        if st.written.files.insert(path.clone(), hash.clone()).as_ref() != Some(hash) {
+            new += 1;
+        }
+    }
+    for dir in &adopted.dirs {
+        if st.written.dirs.insert(dir.clone()) {
+            new += 1;
+        }
+    }
+    for (path, stable) in &adopted.claims {
+        st.written.claims.insert(path.clone(), stable.clone());
+    }
+    if new > 0 || !adopted.claims.is_empty() {
+        save_state(&file, &st)?;
+    }
+    Ok(new)
 }
 
 /// Checks every id of the records against the hub-v1 grammar (and resource names for emptiness).

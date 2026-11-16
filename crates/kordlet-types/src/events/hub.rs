@@ -7,7 +7,9 @@
 //! Once the controller is the hub's authority (stage H4, `BUILD_PLAN` P9-03): `hub.record` puts one hub-v1 record
 //! (or releases a lock) on `hub:<kind>/<key>`, with the Kordlet lease a lock holds; `hub.applied` on
 //! `hub:authority` counts the authority's revision, one per verb or import; `hub.channel` on `hub:channel` keeps
-//! the share's `AGENTS.md` and `machines.json` so the verbs answer while the share is down. None is v1-visible.
+//! the share's `AGENTS.md` and `machines.json` so the verbs answer while the share is down; `hub.adoption_closed`
+//! on `hub:authority` ends the cutover's adoption window (what the records held when it closed); after it the share's
+//! exclusive state is never adopted again. None is v1-visible.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,6 +48,20 @@ impl IndexSummary {
     }
 }
 
+/// What the records held when the cutover's adoption window closed, and what the last adoption scan left out.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AdoptionCounts {
+    pub tasks: u32,
+    /// Active or blocked.
+    pub active_tasks: u32,
+    pub claims: u32,
+    pub locks: u32,
+    pub registrations: u32,
+    /// Exclusive state on the share the records do not hold.
+    pub conflicts: u32,
+    pub unreadable: u32,
+}
+
 /// The Kordlet resource lease a hub lock holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubLease {
@@ -79,6 +95,7 @@ pub enum HubEvent {
         agents_md: Option<String>,
         machines: Option<Value>,
     },
+    AdoptionClosed(Box<AdoptionCounts>),
 }
 
 const KINDS: &[(&str, u32)] = &[
@@ -88,6 +105,7 @@ const KINDS: &[(&str, u32)] = &[
     ("hub.record", HUB_VER),
     ("hub.applied", HUB_VER),
     ("hub.channel", HUB_VER),
+    ("hub.adoption_closed", HUB_VER),
 ];
 
 impl EventFamily for HubEvent {
@@ -101,6 +119,7 @@ impl EventFamily for HubEvent {
             HubEvent::Record { .. } => 3,
             HubEvent::Applied { .. } => 4,
             HubEvent::Channel { .. } => 5,
+            HubEvent::AdoptionClosed(_) => 6,
         };
         KINDS[i].0
     }
@@ -122,6 +141,7 @@ impl EventFamily for HubEvent {
             HubEvent::Record { change, lease } => json!({"change": change, "lease": lease}),
             HubEvent::Applied { rev, verb, machine } => json!({"rev": rev, "verb": verb, "machine": machine}),
             HubEvent::Channel { agents_md, machines } => json!({"agents_md": agents_md, "machines": machines}),
+            HubEvent::AdoptionClosed(c) => serde_json::to_value(c).unwrap_or(Value::Null),
         }
     }
 
@@ -172,6 +192,9 @@ impl EventFamily for HubEvent {
                 agents_md: payload.get("agents_md").and_then(Value::as_str).map(str::to_string),
                 machines: payload.get("machines").filter(|v| !v.is_null()).cloned(),
             },
+            "hub.adoption_closed" => HubEvent::AdoptionClosed(Box::new(
+                AdoptionCounts::deserialize(payload).map_err(|e| bad(e.to_string()))?,
+            )),
             _ => return Err(DecodeError::UnknownKind(kind.to_string())),
         })
     }
@@ -226,6 +249,15 @@ mod tests {
                 agents_md: Some("# protocol".into()),
                 machines: Some(serde_json::json!({"m1": {"hostname": "h"}})),
             },
+            HubEvent::AdoptionClosed(Box::new(AdoptionCounts {
+                tasks: 5,
+                active_tasks: 2,
+                claims: 2,
+                locks: 3,
+                registrations: 7,
+                conflicts: 1,
+                unreadable: 4,
+            })),
         ] {
             assert_eq!(HubEvent::decode(e.kind(), e.ver(), &e.payload()).unwrap(), e);
             assert!(!e.v1_visible());

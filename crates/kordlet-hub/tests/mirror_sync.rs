@@ -14,7 +14,8 @@ use kordlet_hub::cli::{HubConfig, Output, run};
 use kordlet_hub::fs::layout::{Json, parse, resource_dir};
 use kordlet_hub::{mirror, reverse_sync};
 use kordlet_types::api::hub::{
-    HubAckRecord, HubClaim, HubMessageRecord, HubRegistration, HubResourceLock, HubState, HubTaskEvent, HubTaskRecord,
+    HubAckRecord, HubClaim, HubMessageRecord, HubRecordChange, HubRegistration, HubResourceLock, HubState,
+    HubTaskEvent, HubTaskRecord,
 };
 
 const CHANNEL: &str = "example-hub-v1";
@@ -483,4 +484,226 @@ fn a_legacy_write_behind_the_controller_is_offered_once_and_exclusive_state_neve
     );
     let scan = reverse_sync::scan(&root, CHANNEL, &known, &written(&st)).unwrap();
     assert!(scan.tasks.iter().all(|t| t.id != other) && scan.conflicts.contains(&format!("tasks/{other}")));
+}
+
+fn t3() -> String {
+    format!("task-20260102T000000000002Z-{}", "3".repeat(32))
+}
+
+fn t4() -> String {
+    format!("task-20260102T000000000003Z-{}", "4".repeat(32))
+}
+
+fn apply_all(records: &mut HubState, changes: &[HubRecordChange]) {
+    for c in changes {
+        records.apply(c);
+    }
+    records.sort();
+}
+
+/// A hub-v1 tree someone else wrote: an active task with its claim, a finished one that keeps its claim folder, a
+/// queued one, an active one whose claim cannot be read, a fresh and a stale lock, a message and an ack.
+fn legacy_tree(dir: &Path) -> PathBuf {
+    let root = share(dir, CHANNEL);
+    let mut theirs = state();
+    theirs.tasks.push(task(&t3(), "queued", None, None));
+    theirs.tasks.push(task(&t4(), "active", Some("a1"), None));
+    theirs.locks.push(HubResourceLock {
+        resource: "example:old".into(),
+        agent: "c3".into(),
+        machine: "m1".into(),
+        at: "2025-01-01T00:00:00+00:00".into(),
+        task: Some(t1()),
+    });
+    mirror::mirror(&root, CHANNEL, &theirs, 1, &dir.join("their-state")).unwrap();
+    let finished_claim = root.join("tasks").join(t2()).join("claim");
+    std::fs::create_dir_all(&finished_claim).unwrap();
+    std::fs::write(
+        finished_claim.join("owner.json"),
+        "{\n  \"agent\": \"a1\",\n  \"machine\": \"m1\",\n  \"claimed_at\": \"2026-01-02T00:30:00+00:00\",\n  \"heartbeat_at\": \"2026-01-02T00:30:00+00:00\"\n}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("tasks").join(t4()).join("claim/owner.json"), "{\"agent\": ").unwrap();
+    root
+}
+
+#[test]
+fn cutover_adoption_takes_the_shares_exclusive_state_as_it_is_and_the_mirror_takes_over_its_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = legacy_tree(tmp.path());
+    let st = tmp.path().join("state");
+    let none = HubState::default();
+    // The ordinary scan calls the exclusive state a conflict.
+    let before = reverse_sync::scan(&root, CHANNEL, &none, &written(&st)).unwrap();
+    assert!(before.conflicts.contains(&format!("tasks/{}", t1())), "{before:?}");
+    // Adoption takes it as it is.
+    let adoption = reverse_sync::adopt(&root, CHANNEL, &none, &written(&st)).unwrap();
+    let mut records = HubState::default();
+    apply_all(&mut records, &adoption.all_changes(&none));
+    let ids: Vec<String> = records.tasks.iter().map(|t| t.id.clone()).collect();
+    assert_eq!(
+        ids,
+        [t1(), t2(), t3()],
+        "the task with an unreadable claim is not adopted"
+    );
+    let active = &records.tasks[0];
+    assert_eq!(
+        (active.status.as_str(), active.claim.as_ref().map(|c| c.agent.as_str())),
+        ("active", Some("b2"))
+    );
+    assert_eq!(active.events.len(), 1);
+    assert!(
+        records.tasks[1].claim.is_none(),
+        "a finished task's claim folder holds nothing"
+    );
+    let locks: Vec<(&str, &str, &str)> = records
+        .locks
+        .iter()
+        .map(|l| (l.resource.as_str(), l.agent.as_str(), l.at.as_str()))
+        .collect();
+    assert!(
+        locks.contains(&("example:old", "c3", "2025-01-01T00:00:00+00:00")),
+        "{locks:?}"
+    );
+    assert!(
+        locks.contains(&("example:checkout", "b2", "2026-01-03T00:00:00+00:00")),
+        "{locks:?}"
+    );
+    assert_eq!(
+        reverse_sync::stale_locks(&records, kordlet_hub::fs::layout::now_us()),
+        2,
+        "stale locks stay held"
+    );
+    assert_eq!(
+        (records.registrations.len(), records.messages.len(), records.acks.len()),
+        (2, 1, 1)
+    );
+    let conflicts = &adoption.imports.conflicts;
+    assert!(conflicts.contains(&format!("tasks/{}/claim", t4())), "{conflicts:?}");
+    assert!(
+        !conflicts
+            .iter()
+            .any(|c| c.contains(&t1()) || c.starts_with("resources/")),
+        "{conflicts:?}"
+    );
+    // The mirror takes over exactly what the records hold.
+    let owned = adoption.owned(&records);
+    assert!(owned.dirs.contains(&format!("tasks/{}/claim", t1())));
+    assert!(
+        owned
+            .dirs
+            .contains(&format!("resources/{}", resource_dir("example:old")))
+    );
+    assert!(
+        !owned.dirs.iter().any(|d| d.contains(&t2()) || d.contains(&t4())),
+        "{owned:?}"
+    );
+    assert!(
+        owned
+            .files
+            .iter()
+            .any(|(p, _)| p == &format!("tasks/{}/state.json", t1()))
+    );
+    assert!(mirror::adopt(&st, CHANNEL, &owned).unwrap() > 0);
+    assert_eq!(
+        mirror::adopt(&st, CHANNEL, &owned).unwrap(),
+        0,
+        "taking over twice is a no-op"
+    );
+    // A second scan has nothing new; a mirror pass writes nothing and finds no conflict.
+    let again = reverse_sync::adopt(&root, CHANNEL, &records, &written(&st)).unwrap();
+    assert!(again.all_changes(&records).is_empty(), "{again:?}");
+    let pass = mirror::mirror(&root, CHANNEL, &records, 2, &st).unwrap();
+    assert_eq!((pass.written, pass.conflicts.len()), (0, 0), "{pass:?}");
+    // The owner's change is mirrored over the adopted state.json, and the file backend reads it back.
+    let t1_dir = root.join("tasks").join(t1());
+    records.tasks[0].status = "blocked".into();
+    records.tasks[0].note = Some("waiting".into());
+    records.tasks[0].updated_at = "2026-02-01T00:00:00+00:00".into();
+    let pass = mirror::mirror(&root, CHANNEL, &records, 3, &st).unwrap();
+    assert_eq!((pass.written, pass.conflicts.len()), (1, 0), "{pass:?}");
+    let shown = hub(&root, CHANNEL, &["task-show", "--task", &t1()]);
+    assert!(
+        shown.stdout.contains("\"blocked\"") && shown.stdout.contains("waiting"),
+        "{shown:?}"
+    );
+    // A release removes the adopted claim folder; the holder's release of the stale lock removes its folder.
+    records.tasks[0].claim = None;
+    records.tasks[0].owner = None;
+    records.tasks[0].status = "queued".into();
+    records.locks.retain(|l| l.resource != "example:old");
+    let pass = mirror::mirror(&root, CHANNEL, &records, 4, &st).unwrap();
+    assert_eq!((pass.removed, pass.conflicts.len()), (2, 0), "{pass:?}");
+    assert!(!t1_dir.join("claim").exists());
+    assert!(!root.join("resources").join(resource_dir("example:old")).exists());
+    // The finished task's claim folder and the unreadable claim are left as they are.
+    assert!(root.join("tasks").join(t2()).join("claim/owner.json").is_file());
+    assert_eq!(
+        std::fs::read_to_string(root.join("tasks").join(t4()).join("claim/owner.json")).unwrap(),
+        "{\"agent\": "
+    );
+    // After the window, a lock a legacy client takes on the share is a conflict, never imported.
+    assert_eq!(
+        hub(
+            &root,
+            CHANNEL,
+            &["resource-acquire", "--agent", "a1", "--resource", "example:late"]
+        )
+        .code,
+        0
+    );
+    let after = reverse_sync::scan(&root, CHANNEL, &records, &written(&st)).unwrap();
+    assert!(
+        after
+            .conflicts
+            .contains(&format!("resources/{}", resource_dir("example:late"))),
+        "{after:?}"
+    );
+    let imported = kordlet_hub::controller_backend::imported_changes(&records, &after);
+    assert!(
+        !imported.iter().any(|c| matches!(c, HubRecordChange::Lock(_))),
+        "{imported:?}"
+    );
+}
+
+#[test]
+fn during_the_cutover_window_adoption_follows_a_lock_released_or_taken_again_on_the_share() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = legacy_tree(tmp.path());
+    let st = tmp.path().join("state");
+    let none = HubState::default();
+    let adoption = reverse_sync::adopt(&root, CHANNEL, &none, &written(&st)).unwrap();
+    let mut records = HubState::default();
+    apply_all(&mut records, &adoption.all_changes(&none));
+    mirror::adopt(&st, CHANNEL, &adoption.owned(&records)).unwrap();
+    // A legacy session releases the stale lock, and the other lock changes holder.
+    std::fs::remove_dir_all(root.join("resources").join(resource_dir("example:old"))).unwrap();
+    let checkout = root.join("resources").join(resource_dir("example:checkout"));
+    std::fs::write(
+        checkout.join("owner.json"),
+        "{\n  \"resource\": \"example:checkout\",\n  \"agent\": \"a1\",\n  \"machine\": \"m1\",\n  \"at\": \"2026-01-04T00:00:00+00:00\",\n  \"task\": null\n}\n",
+    )
+    .unwrap();
+    let next = reverse_sync::adopt(&root, CHANNEL, &records, &written(&st)).unwrap();
+    let changes = next.all_changes(&records);
+    apply_all(&mut records, &changes);
+    let locks: Vec<(&str, &str)> = records
+        .locks
+        .iter()
+        .map(|l| (l.resource.as_str(), l.agent.as_str()))
+        .collect();
+    assert_eq!(locks, [("example:checkout", "a1")]);
+    assert!(
+        next.imports.conflicts.iter().all(|c| !c.starts_with("resources/")),
+        "{next:?}"
+    );
+    // Taken over again, the new holder's record is the mirror's: a pass leaves it as it is.
+    mirror::adopt(&st, CHANNEL, &next.owned(&records)).unwrap();
+    let pass = mirror::mirror(&root, CHANNEL, &records, 2, &st).unwrap();
+    assert!(pass.conflicts.is_empty(), "{pass:?}");
+    assert!(
+        std::fs::read_to_string(checkout.join("owner.json"))
+            .unwrap()
+            .contains("\"a1\"")
+    );
 }
