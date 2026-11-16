@@ -707,3 +707,136 @@ fn during_the_cutover_window_adoption_follows_a_lock_released_or_taken_again_on_
             .contains("\"a1\"")
     );
 }
+
+#[test]
+fn a_task_with_a_leftover_mutation_lock_is_skipped_and_reported_busy_and_the_pass_goes_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = share(tmp.path(), CHANNEL);
+    let st = tmp.path().join("state");
+    let mut records = state();
+    mirror::mirror(&root, CHANNEL, &records, 1, &st).unwrap();
+    // A client left the task's lock behind; the controller changes that task and another one.
+    let t1_dir = root.join("tasks").join(t1());
+    std::fs::create_dir(t1_dir.join(".mutation")).unwrap();
+    records.tasks[0].status = "blocked".into();
+    records.tasks[1].note = Some("a later note".into());
+    let mut cache = mirror::FileCache::default();
+    let started = std::time::Instant::now();
+    let pass = mirror::mirror_cached(&root, CHANNEL, &records, 2, &st, &mut cache).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "a busy folder is not waited for"
+    );
+    assert_eq!(pass.busy, [format!("tasks/{}", t1())], "{pass:?}");
+    assert!(t1_dir.join(".mutation").is_dir(), "never removed or taken over");
+    assert!(
+        std::fs::read_to_string(t1_dir.join("state.json"))
+            .unwrap()
+            .contains("\"active\""),
+        "the busy task is left as it is"
+    );
+    assert!(
+        std::fs::read_to_string(root.join("tasks").join(t2()).join("state.json"))
+            .unwrap()
+            .contains("a later note"),
+        "the rest of the pass went on"
+    );
+    // A task that needs no write is not locked at all, so its leftover lock costs nothing.
+    let t2_dir = root.join("tasks").join(t2());
+    std::fs::create_dir(t2_dir.join(".mutation")).unwrap();
+    let pass = mirror::mirror_cached(&root, CHANNEL, &records, 3, &st, &mut cache).unwrap();
+    assert_eq!(pass.busy, [format!("tasks/{}", t1())], "{pass:?}");
+    // Once the folder is free, the change is mirrored; an unchanged tree is read from the cache.
+    std::fs::remove_dir(t1_dir.join(".mutation")).unwrap();
+    let pass = mirror::mirror_cached(&root, CHANNEL, &records, 4, &st, &mut cache).unwrap();
+    assert!(pass.busy.is_empty() && pass.written == 1, "{pass:?}");
+    mirror::mirror_cached(&root, CHANNEL, &records, 5, &st, &mut cache).unwrap();
+    let reads = cache.reads;
+    let pass = mirror::mirror_cached(&root, CHANNEL, &records, 6, &st, &mut cache).unwrap();
+    assert_eq!((pass.written, cache.reads), (0, reads), "{pass:?}");
+}
+
+#[test]
+fn every_lock_folder_is_adopted_or_named_and_the_final_adoption_reads_only_exclusive_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = legacy_tree(tmp.path());
+    let st = tmp.path().join("state");
+    let folder = |name: &str| root.join("resources").join(resource_dir(name));
+    std::fs::create_dir_all(folder("example:empty")).unwrap();
+    std::fs::create_dir_all(folder("example:broken")).unwrap();
+    std::fs::write(folder("example:broken").join("owner.json"), "{\"resource\": ").unwrap();
+    std::fs::create_dir_all(folder("example:moved")).unwrap();
+    std::fs::write(
+        folder("example:moved").join("owner.json"),
+        "{\"resource\": \"example:elsewhere\", \"agent\": \"a1\", \"at\": \"2026-01-01T00:00:00+00:00\"}\n",
+    )
+    .unwrap();
+    let none = HubState::default();
+    let mut cache = mirror::FileCache::default();
+    let full = reverse_sync::adopt_cached(
+        &root,
+        CHANNEL,
+        &none,
+        &written(&st),
+        &reverse_sync::Scope::Full,
+        &mut cache,
+    )
+    .unwrap();
+    let mut left: Vec<(String, String)> = full.locks_left.clone();
+    left.sort();
+    let mut want = vec![
+        (resource_dir("example:empty"), "no owner.json".to_string()),
+        (resource_dir("example:broken"), "cannot be read".to_string()),
+        (resource_dir("example:moved"), "another folder".to_string()),
+    ];
+    want.sort();
+    assert_eq!(left.len(), 3, "{left:?}");
+    for ((folder, why), (want_folder, want_why)) in left.iter().zip(&want) {
+        assert_eq!(folder, want_folder);
+        assert!(why.contains(want_why.as_str()), "{why}");
+    }
+    let mut records = HubState::default();
+    apply_all(&mut records, &full.all_changes(&none));
+    assert_eq!(records.locks.len(), 2, "the two readable locks are adopted");
+    mirror::adopt(&st, CHANNEL, &full.owned(&records)).unwrap();
+
+    // Before the first exclusive verb: two new registrations and a new lock land on the share.
+    assert_eq!(hub(&root, CHANNEL, &["register", "--agent", "c3"]).code, 0);
+    assert_eq!(hub(&root, CHANNEL, &["register", "--agent", "d4"]).code, 0);
+    assert_eq!(
+        hub(
+            &root,
+            CHANNEL,
+            &["resource-acquire", "--agent", "c3", "--resource", "example:late"]
+        )
+        .code,
+        0
+    );
+    let scope = reverse_sync::Scope::Exclusive {
+        agents: vec!["c3".into()],
+    };
+    let reads = cache.reads;
+    let last = reverse_sync::adopt_cached(&root, CHANNEL, &records, &written(&st), &scope, &mut cache).unwrap();
+    assert!(
+        cache.reads - reads < 10,
+        "only what changed is read: {}",
+        cache.reads - reads
+    );
+    let changes = last.all_changes(&records);
+    apply_all(&mut records, &changes);
+    assert!(
+        records
+            .locks
+            .iter()
+            .any(|l| l.resource == "example:late" && l.agent == "c3")
+    );
+    assert!(
+        records.registrations.iter().any(|r| r.id == "c3"),
+        "the caller's registration"
+    );
+    assert!(
+        !records.registrations.iter().any(|r| r.id == "d4"),
+        "other registrations wait for the ordinary import"
+    );
+    assert_eq!(last.locks_left.len(), 3, "still named: {:?}", last.locks_left);
+}

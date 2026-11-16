@@ -22,9 +22,14 @@
 //! nothing), every resource lock with its holder and time, stale ones too, and a lock whose folder left the share is
 //! released in the records. What it read becomes the mirror's ([`Adoption::owned`]) once the records hold it, so
 //! later changes of the records are mirrored over it. A claim or lock record that cannot be read is not adopted and
-//! stays a conflict; a task with such a claim is not adopted at all. Adoption writes nothing to the tree.
+//! stays a conflict; a task with such a claim is not adopted at all. Adoption writes nothing to the tree. Every
+//! entry of `resources/` that is neither adopted nor held is listed with the reason ([`Adoption::locks_left`]).
+//!
+//! **Cost.** The `_cached` forms read through a [`FileCache`], so a pass reads only the files that changed since the
+//! last one. The final adoption in a verb's path uses [`Scope::Exclusive`]: the locks, the state and claim of each
+//! task the records hold, the tasks they do not hold yet, and the caller's registration, nothing else.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use kordlet_types::api::hub::{
@@ -33,7 +38,7 @@ use kordlet_types::api::hub::{
 };
 
 use crate::fs::layout::{HubError, Json, identifier, read_json, resource_dir, stem};
-use crate::mirror::{Adopted, Written, claim_stable, sha, state_json};
+use crate::mirror::{Adopted, FileCache, Written, claim_stable, state_json};
 
 /// What a scan found.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -168,13 +173,13 @@ fn parse_event(doc: &Json, file_stem: &str) -> Option<HubTaskEvent> {
 }
 
 /// A task folder's definition and state (no claim: claims are never imported), with its readable events.
-fn parse_task(dir: &Path, unreadable: &mut Vec<String>, root: &Path) -> Option<HubTaskRecord> {
-    let def = read_json(&dir.join("task.json")).ok()?;
-    let state = read_json(&dir.join("state.json")).ok()?;
+fn parse_task(dir: &Path, unreadable: &mut Vec<String>, root: &Path, cache: &mut FileCache) -> Option<HubTaskRecord> {
+    let (_, def) = cache.doc(&dir.join("task.json"))?;
+    let (_, state) = cache.doc(&dir.join("state.json"))?;
     let name = dir.file_name()?.to_string_lossy().into_owned();
     let mut events = Vec::new();
     for e in json_files(&dir.join("events")).ok()? {
-        match read_json(&e).ok().and_then(|d| parse_event(&d, &stem(&e))) {
+        match cache.doc(&e).and_then(|(_, d)| parse_event(&d, &stem(&e))) {
             Some(ev) => events.push(ev),
             None => unreadable.push(e.strip_prefix(root).unwrap_or(&e).to_string_lossy().into_owned()),
         }
@@ -206,24 +211,47 @@ fn task_record(def: &Json, state: &Json, name: &str) -> Option<HubTaskRecord> {
     (t.id == name && identifier(&t.id).is_ok()).then_some(t)
 }
 
-/// Scans the tree for legacy writes `known` does not hold, skipping what the mirror wrote. Writes nothing.
-pub fn scan(root: &Path, channel_id: &str, known: &HubState, written: &Written) -> Result<Imports, HubError> {
+fn check_channel(root: &Path, channel_id: &str) -> Result<(), HubError> {
     let marker = root.join("channel.json");
     if !(marker.is_file() && read_json(&marker)?["channel_id"].is(channel_id)) {
         return Err(HubError::value(crate::backend::NOT_THE_CHANNEL));
     }
+    Ok(())
+}
+
+fn name_of(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Scans the tree for legacy writes `known` does not hold, skipping what the mirror wrote. Writes nothing.
+pub fn scan(root: &Path, channel_id: &str, known: &HubState, written: &Written) -> Result<Imports, HubError> {
+    scan_cached(root, channel_id, known, written, &mut FileCache::default())
+}
+
+/// [`scan`], reading only the files that changed since `cache` last read them.
+pub fn scan_cached(
+    root: &Path,
+    channel_id: &str,
+    known: &HubState,
+    written: &Written,
+    cache: &mut FileCache,
+) -> Result<Imports, HubError> {
+    check_channel(root, channel_id)?;
     let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned();
-    let ours = |p: &Path| written.is_ours(root, &rel(p));
     let mut out = Imports::default();
+    let registrations: HashMap<&str, &HubRegistration> =
+        known.registrations.iter().map(|r| (r.id.as_str(), r)).collect();
     for p in json_files(&root.join("registry"))? {
-        if ours(&p) {
+        if written.is_ours_cached(root, &rel(&p), cache) {
             continue;
         }
-        let Some(r) = read_json(&p).ok().and_then(|d| parse_registration(&d, &stem(&p))) else {
+        let Some(r) = cache.doc(&p).and_then(|(_, d)| parse_registration(&d, &stem(&p))) else {
             out.unreadable.push(rel(&p));
             continue;
         };
-        match known.registrations.iter().find(|k| k.id == r.id) {
+        match registrations.get(r.id.as_str()) {
             None => out.registrations.push(r),
             Some(k) if newer(&r.heartbeat_at, &k.heartbeat_at) => {
                 out.heartbeats
@@ -234,10 +262,10 @@ pub fn scan(root: &Path, channel_id: &str, known: &HubState, written: &Written) 
     }
     let messages: BTreeSet<&str> = known.messages.iter().map(|m| m.id.as_str()).collect();
     for p in json_files(&root.join("messages"))? {
-        if messages.contains(stem(&p).as_str()) || ours(&p) {
+        if messages.contains(stem(&p).as_str()) || written.is_ours_cached(root, &rel(&p), cache) {
             continue;
         }
-        match read_json(&p).ok().and_then(|d| parse_message(&d, &stem(&p))) {
+        match cache.doc(&p).and_then(|(_, d)| parse_message(&d, &stem(&p))) {
             Some(m) => out.messages.push(m),
             None => out.unreadable.push(rel(&p)),
         }
@@ -248,19 +276,19 @@ pub fn scan(root: &Path, channel_id: &str, known: &HubState, written: &Written) 
         .map(|a| (a.agent.as_str(), a.message.as_str()))
         .collect();
     for agent_dir in list(&root.join("acks"))? {
-        let agent = agent_dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let agent = name_of(&agent_dir);
         if identifier(&agent).is_err() || !agent_dir.is_dir() {
             continue;
         }
         for p in json_files(&agent_dir)? {
             let message = stem(&p);
-            if acks.contains(&(agent.as_str(), message.as_str())) || ours(&p) || identifier(&message).is_err() {
+            if acks.contains(&(agent.as_str(), message.as_str()))
+                || identifier(&message).is_err()
+                || written.is_ours_cached(root, &rel(&p), cache)
+            {
                 continue;
             }
-            match read_json(&p).ok().and_then(|d| d["at"].as_str().map(str::to_string)) {
+            match cache.doc(&p).and_then(|(_, d)| d["at"].as_str().map(str::to_string)) {
                 Some(at) => out.acks.push(HubAckRecord {
                     agent: agent.clone(),
                     message,
@@ -270,18 +298,16 @@ pub fn scan(root: &Path, channel_id: &str, known: &HubState, written: &Written) 
             }
         }
     }
+    let tasks: HashMap<&str, &HubTaskRecord> = known.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
     for dir in list(&root.join("tasks"))? {
         if !(dir.is_dir() && dir.join("task.json").is_file()) {
             continue;
         }
-        let name = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = name_of(&dir);
         let claim_file = dir.join("claim/owner.json");
-        match known.tasks.iter().find(|t| t.id == name) {
+        match tasks.get(name.as_str()) {
             None => {
-                let Some(t) = parse_task(&dir, &mut out.unreadable, root) else {
+                let Some(t) = parse_task(&dir, &mut out.unreadable, root, cache) else {
                     out.unreadable.push(rel(&dir));
                     continue;
                 };
@@ -299,23 +325,23 @@ pub fn scan(root: &Path, channel_id: &str, known: &HubState, written: &Written) 
             Some(k) => {
                 let have: BTreeSet<&str> = k.events.iter().map(|e| e.id.as_str()).collect();
                 for e in json_files(&dir.join("events"))? {
-                    if have.contains(stem(&e).as_str()) || ours(&e) {
+                    if have.contains(stem(&e).as_str()) || written.is_ours_cached(root, &rel(&e), cache) {
                         continue;
                     }
-                    match read_json(&e).ok().and_then(|d| parse_event(&d, &stem(&e))) {
+                    match cache.doc(&e).and_then(|(_, d)| parse_event(&d, &stem(&e))) {
                         Some(ev) => out.task_events.push((name.clone(), ev)),
                         None => out.unreadable.push(rel(&e)),
                     }
                 }
                 let state_file = dir.join("state.json");
-                if !ours(&state_file)
-                    && let Ok(state) = read_json(&state_file)
+                if !written.is_ours_cached(root, &rel(&state_file), cache)
+                    && let Some((_, state)) = cache.doc(&state_file)
                     && state != state_json(k)
                 {
                     out.conflicts.push(format!("tasks/{name}/state.json"));
                 }
-                if claim_file.is_file() && !ours(&claim_file) {
-                    let on_share = read_json(&claim_file).ok();
+                if claim_file.is_file() && !written.is_ours_cached(root, &rel(&claim_file), cache) {
+                    let on_share = cache.doc(&claim_file).map(|(_, d)| d);
                     let agent = on_share.as_ref().and_then(|c| text(&c["agent"]));
                     match (&k.claim, agent) {
                         (Some(held), Some(a)) if held.agent == a => {
@@ -335,12 +361,9 @@ pub fn scan(root: &Path, channel_id: &str, known: &HubState, written: &Written) 
     }
     let held: BTreeSet<String> = known.locks.iter().map(|l| resource_dir(&l.resource)).collect();
     for dir in list(&root.join("resources"))? {
-        let sha = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let sha = name_of(&dir);
         let owner = dir.join("owner.json");
-        if owner.is_file() && !held.contains(&sha) && !ours(&owner) {
+        if owner.is_file() && !held.contains(&sha) && !written.is_ours_cached(root, &rel(&owner), cache) {
             out.conflicts.push(format!("resources/{sha}"));
         }
     }
@@ -359,23 +382,23 @@ fn parse_claim(doc: &Json) -> Option<HubClaim> {
     })
 }
 
-/// `resources/<sha>/owner.json`, when it names the resource of its folder.
-fn parse_lock(doc: &Json, folder: &str) -> Option<HubResourceLock> {
-    let l = HubResourceLock {
-        resource: text(&doc["resource"]).filter(|r| !r.is_empty())?,
-        agent: text(&doc["agent"]).filter(|a| identifier(a).is_ok())?,
-        machine: text(&doc["machine"]).unwrap_or_default(),
-        at: text(&doc["at"])?,
-        task: opt_text(&doc["task"]).unwrap_or(None),
-    };
-    (resource_dir(&l.resource) == folder).then_some(l)
-}
-
-/// A file's bytes, hashed, and parsed; `None` when it cannot be read or is not JSON.
-fn read_doc(path: &Path) -> Option<(String, Json)> {
-    let bytes = std::fs::read(path).ok()?;
-    let doc = crate::fs::layout::parse(std::str::from_utf8(&bytes).ok()?).ok()?;
-    Some((sha(&bytes), doc))
+/// `resources/<sha>/owner.json`, when it names the resource of its folder; why not otherwise.
+fn parse_lock(doc: &Json, folder: &str) -> Result<HubResourceLock, &'static str> {
+    let l = (|| {
+        Some(HubResourceLock {
+            resource: text(&doc["resource"]).filter(|r| !r.is_empty())?,
+            agent: text(&doc["agent"]).filter(|a| identifier(a).is_ok())?,
+            machine: text(&doc["machine"]).unwrap_or_default(),
+            at: text(&doc["at"])?,
+            task: opt_text(&doc["task"]).unwrap_or(None),
+        })
+    })()
+    .ok_or("owner.json lacks a resource, a valid agent or its time")?;
+    if resource_dir(&l.resource) == folder {
+        Ok(l)
+    } else {
+        Err("owner.json names a resource of another folder")
+    }
 }
 
 /// What one adopted file holds.
@@ -400,6 +423,16 @@ struct Candidate {
     held: Held,
 }
 
+/// How much of the share an adoption reads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Scope {
+    /// Everything: the ordinary imports with the exclusive state (a sync pass).
+    Full,
+    /// Only what can hold exclusive state: every lock, the state and claim of each task the records hold, every task
+    /// they do not hold yet, and the registrations of the named agents (the final adoption, in a verb's path).
+    Exclusive { agents: Vec<String> },
+}
+
 /// What one adoption scan found.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Adoption {
@@ -408,7 +441,23 @@ pub struct Adoption {
     /// The adoption's own changes: tasks put as the share holds them, locks taken or released as the share holds
     /// them.
     pub changes: Vec<HubRecordChange>,
+    /// Every entry of `resources/` neither adopted nor already held by the records: `(folder, why)`.
+    pub locks_left: Vec<(String, String)>,
+    /// Tasks whose folder holds a `.mutation` lock (a live client's, or a leftover); read only by a full scan.
+    pub busy_tasks: Vec<String>,
     candidates: Vec<Candidate>,
+}
+
+fn task_fields(t: &HubTaskRecord) -> HubTaskRecord {
+    HubTaskRecord {
+        status: String::new(),
+        owner: None,
+        updated_at: String::new(),
+        note: None,
+        claim: None,
+        events: Vec::new(),
+        ..t.clone()
+    }
 }
 
 impl Adoption {
@@ -422,38 +471,33 @@ impl Adoption {
     /// The files (and claim and lock folders) the mirror takes over: those that hold exactly what `records` holds.
     /// Called with the records as journaled, so nothing the records do not hold becomes the mirror's.
     pub fn owned(&self, records: &HubState) -> Adopted {
+        let registrations: HashMap<&str, &HubRegistration> =
+            records.registrations.iter().map(|r| (r.id.as_str(), r)).collect();
+        let tasks: HashMap<&str, &HubTaskRecord> = records.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+        let messages: HashMap<&str, &HubMessageRecord> = records.messages.iter().map(|m| (m.id.as_str(), m)).collect();
+        let acks: HashMap<(&str, &str), &HubAckRecord> = records
+            .acks
+            .iter()
+            .map(|a| ((a.agent.as_str(), a.message.as_str()), a))
+            .collect();
+        let locks: HashMap<&str, &HubResourceLock> = records.locks.iter().map(|l| (l.resource.as_str(), l)).collect();
         let mut out = Adopted::default();
-        let task = |id: &str| records.tasks.iter().find(|t| t.id == id);
         for c in &self.candidates {
             let mine = match &c.held {
-                Held::Registration(r) => records.registrations.iter().any(|k| k == r),
-                Held::Message(m) => records.messages.contains(m),
-                Held::Ack(a) => records.acks.contains(a),
-                Held::TaskDef(t) => task(&t.id).is_some_and(|k| {
-                    HubTaskRecord {
-                        status: String::new(),
-                        owner: None,
-                        updated_at: String::new(),
-                        note: None,
-                        claim: None,
-                        events: Vec::new(),
-                        ..k.clone()
-                    } == HubTaskRecord {
-                        status: String::new(),
-                        owner: None,
-                        updated_at: String::new(),
-                        note: None,
-                        claim: None,
-                        events: Vec::new(),
-                        ..t.as_ref().clone()
-                    }
-                }),
-                Held::TaskState(t) => task(&t.id).is_some_and(|k| {
+                Held::Registration(r) => registrations.get(r.id.as_str()).is_some_and(|k| *k == r),
+                Held::Message(m) => messages.get(m.id.as_str()).is_some_and(|k| *k == m),
+                Held::Ack(a) => acks
+                    .get(&(a.agent.as_str(), a.message.as_str()))
+                    .is_some_and(|k| *k == a),
+                Held::TaskDef(t) => tasks
+                    .get(t.id.as_str())
+                    .is_some_and(|k| task_fields(k) == task_fields(t)),
+                Held::TaskState(t) => tasks.get(t.id.as_str()).is_some_and(|k| {
                     (&k.status, &k.owner, &k.updated_at, &k.note) == (&t.status, &t.owner, &t.updated_at, &t.note)
                 }),
-                Held::Event(id, e) => task(id).is_some_and(|k| k.events.contains(e)),
+                Held::Event(id, e) => tasks.get(id.as_str()).is_some_and(|k| k.events.contains(e)),
                 Held::Claim(id, cl, stable) => {
-                    let held = task(id).and_then(|k| k.claim.as_ref()).is_some_and(|k| {
+                    let held = tasks.get(id.as_str()).and_then(|k| k.claim.as_ref()).is_some_and(|k| {
                         (&k.agent, &k.machine, &k.claimed_at) == (&cl.agent, &cl.machine, &cl.claimed_at)
                     });
                     if held {
@@ -463,7 +507,7 @@ impl Adoption {
                     held
                 }
                 Held::Lock(l) => {
-                    let held = records.locks.contains(l);
+                    let held = locks.get(l.resource.as_str()).is_some_and(|k| *k == l);
                     if held {
                         out.dirs.push(format!("resources/{}", resource_dir(&l.resource)));
                     }
@@ -480,21 +524,23 @@ impl Adoption {
 
 /// How many locks of `state` the file backend calls stale at `now_us`: older than a day, or held by nobody present.
 pub fn stale_locks(state: &HubState, now_us: i64) -> usize {
-    let present = |agent: &str| {
-        state.registrations.iter().any(|r| {
-            r.id == agent
-                && r.status != "offline"
+    let present: BTreeSet<&str> = state
+        .registrations
+        .iter()
+        .filter(|r| {
+            r.status != "offline"
                 && crate::fs::layout::age_seconds(&crate::fs::layout::s(&r.heartbeat_at), now_us)
                     .is_ok_and(|age| age < crate::fs::registry::RECENT_S)
         })
-    };
+        .map(|r| r.id.as_str())
+        .collect();
     state
         .locks
         .iter()
         .filter(|l| {
             let old = kordlet_types::time::parse_rfc3339(&l.at)
                 .is_none_or(|t| now_us - t.0 > crate::fs::locks::STALE_AFTER_S * 1_000_000);
-            old || !present(&l.agent)
+            old || !present.contains(l.agent.as_str())
         })
         .count()
 }
@@ -508,17 +554,64 @@ fn push_once(list: &mut Vec<String>, item: String) {
 /// The share's exclusive state taken as it is (the cutover's adoption window), with the ordinary legacy imports.
 /// Reads the tree, writes nothing. A listing that fails fails the scan.
 pub fn adopt(root: &Path, channel_id: &str, known: &HubState, written: &Written) -> Result<Adoption, HubError> {
-    let mut imports = scan(root, channel_id, known, written)?;
+    adopt_cached(
+        root,
+        channel_id,
+        known,
+        written,
+        &Scope::Full,
+        &mut FileCache::default(),
+    )
+}
+
+/// [`adopt`] over `scope`, reading only the files that changed since `cache` last read them.
+pub fn adopt_cached(
+    root: &Path,
+    channel_id: &str,
+    known: &HubState,
+    written: &Written,
+    scope: &Scope,
+    cache: &mut FileCache,
+) -> Result<Adoption, HubError> {
+    let full = matches!(scope, Scope::Full);
+    let mut imports = if full {
+        scan_cached(root, channel_id, known, written, cache)?
+    } else {
+        check_channel(root, channel_id)?;
+        Imports::default()
+    };
     let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned();
-    let ours = |p: &Path| written.is_ours(root, &rel(p));
     let mut out = Adoption::default();
     let mut adopted: BTreeSet<String> = BTreeSet::new();
+    let registrations: HashMap<&str, &HubRegistration> =
+        known.registrations.iter().map(|r| (r.id.as_str(), r)).collect();
 
-    for p in json_files(&root.join("registry"))? {
-        if ours(&p) {
+    let mut registry_files = Vec::new();
+    match scope {
+        Scope::Full => registry_files = json_files(&root.join("registry"))?,
+        Scope::Exclusive { agents } => {
+            for agent in agents.iter().filter(|a| identifier(a).is_ok()) {
+                let p = root.join("registry").join(format!("{agent}.json"));
+                if let Some(r) = cache.doc(&p).and_then(|(_, d)| parse_registration(&d, agent)) {
+                    match registrations.get(agent.as_str()) {
+                        None => imports.registrations.push(r),
+                        Some(k) if newer(&r.heartbeat_at, &k.heartbeat_at) => {
+                            imports
+                                .heartbeats
+                                .push((r.id.clone(), r.heartbeat_at.clone(), r.status.clone()));
+                        }
+                        Some(_) => {}
+                    }
+                    registry_files.push(p);
+                }
+            }
+        }
+    }
+    for p in registry_files {
+        if written.is_ours_cached(root, &rel(&p), cache) {
             continue;
         }
-        if let Some((hash, doc)) = read_doc(&p)
+        if let Some((hash, doc)) = cache.doc(&p)
             && let Some(r) = parse_registration(&doc, &stem(&p))
         {
             out.candidates.push(Candidate {
@@ -528,77 +621,97 @@ pub fn adopt(root: &Path, channel_id: &str, known: &HubState, written: &Written)
             });
         }
     }
-    for p in json_files(&root.join("messages"))? {
-        if ours(&p) {
-            continue;
-        }
-        if let Some((hash, doc)) = read_doc(&p)
-            && let Some(m) = parse_message(&doc, &stem(&p))
-        {
-            out.candidates.push(Candidate {
-                path: rel(&p),
-                hash,
-                held: Held::Message(m),
-            });
-        }
-    }
-    for agent_dir in list(&root.join("acks"))? {
-        let agent = agent_dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if identifier(&agent).is_err() || !agent_dir.is_dir() {
-            continue;
-        }
-        for p in json_files(&agent_dir)? {
-            if ours(&p) {
+    if full {
+        for p in json_files(&root.join("messages"))? {
+            if written.is_ours_cached(root, &rel(&p), cache) {
                 continue;
             }
-            if let Some((hash, doc)) = read_doc(&p)
-                && let Some(at) = text(&doc["at"])
+            if let Some((hash, doc)) = cache.doc(&p)
+                && let Some(m) = parse_message(&doc, &stem(&p))
             {
                 out.candidates.push(Candidate {
                     path: rel(&p),
                     hash,
-                    held: Held::Ack(HubAckRecord {
-                        agent: agent.clone(),
-                        message: stem(&p),
-                        at,
-                    }),
+                    held: Held::Message(m),
                 });
+            }
+        }
+        for agent_dir in list(&root.join("acks"))? {
+            let agent = name_of(&agent_dir);
+            if identifier(&agent).is_err() || !agent_dir.is_dir() {
+                continue;
+            }
+            for p in json_files(&agent_dir)? {
+                if written.is_ours_cached(root, &rel(&p), cache) {
+                    continue;
+                }
+                if let Some((hash, doc)) = cache.doc(&p)
+                    && let Some(at) = text(&doc["at"])
+                {
+                    out.candidates.push(Candidate {
+                        path: rel(&p),
+                        hash,
+                        held: Held::Ack(HubAckRecord {
+                            agent: agent.clone(),
+                            message: stem(&p),
+                            at,
+                        }),
+                    });
+                }
             }
         }
     }
 
+    let tasks: HashMap<&str, &HubTaskRecord> = known.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
     let mut adopted_tasks: BTreeSet<String> = BTreeSet::new();
     for dir in list(&root.join("tasks"))? {
-        if !(dir.is_dir() && dir.join("task.json").is_file()) {
+        let name = name_of(&dir);
+        let k = tasks.get(name.as_str()).copied();
+        // A task the records hold changes only in its state and claim: the exclusive scope reads only those.
+        let quick = !full && k.is_some();
+        if !quick && !(dir.is_dir() && dir.join("task.json").is_file()) {
             continue;
         }
-        let name = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        if full && dir.join(".mutation").exists() {
+            out.busy_tasks.push(name.clone());
+        }
         let (def_file, state_file) = (dir.join("task.json"), dir.join("state.json"));
-        let (Some((def_hash, def)), Some((state_hash, state))) = (read_doc(&def_file), read_doc(&state_file)) else {
-            continue;
-        };
-        let Some(mut share) = task_record(&def, &state, &name) else {
+        let Some((state_hash, state)) = cache.doc(&state_file) else {
             continue;
         };
         let mut event_files = Vec::new();
-        for e in json_files(&dir.join("events"))? {
-            if let Some((hash, doc)) = read_doc(&e)
-                && let Some(ev) = parse_event(&doc, &stem(&e))
-            {
-                share.events.push(ev.clone());
-                event_files.push((rel(&e), hash, ev));
+        let (mut share, def_hash) = match (quick, k) {
+            (true, Some(k)) => {
+                let Some(t) = task_record(&crate::mirror::task_json(k), &state, &name) else {
+                    continue;
+                };
+                (t, None)
             }
-        }
+            _ => {
+                let Some((def_hash, def)) = cache.doc(&def_file) else {
+                    continue;
+                };
+                let Some(mut t) = task_record(&def, &state, &name) else {
+                    continue;
+                };
+                for e in json_files(&dir.join("events"))? {
+                    if let Some((hash, doc)) = cache.doc(&e)
+                        && let Some(ev) = parse_event(&doc, &stem(&e))
+                    {
+                        t.events.push(ev.clone());
+                        event_files.push((rel(&e), hash, ev));
+                    }
+                }
+                (t, Some(def_hash))
+            }
+        };
         let claim_dir = dir.join("claim");
         let claim_file = claim_dir.join("owner.json");
         let claim = if claim_dir.try_exists().map_err(|e| HubError::io(&e, &claim_dir))? {
-            match read_doc(&claim_file).and_then(|(h, d)| Some((h, parse_claim(&d)?, claim_stable(&d)))) {
+            match cache
+                .doc(&claim_file)
+                .and_then(|(h, d)| Some((h, parse_claim(&d)?, claim_stable(&d))))
+            {
                 Some(c) => Some(c),
                 None => {
                     // A claim no one can read: the task is not adopted, the claim stays a conflict.
@@ -616,7 +729,7 @@ pub fn adopt(root: &Path, channel_id: &str, known: &HubState, written: &Written)
         } else {
             claim.as_ref().map(|c| c.1.clone())
         };
-        let put = match known.tasks.iter().find(|t| t.id == name) {
+        let put = match k {
             None => true,
             Some(k) => {
                 for e in &k.events {
@@ -641,11 +754,13 @@ pub fn adopt(root: &Path, channel_id: &str, known: &HubState, written: &Written)
                 };
                 // Different from the records and not the mirror's own (lagging) output: someone changed it.
                 let claim_is_ours = if claim.is_some() {
-                    ours(&claim_file)
+                    written.is_ours_cached(root, &rel(&claim_file), cache)
                 } else {
                     !written.dirs.contains(&format!("tasks/{name}/claim"))
                 };
-                exclusive(&share) != exclusive(k) && !(ours(&def_file) && ours(&state_file) && claim_is_ours)
+                let def_is_ours = quick || written.is_ours_cached(root, &rel(&def_file), cache);
+                exclusive(&share) != exclusive(k)
+                    && !(def_is_ours && written.is_ours_cached(root, &rel(&state_file), cache) && claim_is_ours)
             }
         };
         share.events.sort_by(|a, b| a.id.cmp(&b.id));
@@ -657,11 +772,13 @@ pub fn adopt(root: &Path, channel_id: &str, known: &HubState, written: &Written)
             out.changes.push(HubRecordChange::Task(share.clone()));
         }
         let boxed = Box::new(share);
-        out.candidates.push(Candidate {
-            path: rel(&def_file),
-            hash: def_hash,
-            held: Held::TaskDef(boxed.clone()),
-        });
+        if let Some(hash) = def_hash {
+            out.candidates.push(Candidate {
+                path: rel(&def_file),
+                hash,
+                held: Held::TaskDef(boxed.clone()),
+            });
+        }
         out.candidates.push(Candidate {
             path: rel(&state_file),
             hash: state_hash,
@@ -686,24 +803,44 @@ pub fn adopt(root: &Path, channel_id: &str, known: &HubState, written: &Written)
     imports.task_events.retain(|(t, _)| !adopted_tasks.contains(t));
     imports.claim_heartbeats.retain(|(t, _)| !adopted_tasks.contains(t));
 
+    let held: HashMap<String, &HubResourceLock> = known.locks.iter().map(|l| (resource_dir(&l.resource), l)).collect();
     let mut folders: BTreeSet<String> = BTreeSet::new();
     for dir in list(&root.join("resources"))? {
-        let folder = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let folder = name_of(&dir);
         folders.insert(folder.clone());
         let owner = dir.join("owner.json");
-        if !owner.is_file() || ours(&owner) {
+        let left = |why: &str| (folder.clone(), why.to_string());
+        if folder.starts_with('.') || !dir.is_dir() {
+            out.locks_left.push(left("not a lock folder"));
             continue;
         }
-        let Some((hash, l)) = read_doc(&owner).and_then(|(h, d)| Some((h, parse_lock(&d, &folder)?))) else {
-            // A lock no one can read: not adopted, still a conflict.
-            push_once(&mut imports.unreadable, rel(&owner));
+        if !owner.is_file() {
+            if !held.contains_key(&folder) {
+                out.locks_left
+                    .push(left("no owner.json (an acquire or release that did not finish)"));
+            }
             continue;
+        }
+        if written.is_ours_cached(root, &rel(&owner), cache) {
+            continue;
+        }
+        let read = match cache.doc(&owner) {
+            Some((hash, doc)) => parse_lock(&doc, &folder).map(|l| (hash, l)),
+            None => Err("owner.json cannot be read"),
         };
-        match known.locks.iter().find(|k| k.resource == l.resource) {
-            Some(k) if k == &l => {}
+        let (hash, l) = match read {
+            Ok(r) => r,
+            Err(why) => {
+                // Not adopted; still a conflict.
+                push_once(&mut imports.unreadable, rel(&owner));
+                if !held.contains_key(&folder) {
+                    out.locks_left.push(left(why));
+                }
+                continue;
+            }
+        };
+        match held.get(&folder) {
+            Some(k) if **k == l => {}
             Some(k) => {
                 out.changes.push(HubRecordChange::Unlock {
                     resource: k.resource.clone(),

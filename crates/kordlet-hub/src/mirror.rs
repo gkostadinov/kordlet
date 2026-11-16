@@ -21,6 +21,11 @@
 //! task folder take its `.mutation` lock and the publication hint takes `messages/.mutation`, as hub-v1 clients do;
 //! the hint keeps the ids already in it. A corrupt mirror state fails the pass instead of starting from nothing.
 //!
+//! **Busy folders and cost.** A folder's lock is taken only when something in it is to be written, and waited for
+//! only briefly ([`BUSY_WAIT`]): a folder whose `.mutation` someone holds (a live client, or a leftover from an
+//! interrupted one) is skipped for this pass and reported busy, never taken over or removed, and the pass goes on.
+//! [`mirror_cached`] reads only the files that changed since its [`FileCache`] last read them.
+//!
 //! **Adoption.** At the cutover the files the records adopted from the share become the mirror's: [`adopt`] records
 //! the hash of the bytes each was adopted from, and its claim or lock folder, as if the mirror had written them, so
 //! a later change of the records is mirrored over them (temp file and rename, as always). It writes only the
@@ -35,7 +40,7 @@ use kordlet_types::api::hub::{
 };
 
 use crate::fs::layout::{HubError, Json, identifier, obj, opt, parse, read_json, resource_dir, s, strs, write_json};
-use crate::fs::locks::{MUTATION_WAIT, Mutation};
+use crate::fs::locks::{BUSY, Mutation};
 
 /// What one mirror pass did.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -45,6 +50,8 @@ pub struct MirrorReport {
     pub removed: usize,
     /// Paths (relative to the root) someone else wrote, left as they are: for reverse sync and the owner.
     pub conflicts: Vec<String>,
+    /// Folders (relative to the root) whose `.mutation` lock someone held: skipped this pass, left as they are.
+    pub busy: Vec<String>,
 }
 
 /// `registry/<id>.json` as hub-v1 writes it.
@@ -177,6 +184,88 @@ impl Written {
         self.files
             .get(path)
             .is_some_and(|h| std::fs::read(root.join(path)).is_ok_and(|b| &sha(&b) == h))
+    }
+
+    /// [`Written::is_ours`], reading the file only when it changed since `cache` last read it.
+    pub fn is_ours_cached(&self, root: &Path, path: &str, cache: &mut FileCache) -> bool {
+        self.files
+            .get(path)
+            .is_some_and(|h| cache.hash(&root.join(path)).as_ref() == Some(h))
+    }
+}
+
+/// What a file looked like when it was read: size, modification and change times, inode.
+type Stamp = (u64, i64, i64, i64, i64, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    if !m.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some((
+            m.len(),
+            i64::try_from(t.as_secs()).unwrap_or(i64::MAX),
+            i64::from(t.subsec_nanos()),
+            0,
+            0,
+            0,
+        ))
+    }
+}
+
+/// The share's files as last read, so a pass reads (and hashes and parses) only what changed since: a file whose
+/// size, times and inode are the same is taken from here. hub-v1 publishes by rename (a new inode), and a write in
+/// place changes the times, so a changed file is always read again. Kept in memory for the life of the authority.
+#[derive(Debug, Default)]
+pub struct FileCache {
+    files: std::collections::HashMap<PathBuf, (Stamp, String, Option<Json>)>,
+    /// Files read (not taken from the cache) since this cache was made.
+    pub reads: usize,
+}
+
+impl FileCache {
+    /// The hash of the file's bytes and its document (`None` when it is not JSON); `None` when it is not a
+    /// readable file.
+    pub fn read(&mut self, path: &Path) -> Option<(String, Option<Json>)> {
+        let Some(now) = stamp(path) else {
+            self.files.remove(path);
+            return None;
+        };
+        if let Some((st, hash, doc)) = self.files.get(path)
+            && *st == now
+        {
+            return Some((hash.clone(), doc.clone()));
+        }
+        let bytes = std::fs::read(path).ok()?;
+        self.reads += 1;
+        let hash = sha(&bytes);
+        let doc = std::str::from_utf8(&bytes).ok().and_then(|t| parse(t).ok());
+        self.files.insert(path.to_path_buf(), (now, hash.clone(), doc.clone()));
+        Some((hash, doc))
+    }
+
+    /// The hash of the file's bytes.
+    pub fn hash(&mut self, path: &Path) -> Option<String> {
+        self.read(path).map(|(h, _)| h)
+    }
+
+    /// The file's hash and document, when it is JSON.
+    pub fn doc(&mut self, path: &Path) -> Option<(String, Json)> {
+        let (h, d) = self.read(path)?;
+        Some((h, d?))
+    }
+
+    /// Forgets a file (after a write or a removal: the next read takes it from the disk).
+    pub fn forget(&mut self, path: &Path) {
+        self.files.remove(path);
     }
 }
 
@@ -318,11 +407,16 @@ fn check_ids(state: &HubState) -> Result<(), HubError> {
     Ok(())
 }
 
+/// How long the mirror waits for a folder's `.mutation` lock before it reports the folder busy and moves on (a
+/// leftover lock is never taken over; the write is tried again on the next pass).
+pub const BUSY_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
 struct Pass<'a> {
     root: &'a Path,
     st: MirrorState,
     file: PathBuf,
     report: MirrorReport,
+    cache: &'a mut FileCache,
 }
 
 impl Pass<'_> {
@@ -340,24 +434,47 @@ impl Pass<'_> {
         }
     }
 
+    /// Takes a folder's `.mutation` lock for a short while; `None` when someone holds it (a live client or a
+    /// leftover): the folder is reported busy and left as it is.
+    fn take(&mut self, dir: &Path) -> Result<Option<Mutation>, HubError> {
+        match Mutation::take(dir, BUSY_WAIT) {
+            Ok(m) => Ok(Some(m)),
+            Err(e) if e == HubError::value(BUSY) => {
+                let rel = self.rel(dir);
+                if !self.report.busy.contains(&rel) {
+                    self.report.busy.push(rel);
+                }
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `path` already holds exactly the bytes of `value`.
+    fn settled(&mut self, path: &Path, value: &Json) -> bool {
+        let want = sha(&bytes_of(value));
+        self.cache.hash(path).as_ref() == Some(&want)
+    }
+
     /// Writes `value` when the file is absent or holds the mirror's last bytes; a conflict when someone else wrote it.
     fn put(&mut self, path: &Path, value: &Json) -> Result<(), HubError> {
         let rel = self.rel(path);
-        let want = bytes_of(value);
-        match std::fs::read(path) {
-            Ok(have) if have == want => {
+        let want = sha(&bytes_of(value));
+        match self.cache.hash(path) {
+            Some(have) if have == want => {
                 self.report.unchanged += 1;
-                self.st.written.files.insert(rel, sha(&want));
+                self.st.written.files.insert(rel, want);
                 return Ok(());
             }
-            Ok(have) if self.st.written.files.get(&rel) != Some(&sha(&have)) => {
+            Some(have) if self.st.written.files.get(&rel) != Some(&have) => {
                 self.conflict(path);
                 return Ok(());
             }
             _ => {}
         }
         write_json(path, value)?;
-        self.st.written.files.insert(rel, sha(&want));
+        self.cache.forget(path);
+        self.st.written.files.insert(rel, want);
         self.report.written += 1;
         Ok(())
     }
@@ -366,7 +483,8 @@ impl Pass<'_> {
     /// file's heartbeat is newer than the record's.
     fn put_registration(&mut self, path: &Path, r: &HubRegistration) -> Result<(), HubError> {
         let mut doc = registration_json(r);
-        if let Ok(Json::Obj(existing)) = read_json(path) {
+        let existing = self.cache.doc(path);
+        if let Some((_, Json::Obj(existing))) = &existing {
             let file_hb = existing
                 .get("heartbeat_at")
                 .and_then(Json::as_str)
@@ -378,21 +496,22 @@ impl Pass<'_> {
                 self.report.unchanged += 1;
                 return Ok(());
             }
-            let mut merged = existing;
+            let mut merged = existing.clone();
             if let Json::Obj(fields) = &doc {
                 merged.update(fields);
             }
             doc = Json::Obj(merged);
         }
         let rel = self.rel(path);
-        let want = bytes_of(&doc);
-        if std::fs::read(path).is_ok_and(|have| have == want) {
+        let want = sha(&bytes_of(&doc));
+        if existing.as_ref().is_some_and(|(have, _)| *have == want) {
             self.report.unchanged += 1;
         } else {
             write_json(path, &doc)?;
+            self.cache.forget(path);
             self.report.written += 1;
         }
-        self.st.written.files.insert(rel, sha(&want));
+        self.st.written.files.insert(rel, want);
         Ok(())
     }
 
@@ -437,7 +556,7 @@ impl Pass<'_> {
         let file = dir.join("owner.json");
         let file_rel = self.rel(&file);
         let ours = self.st.written.dirs.contains(&rel)
-            && (self.st.written.is_ours(self.root, &file_rel)
+            && (self.st.written.is_ours_cached(self.root, &file_rel, self.cache)
                 || (heartbeat_may_differ && self.same_but_heartbeat(&file, &file_rel)));
         if !ours {
             self.conflict(dir);
@@ -452,6 +571,7 @@ impl Pass<'_> {
             return false;
         }
         let removed = std::fs::remove_file(&file).is_ok() && std::fs::remove_dir(dir).is_ok();
+        self.cache.forget(&file);
         if removed {
             self.st.written.dirs.remove(&rel);
             self.st.written.files.remove(&file_rel);
@@ -464,8 +584,10 @@ impl Pass<'_> {
     }
 
     /// A claim record that differs from the mirror's only by its heartbeat (the owner's legacy `heartbeat`).
-    fn same_but_heartbeat(&self, file: &Path, file_rel: &str) -> bool {
-        read_json(file).is_ok_and(|doc| self.st.written.claims.get(file_rel) == Some(&claim_stable(&doc)))
+    fn same_but_heartbeat(&mut self, file: &Path, file_rel: &str) -> bool {
+        self.cache
+            .doc(file)
+            .is_some_and(|(_, doc)| self.st.written.claims.get(file_rel) == Some(&claim_stable(&doc)))
     }
 
     /// A claim record in the mirror's own folder: written when absent, the mirror's, or the same claim with an older
@@ -474,12 +596,12 @@ impl Pass<'_> {
         let rel = self.rel(path);
         let value = claim_json(c);
         let same_claim = self.same_but_heartbeat(path, &rel);
-        if path.exists() && !self.st.written.is_ours(self.root, &rel) && !same_claim {
+        if path.exists() && !self.st.written.is_ours_cached(self.root, &rel, self.cache) && !same_claim {
             self.conflict(path);
             return Ok(());
         }
         if same_claim
-            && let Ok(have) = read_json(path)
+            && let Some((_, have)) = self.cache.doc(path)
             && let (Some(f), Some(r)) = (
                 have["heartbeat_at"]
                     .as_str()
@@ -491,17 +613,72 @@ impl Pass<'_> {
             self.report.unchanged += 1;
             return Ok(());
         }
-        let want = bytes_of(&value);
-        if std::fs::read(path).is_ok_and(|h| h == want) {
+        let want = sha(&bytes_of(&value));
+        if self.cache.hash(path).as_ref() == Some(&want) {
             self.report.unchanged += 1;
         } else {
             write_json(path, &value)?;
+            self.cache.forget(path);
             self.report.written += 1;
         }
-        self.st.written.files.insert(rel.clone(), sha(&want));
+        self.st.written.files.insert(rel.clone(), want);
         self.st.written.claims.insert(rel, claim_stable(&value));
         Ok(())
     }
+
+    /// A task folder whose files and claim already hold exactly the record: recorded as the mirror's, nothing taken.
+    fn task_settled(&mut self, dir: &Path, files: &[(PathBuf, Json)], t: &HubTaskRecord) -> bool {
+        if let Some(c) = &t.claim {
+            let claim_dir = dir.join("claim");
+            if !self.st.written.dirs.contains(&self.rel(&claim_dir))
+                || !self.settled(&claim_dir.join("owner.json"), &claim_json(c))
+            {
+                return false;
+            }
+        }
+        if !files.iter().all(|(f, v)| self.settled(f, v)) {
+            return false;
+        }
+        for (f, v) in files {
+            let rel = self.rel(f);
+            self.st.written.files.insert(rel, sha(&bytes_of(v)));
+            self.report.unchanged += 1;
+        }
+        if let Some(c) = &t.claim {
+            let value = claim_json(c);
+            let rel = self.rel(&dir.join("claim/owner.json"));
+            self.st.written.files.insert(rel.clone(), sha(&bytes_of(&value)));
+            self.st.written.claims.insert(rel, claim_stable(&value));
+            self.report.unchanged += 1;
+        }
+        true
+    }
+}
+
+/// The publication hint as it would be written over what the file holds now.
+fn hint(index: Option<Json>, state: &HubState) -> Json {
+    let mut ids: Vec<String> = match index {
+        Some(doc) => match &doc["ids"] {
+            Json::Arr(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    let mut ours: Vec<&HubMessageRecord> = state.messages.iter().collect();
+    ours.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut have: BTreeSet<String> = ids.iter().cloned().collect();
+    for m in &ours {
+        if have.insert(m.id.clone()) {
+            ids.push(m.id.clone());
+        }
+    }
+    let keep = ids.split_off(ids.len().saturating_sub(crate::fs::messages::HINT_IDS));
+    let newest = ours.last().map(|m| m.at.clone()).unwrap_or_default();
+    obj(vec![
+        ("version", Json::Int("1".into())),
+        ("ids", Json::Arr(keep.iter().map(|i| s(i)).collect())),
+        ("updated_at", s(&newest)),
+    ])
 }
 
 /// Mirrors `state` into the tree at `root` and records `watermark`.
@@ -511,6 +688,20 @@ pub fn mirror(
     state: &HubState,
     watermark: u64,
     state_dir: &Path,
+) -> Result<MirrorReport, HubError> {
+    mirror_cached(root, channel_id, state, watermark, state_dir, &mut FileCache::default())
+}
+
+/// [`mirror`], reading only the files that changed since `cache` last read them, and taking a task folder's lock
+/// only when something in it is to be written. A folder whose `.mutation` lock someone holds is skipped and
+/// reported busy, never taken over.
+pub fn mirror_cached(
+    root: &Path,
+    channel_id: &str,
+    state: &HubState,
+    watermark: u64,
+    state_dir: &Path,
+    cache: &mut FileCache,
 ) -> Result<MirrorReport, HubError> {
     let marker = root.join("channel.json");
     if !(marker.is_file() && read_json(&marker)?["channel_id"].is(channel_id)) {
@@ -524,11 +715,15 @@ pub fn mirror(
         st,
         file: file.clone(),
         report: MirrorReport::default(),
+        cache,
     };
     for r in &state.registrations {
-        let reservation = root.join("registry").join(format!("{}.registration", r.id));
-        std::fs::create_dir_all(&reservation).map_err(|e| HubError::io(&e, &reservation))?;
-        p.put_registration(&root.join("registry").join(format!("{}.json", r.id)), r)?;
+        let path = root.join("registry").join(format!("{}.json", r.id));
+        if p.cache.hash(&path).is_none() {
+            let reservation = root.join("registry").join(format!("{}.registration", r.id));
+            std::fs::create_dir_all(&reservation).map_err(|e| HubError::io(&e, &reservation))?;
+        }
+        p.put_registration(&path, r)?;
     }
     let held_claims: BTreeSet<String> = state
         .tasks
@@ -539,6 +734,15 @@ pub fn mirror(
     for t in &state.tasks {
         let dir = root.join("tasks").join(&t.id);
         let fresh = !dir.exists();
+        // task.json last, as hub-v1 publishes a task.
+        let mut files = vec![(dir.join("state.json"), state_json(t))];
+        for e in &t.events {
+            files.push((dir.join("events").join(format!("{}.json", e.id)), event_json(e)));
+        }
+        files.push((dir.join("task.json"), task_json(t)));
+        if !fresh && p.task_settled(&dir, &files, t) {
+            continue;
+        }
         for sub in ["events", "artifacts"] {
             std::fs::create_dir_all(dir.join(sub)).map_err(|e| HubError::io(&e, &dir))?;
         }
@@ -546,14 +750,14 @@ pub fn mirror(
         let _lock = if fresh {
             None
         } else {
-            Some(Mutation::take(&dir, MUTATION_WAIT)?)
+            match p.take(&dir)? {
+                Some(lock) => Some(lock),
+                None => continue,
+            }
         };
-        p.put(&dir.join("state.json"), &state_json(t))?;
-        for e in &t.events {
-            p.put(&dir.join("events").join(format!("{}.json", e.id)), &event_json(e))?;
+        for (f, v) in &files {
+            p.put(f, v)?;
         }
-        // task.json last, as hub-v1 publishes a task.
-        p.put(&dir.join("task.json"), &task_json(t))?;
         if let Some(c) = &t.claim {
             let claim_dir = dir.join("claim");
             if p.own_dir(&claim_dir)? {
@@ -576,7 +780,10 @@ pub fn mirror(
     for id in released {
         let dir = root.join("tasks").join(&id);
         let _lock = if dir.exists() {
-            Some(Mutation::take(&dir, MUTATION_WAIT)?)
+            match p.take(&dir)? {
+                Some(lock) => Some(lock),
+                None => continue,
+            }
         } else {
             None
         };
@@ -587,41 +794,25 @@ pub fn mirror(
     }
     if !state.messages.is_empty() {
         let folder = root.join("messages");
-        let _lock = Mutation::take(&folder, MUTATION_WAIT)?;
         let index = folder.join("_published.index");
-        // The ids already in the hint stay (legacy messages not imported yet); the records' ids are added.
-        let mut ids: Vec<String> = match read_json(&index) {
-            Ok(doc) => match &doc["ids"] {
-                Json::Arr(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
-                _ => Vec::new(),
-            },
-            Err(_) => Vec::new(),
-        };
-        let mut ours: Vec<&HubMessageRecord> = state.messages.iter().collect();
-        ours.sort_by(|a, b| a.id.cmp(&b.id));
-        for m in &ours {
-            if !ids.contains(&m.id) {
-                ids.push(m.id.clone());
-            }
-        }
-        let keep = ids.split_off(ids.len().saturating_sub(crate::fs::messages::HINT_IDS));
-        let newest = ours.last().map(|m| m.at.clone()).unwrap_or_default();
-        let value = obj(vec![
-            ("version", Json::Int("1".into())),
-            ("ids", Json::Arr(keep.iter().map(|i| s(i)).collect())),
-            ("updated_at", s(&newest)),
-        ]);
-        // The hint is shared by design: written under the lock whoever wrote it last.
-        let want = bytes_of(&value);
-        if std::fs::read(&index).is_ok_and(|h| h == want) {
+        // The ids already in the hint stay (legacy messages not imported yet); the records' ids are added. The hint
+        // is shared by design: written under the lock whoever wrote it last, and only when it would change.
+        let value = hint(p.cache.doc(&index).map(|(_, d)| d), state);
+        if p.settled(&index, &value) {
             p.report.unchanged += 1;
-        } else {
+            p.st.written
+                .files
+                .insert("messages/_published.index".into(), sha(&bytes_of(&value)));
+        } else if let Some(_lock) = p.take(&folder)? {
+            p.cache.forget(&index);
+            let value = hint(read_json(&index).ok(), state);
             write_json(&index, &value)?;
+            p.cache.forget(&index);
             p.report.written += 1;
+            p.st.written
+                .files
+                .insert("messages/_published.index".into(), sha(&bytes_of(&value)));
         }
-        p.st.written
-            .files
-            .insert("messages/_published.index".into(), sha(&want));
     }
     for a in &state.acks {
         p.put(

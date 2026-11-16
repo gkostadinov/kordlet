@@ -597,21 +597,163 @@ async fn a_hub_restart_keeps_adopting_during_the_window_and_never_reopens_it() {
     assert!(!c.root.join("resources").join(resource_dir("demo:down")).exists());
 }
 
-/// A rehearsal of the cutover on a COPY of a hub tree: authority start, the adoption, one mirror pass. It writes
-/// only into the copy (and a temporary journal). Run with
-/// `KORDLET_HUB_REHEARSE_ROOT=<copy> KORDLET_HUB_REHEARSE_CHANNEL=<channel id> cargo test -p kordlet-controller
-/// --test p9_03_hub_authority hub_rehearsal -- --ignored --nocapture`.
+/// A synthetic hub-v1 tree of the live tree's size: 1700 registrations (42 more unreadable), 600 tasks (16 active
+/// or blocked with claims, about five events each), 2700 messages, 1800 acks, 50 lock folders (40 locks, 5 without
+/// owner.json, 3 unreadable, 2 naming another folder's resource), and 14 tasks with a leftover `.mutation`, whose
+/// state.json was written in another format so the mirror has something to write there.
+fn synthetic_tree(root: &Path, scratch: &Path) -> (String, std::path::PathBuf) {
+    let channel = "synthetic-v1".to_string();
+    std::fs::create_dir_all(root).unwrap();
+    for d in ["registry", "tasks", "messages", "acks", "resources"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::write(
+        root.join("channel.json"),
+        format!("{{\"channel_id\": \"{channel}\"}}\n"),
+    )
+    .unwrap();
+    std::fs::write(root.join("AGENTS.md"), "# Synthetic hub\n").unwrap();
+    let now = now_iso();
+    let mut s = HubState::default();
+    for i in 0..1700 {
+        let hb = if i % 10 == 0 {
+            now.clone()
+        } else {
+            "2026-01-01T00:00:00+00:00".to_string()
+        };
+        s.registrations.push(registration(&format!("agent-{i:04}"), &hb));
+    }
+    for i in 0..600 {
+        let id = format!("task-20260102T{i:012}Z-{i:032x}");
+        let (status, owner) = match i {
+            0..16 => (
+                if i % 2 == 0 { "active" } else { "blocked" },
+                Some(format!("agent-{:04}", i * 10)),
+            ),
+            16..300 => ("done", None),
+            _ => ("queued", None),
+        };
+        let mut t = legacy_task(&id, status, owner.as_deref());
+        for e in 1..5 {
+            let mut ev = t.events[0].clone();
+            ev.id = format!("2026010{e}T000000000000Z-{}", &id[id.len() - 32..]);
+            t.events.push(ev);
+        }
+        s.tasks.push(t);
+    }
+    for i in 0..2700 {
+        s.messages.push(HubMessageRecord {
+            id: format!("20260103T{i:012}Z-{}", "6".repeat(32)),
+            at: "2026-01-03T00:00:00+00:00".into(),
+            sender: format!("agent-{:04}", i % 1700),
+            machine: "m1".into(),
+            recipient: "all".into(),
+            topic: "general".into(),
+            task: None,
+            text: "hello".into(),
+        });
+    }
+    for i in 0..1800 {
+        s.acks.push(kordlet_types::api::hub::HubAckRecord {
+            agent: format!("agent-{:04}", i % 1700),
+            message: s.messages[i].id.clone(),
+            at: "2026-01-03T00:01:00+00:00".into(),
+        });
+    }
+    for i in 0..40 {
+        let at = if i < 39 {
+            "2025-06-01T00:00:00+00:00".to_string()
+        } else {
+            now.clone()
+        };
+        s.locks
+            .push(legacy_lock(&format!("demo:lock-{i}"), &format!("agent-{:04}", i), &at));
+    }
+    kordlet_hub::mirror::mirror(root, &channel, &s, 1, scratch).unwrap();
+    for i in 0..42 {
+        std::fs::write(root.join("registry").join(format!("broken-{i}.json")), "{\"id\": ").unwrap();
+    }
+    for i in 0..5 {
+        std::fs::create_dir_all(root.join("resources").join(resource_dir(&format!("demo:empty-{i}")))).unwrap();
+    }
+    for i in 0..3 {
+        let dir = root.join("resources").join(resource_dir(&format!("demo:broken-{i}")));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("owner.json"), "{\"resource\": ").unwrap();
+    }
+    for i in 0..2 {
+        let dir = root.join("resources").join(resource_dir(&format!("demo:moved-{i}")));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("owner.json"),
+            "{\"resource\": \"demo:elsewhere\", \"agent\": \"agent-0001\", \"machine\": \"m1\", \"at\": \"2025-06-01T00:00:00+00:00\", \"task\": null}\n",
+        )
+        .unwrap();
+    }
+    for t in s.tasks.iter().skip(300).take(14) {
+        let dir = root.join("tasks").join(&t.id);
+        std::fs::create_dir_all(dir.join(".mutation")).unwrap();
+        std::fs::write(
+            dir.join("state.json"),
+            format!(
+                "{{\"status\": \"queued\", \"owner\": null, \"updated_at\": \"{}\"}}\n",
+                t.updated_at
+            ),
+        )
+        .unwrap();
+    }
+    (channel, root.to_path_buf())
+}
+
+fn secs(ms: u64) -> String {
+    format!("{:.2}s", ms as f64 / 1000.0)
+}
+
+/// A rehearsal of the cutover on a COPY of a hub tree: authority start, the adoption with one mirror pass, a second
+/// (steady) pass, and the final adoption an exclusive verb runs. It writes only into the copy (and a temporary
+/// journal). Run with `KORDLET_HUB_REHEARSE_ROOT=<copy> KORDLET_HUB_REHEARSE_CHANNEL=<channel id>`, or with
+/// `KORDLET_HUB_REHEARSE_SYNTHETIC=1` on a generated tree of the live tree's size:
+/// `cargo test --release -p kordlet-controller --test p9_03_hub_authority hub_rehearsal -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "rehearses the hub cutover on a copy named by KORDLET_HUB_REHEARSE_ROOT"]
 async fn hub_rehearsal() {
-    let root = std::path::PathBuf::from(std::env::var("KORDLET_HUB_REHEARSE_ROOT").expect("KORDLET_HUB_REHEARSE_ROOT"));
-    let channel = std::env::var("KORDLET_HUB_REHEARSE_CHANNEL").expect("KORDLET_HUB_REHEARSE_CHANNEL");
+    let dir = tempfile::tempdir().unwrap();
+    let (channel, root) = if std::env::var_os("KORDLET_HUB_REHEARSE_SYNTHETIC").is_some() {
+        let started = std::time::Instant::now();
+        let made = synthetic_tree(&dir.path().join("hub"), &dir.path().join("writer"));
+        println!("synthetic tree generated in {:.1}s", started.elapsed().as_secs_f64());
+        made
+    } else {
+        let root =
+            std::path::PathBuf::from(std::env::var("KORDLET_HUB_REHEARSE_ROOT").expect("KORDLET_HUB_REHEARSE_ROOT"));
+        let channel = std::env::var("KORDLET_HUB_REHEARSE_CHANNEL").expect("KORDLET_HUB_REHEARSE_CHANNEL");
+        (channel, root)
+    };
     assert!(
         !(root.starts_with("/mnt") || root.starts_with("/Volumes")),
         "rehearse on a local copy, never on a mounted share"
     );
     assert!(root.join("channel.json").is_file(), "not a hub tree");
-    let dir = tempfile::tempdir().unwrap();
+    println!("hub rehearsal on {}", root.display());
+
+    // What the read-only indexer (H0) counts, by kind, for the reconciliation below.
+    let mut index = kordlet_hub::fs::index::Index::open(&root, Some(&dir.path().join("index")));
+    let now_us = kordlet_hub::fs::layout::now_us();
+    let snap = kordlet_hub::participants::scan(&root, &channel, &mut index, now_us, None).unwrap();
+    let kinds = ["resource", "claim", "mutation"];
+    let count = |k: &str, stale: bool| snap.locks.iter().filter(|l| l.kind == k && (!stale || l.stale)).count();
+    println!(
+        "indexer locks: {} ({} stale): resource {} ({} stale), claim {} ({} stale), mutation {} ({} stale)",
+        snap.locks.len(),
+        snap.locks.iter().filter(|l| l.stale).count(),
+        count(kinds[0], false),
+        count(kinds[0], true),
+        count(kinds[1], false),
+        count(kinds[1], true),
+        count(kinds[2], false),
+        count(kinds[2], true),
+    );
+
     let clock = ManualClock::at(T0);
     let handle = start(
         open_journal(&dir.path().join("journal"), clock.clone()),
@@ -621,38 +763,122 @@ async fn hub_rehearsal() {
     let authority = HubAuthority::new(handle.clone(), root.clone(), channel, dir.path().join("state"));
     let started = std::time::Instant::now();
     let pass = authority.sync_once().await;
+    let total = started.elapsed().as_secs_f64();
     let records = hub_state(&*handle.live());
-    println!("hub rehearsal on {}", root.display());
-    println!("took: {:.1}s", started.elapsed().as_secs_f64());
+    println!("first pass: {total:.2}s");
     match &pass.adoption {
         Some(a) => {
-            println!("adopted tasks: {} ({} active or blocked)", a.tasks, a.active_tasks);
-            println!("adopted claims: {}", a.claims);
-            println!("adopted locks: {} ({} stale, still held)", a.locks, a.stale_locks);
-            println!("adopted registrations: {}", a.registrations);
-            println!("records journaled: {}", a.applied);
-            println!("files and folders the mirror took over: {}", a.owned);
-            println!("adoption conflicts: {}", a.conflicts);
-            println!("unreadable: {}", a.unreadable);
+            println!(
+                "  phases: scan {} ({} files read), journal {}, mirror take-over {}, mirror pass {}",
+                secs(a.scan_ms),
+                a.reads,
+                secs(a.journal_ms),
+                secs(a.takeover_ms),
+                secs(pass.mirror_ms)
+            );
+            println!("  adopted tasks: {} ({} active or blocked)", a.tasks, a.active_tasks);
+            println!("  adopted claims: {}", a.claims);
+            println!("  adopted locks: {} ({} stale, still held)", a.locks, a.stale_locks);
+            println!("  adopted registrations: {}", a.registrations);
+            println!("  records journaled: {}", a.applied);
+            println!("  files and folders the mirror took over: {}", a.owned);
+            println!("  adoption conflicts: {}", a.conflicts);
+            for c in &a.conflict_paths {
+                println!("    conflict: {c}");
+            }
+            println!("  unreadable: {}", a.unreadable);
+            println!("  busy tasks (.mutation held): {}", a.busy_tasks.len());
+            for t in &a.busy_tasks {
+                println!("    busy: {t}");
+            }
+            // Every lock folder on the share is either held by the records or reported here by name.
+            println!("  lock folders neither adopted nor held: {}", a.locks_left.len());
+            for (folder, why) in &a.locks_left {
+                println!("    resources/{folder}: {why}");
+            }
+            let held: std::collections::BTreeSet<String> =
+                records.locks.iter().map(|l| resource_dir(&l.resource)).collect();
+            let reported: std::collections::BTreeSet<&str> = a.locks_left.iter().map(|(f, _)| f.as_str()).collect();
+            let (mut in_records, mut in_report, mut unaccounted) = (0, 0, Vec::new());
+            let mut folders = 0;
+            for entry in std::fs::read_dir(root.join("resources")).unwrap() {
+                let folder = entry.unwrap().file_name().to_string_lossy().into_owned();
+                folders += 1;
+                if held.contains(&folder) {
+                    in_records += 1;
+                } else if reported.contains(folder.as_str()) {
+                    in_report += 1;
+                } else {
+                    unaccounted.push(folder);
+                }
+            }
+            println!(
+                "  resources/ entries: {folders} = held by the records {in_records} + reported above {in_report} + \
+                 unaccounted {}",
+                unaccounted.len()
+            );
+            for folder in &unaccounted {
+                println!("    UNACCOUNTED: resources/{folder}");
+            }
         }
-        None => println!("no adoption ran"),
+        None => println!("  no adoption ran"),
     }
-    println!("messages: {}, acks: {}", records.messages.len(), records.acks.len());
+    println!("  messages: {}, acks: {}", records.messages.len(), records.acks.len());
     match &pass.mirror {
         Some(m) => {
             println!(
-                "mirror pass: wrote {}, unchanged {}, removed {}, conflicts {}",
+                "  mirror pass: wrote {}, unchanged {}, removed {}, conflicts {}, busy {}",
                 m.written,
                 m.unchanged,
                 m.removed,
-                m.conflicts.len()
+                m.conflicts.len(),
+                m.busy.len()
             );
             for c in m.conflicts.iter().take(20) {
-                println!("  mirror conflict: {c}");
+                println!("    mirror conflict: {c}");
+            }
+            for b in &m.busy {
+                println!("    mirror busy: {b}");
             }
         }
-        None => println!("no mirror pass"),
+        None => println!("  no mirror pass"),
     }
-    println!("error: {}", pass.error.as_deref().unwrap_or("none"));
+    println!("  error: {}", pass.error.as_deref().unwrap_or("none"));
+
+    let started = std::time::Instant::now();
+    let steady = authority.sync_once().await;
+    println!("steady pass (nothing changed): {:.2}s", started.elapsed().as_secs_f64());
+    if let Some(a) = &steady.adoption {
+        println!(
+            "  phases: scan {} ({} files read), journal {} ({} records), mirror take-over {}, mirror pass {}",
+            secs(a.scan_ms),
+            a.reads,
+            secs(a.journal_ms),
+            a.applied,
+            secs(a.takeover_ms),
+            secs(steady.mirror_ms)
+        );
+    }
+    println!("  error: {}", steady.error.as_deref().unwrap_or("none"));
+
+    // The final adoption: what the first exclusive verb waits for (the probe's claim itself is refused).
+    let started = std::time::Instant::now();
+    let probe = authority
+        .verb(
+            VerbRequest {
+                machine: "m1".into(),
+                root: root.to_string_lossy().into_owned(),
+                host: "rehearsal".into(),
+                argv: argv(&["claim", "--agent", "rehearsal-probe", "--task", "task-none"]),
+            },
+            "owner",
+        )
+        .await;
+    println!(
+        "final adoption before the first exclusive verb: {:.2}s (window closed: {}, verb exit {})",
+        started.elapsed().as_secs_f64(),
+        !kordlet_domain::command::hub::adoption_open(&*handle.live()),
+        probe.code
+    );
     handle.shutdown().await;
 }

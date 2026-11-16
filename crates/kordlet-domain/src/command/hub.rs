@@ -286,37 +286,61 @@ fn apply_records(ctx: &mut Ctx<'_>, a: Apply) -> Result<Decision, Rejection> {
         return Err(Rejection::Conflict(ADOPTION_CLOSED.into()));
     }
     let mut events: Vec<NewEvent> = Vec::new();
+    // What this batch already put, by record id (its lease and holder): an adoption journals thousands of records,
+    // so a record's state is kept here instead of folding the whole batch onto the view for every change.
+    let mut batch: std::collections::HashMap<String, (Option<HubLease>, Option<String>)> =
+        std::collections::HashMap::new();
+    // A lease decision sees the batch's own events of that lock's Kordlet resource (the only ones that change it).
+    let resources = |events: &[NewEvent], name: &str| -> Vec<NewEvent> {
+        let stream = format!(
+            "{}:hub.{}",
+            crate::entities::resource::KIND.as_str(),
+            kordlet_types::api::hub::lock_key(name)
+        );
+        events.iter().filter(|e| e.stream == stream).cloned().collect()
+    };
     for change in a.changes {
         let id = format!("{}/{}", change.kind(), change.key());
-        let held = crate::engine::on_top(ctx, &events, |c| c.view.entity(KIND, &id));
-        let held_lease: Option<HubLease> = held
-            .as_ref()
-            .filter(|d| d.get("removed") == Some(&Value::Bool(false)))
-            .and_then(|d| serde_json::from_value(d.get("lease")?.clone()).ok());
-        let held_agent = held
-            .as_ref()
-            .and_then(|d| d.pointer("/change/agent"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let (held_lease, held_agent) = match batch.get(&id) {
+            Some(held) => held.clone(),
+            None => {
+                let held = ctx.view.entity(KIND, &id);
+                let lease: Option<HubLease> = held
+                    .as_ref()
+                    .filter(|d| d.get("removed") == Some(&Value::Bool(false)))
+                    .and_then(|d| serde_json::from_value(d.get("lease")?.clone()).ok());
+                let agent = held
+                    .as_ref()
+                    .and_then(|d| d.pointer("/change/agent"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                (lease, agent)
+            }
+        };
         let lease = match &change {
             HubRecordChange::Lock(l) => match held_lease {
                 // The same holder's lock written again keeps its lease.
                 Some(lease) if held_agent.as_deref() == Some(l.agent.as_str()) => Some(lease),
                 _ => {
-                    let (more, lease) = take_lease(ctx, &events, &l.agent, &l.resource)?;
+                    let (more, lease) = take_lease(ctx, &resources(&events, &l.resource), &l.agent, &l.resource)?;
                     events.extend(more);
                     Some(lease)
                 }
             },
-            HubRecordChange::Unlock { .. } => {
+            HubRecordChange::Unlock { resource } => {
                 if let (Some(lease), Some(agent)) = (&held_lease, &held_agent) {
-                    let more = lease_step(ctx, &events, agent, lease, false);
+                    let more = lease_step(ctx, &resources(&events, resource), agent, lease, false);
                     events.extend(more);
                 }
                 None
             }
             _ => None,
         };
+        let agent = match &change {
+            HubRecordChange::Lock(l) => Some(l.agent.clone()),
+            _ => None,
+        };
+        batch.insert(id.clone(), (lease.clone(), agent));
         let change = Box::new(change);
         events.push(event_by(&id, HubEvent::Record { change, lease }, &a.by));
     }
@@ -769,6 +793,35 @@ mod tests {
         let mut older = MemView::new();
         apply(&mut older, 0, "resource-acquire", "a1", vec![lock("a1", "demo:x")], 14).unwrap();
         assert!(!adoption_open(&older));
+    }
+
+    #[test]
+    fn one_large_adoption_hands_a_lock_over_within_the_batch_and_keeps_every_record() {
+        let mut view = MemView::new();
+        apply(&mut view, 0, ADOPT_VERB, "share", vec![lock("a1", "demo:main")], 10).unwrap();
+        let first = lock_lease(&view, "demo:main").unwrap();
+        // Thousands of records in one batch, with the lock released by its holder and taken by another inside it.
+        let mut changes: Vec<HubRecordChange> = (0..3000).map(|i| lock("a1", &format!("demo:{i}"))).collect();
+        changes.push(HubRecordChange::Unlock {
+            resource: "demo:main".into(),
+        });
+        changes.push(lock("b2", "demo:main"));
+        changes.push(lock("b2", "demo:main"));
+        apply(&mut view, 1, ADOPT_VERB, "share", changes, 11).unwrap();
+        assert_eq!(lease_state(&view, &first).0, "released");
+        let handed = lock_lease(&view, "demo:main").unwrap();
+        assert_ne!(handed.lease_id, first.lease_id);
+        assert_eq!(lease_state(&view, &handed).0, "active");
+        let records = hub_state(&view);
+        assert_eq!(records.locks.len(), 3001);
+        assert_eq!(
+            records
+                .locks
+                .iter()
+                .find(|l| l.resource == "demo:main")
+                .map(|l| l.agent.as_str()),
+            Some("b2")
+        );
     }
 
     fn summary(agents: u32, at_us: i64) -> Cmd {
