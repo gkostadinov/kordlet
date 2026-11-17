@@ -1,11 +1,11 @@
-# Rust tests added by work package MC-02 (candidate replays on a worker's Codex login, package 2), per crate: the
-# lowest count across platforms (the kordlet-cli end-to-end test runs on Unix only, so it is not counted). See
-# docs/v2/README.md.
+# Rust tests added by work package MC-02 (candidate replays on a worker's Codex login, package 2, with its review
+# fixes), per crate: the lowest count across platforms (the kordlet-cli end-to-end tests run on Unix only, so they are
+# not counted). See docs/v2/README.md.
 package = "MC-02"
 
 [added]
-kordlet-domain = 2
+kordlet-domain = 3
 kordlet-controller = 1
-kordlet-worker = 4
-kordlet-eval = 3
+kordlet-worker = 6
+kordlet-eval = 7
 kordlet-testkit = 1

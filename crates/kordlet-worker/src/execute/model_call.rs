@@ -574,11 +574,16 @@ pub struct LoginReplay {
     pub workspace: PathBuf,
     /// Where the session's kit is installed, outside the workspace (read by the session, written by the worker).
     pub kit_dir: PathBuf,
-    /// The case's brief: hidden material, which reaches the session's prompt and nothing else.
+    /// The session's task: the case's brief rendered on the arm's kit as a card's implementation step is
+    /// (`crate::kit_surface::replay_task`). Hidden material, which reaches the session's prompt and nothing else.
     pub brief: String,
     pub harness: String,
-    /// The replay's pinned model: the same for every arm.
+    /// The replay's pinned model and reasoning effort: the same for every arm.
     pub model: String,
+    pub effort: String,
+    /// Places under the home directory the session may still read: the toolchain the replay profile lets commands
+    /// run from (`SandboxProfile::toolchain`).
+    pub keep: Vec<PathBuf>,
     /// The kit the session runs on (`LoginJob::session_kit`); `None` installs nothing (the builtin kit alone).
     pub session_kit: Option<String>,
     /// What the session's OS profile also denies: the replay runner's places (the mirror, the eval and lane
@@ -599,6 +604,8 @@ pub struct LoginOutcome {
     /// The session's token usage, as the harness reported it.
     pub usage: Map<String, Value>,
     pub wall_s: f64,
+    /// The harness's version (`<binary> --version`), when it answers: both arms of a case must have run on one.
+    pub harness_version: Option<String>,
 }
 
 /// Runs `call` on the installed host ([`replay_session`]); a worker without one runs nothing.
@@ -653,7 +660,9 @@ fn run_login(host: &WorkerHost, call: &LoginReplay, ctx: &JobCtx) -> LoginOutcom
     let mut settings = settings;
     if let Some(o) = settings.as_object_mut() {
         o.insert("model".into(), json!(call.model));
+        o.insert("reasoning_effort".into(), json!(call.effort));
     }
+    let harness_version = harness_version(&settings, &harness);
     // The replay's kit, for this session alone; removed when `installed` drops, after the session.
     let installed = match &call.session_kit {
         None => None,
@@ -686,7 +695,9 @@ fn run_login(host: &WorkerHost, call: &LoginReplay, ctx: &JobCtx) -> LoginOutcom
         .map(|k| k.receipt.prompt_addendum.clone())
         .unwrap_or_default();
     let prompt = format!("{REPLAY_PROMPT}\n\nBrief:\n{}\n\n{addendum}", call.brief);
-    let mut confine = confinement_keeping(host, &settings, &[call.workspace.clone(), call.kit_dir.clone()]);
+    let mut kept = vec![call.workspace.clone(), call.kit_dir.clone()];
+    kept.extend(call.keep.iter().cloned());
+    let mut confine = confinement_keeping(host, &settings, &kept);
     confine.deny.extend(call.deny.iter().cloned());
     confine.deny.sort();
     confine.deny.dedup();
@@ -736,6 +747,7 @@ fn run_login(host: &WorkerHost, call: &LoginReplay, ctx: &JobCtx) -> LoginOutcom
         return LoginOutcome {
             failed: Some("the session was cancelled".into()),
             usage,
+            harness_version,
             ..LoginOutcome::default()
         };
     }
@@ -744,6 +756,7 @@ fn run_login(host: &WorkerHost, call: &LoginReplay, ctx: &JobCtx) -> LoginOutcom
     if result.ok {
         return LoginOutcome {
             usage,
+            harness_version,
             ..LoginOutcome::default()
         };
     }
@@ -764,8 +777,37 @@ fn run_login(host: &WorkerHost, call: &LoginReplay, ctx: &JobCtx) -> LoginOutcom
         failed: Some(format!("the session failed ({category})")),
         quota: category == "quota",
         usage,
+        harness_version,
         ..LoginOutcome::default()
     }
+}
+
+/// The harness CLI's version as it reports it (the first line of `<binary> --version`, at most 10 s, at most 200
+/// characters), or `None` when it does not answer: what a replay records so both arms of a case are compared on one.
+pub fn harness_version(settings: &Value, harness: &str) -> Option<String> {
+    use kordlet_proc::run::{BoundedCommand, CollectSink, Runner, SystemRunner};
+    let binary = settings
+        .get("binary")
+        .and_then(Value::as_str)
+        .filter(|b| !b.is_empty())
+        .unwrap_or(harness)
+        .to_string();
+    let cwd = std::env::temp_dir();
+    let command = BoundedCommand::new(
+        [binary, "--version".to_string()],
+        cwd,
+        std::time::Duration::from_secs(10),
+    );
+    let mut sink = CollectSink::default();
+    let ran = SystemRunner
+        .run(&command, &mut sink, &kordlet_proc::CancelToken::new())
+        .ok()?;
+    if ran.exit_code != Some(0) || ran.timed_out {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&sink.stdout);
+    let line: String = text.lines().next()?.trim().chars().take(200).collect();
+    (!line.is_empty()).then_some(line)
 }
 
 /// A new empty private directory `call-<job>-<pid>-<n>` under `parent`.
@@ -1300,6 +1342,8 @@ mod tests {
             brief: "Change one to two; the hidden brief 57.".into(),
             harness: "codex".into(),
             model: "gpt-codex".into(),
+            effort: "medium".into(),
+            keep: vec![rig.dir.path().join("toolchain")],
             session_kit: kit,
             deny: vec![rig.dir.path().join("mirror")],
             timeout: std::time::Duration::from_secs(60),
@@ -1343,6 +1387,7 @@ mod tests {
         assert_eq!(seen[0].stage, STAGE);
         assert_eq!(seen[0].cwd, call.workspace);
         assert_eq!(seen[0].model.as_deref(), Some("gpt-codex"));
+        assert_eq!(seen[0].effort.as_deref(), Some("medium"), "the effort is pinned");
         assert!(seen[0].prompt.contains(REPLAY_PROMPT) && seen[0].prompt.contains("hidden brief 57"));
         assert!(
             seen[0].prompt.contains("fixture-notes"),

@@ -366,7 +366,7 @@ async fn a_replay_on_a_workers_login_names_its_session_kit_and_keeps_its_case_hi
             "case": {"case_id": "case-hidden-9", "card_id": "card-9", "base_commit": "b".repeat(40),
                 "accepted_commit": "d".repeat(40), "brief": "The hidden brief 93.", "base_time_us": 5},
             "oracle": {"files": [], "checks": [{"name": "t", "argv": ["true"]}]},
-            "model": {"harness": "codex", "model": "gpt-codex"}})
+            "model": {"harness": "codex", "model": "gpt-codex", "effort": "medium"}})
     };
     let queued = eval_call(
         dir.clone(),
@@ -381,7 +381,7 @@ async fn a_replay_on_a_workers_login_names_its_session_kit_and_keeps_its_case_hi
         .hash;
     assert_eq!(
         step["replay_job"]["session_kit"],
-        json!({"hash": merged, "layer": 3}),
+        json!({"hash": merged, "layers": [[3, variant]]}),
         "{step}"
     );
     assert!(step.get("replay_terms").is_none());
@@ -393,7 +393,8 @@ async fn a_replay_on_a_workers_login_names_its_session_kit_and_keeps_its_case_hi
     let hidden = admin_sock::hidden_of(&h.journal().cas(), &step).unwrap();
     assert_eq!(hidden.case["brief"], "The hidden brief 93.");
 
-    // The builtin kit needs no session kit; a custody replay names no kit scope; the controller names the session kit.
+    // The builtin kit needs no session kit; a custody replay's arm gets its session kit the same way; a scope no card of
+    // the replay's project runs on is refused; the controller names the session kit itself.
     let builtin = kordlet_kit::Kit::load_embedded().hash();
     let plain = eval_call(
         dir.clone(),
@@ -406,7 +407,14 @@ async fn a_replay_on_a_workers_login_names_its_session_kit_and_keeps_its_case_hi
     custody.as_object_mut().unwrap().remove("route");
     custody["model"] = json!({"wire": "openai", "model": "m", "max_tokens": 10, "turn_timeout_s": 60});
     custody["terms"] = json!({"provider": "p", "models": ["m"], "spend_cap_usd": 1.0});
-    let refused = eval_call(dir.clone(), json!({"op": "queue-replay", "replay": custody})).await;
+    custody["kit_hash"] = json!(variant);
+    let custodial = eval_call(dir.clone(), json!({"op": "queue-replay", "replay": custody})).await;
+    assert_eq!(custodial["ok"], true, "{custodial}");
+    let step = h.live().step(custodial["job_id"].as_str().unwrap()).unwrap().to_v1();
+    assert_eq!(step["replay_job"]["session_kit"]["hash"], json!(merged), "{step}");
+    let mut elsewhere = replay(&variant, "r:6");
+    elsewhere["kit_scope"] = json!("executor:claude");
+    let refused = eval_call(dir.clone(), json!({"op": "queue-replay", "replay": elsewhere})).await;
     assert_eq!(refused["ok"], false, "{refused}");
     let mut forged = replay(&builtin, "r:4");
     forged["session_kit"] = json!({"hash": "e".repeat(64), "layer": 3});

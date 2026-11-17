@@ -318,8 +318,16 @@ fn renders_every_key(kit: &ResolvedKit) -> bool {
     })
 }
 
-/// Renders one prompt from a resolved kit that [`renders_every_key`].
-fn render_resolved(kit: &ResolvedKit, key: PromptKey, vars: &PromptVars) -> Option<Rendered> {
+/// An implementation step's prompt rendered from a resolved kit with `task` as the plan's task
+/// (`PromptKey::ImplementTask`, through [`render_resolved`]): what a candidate replay's session is given as its task.
+pub fn render_implement_task(kit: &ResolvedKit, task: &str) -> Option<String> {
+    let vars = PromptVars::ImplementTask(kordlet_domain::prompts::ImplementTaskVars { task: task.to_string() });
+    render_resolved(kit, PromptKey::ImplementTask, &vars).map(|r| r.text)
+}
+
+/// Renders one prompt from a resolved kit that [`renders_every_key`]: what [`Prompts::render_layered`] renders a
+/// card's step from, and what a candidate replay renders its session's task from (`kordlet_worker::kit_surface`).
+pub fn render_resolved(kit: &ResolvedKit, key: PromptKey, vars: &PromptVars) -> Option<Rendered> {
     let workflow = Manifest::of(&kit.tree).ok()?.workflow;
     let template = kit.tree.get(&crate::format::prompt_path(&workflow, key))?.as_str()?;
     let text = crate::render::render_template(template, vars).ok()?;

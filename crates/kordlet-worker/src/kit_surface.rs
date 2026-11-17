@@ -132,11 +132,41 @@ pub fn install(harness: &str, worktree: &Path, session_dir: &Path, kit: &Resolve
         "codex" => Box::new(kordlet_exec::codex::surface::CodexSurface::new(worktree)),
         other => return Err(format!("{other} sessions take no kit surface")),
     };
-    let receipt = surface.install(kit, session_dir);
+    let mut receipt = surface.install(kit, session_dir);
     if let Some(e) = &receipt.error {
         return Err(format!("the kit could not be installed: {e}"));
     }
+    // The always-on text (guardrails, playbook, tool notes) reaches the session through its composed stage prompt,
+    // with whatever the provider's surface adds; nothing for a kit without any.
+    receipt
+        .prompt_addendum
+        .push_str(&kordlet_kit::surface::always_on_addendum(kit));
     Ok(Installed { surface, receipt })
+}
+
+/// The builtin kit alone, resolved as a kit with no layer above it.
+pub fn builtin() -> ResolvedKit {
+    let tree = kordlet_kit::load::embedded_tree();
+    let hash = kordlet_kit::hash::tree_hash(&tree);
+    kordlet_kit::layers::merge(&[(Layer::L0, hash, &tree)])
+}
+
+/// The task of a candidate replay's session on `kit`, rendered as a card's implementation step is (the kit's
+/// `implement` template, through the same renderer a card's step is rendered by,
+/// `kordlet_kit::store::render_implement_task`), with the case's brief as the plan's task.
+pub fn replay_task(kit: &ResolvedKit, brief: &str) -> Result<String, String> {
+    kordlet_kit::store::render_implement_task(kit, brief)
+        .ok_or_else(|| "the kit has no implementation prompt it can render".to_string())
+}
+
+/// What a replay's API-loop session (which has no provider surface to install a kit into) is given on `kit`: the
+/// rendered task ([`replay_task`]) and the kit's always-on text, as a card's session's composed prompt carries them.
+pub fn replay_brief(kit: &ResolvedKit, brief: &str) -> Result<String, String> {
+    Ok(format!(
+        "{}{}",
+        replay_task(kit, brief)?,
+        kordlet_kit::surface::always_on_addendum(kit)
+    ))
 }
 
 /// The session's kit, for an agent session's start: nothing for a job on the builtin kit alone; otherwise the kit the
@@ -279,5 +309,43 @@ mod tests {
         assert!(install("claude", &worktree, &worktree.join("s"), &kit).is_err());
         let missing = |_: &str| -> Result<Option<Vec<u8>>, String> { Ok(None) };
         assert!(for_job(&job, "claude", &worktree, &session, "worker-1", &missing).is_err());
+    }
+
+    // MC-02: a candidate replay's session is given its arm's kit as a card's implementation step is: the task rendered
+    // from the kit's implement template, and the always-on text (here a guardrail), which an installed surface adds to
+    // the prompt and the API-loop replay gets with its task. On the builtin kit the task is the brief alone.
+    #[test]
+    fn a_replay_is_given_its_kits_implementation_prompt_and_always_on_text() {
+        let guardrail = "- [G-1] Run the tests before finishing.\n";
+        let mut tree = KitTree::new();
+        tree.insert(
+            "kit.toml",
+            KitFile::text(format!(
+                "id = \"demo\"\nlayer = \"L3\"\nparent = \"{}\"\ncontext_cost = {}\n",
+                "a".repeat(64),
+                guardrail.chars().count()
+            )),
+        );
+        tree.insert(
+            "prompts/code-change/implement.md",
+            KitFile::text("{{task}}\n\nName the check that proves it.\n"),
+        );
+        tree.insert("guardrails.md", KitFile::text(guardrail));
+        let name = kordlet_kit::hash::tree_hash(&tree);
+        let kit = merged(&tree, &name);
+        assert_eq!(replay_brief(&builtin(), "Fix it.").unwrap(), "Fix it.");
+        let task = replay_task(&kit, "Fix it.").unwrap();
+        assert!(task.starts_with("Fix it.") && task.contains("Name the check"), "{task}");
+        assert!(!task.contains("G-1"), "the task is the template only");
+        let brief = replay_brief(&kit, "Fix it.").unwrap();
+        assert!(
+            brief.contains("Name the check") && brief.contains("[G-1] Run the tests"),
+            "{brief}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let installed = install("codex", &worktree, &dir.path().join("session"), &kit).unwrap();
+        assert!(installed.receipt.prompt_addendum.contains("[G-1] Run the tests"));
     }
 }

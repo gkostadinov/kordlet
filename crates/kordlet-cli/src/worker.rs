@@ -1639,6 +1639,10 @@ pub(crate) mod replay {
         limited: Option<String>,
         /// On the login: each replicate's token usage, as the harness reported it.
         usage: Vec<Value>,
+        /// The kit the arm's sessions run on (`AttemptLink::kit`).
+        kit: &'a kordlet_kit::ResolvedKit,
+        /// On the login: the harness version each replicate's session ran on, when it answered.
+        versions: BTreeMap<u32, Option<String>>,
     }
 
     impl Deps<'_> {
@@ -1699,10 +1703,12 @@ pub(crate) mod replay {
             let call = LoginReplay {
                 workspace: spec.workspace.clone(),
                 kit_dir: slot.join("kit"),
-                brief: spec.brief.clone(),
+                brief: rspec.brief.clone(),
                 harness: login.harness.clone(),
                 model: spec.model.clone(),
-                session_kit: login.session_kit.clone(),
+                effort: login.effort.clone(),
+                keep: rspec.profile.toolchain.clone(),
+                session_kit: self.job.session_kit.clone(),
                 deny,
                 timeout: LOGIN_SESSION,
                 title: format!("{}-r{replicate}", self.job.step_id),
@@ -1710,6 +1716,7 @@ pub(crate) mod replay {
             let started = std::time::Instant::now();
             let outcome = run(&call, ctx);
             let _ = std::fs::remove_dir_all(&call.kit_dir);
+            self.versions.insert(replicate, outcome.harness_version.clone());
             self.usage
                 .push(json!({"replicate": replicate, "usage": Value::Object(outcome.usage.clone())}));
             if outcome.quota {
@@ -1739,9 +1746,16 @@ pub(crate) mod replay {
             let slot = spec.workspace.parent().ok_or("the workspace has no slot")?;
             let temp = slot.join("session-tmp");
             private_dir(&temp)?;
+            // The arm's kit, rendered into the session's task as a card's implementation step gets it: the kit's
+            // implement template (and, where no provider surface installs the kit, its always-on text).
+            let brief = match &self.job.login {
+                None => kordlet_worker::kit_surface::replay_brief(self.kit, &spec.brief)?,
+                Some(_) => kordlet_worker::kit_surface::replay_task(self.kit, &spec.brief)?,
+            };
             let rspec = ReplaySpec {
                 workspace: spec.workspace.clone(),
-                brief: spec.brief.clone(),
+                brief,
+                base_commit: spec.base_commit.clone(),
                 wire: self.job.wire,
                 model: spec.model.clone(),
                 max_tokens: self.job.max_tokens,
@@ -1862,6 +1876,8 @@ pub(crate) mod replay {
             if std::fs::symlink_metadata(&work_root).is_ok() {
                 return Err("the replay's directory is not fresh".into());
             }
+            // The arm's kit, fetched for this lease and checked against the hash the controller named.
+            let kit = link.kit(job.session_kit.as_deref())?;
             private_dir(&self.settings.work_root)?;
             private_dir(&work_root)?;
             private_dir(&self.settings.lane_dir)?;
@@ -1907,21 +1923,29 @@ pub(crate) mod replay {
                 ctx,
                 limited: None,
                 usage: Vec::new(),
+                kit: &kit,
+                versions: BTreeMap::new(),
             };
             let ran = runner::replay(&replay_case, &job.kit_hash, job.replicates, &node, &env, &mut deps);
             deps.report_destroyed();
             let _ = std::fs::remove_dir_all(&work_root);
             let (limited, usage) = (deps.limited.take(), std::mem::take(&mut deps.usage));
+            let versions = std::mem::take(&mut deps.versions);
+            let effort = job.login.as_ref().map(|l| l.effort.clone());
             let run = ran.map_err(|e| e.to_string())?;
             let records: Vec<Value> = run
                 .records
                 .iter()
                 .enumerate()
                 .map(|(i, r)| {
+                    // What the arms are compared under: this worker, the session kit, the model and effort, and the
+                    // harness version the session ran on (the eval role refuses a case whose arms differ in any).
+                    let version = versions.get(&(i as u32)).cloned().flatten();
                     json!({"case_id": r.case_id, "replicate": i, "oracle_passed": r.oracle_passed,
                         "findings": r.findings, "reported_cost_usd": r.cost_usd, "cost_usd": r.cost_usd,
                         "wall_s": r.wall_s, "violations": r.violations, "judge": r.judge,
-                        "model_version": r.model_version})
+                        "model_version": r.model_version, "worker_id": self.worker_id, "model": job.model,
+                        "effort": effort, "harness_version": version})
                 })
                 .collect();
             let mut data =
@@ -2078,6 +2102,39 @@ mod replay_e2e_tests {
 
     type Turns = Arc<Mutex<Vec<(AttemptRef, Value)>>>;
 
+    /// The guardrail and implementation prompt the test variant adds: what an arm on it must be given.
+    const GUARDRAIL: &str = "- [G-7] Run the project's check before finishing.\n";
+    const IMPLEMENT: &str = "{{task}}\n\nName the check that proves the change.\n";
+
+    /// Puts an L3 variant of project `demo` with a guardrail and an implementation prompt into the controller's content
+    /// store over the eval channel (as the eval role puts a candidate); answers its hash.
+    fn put_variant(handle: &kordlet_controller::Handle, rt: &tokio::runtime::Runtime) -> String {
+        use kordlet_kit::format::{KitFile, KitTree};
+        let mut files = serde_json::Map::new();
+        files.insert(
+            "kit.toml".into(),
+            json!(format!(
+                "id = \"demo\"\nlayer = \"L3\"\nparent = \"{}\"\ncontext_cost = {}\n",
+                "a".repeat(64),
+                GUARDRAIL.chars().count()
+            )),
+        );
+        files.insert("guardrails.md".into(), json!(GUARDRAIL));
+        files.insert("prompts/code-change/implement.md".into(), json!(IMPLEMENT));
+        let mut tree = KitTree::new();
+        for (path, text) in &files {
+            tree.insert(path.clone(), KitFile::text(text.as_str().unwrap()));
+        }
+        let variant = kordlet_kit::hash::tree_hash(&tree);
+        let put = kordlet_controller::admin_sock::handle_eval_request(
+            handle,
+            rt.handle(),
+            &json!({"op": "kit-put", "scope": "project:demo", "variant": variant, "files": files}),
+        );
+        assert_eq!(put["ok"], true, "{put}");
+        variant
+    }
+
     #[test]
     fn a_candidate_replay_runs_from_queue_to_result_with_the_oracle_only_after_the_workspace_is_gone() {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2183,8 +2240,9 @@ mod replay_e2e_tests {
         };
         kordlet_controller::release::record_custody(&journal, isolated, kordlet_types::TsUs(now)).unwrap();
 
-        // The eval role queues the replay with its hidden case and oracle.
-        let replay = json!({"project": "demo", "kit_hash": "kit-1", "replicates": 2,
+        // The eval role queues the replay with its hidden case and oracle, on a variant with a guardrail.
+        let variant = put_variant(&handle, &rt);
+        let replay = json!({"project": "demo", "kit_hash": variant, "kit_scope": "project:demo", "replicates": 2,
             "case": {"case_id": "case-hidden-7", "card_id": "card-7", "base_commit": base,
                 "accepted_commit": accepted, "brief": "Change one to two in lib.txt.", "base_time_us": 5},
             "oracle": {"files": [{"path": "tests/check.sh", "hex": hex::encode(check)}],
@@ -2287,6 +2345,13 @@ mod replay_e2e_tests {
         assert!(
             seen.iter()
                 .all(|(a, b)| a.step_id == job_id && b["model"] == "small" && b.get("key").is_none())
+        );
+        // The arm's kit reached the session as a card's implementation step gets it: its implementation prompt and
+        // its guardrail are in the task the session was given.
+        let first = seen[0].1.to_string();
+        assert!(
+            first.contains("Name the check that proves the change") && first.contains("[G-7] Run the project"),
+            "{first}"
         );
         assert!(
             link.oracle(0).is_err() && link.oracle(1).is_err(),
@@ -2435,14 +2500,15 @@ mod replay_e2e_tests {
 
         // The eval role queues the replay on the login: no terms; the builtin kit needs no session kit.
         let brief = "Change one to two in lib.txt, the hidden brief 41.";
-        let builtin = kordlet_kit::Kit::load_embedded().hash();
-        let replay = json!({"project": "demo", "kit_hash": builtin, "kit_scope": "project:demo", "replicates": 2,
+        let variant = put_variant(&handle, &rt);
+        let replay = json!({"project": "demo", "kit_hash": variant, "kit_scope": "project:demo", "replicates": 2,
             "route": "codex-login",
             "case": {"case_id": "case-hidden-7", "card_id": "card-7", "base_commit": base,
                 "accepted_commit": accepted, "brief": brief, "base_time_us": 5},
             "oracle": {"files": [{"path": "tests/check.sh", "hex": hex::encode(check)}],
                 "checks": [{"name": "fixed", "argv": ["/bin/sh", "tests/check.sh"]}]},
-            "model": {"harness": "codex", "model": "gpt-test"}, "idempotency_key": "replay:gate:login-1"});
+            "model": {"harness": "codex", "model": "gpt-test", "effort": "medium"},
+            "idempotency_key": "replay:gate:login-1"});
         let mut with_terms = replay.clone();
         with_terms["terms"] = json!({"provider": "p", "models": ["gpt-test"], "spend_cap_usd": 1.0});
         with_terms["idempotency_key"] = json!("replay:gate:login-terms");
@@ -2464,7 +2530,7 @@ mod replay_e2e_tests {
         assert!(step.get("replay_terms").is_none(), "no lease terms: {step}");
         assert_eq!(
             step["replay_job"]["model"],
-            json!({"harness": "codex", "model": "gpt-test"})
+            json!({"harness": "codex", "model": "gpt-test", "effort": "medium"})
         );
         // The replays' own cap counts both replicate sessions.
         let status = kordlet_domain::model_call::status(&*handle.live(), &handle.config().domain, handle.now());
@@ -2517,7 +2583,8 @@ mod replay_e2e_tests {
         assert!(!spec.to_string().contains(brief) && !spec.to_string().contains("case-hidden-7"));
         let job = ReplayJob::from_spec(&spec).unwrap();
         let login = job.login.clone().expect("a replay on the login");
-        assert_eq!((login.harness.as_str(), login.session_kit.clone()), ("codex", None));
+        assert_eq!((login.harness.as_str(), login.effort.as_str()), ("codex", "medium"));
+        let session_kit = job.session_kit.clone().expect("the arm's kit is named");
         assert_eq!(job.model, "gpt-test");
         let link = AttemptLink {
             transport: http.clone(),
@@ -2590,7 +2657,16 @@ mod replay_e2e_tests {
         assert!(
             calls
                 .iter()
-                .all(|c| c.brief == brief && c.model == "gpt-test" && c.harness == "codex")
+                .all(|c| c.brief.starts_with(brief) && c.model == "gpt-test" && c.effort == "medium")
+        );
+        // The session is given the arm's kit: the task rendered from its implementation prompt, and the kit itself
+        // (fetched and checked for this lease) to install, whose surface adds the guardrail.
+        assert!(
+            calls
+                .iter()
+                .all(|c| c.brief.contains("Name the check that proves the change")
+                    && c.session_kit.as_deref() == Some(session_kit.as_str())
+                    && c.harness == "codex")
         );
         assert!(
             calls.iter().all(|c| !c.title.contains("case-hidden-7")),

@@ -252,10 +252,10 @@ pub fn worker_kit(
 ) -> Result<Value, KitRefusal> {
     use kordlet_kit::format::Layer;
     let live = handle.live();
-    // A replay on a worker's login names its session's kit in its job (`session_kit`: the replay's variant on its
-    // scope's layer, merged over the builtin), not as a card's attempt does.
+    // A candidate replay names its session's kit in its job (`session_kit`: the layers a card of its project would run
+    // on with the replay's arm in its scope's place), not as a card's attempt does.
     let session_kit = |s: &Value| {
-        kordlet_types::model_call::login_replay(s)
+        (s.get("stage").and_then(Value::as_str) == Some(kordlet_domain::entities::step::REPLAY_STAGE))
             .then(|| s.pointer("/replay_job/session_kit/hash").and_then(Value::as_str))
             .flatten()
             .map(str::to_string)
@@ -278,16 +278,18 @@ pub fn worker_kit(
     let unavailable = |why: &str| KitRefusal::Unavailable(why.to_string());
     let layers = if replay {
         let doc = Value::Object(step.clone());
-        let layer = doc
-            .pointer("/replay_job/session_kit/layer")
-            .and_then(Value::as_u64)
-            .and_then(|l| u8::try_from(l).ok())
-            .ok_or_else(|| unavailable("the replay's kit names no layer"))?;
-        let variant = doc
-            .pointer("/replay_job/kit_hash")
-            .and_then(Value::as_str)
-            .ok_or_else(|| unavailable("the replay names no kit"))?;
-        vec![(layer, variant.to_string())]
+        doc.pointer("/replay_job/session_kit/layers")
+            .and_then(Value::as_array)
+            .ok_or_else(|| unavailable("the replay's kit names no layers"))?
+            .iter()
+            .map(|l| {
+                let n = l.get(0).and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok());
+                let v = l.get(1).and_then(Value::as_str);
+                n.zip(v)
+                    .map(|(n, v)| (n, v.to_string()))
+                    .ok_or_else(|| unavailable("the replay's kit names a malformed layer"))
+            })
+            .collect::<Result<Vec<_>, _>>()?
     } else {
         let run = step
             .get("run_id")

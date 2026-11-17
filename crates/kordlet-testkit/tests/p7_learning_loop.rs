@@ -11,9 +11,9 @@
 //! champion's and the candidate's replays of the scope's gate cases through the eval channel (a fake replay lane
 //! behind the channel stands in for the controller's `queue-replay` and the workers that run them); the next pass
 //! reads them back, the gate decides, and the passing decision puts the variant into the controller's content store
-//! and starts its canary. A card submitted afterwards in the canary's slice is planned from the variant's prompt and
-//! claimed with its kit recorded, one outside it from the builtin's. The candidate's cards then regress, the canary's
-//! monitors trip, and the rollout rolls the pointer back through the channel: a card submitted after that is planned
+//! and starts its canary. A card submitted afterwards in the canary's slice is planned from the variant's kit (the
+//! variant changes the implementation prompt, which a replay measures) and claimed with its kit recorded, one outside
+//! it from the builtin's. The candidate's cards then regress, the canary's monitors trip, and the rollout rolls the pointer back through the channel: a card submitted after that is planned
 //! from the builtin again.
 //!
 //! The observe-mode counterpart runs the same journal with no mode set: nothing is proposed, put or promoted, the
@@ -224,7 +224,10 @@ impl FakeReplays {
         if replay["route"] == "codex-login" {
             // On a worker's login: no lease terms, the pinned model for both arms, the kit named with its scope.
             assert!(replay.get("terms").is_none(), "{replay}");
-            assert_eq!(replay["model"], json!({"harness": "codex", "model": "gpt-codex"}));
+            assert_eq!(
+                replay["model"],
+                json!({"harness": "codex", "model": "gpt-codex", "effort": "medium"})
+            );
             assert_eq!(replay["kit_scope"], SCOPE);
         } else {
             assert_eq!(replay["terms"]["provider"], "p");
@@ -299,6 +302,8 @@ fn replay_settings() -> ReplaySettings {
         case_wall_s: 900.0,
         replicates: 2,
         max_cases: 16,
+        effort: None,
+        max_in_flight: 1,
     }
 }
 
@@ -357,12 +362,13 @@ fn managed_project() -> kordlet_types::EntityDoc {
     .to_doc("managed_projects", 1)
 }
 
-/// The improver's provider: one scripted Messages answer that proposes the plan prompt with the marker added.
+/// The improver's provider: one scripted Messages answer that proposes the implementation prompt with the marker
+/// added (what a replayed implementation session is given, so the gate can measure it).
 fn provider(dir: &Path) -> kordlet_testkit::fake_endpoint::ForgeServer {
     let tree = kordlet_kit::load::embedded_tree();
-    let plan = tree.get("prompts/code-change/plan.md").unwrap().as_str().unwrap();
+    let implement = tree.get("prompts/code-change/implement.md").unwrap().as_str().unwrap();
     let proposal = json!({"parent": kordlet_eval::improver::builtin_root(), "operator": "prompt.patch",
-        "patch": [{"path": "prompts/code-change/plan.md", "content": format!("{plan}\n{MARKER}\n")}],
+        "patch": [{"path": "prompts/code-change/implement.md", "content": format!("{implement}\n{MARKER}\n")}],
         "hypothesis": "Plans that name each task's check fail their tests less often.",
         "weakness": "failure:code.tests_failed"});
     kordlet_testkit::fake_endpoint::ForgeServer::start(
@@ -573,7 +579,7 @@ async fn to_auto(
     assert_eq!(proposal["model"], "local/small", "the transport's provider proposed it");
     let tree = kordlet_eval::improver::layer_tree(o.store(), &candidate);
     assert!(
-        tree.get("prompts/code-change/plan.md")
+        tree.get("prompts/code-change/implement.md")
             .and_then(|f| f.as_str())
             .is_some_and(|t| t.contains(MARKER))
     );
@@ -697,12 +703,14 @@ async fn learning_loop(timed: bool) {
     let mut outside = None;
     for n in 0..40 {
         let (run, step) = submit(&h, &format!("after-promotion-{n}")).await;
-        let prompt = step["prompt"].as_str().unwrap_or_default().to_string();
+        // The variant changes the implementation prompt; a plan is rendered from the variant's kit (it records the
+        // kit's executor) exactly when its card is in the canary's slice.
+        let marked = step.get(kordlet_domain::prompts::KIT_EXECUTOR).is_some();
         if in_slice(&run) {
-            assert!(prompt.contains(MARKER), "{run} is in the slice: {prompt}");
+            assert!(marked, "{run} is in the slice: {step}");
             slice.get_or_insert((run, step));
         } else {
-            assert!(!prompt.contains(MARKER), "{run} is outside the slice");
+            assert!(!marked, "{run} is outside the slice");
             outside.get_or_insert(run);
         }
         if slice.is_some() && outside.is_some() {
@@ -749,7 +757,6 @@ async fn learning_loop(timed: bool) {
         }
     }
     let job = claimed.expect("the slice card's plan is claimed");
-    assert!(job["prompt"].as_str().unwrap().contains(MARKER));
     assert_eq!(job["kit_layers"], json!(["L0", format!("L3:{candidate}")]), "{job}");
     assert!(job["kit_hash"].as_str().is_some_and(|k| k.len() == 64));
 
@@ -854,7 +861,7 @@ async fn learning_loop(timed: bool) {
     for n in 0..40 {
         let (run, step) = submit(&h, &format!("after-rollback-{n}")).await;
         assert!(
-            !step["prompt"].as_str().unwrap_or_default().contains(MARKER),
+            step.get(kordlet_domain::prompts::KIT_EXECUTOR).is_none(),
             "{run} after the rollback"
         );
         if in_slice(&run) {
@@ -990,6 +997,9 @@ async fn the_learning_loop_gates_on_replays_on_a_workers_login_end_to_end() {
         wire: String::new(),
         model: "gpt-codex".into(),
         case_usd: 0.0,
+        effort: Some("medium".into()),
+        // The fake lane finishes every replay at once: the whole run may be in flight.
+        max_in_flight: 32,
         ..replay_settings()
     };
     settings.check().expect("login replay settings");

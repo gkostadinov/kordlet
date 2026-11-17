@@ -208,6 +208,9 @@ pub struct State {
     /// When each replay session on a worker's login of the last day was queued (one entry per replicate), oldest
     /// first.
     pub replays: Vec<i64>,
+    /// When a session on the login last ended (a call or a replay on the login finished): a waiting call or replay
+    /// is given its whole wait again from then ([`expired`]), so time spent behind a busy slot never expires it.
+    pub slot_freed_us: Option<i64>,
 }
 
 impl State {
@@ -233,13 +236,14 @@ impl State {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_i64).collect())
                 .unwrap_or_default(),
+            slot_freed_us: v.get("slot_freed_us").and_then(Value::as_i64),
         }
     }
 
     pub fn to_json(&self) -> Value {
         json!({"recent": self.recent, "backoff_until_us": self.backoff_until_us,
             "backoff_reason": self.backoff_reason, "limits_in_a_row": self.limits_in_a_row,
-            "replays": self.replays})
+            "replays": self.replays, "slot_freed_us": self.slot_freed_us})
     }
 
     /// Replay sessions on a worker's login queued in the hour and the day before `now`.
@@ -330,7 +334,7 @@ pub fn admits(view: &dyn View, config: &Config, now: TsUs) -> Result<Settings, R
     let queued = view
         .queued_steps()
         .iter()
-        .filter(|s| s.stage() == STAGE && !expired(&s.to_v1(), now))
+        .filter(|s| s.stage() == STAGE && !expired(view, config, &s.to_v1(), now))
         .count();
     if queued >= MAX_QUEUED {
         return Err(Rejection::Conflict(
@@ -401,11 +405,24 @@ pub fn replay_expires_at(settings: &Settings, now: TsUs) -> f64 {
     crate::lease::v1_time(now) + settings.queue_wait_s as f64
 }
 
-/// Whether the replay on a worker's login `job` (its step document) waited past its `replay_job.expires_at`.
-pub fn replay_expired(job: &Value, now: TsUs) -> bool {
-    job.pointer("/replay_job/expires_at")
-        .and_then(Value::as_f64)
-        .is_none_or(|t| t <= crate::lease::v1_time(now))
+/// Whether the replay on a worker's login `job` (its step document) waited past its deadline: its
+/// `replay_job.expires_at`, or `queue_wait_s` after the login's slot last freed when that is later ([`deadline`]).
+pub fn replay_expired(view: &dyn View, config: &Config, job: &Value, now: TsUs) -> bool {
+    let own = job.pointer("/replay_job/expires_at").and_then(Value::as_f64);
+    deadline(view, config, own, 0).is_none_or(|t| t <= crate::lease::v1_time(now))
+}
+
+/// A waiting call's or login replay's deadline (v1 seconds): its own `expires_at`, or, when later, its wait
+/// (`queue_wait_s` and `extra_s`, a call's session bound) counted again from when the login's slot last freed
+/// ([`State::slot_freed_us`]). A wait behind a session that held the slot therefore never expires it; only a wait
+/// while the slot was free does. `None` when it names no deadline.
+fn deadline(view: &dyn View, config: &Config, own: Option<f64>, extra_s: u64) -> Option<f64> {
+    let own = own?;
+    let freed = State::of(view).slot_freed_us;
+    Some(match (freed, Settings::of(config)) {
+        (Some(f), Some(s)) => own.max(crate::lease::v1_time(TsUs(f)) + (s.queue_wait_s + extra_s) as f64),
+        _ => own,
+    })
 }
 
 /// The running sessions on a worker's login among `running` (the running steps' documents): model calls and replays
@@ -426,7 +443,7 @@ pub fn replay_gate(view: &dyn View, config: &Config, job: &Value, running: &[Val
     let Some(settings) = Settings::of(config) else {
         return Some("model calls are not configured".into());
     };
-    if replay_expired(job, now) {
+    if replay_expired(view, config, job, now) {
         return Some("the replay waited past its deadline".into());
     }
     if let Some(until) = State::of(view).backing_off(now) {
@@ -441,6 +458,15 @@ pub fn replay_gate(view: &dyn View, config: &Config, job: &Value, running: &[Val
             "{busy} of {} sessions on a worker's login are running",
             settings.max_concurrent
         ));
+    }
+    // Model calls go first: a replay holds the login far longer than a call, so a call waiting for the slot takes it
+    // before any replay does (calls are capped per hour, so replays are not starved in turn).
+    if view
+        .queued_steps()
+        .iter()
+        .any(|s| s.stage() == STAGE && !expired(view, config, &s.to_v1(), now))
+    {
+        return Some("a model call waits for the login first".into());
     }
     None
 }
@@ -574,27 +600,40 @@ pub fn queue(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Decision, R
     Ok(decision)
 }
 
-/// Whether the model call `job` (its step document) waited past its `expires_at`.
-pub fn expired(job: &Value, now: TsUs) -> bool {
-    job.pointer(&format!("/{STEP_FIELD}/expires_at"))
-        .and_then(Value::as_f64)
-        .is_none_or(|t| t <= crate::lease::v1_time(now))
+/// Whether the model call `job` (its step document) waited past its deadline: its `expires_at`, or its session's
+/// bound and `queue_wait_s` after the login's slot last freed when that is later ([`deadline`]).
+pub fn expired(view: &dyn View, config: &Config, job: &Value, now: TsUs) -> bool {
+    let call = job.get(STEP_FIELD);
+    let own = call.and_then(|c| c.get("expires_at")).and_then(Value::as_f64);
+    let bound = call
+        .and_then(|c| c.get("timeout_s"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    deadline(view, config, own, bound).is_none_or(|t| t <= crate::lease::v1_time(now))
 }
 
 /// Fails every queued model call that waited past its `expires_at`, and finishes its run: the controller's tick
 /// (`command::system::Cmd::Tick`), so a call whose worker went away never fills the queue or runs late.
 pub fn expire(ctx: &mut Ctx<'_>) -> Vec<NewEvent> {
     let mut out = Vec::new();
+    // Nothing waiting for the login expires while its sessions are all busy: the wait counts only once the slot frees
+    // ([`expired`]).
+    if let Some(settings) = Settings::of(ctx.config) {
+        let running: Vec<Value> = ctx.view.running_steps().iter().map(|s| s.to_v1()).collect();
+        if login_busy(&running) >= settings.max_concurrent as usize {
+            return out;
+        }
+    }
     let due: Vec<_> = ctx
         .view
         .queued_steps()
         .into_iter()
         .filter(|s| {
             let doc = s.to_v1();
-            (s.stage() == STAGE && expired(&doc, ctx.now))
+            (s.stage() == STAGE && expired(ctx.view, ctx.config, &doc, ctx.now))
                 || (s.stage() == crate::entities::step::REPLAY_STAGE
                     && login_replay(&doc)
-                    && replay_expired(&doc, ctx.now))
+                    && replay_expired(ctx.view, ctx.config, &doc, ctx.now))
         })
         .collect();
     for step in due {
@@ -642,7 +681,7 @@ pub fn gate(view: &dyn View, config: &Config, job: &Value, running: &[Value], no
     let Some(settings) = Settings::of(config) else {
         return Some("model calls are not configured".into());
     };
-    if expired(job, now) {
+    if expired(view, config, job, now) {
         return Some("the model call waited past its deadline".into());
     }
     if let Some(until) = State::of(view).backing_off(now) {
@@ -806,13 +845,12 @@ fn category(step: &Value) -> &str {
 /// What a failed model call changes besides its run: a usage-limit failure (category `quota`) starts the backoff,
 /// `backoff_s` doubled for each limit in a row before it, at most `backoff_max_s`.
 pub fn after_failure(ctx: &Ctx<'_>, step: &Value) -> Vec<NewEvent> {
-    if category(step) != "quota" {
-        return Vec::new();
-    }
-    let Some(settings) = Settings::of(ctx.config) else {
-        return Vec::new();
-    };
     let mut state = State::of(ctx.view);
+    // The login's slot is free again: whatever waits for it gets its whole wait from now.
+    state.slot_freed_us = Some(ctx.now.0);
+    let Some(settings) = Settings::of(ctx.config).filter(|_| category(step) == "quota") else {
+        return vec![crate::entities::settings::put(STATE_SETTING, state.to_json())];
+    };
     let doubling = state.limits_in_a_row.min(16);
     let delay_s = settings
         .backoff_s
@@ -835,10 +873,9 @@ pub fn after_failure(ctx: &Ctx<'_>, step: &Value) -> Vec<NewEvent> {
 /// What a successful model call changes besides its run: the run of usage limits is over.
 pub fn after_success(ctx: &Ctx<'_>) -> Vec<NewEvent> {
     let mut state = State::of(ctx.view);
-    if state.limits_in_a_row == 0 {
-        return Vec::new();
-    }
     state.limits_in_a_row = 0;
+    // The login's slot is free again: whatever waits for it gets its whole wait from now.
+    state.slot_freed_us = Some(ctx.now.0);
     vec![crate::entities::settings::put(STATE_SETTING, state.to_json())]
 }
 
@@ -1300,7 +1337,7 @@ mod tests {
 
     fn login_replay(key: &str) -> Value {
         json!({"project": "demo", "hidden_sha256": "c".repeat(64), "kit_hash": "kit-1", "replicates": 2,
-            "model": {"harness": "codex", "model": "gpt-codex"}, "route": "codex-login", "idempotency_key": key})
+            "model": {"harness": "codex", "model": "gpt-codex", "effort": "medium"}, "route": "codex-login", "idempotency_key": key})
     }
 
     fn queue_replay(w: &mut World, b: Value) -> Result<Decision, Rejection> {
@@ -1325,9 +1362,10 @@ mod tests {
         reply["job_id"].as_str().unwrap().to_string()
     }
 
-    // The route is chosen by the request: a replay on a worker's login carries no lease terms, names its harness and
-    // pinned model only, waits at most `queue_wait_s`, and counts its replicates against the replays' own caps (never
-    // the calls'); nothing is queued without model calls configured; only it names a session kit.
+    // The route is chosen by the request: a replay on a worker's login carries no lease terms, names its harness,
+    // pinned model and effort only, waits at most `queue_wait_s`, and counts its replicates against the replays' own
+    // caps (never the calls'); nothing is queued without model calls configured; its session kit is checked; a
+    // replay that could never fit the caps is malformed.
     #[test]
     fn a_replay_on_a_workers_login_is_queued_without_terms_within_its_own_caps() {
         let mut w = replay_world(json!({}));
@@ -1341,14 +1379,32 @@ mod tests {
         with_terms["terms"] = json!({"provider": "p", "models": ["m"], "spend_cap_usd": 1.0});
         let mut wired = login_replay("r:1");
         wired["model"]["wire"] = json!("openai");
-        let mut custody_kit = login_replay("r:1");
-        custody_kit.as_object_mut().unwrap().remove("route");
-        custody_kit["session_kit"] = json!({"hash": "a".repeat(64), "layer": 3});
+        let mut one_layer = login_replay("r:1");
+        one_layer["session_kit"] = json!({"hash": "a".repeat(64), "layer": 3});
+        let mut out_of_order = login_replay("r:1");
+        out_of_order["session_kit"] =
+            json!({"hash": "a".repeat(64), "layers": [[3, "b".repeat(64)], [1, "c".repeat(64)]]});
         let mut other_route = login_replay("r:1");
         other_route["route"] = json!("api-key");
-        for bad in [with_terms, wired, custody_kit, other_route] {
+        let mut no_effort = login_replay("r:1");
+        no_effort["model"].as_object_mut().unwrap().remove("effort");
+        let mut too_many = login_replay("r:1");
+        too_many["replicates"] = json!(4);
+        for bad in [with_terms, wired, one_layer, out_of_order, other_route, no_effort] {
             assert!(queue_replay(&mut w, bad.clone()).is_err(), "{bad}");
         }
+        assert!(
+            matches!(queue_replay(&mut w, too_many), Err(Rejection::BadRequest(t)) if t.contains("never")),
+            "more replicates than the hour's cap can never be queued"
+        );
+        let mut kitted = login_replay("r:kit");
+        kitted["session_kit"] = json!({"hash": "a".repeat(64), "layers": [[1, "b".repeat(64)], [3, "c".repeat(64)]]});
+        let kitted = replay_queued(&mut w, kitted);
+        assert_eq!(
+            w.view.step(&kitted).unwrap().to_v1()["replay_job"]["session_kit"]["layers"][1],
+            json!([3, "c".repeat(64)])
+        );
+        w.advance(3_601.0);
         let job = replay_queued(&mut w, login_replay("r:1"));
         let step = w.view.step(&job).unwrap().to_v1();
         assert_eq!(
@@ -1357,7 +1413,7 @@ mod tests {
         );
         assert_eq!(
             step["replay_job"]["model"],
-            json!({"harness": "codex", "model": "gpt-codex"})
+            json!({"harness": "codex", "model": "gpt-codex", "effort": "medium"})
         );
         assert!(step.get("replay_terms").is_none(), "{step}");
         assert_eq!(
@@ -1365,7 +1421,7 @@ mod tests {
             Some(crate::lease::v1_time(w.now) + 600.0)
         );
         let state = State::of(&w.view);
-        assert_eq!((state.replays_used(w.now), state.used(w.now)), ((2, 2), (0, 0)));
+        assert_eq!((state.replays_used(w.now), state.used(w.now)), ((2, 4), (0, 0)));
         // A repeat under its key is the same replay, counted once; two more sessions would pass the hour's cap of 3.
         assert_eq!(replay_queued(&mut w, login_replay("r:1")), job);
         assert!(matches!(
@@ -1374,7 +1430,7 @@ mod tests {
         ));
         w.advance(3_601.0);
         replay_queued(&mut w, login_replay("r:2"));
-        assert_eq!(status(&w.view, &w.config, w.now)["replays"]["used"]["day"], 4);
+        assert_eq!(status(&w.view, &w.config, w.now)["replays"]["used"]["day"], 6);
     }
 
     // A replay on a worker's login goes only to a worker that passes every replay check and is also allowlisted,
@@ -1439,5 +1495,59 @@ mod tests {
             (step["status"].as_str(), step["result"]["error"].as_str()),
             (Some("failed"), Some("replay_expired"))
         );
+    }
+
+    fn tick(w: &mut World) {
+        let d = decide(
+            &mut w.ctx(),
+            Submission::new(Command::System(Cmd::Tick), Actor::new("system")),
+        )
+        .unwrap();
+        w.commit(&d);
+    }
+
+    // A call or replay waiting while a replay holds the login's one slot never expires for that wait: nothing
+    // expires while the slot is busy, and the whole wait counts again from when it frees. Then the waiting model call
+    // takes the slot before the waiting replay does.
+    #[test]
+    fn a_wait_behind_the_logins_busy_slot_never_expires_it_and_calls_go_first() {
+        let mut w = replay_world(json!({"workers": ["worker-1"], "queue_wait_s": 60, "max_per_hour": 50}));
+        // The replay's lease holds through the hour (its worker beats).
+        w.config.lease_seconds = 100_000;
+        replay_worker(&mut w, "worker-1", true);
+        let first = replay_queued(&mut w, login_replay("r:1"));
+        let held = claim(&mut w, "worker-1").unwrap();
+        assert_eq!(held["id"], first.as_str());
+        let (call_job, _) = queued(&mut w, EVAL_ACTOR, call(EVAL_ACTOR));
+        let second = replay_queued(&mut w, login_replay("r:2"));
+        // Far past both waits, but the slot was busy all along: nothing expires.
+        w.advance(3_600.0);
+        tick(&mut w);
+        for job in [&call_job, &second] {
+            assert_eq!(w.view.step(job).unwrap().to_v1()["status"], "queued", "{job}");
+        }
+        replay_worker(&mut w, "worker-1", true);
+        finish(
+            &mut w,
+            "worker-1",
+            &held,
+            json!({"ok": true, "summary": "Replayed 2 of 2 replicates.", "data": {"records": []}}),
+        );
+        assert_eq!(State::of(&w.view).slot_freed_us, Some(w.now.0));
+        // Within the wait counted from the freed slot, both still wait; the call goes first.
+        w.advance(30.0);
+        tick(&mut w);
+        replay_worker(&mut w, "worker-1", true);
+        let next = claim(&mut w, "worker-1").expect("the call takes the freed slot");
+        assert_eq!(next["id"], call_job.as_str(), "model calls go first");
+        finish(
+            &mut w,
+            "worker-1",
+            &next,
+            json!({"ok": true, "summary": "ok", "data": {"model_call": {"output": "x"}}}),
+        );
+        replay_worker(&mut w, "worker-1", true);
+        let then = claim(&mut w, "worker-1").expect("then the replay");
+        assert_eq!(then["id"], second.as_str());
     }
 }

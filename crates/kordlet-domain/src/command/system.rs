@@ -514,7 +514,8 @@ pub fn replay_admits(view: &dyn View, config: &Config, project: &str) -> Result<
 /// - `terms`: `{provider, models, spend_cap_usd}`, the lease the controller opens the attempt's custody session with
 ///   (`replay_terms`, read by `kordlet_controller::fx_sessions`);
 /// - `route`: optional; `codex-login` runs the replay on an allowlisted worker's own harness login instead
-///   ([`queue_login_replay`]: `model` is `{harness, model}`, no `terms`, an optional `session_kit`);
+///   ([`queue_login_replay`]: `model` is `{harness, model, effort}`, no `terms`);
+/// - `session_kit`: the kit the arm's session runs on ([`session_kit`]), named by the controller, null for the builtin;
 /// - `idempotency_key`: optional, the eval role's name for this replay ([`replay_idem_key`]). A replay queued under a
 ///   key answers that replay's step again (`new` false), whatever else the request says and before the caps are
 ///   checked: an answer the eval role lost (its call gave up before the writer answered) never queues the replay
@@ -579,11 +580,19 @@ pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
         Some(Value::String(r)) if r == kordlet_types::model_call::LOGIN_REPLAY_ROUTE => true,
         Some(_) => return Err(bad("A replay's route is codex-login, or none for a custody-leased key")),
     };
+    let session_kit = session_kit(body.get("session_kit"))?;
     if login {
-        return queue_login_replay(ctx, body, project, hidden, kit_hash, replicates, model, idem);
-    }
-    if body.get("session_kit").is_some_and(|k| !k.is_null()) {
-        return Err(bad("Only a replay on a worker's login names its session's kit"));
+        return queue_login_replay(
+            ctx,
+            body,
+            project,
+            hidden,
+            kit_hash,
+            replicates,
+            model,
+            session_kit,
+            idem,
+        );
     }
     let wire = text_field(model, "wire", 16)?;
     if !matches!(wire.as_str(), "anthropic" | "openai") {
@@ -619,18 +628,57 @@ pub fn queue_replay(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
     let terms = serde_json::json!({"provider": text_field(terms, "provider", 64)?, "models": models,
         "spend_cap_usd": cap});
     let job = serde_json::json!({"hidden_sha256": hidden, "kit_hash": kit_hash, "replicates": replicates,
-        "model": model});
+        "model": model, "session_kit": session_kit});
     Ok(replay_decision(ctx, body, &project, job, Some(terms), Vec::new(), idem))
+}
+
+/// The most layers above the builtin a replay's session kit names.
+pub const SESSION_KIT_LAYERS: usize = 4;
+
+/// A replay's session kit as the controller named it (`kordlet_controller::admin_sock`): `{hash, layers: [[n,
+/// variant]...]}`, the kit a card's implementation step of the project would run on with the replay's arm in its
+/// scope's place (the other scopes' champions kept), and the hash those layers merge to over the builtin; null for
+/// the builtin kit alone. Checked here; the worker checks the kit it fetches against the hash.
+pub fn session_kit(kit: Option<&Value>) -> Result<Value, Rejection> {
+    let Some(k) = kit.filter(|k| !k.is_null()) else {
+        return Ok(Value::Null);
+    };
+    let hex64 = |h: &str| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let hash = k
+        .get("hash")
+        .and_then(Value::as_str)
+        .filter(|h| hex64(h))
+        .ok_or_else(|| bad("The session kit's hash is a SHA-256 in hex"))?;
+    let layers: Vec<Value> = k
+        .get("layers")
+        .and_then(Value::as_array)
+        .filter(|l| (1..=SESSION_KIT_LAYERS).contains(&l.len()))
+        .ok_or_else(|| bad("The session kit names one to four layers"))?
+        .iter()
+        .map(|l| {
+            let n = l.get(0).and_then(Value::as_u64).filter(|n| (1..=4).contains(n));
+            let v = l.get(1).and_then(Value::as_str).filter(|v| hex64(v));
+            match (n, v, l.as_array().map(Vec::len)) {
+                (Some(n), Some(v), Some(2)) => Ok(serde_json::json!([n, v])),
+                _ => Err(bad("A session kit layer is [1 to 4, a variant hash]")),
+            }
+        })
+        .collect::<Result<_, _>>()?;
+    let numbers: Vec<u64> = layers.iter().filter_map(|l| l[0].as_u64()).collect();
+    if numbers.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(bad("A session kit's layers are least specific first, one per layer"));
+    }
+    Ok(serde_json::json!({"hash": hash, "layers": layers}))
 }
 
 /// [`queue_replay`] with route `codex-login` (`kordlet_types::model_call::LOGIN_REPLAY_ROUTE`): the replay runs as one
 /// harness session per replicate on an allowlisted model-call worker's own login, not the API loop on a custody key.
 /// It carries no lease terms (no custody session is opened and no dollar is charged: the subscription pays, and the
-/// owner's caps for model calls bound it, `crate::model_call::replay_admits`); `model` is `{harness, model}`, the same
-/// pinned model for every arm; `session_kit` is the kit the session runs on (`{hash, layer}`: the replay's variant
-/// on its scope's layer over the builtin, its merged hash the controller computed from its content store), or null
-/// for the builtin kit alone. Its replicates count toward the replays' caps when it is queued, and a queued one is
-/// failed unrun past `replay_job.expires_at` (`crate::model_call::expire`).
+/// owner's caps for model calls bound it, `crate::model_call::replay_admits`); `model` is `{harness, model, effort}`,
+/// the same pinned model and reasoning effort for every arm; `session_kit` is as on the custody route
+/// ([`session_kit`]). A replay with more replicates than either cap is refused as malformed (it could never be
+/// queued). Its replicates count toward the replays' caps when it is queued, and a queued one is failed unrun past
+/// `replay_job.expires_at` (`crate::model_call::expire`), which waits while the login's sessions are all busy.
 #[allow(clippy::too_many_arguments)]
 fn queue_login_replay(
     ctx: &mut Ctx<'_>,
@@ -640,6 +688,7 @@ fn queue_login_replay(
     kit_hash: String,
     replicates: u64,
     model: &Value,
+    session_kit: Value,
     idem: Option<String>,
 ) -> Result<Decision, Rejection> {
     if body.get("terms").is_some_and(|t| !t.is_null()) {
@@ -653,27 +702,24 @@ fn queue_login_replay(
     }
     if model
         .as_object()
-        .is_some_and(|m| m.keys().any(|k| k != "harness" && k != "model"))
+        .is_some_and(|m| m.keys().any(|k| !matches!(k.as_str(), "harness" | "model" | "effort")))
     {
-        return Err(bad("A replay on a worker's login names its harness and model only"));
+        return Err(bad(
+            "A replay on a worker's login names its harness, model and effort only",
+        ));
     }
-    let model = serde_json::json!({"harness": harness, "model": text_field(model, "model", 200)?});
-    let session_kit = match body.get("session_kit") {
-        None | Some(Value::Null) => Value::Null,
-        Some(k) => {
-            let hash = k
-                .get("hash")
-                .and_then(Value::as_str)
-                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-                .ok_or_else(|| bad("The session kit's hash is a SHA-256 in hex"))?;
-            let layer = k
-                .get("layer")
-                .and_then(Value::as_u64)
-                .filter(|l| (1..=4).contains(l))
-                .ok_or_else(|| bad("The session kit's layer is 1 to 4"))?;
-            serde_json::json!({"hash": hash, "layer": layer})
+    // The reasoning effort is pinned for every arm, as the model is.
+    let effort = text_field(model, "effort", 32)?;
+    let model = serde_json::json!({"harness": harness, "model": text_field(model, "model", 200)?,
+        "effort": effort});
+    if let Some(settings) = crate::model_call::Settings::of(ctx.config) {
+        let per = |cap: u32| u64::from(cap) < replicates;
+        if per(settings.replay_max_per_hour) || per(settings.replay_max_per_day) {
+            return Err(bad(
+                "The replay has more replicates than the replays' hourly or daily cap: it could never be queued",
+            ));
         }
-    };
+    }
     let settings = crate::model_call::replay_admits(ctx.view, ctx.config, ctx.now, replicates as u32)?;
     let job = serde_json::json!({"hidden_sha256": hidden, "kit_hash": kit_hash, "replicates": replicates,
         "model": model, "route": kordlet_types::model_call::LOGIN_REPLAY_ROUTE, "session_kit": session_kit,

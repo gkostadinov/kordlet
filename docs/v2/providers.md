@@ -265,12 +265,28 @@ and no key is used.
   MCP servers. It runs only under Kordlet's OS profile, writes only the replay's fresh repository at the case's base,
   and reaches only the provider's hosts through the egress proxy. Under the home directory it reads only that
   repository, the session's kit, and Codex's login and installation. It cannot read the worker's state, worktrees or
-  project roots, the mirror, the verifier lane, the base copy or the other replicates' directories. The model is
-  pinned to `[replay] model` for both arms. The kit is the arm's variant on its scope's layer over the builtin kit.
-  The controller names it by its merged hash, and it is installed for that session alone (`kordlet_worker::kit_surface`);
-  the builtin arm installs nothing. The worker takes the patch under the replay profile as the API route does, reports
-  the session's end and the workspace's destruction, and only then gets the oracle. The verifier lane scores it as
-  before.
+  project roots, the mirror, the verifier lane, the base copy or the other replicates' directories; it may read the
+  toolchain the replay profile allows. The model and the reasoning effort are pinned to `[replay] model` and
+  `[replay] effort` for both arms. The worker takes the patch under the replay profile, reports the session's end and
+  the workspace's destruction, and only then gets the oracle. The verifier lane scores it as before.
+- **The arm's kit, on both routes.** The controller names the kit each arm runs on: the layers a card's
+  implementation step of the project runs on (the global, executor, project and project-on-executor champions), with
+  the arm in its scope's place, merged over the builtin kit as a card's are and named by the merged hash. The worker
+  fetches it for its lease and checks it. The session's task is the case's brief rendered from the kit's
+  `implement` template, through the renderer a card's step is rendered by. The kit's always-on text (guardrails,
+  playbook, tool notes) is added as every session's composed prompt carries it. On the login route the kit is also
+  installed through the Codex surface for that session alone (skills and subagents). The API-loop route has no
+  surface, so it applies the template and the always-on text only.
+- **What can be gated.** Before a gate run the eval role compares the candidate's merged kit with its champion's.
+  If nothing a replayed session is given differs (the implement template, the always-on files, and on the login route
+  skills and subagents), the proposal ends inconclusive, spending no shot and no query. If the change touches only
+  what no replay applies (another stage's prompt, the review rubric, routing, recovery, memory, retrieval or hooks),
+  the proposal is rejected as not gateable, with the files named. A run whose arms recorded a different model, effort
+  or harness version for a case is inconclusive too.
+- **The patch, on both routes.** The patch is taken against the case's base commit by its hash, from a fresh
+  temporary index filled from the base tree, with replace refs and excludes off and the repository's configuration,
+  attributes and excludes put back first. A session that committed, amended, reset, moved `HEAD` or set index bits
+  still hands back exactly what its working tree holds.
 - **Hidden material.** The case's brief and accepted commit stay in the controller's content store. The worker that
   holds the lease receives them only for the session. The brief reaches the session's prompt and nothing else: the
   session is private (no transcript, delta or text is emitted, only its start record), a failure carries its category
@@ -279,8 +295,12 @@ and no key is used.
 - **Caps and backoff.** Replays on the login have their own caps, counted per replicate session when queued:
   `replay_max_per_hour` (default 6) and `replay_max_per_day` (default 40) in `[policy.model_calls]`. They share
   `max_concurrent` with model calls (by default one session on the login at a time) and they share the backoff: a usage
-  limit that any call or replay hits pauses both. After a session hits a limit, the replay's later replicates are not
-  run. A replay that waits past `queue_wait_s` is failed unrun.
+  limit that any call or replay hits pauses both. A waiting model call takes the freed slot before a waiting replay.
+  After a session hits a limit, the replay's later replicates are not run. A queued replay or call waits at most
+  `queue_wait_s` (a call also its session's bound) while the slot is free: nothing expires while every session on the
+  login is busy, and the wait counts again from when the slot frees. The eval role keeps at most
+  `[replay] max_in_flight` replays of a run queued and unfinished (1 by default), so the next is queued when one
+  finishes. A replay with more replicates than either cap is refused as malformed.
 - **Accounting.** The subscription pays. No dollar is charged and the role's metered ledger is never read or written,
   so these replays run even at `metered_eval_usd = 0`. `replay-result` answers every record at cost 0, and `settled` as
   `{cost_usd: 0, cost_basis: "subscription"}`. The token usage of each replicate is in the step's result. The gate's
@@ -291,6 +311,8 @@ and no key is used.
 |---|---|
 | `route` | `custody` (default: the API loop on a custody-leased key) or `codex-login` |
 | `model` | The model every session of both arms runs on. Required |
+| `effort` | The reasoning effort every session of both arms runs with. Required with `codex-login`, refused otherwise |
+| `max_in_flight` | With `codex-login`, the most replays of one run queued and unfinished at once, 1 to 64. Default 1 |
 | `provider`, `wire`, `account`, `max_tokens`, `turn_timeout_s` | The custody route only; refused with `codex-login` (`max_tokens` and `turn_timeout_s` are ignored there) |
 | `case_usd` | The custody route's dollar budget per replicate (required there); optional with `codex-login`, where a replay costs nothing |
 | `case_wall_s`, `replicates`, `max_cases` | As on the custody route |
@@ -307,6 +329,7 @@ controller_run_dir = "/path/to/controller/run"
 [replay]
 route = "codex-login"
 model = "example-codex-model"
+effort = "medium"
 replicates = 2
 ```
 

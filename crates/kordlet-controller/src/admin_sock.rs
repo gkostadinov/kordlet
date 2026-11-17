@@ -56,11 +56,13 @@
 //! its custody sessions ended, the usage the custody process settled, from the journaled spend record
 //! (`crate::fx_sessions`): a replay's cost is that, never what the worker reported, and it survives a restart.
 //!
-//! A replay with `route: "codex-login"` (and `kit_scope`, the scope its `kit_hash` variant is on; no `terms`) runs on
-//! an allowlisted model-call worker's own harness login instead (`kordlet_domain::model_call`): the controller names
-//! its session kit (`login_session_kit`), opens no custody session for it (`crate::fx_sessions` passes it over), and
-//! `replay-result` answers each record at cost `0` and `settled` as `{cost_usd: 0, cost_basis: "subscription"}`.
-//! Its hidden material is kept and given out exactly as a custody replay's.
+//! On either route a replay names `kit_scope`, the scope its `kit_hash` variant is on (none for the builtin kit), and
+//! the controller names the arm's session kit (`replay_session_kit`): the layers a card of the project runs on with the
+//! arm in its scope's place. A replay with `route: "codex-login"` (no `terms`) runs on an allowlisted model-call
+//! worker's own harness login instead (`kordlet_domain::model_call`): the controller opens no custody session for it
+//! (`crate::fx_sessions` passes it over), and `replay-result` answers each record at cost `0` and `settled` as
+//! `{cost_usd: 0, cost_basis: "subscription"}`. Its hidden material is kept and given out exactly as a custody
+//! replay's.
 //!
 //! `kit-put` stores a variant's content in the controller's content store: at most
 //! `kordlet_kit::store::ADMIT_MAX_FILES` text files and `ADMIT_MAX_BYTES` in all, hashing to `variant`, admitted for
@@ -267,9 +269,9 @@ fn queue_replay(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Va
     if let Err(e) = kordlet_domain::command::system::replay_admits(&*handle.live(), &handle.config().domain, project) {
         return error(format!("rejected: {e:?}"));
     }
-    // A replay on a worker's login runs its session on the replay's kit: the variant on its scope's layer over the
-    // builtin, named by its merged hash, which the worker fetches for its lease (`crate::link_svc::worker_kit`).
-    match login_session_kit(handle, &mut body) {
+    // The arm's session runs on the kit a card of the project would run on with the arm in its scope's place, named
+    // by its merged hash, which the worker fetches for its lease (`crate::link_svc::worker_kit`).
+    match replay_session_kit(handle, &mut body) {
         Ok(()) => {}
         Err(e) => return error(e),
     }
@@ -291,45 +293,84 @@ fn queue_replay(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value) -> Va
     }
 }
 
-/// The session kit of a replay on a worker's login (`route = "codex-login"`): its `kit_scope` (taken out of the body)
-/// names the layer its `kit_hash` variant is on; the builtin kit's own hash needs none (the session runs on the
-/// builtin kit alone). Otherwise the controller must hold the variant: `session_kit` becomes `{hash, layer}`, the hash
-/// the variant merged over the builtin resolves to, which is what the worker checks the kit it fetches against. A
-/// replay of the custody route takes no `kit_scope`.
-fn login_session_kit(handle: &Handle, body: &mut Map<String, Value>) -> Result<(), String> {
-    let login = body.get("route").and_then(Value::as_str) == Some(kordlet_types::model_call::LOGIN_REPLAY_ROUTE);
+/// The session kit of a replay (`session_kit`, `kordlet_domain::command::system::session_kit`): the kit a card's
+/// implementation step of the replay's project runs on (`kordlet_domain::command::kit::layer_keys`: global, the
+/// executor's, the project's, the project's on the executor, each scope's champion as the controller's pointers hold
+/// it), with the replay's arm in its scope's place: its `kit_hash` variant on the layer its `kit_scope` (taken out of
+/// the body) names, or no variant there for the builtin kit's own hash. The executor is the login route's harness; a
+/// custody replay runs on no executor, so only the global and project scopes apply to it. Every variant must be one the
+/// controller holds; the layers are merged over the builtin as a card's are (`kordlet_kit::layers::resolve_variants`)
+/// and named with the hash they merge to, which the worker checks the kit it fetches against
+/// (`crate::link_svc::worker_kit`). No layer at all is the builtin kit alone (`null`).
+fn replay_session_kit(handle: &Handle, body: &mut Map<String, Value>) -> Result<(), String> {
+    use kordlet_domain::command::kit::{champion, layer_keys, scope_layer};
     let scope = body.remove("kit_scope");
     if body.contains_key("session_kit") {
         return Err("rejected: the controller names a replay's session kit itself".into());
-    }
-    if !login {
-        return match scope {
-            None | Some(Value::Null) => Ok(()),
-            Some(_) => Err("rejected: only a replay on a worker's login names its kit's scope".into()),
-        };
     }
     let kit = body
         .get("kit_hash")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    if kit == kordlet_kit::Kit::load_embedded().hash() {
+    let builtin = kit == kordlet_kit::Kit::load_embedded().hash();
+    let scope = match scope.as_ref().and_then(Value::as_str) {
+        Some(s) => s.to_string(),
+        None if builtin => String::new(),
+        None => return Err("rejected: a replay of a variant names its kit's scope".into()),
+    };
+    let login = body.get("route").and_then(Value::as_str) == Some(kordlet_types::model_call::LOGIN_REPLAY_ROUTE);
+    let executor = if login {
+        body.get("model")
+            .and_then(|m| m.get("harness"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        String::new()
+    };
+    let project = body
+        .get("project")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let keys = layer_keys(&executor, &project);
+    if !scope.is_empty() && (scope_layer(&scope).is_none() || !keys.iter().any(|(_, k)| *k == scope)) {
+        return Err("rejected: the kit's scope is not one a card of this replay's project runs on".into());
+    }
+    let live = handle.live();
+    let layers: Vec<(u8, String)> = keys
+        .iter()
+        .filter_map(|(n, key)| {
+            if *key == scope {
+                (!builtin).then(|| (*n, kit.clone()))
+            } else if key.ends_with(':') {
+                None
+            } else {
+                champion(&*live, key).map(|v| (*n, v))
+            }
+        })
+        .collect();
+    drop(live);
+    if layers.is_empty() {
         body.insert("session_kit".into(), Value::Null);
         return Ok(());
     }
-    let layer = scope
-        .as_ref()
-        .and_then(Value::as_str)
-        .and_then(kordlet_domain::command::kit::scope_layer)
-        .ok_or("rejected: a replay on a worker's login names its kit's scope")?;
-    let at = kordlet_kit::format::Layer::ALL
-        .get(usize::from(layer))
-        .copied()
-        .ok_or("rejected: unknown kit scope")?;
+    let variants: Vec<(kordlet_kit::format::Layer, String)> = layers
+        .iter()
+        .map(|(n, v)| {
+            kordlet_kit::format::Layer::ALL
+                .get(usize::from(*n))
+                .copied()
+                .map(|l| (l, v.clone()))
+                .ok_or("rejected: unknown kit layer")
+        })
+        .collect::<Result<_, _>>()?;
     let store = kordlet_kit::store::KitStore::new(handle.journal().cas());
-    let resolved = kordlet_kit::layers::resolve_variants(&[(at, kit)], &store)
+    let resolved = kordlet_kit::layers::resolve_variants(&variants, &store)
         .map_err(|_| "the controller does not hold the replay's kit".to_string())?;
-    body.insert("session_kit".into(), json!({"hash": resolved.hash, "layer": layer}));
+    let layers: Vec<Value> = layers.into_iter().map(|(n, v)| json!([n, v])).collect();
+    body.insert("session_kit".into(), json!({"hash": resolved.hash, "layers": layers}));
     Ok(())
 }
 

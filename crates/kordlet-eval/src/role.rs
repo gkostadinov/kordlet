@@ -189,6 +189,18 @@ pub struct ReplaySettings {
     /// The most cases one replay run takes per arm (the scope's G0 minimum is the fewest).
     #[serde(default = "default_max_cases")]
     pub max_cases: usize,
+    /// On the login route, the reasoning effort every arm's sessions are pinned to (required there; the custody route
+    /// takes none).
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// On the login route, the most replays one run has queued and not finished at once (1 by default: the login's
+    /// sessions are few, so the next is queued when one finishes and none waits out its deadline behind the others).
+    #[serde(default = "default_in_flight")]
+    pub max_in_flight: usize,
+}
+
+fn default_in_flight() -> usize {
+    1
 }
 
 /// Where candidate replays run (`[replay] route`).
@@ -248,7 +260,25 @@ impl ReplaySettings {
             if !self.case_usd.is_finite() || self.case_usd < 0.0 {
                 return Err("replay.case_usd is a number of dollars".into());
             }
+            if self
+                .effort
+                .as_deref()
+                .is_none_or(|e| e.trim().is_empty() || e.len() > 32)
+            {
+                return Err("replay.effort pins the reasoning effort of every session on the login".into());
+            }
+            if !(1..=64).contains(&self.max_in_flight) {
+                return Err("replay.max_in_flight is 1 to 64".into());
+            }
+            // Every replicate's session must fit the replay step's own bound.
+            let sessions = u64::from(self.replicates) * kordlet_types::model_call::LOGIN_REPLAY_SESSION_S;
+            if sessions > kordlet_domain::command::system::REPLAY_TIMEOUT_S {
+                return Err("replay.replicates sessions on the login do not fit a replay step's bound".into());
+            }
         } else {
+            if self.effort.is_some() {
+                return Err("replay.effort pins a session on the login; the custody route takes none".into());
+            }
             if self.provider.is_empty() {
                 return Err("replay.provider and replay.model are needed".into());
             }
@@ -2585,6 +2615,95 @@ fn always_on_chars(store: &EvalStore, kit: Option<&str>) -> usize {
         .sum()
 }
 
+/// What a candidate replay can measure of a candidate against its champion ([`replay_gateable`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gateable {
+    /// The arms' kits are the same in everything the replay's session is given: replaying them measures noise.
+    Same,
+    /// They differ in what the session is given (`applied`); `unapplied` changed too but the replay cannot apply it.
+    Differs {
+        applied: Vec<String>,
+        unapplied: Vec<String>,
+    },
+    /// They differ only in what the replay cannot apply (another stage's prompt, routing, recovery, memory, retrieval,
+    /// review, hooks, or a surface the route has not): the proposal cannot be gated by a replay.
+    NotApplied(Vec<String>),
+    /// An arm's files are not held here, so what differs is not known: gated as before.
+    Unknown,
+}
+
+/// The kit `kit` (a variant this store holds, or the builtin root) merged over the builtin kit, as a card's step runs
+/// on it when it is its scope's champion; `None` when the store does not hold the variant's files.
+fn merged_kit(store: &EvalStore, kit: &str) -> Option<kordlet_kit::ResolvedKit> {
+    use kordlet_kit::format::{Layer, Manifest};
+    let builtin = kordlet_kit::load::embedded_tree();
+    let builtin_hash = kordlet_kit::hash::tree_hash(&builtin);
+    if kit == crate::improver::builtin_root() {
+        return Some(kordlet_kit::layers::merge(&[(Layer::L0, builtin_hash, &builtin)]));
+    }
+    let tree = crate::improver::layer_tree(store, kit);
+    let layer = Manifest::of(&tree).ok()?.layer;
+    Some(kordlet_kit::layers::merge(&[
+        (Layer::L0, builtin_hash, &builtin),
+        (layer, kit.to_string(), &tree),
+    ]))
+}
+
+/// Whether a candidate replay on `route` gives its session the kit file `path`: the implementation prompt it renders
+/// the task from and the always-on text (guardrails, playbook, tool notes) on every route; skills and subagents only
+/// where a provider surface installs them (the login route's Codex sessions). Nothing else of a kit (another stage's
+/// prompt, routing, recovery, memory, retrieval, review, hooks, schemas) reaches a replayed implementation session.
+pub fn replay_applies(route: ReplayRoute, workflow: &str, path: &str) -> bool {
+    let implement = kordlet_kit::format::prompt_path(workflow, kordlet_domain::prompts::PromptKey::ImplementTask);
+    path == implement
+        || kordlet_kit::format::ALWAYS_ON.contains(&path)
+        || (route == ReplayRoute::CodexLogin && (path.starts_with("skills/") || path.starts_with("subagents/")))
+}
+
+/// What a replay on `route` can measure of `candidate` against `champion`: the files their merged kits differ in
+/// (the manifest aside), split by [`replay_applies`].
+pub fn replay_gateable(store: &EvalStore, route: ReplayRoute, champion: &str, candidate: &str) -> Gateable {
+    let (Some(a), Some(b)) = (merged_kit(store, champion), merged_kit(store, candidate)) else {
+        return Gateable::Unknown;
+    };
+    let workflow = kordlet_kit::format::Manifest::of(&b.tree)
+        .map(|m| m.workflow)
+        .unwrap_or_else(|_| kordlet_kit::format::DEFAULT_WORKFLOW.to_string());
+    let paths: BTreeSet<&str> = a.tree.paths().chain(b.tree.paths()).collect();
+    let changed: Vec<String> = paths
+        .into_iter()
+        .filter(|p| *p != kordlet_kit::format::MANIFEST)
+        .filter(|p| a.tree.get(p).map(|f| f.bytes()) != b.tree.get(p).map(|f| f.bytes()))
+        .map(str::to_string)
+        .collect();
+    let (applied, unapplied): (Vec<String>, Vec<String>) =
+        changed.into_iter().partition(|p| replay_applies(route, &workflow, p));
+    match (applied.is_empty(), unapplied.is_empty()) {
+        (true, true) => Gateable::Same,
+        (true, false) => Gateable::NotApplied(unapplied),
+        (false, _) => Gateable::Differs { applied, unapplied },
+    }
+}
+
+/// The first case of `run` whose arms' records name different settings: the model, the reasoning effort or the
+/// harness version a session recorded (a record that names none of one counts as naming it unknown, which differs
+/// from any named one).
+fn arms_differ(run: &ReplayRun) -> Option<String> {
+    let mut by_case: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for job in &run.jobs {
+        for r in &job.records {
+            let setting = ["model", "effort", "harness_version"]
+                .map(|k| r.get(k).and_then(Value::as_str).unwrap_or_default().to_string())
+                .join("\n");
+            by_case.entry(job.case_id.as_str()).or_default().insert(setting);
+        }
+    }
+    by_case
+        .into_iter()
+        .find(|(_, settings)| settings.len() > 1)
+        .map(|(case, _)| case.to_string())
+}
+
 /// The ledger label of one replicate of a job.
 fn label(job: &ReplayJob, replicate: u32) -> String {
     format!("{}:{}:{}:r{replicate}", job.case_id, job.arm, job.kit)
@@ -2840,6 +2959,29 @@ impl Observer {
                 .conclude(scope, &proposal.id, candidate, champion.as_deref(), &decision, now_us)
                 .map(Planned::Decided);
         }
+        // A replay measures only what its session is given: a candidate that changes nothing of that is not replayed.
+        // One identical to its champion there is inconclusive (no shot, no query spent); one whose change no replay
+        // can apply is rejected with the reason, never "passed" on noise.
+        let baseline = champion.clone().unwrap_or_else(crate::improver::builtin_root);
+        match replay_gateable(&self.store, replays.settings.route, &baseline, candidate) {
+            Gateable::Same => {
+                let decision = crate::gate::GateDecision::Inconclusive {
+                    reasons: vec![
+                        "the candidate gives a replayed session nothing its champion does not; no gate shot was spent"
+                            .into(),
+                    ],
+                };
+                return self
+                    .conclude(scope, &proposal.id, candidate, champion.as_deref(), &decision, now_us)
+                    .map(Planned::Decided);
+            }
+            Gateable::NotApplied(paths) => {
+                return self
+                    .reject_ungateable(scope, &proposal.id, candidate, champion.as_deref(), &paths, now_us)
+                    .map(Planned::Decided);
+            }
+            Gateable::Differs { .. } | Gateable::Unknown => {}
+        }
         if crate::gate::queries_left(&self.store, scope, now_us) == 0 {
             return Ok(Planned::Wait("the scope used its gate queries in this epoch".into()));
         }
@@ -3080,6 +3222,8 @@ impl Observer {
             let key = replay_idem_key(split, scope, &run, &run.jobs[i]);
             let planned_at_us = run.planned_at_us;
             let material = self.case_material(split, &run.jobs[i].case_id);
+            // The replays this run has queued and not seen finish: on the login, at most `max_in_flight` at once.
+            let in_flight = run.jobs.iter().filter(|j| j.job_id.is_some() && !j.done).count();
             let job = &mut run.jobs[i];
             let Some(id) = job.job_id.clone() else {
                 if expired {
@@ -3115,6 +3259,11 @@ impl Observer {
                 // while new ones wait: the controller answers the step it queued, and nothing new is spent.
                 let reserved = ledger.as_ref().is_ok_and(|l| l.reserved.contains_key(&key));
                 if blocked.is_some() && !reserved {
+                    continue;
+                }
+                // On the login the next replay is queued only when one finishes: the login runs a session or two at a
+                // time, and a replay queued behind many others would wait out its deadline with its caps spent.
+                if !metered && in_flight >= replays.settings.max_in_flight {
                     continue;
                 }
                 let project = case
@@ -3161,18 +3310,17 @@ impl Observer {
                 }
                 let request = if metered {
                     json!({"project": project, "case": controller_case, "oracle": oracle,
-                        "kit_hash": job.kit, "replicates": replicates,
+                        "kit_hash": job.kit, "kit_scope": scope, "replicates": replicates,
                         "model": {"wire": s.wire, "model": s.model, "max_tokens": s.max_tokens,
                             "turn_timeout_s": s.turn_timeout_s},
                         "terms": {"provider": s.provider, "models": [s.model], "spend_cap_usd": worst},
                         "idempotency_key": key})
                 } else {
-                    // On a worker's login: the same pinned model for both arms, the kit named with its scope (the
-                    // controller resolves the session's kit), no lease terms.
+                    // On a worker's login: the same pinned model and effort for both arms, no lease terms.
                     json!({"project": project, "case": controller_case, "oracle": oracle,
                         "kit_hash": job.kit, "kit_scope": scope, "replicates": replicates,
                         "route": kordlet_types::model_call::LOGIN_REPLAY_ROUTE,
-                        "model": {"harness": "codex", "model": s.model},
+                        "model": {"harness": "codex", "model": s.model, "effort": s.effort},
                         "idempotency_key": key})
                 };
                 match kits.queue_replay(&request) {
@@ -3277,6 +3425,14 @@ impl Observer {
         if let Err(e) = once.close() {
             broken.get_or_insert(e.to_string());
         }
+        // Both arms of a case must have run under one setting: the model, the reasoning effort and the harness version
+        // their sessions recorded. A case whose arms differ makes the comparison invalid: inconclusive, no shot spent.
+        // The case is not named: case ids stay in the hidden directories.
+        if arms_differ(run).is_some() {
+            broken.get_or_insert(
+                "the arms of a case ran under different settings (model, effort or harness version)".to_string(),
+            );
+        }
         // An arm with no scored replicate (every replay expired, failed or ran past its budget) says nothing about the
         // candidate: inconclusive, and neither the variant's shot nor the scope's query is spent on it.
         let scored = |runs: &[crate::score::RunRecord]| runs.iter().any(|r| r.oracle_passed.is_some());
@@ -3350,6 +3506,39 @@ impl Observer {
         archive.save(&self.store, scope)?;
         record_gate_decision(&self.store, scope, candidate, decision, champion, now_us)?;
         Ok(json!({"proposal": proposal, "candidate": candidate, "verdict": verdict, "reasons": reasons}))
+    }
+
+    /// Rejects a proposal no candidate replay can gate ([`Gateable::NotApplied`]): its status becomes `rejected` with
+    /// the files the replay cannot apply, its loop fact says so (so the canary never offers it), and no shot or query
+    /// is spent. The archive is not told: nothing was measured.
+    fn reject_ungateable(
+        &self,
+        scope: &str,
+        proposal: &str,
+        candidate: &str,
+        champion: Option<&str>,
+        paths: &[String],
+        now_us: i64,
+    ) -> Result<Value, String> {
+        let shown: Vec<&str> = paths.iter().take(8).map(String::as_str).collect();
+        let reasons = vec![format!(
+            "not gateable: a replayed implementation session is not given what the candidate changes ({})",
+            shown.join(", ")
+        )];
+        self.store
+            .record_decision(
+                &format!("dec-{proposal}-{now_us}"),
+                proposal,
+                "rejected",
+                &reasons,
+                now_us,
+            )
+            .map_err(|e| e.to_string())?;
+        let decision = crate::gate::GateDecision::Inconclusive {
+            reasons: reasons.clone(),
+        };
+        record_gate_decision(&self.store, scope, candidate, &decision, champion, now_us)?;
+        Ok(json!({"proposal": proposal, "candidate": candidate, "verdict": "rejected", "reasons": reasons}))
     }
 
     /// In `auto` with nothing to gate: the newest kit of the champion lineage without a sealed score is scored on
@@ -3944,7 +4133,11 @@ mod tests {
                     "a".repeat(64)
                 ),
             ),
-            ("review/rubric.md".to_string(), rubric.to_string()),
+            // The implementation prompt: what a replayed session is given, so the candidate can be gated.
+            (
+                "prompts/code-change/implement.md".to_string(),
+                format!("{{{{task}}}}\n\n{rubric}\n"),
+            ),
         ]
         .into_iter()
         .collect();
@@ -5956,6 +6149,8 @@ mod tests {
         lose: usize,
         /// Every replicate ends without an oracle result.
         unscored: bool,
+        /// Each arm records the harness version its kit ran on (so the arms of a case differ).
+        versions: bool,
     }
 
     impl UnitLane {
@@ -6003,6 +6198,9 @@ mod tests {
             let each = if replay["route"] == "codex-login" { 0.0 } else { 0.1 };
             for r in &mut records {
                 r["cost_usd"] = json!(each);
+                if self.versions {
+                    r["harness_version"] = json!(format!("codex {}", &replay["kit_hash"].as_str().unwrap()[..6]));
+                }
             }
             let settled_usd = Some(each * replay["replicates"].as_u64().unwrap() as f64);
             Ok(crate::kit_channel::ReplayAnswer {
@@ -6067,6 +6265,8 @@ mod tests {
             case_wall_s: 600.0,
             replicates: 2,
             max_cases: 12,
+            effort: None,
+            max_in_flight: 1,
         }
     }
 
@@ -6113,13 +6313,25 @@ mod tests {
 
     /// [`gate_world`] with the replay lane's `settings`.
     fn gate_world_with(scope: &str, now: i64, settings: ReplaySettings) -> (GateWorld, Observer) {
+        gate_world_of(scope, now, settings, |store| {
+            vec![
+                stored_candidate(store, "Check the tests twice."),
+                stored_candidate(store, "Name the failing test."),
+            ]
+        })
+    }
+
+    /// [`gate_world_with`] whose proposals are the variants `candidates` stores, oldest first.
+    fn gate_world_of(
+        scope: &str,
+        now: i64,
+        settings: ReplaySettings,
+        candidates: impl FnOnce(&EvalStore) -> Vec<String>,
+    ) -> (GateWorld, Observer) {
         let tmp = tempfile::tempdir().unwrap();
         let store = EvalStore::open(&tmp.path().join("eval"), Custody::Isolated, IsolationLevel::OsUser).unwrap();
         plant_gate_cases(&store, scope, 12);
-        let candidates = vec![
-            stored_candidate(&store, "Check the tests twice."),
-            stored_candidate(&store, "Name the failing test."),
-        ];
+        let candidates = candidates(&store);
         for (n, c) in candidates.iter().enumerate() {
             store
                 .record_proposal(&format!("p{}", n + 1), scope, c, None, n as i64 + 1)
@@ -6295,7 +6507,8 @@ mod tests {
         let mut o = o.with_metered_eval_usd(26.0);
         let mut rows = Rows(vec![mode_row(1, scope, "shadow")]);
         o.pass(&mut rows, now).unwrap();
-        assert_eq!(gate_run(&o, scope)["queued"], 24);
+        let run = gate_run(&o, scope);
+        assert_eq!(run["queued"], 24, "{run}");
         let ledger = metered(&o);
         assert_eq!(ledger.reserved.len(), 24);
         assert!((ledger.committed(now) - 24.0).abs() < 1e-9, "{ledger:?}");
@@ -6355,7 +6568,8 @@ mod tests {
         );
         assert_eq!(metered(&o).reserved.len(), 1, "its reservation is kept");
         o.pass(&mut rows, now + MINUTE).unwrap();
-        assert_eq!(gate_run(&o, scope)["queued"], 24);
+        let run = gate_run(&o, scope);
+        assert_eq!(run["queued"], 24, "{run}");
         let lane = w.lane.lock().unwrap();
         assert_eq!(lane.jobs.len(), 24, "the lost one was answered again, not queued again");
         let keys: BTreeSet<&str> = lane
@@ -6570,10 +6784,12 @@ mod tests {
     // naming a custody key there is refused, and the custody route stays the default.
     #[test]
     fn the_replay_route_is_chosen_by_configuration() {
-        let login = parse_config("eval_dir = \"/x\"\n[replay]\nroute = \"codex-login\"\nmodel = \"gpt-codex\"\n")
-            .unwrap()
-            .replay
-            .expect("the replay settings");
+        let login = parse_config(
+            "eval_dir = \"/x\"\n[replay]\nroute = \"codex-login\"\nmodel = \"gpt-codex\"\neffort = \"medium\"\n",
+        )
+        .unwrap()
+        .replay
+        .expect("the replay settings");
         assert!(login.login());
         assert_eq!(login.cost_basis(), crate::budget::ReplayCost::Subscription);
         let custody = parse_config(
@@ -6589,6 +6805,10 @@ mod tests {
             "route = \"codex-login\"\nmodel = \"m\"\nprovider = \"p\"\n",
             "route = \"codex-login\"\nmodel = \"m\"\nwire = \"openai\"\n",
             "route = \"api-key\"\nmodel = \"m\"\n",
+            // The effort is pinned on the login route, and only there.
+            "route = \"codex-login\"\nmodel = \"m\"\n",
+            "route = \"codex-login\"\nmodel = \"m\"\nmax_in_flight = 0\neffort = \"high\"\n",
+            "provider = \"p\"\nwire = \"openai\"\nmodel = \"m\"\ncase_usd = 1.0\neffort = \"high\"\n",
         ] {
             assert!(
                 parse_config(&format!("eval_dir = \"/x\"\n[replay]\n{bad}")).is_err(),
@@ -6611,6 +6831,8 @@ mod tests {
             case_wall_s: 600.0,
             replicates: 2,
             max_cases: 12,
+            effort: Some("medium".into()),
+            max_in_flight: 24,
         }
     }
 
@@ -6630,7 +6852,11 @@ mod tests {
         let jobs = w.lane.lock().unwrap().jobs.clone();
         for job in &jobs {
             assert_eq!(job["route"], "codex-login", "{job}");
-            assert_eq!(job["model"], json!({"harness": "codex", "model": "gpt-codex"}), "{job}");
+            assert_eq!(
+                job["model"],
+                json!({"harness": "codex", "model": "gpt-codex", "effort": "medium"}),
+                "{job}"
+            );
             assert_eq!(job["kit_scope"], scope);
             assert!(job.get("terms").is_none(), "no lease terms: {job}");
         }
@@ -6662,5 +6888,173 @@ mod tests {
         assert_eq!(run["verdict"], "inconclusive", "{run}");
         assert!(!crate::gate::shot_taken(o.store(), &w.candidates[0], now));
         assert!(o.store().meta(METERED_LEDGER_FACT).is_none());
+    }
+
+    /// A variant of layer L3 holding `files` over a fresh manifest, kept in the store as the improver keeps one.
+    fn stored_variant(store: &EvalStore, files: &[(&str, &str)]) -> String {
+        let mut layer: BTreeMap<String, String> = files.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect();
+        // The manifest declares the always-on text's measured cost, as the validator requires.
+        let cost: usize = files
+            .iter()
+            .filter(|(p, _)| kordlet_kit::format::ALWAYS_ON.contains(p))
+            .map(|(_, t)| t.chars().count())
+            .sum();
+        layer.insert(
+            "kit.toml".into(),
+            format!(
+                "id = \"learned\"\nlayer = \"L3\"\nparent = \"{}\"\ncontext_cost = {cost}\n",
+                "a".repeat(64)
+            ),
+        );
+        let mut tree = kordlet_kit::format::KitTree::new();
+        for (path, text) in &layer {
+            tree.insert(path.clone(), kordlet_kit::format::KitFile::text(text.clone()));
+        }
+        let hash = kordlet_kit::hash::tree_hash(&tree);
+        store
+            .record_fact(
+                &crate::improver::variant_key(&hash),
+                &json!({"layer": layer}).to_string(),
+            )
+            .unwrap();
+        hash
+    }
+
+    // A replay measures only what its session is given: the implementation prompt and the always-on text on every
+    // route, skills and subagents only on the login route's Codex surface. Another stage's prompt, the review rubric,
+    // routing, recovery, memory, retrieval and hooks are not applied; a variant that changes nothing applied is the
+    // same as its champion there.
+    #[test]
+    fn what_a_replay_can_gate_follows_what_its_route_applies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(&tmp.path().join("eval"), Custody::Isolated, IsolationLevel::OsUser).unwrap();
+        let builtin = crate::improver::builtin_root();
+        let guardrail = stored_variant(
+            &store,
+            &[("guardrails.md", "- [G-1] Run the tests before finishing.\n")],
+        );
+        let implement = stored_variant(
+            &store,
+            &[("prompts/code-change/implement.md", "{{task}}\n\nCheck it.\n")],
+        );
+        let skill = stored_variant(
+            &store,
+            &[(
+                "skills/notes/SKILL.md",
+                "---\nname: notes\ndescription: Notes\n---\nRead them.\n",
+            )],
+        );
+        let plan = stored_variant(&store, &[("prompts/code-change/plan.md", "{{idea}}\n")]);
+        let rubric = stored_variant(&store, &[("review/rubric.md", "Check the tests.\n")]);
+        let hook = stored_variant(&store, &[("hooks/hooks.toml", "[[hook]]\nevent = \"stop\"\n")]);
+        let same = stored_variant(&store, &[]);
+        let gate = |route, kit: &str| replay_gateable(&store, route, &builtin, kit);
+        for route in [ReplayRoute::Custody, ReplayRoute::CodexLogin] {
+            for kit in [&guardrail, &implement] {
+                assert!(matches!(gate(route, kit), Gateable::Differs { .. }), "{route:?}");
+            }
+            for kit in [&plan, &rubric, &hook] {
+                assert!(matches!(gate(route, kit), Gateable::NotApplied(_)), "{route:?}");
+            }
+            assert_eq!(gate(route, &same), Gateable::Same);
+            assert_eq!(gate(route, &builtin), Gateable::Same);
+        }
+        assert!(matches!(
+            gate(ReplayRoute::CodexLogin, &skill),
+            Gateable::Differs { .. }
+        ));
+        assert!(matches!(gate(ReplayRoute::Custody, &skill), Gateable::NotApplied(_)));
+        assert_eq!(gate(ReplayRoute::Custody, &"9".repeat(64)), Gateable::Unknown);
+    }
+
+    // A candidate the same as its champion in everything a replay applies ends inconclusive and one that changes only
+    // what no replay applies is rejected with its reason; neither queues a replay or spends the variant's shot or a
+    // query; the next proposal is gated as before.
+    #[test]
+    fn an_identical_candidate_is_inconclusive_and_an_ungateable_one_rejected_without_a_shot() {
+        let now = 1_800_000_000_000_000;
+        let scope = "project:demo";
+        let (w, mut o) = gate_world_of(scope, now, login_settings(), |store| {
+            vec![
+                stored_variant(store, &[]),
+                stored_variant(store, &[("review/rubric.md", "Check the tests.\n")]),
+                stored_variant(store, &[("guardrails.md", "- [G-1] Run the tests before finishing.\n")]),
+            ]
+        });
+        let queries = crate::gate::queries_left(o.store(), scope, now);
+        let mut rows = Rows(vec![mode_row(1, scope, "shadow")]);
+        o.pass(&mut rows, now).unwrap();
+        let run = gate_run(&o, scope);
+        assert_eq!(
+            (run["proposal"].clone(), run["verdict"].clone()),
+            (json!("p1"), json!("inconclusive")),
+            "{run}"
+        );
+        o.pass(&mut rows, now + MINUTE).unwrap();
+        let run = gate_run(&o, scope);
+        assert_eq!(
+            (run["proposal"].clone(), run["verdict"].clone()),
+            (json!("p2"), json!("rejected")),
+            "{run}"
+        );
+        assert!(
+            run["reasons"][0].as_str().unwrap().contains("review/rubric.md"),
+            "{run}"
+        );
+        assert_eq!(o.store().proposals(scope, "rejected").unwrap().len(), 1);
+        assert!(w.lane.lock().unwrap().jobs.is_empty(), "nothing was replayed");
+        for c in &w.candidates[..2] {
+            assert!(!crate::gate::shot_taken(o.store(), c, now));
+        }
+        assert_eq!(
+            crate::gate::queries_left(o.store(), scope, now),
+            queries,
+            "no query spent"
+        );
+        // The guardrail is what a replayed session is given: it is gated.
+        o.pass(&mut rows, now + 2 * MINUTE).unwrap();
+        let run = gate_run(&o, scope);
+        assert_eq!(run["queued"], 24, "{run}");
+    }
+
+    // On the login the run keeps at most `max_in_flight` replays queued and unfinished: the next is queued once one
+    // finishes, so none waits out its deadline behind the others.
+    #[test]
+    fn on_the_login_a_run_queues_its_next_replay_only_when_one_finishes() {
+        let now = 1_800_000_000_000_000;
+        let scope = "project:demo";
+        let settings = ReplaySettings {
+            max_in_flight: 1,
+            ..login_settings()
+        };
+        let (w, mut o) = gate_world_with(scope, now, settings);
+        let mut rows = Rows(vec![mode_row(1, scope, "shadow")]);
+        o.pass(&mut rows, now).unwrap();
+        assert_eq!(w.lane.lock().unwrap().jobs.len(), 1);
+        o.pass(&mut rows, now + MINUTE).unwrap();
+        let run = gate_run(&o, scope);
+        assert_eq!(
+            (run["queued"].clone(), run["done"].clone()),
+            (json!(2), json!(1)),
+            "{run}"
+        );
+        assert_eq!(w.lane.lock().unwrap().jobs.len(), 2);
+    }
+
+    // Both arms of a case must have run under one setting: a run whose arms recorded different harness versions is
+    // inconclusive, and the variant's shot is not spent on it.
+    #[test]
+    fn arms_that_ran_under_different_settings_make_the_run_inconclusive() {
+        let now = 1_800_000_000_000_000;
+        let scope = "project:demo";
+        let (w, mut o) = gate_world_with(scope, now, login_settings());
+        w.lane.lock().unwrap().versions = true;
+        let mut rows = Rows(vec![mode_row(1, scope, "shadow")]);
+        o.pass(&mut rows, now).unwrap();
+        o.pass(&mut rows, now + MINUTE).unwrap();
+        let run = gate_run(&o, scope);
+        assert_eq!(run["verdict"], "inconclusive", "{run}");
+        assert!(run["reasons"].to_string().contains("different settings"), "{run}");
+        assert!(!crate::gate::shot_taken(o.store(), &w.candidates[0], now));
     }
 }

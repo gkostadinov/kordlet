@@ -119,8 +119,11 @@ impl TurnRelay for HttpRelay {
 pub struct ReplaySpec {
     /// The fresh repository at the base commit: the only place the session writes.
     pub workspace: PathBuf,
-    /// The case's handoff brief.
+    /// What the session is asked to do: the case's handoff brief rendered on the arm's kit as a card's implementation
+    /// step is (`crate::kit_surface::replay_brief`).
     pub brief: String,
+    /// The commit the workspace was built at: the patch is taken against it, whatever the session did to its refs.
+    pub base_commit: String,
     pub wire: Wire,
     pub model: String,
     pub max_tokens: u32,
@@ -324,7 +327,7 @@ pub fn run_with(
             }
         };
     };
-    match ended.and_then(|()| patch(&spec.workspace, &path, &git, &runner, cancel)) {
+    match ended.and_then(|()| patch(spec, &path, &git, &runner, cancel)) {
         Ok(patch) => out.patch = patch,
         Err(why) => out.failed = Some(why),
     }
@@ -339,10 +342,12 @@ pub fn run_with(
 pub struct GitState {
     config: Vec<u8>,
     attributes: Option<Vec<u8>>,
+    exclude: Option<Vec<u8>>,
 }
 
 const GIT_CONFIG: &str = ".git/config";
 const GIT_ATTRIBUTES: &str = ".git/info/attributes";
+const GIT_EXCLUDE: &str = ".git/info/exclude";
 
 impl GitState {
     /// The state of `workspace`'s repository now, read beneath the workspace without following a link (so `.git` and
@@ -355,12 +360,19 @@ impl GitState {
         if text.contains("worktree") || text.contains("include") {
             return Err("the repository's configuration names a work tree or includes another file".into());
         }
-        let attributes = match kordlet_proc::fs::read_beneath(workspace, Path::new(GIT_ATTRIBUTES), MAX_GIT_CONFIG) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return Err("the repository's attributes cannot be read".into()),
-        };
-        Ok(GitState { config, attributes })
+        let optional =
+            |path: &str, what: &str| match kordlet_proc::fs::read_beneath(workspace, Path::new(path), MAX_GIT_CONFIG) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(format!("the repository's {what} cannot be read")),
+            };
+        let attributes = optional(GIT_ATTRIBUTES, "attributes")?;
+        let exclude = optional(GIT_EXCLUDE, "excludes")?;
+        Ok(GitState {
+            config,
+            attributes,
+            exclude,
+        })
     }
 
     /// Puts the configuration back as it was taken, beneath the workspace without following a link: a `.git` or
@@ -369,12 +381,14 @@ impl GitState {
         let failed = |_| "the repository's configuration cannot be put back".to_string();
         kordlet_proc::fs::write_beneath(workspace, Path::new(GIT_CONFIG), &self.config, MAX_GIT_CONFIG, false)
             .map_err(failed)?;
-        match &self.attributes {
-            Some(bytes) => {
-                kordlet_proc::fs::write_beneath(workspace, Path::new(GIT_ATTRIBUTES), bytes, MAX_GIT_CONFIG, false)
-                    .map_err(failed)?
+        for (path, kept) in [(GIT_ATTRIBUTES, &self.attributes), (GIT_EXCLUDE, &self.exclude)] {
+            match kept {
+                Some(bytes) => {
+                    kordlet_proc::fs::write_beneath(workspace, Path::new(path), bytes, MAX_GIT_CONFIG, false)
+                        .map_err(failed)?
+                }
+                None => kordlet_proc::fs::remove_beneath(workspace, Path::new(path)).map_err(failed)?,
             }
-            None => kordlet_proc::fs::remove_beneath(workspace, Path::new(GIT_ATTRIBUTES)).map_err(failed)?,
         }
         Ok(())
     }
@@ -405,6 +419,31 @@ pub fn git_argv<'a>(workspace: &'a Path, path: &str, args: &[&'a str]) -> Vec<St
     argv
 }
 
+/// [`git_argv`] of one of the patch's commands on the temporary index `index` (`GIT_INDEX_FILE`), with replace refs
+/// off (`GIT_NO_REPLACE_OBJECTS`, `--no-replace-objects`) and no excludes file: what the session left in the
+/// repository's own index, its replace refs or its excludes hides nothing from the patch.
+pub fn patch_git_argv<'a>(workspace: &'a Path, path: &str, index: &Path, args: &[&'a str]) -> Vec<String> {
+    let mut argv = git_argv(workspace, path, args);
+    let git = argv.iter().position(|a| a == "git").unwrap_or(argv.len());
+    argv.splice(
+        git..git,
+        [
+            format!("GIT_INDEX_FILE={}", index.display()),
+            "GIT_NO_REPLACE_OBJECTS=1".to_string(),
+        ],
+    );
+    let after_git = argv.iter().position(|a| a == "git").map_or(argv.len(), |g| g + 1);
+    argv.splice(
+        after_git..after_git,
+        [
+            "--no-replace-objects".to_string(),
+            "-c".to_string(),
+            "core.excludesFile=/dev/null".to_string(),
+        ],
+    );
+    argv
+}
+
 /// The patch of a session that ran outside this module (a replay on the worker's own harness login): taken exactly as
 /// [`run`] takes it, through `runner` (the sandboxed runner under the replay profile in production, refused before
 /// anything runs when that profile is not [`confined`]) wrapped in [`ReplayRunner`], once `git`'s configuration is put
@@ -422,29 +461,47 @@ pub fn take_patch(
         workspace: spec.workspace.clone(),
         env,
     });
-    patch(&spec.workspace, &path, git, &runner, cancel)
+    patch(spec, &path, git, &runner, cancel)
 }
 
 /// The session's change as a binary patch against the base commit, taken inside the sandbox once the repository's
-/// configuration is put back.
+/// configuration is put back: a fresh temporary index (`GIT_INDEX_FILE`, in the profile's temporary directory) is
+/// filled from the base commit's tree, every file of the working tree is added to it, and it is compared with the
+/// base commit named by its hash, with replace refs off. So a session that committed, amended, moved a branch or
+/// `HEAD`, reset, set skip-worktree or assume-unchanged bits, excluded files or planted replace refs still hands back
+/// exactly what its working tree holds against the base.
 fn patch(
-    workspace: &Path,
+    spec: &ReplaySpec,
     path: &str,
     git: &GitState,
     runner: &Arc<dyn Runner>,
     cancel: &CancelToken,
 ) -> Result<String, String> {
+    let workspace = spec.workspace.as_path();
+    let base = spec.base_commit.as_str();
+    if !(base.len() == 40 || base.len() == 64) || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("the replay names no base commit to take its patch against".into());
+    }
     git.restore(workspace)?;
+    let index = match &spec.profile.temp {
+        Some(temp) => temp.join("kordlet-patch.index"),
+        None => workspace.join(".git").join("kordlet-patch.index"),
+    };
+    let _ = std::fs::remove_file(&index);
     let run = |args: &[&str]| -> Result<Vec<u8>, String> {
-        let command = BoundedCommand::new(git_argv(workspace, path, args), workspace, PATCH_DEADLINE);
+        let argv = patch_git_argv(workspace, path, &index, args);
+        let command = BoundedCommand::new(argv, workspace, PATCH_DEADLINE);
         let mut sink = CollectSink::default();
         match runner.run(&command, &mut sink, cancel) {
             Ok(result) if result.exit_code == Some(0) && !result.timed_out => Ok(sink.stdout),
             _ => Err("the session's patch could not be taken".into()),
         }
     };
-    run(&["add", "-A"])?;
-    let diff = run(&["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "HEAD"])?;
+    let diff = run(&["read-tree", base])
+        .and_then(|_| run(&["add", "-A", "--", "."]))
+        .and_then(|_| run(&["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", base]));
+    let _ = std::fs::remove_file(&index);
+    let diff = diff?;
     if diff.len() > MAX_PATCH_BYTES {
         return Err(format!("the session's patch is larger than {MAX_PATCH_BYTES} bytes"));
     }
@@ -469,6 +526,9 @@ pub struct ReplayJob {
     pub model: String,
     pub max_tokens: u32,
     pub turn_timeout: Duration,
+    /// The merged hash of the kit the arm's sessions run on (the layers a card of the project runs on, with the arm
+    /// in its scope's place), fetched for the lease ([`AttemptLink::kit`]); `None` for the builtin kit alone.
+    pub session_kit: Option<String>,
     /// Set when the replay runs on this worker's own harness login (`replay_job.route = "codex-login"`): no turn is
     /// relayed and no custody session pays; `wire`, `max_tokens` and `turn_timeout` are then unused.
     pub login: Option<LoginJob>,
@@ -479,9 +539,8 @@ pub struct ReplayJob {
 pub struct LoginJob {
     /// The harness whose login runs the sessions (`codex`).
     pub harness: String,
-    /// The merged hash of the kit the sessions run on (the replay's variant over the builtin), fetched for the lease
-    /// (`GET /api/v2/workers/<id>/kits/<hash>`); `None` for the builtin kit alone, which installs nothing.
-    pub session_kit: Option<String>,
+    /// The reasoning effort every arm's sessions are pinned to.
+    pub effort: String,
 }
 
 impl ReplayJob {
@@ -499,46 +558,17 @@ impl ReplayJob {
             v.and_then(Value::as_u64)
                 .ok_or_else(|| format!("the replay job has no {what}"))
         };
-        if kordlet_types::model_call::login_replay(spec) {
-            let harness = text(model.get("harness"), "harness")?;
-            if !kordlet_types::model_call::HARNESSES.contains(&harness.as_str()) {
-                return Err("the replay job's harness is not one a login replay runs on".into());
-            }
-            let session_kit = match job.get("session_kit") {
-                None | Some(Value::Null) => None,
-                Some(k) => Some(
-                    k.get("hash")
-                        .and_then(Value::as_str)
-                        .filter(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-                        .ok_or("the replay job's session kit is not a kit hash")?
-                        .to_string(),
-                ),
-            };
-            return Ok(ReplayJob {
-                step_id: text(spec.get("id"), "step id")?,
-                attempt: spec
-                    .get("attempt")
-                    .and_then(Value::as_i64)
-                    .ok_or("the step has no attempt")?,
-                project: text(spec.get("project"), "project")?,
-                kit_hash: text(job.get("kit_hash"), "kit")?,
-                replicates: u32::try_from(number(job.get("replicates"), "replicates")?)
-                    .ok()
-                    .filter(|r| (1..=5).contains(r))
-                    .ok_or("the replay job's replicates are 1 to 5")?,
-                wire: Wire::OpenAi,
-                model: text(model.get("model"), "model")?,
-                max_tokens: 0,
-                turn_timeout: Duration::ZERO,
-                login: Some(LoginJob { harness, session_kit }),
-            });
-        }
-        let wire = match model.get("wire").and_then(Value::as_str) {
-            Some("anthropic") => Wire::Anthropic,
-            Some("openai") => Wire::OpenAi,
-            _ => return Err("the replay job's wire is not anthropic or openai".into()),
+        let session_kit = match job.get("session_kit") {
+            None | Some(Value::Null) => None,
+            Some(k) => Some(
+                k.get("hash")
+                    .and_then(Value::as_str)
+                    .filter(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+                    .ok_or("the replay job's session kit is not a kit hash")?
+                    .to_string(),
+            ),
         };
-        Ok(ReplayJob {
+        let mut out = ReplayJob {
             step_id: text(spec.get("id"), "step id")?,
             attempt: spec
                 .get("attempt")
@@ -550,13 +580,33 @@ impl ReplayJob {
                 .ok()
                 .filter(|r| (1..=5).contains(r))
                 .ok_or("the replay job's replicates are 1 to 5")?,
-            wire,
+            wire: Wire::OpenAi,
             model: text(model.get("model"), "model")?,
-            max_tokens: u32::try_from(number(model.get("max_tokens"), "max_tokens")?)
-                .map_err(|_| "the replay job's max_tokens is too large".to_string())?,
-            turn_timeout: Duration::from_secs(number(model.get("turn_timeout_s"), "turn timeout")?),
+            max_tokens: 0,
+            turn_timeout: Duration::ZERO,
+            session_kit,
             login: None,
-        })
+        };
+        if kordlet_types::model_call::login_replay(spec) {
+            let harness = text(model.get("harness"), "harness")?;
+            if !kordlet_types::model_call::HARNESSES.contains(&harness.as_str()) {
+                return Err("the replay job's harness is not one a login replay runs on".into());
+            }
+            out.login = Some(LoginJob {
+                harness,
+                effort: text(model.get("effort"), "effort")?,
+            });
+            return Ok(out);
+        }
+        out.wire = match model.get("wire").and_then(Value::as_str) {
+            Some("anthropic") => Wire::Anthropic,
+            Some("openai") => Wire::OpenAi,
+            _ => return Err("the replay job's wire is not anthropic or openai".into()),
+        };
+        out.max_tokens = u32::try_from(number(model.get("max_tokens"), "max_tokens")?)
+            .map_err(|_| "the replay job's max_tokens is too large".to_string())?;
+        out.turn_timeout = Duration::from_secs(number(model.get("turn_timeout_s"), "turn timeout")?);
+        Ok(out)
     }
 }
 
@@ -655,6 +705,21 @@ impl AttemptLink {
                 .and_then(Value::as_i64)
                 .ok_or("the case has no base time")?,
         })
+    }
+
+    /// The kit the arm's sessions run on: the replay's session kit as the controller serves it to this attempt's lease
+    /// holder (`GET .../kits/<hash>`), checked layer by layer and as a whole (`crate::kit_surface::from_answer`); the
+    /// builtin kit alone when the replay names none.
+    pub fn kit(&self, session_kit: Option<&str>) -> Result<kordlet_kit::ResolvedKit, String> {
+        let Some(hash) = session_kit else {
+            return Ok(crate::kit_surface::builtin());
+        };
+        let path = format!("/api/v2/workers/{}/kits/{hash}", self.worker_id);
+        let answer = self
+            .transport
+            .get(&path, ROUTE_TIMEOUT)
+            .map_err(|_| "the controller does not serve the replay's kit".to_string())?;
+        crate::kit_surface::from_answer(hash, &answer)
     }
 
     /// Reports, on a replay on this worker's own login, that `replicate`'s session starts now: the controller journals
@@ -886,10 +951,23 @@ mod tests {
         dir
     }
 
+    /// The commit `dir`'s `HEAD` names, or a placeholder for a directory that is no repository.
+    fn head(dir: &Path) -> String {
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_else(|| "0".repeat(40))
+    }
+
     fn spec(workspace: &Path) -> ReplaySpec {
         ReplaySpec {
             workspace: workspace.to_path_buf(),
             brief: "Change one to two in lib.txt.".into(),
+            base_commit: head(workspace),
             wire: Wire::OpenAi,
             model: "small".into(),
             max_tokens: 100,
@@ -1056,25 +1134,94 @@ mod tests {
                 argv[inner..].to_vec()
             })
             .collect();
-        assert_eq!(argvs.len(), 2);
+        // A fresh index filled from the base, every working-tree file added, compared with the base by its hash.
+        assert_eq!(argvs.len(), 3);
+        let base = head(ws.path());
         for argv in &argvs {
             assert_eq!(&argv[..2], ["/usr/bin/env", "-i"]);
             let env: Vec<&String> = argv[2..].iter().take_while(|a| a.contains('=')).collect();
-            assert_eq!(env.len(), 4, "{argv:?}");
+            assert_eq!(env.len(), 6, "{argv:?}");
             assert!(env.iter().all(|e| {
-                ["PATH=", "HOME=", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
-                    .iter()
-                    .any(|p| e.starts_with(p))
+                [
+                    "PATH=",
+                    "HOME=",
+                    "GIT_CONFIG_NOSYSTEM=1",
+                    "GIT_CONFIG_GLOBAL=/dev/null",
+                    "GIT_INDEX_FILE=",
+                    "GIT_NO_REPLACE_OBJECTS=1",
+                ]
+                .iter()
+                .any(|p| e.starts_with(p))
             }));
+            assert!(
+                !env.iter()
+                    .any(|e| e.starts_with("GIT_INDEX_FILE=") && e.ends_with(".git/index"))
+            );
             for c in [
+                "--no-replace-objects",
                 "core.hooksPath=/dev/null",
                 "core.fsmonitor=false",
                 "core.attributesFile=/dev/null",
+                "core.excludesFile=/dev/null",
             ] {
                 assert!(argv.iter().any(|a| a == c), "{argv:?}");
             }
         }
-        assert!(argvs[1].iter().any(|a| a == "--no-ext-diff") && argvs[1].iter().any(|a| a == "--no-textconv"));
+        assert!(argvs[0].iter().any(|a| a == "read-tree") && argvs[0].last() == Some(&base));
+        assert!(argvs[2].iter().any(|a| a == "--no-ext-diff") && argvs[2].iter().any(|a| a == "--no-textconv"));
+        assert_eq!(argvs[2].last(), Some(&base), "against the base by its hash, never HEAD");
+    }
+
+    // MC-02: the patch is what the working tree holds against the base, whatever the session did to its repository:
+    // it committed, amended, moved HEAD back with a soft reset, marked a file skip-worktree, excluded its new file and
+    // planted a replace ref for the base. A session that reset its tree to the base hands back nothing.
+    #[test]
+    fn a_session_that_commits_amends_and_resets_still_hands_back_its_whole_patch() {
+        let ws = workspace();
+        let base = head(ws.path());
+        let git_state = GitState::take(ws.path()).unwrap();
+        // The session.
+        std::fs::write(ws.path().join("lib.txt"), "two\n").unwrap();
+        std::fs::write(ws.path().join("new.txt"), "added\n").unwrap();
+        git(ws.path(), &["add", "-A"]);
+        git(ws.path(), &["commit", "-q", "-m", "first"]);
+        std::fs::write(ws.path().join("lib.txt"), "three\n").unwrap();
+        git(ws.path(), &["commit", "-q", "-a", "--amend", "-m", "amended"]);
+        let amended = head(ws.path());
+        git(ws.path(), &["replace", &base, &amended]);
+        git(ws.path(), &["reset", "-q", "--soft", &base]);
+        git(ws.path(), &["update-index", "--skip-worktree", "lib.txt"]);
+        std::fs::write(ws.path().join(".git/info/exclude"), "new.txt\n").unwrap();
+        let mut committed = spec(ws.path());
+        committed.base_commit = base.clone();
+        let patch = take_patch(
+            &committed,
+            &git_state,
+            Arc::new(kordlet_proc::run::SystemRunner),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert!(patch.contains("-one") && patch.contains("+three"), "{patch}");
+        assert!(patch.contains("new.txt") && patch.contains("+added"), "{patch}");
+        let exclude = std::fs::read_to_string(ws.path().join(".git/info/exclude")).unwrap_or_default();
+        assert!(
+            !exclude.contains("new.txt"),
+            "the excludes the session wrote are put back as they were"
+        );
+        // A session that put its tree back to the base hands back an empty patch.
+        let clean = workspace();
+        let state = GitState::take(clean.path()).unwrap();
+        std::fs::write(clean.path().join("lib.txt"), "two\n").unwrap();
+        git(clean.path(), &["commit", "-q", "-a", "-m", "x"]);
+        git(clean.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+        let patch = take_patch(
+            &spec(clean.path()),
+            &state,
+            Arc::new(kordlet_proc::run::SystemRunner),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert!(patch.is_empty(), "{patch}");
     }
 
     // A session that writes its repository's configuration (a filter driver for every file, an external diff) and an
@@ -1352,20 +1499,22 @@ mod tests {
         let spec = json!({"id": "job-1", "stage": "replay", "attempt": 1, "project": "demo",
             "replay_job": {"hidden_sha256": "c".repeat(64), "kit_hash": "kit-1", "replicates": 2,
                 "route": "codex-login", "session_kit": {"hash": "d".repeat(64), "layer": 3},
-                "model": {"harness": "codex", "model": "gpt-codex"}}});
+                "model": {"harness": "codex", "model": "gpt-codex", "effort": "medium"}}});
         let job = ReplayJob::from_spec(&spec).unwrap();
         assert_eq!(
             job.login,
             Some(LoginJob {
                 harness: "codex".into(),
-                session_kit: Some("d".repeat(64)),
+                effort: "medium".into(),
             })
         );
+        assert_eq!(job.session_kit, Some("d".repeat(64)));
         assert_eq!((job.model.as_str(), job.replicates), ("gpt-codex", 2));
         for (pointer, bad) in [
             ("/replay_job/model/harness", json!("claude")),
             ("/replay_job/session_kit/hash", json!("not-a-hash")),
             ("/replay_job/model/model", json!("")),
+            ("/replay_job/model/effort", json!("")),
         ] {
             let mut b = spec.clone();
             *b.pointer_mut(pointer).unwrap() = bad;

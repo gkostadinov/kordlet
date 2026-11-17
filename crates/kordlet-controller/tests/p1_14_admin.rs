@@ -530,7 +530,7 @@ async fn the_eval_channel_queues_a_replay_and_reads_it_back() {
     journal.writer().submit(move |tx| tx.put_entity(&owners)).await.unwrap();
     let h = start(journal.clone(), clock, cfg, Extensions::default());
     let dir = run.path().to_path_buf();
-    let replay = json!({"project": "demo", "kit_hash": "k1", "replicates": 1,
+    let replay = json!({"project": "demo", "kit_hash": kordlet_kit::Kit::load_embedded().hash(), "replicates": 1,
         "case": {"case_id": "case-secret-1", "card_id": "card-1", "base_commit": "a".repeat(40),
             "accepted_commit": "b".repeat(40), "brief": "Fix the parser quietly", "base_time_us": 5},
         "oracle": {"files": [{"path": "tests/p_test.rs", "hex": hex::encode("hidden test")}],

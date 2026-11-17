@@ -239,6 +239,26 @@ pub fn remove(root: &Path, written: &[PathBuf]) {
     }
 }
 
+/// The always-on text of a resolved kit (`crate::format::ALWAYS_ON`: its guardrails, playbook and tool notes), as
+/// the composed stage prompt of every session on the kit carries it: each file that has text, in that order, under
+/// its name, as data. Empty for a kit without any (the builtin kit), so such a session's prompt is unchanged.
+pub fn always_on_addendum(kit: &ResolvedKit) -> String {
+    let mut out = String::new();
+    for path in crate::format::ALWAYS_ON {
+        let Some(text) = kit.tree.get(path).and_then(crate::format::KitFile::as_str) else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        if out.is_empty() {
+            out.push_str("\nKit guidance for this session (the kit's own text; follow it where it applies):\n");
+        }
+        out.push_str(&format!("{path}:\n{}\n", text.trim_end()));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
