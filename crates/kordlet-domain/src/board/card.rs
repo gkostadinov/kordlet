@@ -1207,6 +1207,29 @@ fn public_external(view: &dyn View, mut card: Doc) -> Doc {
     card
 }
 
+/// The `status` that [`public`] gives a card whose Trash state is applied, when it is simply its run's status and can
+/// be told without building the card: the card is not in Trash, not restored paused, not managed externally, has a
+/// run, and has no dependency check (`public_working` checks dependencies only for a card without a run, or one that
+/// depends on cards and is not Done). The text is `""` for a status that is not a string, as `text` reads it. `None`
+/// when only the built card tells. The project policy is not read: where it refuses, `public` refuses whatever the
+/// status.
+pub(crate) fn plain_status(view: &dyn View, card: &Doc) -> Option<String> {
+    if truthy_at(card, "deleted_at") || truthy_at(card, "restore_paused") || truthy_at(card, "managed_externally") {
+        return None;
+    }
+    if truthy_at(card, "depends_on_cards") && text(card, "lane").unwrap_or_default() != "done" {
+        return None;
+    }
+    let run = text(card, "run_id")
+        .filter(|id| !id.is_empty())
+        .and_then(|id| view.run(id))?;
+    let run = doc_of(run.to_v1());
+    Some(match run.get("status") {
+        None => "idle".to_string(),
+        Some(status) => status.as_str().unwrap_or_default().to_string(),
+    })
+}
+
 fn public_working(view: &dyn View, config: &Config, mut card: Doc, project: &Doc, inputs: &PublicInputs) -> Doc {
     card.entry("completion_action".to_string())
         .or_insert_with(|| json!("merge"));
@@ -1488,9 +1511,21 @@ fn all_digits(text: &str, max_len: usize) -> bool {
 
 /// The cards of every enrolled project, newest first (v1's `ORDER BY rowid DESC`), with their Trash state applied.
 pub(crate) fn all_cards(view: &dyn View, config: &Config) -> Vec<Doc> {
+    cards_by(view, config, "card_project")
+}
+
+/// The members of [`all_cards`] whose stored document is on autopilot and not managed externally
+/// (`card_entity::AUTOPILOT_INDEX`), in the same order. Their Trash state may still turn autopilot off; it never turns
+/// it on, so every card of `all_cards` that is on autopilot is here.
+pub(crate) fn autopilot_cards(view: &dyn View, config: &Config) -> Vec<Doc> {
+    cards_by(view, config, card_entity::AUTOPILOT_INDEX)
+}
+
+/// The cards an index keyed by project lists for every enrolled project, ordered as [`all_cards`].
+fn cards_by(view: &dyn View, config: &Config, index: &str) -> Vec<Doc> {
     let mut found: Vec<(u64, usize, Doc)> = Vec::new();
     for (i, project) in effective_projects(view, config).keys().enumerate() {
-        for doc in view.query("card_project", &[kordlet_types::IndexArg::from(project.as_str())]) {
+        for doc in view.query(index, &[kordlet_types::IndexArg::from(project.as_str())]) {
             let at = view.ordinal(&card_entity::KIND, &doc.id).unwrap_or(0);
             found.push((at, i, doc_of(doc.doc)));
         }

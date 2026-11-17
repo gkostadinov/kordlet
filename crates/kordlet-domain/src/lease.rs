@@ -21,7 +21,7 @@
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 
-use kordlet_types::{Entropy, LeaseState, NewEvent, TsUs};
+use kordlet_types::{EntityDoc, Entropy, LeaseState, NewEvent, TsUs};
 use serde_json::{Map, Number, Value};
 
 use crate::config::Config;
@@ -871,6 +871,114 @@ pub fn all_runs(view: &dyn View) -> Vec<Run> {
     }
     docs.sort_by_key(|(at, n, _)| (*at, *n));
     docs.into_iter().map(|(_, _, r)| r).collect()
+}
+
+/// The step statuses [`all_steps`] lists.
+fn listed_step_status(status: &str) -> bool {
+    status == "lost" || step::StepStatus::ALL.iter().any(|s| s.as_str() == status)
+}
+
+/// The members of [`all_steps`] among `picked` (step documents this view answered), in `all_steps`' order, without
+/// reading any other step. `None` when that order cannot be told from the picked documents alone: one of them has no
+/// table position in this view (a step created by the decision being built), where `all_steps` orders by the rest of
+/// the list. A picked document counts once.
+pub fn steps_among(view: &dyn View, picked: impl IntoIterator<Item = EntityDoc>) -> Option<Vec<Step>> {
+    let mut out: Vec<(u64, Step)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for doc in picked {
+        if !seen.insert(doc.id.clone()) {
+            continue;
+        }
+        let listed = doc
+            .doc
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(listed_step_status);
+        if !listed {
+            continue;
+        }
+        let Some(step) = Step::from_doc(&doc) else {
+            continue;
+        };
+        out.push((view.ordinal(&step::KIND, &doc.id)?, step));
+    }
+    out.sort_by_key(|(at, _)| *at);
+    Some(out.into_iter().map(|(_, s)| s).collect())
+}
+
+/// The members of [`all_steps`] with one status, in `all_steps`' order: one index read instead of every step.
+pub fn steps_with_status(view: &dyn View, status: &str) -> Vec<Step> {
+    if !listed_step_status(status) {
+        return Vec::new();
+    }
+    let mut docs: Vec<(u64, usize, Step)> = Vec::new();
+    for doc in view.query("step_status", &[kordlet_types::IndexArg::from(status)]) {
+        if let Some(step) = Step::from_doc(&doc) {
+            let at = view.ordinal(&step::KIND, &doc.id).unwrap_or(u64::MAX);
+            let n = docs.len();
+            docs.push((at, n, step));
+        }
+    }
+    docs.sort_by_key(|(at, n, _)| (*at, *n));
+    docs.into_iter().map(|(_, _, s)| s).collect()
+}
+
+/// The members of [`all_runs`] among the runs `ids` names, in `all_runs`' order, without reading any other run. `None`
+/// when that order cannot be told from these runs alone (one of them has no table position in this view). An id
+/// that names no run, or a run `all_runs` does not list, is left out.
+pub fn runs_among(view: &dyn View, ids: &[String]) -> Option<Vec<Run>> {
+    let mut out: Vec<(u64, Run)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut nonterminal: Option<std::collections::BTreeSet<String>> = None;
+    for id in ids {
+        if !seen.insert(id.as_str()) {
+            continue;
+        }
+        let Some(doc) = view.entity(crate::entities::run::KIND, id) else {
+            continue;
+        };
+        let indexed = doc
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| RunStatus::ALL.iter().any(|r| r.as_str() == s));
+        // `all_runs` lists a run from the status index when its status is one this binary knows, and otherwise only
+        // when `nonterminal_runs` answers it.
+        let listed = indexed
+            || nonterminal
+                .get_or_insert_with(|| view.nonterminal_runs().iter().map(|r| r.id().to_string()).collect())
+                .contains(id);
+        if !listed {
+            continue;
+        }
+        let Ok(run) = Run::from_v1(&doc) else {
+            continue;
+        };
+        out.push((view.ordinal(&crate::entities::run::KIND, id)?, run));
+    }
+    out.sort_by_key(|(at, _)| *at);
+    Some(out.into_iter().map(|(_, r)| r).collect())
+}
+
+/// Where a pass that read only some documents goes on once it must walk the whole table: the members of `all` after
+/// `current`, or, should `current` not be among them, every member not yet `done`.
+pub fn rest_after<T>(
+    all: Vec<T>,
+    id: impl Fn(&T) -> &str,
+    current: &str,
+    done: &std::collections::BTreeSet<String>,
+) -> Vec<T> {
+    match all.iter().position(|item| id(item) == current) {
+        Some(at) => all.into_iter().skip(at + 1).collect(),
+        None => all.into_iter().filter(|item| !done.contains(id(item))).collect(),
+    }
+}
+
+/// Whether `events` change a document of `kind` that `known` does not name: a pass that looks only at some
+/// documents must then look at every one, as v1's loop over the whole table would.
+pub fn touches_other(events: &[NewEvent], kind: &kordlet_types::EntityKind, known: &dyn Fn(&str) -> bool) -> bool {
+    events
+        .iter()
+        .any(|e| crate::engine::subject(&e.stream, &e.event).is_some_and(|(k, id)| k == *kind && !known(&id)))
 }
 
 /// A decision being built the way v1 runs one transaction: every later read sees the earlier writes.
@@ -2416,6 +2524,8 @@ pub(crate) mod testing {
         pub ci_refuses: bool,
         /// `publication_authority` refuses.
         pub authority_refuses: bool,
+        /// More events a handled `recover_failure` writes, each time.
+        pub recover_writes: Vec<NewEvent>,
     }
 
     impl Fake {
@@ -2564,7 +2674,11 @@ pub(crate) mod testing {
         }
         fn recover_failure(&self, _: &mut Ctx<'_>, _: &Run, step: &Step) -> Option<Vec<NewEvent>> {
             self.log(&format!("recover_failure:{}", step.id()));
-            self.recovers.then(|| mark("recovered"))
+            self.recovers.then(|| {
+                let mut events = mark("recovered");
+                events.extend(self.recover_writes.iter().cloned());
+                events
+            })
         }
         fn refresh_recovery_queue(&self, _: &mut Ctx<'_>) -> Vec<NewEvent> {
             self.log("refresh_queue");

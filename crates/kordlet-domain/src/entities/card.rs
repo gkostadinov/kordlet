@@ -59,7 +59,21 @@ fn by_run(doc: &Value) -> Vec<IndexArg> {
     text_of(doc, "run_id")
 }
 
-/// Registration point: the indexes this entity declares. `card_project` is v1's `board_cards.project` column.
+/// The index of the cards on autopilot, by project: a card whose `autopilot` is set and that is not managed
+/// externally. The board tick looks at these cards only.
+pub const AUTOPILOT_INDEX: &str = "card_autopilot";
+
+fn by_autopilot(doc: &Value) -> Vec<IndexArg> {
+    let on = |key: &str| doc.get(key).is_some_and(crate::entities::run::truthy);
+    if on("autopilot") && !on("managed_externally") {
+        text_of(doc, "project")
+    } else {
+        Vec::new()
+    }
+}
+
+/// Registration point: the indexes this entity declares. `card_project` is v1's `board_cards.project` column;
+/// [`AUTOPILOT_INDEX`] serves the board tick.
 pub fn indexes() -> Vec<IndexSpec> {
     vec![
         IndexSpec {
@@ -74,6 +88,12 @@ pub fn indexes() -> Vec<IndexSpec> {
             columns: &["run_id"],
             extract: by_run,
         },
+        IndexSpec {
+            name: AUTOPILOT_INDEX,
+            kind: KIND,
+            columns: &["project"],
+            extract: by_autopilot,
+        },
     ]
 }
 
@@ -85,6 +105,23 @@ mod tests {
     use super::*;
     use crate::entities::run::V1Entity;
     use crate::entities::run::testing::{assert_round_trip, v1_row};
+
+    #[test]
+    fn the_autopilot_index_holds_the_cards_on_autopilot_that_are_not_managed_elsewhere() {
+        let key = |doc: serde_json::Value| by_autopilot(&doc);
+        assert_eq!(
+            key(json!({"project": "demo", "autopilot": true})),
+            [IndexArg::from("demo")]
+        );
+        assert_eq!(
+            key(json!({"project": "demo", "autopilot": 1})),
+            [IndexArg::from("demo")]
+        );
+        assert!(key(json!({"project": "demo", "autopilot": false})).is_empty());
+        assert!(key(json!({"project": "demo"})).is_empty());
+        assert!(key(json!({"project": "demo", "autopilot": true, "managed_externally": true})).is_empty());
+        assert!(key(json!({"autopilot": true})).is_empty(), "no project, no key");
+    }
 
     #[test]
     fn a_new_card_round_trips() {

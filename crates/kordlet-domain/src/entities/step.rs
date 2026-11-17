@@ -306,6 +306,28 @@ fn by_worker(doc: &Value) -> Vec<IndexArg> {
     text_of(doc, "worker_id")
 }
 
+/// The index of the steps that `expiry`'s recovery pass, which runs on every claim and tick, may still have work for
+/// apart from the running ones, by reason: `brainstorm` for a brainstorm step that has no wait deadline yet or is
+/// queued, and `answer` for a failed answer step (failed, blocked or lost) whose answer message was never written.
+pub const RECOVER_INDEX: &str = "step_recover";
+
+fn by_recover(doc: &Value) -> Vec<IndexArg> {
+    let text = |key: &str| doc.get(key).and_then(Value::as_str);
+    let reason = match text("stage") {
+        Some("brainstorm") if doc.get("brainstorm_wait_deadline").is_none() || text("status") == Some("queued") => {
+            "brainstorm"
+        }
+        Some("answer")
+            if matches!(text("status"), Some("failed" | "blocked" | "lost"))
+                && !doc.get("answer_message_id").is_some_and(crate::entities::run::truthy) =>
+        {
+            "answer"
+        }
+        _ => return Vec::new(),
+    };
+    vec![IndexArg::from(reason)]
+}
+
 /// Registration point: the indexes this entity declares. `step_run` is v1's `jobs_run`.
 pub fn indexes() -> Vec<IndexSpec> {
     vec![
@@ -326,6 +348,12 @@ pub fn indexes() -> Vec<IndexSpec> {
             kind: KIND,
             columns: &["worker_id"],
             extract: by_worker,
+        },
+        IndexSpec {
+            name: RECOVER_INDEX,
+            kind: KIND,
+            columns: &["reason"],
+            extract: by_recover,
         },
     ]
 }

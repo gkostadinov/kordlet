@@ -7,7 +7,9 @@
 use kordlet_types::TsUs;
 use serde_json::{Value, json};
 
-use crate::board::card::{AUTO_CHECKED, Doc, Work, all_cards, doc_of, public_pure_on, text, truthy_at};
+use crate::board::card::{
+    AUTO_CHECKED, Doc, Work, autopilot_cards, doc_of, plain_status, public_pure_on, text, truthy_at,
+};
 use crate::board::completion::{Live, Seams};
 use crate::board::{card as board_card, lanes};
 use crate::config::{Config, effective_projects};
@@ -97,7 +99,8 @@ pub fn branches_wanted(view: &dyn View, config: &Config, now: TsUs) -> Vec<Strin
     };
     let enrolled = effective_projects(view, config);
     let mut projects: Vec<String> = Vec::new();
-    for card in all_cards(view, config) {
+    // Only a card on autopilot can count, so only those are read (in `all_cards`' order).
+    for card in autopilot_cards(view, config) {
         let project = text(&card, "project").unwrap_or_default().to_string();
         if truthy_at(&card, "deleted_at")
             || archived.contains_key(&project)
@@ -106,6 +109,10 @@ pub fn branches_wanted(view: &dyn View, config: &Config, now: TsUs) -> Vec<Strin
             || !truthy_at(&card, "autopilot")
             || projects.contains(&project)
         {
+            continue;
+        }
+        // A card whose status is its run's, and not verified, does not count: no need to build it.
+        if plain_status(view, &card).is_some_and(|status| next_lane(&status) != Some("done")) {
             continue;
         }
         let Ok(public) = public_pure_on(view, config, now, card.clone()) else {
@@ -138,7 +145,8 @@ pub(crate) fn tick_with(seams: &dyn Seams, ctx: &mut Ctx<'_>) -> Decision {
     // Newest first, as v1's board lists them. `all_cards` already puts the newest inserted first (v1's
     // `ORDER BY rowid DESC`) and the sort below is stable, so cards with one time keep that order, as v1's
     // `sort(reverse=True)` does.
-    let mut candidates: Vec<Doc> = all_cards(ctx.view, ctx.config)
+    // Every card that is not on autopilot is passed over below, so only the cards on autopilot are read.
+    let mut candidates: Vec<Doc> = autopilot_cards(ctx.view, ctx.config)
         .into_iter()
         .filter(|card| {
             let project = text(card, "project").unwrap_or_default();
@@ -173,6 +181,10 @@ pub(crate) fn tick_with(seams: &dyn Seams, ctx: &mut Ctx<'_>) -> Decision {
             || throttled
             || text(&card, "lane") == Some(crate::dedupe::HELD_LANE)
         {
+            continue;
+        }
+        // A card whose status is its run's and has no next lane is passed over without building it.
+        if plain_status(work.ctx.view, &card).is_some_and(|status| next_lane(&status).is_none()) {
             continue;
         }
         let Ok(public) = public_pure_on(work.ctx.view, work.ctx.config, now, card.clone()) else {
@@ -518,6 +530,60 @@ mod tests {
             .map(str::to_string);
         assert_eq!(first, run_of(&w, &early), "the time decides before the insertion order");
         assert_ne!(first, run_of(&w, &late));
+    }
+
+    #[test]
+    fn the_tick_reads_the_cards_on_autopilot_and_decides_as_over_the_whole_board() {
+        use crate::board::card::all_cards;
+        use crate::board::completion::fixtures::{Counter, Fake, NoKit};
+        use crate::view::unnarrowed::Unnarrowed;
+
+        let mut w = World::new();
+        w.set_policy("auto_merge", json!(true));
+        let verified = id_of(&w.verified());
+        w.update(&verified, json!({"autopilot": true})).unwrap();
+        w.observe_branches(&["main"]);
+        let automatic = todo(&mut w, json!({"description": "Queued automatic task"}));
+        let manual = todo(&mut w, json!({"description": "Manual task", "autopilot": false}));
+        let prior = todo(&mut w, json!({"description": "Prerequisite", "autopilot": false}));
+        let dependent = todo(&mut w, json!({"description": "Dependent"}));
+        w.patch(
+            card_entity::KIND,
+            &dependent,
+            json!({"depends_on_cards": [prior], "origin": {"draft_id": "d"}}),
+        );
+        w.patch(card_entity::KIND, &prior, json!({"origin": {"draft_id": "d"}}));
+        // Wherever `plain_status` answers, it answers the built card's status.
+        let mut answered = 0;
+        for card in all_cards(&w.view, &w.config) {
+            if let Some(status) = plain_status(&w.view, &card) {
+                let public = public_pure_on(&w.view, &w.config, w.now, card).unwrap();
+                assert_eq!(status, text(&public, "status").unwrap_or_default());
+                answered += 1;
+            }
+        }
+        assert!(answered >= 1);
+        let ids: Vec<String> = autopilot_cards(&w.view, &w.config).iter().map(id_of).collect();
+        assert!(ids.contains(&verified) && ids.contains(&automatic) && !ids.contains(&manual));
+        assert_eq!(
+            branches_wanted(&w.view, &w.config, w.now),
+            branches_wanted(&Unnarrowed(&w.view), &w.config, w.now)
+        );
+        let decide = |view: &dyn View, w: &World| {
+            let mut entropy = Counter(w.entropy.0);
+            let mut ctx = Ctx {
+                view,
+                now: w.now,
+                config: &w.config,
+                flags: &w.flags,
+                prompts: &NoKit,
+                entropy: &mut entropy,
+            };
+            tick_with(&Fake::default(), &mut ctx)
+        };
+        let plain = decide(&w.view, &w);
+        assert!(!plain.events.is_empty());
+        assert!(plain == decide(&Unnarrowed(&w.view), &w));
     }
 
     #[test]

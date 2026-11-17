@@ -198,8 +198,11 @@ pub fn by_index(
         )));
     }
     let t = table(spec);
+    // The matching rowids are found first and the documents are then read in rowid order, so the sort holds rowids
+    // only: sorting whole documents made SQLite spill them to a temporary file on every large read.
     let mut sql = format!(
-        "SELECT {} FROM {t} x JOIN entities e ON e.kind = ?1 AND e.id = x.id",
+        "SELECT {} FROM entities e WHERE e.rowid IN (SELECT m.rowid FROM {t} x JOIN entities m \
+         ON m.kind = ?1 AND m.id = x.id",
         DOC_COLUMNS
             .split(", ")
             .map(|c| format!("e.{c}"))
@@ -212,7 +215,7 @@ pub fn by_index(
         sql.push_str(&format!("x.c_{col} = ?{}", i + 2));
         values.push(to_sql(arg));
     }
-    sql.push_str(" ORDER BY e.rowid");
+    sql.push_str(") ORDER BY e.rowid");
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params_from_iter(values), |r| {
         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))

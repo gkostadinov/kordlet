@@ -534,7 +534,7 @@ pub(crate) mod fixtures {
         }
     }
 
-    struct NoKit;
+    pub struct NoKit;
 
     impl Prompts for NoKit {
         fn render(&self, key: PromptKey, vars: &PromptVars) -> Rendered {

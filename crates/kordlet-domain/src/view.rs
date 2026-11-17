@@ -633,6 +633,121 @@ impl View for MemView {
     }
 }
 
+/// A view that answers the indexes the periodic passes narrow their walks with as wide indexes: every step of a stage,
+/// every setting of a family, every card of a project. A pass run on it reads what v1's whole-table walk reads, so
+/// comparing its outcome with the same pass on the plain view checks that the narrowing changes nothing.
+#[cfg(test)]
+pub(crate) mod unnarrowed {
+    use super::*;
+
+    fn stage(doc: &Value) -> Vec<IndexArg> {
+        text(doc, "stage").map(|s| vec![IndexArg::from(s)]).unwrap_or_default()
+    }
+
+    fn family(doc: &Value) -> Vec<IndexArg> {
+        text(doc, "key")
+            .and_then(|k| k.split_once(':'))
+            .map(|(f, _)| vec![IndexArg::from(f)])
+            .unwrap_or_default()
+    }
+
+    fn project(doc: &Value) -> Vec<IndexArg> {
+        text(doc, "project")
+            .map(|s| vec![IndexArg::from(s)])
+            .unwrap_or_default()
+    }
+
+    /// See the module documentation.
+    pub(crate) struct Unnarrowed<'a>(pub &'a MemView);
+
+    impl View for Unnarrowed<'_> {
+        fn run(&self, id: &str) -> Option<Run> {
+            self.0.run(id)
+        }
+        fn step(&self, id: &str) -> Option<Step> {
+            self.0.step(id)
+        }
+        fn steps_of_run(&self, run_id: &str) -> Vec<Step> {
+            self.0.steps_of_run(run_id)
+        }
+        fn card(&self, id: &str) -> Option<Card> {
+            self.0.card(id)
+        }
+        fn worker(&self, id: &str) -> Option<Worker> {
+            self.0.worker(id)
+        }
+        fn workers(&self) -> Vec<Worker> {
+            self.0.workers()
+        }
+        fn node(&self, id: &str) -> Option<Node> {
+            self.0.node(id)
+        }
+        fn project(&self, id: &str) -> Option<Project> {
+            self.0.project(id)
+        }
+        fn setting(&self, key: &str) -> Option<Value> {
+            self.0.setting(key)
+        }
+        fn queued_steps(&self) -> Vec<Step> {
+            self.0.queued_steps()
+        }
+        fn running_steps(&self) -> Vec<Step> {
+            self.0.running_steps()
+        }
+        fn nonterminal_runs(&self) -> Vec<Run> {
+            self.0.nonterminal_runs()
+        }
+        fn messages_of_run(&self, run_id: &str) -> Vec<Message> {
+            self.0.messages_of_run(run_id)
+        }
+        fn idem(&self, scope: &str, key: &str) -> Option<IdemReceipt> {
+            self.0.idem(scope, key)
+        }
+        fn entity(&self, kind: EntityKind, id: &str) -> Option<Value> {
+            self.0.entity(kind, id)
+        }
+        fn query(&self, index: &str, args: &[IndexArg]) -> Vec<EntityDoc> {
+            match self.index_spec(index) {
+                Some(spec) => self
+                    .0
+                    .docs_of(&spec.kind)
+                    .filter(|d| spec.key(&d.doc).as_deref() == Some(args))
+                    .cloned()
+                    .collect(),
+                None => Vec::new(),
+            }
+        }
+        fn lease(&self, step_id: &str) -> Option<LeaseState> {
+            self.0.lease(step_id)
+        }
+        fn worker_seen(&self, worker_id: &str) -> Option<TsUs> {
+            self.0.worker_seen(worker_id)
+        }
+        fn volatile(&self, kind: EntityKind, id: &str, key: &str) -> Option<Value> {
+            self.0.volatile(kind, id, key)
+        }
+        fn ordinal(&self, kind: &EntityKind, id: &str) -> Option<u64> {
+            self.0.ordinal(kind, id)
+        }
+        fn index_spec(&self, name: &str) -> Option<IndexSpec> {
+            let wide = |kind: EntityKind, columns: &'static [&'static str], extract: fn(&Value) -> Vec<IndexArg>| {
+                Some(IndexSpec {
+                    name: spec_named(name)?.name,
+                    kind,
+                    columns,
+                    extract,
+                })
+            };
+            match name {
+                step::RECOVER_INDEX => wide(step::KIND, &["stage"], stage),
+                settings::PENDING_INDEX => wide(settings::KIND, &["family"], family),
+                card::AUTOPILOT_INDEX => wide(card::KIND, &["project"], project),
+                _ => self.0.index_spec(name),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

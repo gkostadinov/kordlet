@@ -2348,13 +2348,65 @@ pub fn tick_with(ctx: &mut Ctx<'_>, seams: &Seams) -> Vec<NewEvent> {
     if work.setting("paused").is_some_and(|p| truthy(&p)) {
         return Vec::new();
     }
-    for root in all_runs(&work.view()) {
+    // v1 walks every run; only the root of an active lineage does anything, so the walk reads those roots, in the
+    // same table order. Once its own writes reach a lineage state it did not read, it goes on over every run from
+    // where it stands, as v1's loop would.
+    let (mut roots, mut known) = match lineage_roots(&work.view()) {
+        Some((roots, ids)) => (roots, Some(ids)),
+        None => (all_runs(&work.view()), None),
+    };
+    let mut done = std::collections::BTreeSet::new();
+    let mut i = 0;
+    while i < roots.len() {
+        let root = std::mem::take(&mut roots[i]);
+        i += 1;
         let mark = work.events.len();
         if tick_root(&mut work, seams, &root).is_err() {
             work.events.truncate(mark);
         }
+        let root_id = gs(&root, "id").unwrap_or_default().to_string();
+        done.insert(root_id.clone());
+        if let Some(k) = &known
+            && crate::lease::touches_other(&work.events[mark..], &settings::KIND, &|key| {
+                key.strip_prefix(LINEAGE_PREFIX)
+                    .is_none_or(|r| r == root_id || k.contains(r))
+            })
+        {
+            let all = all_runs(&Overlay::new(work.ctx.view));
+            roots = crate::lease::rest_after(all, |r| gs(r, "id").unwrap_or_default(), &root_id, &done);
+            i = 0;
+            known = None;
+        }
     }
     work.events
+}
+
+/// The prefix of a lineage state's key ([`state_key`]) and its settings family.
+const LINEAGE_PREFIX: &str = "ci_recovery:";
+const LINEAGE_FAMILY: &str = "ci_recovery";
+
+/// The members of [`all_runs`] whose lineage is active (a state with an active run and no completed one, the only
+/// roots [`tick_root`] acts on), in `all_runs`' order, with their ids; `None` when that order cannot be told from
+/// these runs alone (one of them has no table position in this view).
+fn lineage_roots(view: &dyn View) -> Option<(Vec<Value>, std::collections::BTreeSet<String>)> {
+    let ids: std::collections::BTreeSet<String> = settings::pending(view, LINEAGE_FAMILY)
+        .iter()
+        .filter_map(|key| key.strip_prefix(LINEAGE_PREFIX).map(str::to_string))
+        .collect();
+    let mut roots: Vec<(u64, Value)> = Vec::new();
+    for id in &ids {
+        let Some(doc) = view.entity(RUN, id) else {
+            continue;
+        };
+        // `all_runs` lists the runs of the status index: a status this binary knows.
+        let indexed =
+            gs(&doc, "status").is_some_and(|s| crate::entities::run::RunStatus::ALL.iter().any(|r| r.as_str() == s));
+        if indexed {
+            roots.push((view.ordinal(&RUN, id)?, doc));
+        }
+    }
+    roots.sort_by_key(|(at, _)| *at);
+    Some((roots.into_iter().map(|(_, d)| d).collect(), ids))
 }
 
 /// The world the tests of `ci_recovery`, `destination` and `environments` share: a verified original task whose
@@ -3789,6 +3841,40 @@ mod tests {
             );
         }
         assert_eq!(world.run("run-root")["ci_recovery"]["updated_at"], stamp, "{case}");
+    }
+
+    #[test]
+    fn the_tick_reads_only_active_lineages_and_decides_as_the_whole_walk() {
+        let mut world = queued_repair(
+            json!({"attempts": 1, "first_failure_at": NOW_S, "entries": [{"run_id": "run-c"}], "active_run_id": "run-c"}),
+        );
+        world.put(
+            "run",
+            json!({"id": "run-done", "project": "demo", "status": "completed"}),
+        );
+        world.setting(
+            "ci_recovery:run-done",
+            json!({"entries": [{"run_id": "run-c"}], "active_run_id": "run-c", "completed_run_id": "run-c"}),
+        );
+        assert_eq!(
+            settings::pending(&world.view, LINEAGE_FAMILY),
+            ["ci_recovery:run-root"],
+            "a completed lineage has nothing to do"
+        );
+        let narrowed = tick_with(&mut world.ctx(), &FAKE);
+        let view = crate::view::unnarrowed::Unnarrowed(&world.view);
+        let mut entropy = Counter(world.entropy.0);
+        let mut ctx = Ctx {
+            view: &view,
+            now: world.now,
+            config: &world.config,
+            flags: &world.flags,
+            prompts: &V1Kit,
+            entropy: &mut entropy,
+        };
+        let wide = tick_with(&mut ctx, &FAKE);
+        assert!(!narrowed.is_empty());
+        assert_eq!(narrowed, wide);
     }
 
     #[test]

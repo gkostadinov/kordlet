@@ -5,7 +5,7 @@
 //! `data` field.
 
 use kordlet_types::events::fields::FieldsSet;
-use kordlet_types::{EntityKind, Event, IndexSpec, NewEvent};
+use kordlet_types::{EntityKind, Event, IndexArg, IndexSpec, NewEvent};
 use serde_json::{Map, Value};
 
 use crate::entities::run::v1_entity;
@@ -59,9 +59,53 @@ pub fn put(key: &str, value: Value) -> NewEvent {
     }
 }
 
-/// Registration point: the indexes this entity declares.
+/// The index of the settings a periodic pass has work for, by family (the part of the key before the first `:`):
+/// `recovery` for a recovery ledger (`recovery:<run>`) with waiting jobs, the only ledgers `expiry`'s walk over
+/// deferred recoveries acts on, and `ci_recovery` for an active CI-recovery lineage (`ci_recovery:<root>`: an object
+/// with an active run and no completed one), the only lineages `ci_recovery::tick` acts on.
+pub const PENDING_INDEX: &str = "setting_pending";
+
+fn by_pending(doc: &Value) -> Vec<IndexArg> {
+    use crate::entities::run::truthy;
+    let Some(key) = doc.get("key").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let data = doc.get("data").unwrap_or(&Value::Null);
+    let pending = match key.split_once(':') {
+        Some(("recovery", _)) => data
+            .get("waiting")
+            .and_then(Value::as_object)
+            .is_some_and(|w| !w.is_empty()),
+        Some(("ci_recovery", _)) => {
+            data.is_object()
+                && data.get("active_run_id").is_some_and(truthy)
+                && !data.get("completed_run_id").is_some_and(truthy)
+        }
+        _ => false,
+    };
+    match key.split_once(':') {
+        Some((family, _)) if pending => vec![IndexArg::from(family)],
+        _ => Vec::new(),
+    }
+}
+
+/// The keys of the pending settings of one family (see [`PENDING_INDEX`]).
+pub fn pending(view: &dyn crate::view::View, family: &str) -> Vec<String> {
+    view.query(PENDING_INDEX, &[IndexArg::from(family)])
+        .into_iter()
+        .map(|doc| doc.id)
+        .collect()
+}
+
+/// Registration point: the indexes this entity declares: [`PENDING_INDEX`], so the passes that run on every claim
+/// and tick find their few settings without reading every run.
 pub fn indexes() -> Vec<IndexSpec> {
-    Vec::new()
+    vec![IndexSpec {
+        name: PENDING_INDEX,
+        kind: KIND,
+        columns: &["family"],
+        extract: by_pending,
+    }]
 }
 
 #[cfg(test)]
