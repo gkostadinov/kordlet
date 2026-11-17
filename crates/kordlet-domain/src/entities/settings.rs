@@ -63,7 +63,9 @@ pub fn put(key: &str, value: Value) -> NewEvent {
 /// `recovery` for a recovery ledger (`recovery:<run>`) with waiting jobs, the only ledgers `expiry`'s walk over
 /// deferred recoveries acts on, and `ci_recovery` for an active CI-recovery lineage (`ci_recovery:<root>`: an object
 /// with an active run and no completed one), the only lineages `ci_recovery::tick` acts on.
-pub const PENDING_INDEX: &str = "setting_pending";
+/// The name carries a version: the index is a condition, not a field copy, and a table is rebuilt only when its
+/// name or columns change, so bump the suffix whenever the condition that fills it changes.
+pub const PENDING_INDEX: &str = "setting_pending_v1";
 
 fn by_pending(doc: &Value) -> Vec<IndexArg> {
     use crate::entities::run::truthy;

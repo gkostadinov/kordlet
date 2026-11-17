@@ -309,7 +309,9 @@ fn by_worker(doc: &Value) -> Vec<IndexArg> {
 /// The index of the steps that `expiry`'s recovery pass, which runs on every claim and tick, may still have work for
 /// apart from the running ones, by reason: `brainstorm` for a brainstorm step that has no wait deadline yet or is
 /// queued, and `answer` for a failed answer step (failed, blocked or lost) whose answer message was never written.
-pub const RECOVER_INDEX: &str = "step_recover";
+/// The name carries a version: the index is a condition, not a field copy, and a table is rebuilt only when its
+/// name or columns change, so bump the suffix whenever the condition that fills it changes.
+pub const RECOVER_INDEX: &str = "step_recover_v1";
 
 fn by_recover(doc: &Value) -> Vec<IndexArg> {
     let text = |key: &str| doc.get(key).and_then(Value::as_str);

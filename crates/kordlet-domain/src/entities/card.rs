@@ -61,7 +61,9 @@ fn by_run(doc: &Value) -> Vec<IndexArg> {
 
 /// The index of the cards on autopilot, by project: a card whose `autopilot` is set and that is not managed
 /// externally. The board tick looks at these cards only.
-pub const AUTOPILOT_INDEX: &str = "card_autopilot";
+/// The name carries a version: the index is a condition, not a field copy, and a table is rebuilt only when its
+/// name or columns change, so bump the suffix whenever the condition that fills it changes.
+pub const AUTOPILOT_INDEX: &str = "card_autopilot_v1";
 
 fn by_autopilot(doc: &Value) -> Vec<IndexArg> {
     let on = |key: &str| doc.get(key).is_some_and(crate::entities::run::truthy);

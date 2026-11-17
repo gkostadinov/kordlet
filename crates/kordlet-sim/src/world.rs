@@ -52,7 +52,7 @@ pub const TARGET_KIND: EntityKind = EntityKind::new("sim_target");
 
 /// The kinds of document a flip or a handback moves in parity mode: the ones v1's own tables hold
 /// ([`World::handed_over`]).
-pub const HANDED_OVER_KINDS: [&str; 10] = [
+pub const HANDED_OVER_KINDS: [&str; 11] = [
     "run",
     "step",
     "card",
@@ -63,6 +63,9 @@ pub const HANDED_OVER_KINDS: [&str; 10] = [
     "settings",
     "brainstorm",
     "session",
+    // v1's own rows kept verbatim (idempotency receipts, sign-in and module tables): the mirror writes them back as
+    // they were imported (`kordlet-compat-v1/src/mirror.rs`).
+    "v1_passthrough",
 ];
 
 /// The actor of everything the world itself commits: seeds and forge observations.
