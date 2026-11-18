@@ -6,9 +6,40 @@ import { h, fill, icon, emptyState, loadingState, errorState, renderIfChanged, h
 import { state, on, loadNodes, loadUsage, watchNodes, projectName, loadLive } from './store.js';
 import { stageLabel } from './model.js';
 import { ticker, bindTickers } from './cards.js';
-import { setNodeEnabled, removeNode, enrollNode, saveNodeProfile, saveExecutionDefaults, loadExecutionDefaults } from './actions.js';
+import { setNodeEnabled, setNodeMaxJobs, removeNode, enrollNode, saveNodeProfile, saveExecutionDefaults, loadExecutionDefaults } from './actions.js';
 
 const PROVIDERS = ['codex', 'claude'];
+// Agents that run with each machine's own settings: workspace and machine profiles never apply to them.
+const OWN_SETTINGS = ['paseo', 'omp'];
+const SOURCE_LABELS = { worker: 'worker.toml', env: 'environment', cli_config: 'CLI settings', cli_builtin: 'CLI built-in' };
+
+/** What each machine reports a field of an agent resolves to when nothing overrides it: [{machine, value, source}]. */
+function reported(provider, field, onlyId) {
+  return (execution?.machines || []).filter((row) => (!onlyId || row.id === onlyId) && row.effective?.[provider])
+    .map((row) => ({ machine: row.machine || row.id, value: row.effective[provider][field] ?? null, source: row.effective[provider][field + '_source'] }));
+}
+
+/** "sonnet", or "MacBook: sonnet · Ubuntu: opus" when machines differ; a value nobody can read is "CLI built-in". */
+function actualText(rows) {
+  if (!rows.length) return '';
+  const shown = rows.map((row) => row.value ?? 'CLI built-in');
+  if (shown.every((value) => value === shown[0])) return shown[0];
+  return rows.map((row, i) => row.machine + ': ' + shown[i]).join(' · ');
+}
+
+/** The one value every reporting machine shows, or ''. */
+function agreed(rows) {
+  const shown = rows.map((row) => row.value ?? 'CLI built-in');
+  return shown.length && shown.every((value) => value === shown[0]) ? shown[0] : '';
+}
+
+/** Whether reporting machines show different values. */
+const differs = (rows) => rows.length > 1 && !agreed(rows);
+
+/** Where the values came from, for a tooltip. */
+function sourceText(rows) {
+  return rows.map((row) => row.machine + ': ' + (row.value ?? 'not set') + ' (' + (SOURCE_LABELS[row.source] || 'unknown') + ')').join('\n');
+}
 const FALLBACK_MODES = { codex: [['full_access', 'Full access'], ['workspace_write', 'Workspace write'], ['read_only', 'Read only']],
   claude: [['bypass_permissions', 'Bypass permissions'], ['accept_edits', 'Accept edits'], ['default', 'Standard permissions']] };
 
@@ -17,7 +48,7 @@ const nodeDrafts = new Map();
 const openSettings = new Set();   // machine ids whose settings disclosure is open
 
 /** Permission / model / reasoning selects for both providers. `inherit` adds "Inherit workspace" choices. */
-function profileFields(profiles, options, { inherit = false, disabled = false, onChange = () => {} } = {}) {
+function profileFields(profiles, options, { inherit = false, disabled = false, onChange = () => {}, machineId = null } = {}) {
   const box = h('div', { class: 'profile-grid' });
   for (const provider of PROVIDERS) {
     const profile = profiles[provider] ||= {};
@@ -33,22 +64,34 @@ function profileFields(profiles, options, { inherit = false, disabled = false, o
     const [mode, modeField] = select('Permissions', modeChoices, profile.permission_mode ?? 'inherit');
     mode.addEventListener('change', () => set('permission_mode', mode.value === 'inherit' ? undefined : mode.value));
     const models = (providerOptions.models || []).map((item) => typeof item === 'string' ? { id: item, label: item } : item).filter((item) => item.visibility !== 'hide');
-    const modelChoices = [...(inherit ? [['inherit', 'Inherit workspace']] : []), ['default', 'Worker default'], ...models.map((item) => ['model:' + item.id, item.label || item.id]), ['custom', 'Custom model ID']];
+    const actualModel = reported(provider, 'model', machineId);
+    const modelDefault = 'Worker default' + (agreed(actualModel) ? ' · ' + agreed(actualModel) : '');
+    const modelChoices = [...(inherit ? [['inherit', 'Inherit workspace']] : []), ['default', modelDefault], ...models.map((item) => ['model:' + item.id, item.label || item.id]), ['custom', 'Custom model ID']];
     const modelValue = !Object.hasOwn(profile, 'model') && inherit ? 'inherit' : profile.model == null ? 'default' : models.some((item) => item.id === profile.model) ? 'model:' + profile.model : 'custom';
     const [model, modelField] = select('Model', modelChoices, modelValue);
+    if (actualModel.length) model.title = 'Worker default resolves to\n' + sourceText(actualModel);
+    const modelHint = differs(actualModel) ? h('span', { class: 'muted small field-hint', text: 'Worker default: ' + actualText(actualModel) }) : null;
     const custom = h('input', { class: 'input sm', type: 'text', maxlength: 120, placeholder: 'Model ID', value: modelValue === 'custom' ? profile.model || '' : '', hidden: modelValue !== 'custom', disabled, 'aria-label': harnessLabel(provider) + ' custom model' });
     modelField.append(custom);
+    if (modelHint) modelField.append(modelHint);
     const effortField = h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Reasoning' }));
     let effort = null;
+    let effortHint = null;
     const renderEffort = () => {
       const efforts = models.find((item) => item.id === profile.model)?.reasoning_efforts || providerOptions.reasoning_efforts || (provider === 'codex' ? ['low', 'medium', 'high', 'xhigh'] : ['low', 'medium', 'high', 'max']);
-      const choices = [...(inherit ? [['inherit', 'Inherit workspace']] : []), ['default', 'Provider default'], ...efforts.map((value) => [value, value])];
+      const actualEffort = reported(provider, 'reasoning_effort', machineId);
+      const effortDefault = 'Provider default' + (agreed(actualEffort) ? ' · ' + agreed(actualEffort) : '');
+      const choices = [...(inherit ? [['inherit', 'Inherit workspace']] : []), ['default', effortDefault], ...efforts.map((value) => [value, value])];
       if (profile.reasoning_effort && !efforts.includes(profile.reasoning_effort)) choices.push([profile.reasoning_effort, profile.reasoning_effort + ' (saved)']);
       effort?.remove();
       effort = h('select', { class: 'select sm', disabled, 'aria-label': harnessLabel(provider) + ' reasoning effort' }, choices.map(([id, text]) => h('option', { value: id, text })));
       effort.value = !Object.hasOwn(profile, 'reasoning_effort') && inherit ? 'inherit' : profile.reasoning_effort ?? 'default';
+      if (actualEffort.length) effort.title = 'Provider default resolves to\n' + sourceText(actualEffort);
+      effortHint?.remove();
+      effortHint = differs(actualEffort) ? h('span', { class: 'muted small field-hint', text: 'Provider default: ' + actualText(actualEffort) }) : null;
       effort.addEventListener('change', () => set('reasoning_effort', effort.value === 'inherit' ? undefined : effort.value === 'default' ? null : effort.value));
       effortField.append(effort);
+      if (effortHint) effortField.append(effortHint);
     };
     renderEffort();
     model.addEventListener('change', () => {
@@ -73,7 +116,7 @@ function nodeSettings(node) {
   const status = h('p', { class: 'muted small', role: 'status', text: 'Applies to the next coding job; running jobs keep their settings.' });
   const fieldsSlot = h('div');
   const renderFields = () => fieldsSlot.replaceChildren(draft.inherit ? h('p', { class: 'muted small', text: 'Uses the workspace defaults below.' })
-    : profileFields(draft.profiles, execution?.options, { inherit: true, onChange: () => { status.textContent = 'Unsaved changes.'; } }));
+    : profileFields(draft.profiles, execution?.options, { inherit: true, machineId: node.id, onChange: () => { status.textContent = 'Unsaved changes.'; } }));
   const inherit = h('input', { type: 'checkbox', checked: draft.inherit });
   inherit.addEventListener('change', () => { draft.inherit = inherit.checked; renderFields(); status.textContent = 'Unsaved changes.'; });
   const save = h('button', { class: 'btn sm', type: 'submit', text: 'Save settings' });
@@ -97,6 +140,25 @@ function nodeSettings(node) {
   const details = h('details', { class: 'node-details', open: openSettings.has(node.id) }, h('summary', { text: customized ? 'Agent settings · customized' : 'Agent settings · workspace defaults' }), form);
   details.addEventListener('toggle', () => { if (details.open) openSettings.add(node.id); else openSettings.delete(node.id); });
   return details;
+}
+
+/** How many jobs the machine runs at once: the owner's limit, up to what its worker offers. Only a controller that
+ * reports `capacity` on its nodes takes the limit. */
+function jobsAtOnce(node) {
+  const capacity = Number.isInteger(node.capacity) ? node.capacity : null;
+  const current = Number.isInteger(node.max_jobs) ? node.max_jobs : null;
+  const choices = [['', 'All it offers' + (capacity ? ' (' + capacity + ')' : '')], ...Array.from({ length: 8 }, (_, i) => [String(i + 1), String(i + 1)])];
+  const control = h('select', { class: 'select sm', 'aria-label': 'Jobs at once on ' + (node.machine || node.id) }, choices.map(([id, text]) => h('option', { value: id, text })));
+  control.value = current ? String(current) : '';
+  control.addEventListener('change', async () => {
+    control.disabled = true;
+    const next = control.value ? Number(control.value) : null;
+    if (!(await setNodeMaxJobs(node, next))) control.value = current ? String(current) : '';
+    control.disabled = false;
+  });
+  const short = capacity && current && current > capacity
+    ? h('span', { class: 'muted small', text: 'Its worker offers ' + capacity + '; raise [link] slots in its worker.toml to run more.' }) : null;
+  return h('label', { class: 'field inline' }, h('span', { class: 'field-label', text: 'Jobs at once' }), control, short);
 }
 
 function limitMeter(limit) {
@@ -173,6 +235,7 @@ export function mount(root, route, { setTitle }) {
           node.projects?.length ? h('div', { class: 'chips' }, node.projects.map((project) => chip(projectName(project), 'project'))) : null,
           node.status !== 'revoked' && state.nodes.list.some((item) => item.id === id) ? h('div', { class: 'machine-actions' },
             toggleSwitch('Accept new work', enabled, (next) => setNodeEnabled(node, next)),
+            Object.hasOwn(node, 'capacity') ? jobsAtOnce(node) : null,
             h('span', { class: 'spacer' }),
             !(node.active_jobs || jobs.length) ? h('button', { class: 'btn ghost sm danger', type: 'button', text: 'Remove', on: { click: async () => {
               if (await confirmDialog({ title: 'Remove ' + (node.machine || id) + '?', body: 'Its enrollment credential is revoked. Run history stays recorded.', confirm: 'Remove machine', tone: 'danger' })) removeNode(node);
@@ -198,7 +261,28 @@ export function mount(root, route, { setTitle }) {
       finally { save.disabled = false; }
     });
     defaultsBox.replaceChildren(h('h2', { text: 'Workspace agent defaults' }),
-      h('p', { class: 'muted small', text: 'Permissions, model and reasoning for every machine unless customized on the machine. Planning and review always stay read-only.' }), form);
+      h('p', { class: 'muted small', text: 'Permissions, model and reasoning for every machine unless customized on the machine. Planning and review always stay read-only.' }), form,
+      ownSettings());
+  }
+
+  /** Paseo and OMP run with each machine's own settings; show what that is, read-only. */
+  function ownSettings() {
+    const cards = OWN_SETTINGS.map((provider) => {
+      const rows = (execution.machines || []).filter((row) => row.effective?.[provider]);
+      if (!rows.length) return null;
+      return h('fieldset', { class: 'profile' }, h('legend', { text: harnessLabel(provider) }),
+        h('dl', { class: 'kv' }, rows.flatMap((row) => {
+          const e = row.effective[provider];
+          const parts = [e.provider ? harnessLabel(e.provider) + ' provider' : null, e.model ?? 'CLI built-in model',
+            (e.reasoning_effort ?? 'built-in') + ' effort'].filter(Boolean);
+          const detail = 'Model from ' + (SOURCE_LABELS[e.model_source] || 'unknown') + ', effort from ' + (SOURCE_LABELS[e.reasoning_effort_source] || 'unknown');
+          return [h('dt', { text: row.machine || row.id }), h('dd', { text: parts.join(' · '), title: detail })];
+        })));
+    }).filter(Boolean);
+    if (!cards.length) return null;
+    return h('div', { class: 'own-settings' }, h('h3', { class: 'small', text: 'Agents with their own settings' }),
+      h('p', { class: 'muted small', text: "Paseo and OMP run with each machine's own settings (worker.toml, else the CLI's); the defaults above don't apply to them." }),
+      h('div', { class: 'profile-grid' }, cards));
   }
 
   function renderTotals() {

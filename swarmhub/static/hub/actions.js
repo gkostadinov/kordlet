@@ -332,6 +332,16 @@ export async function enrollNode({ id, machine, projects }) {
   return post('/nodes', body);
 }
 
+/** The most jobs a machine runs at once (1-8), or null for as many as its worker offers. */
+export async function setNodeMaxJobs(node, maxJobs) {
+  try {
+    await post('/nodes/' + encodeURIComponent(node.id), { max_jobs: maxJobs });
+    toast((node.machine || node.id) + (maxJobs ? ' runs at most ' + maxJobs + (maxJobs === 1 ? ' job' : ' jobs') + ' at once.' : ' runs as many jobs as its worker offers.'), 'success');
+    loadNodes();
+    return true;
+  } catch (error) { toast(error.message, 'error'); return false; }
+}
+
 export async function saveNodeProfile(node, { modes, profiles }) {
   const body = { modes, profiles };
   return keyed('node-profile:' + node.id, JSON.stringify(body), (idempotency_key) =>

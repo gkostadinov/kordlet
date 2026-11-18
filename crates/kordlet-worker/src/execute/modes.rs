@@ -263,6 +263,178 @@ pub fn local_profiles(harnesses: &std::collections::BTreeMap<String, Value>) -> 
     Ok(Value::Object(out))
 }
 
+// ------------------------------------------------------------------------------------------- effective defaults
+
+/// Where a value of [`effective_defaults`] came from: the enrollment in `worker.toml`, a variable of the worker's
+/// environment, the CLI's own settings file, or nowhere this worker can read (the CLI's built-in default).
+pub const DEFAULT_SOURCES: [&str; 4] = ["worker", "env", "cli_config", "cli_builtin"];
+
+/// What a session of each enabled agent runs with when the owner's profile leaves the model or reasoning effort
+/// unset, so the owner can see what "Worker default" means on this machine. A session overlays the owner's profile on
+/// the enrollment ([`harness_settings`]); a field left empty there is never passed to the CLI, which then uses its own
+/// settings: Claude's `model` and `effortLevel` in `settings.json` (`$CLAUDE_CONFIG_DIR`, or `~/.claude`) with
+/// `ANTHROPIC_MODEL` before them, Codex's `model` and `model_reasoning_effort` in `config.toml` (`$CODEX_HOME`, or
+/// `~/.codex`, the selected `profile` first). Paseo runs its provider's agent in its daemon: its `model`
+/// (`provider/model` picks the provider) comes from the enrollment, else from that provider's settings file, and its
+/// effort from the enrollment's `reasoning_effort`, then `thinking`, for the enrolled provider only, else from the
+/// provider's settings file. OMP's own settings are not read. `env` reads the worker's environment and `home` is its home directory; nothing here fails.
+pub fn effective_defaults(
+    harnesses: &std::collections::BTreeMap<String, Value>,
+    env: &dyn Fn(&str) -> Option<String>,
+    home: Option<&Path>,
+) -> Value {
+    let cli = CliSettings::read(env, home);
+    let mut out = Map::new();
+    for (harness, settings) in harnesses {
+        if settings.get("enabled") == Some(&Value::Bool(false)) {
+            continue;
+        }
+        let model = shown_value(settings.get("model"));
+        let effort = shown_value(settings.get("reasoning_effort"));
+        let mut entry = Map::new();
+        if harness == "paseo" {
+            // As the Paseo driver picks them: the enrollment's effort, then its `thinking`, only for the enrolled
+            // provider; otherwise the provider's own default. Its agents run in the Paseo daemon, which does not
+            // inherit the worker's environment, so only the CLI's settings file counts.
+            let enrolled = settings
+                .get("provider")
+                .and_then(Value::as_str)
+                .and_then(kordlet_exec::paseo::wire::provider)
+                .unwrap_or(kordlet_exec::registry::PASEO_PROVIDERS[0]);
+            let (provider, model) = kordlet_exec::paseo::wire::provider_and_model(enrolled, model.as_deref());
+            let own = (provider == enrolled)
+                .then(|| effort.clone().or_else(|| shown_value(settings.get("thinking"))))
+                .flatten();
+            entry.insert("provider".into(), json!(provider.id));
+            put_value(
+                &mut entry,
+                "model",
+                model.map(|m| (m, "worker")),
+                cli.file_model(provider.id),
+            );
+            put_value(
+                &mut entry,
+                "reasoning_effort",
+                own.map(|e| (e, "worker")),
+                cli.effort(provider.id),
+            );
+        } else {
+            put_value(&mut entry, "model", model.map(|m| (m, "worker")), cli.model(harness));
+            put_value(
+                &mut entry,
+                "reasoning_effort",
+                effort.map(|e| (e, "worker")),
+                cli.effort(harness),
+            );
+        }
+        out.insert(harness.clone(), Value::Object(entry));
+    }
+    Value::Object(out)
+}
+
+/// A setting as it can be shown: trimmed, at most 120 characters of a model id or an effort name.
+fn shown_value(value: Option<&Value>) -> Option<String> {
+    let text = value?.as_str()?.trim();
+    let ok = !text.is_empty()
+        && text.chars().count() <= 120
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@' | '[' | ']' | '+'));
+    ok.then(|| text.to_string())
+}
+
+/// Inserts `<field>` and `<field>_source`: the enrollment's value, else what the CLI would use, else the built-in.
+fn put_value(
+    entry: &mut Map<String, Value>,
+    field: &str,
+    worker: Option<(String, &'static str)>,
+    cli: Option<(String, &'static str)>,
+) {
+    let (value, source) = match worker.or(cli) {
+        Some((value, source)) => (json!(value), source),
+        None => (Value::Null, "cli_builtin"),
+    };
+    entry.insert(field.to_string(), value);
+    entry.insert(format!("{field}_source"), json!(source));
+}
+
+/// What the Claude and Codex CLIs of this worker are set to, read once per advertisement.
+#[derive(Debug, Default)]
+struct CliSettings {
+    claude_model: Option<(String, &'static str)>,
+    claude_file_model: Option<String>,
+    claude_effort: Option<String>,
+    codex_model: Option<String>,
+    codex_effort: Option<String>,
+}
+
+impl CliSettings {
+    fn read(env: &dyn Fn(&str) -> Option<String>, home: Option<&Path>) -> CliSettings {
+        let dir = |var: &str, default: &str| {
+            env(var)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| home.map(|h| h.join(default)))
+        };
+        let mut out = CliSettings::default();
+        if let Some(settings) = dir("CLAUDE_CONFIG_DIR", ".claude")
+            .and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok())
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        {
+            out.claude_file_model = shown_value(settings.get("model"));
+            out.claude_model = out.claude_file_model.clone().map(|m| (m, "cli_config"));
+            out.claude_effort = shown_value(settings.get("effortLevel"));
+        }
+        if let Some(model) = shown_value(env("ANTHROPIC_MODEL").map(Value::String).as_ref()) {
+            out.claude_model = Some((model, "env"));
+        }
+        if let Some(config) = dir("CODEX_HOME", ".codex")
+            .and_then(|d| std::fs::read_to_string(d.join("config.toml")).ok())
+            .and_then(|text| text.parse::<toml::Table>().ok())
+        {
+            let profile = config
+                .get("profile")
+                .and_then(toml::Value::as_str)
+                .and_then(|p| config.get("profiles")?.get(p)?.as_table());
+            let pick = |key: &str| {
+                profile
+                    .and_then(|p| p.get(key))
+                    .or_else(|| config.get(key))
+                    .and_then(toml::Value::as_str)
+                    .and_then(|v| shown_value(Some(&json!(v))))
+            };
+            out.codex_model = pick("model");
+            out.codex_effort = pick("model_reasoning_effort");
+        }
+        out
+    }
+
+    fn model(&self, harness: &str) -> Option<(String, &'static str)> {
+        match harness {
+            "claude" => self.claude_model.clone(),
+            "codex" => self.codex_model.clone().map(|m| (m, "cli_config")),
+            _ => None,
+        }
+    }
+
+    /// The model from the CLI's settings file alone, for an agent that does not see the worker's environment.
+    fn file_model(&self, harness: &str) -> Option<(String, &'static str)> {
+        match harness {
+            "claude" => self.claude_file_model.clone().map(|m| (m, "cli_config")),
+            _ => self.model(harness),
+        }
+    }
+
+    fn effort(&self, harness: &str) -> Option<(String, &'static str)> {
+        let effort = match harness {
+            "claude" => self.claude_effort.clone(),
+            "codex" => self.codex_effort.clone(),
+            _ => None,
+        };
+        effort.map(|e| (e, "cli_config"))
+    }
+}
+
 // ------------------------------------------------------------------------------------------------- sandbox choice
 
 /// What the node knows about confining sessions.
@@ -377,6 +549,137 @@ pub fn run(job: &Job, ctx: &mut JobCtx) -> JobResult {
         json!({"failure": {"category": "configuration", "reason": "authority_required", "stage": job.stage}}),
     );
     out
+}
+
+#[cfg(test)]
+mod effective_default_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn enrolled(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
+        pairs.iter().map(|(h, s)| ((*h).to_string(), s.clone())).collect()
+    }
+
+    fn home_with(claude: Option<&str>, codex: Option<&str>) -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        if let Some(text) = claude {
+            std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+            std::fs::write(home.path().join(".claude/settings.json"), text).unwrap();
+        }
+        if let Some(text) = codex {
+            std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+            std::fs::write(home.path().join(".codex/config.toml"), text).unwrap();
+        }
+        home
+    }
+
+    #[test]
+    fn an_unset_enrollment_shows_what_each_cli_is_set_to() {
+        let home = home_with(
+            Some(r#"{"model": "sonnet", "effortLevel": "high", "theme": "dark"}"#),
+            Some("model = \"top-model\"\nmodel_reasoning_effort = \"medium\"\n"),
+        );
+        let harnesses = enrolled(&[("claude", json!({"binary": "/x/claude"})), ("codex", json!({}))]);
+        let shown = effective_defaults(&harnesses, &|_| None, Some(home.path()));
+        assert_eq!(
+            shown["claude"],
+            json!({"model": "sonnet", "model_source": "cli_config", "reasoning_effort": "high",
+                "reasoning_effort_source": "cli_config"})
+        );
+        assert_eq!(shown["codex"]["model"], "top-model");
+        assert_eq!(shown["codex"]["reasoning_effort"], "medium");
+    }
+
+    #[test]
+    fn the_enrollment_wins_and_the_environment_comes_before_the_settings_file() {
+        let home = home_with(Some(r#"{"model": "sonnet"}"#), None);
+        let harnesses = enrolled(&[
+            ("claude", json!({})),
+            ("codex", json!({"model": "pinned", "reasoning_effort": "xhigh"})),
+        ]);
+        let env = |name: &str| (name == "ANTHROPIC_MODEL").then(|| "opus".to_string());
+        let shown = effective_defaults(&harnesses, &env, Some(home.path()));
+        assert_eq!(shown["claude"]["model"], "opus");
+        assert_eq!(shown["claude"]["model_source"], "env");
+        assert_eq!(shown["claude"]["reasoning_effort"], Value::Null);
+        assert_eq!(shown["claude"]["reasoning_effort_source"], "cli_builtin");
+        assert_eq!(shown["codex"]["model"], "pinned");
+        assert_eq!(shown["codex"]["model_source"], "worker");
+        assert_eq!(shown["codex"]["reasoning_effort_source"], "worker");
+    }
+
+    #[test]
+    fn a_selected_codex_profile_comes_before_the_top_level_settings() {
+        let home = home_with(
+            None,
+            Some("model = \"top\"\nprofile = \"fast\"\n[profiles.fast]\nmodel = \"quick\"\n"),
+        );
+        let shown = effective_defaults(&enrolled(&[("codex", json!({}))]), &|_| None, Some(home.path()));
+        assert_eq!(shown["codex"]["model"], "quick");
+        assert_eq!(shown["codex"]["reasoning_effort_source"], "cli_builtin");
+    }
+
+    #[test]
+    fn paseo_shows_its_provider_and_falls_back_to_that_providers_cli() {
+        let home = home_with(
+            Some(r#"{"model": "sonnet", "effortLevel": "max"}"#),
+            Some("model = \"top\"\n"),
+        );
+        // The daemon does not see the worker's environment, so ANTHROPIC_MODEL never shows for Paseo.
+        let env = |name: &str| (name == "ANTHROPIC_MODEL").then(|| "opus".to_string());
+        let unset = effective_defaults(
+            &enrolled(&[("paseo", json!({"provider": "claude"}))]),
+            &env,
+            Some(home.path()),
+        );
+        assert_eq!(
+            unset["paseo"],
+            json!({"provider": "claude", "model": "sonnet", "model_source": "cli_config",
+                "reasoning_effort": "max", "reasoning_effort_source": "cli_config"})
+        );
+        // The enrollment's effort comes before its `thinking`, for the enrolled provider.
+        let own = effective_defaults(
+            &enrolled(&[(
+                "paseo",
+                json!({"provider": "claude", "reasoning_effort": "high", "thinking": "low"}),
+            )]),
+            &|_| None,
+            Some(home.path()),
+        );
+        assert_eq!(own["paseo"]["reasoning_effort"], "high");
+        assert_eq!(own["paseo"]["reasoning_effort_source"], "worker");
+        // Another provider picked by the model gets neither: its own default applies.
+        let picked = effective_defaults(
+            &enrolled(&[(
+                "paseo",
+                json!({"provider": "claude", "model": "codex/fast", "thinking": "low"}),
+            )]),
+            &|_| None,
+            Some(home.path()),
+        );
+        assert_eq!(picked["paseo"]["provider"], "codex");
+        assert_eq!(picked["paseo"]["model"], "fast");
+        assert_eq!(picked["paseo"]["reasoning_effort"], Value::Null);
+        assert_eq!(picked["paseo"]["reasoning_effort_source"], "cli_builtin");
+    }
+
+    #[test]
+    fn unreadable_settings_disabled_agents_and_odd_values_show_nothing_made_up() {
+        let home = home_with(Some("{not json"), Some("model = [1, 2]\n"));
+        let harnesses = enrolled(&[
+            ("claude", json!({"model": "bad value with spaces"})),
+            ("codex", json!({})),
+            ("omp", json!({"enabled": false})),
+        ]);
+        let shown = effective_defaults(&harnesses, &|_| None, Some(home.path()));
+        assert_eq!(shown["claude"]["model"], Value::Null);
+        assert_eq!(shown["claude"]["model_source"], "cli_builtin");
+        assert_eq!(shown["codex"]["model_source"], "cli_builtin");
+        assert!(shown.get("omp").is_none());
+        let nowhere = effective_defaults(&enrolled(&[("claude", json!({}))]), &|_| None, None);
+        assert_eq!(nowhere["claude"]["model_source"], "cli_builtin");
+    }
 }
 
 #[cfg(test)]

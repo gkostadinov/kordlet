@@ -1191,7 +1191,7 @@ fn gather(
         match Step::from_v1(probe) {
             Ok(step) => (seams.eligible)(view, config, &step, false, instant)
                 .iter()
-                .map(Worker::to_v1)
+                .map(|w| crate::nodes::with_machine_limit(view, w.to_v1()))
                 .collect(),
             Err(_) => Vec::new(),
         }
@@ -1446,7 +1446,7 @@ fn refresh_one(ctx: &mut Ctx<'_>, seams: &Seams, tx: &mut Tx, run: &Run, job: &m
             match Step::from_v1(probe) {
                 Ok(step) => (seams.eligible)(view, config, &step, false, instant)
                     .iter()
-                    .map(Worker::to_v1)
+                    .map(|w| crate::nodes::with_machine_limit(view, w.to_v1()))
                     .collect(),
                 Err(_) => Vec::new(),
             }

@@ -59,7 +59,8 @@ fn a_worker_can_plan(view: &dyn View, config: &Config, now: TsUs, card: &Doc) ->
             .iter()
             .filter(|s| s.worker_id.get().map(String::as_str) == Some(id))
             .count() as i64;
-        let capacity = worker.get("capacity").and_then(Value::as_i64).unwrap_or(1);
+        let registered = worker.get("capacity").and_then(Value::as_i64).unwrap_or(1);
+        let capacity = crate::nodes::machine_limit(view, id).map_or(registered, |limit| registered.min(limit));
         let lists = |key: &str, wanted: &str| {
             worker
                 .get(key)
@@ -313,6 +314,31 @@ mod tests {
                 .volatile
                 .contains_key(&("card".to_string(), id, AUTO_CHECKED.to_string()))
         );
+    }
+
+    #[test]
+    fn the_owners_machine_limit_counts_as_the_machines_capacity() {
+        let mut w = World::new();
+        let doubled = json!({"id": "worker", "machine": "local", "harnesses": ["codex", "claude"],
+            "projects": ["demo"], "capacity": 2});
+        w.view.put(&crate::entities::worker::Worker::from_v1(&doubled).unwrap());
+        w.view.put(
+            &crate::entities::node::Node::from_v1(&json!({"id": "worker", "enabled": true, "max_jobs": 1})).unwrap(),
+        );
+        let busy = todo(
+            &mut w,
+            json!({"description": "Occupies the machine", "autopilot": false}),
+        );
+        w.mv(&busy, "plan").unwrap();
+        w.claim().unwrap();
+        let id = todo(&mut w, json!({"description": "Waits for the limit"}));
+        w.tick();
+        assert!(run_of(&w, &id).is_none(), "one job is the machine's limit");
+        w.view.put(
+            &crate::entities::node::Node::from_v1(&json!({"id": "worker", "enabled": true, "max_jobs": 2})).unwrap(),
+        );
+        w.tick();
+        assert!(run_of(&w, &id).is_some(), "a second slot is free under the limit");
     }
 
     #[test]

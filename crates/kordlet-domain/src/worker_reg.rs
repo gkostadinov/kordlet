@@ -160,6 +160,13 @@ pub(crate) fn register_with(
         ("private_history", private_history.clone()),
         ("private_history_node", history_node),
         ("local_harness_profiles", Value::Object(local_profiles)),
+        (
+            "effective_harness_defaults",
+            Value::Object(crate::exec_settings::clean_effective_defaults(
+                body.get("effective_harness_defaults"),
+                &HARNESSES,
+            )),
+        ),
         ("publication_scopes", Value::Array(scopes)),
         ("capabilities", Value::Array(capabilities)),
         (
@@ -444,6 +451,42 @@ mod tests {
             );
         }
         assert!(crate::exec_settings::validate_profile("paseo", &json!({"permission_mode": "accept_edits"})).is_err());
+    }
+
+    // What each agent runs with when the owner leaves a field unset is kept for display; a malformed report is
+    // dropped, never a reason to refuse the worker.
+    #[test]
+    fn registration_keeps_the_effective_defaults_it_can_show_and_drops_the_rest() {
+        let mut w = World::new();
+        let mut body = with("harnesses", json!(["codex", "claude", "paseo"]));
+        body["effective_harness_defaults"] = json!({
+            "claude": {"model": "sonnet", "model_source": "cli_config", "reasoning_effort": null,
+                "reasoning_effort_source": "cli_builtin", "secret": "x"},
+            "paseo": {"provider": "claude", "model": "sonnet", "model_source": "cli_config",
+                "reasoning_effort": "high", "reasoning_effort_source": "worker"},
+            "codex": {"model": "has spaces", "model_source": "worker", "reasoning_effort": "high",
+                "reasoning_effort_source": "made_up"},
+            "gemini": {"model": "x", "model_source": "worker", "reasoning_effort": null,
+                "reasoning_effort_source": "cli_builtin"},
+        });
+        let decision = reg(&mut w, body).unwrap();
+        w.commit(&decision);
+        let doc = dict(&w.view.worker("worker-1").unwrap());
+        assert_eq!(
+            doc["effective_harness_defaults"],
+            json!({
+                "claude": {"model": "sonnet", "model_source": "cli_config", "reasoning_effort": null,
+                    "reasoning_effort_source": "cli_builtin"},
+                "paseo": {"provider": "claude", "model": "sonnet", "model_source": "cli_config",
+                    "reasoning_effort": "high", "reasoning_effort_source": "worker"},
+            })
+        );
+        let mut odd = with("harnesses", json!(["codex"]));
+        odd["effective_harness_defaults"] = json!(["not", "a", "map"]);
+        let decision = reg(&mut w, odd).expect("a malformed report never refuses the worker");
+        w.commit(&decision);
+        let doc = dict(&w.view.worker("worker-1").unwrap());
+        assert_eq!(doc["effective_harness_defaults"], json!({}));
     }
 
     // v1 grants every owner-managed project to its selected workers at start (`projects.initialize`), so a selected

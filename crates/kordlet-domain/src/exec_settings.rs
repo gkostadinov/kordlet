@@ -408,7 +408,94 @@ pub fn defaults_response(view: &dyn View, catalog: &Value) -> Result<Value, Reje
             );
         }
     }
-    Ok(json!({"defaults": defaults, "options": options, "model_catalog": catalog}))
+    Ok(
+        json!({"defaults": defaults, "options": options, "model_catalog": catalog,
+        "machines": machine_defaults(view)}),
+    )
+}
+
+/// Where a worker says a value of its effective defaults came from (the worker's `modes::DEFAULT_SOURCES`).
+const EFFECTIVE_SOURCES: [&str; 4] = ["worker", "env", "cli_config", "cli_builtin"];
+
+/// A worker's report of what each agent runs with when the owner's profile leaves a field unset, as it can be kept:
+/// at most 8 agents of `known`, each with a model and a reasoning effort (an id of at most 120 characters, or null)
+/// and where each came from, and a Paseo session's provider. It is shown to the owner and never decides anything, so
+/// anything else is dropped instead of refusing the registration.
+pub fn clean_effective_defaults(value: Option<&Value>, known: &[&str]) -> Map<String, Value> {
+    let shown = |v: Option<&Value>| match v {
+        Some(Value::String(s))
+            if !s.is_empty()
+                && s.chars().count() <= 120
+                && s.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@' | '[' | ']' | '+')
+                }) =>
+        {
+            Some(Value::String(s.clone()))
+        }
+        _ => None,
+    };
+    let mut out = Map::new();
+    let Some(Value::Object(reported)) = value else {
+        return out;
+    };
+    for (harness, entry) in reported.iter().take(8) {
+        let (true, Some(entry)) = (known.contains(&harness.as_str()), entry.as_object()) else {
+            continue;
+        };
+        let mut clean = Map::new();
+        for field in ["model", "reasoning_effort"] {
+            let source = entry
+                .get(&format!("{field}_source"))
+                .and_then(Value::as_str)
+                .filter(|s| EFFECTIVE_SOURCES.contains(s));
+            let value = shown(entry.get(field));
+            let source = match (&value, source) {
+                (None, _) => "cli_builtin",
+                (Some(_), Some(s)) if s != "cli_builtin" => s,
+                (Some(_), _) => continue,
+            };
+            clean.insert(field.to_string(), value.unwrap_or(Value::Null));
+            clean.insert(format!("{field}_source"), json!(source));
+        }
+        if let Some(provider) = entry
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|p| known.contains(p))
+        {
+            clean.insert("provider".to_string(), json!(provider));
+        }
+        if clean.contains_key("model") && clean.contains_key("reasoning_effort") {
+            out.insert(harness.clone(), Value::Object(clean));
+        }
+    }
+    out
+}
+
+/// Each registered worker's effective defaults (see [`clean_effective_defaults`]), by worker id, for the owner's
+/// settings page: what "Worker default" means on each machine, and what Paseo and OMP run with. Machines that are
+/// removed or take no new work are left out.
+fn machine_defaults(view: &dyn View) -> Value {
+    let mut workers = view.workers();
+    workers.sort_by(|a, b| a.id().cmp(b.id()));
+    // A removed or stopped machine's last report would only blur what the active ones run.
+    let active = |id: &str| {
+        view.node(id).map(|n| n.to_v1()).is_none_or(|node| {
+            !node.get("revoked").is_some_and(truthy) && node.get("enabled") != Some(&Value::Bool(false))
+        })
+    };
+    let rows: Vec<Value> = workers
+        .iter()
+        .filter(|worker| active(worker.id()))
+        .map(|worker| {
+            let doc = crate::lease::dict(worker);
+            json!({
+                "id": worker.id(),
+                "machine": doc.get("machine").cloned().unwrap_or(Value::Null),
+                "effective": doc.get("effective_harness_defaults").cloned().unwrap_or_else(|| json!({})),
+            })
+        })
+        .collect();
+    Value::Array(rows)
 }
 
 /// A decider's `get_defaults`-shaped reply with the facade's own catalog in place of [`empty_catalog`].
@@ -485,6 +572,20 @@ pub fn node_profiles(view: &dyn View, worker_id: &str) -> Result<Map<String, Val
         "execution_profile_updated_at".to_string(),
         node.get("execution_profile_updated_at").cloned().unwrap_or(Value::Null),
     );
+    // How many jobs at once: the owner's limit (`nodes::set`) and what the worker registered as its capacity.
+    out.insert(
+        "max_jobs".to_string(),
+        node.get("max_jobs")
+            .filter(|v| v.is_i64())
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    let capacity = view
+        .worker(worker_id)
+        .and_then(|w| crate::lease::dict(&w).get("capacity").cloned())
+        .filter(Value::is_i64)
+        .unwrap_or(Value::Null);
+    out.insert("capacity".to_string(), capacity);
     Ok(out)
 }
 
@@ -909,6 +1010,69 @@ mod tests {
             effective(&world, "codex"),
             json!({"permission_mode": "full_access", "model": "global-model", "reasoning_effort": "high"})
         );
+    }
+
+    #[test]
+    fn the_defaults_name_what_each_machine_runs_when_a_field_is_left_unset() {
+        let mut world = world();
+        assert_eq!(shown(&world)["machines"], json!([]));
+        // The fixture's node takes no new work; this test needs it active.
+        world.node(json!({"id": "one", "machine": "fixture-node", "projects": ["demo"], "enabled": true}));
+        let effective = json!({"claude": {"model": "sonnet", "model_source": "cli_config",
+            "reasoning_effort": null, "reasoning_effort_source": "cli_builtin"}});
+        for (id, report) in [("two", json!({})), ("one", effective.clone())] {
+            let worker = crate::entities::worker::Worker::from_v1(&json!({"id": id, "machine": format!("{id}-mac"),
+                "harnesses": ["claude"], "effective_harness_defaults": report}))
+            .expect("a worker");
+            world.view.put(&worker);
+        }
+        let other = crate::entities::worker::Worker::from_v1(&json!({"id": "three", "machine": "old"})).unwrap();
+        world.view.put(&other);
+        assert_eq!(
+            shown(&world)["machines"],
+            json!([
+                {"id": "one", "machine": "one-mac", "effective": effective},
+                {"id": "three", "machine": "old", "effective": {}},
+                {"id": "two", "machine": "two-mac", "effective": {}},
+            ])
+        );
+        // A machine that takes no new work, or was removed, is left out.
+        world.node(json!({"id": "two", "machine": "two-mac", "enabled": false}));
+        assert_eq!(
+            shown(&world)["machines"]
+                .as_array()
+                .map(|rows| rows.iter().map(|r| r["id"].clone()).collect::<Vec<_>>()),
+            Some(vec![json!("one"), json!("three")])
+        );
+        // Saving the defaults answers with the same list, so the page keeps showing it.
+        let saved = set_defaults(&mut world, json!({"defaults": {"codex": {"model": "m"}}})).expect("saved");
+        assert_eq!(saved["machines"][0]["effective"], effective);
+    }
+
+    #[test]
+    fn a_kept_report_never_carries_more_than_it_can_show() {
+        let known = ["codex", "claude", "omp", "paseo"];
+        let long = "m".repeat(121);
+        let clean = clean_effective_defaults(
+            Some(&json!({
+                "codex": {"model": long, "model_source": "worker", "reasoning_effort": "high",
+                    "reasoning_effort_source": "cli_builtin"},
+                "omp": {"model": null, "model_source": "worker", "reasoning_effort": null},
+                "paseo": {"provider": "nope", "model": "x", "model_source": "env", "reasoning_effort": "low",
+                    "reasoning_effort_source": "worker"},
+            })),
+            &known,
+        );
+        // A value too long reads as unknown; a value claimed as built-in is dropped with its agent.
+        assert!(clean.get("codex").is_none());
+        assert_eq!(
+            clean["omp"],
+            json!({"model": null, "model_source": "cli_builtin", "reasoning_effort": null,
+                "reasoning_effort_source": "cli_builtin"})
+        );
+        assert_eq!(clean["paseo"].get("provider"), None);
+        assert_eq!(clean["paseo"]["model_source"], "env");
+        assert!(clean_effective_defaults(None, &known).is_empty());
     }
 
     #[test]

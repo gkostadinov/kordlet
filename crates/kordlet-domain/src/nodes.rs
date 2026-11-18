@@ -182,6 +182,12 @@ fn node_or_token(draft: &Draft<'_>, node_id: &str, fresh: Value) -> Option<Map<S
 /// runs and claims nothing new; a revoked node needs a fresh enrollment id.
 pub fn set(ctx: &mut Ctx<'_>, node_id: &str, body: &Map<String, Value>, actor: &str) -> Result<Decision, Rejection> {
     identifier(Some(&json!(node_id)), "node id")?;
+    if body.contains_key("max_jobs") {
+        if body.contains_key("enabled") {
+            return Err(invalid("Set enabled and max_jobs in separate requests"));
+        }
+        return set_max_jobs(ctx, node_id, body.get("max_jobs").unwrap_or(&Value::Null));
+    }
     let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
         return Err(invalid("enabled must be boolean"));
     };
@@ -209,6 +215,62 @@ pub fn set(ctx: &mut Ctx<'_>, node_id: &str, body: &Map<String, Value>, actor: &
         None,
     );
     Ok(done(d, json!({"ok": true, "enabled": enabled})))
+}
+
+/// The most jobs the owner lets a machine run at once (`max_jobs`, 1 to 8), or null for as many as its worker
+/// offers. The scheduler takes the smaller of this and the worker's registered capacity, so a lower number holds
+/// back new claims at once and running jobs finish; more than the worker offers needs more slots on the worker.
+pub const MAX_JOBS_LIMIT: i64 = 8;
+
+/// `POST /api/v1/nodes/<id>` with `{"max_jobs": n | null}` (v2): sets or clears the machine's limit.
+/// The owner's jobs-at-once limit of a machine (`max_jobs` on its node, 1 to 8), if any.
+pub fn machine_limit(view: &dyn crate::view::View, worker_id: &str) -> Option<i64> {
+    view.node(worker_id)
+        .and_then(|n| n.to_v1().get("max_jobs").and_then(Value::as_i64))
+        .filter(|n| (1..=MAX_JOBS_LIMIT).contains(n))
+}
+
+/// A worker document with its `capacity` lowered to its machine's limit: what every check of "is this worker at
+/// capacity" reads (the scheduler, the board, recovery). The limit never raises a capacity.
+pub fn with_machine_limit(view: &dyn crate::view::View, mut worker: Value) -> Value {
+    let id = worker.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    if let (Some(limit), Some(doc)) = (machine_limit(view, &id), worker.as_object_mut()) {
+        let registered = doc.get("capacity").and_then(Value::as_i64);
+        if registered.is_some_and(|c| c > limit) {
+            doc.insert("capacity".to_string(), json!(limit));
+        }
+    }
+    worker
+}
+
+/// The node's own field write is the record: v1 has no event kind for it, and an unknown kind is never emitted.
+fn set_max_jobs(ctx: &mut Ctx<'_>, node_id: &str, value: &Value) -> Result<Decision, Rejection> {
+    let limit = match value {
+        Value::Null => None,
+        Value::Number(n) => match n.as_i64().filter(|n| (1..=MAX_JOBS_LIMIT).contains(n)) {
+            Some(n) => Some(n),
+            None => return Err(invalid("max_jobs must be a whole number from 1 to 8, or null")),
+        },
+        _ => return Err(invalid("max_jobs must be a whole number from 1 to 8, or null")),
+    };
+    let mut d = Draft::new(ctx, Init::File);
+    let stamp = v1_timestamp(ctx.now);
+    let Some(mut node) = node_or_token(
+        &d,
+        node_id,
+        json!({"id": node_id, "created_at": stamp, "revoked": false}),
+    ) else {
+        return Err(Rejection::NotFound);
+    };
+    if node.get("revoked").is_some_and(truthy) {
+        return Err(invalid("Revoked nodes require a fresh enrollment id"));
+    }
+    match limit {
+        Some(n) => node.insert("max_jobs".to_string(), json!(n)),
+        None => node.remove("max_jobs"),
+    };
+    d.put_node(node);
+    Ok(done(d, json!({"ok": true, "max_jobs": limit})))
 }
 
 /// `Management.deregister_node` (`DELETE /api/v1/nodes/<id>`): revokes the node, once it runs nothing.
@@ -667,6 +729,47 @@ mod tests {
         );
         let enabled = set(&mut world, "dynamic", json!({"enabled": true})).expect("enabled");
         assert_eq!(kinds(&enabled), ["node.enabled"]);
+        // The owner's jobs-at-once limit is set and cleared on its own, without touching `enabled`.
+        let limited = set(&mut world, "dynamic", json!({"max_jobs": 2})).expect("limited");
+        assert!(kinds(&limited).is_empty());
+        assert_eq!(limited.reply, Reply::V1(json!({"ok": true, "max_jobs": 2})));
+        let row = world.view.node("dynamic").expect("a node").to_v1();
+        assert_eq!(
+            (row["max_jobs"].clone(), row["enabled"].clone()),
+            (json!(2), json!(true))
+        );
+        set(&mut world, "dynamic", json!({"max_jobs": null})).expect("cleared");
+        assert!(
+            world
+                .view
+                .node("dynamic")
+                .expect("a node")
+                .to_v1()
+                .get("max_jobs")
+                .is_none()
+        );
+        assert_eq!(
+            set(&mut world, "dynamic", json!({"enabled": true, "max_jobs": 2})).map(|_| ()),
+            Err(Rejection::BadRequest(
+                "Set enabled and max_jobs in separate requests".into()
+            ))
+        );
+        set(&mut world, "dynamic", json!({"max_jobs": 2})).expect("limited again");
+        assert_eq!(machine_limit(&world.view, "dynamic"), Some(2));
+        assert_eq!(machine_limit(&world.view, "static"), None);
+        for (registered, shown) in [(json!(3), json!(2)), (json!(1), json!(1)), (Value::Null, Value::Null)] {
+            let worker = with_machine_limit(&world.view, json!({"id": "dynamic", "capacity": registered}));
+            assert_eq!(worker["capacity"], shown, "the limit only lowers");
+        }
+        set(&mut world, "dynamic", json!({"max_jobs": null})).expect("cleared again");
+        for bad in [json!(0), json!(9), json!(1.5), json!("2"), json!(true)] {
+            assert_eq!(
+                set(&mut world, "dynamic", json!({"max_jobs": bad})).map(|_| ()),
+                Err(Rejection::BadRequest(
+                    "max_jobs must be a whole number from 1 to 8, or null".into()
+                ))
+            );
+        }
         for body in [json!({"enabled": "yes"}), json!({})] {
             assert_eq!(
                 set(&mut world, "dynamic", body).map(|_| ()),

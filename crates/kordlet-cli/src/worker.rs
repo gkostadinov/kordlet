@@ -1352,6 +1352,14 @@ mod live {
             body["projects"] = json!(projects);
             body["project_enrollment"] = self.managed.observations();
             body["local_harness_profiles"] = self.profiles.clone();
+            // Read at every registration (at start, and when the hub's readiness changes): a changed CLI setting
+            // shows once the worker registers again, in practice after it restarts.
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            body["effective_harness_defaults"] = kordlet_worker::execute::modes::effective_defaults(
+                &self.cfg.harnesses,
+                &|name| std::env::var(name).ok(),
+                home.as_deref(),
+            );
             let scopes = self.publication_scopes();
             if !scopes.is_empty()
                 && let Some(list) = body["capabilities"].as_array_mut()

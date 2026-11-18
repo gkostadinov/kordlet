@@ -1,0 +1,6 @@
+# Rust tests added by work package MACHINES-01 (the Machines page shows what each agent really runs with, Paseo and OMP included, and the owner sets how many jobs a machine runs at once), per crate. See docs/v2/README.md.
+package = "MACHINES-01"
+
+[added]
+kordlet-worker = 5
+kordlet-domain = 5

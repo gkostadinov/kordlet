@@ -539,7 +539,12 @@ impl<'a> Pool<'a> {
         if stage == "deploy" && truthy(deploy_worker) && deploy_worker.as_str() != Some(id) {
             return Err("the project deploys from another worker".to_string());
         }
-        let capacity = as_f64(field(w, "capacity")).unwrap_or(0.0);
+        let mut capacity = as_f64(field(w, "capacity")).unwrap_or(0.0);
+        // The owner's limit for the machine (`max_jobs`, see `nodes::set`) lowers what the worker offers, never
+        // raises it.
+        if let Some(limit) = crate::nodes::machine_limit(self.view, id) {
+            capacity = capacity.min(limit as f64);
+        }
         let mine = self
             .running
             .iter()
@@ -1637,6 +1642,37 @@ mod tests {
         j["recovery_target"] = json!({});
         let pinned = fixture::config(json!({"demo": {"stage_workers": {"implement": "worker-2"}}}));
         assert_eq!(ids(&view, &pinned, &j), ["worker-2"]);
+    }
+
+    // The owner's per-machine limit lowers the worker's capacity and never raises it; a cleared limit is the worker's.
+    #[test]
+    fn the_machine_limit_lowers_the_workers_capacity_and_never_raises_it() {
+        let busy = json!({"id": "job-9", "run_id": "run-2", "project": "demo", "stage": "implement", "status": "running",
+            "worker_id": "worker-1", "depends_on": []});
+        let j = job("job-1", "implement", Some("codex"));
+        for (capacity, limit, open) in [
+            (3, None, true),
+            (3, Some(json!(1)), false),
+            (3, Some(json!(2)), true),
+            (1, Some(json!(8)), false),
+            (3, Some(json!(0)), true),
+            (3, Some(json!("2")), true),
+        ] {
+            let mut w = worker("worker-1", &["codex"]);
+            w["capacity"] = json!(capacity);
+            let mut s = state(vec![j.clone(), busy.clone()], vec![w]);
+            let mut node = json!({"id": "worker-1", "enabled": true});
+            if let Some(limit) = limit.clone() {
+                node["max_jobs"] = limit;
+            }
+            s["nodes"] = json!([node]);
+            let view = fixture::view(&s);
+            assert_eq!(
+                !ids(&view, &demo(), &j).is_empty(),
+                open,
+                "capacity {capacity}, limit {limit:?}"
+            );
+        }
     }
 
     #[test]
