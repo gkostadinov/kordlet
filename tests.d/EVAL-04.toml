@@ -1,0 +1,5 @@
+# Rust tests added by work package EVAL-04 (a v1 review that asked for changes is findings, never also a failure), per crate. See docs/v2/README.md.
+package = "EVAL-04"
+
+[added]
+kordlet-eval = 1

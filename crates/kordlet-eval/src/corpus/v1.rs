@@ -67,7 +67,7 @@ pub fn review_findings(job: &Map<String, Value>) -> bool {
     let data = obj(result.get("data"));
     let verdict = result.get("approved").or_else(|| data.get("approved"));
     if let Some(v) = verdict {
-        return v == &Value::Bool(false) && !result.contains_key("error");
+        return v == &Value::Bool(false) && !result.contains_key("error") && !data.contains_key("failure");
     }
     result.get("ok") == Some(&Value::Bool(false))
         && !result.contains_key("error")
@@ -115,12 +115,15 @@ pub fn step_record(id: &str, job: &Map<String, Value>) -> StepRecord {
     let status = text(job, "status").unwrap_or_default();
     let started = time_us(job.get("started_at"));
     let ended = time_us(job.get("completed_at"));
+    let findings = review_findings(job);
     StepRecord {
         id: id.to_string(),
         stage: text(job, "stage").unwrap_or_default(),
-        findings: review_findings(job),
+        findings,
         approved: review_approved(job),
-        failure: failure_of(job, &status),
+        // A review that asked for changes ended as v1 records it (`failed`, `{ok: false, summary}`), but it is findings,
+        // never a failure: otherwise every such review would also mine as an unclassified failure, a code defect.
+        failure: if findings { None } else { failure_of(job, &status) },
         status,
         cycle: job.get("cycle").and_then(Value::as_u64).unwrap_or(0),
         started_us: started,
@@ -656,5 +659,47 @@ mod tests {
             Some("unclassified")
         );
         assert_eq!(failure(json!({"ok": false})).as_deref(), Some("unclassified"));
+    }
+
+    // v1 overwrites a rejected review's result with `{ok: false, summary}` and fails the job: that is findings, and
+    // it mines as findings only, never also as an unclassified failure (a code defect filed as a source card). A
+    // review whose worker failed is still a failure.
+    #[test]
+    fn a_review_that_asked_for_changes_is_findings_never_a_failure() {
+        let review = |result: Value| m(json!({"stage": "review", "status": "failed", "result": result}));
+        let rejected = step_record("j", &review(json!({"ok": false, "summary": "Two tests are missing."})));
+        assert!(rejected.findings);
+        assert_eq!(rejected.failure, None);
+        let broke = step_record("j", &review(json!({"ok": false, "error": "stage_timeout"})));
+        assert!(!broke.findings);
+        assert_eq!(broke.failure.as_deref(), Some("stage_timeout"));
+        // A verdict beside the worker's own failure is the failure.
+        let both = step_record(
+            "j",
+            &review(json!({"ok": false, "data": {"approved": false, "failure": {"code": "stage_timeout"}}})),
+        );
+        assert!(!both.findings);
+        assert_eq!(both.failure.as_deref(), Some("stage_timeout"));
+        let card = CardRecord {
+            card_id: "c".into(),
+            run_id: "r".into(),
+            project: Field::Known("p".into()),
+            executor: Field::Unknown,
+            status: "completed".into(),
+            task: String::new(),
+            created_us: Field::Unknown,
+            closed_us: 0,
+            base: Field::Unknown,
+            accepted: Field::Unknown,
+            changed_files: Vec::new(),
+            accepted_diff: Vec::new(),
+            checks: Vec::new(),
+            steps: vec![rejected],
+            kit: V1_BUILTIN.into(),
+            imported: true,
+            owner_touches: Vec::new(),
+        };
+        let keys: Vec<String> = crate::mine::signals(&card).into_iter().map(|s| s.key).collect();
+        assert_eq!(keys, ["findings:review"]);
     }
 }
