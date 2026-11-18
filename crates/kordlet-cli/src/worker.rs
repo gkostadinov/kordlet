@@ -818,6 +818,7 @@ mod live {
     use kordlet_worker::config::{WorkerConfig, identifier_ok};
     use kordlet_worker::execute::agent::{WorkerHost, project_spec};
     use kordlet_worker::execute::command_stage::commands;
+    use kordlet_worker::hub_bridge::HubLink;
     use kordlet_worker::run_loop;
     use kordlet_worker::v1_client::V1Client;
     use serde_json::{Map, Value, json};
@@ -1205,11 +1206,46 @@ mod live {
         statics: BTreeMap<String, Value>,
         managed: Managed,
         last_hub: Mutex<Option<Instant>>,
+        /// Whether the periodic hub heartbeat's thread is running ([`Live::start_hub_heartbeat`]).
+        hub_running: AtomicBool,
+        /// Set by the `offline` hub heartbeat at shutdown: a periodic `active` one that has not reached the hub yet
+        /// is then dropped, so it never follows the `offline`.
+        hub_stopping: AtomicBool,
+        /// The hub's status and readiness as last read ([`read_hub`]); `None` before the first read.
+        hub_seen: Mutex<Option<(Value, bool)>>,
         /// The hub readiness the controller last accepted from this worker, and when an advertisement was last
         /// tried. The worker advertises again whenever its readiness differs from what the controller holds, so a
         /// hub that came back through any call (not only a heartbeat), or an advertisement the controller did not
         /// take, never leaves managed projects withheld.
         advertised_hub: Mutex<(Option<bool>, Option<Instant>)>,
+    }
+
+    /// The hub link's status and readiness, without waiting for the link while something holds it: a job holds it for
+    /// as long as it runs on a project with a hub resource (taking, keeping and releasing the project's lock), and a
+    /// hub call over ssh can take the hub's whole timeout. A running job's lease heartbeat reads these through the
+    /// heartbeat fields on the v1 path, so waiting here held the lease's renewal back until the job ended and every
+    /// job over the lease's 90 s lost its lease (live, 2026-11-18). While the link is busy the values last read stand
+    /// in; only the very first read waits.
+    pub(crate) fn read_hub(link: &Mutex<HubLink>, seen: &Mutex<Option<(Value, bool)>>) -> (Value, bool) {
+        let now = match link.try_lock() {
+            Ok(link) => Some((link.status().clone(), link.ready())),
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let link = p.into_inner();
+                Some((link.status().clone(), link.ready()))
+            }
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if let Some(now) = now {
+            *seen.lock().unwrap_or_else(|p| p.into_inner()) = Some(now.clone());
+            return now;
+        }
+        if let Some(last) = seen.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            return last;
+        }
+        let link = link.lock().unwrap_or_else(|p| p.into_inner());
+        let first = (link.status().clone(), link.ready());
+        *seen.lock().unwrap_or_else(|p| p.into_inner()) = Some(first.clone());
+        first
     }
 
     impl Live {
@@ -1245,15 +1281,16 @@ mod live {
                 statics: cfg.projects.clone(),
                 managed: Managed::new(cfg, state, worktrees),
                 last_hub: Mutex::new(None),
+                hub_running: AtomicBool::new(false),
+                hub_stopping: AtomicBool::new(false),
+                hub_seen: Mutex::new(None),
                 advertised_hub: Mutex::new((None, None)),
             })
         }
 
+        /// The hub's readiness, without waiting for a busy hub link ([`read_hub`]).
         fn hub_ready(&self) -> bool {
-            self.host
-                .hub
-                .as_ref()
-                .is_some_and(|h| h.lock().unwrap_or_else(|p| p.into_inner()).ready())
+            self.host.hub.as_ref().is_some_and(|h| read_hub(h, &self.hub_seen).1)
         }
 
         /// The publication scopes the worker's own registry enrolls (v1 `_advertise`): public metadata only.
@@ -1330,11 +1367,20 @@ mod live {
             let Some(link) = &self.host.hub else {
                 return;
             };
+            let offline = status == "offline";
+            if offline {
+                self.hub_stopping.store(true, Ordering::SeqCst);
+            }
             let nonce = format!("{:x}", kordlet_proc::continuous_us());
-            let (_, changed) =
-                link.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .heartbeat(status, kordlet_proc::continuous_us(), &nonce);
+            let changed = {
+                let mut link = link.lock().unwrap_or_else(|p| p.into_inner());
+                if !offline && self.hub_stopping.load(Ordering::SeqCst) {
+                    return;
+                }
+                let (_, changed) = link.heartbeat(status, kordlet_proc::continuous_us(), &nonce);
+                *self.hub_seen.lock().unwrap_or_else(|p| p.into_inner()) = Some((link.status().clone(), link.ready()));
+                changed
+            };
             *self.last_hub.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
             if advertise {
                 self.advertise_if_hub_changed(changed);
@@ -1381,9 +1427,26 @@ mod live {
                 .unwrap_or_else(|p| p.into_inner())
                 .is_none_or(|t| t.elapsed() > HUB_EVERY);
             if due && self.host.hub.is_some() {
-                self.hub_heartbeat("active", true);
+                self.start_hub_heartbeat();
             } else if self.host.hub.is_some() {
                 self.advertise_if_hub_changed(false);
+            }
+        }
+
+        /// The periodic hub heartbeat on its own thread: it goes over ssh with the hub's own timeout (up to 100 s),
+        /// and a running job's lease heartbeat calls [`Live::tick`] on the v1 path, so a slow hub must not hold the
+        /// lease's renewal back. At most one runs at a time.
+        fn start_hub_heartbeat(self: &Arc<Self>) {
+            if self.hub_running.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let live = self.clone();
+            let spawned = std::thread::Builder::new().name("hub-heartbeat".into()).spawn(move || {
+                live.hub_heartbeat("active", true);
+                live.hub_running.store(false, Ordering::SeqCst);
+            });
+            if spawned.is_err() {
+                self.hub_running.store(false, Ordering::SeqCst);
             }
         }
 
@@ -1391,7 +1454,7 @@ mod live {
         pub fn heartbeat_fields(&self) -> Map<String, Value> {
             let mut fields = Map::new();
             let hub = match &self.host.hub {
-                Some(link) => link.lock().unwrap_or_else(|p| p.into_inner()).status().clone(),
+                Some(link) => read_hub(link, &self.hub_seen).0,
                 None => json!({"availability": "not_configured"}),
             };
             fields.insert("hub".into(), hub);
@@ -2010,6 +2073,39 @@ pub(crate) mod replay {
 mod evidence_retry_tests {
     use super::*;
     use kordlet_worker::v1_client::ControllerError;
+
+    // LEASE-01: a job holds the hub link for as long as it runs on a project with a hub resource, and a running job's
+    // lease heartbeat reads the hub's status through the heartbeat fields on the v1 path. The read answers with what it
+    // last saw while the link is held, instead of waiting for the job to end (which lost every lease over 90 s).
+    #[test]
+    fn a_held_hub_link_is_read_from_what_was_last_seen_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = Arc::new(std::sync::Mutex::new(HubLink::new(
+            serde_json::json!({}),
+            dir.path(),
+            "worker-1",
+        )));
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (status, ready) = live::read_hub(&link, &seen);
+        assert_eq!(status["reason"], "not_registered");
+        assert!(!ready);
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            Some((status, ready)),
+            "a free link's values are kept"
+        );
+        let last = (serde_json::json!({"availability": "available"}), true);
+        *seen.lock().unwrap() = Some(last.clone());
+        let held = link.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let (link, seen) = (link.clone(), seen.clone());
+            std::thread::spawn(move || tx.send(live::read_hub(&link, &seen)).unwrap());
+        }
+        let answered = rx.recv_timeout(Duration::from_secs(10));
+        drop(held);
+        assert_eq!(answered.expect("answered while the link was held"), last);
+    }
 
     // A hub that came back through any call, or an advertisement the controller did not take, is advertised again
     // until the controller holds the worker's real readiness; a failed try waits a minute.

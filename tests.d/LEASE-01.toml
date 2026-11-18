@@ -1,0 +1,6 @@
+# Rust tests added by work package LEASE-01 (a running job's lease heartbeat no longer waits on the hub link; a late completion refuses the job, not the worker), per crate. See docs/v2/README.md.
+package = "LEASE-01"
+
+[added]
+kordlet-worker = 3
+kordlet-cli = 1

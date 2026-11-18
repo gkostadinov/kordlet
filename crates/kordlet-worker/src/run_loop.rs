@@ -1300,7 +1300,23 @@ impl Supervisor {
             tracing::warn!("the completion receipt could not be written");
             return Err(ControllerError::invalid());
         }
-        self.client.complete(&body)?;
+        match self.client.complete(&body) {
+            Ok(_) => {}
+            // A lease the controller no longer gives this attempt (it expired and the step went on, or it was fenced):
+            // the receipt stays, and the next idle round's flush sets it aside for inspection. Only this job is
+            // refused, not the worker; revoked credentials still stop it at that round's heartbeat.
+            Err(e)
+                if e.status
+                    .is_some_and(|s| crate::receipts::FENCED_RECEIPT_STATUSES.contains(&s)) =>
+            {
+                tracing::warn!(
+                    status = e.status,
+                    "the controller refused this job's completion; receipt kept"
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
         self.receipts.remove(&job.id);
         Ok(())
     }
@@ -1481,11 +1497,21 @@ fn idle_loop(
     ExitReason::Stopped
 }
 
-/// Re-posts waiting receipts and heartbeats the worker (no lease): v1's idle round, kept over link v2 for the
-/// worker's own fields (accounts, hub status, enrollment observations) and the release report.
+/// Heartbeats the worker (no lease) and re-posts waiting receipts: v1's idle round, kept over link v2 for the
+/// worker's own fields (accounts, hub status, enrollment observations) and the release report. The heartbeat goes
+/// first: a worker whose credentials were revoked (403, or 404 for an unknown worker) stops on it with its receipts
+/// kept, rather than having the flush set every waiting receipt aside as refused. Any other failed heartbeat (a
+/// refused observation, a transport error) still lets the receipts go out before its error is answered.
 fn idle_heartbeat(sup: &Supervisor, announced: &mut Option<String>) -> Result<(), ControllerError> {
+    let beat = match sup.client.heartbeat(&Value::Object((sup.heartbeat_fields)())) {
+        Ok(beat) => beat,
+        Err(e) if matches!(e.status, Some(403 | 404)) => return Err(e),
+        Err(e) => {
+            sup.receipts.flush(&sup.client, sup.now_ns())?;
+            return Err(e);
+        }
+    };
     sup.receipts.flush(&sup.client, sup.now_ns())?;
-    let beat = sup.client.heartbeat(&Value::Object((sup.heartbeat_fields)()))?;
     if let Some(release) = reported_release(&beat)
         && announced.as_deref() != Some(release)
     {
@@ -2184,6 +2210,112 @@ pub(crate) mod tests {
         );
         assert_eq!(ran.load(Ordering::SeqCst), 0, "the job is not run again");
         assert_eq!(fake.bodies("/complete").len(), 2);
+        assert!(!dir.path().join("state/receipts/j1.json").exists());
+    }
+
+    #[test]
+    fn a_completion_whose_lease_is_gone_refuses_the_job_not_the_worker() {
+        // The live case: the lease expired while the job ran and the step went on to a new attempt, so the
+        // controller answers the late completion 403. The worker used to stop on it and its supervisor restarted it.
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at_secs(1_000_000);
+        let fake = FakeController::new();
+        fake.answer("/claim", Ok(json!({"job": job("j1", "test")})));
+        fake.answer(
+            "/complete",
+            Err(ControllerError::rejected(403, "Job lease does not belong to worker")),
+        );
+        fake.answer(
+            "/complete",
+            Err(ControllerError::rejected(409, "Job is no longer running")),
+        );
+        let (runner, ran) = stub(true);
+        assert_eq!(
+            run(&config(dir.path()), deps(&fake, &clock, runner, true)),
+            ExitReason::Once
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert!(
+            dir.path().join("state/receipts/j1.json").is_file(),
+            "the receipt is kept"
+        );
+        // The next round's flush posts it once more and sets it aside for inspection.
+        let (runner, ran) = stub(true);
+        assert_eq!(
+            run(&config(dir.path()), deps(&fake, &clock, runner, true)),
+            ExitReason::Once
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "the job is not run again");
+        assert_eq!(fake.bodies("/complete").len(), 2);
+        assert!(!dir.path().join("state/receipts/j1.json").exists());
+        let rejected = std::fs::read_dir(dir.path().join("state/receipts/rejected"))
+            .unwrap()
+            .count();
+        assert_eq!(rejected, 1, "the refused receipt is retained for inspection");
+    }
+
+    #[test]
+    fn revoked_credentials_stop_the_worker_before_its_refused_receipt_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at_secs(1_000_000);
+        let fake = FakeController::new();
+        fake.answer("/claim", Ok(json!({"job": job("j1", "test")})));
+        fake.answer(
+            "/complete",
+            Err(ControllerError::rejected(403, "Invalid worker credential")),
+        );
+        let (runner, _) = stub(true);
+        assert_eq!(
+            run(&config(dir.path()), deps(&fake, &clock, runner, true)),
+            ExitReason::Once
+        );
+        // The next round: the controller refuses the worker itself, at its heartbeat, before any receipt is posted.
+        let fake = FakeController::new();
+        fake.answer("/register", Ok(json!({"ok": true})));
+        fake.answer(
+            "/heartbeat",
+            Err(ControllerError::rejected(403, "Invalid worker credential")),
+        );
+        let (runner, _) = stub(true);
+        assert_eq!(
+            run(&config(dir.path()), deps(&fake, &clock, runner, true)),
+            ExitReason::Rejected(ControllerError::rejected(403, "Invalid worker credential"))
+        );
+        assert!(fake.bodies("/complete").is_empty(), "no receipt was posted");
+        assert!(
+            dir.path().join("state/receipts/j1.json").is_file(),
+            "the receipt is kept"
+        );
+        assert!(!dir.path().join("state/receipts/rejected").exists());
+    }
+
+    #[test]
+    fn a_heartbeat_refused_for_its_observations_still_lets_the_receipts_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at_secs(1_000_000);
+        let fake = FakeController::new();
+        fake.answer("/claim", Ok(json!({"job": job("j1", "test")})));
+        fake.answer("/complete", Err(ControllerError::transport()));
+        let (runner, _) = stub(true);
+        assert_eq!(
+            run(&config(dir.path()), deps(&fake, &clock, runner, true)),
+            ExitReason::Rejected(ControllerError::transport())
+        );
+        assert!(dir.path().join("state/receipts/j1.json").is_file());
+        // The controller refuses the heartbeat's observations (400), which the worker backs off from: the waiting
+        // receipt is posted all the same.
+        let fake = FakeController::new();
+        fake.answer("/register", Ok(json!({"ok": true})));
+        fake.answer(
+            "/heartbeat",
+            Err(ControllerError::rejected(400, "Invalid account observations")),
+        );
+        let (runner, _) = stub(true);
+        assert_eq!(
+            run(&config(dir.path()), deps(&fake, &clock, runner, true)),
+            ExitReason::Rejected(ControllerError::rejected(400, "Invalid account observations"))
+        );
+        assert_eq!(fake.bodies("/complete").len(), 1, "the receipt was posted");
         assert!(!dir.path().join("state/receipts/j1.json").exists());
     }
 
