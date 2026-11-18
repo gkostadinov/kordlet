@@ -631,6 +631,28 @@ export function createHostClient() {
   return {
     async connect() { log({ call: "connect" }); },
     subscribeConnectionStatus() { return () => {}; },
+    async listProjects() {
+      log({ call: "listProjects" });
+      if (scenario === "place_broken") throw new Error("no such request");
+      const key = "remote:github.com/acme/demo";
+      const at = (path) => process.env.FAKE_PASEO_ROOT + path;
+      if (scenario === "place_new") {
+        return { projects: [{ projectId: "p-job", projectKey: key, projectRootPath: at("/jobs/job-1") }] };
+      }
+      return { projects: [
+        { projectId: "p-other", projectKey: "remote:github.com/acme/other", projectRootPath: at("/owner/other") },
+        { projectId: "p-job", projectKey: key, projectRootPath: at("/jobs/job-1") },
+        { projectId: "p-owner", projectKey: key, projectRootPath: at("/owner/demo") },
+      ] };
+    },
+    async addProject(cwd) {
+      log({ call: "addProject", cwd });
+      return { project: { projectId: "p-added", projectKey: "remote:github.com/acme/demo", projectRootPath: cwd }, error: null };
+    },
+    async createWorkspace(input) {
+      log({ call: "createWorkspace", input });
+      return { workspace: { id: "wks_0123456789abcdef", projectId: input.source.projectId }, error: null };
+    },
     async createAgent(request) {
       log({ call: "createAgent", request });
       provider = request.provider;
@@ -759,6 +781,7 @@ export function createHostClient() {
                 .current_dir(dir.path())
                 .env("FAKE_PASEO_SCENARIO", scenario)
                 .env("FAKE_PASEO_LOG", &log)
+                .env("FAKE_PASEO_ROOT", dir.path())
                 .env_remove("PASEO_PASSWORD")
                 .env_remove("PASEO_HOME")
                 .stdin(Stdio::piped())
@@ -780,6 +803,18 @@ export function createHostClient() {
             let start = json!({"type": "start", "package_dir": pkg.to_string_lossy(), "provider": provider,
                 "mode": "plan", "cwd": dir.path().to_string_lossy(), "title": "Card", "labels": {},
                 "prompt": "THE PROMPT", "archive_on_close": false, "permissions": "deny", "deadline_ms": 60000});
+            let mut start = start;
+            if scenario.starts_with("place_") {
+                // The owner's clone and the source checkout are main checkouts; the old job project is a worktree.
+                let root = dir.path();
+                for main in ["owner/demo", "owner/other", "sources/demo"] {
+                    std::fs::create_dir_all(root.join(main).join(".git")).unwrap();
+                }
+                std::fs::create_dir_all(root.join("jobs/job-1")).unwrap();
+                std::fs::write(root.join("jobs/job-1/.git"), "gitdir: /elsewhere\n").unwrap();
+                start["project"] = json!({"key": "remote:github.com/acme/demo",
+                    "root": root.join("sources/demo").to_string_lossy()});
+            }
             let mut bridge = Bridge {
                 stdin: child.stdin.take(),
                 child,
@@ -873,6 +908,46 @@ export function createHostClient() {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+
+    // A job's session joins the owner's project for its repository, never an old per-job project; with none, a
+    // project is added once for the source checkout; a daemon without the project API runs the session as before.
+    #[test]
+    fn a_session_joins_its_repositorys_project_and_adds_one_only_when_none_exists() {
+        let calls_of = |scenario: &str| -> Option<Vec<Value>> {
+            let mut bridge = Bridge::start(scenario)?;
+            bridge.until("started");
+            bridge.send(json!({"type": "stop"}));
+            bridge.until("done");
+            bridge.exit();
+            Some(bridge.calls())
+        };
+        let find = |calls: &[Value], name: &str| calls.iter().find(|c| c["call"] == name).cloned();
+        let Some(existing) = calls_of("place_existing") else {
+            return;
+        };
+        let workspace = find(&existing, "createWorkspace").expect("a workspace");
+        assert_eq!(workspace["input"]["source"]["projectId"], "p-owner");
+        assert_eq!(workspace["input"]["source"]["kind"], "directory");
+        assert!(find(&existing, "addProject").is_none());
+        assert_eq!(
+            find(&existing, "createAgent").unwrap()["request"]["workspaceId"],
+            "wks_0123456789abcdef"
+        );
+        let added = calls_of("place_new").unwrap();
+        let cwd = find(&added, "addProject").unwrap()["cwd"].as_str().unwrap().to_string();
+        assert!(cwd.ends_with("/sources/demo"), "{cwd}");
+        assert_eq!(
+            find(&added, "createWorkspace").unwrap()["input"]["source"]["projectId"],
+            "p-added"
+        );
+        let broken = calls_of("place_broken").unwrap();
+        assert!(find(&broken, "createWorkspace").is_none());
+        assert!(
+            find(&broken, "createAgent").unwrap()["request"]
+                .get("workspaceId")
+                .is_none()
+        );
     }
 
     #[test]

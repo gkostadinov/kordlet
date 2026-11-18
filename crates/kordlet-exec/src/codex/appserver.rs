@@ -233,6 +233,12 @@ struct DeltaBuffer {
 }
 
 /// The protocol state of one app-server session.
+/// The metadata key of a project Kordlet made: the repository key it was made for.
+const REPOSITORY_METADATA: &str = "kordlet.repository";
+
+/// The most projects read from `project/list`, over all its pages.
+const LISTED_PROJECTS: usize = 500;
+
 pub(crate) struct AppServer {
     params: AppParams,
     writer: Option<StdinWriter>,
@@ -241,6 +247,8 @@ pub(crate) struct AppServer {
     calls: HashMap<i64, (String, Option<Vec<Steer>>)>,
     next_id: i64,
     project_id: Option<String>,
+    /// The projects `project/list` has answered so far.
+    listed: Vec<Value>,
     thread: Option<String>,
     active: Option<String>,
     pub(crate) fallback: Option<&'static str>,
@@ -281,6 +289,7 @@ impl AppServer {
             calls: HashMap::new(),
             next_id: 0,
             project_id: None,
+            listed: Vec::new(),
             thread: None,
             active: None,
             fallback: None,
@@ -379,27 +388,77 @@ impl AppServer {
         self.request("thread/start", params, None);
     }
 
+    /// The owner's project for this job's repository, in this order: one rooted at the job's source checkout, one
+    /// Kordlet made for the repository (its `kordlet.repository` metadata), one rooted at another checkout of the same
+    /// repository (the owner's own clone). A job's worktree is never a project of its own.
     fn match_project(&self, result: &Value) -> Option<String> {
         let root = self.params.app_root.as_ref()?.canonicalize().ok()?;
-        for project in result.get("data")?.as_array()?.iter().take(100) {
-            let id = project.get("id").and_then(Value::as_str)?;
-            if !valid_session_id(id) {
-                continue;
-            }
-            let roots = project.get("roots").and_then(Value::as_array)?;
-            let hit = roots.iter().take(16).any(|r| {
-                r.get("path")
+        let key = crate::repo::repo_key(&root);
+        let projects: Vec<(String, Vec<PathBuf>, Option<String>)> = result
+            .get("data")?
+            .as_array()?
+            .iter()
+            .take(LISTED_PROJECTS)
+            .filter_map(|project| {
+                let id = project
+                    .get("id")
                     .and_then(Value::as_str)
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
-                    .and_then(|p| p.canonicalize().ok())
-                    .is_some_and(|p| p == root)
-            });
-            if hit {
-                return Some(id.to_string());
-            }
+                    .filter(|id| valid_session_id(id))?;
+                let roots = project
+                    .get("roots")
+                    .and_then(Value::as_array)
+                    .map(|roots| {
+                        roots
+                            .iter()
+                            .take(16)
+                            .filter_map(|r| r.get("path").and_then(Value::as_str).map(PathBuf::from))
+                            .filter(|p| p.is_absolute())
+                            .filter_map(|p| p.canonicalize().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let made_for = project
+                    .get("metadata")
+                    .and_then(|m| m.get(REPOSITORY_METADATA))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                Some((id.to_string(), roots, made_for))
+            })
+            .collect();
+        if let Some((id, _, _)) = projects.iter().find(|(_, roots, _)| roots.contains(&root)) {
+            return Some(id.clone());
         }
-        None
+        let key = key?;
+        if let Some((id, _, _)) = projects
+            .iter()
+            .find(|(_, _, made)| made.as_deref() == Some(key.as_str()))
+        {
+            return Some(id.clone());
+        }
+        // Only a main checkout stands for the owner's project: a root that is a linked worktree (a job's, kept for a
+        // while after it ran) reads the same repository but is never the project to join.
+        projects
+            .iter()
+            .find(|(_, roots, _)| {
+                roots.iter().any(|r| {
+                    crate::repo::is_main_checkout(r) && crate::repo::repo_key(r).as_deref() == Some(key.as_str())
+                })
+            })
+            .map(|(id, _, _)| id.clone())
+    }
+
+    /// `project/create` for the job's repository when the owner has no project for it: one project per repository,
+    /// rooted at the job's source checkout and marked with its key, so later jobs find it instead of making another.
+    fn create_project_params(&self) -> Option<Value> {
+        // The root as configured: canonicalizing would give Windows' `\\?\` form.
+        let root = self.params.app_root.as_ref().filter(|r| r.is_absolute())?;
+        let key = crate::repo::repo_key(root)?;
+        Some(json!({
+            "idempotencyKey": format!("kordlet:{key}"),
+            "name": crate::repo::repo_name(&key),
+            "roots": [{"path": root}],
+            "metadata": {REPOSITORY_METADATA: key},
+        }))
     }
 
     fn start_turn(&mut self, text: &str, batch: Option<Vec<Steer>>) {
@@ -518,8 +577,44 @@ impl AppServer {
                 }
             }
             "project/list" => {
-                // Without a matching project (or API) the thread starts unassigned, as before.
-                self.project_id = if error { None } else { self.match_project(&result) };
+                // Every page is read before matching (a project made for the repository may be on a later one), up
+                // to LISTED_PROJECTS projects.
+                if !error && let Some(page) = result.get("data").and_then(Value::as_array) {
+                    self.listed.extend(page.iter().take(LISTED_PROJECTS).cloned());
+                }
+                let next = result
+                    .get("nextCursor")
+                    .and_then(Value::as_str)
+                    .filter(|c| !c.is_empty());
+                if !error
+                    && !self.closed
+                    && self.listed.len() < LISTED_PROJECTS
+                    && let Some(cursor) = next
+                {
+                    self.request("project/list", json!({"limit": 100, "cursor": cursor}), None);
+                    return Vec::new();
+                }
+                let listed = json!({"data": std::mem::take(&mut self.listed)});
+                // Without a matching project (or API) one is made for the repository; failing that the thread starts
+                // unassigned, as before.
+                self.project_id = self.match_project(&listed);
+                if self.project_id.is_none()
+                    && !error
+                    && !self.closed
+                    && let Some(params) = self.create_project_params()
+                {
+                    self.request("project/create", params, None);
+                } else if !self.closed {
+                    self.start_thread();
+                }
+            }
+            "project/create" => {
+                self.project_id = result
+                    .get("project")
+                    .and_then(|p| p.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !error && valid_session_id(id))
+                    .map(str::to_string);
                 if !self.closed {
                     self.start_thread();
                 }
@@ -1127,6 +1222,87 @@ mod tests {
         assert_eq!(limits.len(), 1);
         assert_eq!(limits[0].window.as_deref(), Some("codex:primary"));
         assert_eq!(limits[0].utilization, Some(0.4));
+    }
+
+    fn checkout(dir: &std::path::Path, name: &str, origin: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        std::fs::write(
+            path.join(".git/config"),
+            format!("[remote \"origin\"]\n\turl = {origin}\n"),
+        )
+        .unwrap();
+        path.canonicalize().unwrap()
+    }
+
+    fn rooted(app_root: &std::path::Path) -> AppServer {
+        AppServer::new(
+            AppParams {
+                cwd: "/w".into(),
+                prompt: "p".into(),
+                sandbox: "read-only",
+                model: None,
+                effort: None,
+                schema: None,
+                label: String::new(),
+                app_root: Some(app_root.to_path_buf()),
+                envelope: None,
+                token_deltas: false,
+            },
+            0,
+        )
+    }
+
+    // A job's thread joins the owner's project for its repository: the one rooted at the job's source checkout, else
+    // one Kordlet made for the repository, else one rooted at another clone of it; with none, one is made per
+    // repository.
+    #[test]
+    fn a_job_joins_the_owners_project_for_its_repository_and_makes_one_only_when_none_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let clone = checkout(dir.path(), "clone", "https://github.com/acme/demo.git");
+        let mine = checkout(dir.path(), "mine", "git@github.com:Acme/demo.git");
+        let other = checkout(dir.path(), "other", "git@github.com:acme/other.git");
+        let (a, b, c) = ("project-a", "project-b", "project-c");
+        let server = rooted(&clone);
+        let list = |projects: Value| json!({"data": projects});
+        let project = |id: &str, root: &std::path::Path, meta: Value| json!({"id": id, "roots": [{"path": root}], "metadata": meta});
+        // The owner's clone of the same repository is found by its remote.
+        let owned = list(json!([project(a, &other, json!({})), project(b, &mine, json!({}))]));
+        assert_eq!(server.match_project(&owned).as_deref(), Some(b));
+        // A project Kordlet made for the repository comes before another clone.
+        let made = list(json!([
+            project(b, &mine, json!({})),
+            project(c, &other, json!({REPOSITORY_METADATA: "remote:github.com/acme/demo"}))
+        ]));
+        assert_eq!(server.match_project(&made).as_deref(), Some(c));
+        // One rooted at the source checkout itself comes first.
+        let exact = list(json!([project(c, &mine, json!({})), project(a, &clone, json!({}))]));
+        assert_eq!(server.match_project(&exact).as_deref(), Some(a));
+        // A malformed entry does not hide the others.
+        let odd =
+            list(json!([{"id": "not an id", "roots": [{"path": clone}]}, {"id": b}, project(c, &mine, json!({}))]));
+        assert_eq!(server.match_project(&odd).as_deref(), Some(c));
+        // A job worktree of the same repository (its `.git` is a file) is never the project to join.
+        let job = dir.path().join("job");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join(".git"), format!("gitdir: {}\n", clone.join(".git").display())).unwrap();
+        let job = job.canonicalize().unwrap();
+        let worktree_only = list(json!([project(a, &job, json!({}))]));
+        assert_eq!(server.match_project(&worktree_only), None);
+        // None for the repository: one project is made for it, rooted at the source checkout.
+        let none = list(json!([project(a, &other, json!({}))]));
+        assert_eq!(server.match_project(&none), None);
+        assert_eq!(
+            server.create_project_params(),
+            Some(
+                json!({"idempotencyKey": "kordlet:remote:github.com/acme/demo", "name": "demo",
+                "roots": [{"path": clone}], "metadata": {REPOSITORY_METADATA: "remote:github.com/acme/demo"}})
+            )
+        );
+        // A checkout without a remote is never given a made-up project.
+        let bare = dir.path().join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert_eq!(rooted(&bare).create_project_params(), None);
     }
 
     #[test]

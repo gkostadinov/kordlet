@@ -195,6 +195,28 @@ pub struct StartSpec<'a> {
     /// The bridge ends the session itself this long after it starts, before the runner's deadline would kill it and
     /// leave the agent running in the daemon.
     pub deadline_ms: u64,
+    /// Where the session's workspace belongs (see [`Placement`]); without it Paseo files the job's directory as a
+    /// project of its own.
+    pub placement: Option<Placement>,
+}
+
+/// The project a session's workspace joins: the owner's Paseo project whose `projectKey` is the repository's,
+/// rooted at the job's source checkout (`project_root`) or at another main checkout of it (never at a linked
+/// worktree such as an old per-job project), else one added once for the source checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub project_key: String,
+    pub project_root: String,
+}
+
+impl Placement {
+    /// The placement of a session whose source checkout is `app_root`: none when the checkout has no remote.
+    pub fn of(app_root: &std::path::Path) -> Option<Placement> {
+        Some(Placement {
+            project_key: crate::repo::repo_key(app_root)?,
+            project_root: app_root.to_string_lossy().into_owned(),
+        })
+    }
 }
 
 /// The first line the bridge reads.
@@ -223,6 +245,12 @@ pub fn start_line(spec: &StartSpec<'_>) -> String {
         json!(if spec.owner_permissions { "owner" } else { "deny" }),
     );
     line.insert("deadline_ms".into(), json!(spec.deadline_ms));
+    if let Some(placement) = &spec.placement {
+        line.insert(
+            "project".into(),
+            json!({"key": placement.project_key, "root": placement.project_root}),
+        );
+    }
     Value::Object(line).to_string()
 }
 
@@ -381,15 +409,54 @@ mod tests {
             prompt: "Add the feature",
             owner_permissions: false,
             deadline_ms: 1000,
+            placement: None,
         }))
         .unwrap();
         assert_eq!(line["type"], "start");
+        assert!(line.get("project").is_none(), "no placement, no project");
         assert_eq!(line["prompt"], "Add the feature");
         assert_eq!(line["labels"]["kordlet_job"], "job-1");
         assert_eq!(line["permissions"], "deny");
         assert!(line.get("home").is_none() && line.get("thinking").is_none());
         let s: Value = serde_json::from_str(&steer("s1", "go", true)).unwrap();
         assert_eq!(s, json!({"type": "steer", "id": "s1", "text": "go", "interrupt": true}));
+    }
+
+    // A job's session is placed by its source checkout's repository; a checkout without a remote is not placed.
+    #[test]
+    fn a_job_session_is_placed_by_its_source_checkouts_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("sources/demo");
+        std::fs::create_dir_all(source.join(".git")).unwrap();
+        std::fs::write(
+            source.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/acme/demo\n",
+        )
+        .unwrap();
+        let placement = Placement::of(&source).expect("a placement");
+        assert_eq!(placement.project_key, "remote:github.com/acme/demo");
+        assert_eq!(placement.project_root, source.to_string_lossy());
+        assert_eq!(Placement::of(dir.path()), None);
+        let settings = PaseoSettings::from_config(&cfg(json!({"package_dir": "/opt/paseo"}))).unwrap();
+        let line: Value = serde_json::from_str(&start_line(&StartSpec {
+            settings: &settings,
+            provider: settings.provider,
+            model: None,
+            mode: "full",
+            thinking: None,
+            cwd: "/w",
+            title: "Card",
+            labels: BTreeMap::new(),
+            prompt: "p",
+            owner_permissions: false,
+            deadline_ms: 1000,
+            placement: Some(placement.clone()),
+        }))
+        .unwrap();
+        assert_eq!(
+            line["project"],
+            json!({"key": placement.project_key, "root": placement.project_root})
+        );
     }
 
     #[test]

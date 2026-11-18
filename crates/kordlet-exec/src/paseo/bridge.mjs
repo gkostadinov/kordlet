@@ -27,7 +27,7 @@
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { isAbsolute, join } from "node:path";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 
@@ -38,6 +38,8 @@ const NOTE_LIMIT = 2000;
 const TITLE_LIMIT = 200;
 const SETTLE_MS = 300;
 const CONNECT_MS = 15000;
+// How long placing the session's workspace in its project may take before the session starts without it.
+const PLACE_MS = 10_000;
 const CANCEL_MS = 3000;
 const ARCHIVE_MS = 1500;
 const CLOSE_MS = 1000;
@@ -754,6 +756,62 @@ function text(value) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
+
+/** A path's real form, or the path itself when it cannot be resolved. */
+function real(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/** Whether `dir` is a repository's main checkout: its `.git` is a directory, not a linked worktree's `gitdir:` file. */
+function mainCheckout(dir) {
+  try {
+    return statSync(join(dir, ".git")).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The workspace a job's session runs in, so the Paseo app files it under the owner's project for the job's
+ * repository instead of a new project per job folder: a project whose key is the repository's (`project.key`),
+ * rooted at the job's source checkout (`project.root`) or else at another main checkout of the repository, never at a
+ * linked worktree, which is what the old per-job projects are; with none, a project is added once for the source
+ * checkout, and later jobs find it by its root. Anything that fails leaves the session where Paseo would put it on
+ * its own.
+ */
+async function placeWorkspace(project, cwd, title) {
+  const key = text(project?.key);
+  const root = text(project?.root);
+  if (!key || !root || !isAbsolute(root) || !client) return null;
+  try {
+    const listed = await withTimeout(client.listProjects(), PLACE_MS);
+    const projects = (Array.isArray(listed?.projects) ? listed.projects : []).filter(
+      (p) => p?.projectKey === key && typeof p.projectId === "string" && typeof p.projectRootPath === "string",
+    );
+    const source = real(root);
+    let found =
+      projects.find((p) => real(p.projectRootPath) === source) ?? projects.find((p) => mainCheckout(p.projectRootPath));
+    if (!found) {
+      if (closing()) return null;
+      const added = await withTimeout(client.addProject(root), PLACE_MS);
+      found = added?.error ? null : added?.project ?? null;
+      if (!found || typeof found.projectId !== "string") return null;
+    }
+    if (closing()) return null;
+    const made = await withTimeout(
+      client.createWorkspace({ source: { kind: "directory", path: cwd, projectId: found.projectId }, title }),
+      PLACE_MS,
+    );
+    return made?.error ? null : text(made?.workspace?.id) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 async function main() {
   process.on("SIGTERM", () => void fail("terminated", "The session process was asked to stop.", EXIT.failed));
   process.on("SIGINT", () => void fail("terminated", "The session process was interrupted.", EXIT.failed));
@@ -840,6 +898,9 @@ async function main() {
   if (text(start.model)) request.model = text(start.model);
   if (text(start.mode)) request.modeId = text(start.mode);
   if (text(start.thinking)) request.thinkingOptionId = text(start.thinking);
+  const workspaceId = await placeWorkspace(start.project, cwd, request.title);
+  if (closing()) return;
+  if (workspaceId) request.workspaceId = workspaceId;
   let agent;
   try {
     agent = await client.createAgent(request);

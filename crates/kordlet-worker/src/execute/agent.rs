@@ -135,6 +135,7 @@ impl DriverFactory for SystemDrivers {
             // any sandbox layer, since none would reach the agent.
             "paseo" => {
                 let mut opts = kordlet_exec::paseo::driver::PaseoOptions::system(config, sandbox.layer);
+                opts.app_root = sandbox.app_root.clone();
                 opts.child_env = sandbox.env.clone();
                 Ok(Box::new(kordlet_exec::paseo::driver::PaseoBridge::new(opts)))
             }

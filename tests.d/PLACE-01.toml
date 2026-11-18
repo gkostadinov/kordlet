@@ -1,0 +1,5 @@
+# Rust tests added by work package PLACE-01 (a job's Codex thread and Paseo session join the owner's project for the job's repository, and a project is made only when none exists), per crate. See docs/v2/README.md.
+package = "PLACE-01"
+
+[added]
+kordlet-exec = 5

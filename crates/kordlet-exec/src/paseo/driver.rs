@@ -88,6 +88,8 @@ pub struct PaseoOptions {
     pub entropy: Arc<Mutex<Box<dyn Entropy>>>,
     /// Where each session's private bridge directory is made (the system's temporary directory by default).
     pub scratch: PathBuf,
+    /// The checkout the job's worktree was made from: its repository picks the Paseo project the session joins.
+    pub app_root: Option<PathBuf>,
 }
 
 impl PaseoOptions {
@@ -103,6 +105,7 @@ impl PaseoOptions {
             clock: Arc::new(kordlet_proc::clock::SystemClock),
             entropy: Arc::new(Mutex::new(Box::new(kordlet_secrets::sign::OsEntropy))),
             scratch: std::env::temp_dir(),
+            app_root: None,
         }
     }
 }
@@ -970,6 +973,7 @@ impl Executor for PaseoBridge {
                 prompt: &spec.prompt,
                 owner_permissions: cfg.approvals == Approvals::External,
                 deadline_ms: bridge_ms,
+                placement: self.opts.app_root.as_deref().and_then(wire::Placement::of),
             });
             let mut secrets = spec.secrets.clone();
             secrets.retain(|s| s.chars().count() >= 6);

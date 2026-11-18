@@ -14,6 +14,7 @@ pub mod omp;
 pub mod paseo;
 pub mod probe;
 pub mod registry;
+pub mod repo;
 pub mod session_links;
 pub mod steer;
 pub mod usage;
