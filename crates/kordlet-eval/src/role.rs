@@ -5039,8 +5039,9 @@ mod tests {
         }
     }
 
-    // Runs and steps carry the ids Kordlet mints (`run-` and `job-` with 32 lower hex characters). The view's masking
-    // once took those for credentials, so every run folded into one `[redacted]` run and the corpus held one card.
+    // Runs, steps and projects carry the ids Kordlet mints (`run-` and `job-` with 32 lower hex characters, `repo-`
+    // with a slug and 8). The view's masking once took those for credentials, so every run folded into one
+    // `[redacted]` run of no project and the corpus held one card, in the global scope.
     #[test]
     fn runs_with_real_ids_are_folded_apart() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5059,7 +5060,7 @@ mod tests {
                 seq + 1,
                 "run",
                 &run,
-                serde_json::json!({"project": "demo", "idea": format!("task {i}"), "status": "completed",
+                serde_json::json!({"project": "repo-owner-some-longer-app-0123abcd", "idea": format!("task {i}"), "status": "completed",
                     "created_at": closed - 3_600.0, "completed_at": closed}),
                 None,
             ));
@@ -5086,7 +5087,10 @@ mod tests {
                 "each card keeps its own step"
             );
         }
-        let cases = o.store().cases("project:demo", crate::store::ALL_SPLITS).unwrap();
+        let cases = o
+            .store()
+            .cases("project:repo-owner-some-longer-app-0123abcd", crate::store::ALL_SPLITS)
+            .unwrap();
         let cards: BTreeSet<&str> = cases
             .iter()
             .filter(|c| c.kind == "replay.implement")

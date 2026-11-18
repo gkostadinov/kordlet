@@ -58,10 +58,21 @@ fn lower_hex(w: &str) -> bool {
     w.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
 }
 
-/// A Kordlet entity id: a prefix of [`ENTITY_IDS`], a dash and exactly that prefix's number of lower hex characters.
-/// Nothing else with a prefix is let through: a provider key with a known prefix is caught before this, and any other
-/// prefix or length stays masked.
+/// A Kordlet entity id: a prefix of [`ENTITY_IDS`], a dash and exactly that prefix's number of lower hex characters;
+/// or a repository project's id, `repo-`, a slug of lower-case letters, digits and single dashes (at most 70; v1 may
+/// leave one at its end), a dash and 8 lower hex characters (`kordlet_domain::projects`). Nothing else with a prefix is let through: a provider key
+/// with a known prefix is caught before this, and any other prefix or length stays masked.
 fn entity_id(w: &str) -> bool {
+    if let Some((slug, hash)) = w.strip_prefix("repo-").and_then(|r| r.rsplit_once('-')) {
+        return hash.len() == 8
+            && lower_hex(hash)
+            && (1..=70).contains(&slug.len())
+            && !slug.starts_with('-')
+            && !slug.contains("--")
+            && slug
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    }
     w.split_once('-').is_some_and(|(prefix, rest)| {
         ENTITY_IDS.iter().any(|(p, len)| *p == prefix && rest.len() == *len) && lower_hex(rest)
     })
@@ -279,6 +290,10 @@ mod tests {
             "card-0a1b2c3d4e5f60718293a4b5c6d7e8f9",
             "job-0a1b2c3d4e5f60718293a4b5c6d7e8f9",
             "catalog-0c2a4339f6d9481bae43ae1d",
+            "repo-example-owner-project-39915762",
+            "repo-someone-a-much-longer-repository-name-0123abcd",
+            // v1 cuts the slug at 70 after trimming its dashes, so a cut on a dash leaves one before the hash.
+            "repo-someone-a-much-longer-repository-name-cut-on-a-dash--0123abcd",
         ] {
             assert_eq!(mask(&format!("for {id}.")), format!("for {id}."), "{id}");
         }
@@ -287,6 +302,9 @@ mod tests {
             "run-0a1b2c3d4e5f60718293a4b5c6d7e8f9a1",
             "msg-0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
             "run-0A1B2C3D4E5F60718293A4B5C6D7E8F9",
+            "repo-Example-Owner-Project2-39915762",
+            "repo-example-owner-project-3991576z",
+            "repo-example-owner-project-399157621234",
             "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
         ] {
             assert!(!mask(lookalike).contains(lookalike), "{lookalike}");
