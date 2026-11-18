@@ -115,6 +115,7 @@ fn write_bridge(scratch: &Path, entropy: &Mutex<Box<dyn Entropy>>) -> std::io::R
     let mut name = [0u8; 12];
     lock(entropy).fill(&mut name);
     let dir = scratch.join(format!("kordlet-paseo-{}", hex::encode(name)));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {

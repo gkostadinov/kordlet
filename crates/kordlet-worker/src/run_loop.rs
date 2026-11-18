@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -421,6 +421,10 @@ pub struct LinkDeps {
     pub replay: Option<Arc<ReplayAttester>>,
     /// What the worker attests of its routes in its beats (P5-01).
     pub routes: Option<Arc<RouteAttester>>,
+    /// The capacity the controller should hold for this worker, shared with whatever registers the worker again
+    /// later (a managed project's sync, a hub readiness change): the link's slots while it speaks link v2, 1 after a
+    /// fallback. A later registration that sent its own capacity 1 would otherwise take every slot but one away.
+    pub registered_capacity: Arc<AtomicUsize>,
 }
 
 /// How often the worker runs its canary and egress canary again: a little under a day, so the pass the controller
@@ -730,6 +734,8 @@ pub(crate) struct Linked {
     /// Held while registering with capacity 1: the fallback and the idle loop may both try at once, and the worker
     /// registers once.
     registering_v1: Mutex<()>,
+    /// The capacity a later registration sends ([`LinkDeps::registered_capacity`]): 1 from the fallback on.
+    registered_capacity: Arc<AtomicUsize>,
     /// This node's identifier, which an environment's `health_from` names (`node:<id>`).
     node: String,
     /// The worker's local project enrollment: a probe is made only of a health address enrolled here.
@@ -794,6 +800,7 @@ impl Linked {
             return;
         }
         tracing::info!("the controller has no link v2; going back to the v1 protocol with capacity 1");
+        self.registered_capacity.store(1, Ordering::SeqCst);
         self.down.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.register_v1();
     }
@@ -1397,6 +1404,7 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
         l.runners.truncate(MAX_CAPACITY - 1);
         let capacity = l.runners.len() + 1;
         register_body["capacity"] = json!(capacity);
+        l.registered_capacity.store(capacity, Ordering::SeqCst);
         (l, capacity)
     });
     if let Err(e) = client.register(&register_body) {
@@ -1444,6 +1452,7 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
                     v1_register,
                     registered_v1: AtomicBool::new(false),
                     registering_v1: Mutex::new(()),
+                    registered_capacity: l.registered_capacity,
                     node: cfg.id.clone(),
                     projects: cfg.projects.clone(),
                     health: l.health,
@@ -2508,6 +2517,18 @@ pub(crate) mod tests {
         gate: &Gate,
         slots: usize,
     ) -> (Arc<AtomicBool>, std::thread::JoinHandle<ExitReason>) {
+        linked_worker_sharing(dir, fake, net, gate, slots, Arc::new(AtomicUsize::new(1)))
+    }
+
+    /// [`linked_worker`], sharing `registered` as the worker's registered capacity.
+    fn linked_worker_sharing(
+        dir: &std::path::Path,
+        fake: &Arc<FakeController>,
+        net: &Arc<crate::link::fake::FakeLink>,
+        gate: &Gate,
+        slots: usize,
+        registered: Arc<AtomicUsize>,
+    ) -> (Arc<AtomicBool>, std::thread::JoinHandle<ExitReason>) {
         let clock = ManualClock::at_secs(1_000_000);
         let mut d = deps(fake, &clock, Box::new(gate.clone()), false);
         let spool = crate::spool::Spool::open(&dir.join("spool"), 1).unwrap();
@@ -2519,6 +2540,7 @@ pub(crate) mod tests {
             health: None,
             replay: None,
             routes: None,
+            registered_capacity: registered,
         });
         let stop = d.stop.clone();
         let cfg = config(dir);
@@ -2590,6 +2612,7 @@ pub(crate) mod tests {
             health: Some(health.clone()),
             replay: None,
             routes: None,
+            registered_capacity: Arc::new(AtomicUsize::new(1)),
         });
         let stop = d.stop.clone();
         let mut cfg = config(dir.path());
@@ -2885,12 +2908,18 @@ pub(crate) mod tests {
             fake.answer("/claim", Ok(json!({"job": far_job(id)})));
         }
         let gate = Gate::default();
-        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 3);
+        let shared = Arc::new(AtomicUsize::new(1));
+        let (stop, worker) = linked_worker_sharing(dir.path(), &fake, &net, &gate, 3, shared.clone());
         assert!(
             wait_until(10, || gate.running.load(Ordering::SeqCst) == 3),
             "three attempts held at once"
         );
         assert!(wait_until(10, || held_in_beats(&net) == 3));
+        assert_eq!(
+            shared.load(Ordering::SeqCst),
+            3,
+            "a later registration sends the link's capacity"
+        );
         // The controller hands back to v1: every link route answers 404 from now on.
         net.gone.store(true, Ordering::SeqCst);
         let beaten = |job: &str| fake.bodies("/heartbeat").iter().any(|b| b["job_id"] == job);
@@ -2913,6 +2942,11 @@ pub(crate) mod tests {
         stop.store(true, Ordering::SeqCst);
         assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
 
+        assert_eq!(
+            shared.load(Ordering::SeqCst),
+            1,
+            "after the fallback a later registration sends capacity 1"
+        );
         let registered = fake.bodies("/register");
         assert_eq!(
             (registered[0]["capacity"].clone(), registered[1]["capacity"].clone()),

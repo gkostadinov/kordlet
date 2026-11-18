@@ -757,6 +757,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
             health: Some(Arc::new(NetHealth::new(grant.clone(), runtime.handle().clone()))),
             replay: replay_attester,
             routes: route_attester,
+            registered_capacity: live.registered_capacity(),
         }),
     };
     let reason = run_loop::run(&cfg, deps);
@@ -809,7 +810,7 @@ fn this_version() -> &'static str {
 mod live {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -829,6 +830,12 @@ mod live {
     const HUB_EVERY: Duration = Duration::from_secs(180);
     /// A failed advertisement of a changed hub readiness is tried again at most this often.
     const READVERTISE_EVERY: Duration = Duration::from_secs(60);
+
+    /// The capacity a registration sends: what the run loop registered (`LinkDeps::registered_capacity`), within
+    /// what the controller accepts.
+    pub(crate) fn sent_capacity(registered: &AtomicUsize) -> usize {
+        registered.load(Ordering::SeqCst).clamp(1, run_loop::MAX_CAPACITY)
+    }
 
     /// Whether a registration body says the hub is ready.
     pub(crate) fn advertised_ready(body: &Value) -> bool {
@@ -1218,6 +1225,9 @@ mod live {
         /// hub that came back through any call (not only a heartbeat), or an advertisement the controller did not
         /// take, never leaves managed projects withheld.
         advertised_hub: Mutex<(Option<bool>, Option<Instant>)>,
+        /// The capacity the run loop registered (`LinkDeps::registered_capacity`): every later registration sends it,
+        /// so a project sync or a hub change never takes a link v2 worker's slots back to 1 (live, 2026-11-18).
+        registered_capacity: Arc<AtomicUsize>,
     }
 
     /// The hub link's status and readiness, without waiting for the link while something holds it: a job holds it for
@@ -1285,7 +1295,13 @@ mod live {
                 hub_stopping: AtomicBool::new(false),
                 hub_seen: Mutex::new(None),
                 advertised_hub: Mutex::new((None, None)),
+                registered_capacity: Arc::new(AtomicUsize::new(1)),
             })
+        }
+
+        /// The capacity the run loop registers and every later registration sends, shared with the run loop.
+        pub fn registered_capacity(&self) -> Arc<AtomicUsize> {
+            self.registered_capacity.clone()
         }
 
         /// The hub's readiness, without waiting for a busy hub link ([`read_hub`]).
@@ -1342,6 +1358,7 @@ mod live {
                 super::this_version(),
                 hub_ready,
             );
+            body["capacity"] = json!(sent_capacity(&self.registered_capacity));
             let projects: Vec<String> = self
                 .host
                 .projects()
@@ -1402,17 +1419,27 @@ mod live {
             body
         }
 
-        /// Registers the current advertisement; on success the controller holds its hub readiness.
+        /// Registers the current advertisement; on success the controller holds its hub readiness. When the run loop
+        /// changed the registered capacity while this was on its way (a link fallback registering capacity 1), it
+        /// registers once more, so the last registration the controller takes carries the capacity that stands.
         fn register(&self) {
-            let body = self.advertise();
-            let ready = advertised_ready(&body);
-            self.advertised_hub.lock().unwrap_or_else(|p| p.into_inner()).1 = Some(Instant::now());
-            match self.client.register(&body) {
-                Ok(_) => self.advertised_hub.lock().unwrap_or_else(|p| p.into_inner()).0 = Some(ready),
-                Err(e) => tracing::warn!(
-                    status = e.status,
-                    "the controller refused the worker's new advertisement"
-                ),
+            for _ in 0..2 {
+                let body = self.advertise();
+                let ready = advertised_ready(&body);
+                self.advertised_hub.lock().unwrap_or_else(|p| p.into_inner()).1 = Some(Instant::now());
+                match self.client.register(&body) {
+                    Ok(_) => self.advertised_hub.lock().unwrap_or_else(|p| p.into_inner()).0 = Some(ready),
+                    Err(e) => {
+                        tracing::warn!(
+                            status = e.status,
+                            "the controller refused the worker's new advertisement"
+                        );
+                        return;
+                    }
+                }
+                if body["capacity"] == json!(sent_capacity(&self.registered_capacity)) {
+                    return;
+                }
             }
         }
 
@@ -2113,6 +2140,22 @@ mod evidence_retry_tests {
         let answered = rx.recv_timeout(Duration::from_secs(10));
         drop(held);
         assert_eq!(answered.expect("answered while the link was held"), last);
+    }
+
+    // Every later registration (a managed project's sync, a hub change) sends the capacity the run loop registered:
+    // the link's slots, or 1 after a fallback. It sent capacity 1 before, so a link v2 worker with four slots was
+    // held at one by the controller from its first project sync on (live, 2026-11-18).
+    #[test]
+    fn a_later_registration_keeps_the_capacity_the_run_loop_registered() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let registered = AtomicUsize::new(1);
+        assert_eq!(live::sent_capacity(&registered), 1);
+        registered.store(4, Ordering::SeqCst);
+        assert_eq!(live::sent_capacity(&registered), 4);
+        registered.store(0, Ordering::SeqCst);
+        assert_eq!(live::sent_capacity(&registered), 1);
+        registered.store(99, Ordering::SeqCst);
+        assert_eq!(live::sent_capacity(&registered), kordlet_worker::run_loop::MAX_CAPACITY);
     }
 
     // A hub that came back through any call, or an advertisement the controller did not take, is advertised again

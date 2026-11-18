@@ -1,0 +1,5 @@
+# Rust tests added by work package CAP-01 (every later registration of a link v2 worker sends the capacity the run loop registered, never 1), per crate. See docs/v2/README.md.
+package = "CAP-01"
+
+[added]
+kordlet-cli = 1
