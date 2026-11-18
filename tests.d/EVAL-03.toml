@@ -1,0 +1,5 @@
+# Rust tests added by work package EVAL-03 (what the verifier lane measured survives an eval restart), per crate. See docs/v2/README.md.
+package = "EVAL-03"
+
+[added]
+kordlet-eval = 1

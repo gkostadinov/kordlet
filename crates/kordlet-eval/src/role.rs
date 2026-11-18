@@ -102,7 +102,8 @@ use std::time::Duration;
 use kordlet_net::LiveGrant;
 use serde_json::{Map, Value, json};
 
-use crate::corpus::oracle::{CardRecord, CaseKind, CaseState, assess, build_cases, bundle, min_cases, scope_of};
+use crate::corpus::admit::CheckResult;
+use crate::corpus::oracle::{CardRecord, CaseKind, CaseState, Field, assess, build_cases, bundle, min_cases, scope_of};
 use crate::corpus::split::{GATE_DAYS, Split, assign_split};
 use crate::corpus::v1::{IMPORT_CAUSE, V1_BUILTIN, card_record, is_terminal};
 use crate::isolation::{IsolationLevel, ReadProbe, attest};
@@ -932,6 +933,8 @@ pub struct Observer {
     waiting: BTreeMap<String, String>,
     /// Cards whose accepted change the lane's mirror could not give, since when: held up to [`CHANGE_WAIT_US`].
     change_waits: BTreeMap<String, i64>,
+    /// Per project, the oracle the lane measures with ([`oracle_fingerprint`]): kept measurements need the same one.
+    oracle_fingerprints: BTreeMap<String, String>,
     /// When every scope was last observed (rates move with time even when no case changed).
     observed_all_us: Option<i64>,
     /// The improver's model; without one an improver step in `shadow` or `auto` is skipped and counted.
@@ -1284,6 +1287,38 @@ pub const MAX_ORACLE_ATTEMPTS: u32 = 3;
 /// How long a card waits for the lane's mirror to hold its commits before it is unscored and retires: the mirror is
 /// fetched every few minutes, so a commit missing for three days is one it will not get.
 pub const CHANGE_WAIT_US: i64 = 3 * 86_400_000_000;
+
+/// Per run, what the verifier lane measured for its card (`{"base", "accepted", "oracle", "changed_files",
+/// "accepted_diff", "checks"}`), so a restart reuses it instead of measuring every held card again. The change read
+/// from the mirror is reused while the card's commits are the same; the checks also need the project's oracle (its
+/// checks' names and arguments) to be the one they were measured with. A retired card's fact is emptied.
+pub const MEASURED_FACT: &str = "loop:measured:";
+
+/// A project's oracle as the measurements depend on it: its checks' names and arguments, in order.
+pub fn oracle_fingerprint(source: &OracleSource) -> String {
+    let checks: Vec<Value> = source.checks.iter().map(|c| json!([c.name, c.argv])).collect();
+    Value::Array(checks).to_string()
+}
+
+fn check_json(c: &CheckResult) -> Value {
+    json!({"name": c.name, "fail_to_pass": c.fail_to_pass, "accepted_runs": c.accepted_runs, "base_passed": c.base_passed})
+}
+
+fn check_from(v: &Value) -> Option<CheckResult> {
+    let runs = v.get("accepted_runs")?.as_array()?;
+    let run = |i: usize| runs.get(i).and_then(Value::as_bool);
+    (runs.len() == 3).then_some(())?;
+    Some(CheckResult {
+        name: v.get("name")?.as_str()?.to_string(),
+        fail_to_pass: v.get("fail_to_pass")?.as_bool()?,
+        accepted_runs: [run(0)?, run(1)?, run(2)?],
+        base_passed: v.get("base_passed")?.as_bool()?,
+    })
+}
+
+fn strings(v: Option<&Value>) -> Option<Vec<String>> {
+    v?.as_array()?.iter().map(|s| s.as_str().map(str::to_string)).collect()
+}
 /// How long a finished card must be quiet in the journal before the role retires it from memory.
 pub const QUIET_US: i64 = 10 * 60 * 1_000_000;
 /// How often every scope is observed again although none of its cases changed.
@@ -1331,6 +1366,7 @@ impl Observer {
             unscored: BTreeMap::new(),
             waiting: BTreeMap::new(),
             change_waits: BTreeMap::new(),
+            oracle_fingerprints: BTreeMap::new(),
             observed_all_us: None,
             improver: None,
             workspace_improver: None,
@@ -1751,6 +1787,84 @@ impl Observer {
         self
     }
 
+    /// The oracles the lane measures with, so a kept measurement is reused only under the oracle it was taken with.
+    pub fn with_oracle_sources(mut self, sources: &[OracleSource]) -> Observer {
+        self.oracle_fingerprints = sources
+            .iter()
+            .map(|s| (s.project.clone(), oracle_fingerprint(s)))
+            .collect();
+        self
+    }
+
+    fn oracle_of(&self, card: &CardRecord) -> String {
+        card.project
+            .known()
+            .and_then(|p| self.oracle_fingerprints.get(p))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Puts back what the lane measured for `card` before a restart ([`MEASURED_FACT`]): the change read from the
+    /// mirror while the card's commits are the same, and the checks while its oracle is too. An unreadable fact is
+    /// ignored (the card is measured again).
+    fn restore_measured(&self, card: &mut CardRecord) {
+        let Some(text) = self.store.meta(&format!("{MEASURED_FACT}{}", card.run_id)) else {
+            return;
+        };
+        let Ok(kept) = serde_json::from_str::<Value>(&text) else {
+            return;
+        };
+        let same = |key: &str, field: &Field<String>| {
+            kept.get(key).and_then(Value::as_str) == field.known().map(String::as_str)
+        };
+        if !same("base", &card.base) || !same("accepted", &card.accepted) || card.accepted.known().is_none() {
+            return;
+        }
+        if card.changed_files.is_empty()
+            && let (Some(files), Some(diff)) = (strings(kept.get("changed_files")), strings(kept.get("accepted_diff")))
+        {
+            card.changed_files = files;
+            if card.accepted_diff.is_empty() {
+                card.accepted_diff = diff;
+            }
+        }
+        if card.checks.is_empty() && kept.get("oracle").and_then(Value::as_str) == Some(self.oracle_of(card).as_str()) {
+            let checks: Option<Vec<CheckResult>> = kept
+                .get("checks")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().map(check_from).collect())
+                .unwrap_or(Some(Vec::new()));
+            if let Some(checks) = checks {
+                card.checks = checks;
+            }
+        }
+    }
+
+    /// Keeps what the lane measured for `card` ([`MEASURED_FACT`]). A failed write is not fatal: the card is only
+    /// measured again after a restart.
+    fn keep_measured(&self, card: &CardRecord) {
+        let Some(accepted) = card.accepted.known() else {
+            return;
+        };
+        let fact = json!({
+            "base": card.base.known(),
+            "accepted": accepted,
+            "oracle": self.oracle_of(card),
+            "changed_files": card.changed_files,
+            "accepted_diff": card.accepted_diff,
+            "checks": card.checks.iter().map(check_json).collect::<Vec<_>>(),
+        });
+        if let Err(e) = self
+            .store
+            .record_fact(&format!("{MEASURED_FACT}{}", card.run_id), &fact.to_string())
+        {
+            eprintln!(
+                "kordlet eval: what the lane measured for {} could not be kept: {e}",
+                card.run_id
+            );
+        }
+    }
+
     /// Fills `card.checks` from the verifier lane when one of its replay cases awaits it; answers why the oracle
     /// is unscored when its run failed.
     fn measure(&mut self, card: &mut CardRecord, now_us: i64) -> Option<String> {
@@ -1912,9 +2026,16 @@ impl Observer {
             if self.effective_mode(&scope).0 == Mode::Off {
                 continue;
             }
+            let held = self.cards.contains_key(&run);
+            if !held && self.lane.is_some() {
+                // First seen by this process: what the lane measured before a restart stays with the card.
+                self.restore_measured(&mut card);
+            }
             if let Some((known, _)) = self.cards.get(&run) {
-                // Measured before: the measurements stay with the card.
-                if card.checks.is_empty() && !known.checks.is_empty() {
+                // Measured before: the measurements stay with the card while its commits are the same (a reopened
+                // card with a new head is measured again).
+                let same_commits = card.accepted == known.accepted && card.base == known.base;
+                if card.checks.is_empty() && !known.checks.is_empty() && same_commits {
                     card.checks = known.checks.clone();
                 }
                 // So does the change read from the mirror for a card that recorded none.
@@ -1925,7 +2046,11 @@ impl Observer {
                     }
                 }
             }
+            let before = (card.changed_files.len(), card.checks.len());
             let unscored = self.measure(&mut card, now_us);
+            if (card.changed_files.len(), card.checks.len()) != before {
+                self.keep_measured(&card);
+            }
             let split = assign_split(&card.card_id, card.closed_us, now_us);
             report.cases += self.record_card(&card, split, now_us, unscored.as_deref())?;
             report.cards += 1;
@@ -2012,6 +2137,13 @@ impl Observer {
                 self.folded.drop_run(&run);
                 self.unscored.remove(&run);
                 self.waiting.remove(&run);
+                let key = format!("{MEASURED_FACT}{run}");
+                if self.store.meta(&key).is_some_and(|v| !v.is_empty()) {
+                    // A retired card is never measured again: its kept measurements go (the store has no delete).
+                    if let Err(e) = self.store.record_fact(&key, "") {
+                        eprintln!("kordlet eval: the kept measurements of {run} could not be emptied: {e}");
+                    }
+                }
                 touched_scopes.insert(scope);
             }
         }
@@ -3920,7 +4052,7 @@ pub fn run_with(grant: LiveGrant, config: &Path, lane: LaneFactory<'_>, material
         }
     }
     match lane(&parsed) {
-        Ok(Some(l)) => observer = observer.with_oracle_lane(l),
+        Ok(Some(l)) => observer = observer.with_oracle_lane(l).with_oracle_sources(&parsed.oracles),
         Ok(None) => {}
         Err(e) => {
             eprintln!("kordlet eval: the verifier lane cannot start: {e}");
@@ -5279,6 +5411,163 @@ mod tests {
                 Some("the task text contains the accepted diff".to_string())
             )),
             "{cases:?}"
+        );
+    }
+
+    // What the lane measured is kept in `eval.db`: a restart reuses it rather than measuring every held card again
+    // (each costs the lane minutes). The change read from the mirror is reused while the commits are the same, the
+    // checks only under the oracle they were measured with; a retired card's kept measurements are emptied.
+    #[test]
+    fn what_the_lane_measured_survives_a_restart() {
+        use crate::corpus::admit::CheckResult;
+        use crate::replay::runner::{AcceptedChange, OracleRequest};
+        #[derive(Default)]
+        struct Calls {
+            measured: std::sync::atomic::AtomicUsize,
+            changes: std::sync::atomic::AtomicUsize,
+        }
+        struct CountingLane(Arc<Calls>);
+        impl OracleLane for CountingLane {
+            fn measure(&mut self, _: &OracleRequest) -> Result<Vec<CheckResult>, String> {
+                self.0.measured.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![CheckResult {
+                    name: "unit".into(),
+                    fail_to_pass: true,
+                    accepted_runs: [true; 3],
+                    base_passed: false,
+                }])
+            }
+            fn accepted_change(&mut self, _: &str, _: &str, _: &str) -> Result<Option<AcceptedChange>, String> {
+                self.0.changes.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(AcceptedChange {
+                    files: vec!["src/a.rs".into(), "tests/a_test.rs".into()],
+                    added: vec!["    let answer = compute_the_answer(42);".into()],
+                }))
+            }
+        }
+        let source = |argv: &str| OracleSource {
+            project: "demo".into(),
+            mirror: PathBuf::from("/nonexistent"),
+            checks: vec![OracleCheckSpec {
+                name: "unit".into(),
+                argv: vec![argv.into()],
+            }],
+        };
+        let now = 1_800_000_000_000_000;
+        let card = |run: &str, seq: i64, closed_us: i64| {
+            let closed = closed_us as f64 / 1e6;
+            vec![
+                fields(
+                    seq + 1,
+                    "run",
+                    run,
+                    serde_json::json!({"project": "demo", "idea": "Make the answer right.",
+                    "status": "completed", "created_at": closed - 3_600.0, "completed_at": closed}),
+                    None,
+                ),
+                fields(
+                    seq + 2,
+                    "step",
+                    &format!("s-{run}"),
+                    serde_json::json!({"run_id": run, "stage": "implement",
+                    "status": "succeeded", "started_at": closed - 1_800.0, "result": {"ok": true, "data": {"git":
+                    {"base_commit": "c".repeat(40), "head": "d".repeat(40)}}}}),
+                    None,
+                ),
+            ]
+        };
+        // A card in its gate window (held for 28 days), and one long closed (final once measured).
+        let mut rows = card("held", 0, now - 2 * DAY_US);
+        rows.extend(card("old", 2, now - 60 * DAY_US));
+        let tmp = tempfile::tempdir().unwrap();
+        let observer = |calls: &Arc<Calls>, argv: &str| {
+            let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+            Observer::new(store, Custody::SharedUser)
+                .with_oracle_lane(Box::new(CountingLane(calls.clone())))
+                .with_oracle_sources(&[source(argv)])
+        };
+        let admitted = |o: &Observer| {
+            o.store()
+                .cases("project:demo", crate::store::ALL_SPLITS)
+                .unwrap()
+                .into_iter()
+                .filter(|c| c.card == "held" && c.kind == "replay.implement")
+                .map(|c| c.state)
+                .collect::<Vec<_>>()
+        };
+        let first = Arc::new(Calls::default());
+        let mut o = observer(&first, "check");
+        o.pass(&mut Rows(rows.clone()), now).unwrap();
+        assert!(o.cards.contains_key("held"), "the gate card stays held");
+        assert_eq!(admitted(&o), ["admitted"]);
+        assert_eq!(first.measured.load(Ordering::SeqCst), 2);
+        assert!(o.store().is_retired("old"));
+        assert_eq!(
+            o.store().meta(&format!("{MEASURED_FACT}old")).as_deref(),
+            Some(""),
+            "emptied once retired"
+        );
+        drop(o);
+        // A restart folds the journal again from the start: the held card is not measured again, nor its change read.
+        let again = Arc::new(Calls::default());
+        let mut o = observer(&again, "check");
+        o.pass(&mut Rows(rows.clone()), now + 1).unwrap();
+        assert_eq!(
+            (
+                again.measured.load(Ordering::SeqCst),
+                again.changes.load(Ordering::SeqCst)
+            ),
+            (0, 0)
+        );
+        assert_eq!(admitted(&o), ["admitted"]);
+        assert_eq!(o.cards["held"].0.changed_files, ["src/a.rs", "tests/a_test.rs"]);
+        drop(o);
+        // Under another oracle the checks are measured again; the change, read from the same commits, is not.
+        let changed = Arc::new(Calls::default());
+        let mut o = observer(&changed, "check --strict");
+        o.pass(&mut Rows(rows.clone()), now + 2).unwrap();
+        assert_eq!(
+            (
+                changed.measured.load(Ordering::SeqCst),
+                changed.changes.load(Ordering::SeqCst)
+            ),
+            (1, 0)
+        );
+        assert_eq!(admitted(&o), ["admitted"]);
+        // The card is reopened with a new head: what was measured for the old one is not carried to it, in memory
+        // or after a restart; the new head's change and checks are measured and kept.
+        let mut reopened = Rows(vec![fields(
+            10,
+            "step",
+            "s-held",
+            serde_json::json!({"result": {"ok": true,
+            "data": {"git": {"base_commit": "c".repeat(40), "head": "e".repeat(40)}}}}),
+            None,
+        )]);
+        o.cursor = 9;
+        o.pass(&mut reopened, now + 3).unwrap();
+        assert_eq!(
+            (
+                changed.measured.load(Ordering::SeqCst),
+                changed.changes.load(Ordering::SeqCst)
+            ),
+            (2, 1)
+        );
+        let kept: Value = serde_json::from_str(&o.store().meta(&format!("{MEASURED_FACT}held")).unwrap()).unwrap();
+        assert_eq!(kept["accepted"], "e".repeat(40));
+        drop(o);
+        let mut all = rows;
+        all.extend(reopened.0);
+        let restarted = Arc::new(Calls::default());
+        let mut o = observer(&restarted, "check --strict");
+        o.pass(&mut Rows(all), now + 4).unwrap();
+        assert_eq!(
+            (
+                restarted.measured.load(Ordering::SeqCst),
+                restarted.changes.load(Ordering::SeqCst)
+            ),
+            (0, 0),
+            "the new head's measurements are reused"
         );
     }
 
