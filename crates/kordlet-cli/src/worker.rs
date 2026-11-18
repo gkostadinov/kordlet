@@ -390,6 +390,22 @@ fn key_mode(path: &Path) -> Option<u32> {
     }
 }
 
+/// Whether the owner turned managed projects on for this worker (`managed_projects = true` or `enabled = true`).
+fn managed_projects_enabled(cfg: &WorkerConfig) -> bool {
+    let options = &cfg.managed_projects;
+    *options == serde_json::Value::Bool(true) || options.get("enabled") == Some(&serde_json::Value::Bool(true))
+}
+
+/// Where the worker clones its managed projects: `managed-sources/<worker id>` beside the worktree directory.
+fn managed_sources_root(cfg: &WorkerConfig, state: &Path, worktrees: &Path) -> PathBuf {
+    worktrees
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| state.to_path_buf())
+        .join("managed-sources")
+        .join(&cfg.id)
+}
+
 /// Installs the `replay` stage's hook (`replay::Composition`) and answers the worker's replay attester: the
 /// known-answer canary, the egress canary under a loopback-only profile of the replay work root, and the dedicated user
 /// as the configuration proves it for this process.
@@ -409,8 +425,11 @@ fn install_replay(
         .iter()
         .filter_map(|(name, p)| Some((name.clone(), PathBuf::from(p.get("root")?.as_str()?))))
         .collect();
+    // A managed project has no configured root: its replays are built from the worker's clone of it.
+    let managed_root = managed_projects_enabled(cfg).then(|| managed_sources_root(cfg, state, worktrees));
     let mut must_deny = vec![cfg.token_file.clone(), state.to_path_buf(), worktrees.to_path_buf()];
     must_deny.extend(roots.values().cloned());
+    must_deny.extend(managed_root.iter().cloned());
     // Asked again for every beat: an SSH agent that appears in the environment later is noticed.
     let (account, id) = (settings.clone(), cfg.id.clone());
     let dedicated = move || {
@@ -445,6 +464,7 @@ fn install_replay(
         settings: settings.clone(),
         state_dir: state.to_path_buf(),
         roots,
+        managed_root,
         must_deny,
         session: Arc::new(move |spec, relay, cancel| replay_session::run(spec, relay, session_helper.clone(), cancel)),
         // Replays on this worker's own login: only with the owner's local opt-in to model calls (the controller also
@@ -876,13 +896,8 @@ mod live {
     impl Managed {
         fn new(cfg: &WorkerConfig, state: &Path, worktrees: &Path) -> Managed {
             let options = cfg.managed_projects.clone();
-            let enabled = options == Value::Bool(true) || options.get("enabled") == Some(&Value::Bool(true));
-            let root = worktrees
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| state.to_path_buf())
-                .join("managed-sources")
-                .join(&cfg.id);
+            let enabled = super::managed_projects_enabled(cfg);
+            let root = super::managed_sources_root(cfg, state, worktrees);
             let managed = Managed {
                 enabled,
                 options: if options.is_object() { options } else { json!({}) },
@@ -1562,6 +1577,9 @@ pub(crate) mod replay {
         pub state_dir: PathBuf,
         /// Each enrolled project's root: the mirror its replays' repositories are built from.
         pub roots: BTreeMap<String, PathBuf>,
+        /// Where the worker clones its managed projects (`managed-sources/<worker id>`), when it manages any: a project
+        /// with no configured root is replayed from its clone there. Every session's profile denies it.
+        pub managed_root: Option<PathBuf>,
         /// The worker's own places every session's profile denies.
         pub must_deny: Vec<PathBuf>,
         pub session: Arc<SessionFn>,
@@ -1857,7 +1875,34 @@ pub(crate) mod replay {
         }
     }
 
+    /// The repository a project's replays are built from: its configured root, or else the worker's clone of the
+    /// managed project under `managed_root` (a plain project id naming a git checkout there).
+    pub fn replay_root(
+        roots: &BTreeMap<String, PathBuf>,
+        managed_root: Option<&Path>,
+        project: &str,
+    ) -> Option<PathBuf> {
+        if let Some(root) = roots.get(project) {
+            return Some(root.clone());
+        }
+        // The worker's own identifier rule, and real folders only: neither the root nor the clone may be a link.
+        let managed_root = managed_root?;
+        let clone = managed_root.join(project);
+        let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+        (kordlet_worker::config::identifier_ok(project)
+            && real_dir(managed_root)
+            && real_dir(&clone)
+            && real_dir(&clone.join(".git")))
+        .then_some(clone)
+    }
+
     impl Composition {
+        /// The repository a project's replays are built from: its configured root, or else the worker's clone of the
+        /// managed project (a plain project id naming a git checkout under the managed root).
+        fn root_of(&self, project: &str) -> Option<PathBuf> {
+            replay_root(&self.roots, self.managed_root.as_deref(), project)
+        }
+
         fn replay(
             &self,
             job: &ReplayJob,
@@ -1868,10 +1913,8 @@ pub(crate) mod replay {
         ) -> Result<Value, String> {
             let _one = self.one_at_a_time.lock().unwrap_or_else(|p| p.into_inner());
             let mirror = self
-                .roots
-                .get(&job.project)
-                .ok_or("the worker does not enroll the replay's project")?
-                .clone();
+                .root_of(&job.project)
+                .ok_or("the worker does not enroll the replay's project")?;
             let work_root = self.settings.work_root.join(&job.step_id);
             if std::fs::symlink_metadata(&work_root).is_ok() {
                 return Err("the replay's directory is not fresh".into());
@@ -2312,6 +2355,7 @@ mod replay_e2e_tests {
             },
             state_dir: state.path().to_path_buf(),
             roots: [("demo".to_string(), project.path().to_path_buf())].into(),
+            managed_root: None,
             must_deny: vec![state.path().to_path_buf()],
             session: Arc::new(|spec, relay, cancel| {
                 // The profile the production session would run under is the replay profile, confined.
@@ -2617,6 +2661,7 @@ mod replay_e2e_tests {
             },
             state_dir: state.path().to_path_buf(),
             roots: [("demo".to_string(), mirror.clone())].into(),
+            managed_root: None,
             must_deny: vec![state.path().to_path_buf()],
             session: Arc::new(|_, _, _| panic!("no API-loop session runs for a replay on the login")),
             login_session: Some(Arc::new(move |call, _ctx| {
@@ -3115,5 +3160,45 @@ mod deltas_e2e_tests {
         feed.push("msg-e2e:1", "again ");
         assert_eq!(feed.take(true), None, "the refusal closed the job's deltas");
         rt.block_on(handle.shutdown());
+    }
+}
+
+#[cfg(test)]
+mod replay_root_tests {
+    use super::replay::replay_root;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    // A managed project has no configured root: its replays are built from the worker's clone of it, and only a plain
+    // project id naming a git checkout there is looked up.
+    #[test]
+    fn a_managed_project_is_replayed_from_the_workers_clone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let managed = tmp.path().join("managed-sources").join("worker-1");
+        std::fs::create_dir_all(managed.join("repo-owner-app-1234").join(".git")).unwrap();
+        std::fs::create_dir_all(managed.join("not-a-checkout")).unwrap();
+        let configured = tmp.path().join("configured");
+        let roots: BTreeMap<String, PathBuf> = [("demo".to_string(), configured.clone())].into();
+        let root = |project: &str, managed_root: Option<&std::path::Path>| replay_root(&roots, managed_root, project);
+        assert_eq!(
+            root("demo", Some(&managed)),
+            Some(configured),
+            "a configured root comes first"
+        );
+        assert_eq!(
+            root("repo-owner-app-1234", Some(&managed)),
+            Some(managed.join("repo-owner-app-1234"))
+        );
+        assert_eq!(root("repo-owner-app-1234", None), None, "no managed projects, no clone");
+        for refused in [
+            "not-a-checkout",
+            "missing",
+            "..",
+            ".git",
+            "../worker-1/repo-owner-app-1234",
+            "",
+        ] {
+            assert_eq!(root(refused, Some(&managed)), None, "{refused}");
+        }
     }
 }

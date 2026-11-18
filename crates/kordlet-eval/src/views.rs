@@ -4,7 +4,8 @@
 //! events and transcript items by a pure function that (1) drops whole kinds the eval plane has no business seeing
 //! (credentials, approvals' secret material, private-archive transcript bodies), (2) replaces every value under a
 //! key-shaped name (`*key*`, `*token*`, `*secret*`, `*password*`, `*credential*`, `*auth*`) with `[redacted]`, and
-//! (3) masks any text that looks like a credential (provider key prefixes, key blocks, long hex or base64 runs).
+//! (3) masks any text that looks like a credential (provider key prefixes, key blocks, long hex or base64 runs), but
+//! for commit ids and content hashes (40 or 64 lower hex) and Kordlet's own entity ids (`run-` and 32 lower hex, ...).
 //! A view is data: nothing in it is an instruction to the improver.
 
 use serde_json::{Map, Value};
@@ -39,6 +40,33 @@ const SECRET_PREFIXES: &[&str] = &[
     "glpat-",
 ];
 
+/// The entity ids Kordlet mints, by prefix, with the length of their lower-hex tail (`new_id` and v1's `uid()`: 32;
+/// catalog projects: 24).
+const ENTITY_IDS: &[(&str, usize)] = &[
+    ("run", 32),
+    ("card", 32),
+    ("job", 32),
+    ("artifact", 32),
+    ("brainstorm", 32),
+    ("msg", 32),
+    ("message", 32),
+    ("steer", 32),
+    ("catalog", 24),
+];
+
+fn lower_hex(w: &str) -> bool {
+    w.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+/// A Kordlet entity id: a prefix of [`ENTITY_IDS`], a dash and exactly that prefix's number of lower hex characters.
+/// Nothing else with a prefix is let through: a provider key with a known prefix is caught before this, and any other
+/// prefix or length stays masked.
+fn entity_id(w: &str) -> bool {
+    w.split_once('-').is_some_and(|(prefix, rest)| {
+        ENTITY_IDS.iter().any(|(p, len)| *p == prefix && rest.len() == *len) && lower_hex(rest)
+    })
+}
+
 fn credentialish(w: &str) -> bool {
     let w = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
     if SECRET_PREFIXES.iter().any(|p| w.starts_with(p)) && w.len() >= 12 {
@@ -50,7 +78,11 @@ fn credentialish(w: &str) -> bool {
         return true;
     }
     // Commit ids and content hashes (40 or 64 lower hex) are evidence, not secrets.
-    if matches!(w.len(), 40 | 64) && w.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)) {
+    if matches!(w.len(), 40 | 64) && lower_hex(w) {
+        return false;
+    }
+    // So are Kordlet's own entity ids: masked, every run, card and step would share one id in the view.
+    if entity_id(w) {
         return false;
     }
     // A long run of base64-ish characters with digits and letters mixed is credential-shaped.
@@ -240,6 +272,24 @@ mod tests {
             google.as_str(),
         ] {
             assert!(!mask(secret).contains(secret), "{secret}");
+        }
+        // Kordlet's entity ids are evidence too; a lookalike with another prefix or length stays masked.
+        for id in [
+            "run-0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+            "card-0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+            "job-0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+            "catalog-0c2a4339f6d9481bae43ae1d",
+        ] {
+            assert_eq!(mask(&format!("for {id}.")), format!("for {id}."), "{id}");
+        }
+        for lookalike in [
+            "tok-0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+            "run-0a1b2c3d4e5f60718293a4b5c6d7e8f9a1",
+            "msg-0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+            "run-0A1B2C3D4E5F60718293A4B5C6D7E8F9",
+            "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+        ] {
+            assert!(!mask(lookalike).contains(lookalike), "{lookalike}");
         }
         let other = vec![(
             "x".to_string(),

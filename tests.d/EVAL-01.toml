@@ -1,0 +1,8 @@
+# Rust tests added by work package EVAL-01 (the eval view keeps Kordlet's entity ids, so runs fold apart; a worker
+# replays a managed project from its clone), per crate.
+# See docs/v2/README.md.
+package = "EVAL-01"
+
+[added]
+kordlet-eval = 1
+kordlet-cli = 1

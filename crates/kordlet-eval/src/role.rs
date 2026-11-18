@@ -5039,6 +5039,69 @@ mod tests {
         }
     }
 
+    // Runs and steps carry the ids Kordlet mints (`run-` and `job-` with 32 lower hex characters). The view's masking
+    // once took those for credentials, so every run folded into one `[redacted]` run and the corpus held one card.
+    #[test]
+    fn runs_with_real_ids_are_folded_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let mut o = Observer::new(store, Custody::SharedUser);
+        let now = 1_800_000_000_000_000;
+        let closed = (now - 2 * DAY_US) as f64 / 1e6;
+        let mut rows = Vec::new();
+        for (i, hex) in ["0a1b2c3d4e5f60718293a4b5c6d7e8f9", "f9e8d7c6b5a4938271605f4e3d2c1b0a"]
+            .iter()
+            .enumerate()
+        {
+            let (run, step) = (format!("run-{hex}"), format!("job-{hex}"));
+            let seq = 2 * i as i64;
+            rows.push(fields(
+                seq + 1,
+                "run",
+                &run,
+                serde_json::json!({"project": "demo", "idea": format!("task {i}"), "status": "completed",
+                    "created_at": closed - 3_600.0, "completed_at": closed}),
+                None,
+            ));
+            rows.push(fields(
+                seq + 2,
+                "step",
+                &step,
+                serde_json::json!({"run_id": run, "stage": "implement", "status": "succeeded",
+                    "result": {"ok": true, "data": {"git": {"base_commit": "c".repeat(40), "head": format!("{i}").repeat(40),
+                        "changed_files": ["src/a.rs", format!("tests/a{i}_test.rs")]}}}}),
+                None,
+            ));
+        }
+        o.pass(&mut Rows(rows), now).unwrap();
+        assert_eq!(o.folded.steps.len(), 2, "the steps are folded apart too");
+        for (i, hex) in ["0a1b2c3d4e5f60718293a4b5c6d7e8f9", "f9e8d7c6b5a4938271605f4e3d2c1b0a"]
+            .iter()
+            .enumerate()
+        {
+            let card = o.folded.record(&format!("run-{hex}")).expect("a finished card");
+            assert_eq!(
+                card.accepted.known().cloned(),
+                Some(format!("{i}").repeat(40)),
+                "each card keeps its own step"
+            );
+        }
+        let cases = o.store().cases("project:demo", crate::store::ALL_SPLITS).unwrap();
+        let cards: BTreeSet<&str> = cases
+            .iter()
+            .filter(|c| c.kind == "replay.implement")
+            .map(|c| c.card.as_str())
+            .collect();
+        assert_eq!(
+            cards,
+            BTreeSet::from([
+                "run-0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+                "run-f9e8d7c6b5a4938271605f4e3d2c1b0a"
+            ]),
+            "{cases:?}"
+        );
+    }
+
     // The role keeps a finished card's routed steps per scope and records the builtin table's replay on them as a
     // loop fact, at most hourly, without a kit channel: observe level, nothing promoted.
     #[test]
