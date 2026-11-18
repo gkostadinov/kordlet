@@ -73,8 +73,10 @@ pub trait MirrorMap: Send + Sync {
 pub const MIRROR_DIR: &str = "v1-mirror";
 /// The mirror database's file name (v1's).
 pub const MIRROR_DB: &str = "controller.sqlite3";
-/// How often the controller's mirror service rebuilds a mirror that fell behind.
-pub const REBUILD_EVERY: Duration = Duration::from_secs(60);
+/// How often the controller's mirror service rebuilds a mirror that fell behind. A build reads every row the journal
+/// holds into memory (over a gigabyte for a journal of a few hundred thousand events), and the handback builds a fresh
+/// mirror after its last write anyway, so the kept one is only a fallback and is refreshed rarely.
+pub const REBUILD_EVERY: Duration = Duration::from_secs(15 * 60);
 
 /// The v1 schema, statement by statement, as the v1 modules that own the tables create them (`swarmhub/store.py`,
 /// `auth.py`, `board.py`, `brainstorm.py`, `hub_intake.py`, `session_history.py`).
@@ -242,9 +244,13 @@ pub fn build_into(journal: &Journal, dir: &Path, opts: &MirrorOpts) -> Result<Mi
         )?;
         tx.pragma_update(None, "user_version", watermark)?;
         tx.commit()?;
-        check(&conn, &hashed(&rows))?;
+        // From here on the rows are compared as written, in hash form, without a second copy of them.
+        hash_tokens(&mut rows);
+        check(&conn, &rows)?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
     }
+    let manifest = manifest::manifest_of(&rows);
+    drop(rows);
     let artifacts = link_artifacts(journal, dir)?;
     let node_credentials = copy_credentials(journal.dir(), dir)?;
     let path = dir.join(MIRROR_DB);
@@ -262,7 +268,7 @@ pub fn build_into(journal: &Journal, dir: &Path, opts: &MirrorOpts) -> Result<Mi
     Ok(MirrorReport {
         path,
         watermark,
-        manifest: manifest::manifest_of(&hashed(&rows)),
+        manifest,
         tokens_restored: carried.tokens_restored,
         tokens_missing: carried.tokens_missing,
         artifacts,
@@ -339,18 +345,16 @@ fn carry_live_state(
     Ok(carried)
 }
 
-/// The rows as the mirror wrote them, in hash form: a restored plaintext token is hashed back to the
+/// Turns the rows the mirror wrote into their hash form, in place: a restored plaintext token is hashed back to the
 /// `lease_token_sha256` it was checked against, as [`manifest::build`] hashes the rows it reads back.
-fn hashed(rows: &JournalRows) -> JournalRows {
-    let mut out = rows.clone();
-    if let Some(jobs) = out.get_mut("jobs") {
+fn hash_tokens(rows: &mut JournalRows) {
+    if let Some(jobs) = rows.get_mut("jobs") {
         for (_, form) in jobs.values_mut() {
             if let Some(Value::Object(data)) = form.get_mut("data") {
                 crate::import::jobs::hash_token(data);
             }
         }
     }
-    out
 }
 
 /// Seconds as v1 writes `time.time()`.
@@ -711,8 +715,9 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
 }
 
-/// Registration point: keeps the mirror of an imported journal current. It rebuilds the mirror when the journal moved,
-/// at most every [`REBUILD_EVERY`]; a failed build is logged and retried at the next turn, never fatal.
+/// Registration point: keeps the mirror of an imported journal current. Every [`REBUILD_EVERY`], starting one period
+/// after the controller started, it rebuilds the mirror when the journal moved; a failed build is logged and retried
+/// at the next turn, never fatal.
 pub fn service(deps: &kordlet_controller::ServiceDeps) -> Option<kordlet_controller::ServiceHandle> {
     let journal = deps.handle.journal().clone();
     if !wanted(&journal) {
@@ -720,9 +725,10 @@ pub fn service(deps: &kordlet_controller::ServiceDeps) -> Option<kordlet_control
     }
     let task = tokio::spawn(async move {
         loop {
+            // The wait comes first: a restart (each deploy) does not add a build to its own start.
+            tokio::time::sleep(REBUILD_EVERY).await;
             let journal = journal.clone();
             let _ = tokio::task::spawn_blocking(move || rebuild_if_behind(&journal, &MirrorOpts::default())).await;
-            tokio::time::sleep(REBUILD_EVERY).await;
         }
     });
     Some(kordlet_controller::ServiceHandle {
@@ -752,6 +758,29 @@ pub fn rebuild_if_behind(journal: &Journal, opts: &MirrorOpts) -> Option<MirrorR
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_written_rows_turn_into_their_hash_form_in_place() {
+        let job = json!({"id": "job-1", "data": {"lease_token": "plain", "state": "running"}});
+        let other = json!({"id": "w", "data": {"lease_token": "not a job"}});
+        let mut rows: JournalRows = BTreeMap::new();
+        rows.entry("jobs".into())
+            .or_default()
+            .insert(b"k".to_vec(), (json!(["job-1"]), job));
+        rows.entry("workers".into())
+            .or_default()
+            .insert(b"w".to_vec(), (json!(["w"]), other.clone()));
+        hash_tokens(&mut rows);
+        let data = &rows["jobs"][b"k".as_slice()].1["data"];
+        assert_eq!(data.get("lease_token"), None, "the plaintext token is gone");
+        assert_eq!(
+            data["lease_token_sha256"],
+            json!(crate::import::jobs::token_sha256("plain")),
+            "and hashed as the read-back hashes it"
+        );
+        assert_eq!(data["state"], json!("running"));
+        assert_eq!(rows["workers"][b"w".as_slice()].1, other, "only jobs carry tokens");
+    }
 
     #[test]
     fn python_json_matches_json_dumps() {

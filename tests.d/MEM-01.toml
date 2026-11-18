@@ -1,0 +1,5 @@
+# Rust tests added by work package MEM-01 (the controller's memory: mimalloc, the v1 mirror rebuilt rarely and without copies), per crate. See docs/v2/README.md.
+package = "MEM-01"
+
+[added]
+kordlet-compat-v1 = 1

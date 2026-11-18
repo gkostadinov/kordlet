@@ -7,6 +7,12 @@ use std::process::ExitCode;
 
 use clap::{ArgMatches, Command};
 
+/// The allocator of every role. The controller's v1 mirror build reads the whole journal into memory; with musl's own
+/// allocator (the static Linux builds) a live controller kept most of what each build freed and grew from 1.8 GB to
+/// over 6 GB in 11 hours, while with mimalloc the same controller stayed near 250 MB.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod admin;
 mod config;
 mod controller;

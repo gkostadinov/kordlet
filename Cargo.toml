@@ -97,6 +97,9 @@ windows-sys = "=0.61.2"
 security-framework = "=3.7.0"
 sysinfo = { version = "=0.37.2", default-features = false, features = ["system", "disk"] }
 
+# Memory allocator of the `kordlet` binary: musl's own keeps the memory a large build freed, mimalloc returns it.
+mimalloc = { version = "=0.1.43", default-features = false }
+
 # Tests.
 proptest = "=1.12.0"
 insta = "=1.49.0"
