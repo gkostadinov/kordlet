@@ -1,0 +1,8 @@
+# Rust tests added by work package EVAL-02 (the eval role reads an accepted commit's change from the oracle mirror when
+# no changed files were recorded; the egress canary's public target is one the probe client tries), per crate. See docs/v2/README.md.
+package = "EVAL-02"
+
+[added]
+kordlet-eval = 2
+kordlet-cli = 1
+kordlet-worker = 1

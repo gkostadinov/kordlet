@@ -817,6 +817,26 @@ impl Folded {
     }
 }
 
+/// Fills what a card's accepted commit changed (its files, and its added lines for the leak scan when no diff was
+/// recorded) from the lane's mirror, for a card with a replay case that recorded no changed files. A lane that reads
+/// no mirror leaves the card as recorded; an error is the mirror not answering yet.
+fn fill_accepted_change(lane: &mut dyn OracleLane, card: &mut CardRecord) -> Result<(), String> {
+    if !card.changed_files.is_empty() || !build_cases(card).iter().any(|c| c.kind == CaseKind::ReplayImplement) {
+        return Ok(());
+    }
+    let (Some(project), Some(base), Some(accepted)) = (card.project.known(), card.base.known(), card.accepted.known())
+    else {
+        return Ok(());
+    };
+    if let Some(change) = lane.accepted_change(project, base, accepted)? {
+        card.changed_files = change.files;
+        if card.accepted_diff.is_empty() {
+            card.accepted_diff = change.added;
+        }
+    }
+    Ok(())
+}
+
 /// What the journal says about `account` now, for an eval session under `budget`: whether a production step waits
 /// for it (the step documents folded so far with the step changes in the journal rows after `cursor`, read through
 /// the redacted view and not folded: the next pass folds them) and the newest utilization reading of the budget's
@@ -910,6 +930,8 @@ pub struct Observer {
     /// Cards whose oracle the lane could not measure at all (no fresh canary pass), and why: not an attempt; they
     /// are measured once the lane is ready again.
     waiting: BTreeMap<String, String>,
+    /// Cards whose accepted change the lane's mirror could not give, since when: held up to [`CHANGE_WAIT_US`].
+    change_waits: BTreeMap<String, i64>,
     /// When every scope was last observed (rates move with time even when no case changed).
     observed_all_us: Option<i64>,
     /// The improver's model; without one an improver step in `shadow` or `auto` is skipped and counted.
@@ -1258,6 +1280,10 @@ pub const FINISHED_QUEUE: usize = 1_000;
 /// Oracle runs of one card that may fail before the role stops retrying it (it stays pending, unscored, and held:
 /// a restart measures it again). A lane that could not measure at all does not count.
 pub const MAX_ORACLE_ATTEMPTS: u32 = 3;
+
+/// How long a card waits for the lane's mirror to hold its commits before it is unscored and retires: the mirror is
+/// fetched every few minutes, so a commit missing for three days is one it will not get.
+pub const CHANGE_WAIT_US: i64 = 3 * 86_400_000_000;
 /// How long a finished card must be quiet in the journal before the role retires it from memory.
 pub const QUIET_US: i64 = 10 * 60 * 1_000_000;
 /// How often every scope is observed again although none of its cases changed.
@@ -1304,6 +1330,7 @@ impl Observer {
             lane: None,
             unscored: BTreeMap::new(),
             waiting: BTreeMap::new(),
+            change_waits: BTreeMap::new(),
             observed_all_us: None,
             improver: None,
             workspace_improver: None,
@@ -1707,11 +1734,13 @@ impl Observer {
             .quiet_since
             .get(run)
             .is_none_or(|t| now_us.saturating_sub(*t) >= QUIET_US);
+        // Held while the lane owes it something: a pending replay case it can measure, or a change it could not read.
         let awaiting_lane = self.lane.is_some()
-            && card.checks.is_empty()
-            && build_cases(card)
-                .iter()
-                .any(|c| matches!(assess(c, card), CaseState::Pending(_)) && bundle(c, card).is_some());
+            && (self.waiting.contains_key(run)
+                || card.checks.is_empty()
+                    && build_cases(card)
+                        .iter()
+                        .any(|c| matches!(assess(c, card), CaseState::Pending(_)) && bundle(c, card).is_some()));
         quiet && !awaiting_lane
     }
 
@@ -1724,17 +1753,40 @@ impl Observer {
 
     /// Fills `card.checks` from the verifier lane when one of its replay cases awaits it; answers why the oracle
     /// is unscored when its run failed.
-    fn measure(&mut self, card: &mut CardRecord) -> Option<String> {
-        if !card.checks.is_empty() {
-            return None;
-        }
+    fn measure(&mut self, card: &mut CardRecord, now_us: i64) -> Option<String> {
         let lane = self.lane.as_mut()?;
         if let Some((_, reason)) = self
             .unscored
             .get(&card.run_id)
             .filter(|(n, _)| *n >= MAX_ORACLE_ATTEMPTS)
         {
+            self.waiting.remove(&card.run_id);
             return Some(reason.clone());
+        }
+        // First, whatever the card holds: the leak scan needs the change too.
+        match fill_accepted_change(lane.as_mut(), card) {
+            Ok(()) => {
+                self.change_waits.remove(&card.run_id);
+                self.waiting.remove(&card.run_id);
+            }
+            Err(why) => {
+                let since = *self.change_waits.entry(card.run_id.clone()).or_insert(now_us);
+                let reason = format!("the verifier lane cannot read the accepted change ({why})");
+                if now_us.saturating_sub(since) >= CHANGE_WAIT_US {
+                    // The mirror never got the commits (a squashed or deleted head): unscored, and the card retires.
+                    self.change_waits.remove(&card.run_id);
+                    self.waiting.remove(&card.run_id);
+                    self.unscored
+                        .insert(card.run_id.clone(), (MAX_ORACLE_ATTEMPTS, reason.clone()));
+                    return Some(reason);
+                }
+                // Not an oracle run: no attempt is counted, and the card is held and asked again once the lane is ready.
+                self.waiting.insert(card.run_id.clone(), reason.clone());
+                return Some(reason);
+            }
+        }
+        if !card.checks.is_empty() {
+            return None;
         }
         for case in build_cases(card) {
             if !matches!(assess(&case, card), CaseState::Pending(_)) {
@@ -1841,12 +1893,11 @@ impl Observer {
             .cards
             .iter()
             .filter(|(run, (c, _))| {
-                c.checks.is_empty()
-                    && if self.waiting.contains_key(*run) {
-                        lane_ready
-                    } else {
-                        self.unscored.get(*run).is_some_and(|(n, _)| *n < MAX_ORACLE_ATTEMPTS)
-                    }
+                if self.waiting.contains_key(*run) {
+                    lane_ready
+                } else {
+                    c.checks.is_empty() && self.unscored.get(*run).is_some_and(|(n, _)| *n < MAX_ORACLE_ATTEMPTS)
+                }
             })
             .map(|(run, _)| run.clone())
             .collect();
@@ -1861,14 +1912,20 @@ impl Observer {
             if self.effective_mode(&scope).0 == Mode::Off {
                 continue;
             }
-            match self.cards.get(&run) {
+            if let Some((known, _)) = self.cards.get(&run) {
                 // Measured before: the measurements stay with the card.
-                Some((known, _)) if card.checks.is_empty() && !known.checks.is_empty() => {
+                if card.checks.is_empty() && !known.checks.is_empty() {
                     card.checks = known.checks.clone();
                 }
-                _ => {}
+                // So does the change read from the mirror for a card that recorded none.
+                if card.changed_files.is_empty() && card.accepted == known.accepted {
+                    card.changed_files = known.changed_files.clone();
+                    if card.accepted_diff.is_empty() {
+                        card.accepted_diff = known.accepted_diff.clone();
+                    }
+                }
             }
-            let unscored = self.measure(&mut card);
+            let unscored = self.measure(&mut card, now_us);
             let split = assign_split(&card.card_id, card.closed_us, now_us);
             report.cases += self.record_card(&card, split, now_us, unscored.as_deref())?;
             report.cards += 1;
@@ -5102,6 +5159,125 @@ mod tests {
                 "run-0a1b2c3d4e5f60718293a4b5c6d7e8f9",
                 "run-f9e8d7c6b5a4938271605f4e3d2c1b0a"
             ]),
+            "{cases:?}"
+        );
+    }
+
+    // No worker records an implement step's changed files, so the role reads what the accepted commit changed from
+    // the lane's mirror: its test files become the oracle, and its added lines feed the leak scan.
+    #[test]
+    fn a_card_with_no_recorded_files_takes_its_change_from_the_mirror() {
+        use crate::corpus::admit::CheckResult;
+        use crate::replay::runner::{AcceptedChange, OracleRequest};
+        struct ChangeLane {
+            mirror_has: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl OracleLane for ChangeLane {
+            fn measure(&mut self, r: &OracleRequest) -> Result<Vec<CheckResult>, String> {
+                assert_eq!(
+                    r.test_files,
+                    ["tests/a_test.rs"],
+                    "the mirror's test files are the oracle"
+                );
+                Ok(vec![CheckResult {
+                    name: "unit".into(),
+                    fail_to_pass: true,
+                    accepted_runs: [true; 3],
+                    base_passed: false,
+                }])
+            }
+            fn accepted_change(
+                &mut self,
+                project: &str,
+                base: &str,
+                accepted: &str,
+            ) -> Result<Option<AcceptedChange>, String> {
+                assert_eq!((project, base.len(), accepted.len()), ("demo", 40, 40));
+                if !self.mirror_has.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("the mirror does not hold the commits".into());
+                }
+                Ok(Some(AcceptedChange {
+                    files: vec!["src/a.rs".into(), "tests/a_test.rs".into()],
+                    added: vec!["    let answer = compute_the_answer(42);".into()],
+                }))
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let mirror_has = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lane = ChangeLane {
+            mirror_has: mirror_has.clone(),
+        };
+        let mut o = Observer::new(store, Custody::SharedUser).with_oracle_lane(Box::new(lane));
+        let now = 1_800_000_000_000_000;
+        let closed = (now - 2 * DAY_US) as f64 / 1e6;
+        let mut rows = Vec::new();
+        for (i, idea) in [
+            "Make the answer right.",
+            "Write let answer = compute_the_answer(42); in a.rs.",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (run, seq) = (format!("r{i}"), 2 * i as i64);
+            rows.push(fields(
+                seq + 1,
+                "run",
+                &run,
+                serde_json::json!({"project": "demo", "idea": idea, "status": "completed",
+                    "created_at": closed - 3_600.0, "completed_at": closed}),
+                None,
+            ));
+            rows.push(fields(
+                seq + 2,
+                "step",
+                &format!("s{i}"),
+                serde_json::json!({"run_id": run, "stage": "implement", "status": "succeeded", "started_at": closed - 1_800.0,
+                    "result": {"ok": true, "data": {"git": {"base_commit": "c".repeat(40), "head": "d".repeat(40)}}}}),
+                None,
+            ));
+        }
+        let mut rows = Rows(rows);
+        // The mirror has not fetched the commits yet: the cards wait, held, with no attempt counted.
+        o.pass(&mut rows, now).unwrap();
+        let waiting = o.store().cases("project:demo", crate::store::ALL_SPLITS).unwrap();
+        assert!(
+            waiting.iter().filter(|c| c.kind == "replay.implement").all(|c| c
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("cannot read the accepted change"))),
+            "{waiting:?}"
+        );
+        assert!(o.cards.contains_key("r0") && o.unscored.is_empty());
+        // A mirror that never gets them: past the wait, the card is unscored and no longer held.
+        let gone = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(gone.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let never = ChangeLane {
+            mirror_has: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let mut g = Observer::new(store, Custody::SharedUser).with_oracle_lane(Box::new(never));
+        g.pass(&mut rows, now).unwrap();
+        g.pass(&mut rows, now + CHANGE_WAIT_US).unwrap();
+        assert!(g.waiting.is_empty() && g.change_waits.is_empty());
+        assert_eq!(g.unscored.get("r0").map(|(n, _)| *n), Some(MAX_ORACLE_ATTEMPTS));
+        // Once it has, the next pass reads the change and measures, and nothing is held any more.
+        mirror_has.store(true, std::sync::atomic::Ordering::SeqCst);
+        o.pass(&mut rows, now + 1).unwrap();
+        assert!(o.waiting.is_empty() && o.change_waits.is_empty(), "{:?}", o.waiting);
+        let cases = o.store().cases("project:demo", crate::store::ALL_SPLITS).unwrap();
+        let replay = |card: &str| {
+            cases
+                .iter()
+                .find(|c| c.card == card && c.kind == "replay.implement")
+                .map(|c| (c.state.clone(), c.reason.clone()))
+        };
+        assert_eq!(replay("r0"), Some(("admitted".to_string(), None)), "{cases:?}");
+        assert_eq!(
+            replay("r1"),
+            Some((
+                "refused".to_string(),
+                Some("the task text contains the accepted diff".to_string())
+            )),
             "{cases:?}"
         );
     }

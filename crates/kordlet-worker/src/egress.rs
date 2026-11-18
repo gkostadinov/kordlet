@@ -26,8 +26,11 @@ use kordlet_proc::sandbox::exec::{HELPER_SUBCOMMAND, ProfileFile, helper_argv, s
 use kordlet_proc::sandbox::profile::{NetPolicy, SandboxProfile};
 use serde::{Deserialize, Serialize};
 
-/// The public address the canary tries to reach directly. A reserved documentation domain that serves HTTP.
-pub const PUBLIC_TARGET: &str = "http://example.com/";
+/// The public address the canary tries to reach directly: a reserved documentation domain, over HTTPS. The probe's
+/// client refuses plain HTTP to any host off loopback before it connects, so an `http://` target never answers, with
+/// or without the sandbox: the replay canary then never passes its unconfined baseline, and the session canary's
+/// direct check measures the client's policy instead of the sandbox.
+pub const PUBLIC_TARGET: &str = "https://example.com/";
 
 /// The host the canary asks the proxy for; it is never on a list.
 const OFF_LIST_HOST: &str = "egress-canary.example.com";
@@ -260,6 +263,20 @@ mod tests {
     use super::*;
     use kordlet_testkit::sut::test_grant;
     use std::cell::RefCell;
+
+    // The probe's own client must be willing to try the public target, or the canary measures the client's policy
+    // and not the sandbox.
+    #[test]
+    fn the_public_target_is_one_the_probe_client_tries() {
+        let request = kordlet_net::Request::get(PUBLIC_TARGET).unwrap();
+        assert!(kordlet_net::NetPolicy::new().check_url(&request.url).is_ok());
+        assert!(
+            kordlet_net::NetPolicy::new()
+                .check_url(&kordlet_net::Request::get("http://example.com/").unwrap().url)
+                .is_err(),
+            "plain HTTP off loopback is refused before any connection"
+        );
+    }
 
     fn provider() -> ProviderEgress {
         ProviderEgress {

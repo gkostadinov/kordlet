@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use kordlet_eval::corpus::admit::CheckResult;
-use kordlet_eval::replay::runner::{OracleLane, OracleRequest};
+use kordlet_eval::replay::runner::{AcceptedChange, OracleLane, OracleRequest, parse_accepted_change};
 use kordlet_eval::role::{EvalConfig, OracleSource, ReplayMaterial};
 use kordlet_net::LiveGrant;
 use kordlet_targets::worktree::checkout::Git;
@@ -130,6 +130,34 @@ impl WorkerOracleLane {
 impl OracleLane for WorkerOracleLane {
     fn ready(&mut self) -> Result<(), String> {
         self.ready_at(now_us())
+    }
+
+    fn accepted_change(&mut self, project: &str, base: &str, accepted: &str) -> Result<Option<AcceptedChange>, String> {
+        use kordlet_targets::worktree::checkout::is_revision;
+        // A project with no oracle source has no mirror here: the card stays as recorded.
+        let Some(source) = self.sources.iter().find(|s| s.project == project) else {
+            return Ok(None);
+        };
+        if !is_revision(base) || !is_revision(accepted) {
+            return Ok(None);
+        }
+        // Read only, by the trusted runner, in the mirror: no rename detection, no external diff or text conversion.
+        let git = |args: &[&str]| -> Result<String, String> {
+            let out = self
+                .lane
+                .git
+                .try_git(&source.mirror, args)
+                .map_err(|e| format!("git: {e:?}"))?;
+            if out.ok() {
+                Ok(out.stdout)
+            } else {
+                Err("the mirror does not hold the commits".into())
+            }
+        };
+        let flags = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"];
+        let names = git(&[&flags[..], &["--name-only", "-z", base, accepted]].concat())?;
+        let diff = git(&[&flags[..], &["-U0", base, accepted]].concat())?;
+        parse_accepted_change(&names, &diff).map(Some)
     }
 
     fn measure(&mut self, request: &OracleRequest) -> Result<Vec<CheckResult>, String> {
@@ -330,6 +358,69 @@ mod tests {
             work_root: root.join("runs"),
             canary: None,
         }
+    }
+
+    // The lane reads what an accepted commit changed from the project's mirror: names (unquoted, renames as a delete
+    // and an add) and added lines; a commit the mirror lacks is an error (asked again later), a project with no source
+    // or a name that is not a commit id is nothing to read.
+    #[test]
+    fn the_lane_reads_an_accepted_change_from_the_mirror() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("src/old.rs"), "fn old() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        std::fs::rename(repo.join("src/old.rs"), repo.join("src/névé.rs")).unwrap();
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        std::fs::write(repo.join("tests/a_test.rs"), "fn checks_the_answer() {}\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "accepted"]);
+        let accepted = git(&["rev-parse", "HEAD"]);
+        let source = OracleSource {
+            project: "demo".into(),
+            mirror: repo.clone(),
+            checks: Vec::new(),
+        };
+        let mut w = WorkerOracleLane::new(vec![source], lane(tmp.path()));
+        let change = w.accepted_change("demo", &base, &accepted).unwrap().unwrap();
+        assert_eq!(change.files, ["src/névé.rs", "src/old.rs", "tests/a_test.rs"]);
+        assert_eq!(change.added, ["fn old() {}", "fn checks_the_answer() {}"]);
+        assert_eq!(
+            w.accepted_change("other", &base, &accepted),
+            Ok(None),
+            "no source, no mirror"
+        );
+        assert_eq!(
+            w.accepted_change("demo", "HEAD", &accepted),
+            Ok(None),
+            "only commit ids"
+        );
+        assert!(
+            w.accepted_change("demo", &base, &"e".repeat(40)).is_err(),
+            "not fetched yet"
+        );
     }
 
     #[test]

@@ -499,6 +499,57 @@ pub trait OracleLane {
     fn ready(&mut self) -> Result<(), String> {
         Ok(())
     }
+    /// What the accepted commit changed against the base, read from the project's mirror by the trusted runner, for a
+    /// card whose implement step recorded no changed files (no worker records them). `None`: this lane reads no mirror,
+    /// and the card stays as it was recorded. An error (the mirror does not hold the commits yet, git failed): the card
+    /// waits and is asked again, like a lane that is not ready.
+    fn accepted_change(
+        &mut self,
+        _project: &str,
+        _base: &str,
+        _accepted: &str,
+    ) -> Result<Option<AcceptedChange>, String> {
+        Ok(None)
+    }
+}
+
+/// What an accepted commit changed against its base ([`OracleLane::accepted_change`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AcceptedChange {
+    /// The changed paths, repository-relative.
+    pub files: Vec<String>,
+    /// The lines the change added, without their `+`: what the leak scan looks for in the task text.
+    pub added: Vec<String>,
+}
+
+/// The most added lines [`OracleLane::accepted_change`] answers; a larger change is refused (an error), so the leak
+/// scan never runs on part of a change.
+pub const ACCEPTED_CHANGE_MAX_LINES: usize = 50_000;
+
+/// Parses `git diff --name-only -z` and `git diff -U0` output into an [`AcceptedChange`]: the names NUL-separated, and
+/// the lines each hunk adds without their `+` (file headers are outside hunks, so an added line that starts `++` is
+/// kept). More than [`ACCEPTED_CHANGE_MAX_LINES`] added lines is refused.
+pub fn parse_accepted_change(names: &str, diff: &str) -> Result<AcceptedChange, String> {
+    let files: Vec<String> = names
+        .split('\0')
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut added = Vec::new();
+    let mut in_hunk = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+        } else if let Some(text) = line.strip_prefix('+').filter(|_| in_hunk) {
+            if added.len() == ACCEPTED_CHANGE_MAX_LINES {
+                return Err("the accepted change is too large to scan".into());
+            }
+            added.push(text.to_string());
+        }
+    }
+    Ok(AcceptedChange { files, added })
 }
 
 /// What measuring a case's oracle gave.
@@ -592,6 +643,25 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 mod tests {
     use super::*;
     use crate::replay::bundle::tests::history;
+
+    // The mirror's diff: names one per line, added lines without their `+`, file headers left out, and a change too
+    // large to scan whole refused.
+    #[test]
+    fn an_accepted_change_is_parsed_from_the_mirrors_diff() {
+        let names = "src/a.rs\0tests/a test.rs\0";
+        let diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,3 @@\n-old\n+new line\n+\n\
+                    +++ added, not a header\n";
+        let change = parse_accepted_change(names, diff).unwrap();
+        assert_eq!(change.files, ["src/a.rs", "tests/a test.rs"]);
+        assert_eq!(change.added, ["new line", "", "++ added, not a header"]);
+        let huge = format!("@@ -0,0 +1 @@\n{}", "+x\n".repeat(ACCEPTED_CHANGE_MAX_LINES + 1));
+        assert!(parse_accepted_change("a", &huge).is_err());
+        let most = format!("@@ -0,0 +1 @@\n{}", "+x\n".repeat(ACCEPTED_CHANGE_MAX_LINES));
+        assert_eq!(
+            parse_accepted_change("a", &most).unwrap().added.len(),
+            ACCEPTED_CHANGE_MAX_LINES
+        );
+    }
 
     /// A fake session: records the spec, checks the workspace while the session is "alive", optionally runs a
     /// command inside the session's profile, and returns a patch.
