@@ -2321,6 +2321,18 @@ pub fn merge_account_observations(previous: &[Value], incoming: &[Value], now: T
                 );
             }
             result["fresh_until"] = json!(rfc3339(TsUs((expiry * 1e6) as i64)));
+        } else if current >= expiry {
+            // v1 re-reads every account each 120 s, so its unavailable readings are always recent; this worker only
+            // hears from harness runs, so a kept one would age past the hour the controller accepts and get every
+            // later heartbeat refused. Past its freshness it is said again as of now, its reason unchanged, and
+            // `last_observed_at` keeps when it was really seen (the earliest, across repeats).
+            let first_seen = item
+                .get("last_observed_at")
+                .and_then(Value::as_str)
+                .filter(|t| seconds(t).is_some_and(|at| at <= observed))
+                .map_or_else(|| item["observed_at"].clone(), |t| json!(t));
+            result["observed_at"] = json!(rfc3339(now));
+            result["last_observed_at"] = first_seen;
         }
         Some(result)
     };
@@ -2972,6 +2984,53 @@ pub(crate) mod tests {
             resets_at: Some(1.9e9),
         };
         assert_eq!(claude_observation(&limit, now)["availability"], "unavailable");
+    }
+
+    /// Live on 2026-11-18: a run reported Claude's login as required, no other run followed, and an hour later the
+    /// controller refused every heartbeat ("Invalid or stale observation time": it accepts readings up to 3600 s
+    /// old). A kept unavailable reading is said again as of now, and still says when it was really seen.
+    #[test]
+    fn a_kept_unavailable_reading_never_ages_past_what_the_controller_accepts() {
+        let seen = TsUs(1_900_000_000_000_000);
+        let at = |s: i64| TsUs(seen.0 + s * 1_000_000);
+        let secs = |v: &Value| parse_rfc3339(v.as_str().unwrap()).unwrap().0 / 1_000_000;
+        // What the controller checks: the reading is under an hour old and `last_observed_at` is not after it.
+        let accepted = |item: &Value, now: TsUs| {
+            let observed = secs(&item["observed_at"]);
+            let age = now.0 / 1_000_000 - observed;
+            (-60..=3600).contains(&age) && item.get("last_observed_at").is_none_or(|l| secs(l) <= observed)
+        };
+        let login = json!({"provider": "claude", "observed_at": rfc3339(seen), "availability": "unavailable",
+                           "reason": "login_required", "source": "harness_stream"});
+        let mut kept = merge_account_observations(&[], &[login], seen);
+        assert_eq!(
+            kept[0]["observed_at"],
+            json!(rfc3339(seen)),
+            "a fresh reading is kept as it came"
+        );
+        assert!(kept[0].get("last_observed_at").is_none());
+        for s in [600, 3_700, 5_000, 90_000] {
+            kept = merge_account_observations(&kept, &[], at(s));
+            assert!(accepted(&kept[0], at(s)), "{s} s later: {}", kept[0]);
+            assert_eq!(kept[0]["reason"], "login_required");
+            assert_eq!(kept[0]["availability"], "unavailable");
+            if s >= 900 {
+                assert_eq!(kept[0]["last_observed_at"], json!(rfc3339(seen)), "{s} s later");
+            }
+        }
+
+        // A fresh reading that lapsed into "expired" ages the same way, and keeps the time of the real reading.
+        let limits =
+            json!([{"name": "seven_day", "used_percent": 10.0, "reset_at": 2_000_000_000.0, "window_minutes": 10080}]);
+        let reading = json!({"provider": "codex", "observed_at": rfc3339(seen), "availability": "available",
+                             "source": "harness_stream", "limits": limits});
+        let mut kept = merge_account_observations(&[], &[reading], seen);
+        for s in [901, 2_000, 4_600, 9_000] {
+            kept = merge_account_observations(&kept, &[], at(s));
+            assert!(accepted(&kept[0], at(s)), "{s} s later: {}", kept[0]);
+            assert_eq!(kept[0]["reason"], "cached_account_observation_expired");
+            assert_eq!(kept[0]["last_observed_at"], json!(rfc3339(seen)), "{s} s later");
+        }
     }
 
     use std::sync::atomic::AtomicUsize;

@@ -1,0 +1,5 @@
+# Rust tests added by work package ACCT-01 (a kept unavailable account reading is said again as of now past its freshness, so the controller never refuses a heartbeat as stale), per crate. See docs/v2/README.md.
+package = "ACCT-01"
+
+[added]
+kordlet-worker = 1
