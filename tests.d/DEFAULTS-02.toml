@@ -1,0 +1,6 @@
+# Rust tests added by work package DEFAULTS-02 (Paseo's model and effort in the owner's workspace and machine profiles; Codex model choices from every machine's own Codex cache), per crate. See docs/v2/README.md.
+package = "DEFAULTS-02"
+
+[added]
+kordlet-domain = 4
+kordlet-cli = 2

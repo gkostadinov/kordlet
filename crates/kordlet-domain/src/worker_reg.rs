@@ -167,6 +167,10 @@ pub(crate) fn register_with(
                 &HARNESSES,
             )),
         ),
+        (
+            "codex_model_catalog",
+            crate::exec_settings::clean_machine_catalog(body.get("codex_model_catalog")).unwrap_or(Value::Null),
+        ),
         ("publication_scopes", Value::Array(scopes)),
         ("capabilities", Value::Array(capabilities)),
         (
@@ -487,6 +491,30 @@ mod tests {
         w.commit(&decision);
         let doc = dict(&w.view.worker("worker-1").unwrap());
         assert_eq!(doc["effective_harness_defaults"], json!({}));
+    }
+
+    #[test]
+    fn registration_keeps_the_machines_codex_models_and_drops_a_malformed_list() {
+        let mut w = World::new();
+        let mut body = with("harnesses", json!(["codex"]));
+        body["codex_model_catalog"] = json!({"fetched_at": "2026-11-19T00:00:00Z", "models": [
+            {"slug": "gpt-next", "display_name": "GPT Next", "supported_reasoning_levels": [{"effort": "high"}],
+                "default_reasoning_level": "high", "base_instructions": "never kept"},
+            {"slug": "rm -rf /"}]});
+        let decision = reg(&mut w, body).expect("registered");
+        w.commit(&decision);
+        let doc = dict(&w.view.worker("worker-1").unwrap());
+        assert_eq!(
+            doc["codex_model_catalog"]["models"],
+            json!([{"id": "gpt-next", "label": "GPT Next", "reasoning_efforts": ["high"],
+                "default_reasoning_effort": "high"}])
+        );
+        let mut odd = with("harnesses", json!(["codex"]));
+        odd["codex_model_catalog"] = json!("not a catalog");
+        let decision = reg(&mut w, odd).expect("a malformed list never refuses the worker");
+        w.commit(&decision);
+        let doc = dict(&w.view.worker("worker-1").unwrap());
+        assert_eq!(doc["codex_model_catalog"], Value::Null);
     }
 
     // v1 grants every owner-managed project to its selected workers at start (`projects.initialize`), so a selected

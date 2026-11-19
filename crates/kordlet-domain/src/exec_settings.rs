@@ -24,8 +24,18 @@ use crate::projects::support::{Draft, Init, casefold, identifier, invalid, py_du
 use crate::reply::Reply;
 use crate::view::View;
 
-/// The harnesses the owner's workspace defaults and node overrides cover (v1's two).
+/// The harnesses whose permission mode the owner's workspace defaults and node overrides set (v1's two).
 pub const HARNESS_NAMES: [&str; 2] = ["codex", "claude"];
+/// The harnesses the owner's workspace defaults and node overrides cover: [`HARNESS_NAMES`], and Paseo for its model
+/// and reasoning effort only, for the provider each machine enrolled. Its provider and permission mode stay the
+/// machine's own ([`unprofiled_mode`]): another provider would run in that provider's modes, and Codex and omp have no
+/// read-only mode for a planning or review stage.
+pub const PROFILED: [&str; 3] = ["codex", "claude", "paseo"];
+/// The setting that holds the workspace's Paseo defaults, apart from [`DEFAULTS_KEY`], whose keys v1 reads and
+/// refuses beyond its two harnesses.
+pub const PASEO_DEFAULTS_KEY: &str = "execution_defaults_paseo";
+/// The node field that holds a machine's Paseo override, apart from `execution_profiles` for the same reason.
+pub const PASEO_NODE_FIELD: &str = "paseo_execution_profile";
 /// The setting that holds the workspace defaults.
 pub const DEFAULTS_KEY: &str = "execution_defaults";
 const PROFILE_KEYS: [&str; 3] = ["permission_mode", "model", "reasoning_effort"];
@@ -51,8 +61,8 @@ pub fn default_permission_mode(harness: &str) -> &'static str {
     }
 }
 
-/// The agents whose claims carry no owner profile: they run with their worker's own settings (full access unless
-/// the worker set otherwise), Paseo outside Kordlet's sandbox.
+/// The agents whose claims carry no owner permission mode: they run in their worker's own mode (full access unless
+/// the worker set otherwise), Paseo outside Kordlet's sandbox. A Paseo claim carries the owner's model and effort.
 pub const UNPROFILED: [&str; 2] = ["omp", "paseo"];
 
 /// Whether a failed step must not move onto an [`UNPROFILED`] agent: it failed on a sandbox, or the owner's profile
@@ -162,7 +172,29 @@ pub fn permission_modes() -> Value {
 
 /// A harness the owner's stored defaults and node overrides may name.
 fn is_harness(harness: &str) -> bool {
-    HARNESS_NAMES.contains(&harness)
+    PROFILED.contains(&harness)
+}
+
+/// An owner's profile for a [`PROFILED`] harness: [`validate_profile`], and no permission mode for a harness whose
+/// mode is the worker's own (Paseo).
+fn validate_owner_profile(harness: &str, profile: &Value) -> Result<Map<String, Value>, Rejection> {
+    if !HARNESS_NAMES.contains(&harness) && profile.get("permission_mode").is_some() {
+        return Err(invalid(format!(
+            "The {harness} profile sets only model and reasoning_effort; its permission mode is each machine's own"
+        )));
+    }
+    // `<provider>/<model>` would move a Paseo session to another provider.
+    let names_provider = profile
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(|m| m.split_once('/'))
+        .is_some_and(|(head, _)| PASEO_PROVIDER_IDS.contains(&head));
+    if harness == "paseo" && names_provider {
+        return Err(invalid(
+            "The Paseo model is one of the provider each machine runs; its provider is the machine's own",
+        ));
+    }
+    validate_profile(harness, profile)
 }
 
 /// A harness a worker may run: one whose profile is checked and whose effective profile a claim carries.
@@ -255,19 +287,28 @@ pub fn validate_profile(harness: &str, profile: &Value) -> Result<Map<String, Va
 /// `execution_settings._defaults`: the built-in defaults with the owner's stored changes.
 fn defaults(view: &dyn View) -> Result<Map<String, Value>, Rejection> {
     let mut out = Map::new();
-    for harness in HARNESS_NAMES {
-        out.insert(
-            harness.to_string(),
-            json!({"permission_mode": default_permission_mode(harness), "model": null, "reasoning_effort": null}),
-        );
+    for harness in PROFILED {
+        let slot = if HARNESS_NAMES.contains(&harness) {
+            json!({"permission_mode": default_permission_mode(harness), "model": null, "reasoning_effort": null})
+        } else {
+            json!({"model": null, "reasoning_effort": null})
+        };
+        out.insert(harness.to_string(), slot);
     }
-    let stored = match view.setting(DEFAULTS_KEY) {
+    let mut stored = match view.setting(DEFAULTS_KEY) {
         None => Map::new(),
-        Some(Value::Object(map)) if map.keys().all(|k| is_harness(k)) => map,
+        Some(Value::Object(map)) if map.keys().all(|k| HARNESS_NAMES.contains(&k.as_str())) => map,
         Some(_) => return Err(invalid("Stored execution defaults are invalid")),
     };
+    match view.setting(PASEO_DEFAULTS_KEY) {
+        None => {}
+        Some(profile @ Value::Object(_)) => {
+            stored.insert("paseo".to_string(), profile);
+        }
+        Some(_) => return Err(invalid("Stored execution defaults are invalid")),
+    }
     for (harness, profile) in stored {
-        let clean = validate_profile(&harness, &profile)?;
+        let clean = validate_owner_profile(&harness, &profile)?;
         if let Some(Value::Object(slot)) = out.get_mut(&harness) {
             slot.extend(clean);
         }
@@ -386,8 +427,152 @@ pub fn catalog_from_cache(cache: Option<&Value>) -> Value {
         "reason": "Cached model metadata; availability and effort support depend on the worker and may change."})
 }
 
-/// `execution_settings.get_defaults`: the workspace defaults, the options the owner may pick, and the model catalog.
+/// The providers a Paseo profile's model may name as `<provider>/<model>` (`kordlet_exec::registry::PASEO_PROVIDERS`,
+/// which the domain cannot read).
+pub const PASEO_PROVIDER_IDS: [&str; 3] = ["claude", "codex", "omp"];
+
+/// The most models a machine's own catalog keeps.
+pub const MACHINE_CATALOG_MODELS: usize = 64;
+
+/// A worker's report of its own Codex model cache (the cache's own shape: `slug`, `display_name`,
+/// `supported_reasoning_levels`, ...), as it can be kept: [`catalog_from_cache`] of it, at most
+/// [`MACHINE_CATALOG_MODELS`] models, or nothing when it lists none. A malformed report is dropped, never refused.
+pub fn clean_machine_catalog(value: Option<&Value>) -> Option<Value> {
+    let mut catalog = catalog_from_cache(value);
+    if let Some(Value::Array(models)) = catalog.get_mut("models") {
+        models.truncate(MACHINE_CATALOG_MODELS);
+    }
+    (catalog.get("available") == Some(&Value::Bool(true))).then_some(catalog)
+}
+
+/// One catalog of every model `sources` list, in their order: each model's entry is the first source's that lists
+/// it, with `machines` naming every machine whose cache lists it (a source's own `machines` on its models count too,
+/// so a merged catalog merges again; a model no machine lists has none). The other fields are `base`'s, with the
+/// newest `fetched_at`, and `machines` names the machines heard from when there are any.
+fn merge_catalogs(base: &Value, sources: &[(Option<&str>, &Value)]) -> Value {
+    let named_in = |value: &Value| -> Vec<String> {
+        value
+            .get("machines")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let note = |list: &mut Vec<String>, name: &str| {
+        if !list.iter().any(|m| m == name) {
+            list.push(name.to_string());
+        }
+    };
+    let mut models: Vec<(String, Value, Vec<String>)> = Vec::new();
+    let mut machines: Vec<String> = Vec::new();
+    let mut newest: Option<String> = None;
+    for (machine, catalog) in sources {
+        let rows = catalog
+            .get("models")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(name) = machine.filter(|_| !rows.is_empty()) {
+            note(&mut machines, name);
+        }
+        for name in named_in(catalog) {
+            note(&mut machines, &name);
+        }
+        if let Some(at) = catalog.get("fetched_at").and_then(Value::as_str)
+            && newest.as_deref().is_none_or(|n| at > n)
+        {
+            newest = Some(at.to_string());
+        }
+        for row in rows {
+            let Some(id) = row.get("id").and_then(Value::as_str).map(casefold) else {
+                continue;
+            };
+            let at = match models.iter().position(|(seen, ..)| *seen == id) {
+                Some(at) => at,
+                None => {
+                    let mut entry = row.clone();
+                    if let Value::Object(map) = &mut entry {
+                        map.remove("machines");
+                    }
+                    models.push((id, entry, Vec::new()));
+                    models.len() - 1
+                }
+            };
+            let named = &mut models[at].2;
+            for name in named_in(&row) {
+                note(named, &name);
+            }
+            if let Some(name) = machine {
+                note(named, name);
+            }
+        }
+    }
+    let mut out = base.as_object().cloned().unwrap_or_default();
+    let models: Vec<Value> = models
+        .into_iter()
+        .map(|(_, mut entry, named)| {
+            if let (Value::Object(map), false) = (&mut entry, named.is_empty()) {
+                map.insert("machines".to_string(), json!(named));
+            }
+            entry
+        })
+        .collect();
+    out.insert("available".to_string(), json!(!models.is_empty()));
+    out.insert("fetched_at".to_string(), newest.map_or(Value::Null, Value::String));
+    if !machines.is_empty() {
+        out.insert(
+            "reason".to_string(),
+            json!("Cached model metadata from the Codex caches of the machines named and the controller; availability and effort support depend on each worker's Codex and may change."),
+        );
+        out.insert("machines".to_string(), json!(machines));
+    }
+    out.insert("models".to_string(), Value::Array(models));
+    Value::Object(out)
+}
+
+/// The catalog the owner picks Codex models from: `own` (the controller's Codex cache) with every active machine's.
+fn machine_catalog(view: &dyn View, own: &Value) -> Value {
+    let reports: Vec<(String, Value)> = active_workers(view)
+        .iter()
+        .filter_map(|worker| {
+            let doc = crate::lease::dict(worker);
+            let catalog = doc.get("codex_model_catalog").filter(|c| c.is_object())?.clone();
+            let name = doc
+                .get("machine")
+                .and_then(Value::as_str)
+                .unwrap_or(worker.id())
+                .to_string();
+            Some((name, catalog))
+        })
+        .collect();
+    // The machines' caches first, the newest first (what the workers run); the controller's own last.
+    let mut reports = reports;
+    let fetched = |c: &Value| c.get("fetched_at").and_then(Value::as_str).unwrap_or("").to_string();
+    reports.sort_by_key(|(_, catalog)| std::cmp::Reverse(fetched(catalog)));
+    let mut sources: Vec<(Option<&str>, &Value)> = reports
+        .iter()
+        .map(|(name, catalog)| (Some(name.as_str()), catalog))
+        .collect();
+    sources.push((None, own));
+    merge_catalogs(own, &sources)
+}
+
+/// The workers of machines that are neither removed nor stopped, by id: a removed or stopped machine's last report
+/// would only blur what the active ones run.
+fn active_workers(view: &dyn View) -> Vec<crate::entities::worker::Worker> {
+    let mut workers = view.workers();
+    workers.sort_by(|a, b| a.id().cmp(b.id()));
+    workers.retain(|worker| {
+        view.node(worker.id()).map(|n| n.to_v1()).is_none_or(|node| {
+            !node.get("revoked").is_some_and(truthy) && node.get("enabled") != Some(&Value::Bool(false))
+        })
+    });
+    workers
+}
+
+/// `execution_settings.get_defaults`: the workspace defaults, the options the owner may pick, and the model catalog
+/// (`catalog`, the controller's own, with every active machine's).
 pub fn defaults_response(view: &dyn View, catalog: &Value) -> Result<Value, Rejection> {
+    let catalog = &machine_catalog(view, catalog);
     let defaults = defaults(view)?;
     let mut options = permission_modes();
     if let Value::Object(by_harness) = &mut options {
@@ -407,6 +592,13 @@ pub fn defaults_response(view: &dyn View, catalog: &Value) -> Result<Value, Reje
                 catalog.get("models").cloned().unwrap_or_else(|| json!([])),
             );
         }
+        // Paseo: no permission mode (each machine's own); its model may name the provider (`codex/<model>`), so the
+        // page offers Codex's models for the Codex provider.
+        by_harness.insert(
+            "paseo".to_string(),
+            json!({"providers": PASEO_PROVIDER_IDS, "reasoning_efforts": reasoning_efforts("paseo"), "models": [],
+                "reasoning_note": "Supported effort levels depend on the provider, the model and the Paseo daemon."}),
+        );
     }
     Ok(
         json!({"defaults": defaults, "options": options, "model_catalog": catalog,
@@ -475,17 +667,8 @@ pub fn clean_effective_defaults(value: Option<&Value>, known: &[&str]) -> Map<St
 /// settings page: what "Worker default" means on each machine, and what Paseo and OMP run with. Machines that are
 /// removed or take no new work are left out.
 fn machine_defaults(view: &dyn View) -> Value {
-    let mut workers = view.workers();
-    workers.sort_by(|a, b| a.id().cmp(b.id()));
-    // A removed or stopped machine's last report would only blur what the active ones run.
-    let active = |id: &str| {
-        view.node(id).map(|n| n.to_v1()).is_none_or(|node| {
-            !node.get("revoked").is_some_and(truthy) && node.get("enabled") != Some(&Value::Bool(false))
-        })
-    };
-    let rows: Vec<Value> = workers
+    let rows: Vec<Value> = active_workers(view)
         .iter()
-        .filter(|worker| active(worker.id()))
         .map(|worker| {
             let doc = crate::lease::dict(worker);
             json!({
@@ -498,8 +681,11 @@ fn machine_defaults(view: &dyn View) -> Value {
     Value::Array(rows)
 }
 
-/// A decider's `get_defaults`-shaped reply with the facade's own catalog in place of [`empty_catalog`].
+/// A decider's `get_defaults`-shaped reply (whose catalog holds the machines' models) with the facade's own catalog
+/// merged in.
 pub fn with_catalog(mut response: Value, catalog: &Value) -> Value {
+    let machines = response.get("model_catalog").cloned().unwrap_or_else(empty_catalog);
+    let catalog = &merge_catalogs(catalog, &[(None, &machines), (None, catalog)]);
     if let Value::Object(map) = &mut response {
         if let Some(Value::Object(options)) = map.get_mut("options")
             && let Some(Value::Object(codex)) = options.get_mut("codex")
@@ -517,14 +703,24 @@ pub fn with_catalog(mut response: Value, catalog: &Value) -> Value {
 /// `execution_settings._overrides`: a node's stored profiles, validated.
 fn overrides(node: &Value) -> Result<Map<String, Value>, Rejection> {
     let bad = || invalid("Stored node execution profiles are invalid");
-    let stored = match node.get("execution_profiles") {
+    let mut stored = match node.get("execution_profiles") {
         None => Map::new(),
-        Some(Value::Object(map)) if map.keys().all(|k| is_harness(k)) => map.clone(),
+        Some(Value::Object(map)) if map.keys().all(|k| HARNESS_NAMES.contains(&k.as_str())) => map.clone(),
         Some(_) => return Err(bad()),
     };
+    match node.get(PASEO_NODE_FIELD) {
+        None | Some(Value::Null) => {}
+        Some(profile @ Value::Object(_)) => {
+            stored.insert("paseo".to_string(), profile.clone());
+        }
+        Some(_) => return Err(bad()),
+    }
     let mut out = Map::new();
     for (harness, profile) in stored {
-        out.insert(harness.clone(), Value::Object(validate_profile(&harness, &profile)?));
+        out.insert(
+            harness.clone(),
+            Value::Object(validate_owner_profile(&harness, &profile)?),
+        );
     }
     Ok(out)
 }
@@ -556,12 +752,14 @@ pub fn node_profiles(view: &dyn View, worker_id: &str) -> Result<Map<String, Val
     let node = node_value(view, worker_id);
     let mut effective = Map::new();
     let mut modes = Map::new();
-    for harness in HARNESS_NAMES {
+    for harness in PROFILED {
         let profile = effective_profile(view, worker_id, harness)?;
-        modes.insert(
-            harness.to_string(),
-            profile.get("permission_mode").cloned().unwrap_or(Value::Null),
-        );
+        if HARNESS_NAMES.contains(&harness) {
+            modes.insert(
+                harness.to_string(),
+                profile.get("permission_mode").cloned().unwrap_or(Value::Null),
+            );
+        }
         effective.insert(harness.to_string(), Value::Object(profile));
     }
     let mut out = Map::new();
@@ -641,11 +839,14 @@ pub fn set_defaults(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
         .and_then(Value::as_object)
         .filter(|v| !v.is_empty() && v.keys().all(|k| is_harness(k)));
     let Some(values) = values else {
-        return Err(invalid("Select Codex or Claude execution defaults"));
+        return Err(invalid("Select Codex, Claude or Paseo execution defaults"));
     };
     let mut clean = Map::new();
     for (harness, profile) in values {
-        clean.insert(harness.clone(), Value::Object(validate_profile(harness, profile)?));
+        clean.insert(
+            harness.clone(),
+            Value::Object(validate_owner_profile(harness, profile)?),
+        );
     }
     let mut d = Draft::new(ctx, Init::File);
     let receipt = request(
@@ -663,7 +864,13 @@ pub fn set_defaults(ctx: &mut Ctx<'_>, body: &Map<String, Value>) -> Result<Deci
             slot.extend(update.clone());
         }
     }
+    let paseo = merged.remove("paseo");
     d.set_setting(DEFAULTS_KEY, Value::Object(merged));
+    if clean.contains_key("paseo")
+        && let Some(paseo) = paseo
+    {
+        d.set_setting(PASEO_DEFAULTS_KEY, paseo);
+    }
     let mut harnesses: Vec<&String> = clean.keys().collect();
     harnesses.sort();
     d.event(
@@ -698,10 +905,14 @@ pub fn set_node_profile(ctx: &mut Ctx<'_>, node_id: &str, body: &Map<String, Val
     let empty = json!({});
     let modes = body.get("modes").unwrap_or(&empty);
     let profiles = body.get("profiles").unwrap_or(&empty);
-    for values in [modes, profiles] {
-        if !values.as_object().is_some_and(|m| m.keys().all(|k| is_harness(k))) {
-            return Err(invalid("Node execution settings must select Codex or Claude"));
-        }
+    if !modes
+        .as_object()
+        .is_some_and(|m| m.keys().all(|k| HARNESS_NAMES.contains(&k.as_str())))
+    {
+        return Err(invalid("Node permission modes must select Codex or Claude"));
+    }
+    if !profiles.as_object().is_some_and(|m| m.keys().all(|k| is_harness(k))) {
+        return Err(invalid("Node execution settings must select Codex, Claude or Paseo"));
     }
     let mut clean_modes = Map::new();
     for (harness, value) in modes.as_object().into_iter().flatten() {
@@ -781,6 +992,10 @@ pub fn set_node_profile(ctx: &mut Ctx<'_>, node_id: &str, body: &Map<String, Val
         }
     }
     changed.retain(|_, profile| truthy(profile));
+    match changed.remove("paseo") {
+        Some(paseo) => node.insert(PASEO_NODE_FIELD.to_string(), paseo),
+        None => node.remove(PASEO_NODE_FIELD),
+    };
     node.insert("execution_profiles".to_string(), Value::Object(changed));
     node.insert("execution_profile_updated_at".to_string(), json!(stamp));
     d.put_node(node.clone());
@@ -892,7 +1107,8 @@ mod tests {
         assert_eq!(
             value["defaults"],
             json!({"codex": {"permission_mode": "full_access", "model": null, "reasoning_effort": null},
-                "claude": {"permission_mode": "bypass_permissions", "model": null, "reasoning_effort": null}})
+                "claude": {"permission_mode": "bypass_permissions", "model": null, "reasoning_effort": null},
+                "paseo": {"model": null, "reasoning_effort": null}})
         );
         assert!(
             value["options"]["codex"]["reasoning_efforts"]
@@ -1049,6 +1265,165 @@ mod tests {
         assert_eq!(saved["machines"][0]["effective"], effective);
     }
 
+    // Paseo takes the owner's model (which may name its provider) and effort, from the workspace and from a machine,
+    // but never a permission mode: that stays each machine's own.
+    #[test]
+    fn a_paseo_profile_sets_model_and_effort_and_never_its_permission_mode() {
+        let mut world = world();
+        assert_eq!(effective(&world, "paseo"), json!({}));
+        let saved = set_defaults(
+            &mut world,
+            json!({"defaults": {"paseo": {"model": "gpt-next", "reasoning_effort": "high"}}}),
+        )
+        .expect("saved");
+        assert_eq!(
+            saved["defaults"]["paseo"],
+            json!({"model": "gpt-next", "reasoning_effort": "high"})
+        );
+        assert_eq!(saved["options"]["paseo"]["providers"], json!(PASEO_PROVIDER_IDS));
+        assert!(
+            saved["options"]["paseo"].get("options").is_none(),
+            "no permission choices"
+        );
+        assert_eq!(
+            effective(&world, "paseo"),
+            json!({"model": "gpt-next", "reasoning_effort": "high"})
+        );
+        // v1 reads the workspace defaults and refuses a harness it does not know: Paseo's are kept apart.
+        assert_eq!(
+            world.view.setting(DEFAULTS_KEY).and_then(|d| d.get("paseo").cloned()),
+            None
+        );
+        assert!(
+            set_defaults(&mut world, json!({"defaults": {"paseo": {"model": "codex/gpt-next"}}})).is_err(),
+            "another provider's model would move the session to that provider"
+        );
+        set_defaults(&mut world, json!({"defaults": {"paseo": {"model": "team/model-v2"}}}))
+            .expect("a model path that names no provider");
+        set_defaults(&mut world, json!({"defaults": {"paseo": {"model": "gpt-next"}}})).expect("back");
+        assert!(
+            set_defaults(
+                &mut world,
+                json!({"defaults": {"paseo": {"permission_mode": "full_access"}}})
+            )
+            .is_err(),
+            "the workspace never sets Paseo's permission mode"
+        );
+        assert!(
+            set_defaults(
+                &mut world,
+                json!({"defaults": {"paseo": {"reasoning_effort": "ultra"}}})
+            )
+            .is_err()
+        );
+        set_node(&mut world, "one", json!({"profiles": {"paseo": {"model": "sonnet"}}})).expect("a machine's model");
+        let stored = node_value(&world.view, "one");
+        assert_eq!(
+            stored["execution_profiles"].get("paseo"),
+            None,
+            "v1's field keeps its two harnesses"
+        );
+        assert_eq!(stored[PASEO_NODE_FIELD], json!({"model": "sonnet"}));
+        assert_eq!(
+            effective(&world, "paseo"),
+            json!({"model": "sonnet", "reasoning_effort": "high"})
+        );
+        assert!(
+            set_node(&mut world, "one", json!({"modes": {"paseo": "read_only"}})).is_err(),
+            "a machine never sets Paseo's permission mode"
+        );
+        let node = node_profiles(&world.view, "one").expect("profiles");
+        assert_eq!(
+            node["effective_profiles"]["paseo"],
+            json!({"model": "sonnet", "reasoning_effort": "high"})
+        );
+        assert!(node["permission_modes"].get("paseo").is_none());
+    }
+
+    // The owner picks Codex models from every machine's cache with the controller's: one entry per model, the newest
+    // cache's first, each naming the machines that list it.
+    #[test]
+    fn the_model_choices_merge_every_active_machines_codex_cache() {
+        let mut world = world();
+        world.node(json!({"id": "one", "machine": "fixture-node", "projects": ["demo"], "enabled": true}));
+        let cache = |fetched: &str, slugs: &[&str]| {
+            json!({"fetched_at": fetched, "models": slugs.iter().map(|s| json!({"slug": s, "display_name": s.to_uppercase(),
+                "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}], "default_reasoning_level": "low"}))
+                .collect::<Vec<_>>()})
+        };
+        let mut report = |id: &str, catalog: Option<Value>| {
+            let mut doc = json!({"id": id, "machine": format!("{id}-mac"), "harnesses": ["codex"]});
+            if let Some(catalog) = catalog {
+                doc["codex_model_catalog"] = catalog;
+            }
+            world_put(&mut world, doc);
+        };
+        report(
+            "one",
+            clean_machine_catalog(Some(&cache("2026-11-19T00:00:00Z", &["new-b", "old-a"]))),
+        );
+        report(
+            "two",
+            clean_machine_catalog(Some(&cache("2026-11-10T00:00:00Z", &["old-a", "other-c"]))),
+        );
+        report("three", None);
+        let own = catalog_from_cache(Some(&cache("2026-11-15T00:00:00Z", &["old-a", "ctl-d"])));
+        let value = defaults_response(&world.view, &own).expect("defaults");
+        let catalog = &value["model_catalog"];
+        let ids: Vec<&str> = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["new-b", "old-a", "other-c", "ctl-d"],
+            "the newest machine's order first, the controller's last"
+        );
+        assert_eq!(catalog["models"][1]["machines"], json!(["one-mac", "two-mac"]));
+        assert_eq!(catalog["models"][2]["machines"], json!(["two-mac"]));
+        assert_eq!(
+            catalog["models"][3].get("machines"),
+            None,
+            "listed by the controller only"
+        );
+        assert_eq!(catalog["machines"], json!(["one-mac", "two-mac"]));
+        assert_eq!(catalog["fetched_at"], "2026-11-19T00:00:00Z");
+        assert_eq!(value["options"]["codex"]["models"], catalog["models"]);
+        // Saving answers with the decider's machine catalog; the facade merges its own in again.
+        let saved = set_defaults(&mut world, json!({"defaults": {"codex": {"model": "new-b"}}})).expect("saved");
+        assert_eq!(saved["model_catalog"]["models"].as_array().map(Vec::len), Some(3));
+        let answered = with_catalog(saved, &own);
+        assert_eq!(answered["model_catalog"]["models"], catalog["models"]);
+        assert_eq!(answered["options"]["codex"]["models"], catalog["models"]);
+        // A stopped machine's cache no longer counts.
+        world.node(json!({"id": "two", "machine": "two-mac", "enabled": false}));
+        let value = defaults_response(&world.view, &empty_catalog()).expect("defaults");
+        assert_eq!(value["model_catalog"]["machines"], json!(["one-mac"]));
+    }
+
+    #[test]
+    fn a_machines_catalog_keeps_only_what_the_page_shows() {
+        assert_eq!(clean_machine_catalog(None), None);
+        assert_eq!(clean_machine_catalog(Some(&json!({"models": "no"}))), None);
+        assert_eq!(
+            clean_machine_catalog(Some(&json!({"models": [{"slug": "--flag"}]}))),
+            None
+        );
+        let many: Vec<Value> = (0..100)
+            .map(|n| json!({"slug": format!("m{n}"), "secret": "x"}))
+            .collect();
+        let kept = clean_machine_catalog(Some(&json!({"models": many}))).expect("kept");
+        assert_eq!(kept["models"].as_array().map(Vec::len), Some(MACHINE_CATALOG_MODELS));
+        assert!(kept["models"][0].get("secret").is_none());
+    }
+
+    fn world_put(world: &mut World, doc: Value) {
+        let worker = crate::entities::worker::Worker::from_v1(&doc).expect("a worker");
+        world.view.put(&worker);
+    }
+
     #[test]
     fn a_kept_report_never_carries_more_than_it_can_show() {
         let known = ["codex", "claude", "omp", "paseo"];
@@ -1197,8 +1572,8 @@ mod tests {
     }
 
     // A worker's omp or Paseo profile is checked against that harness's own modes and efforts, and a claim of an
-    // omp or Paseo step carries an empty profile (the worker's local one stays in force). The owner's workspace
-    // defaults and node overrides still cover only Codex and Claude.
+    // omp or Paseo step carries no permission mode (the worker's local one stays in force). The owner's workspace
+    // defaults and node overrides cover omp not at all, and Paseo's model and effort only.
     #[test]
     fn omp_and_paseo_profiles_are_checked_and_claimed_without_workspace_defaults() {
         let mut world = world();
@@ -1212,11 +1587,13 @@ mod tests {
             assert_eq!(validate_reasoning_effort(harness, &json!("off")), Ok(json!("off")));
             assert!(validate_reasoning_effort(harness, &json!("ultra")).is_err());
             assert_eq!(effective(&world, harness), json!({}));
-            assert!(matches!(
-                set_defaults(&mut world, json!({"defaults": {harness: {"model": "m"}}})),
-                Err(Rejection::BadRequest(_))
-            ));
         }
+        assert!(matches!(
+            set_defaults(&mut world, json!({"defaults": {"omp": {"model": "m"}}})),
+            Err(Rejection::BadRequest(_))
+        ));
+        set_defaults(&mut world, json!({"defaults": {"paseo": {"model": "m"}}})).expect("Paseo's model");
+        assert_eq!(effective(&world, "paseo"), json!({"model": "m"}));
         assert_eq!(permission_modes().as_object().map(|m| m.len()), Some(2));
     }
 

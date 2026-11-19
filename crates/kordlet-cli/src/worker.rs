@@ -831,6 +831,80 @@ mod live {
     /// A failed advertisement of a changed hub readiness is tried again at most this often.
     const READVERTISE_EVERY: Duration = Duration::from_secs(60);
 
+    /// The models this machine's Codex lists, for the owner's model choices: its model cache (`models_cache.json` in
+    /// `$CODEX_HOME`, else `~/.codex`, the home the worker's Codex and Paseo's Codex provider read), cut to the fields
+    /// the controller keeps (`exec_settings::clean_machine_catalog`) and its first
+    /// `exec_settings::MACHINE_CATALOG_MODELS` models. `null` when neither Codex nor Paseo is enabled, or the cache is
+    /// missing, a symlink, too large or not JSON.
+    pub(crate) fn codex_model_report(
+        harnesses: &std::collections::BTreeMap<String, Value>,
+        env: &dyn Fn(&str) -> Option<String>,
+        home: Option<&std::path::Path>,
+    ) -> Value {
+        use kordlet_domain::exec_settings::{MACHINE_CATALOG_MODELS, MAX_MODEL_CACHE};
+        let enabled = |name: &str| {
+            harnesses
+                .get(name)
+                .is_some_and(|h| h.get("enabled") != Some(&Value::Bool(false)))
+        };
+        if !enabled("codex") && !enabled("paseo") {
+            return Value::Null;
+        }
+        let dir = match env("CODEX_HOME").filter(|d| !d.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => match home {
+                Some(home) => home.join(".codex"),
+                None => return Value::Null,
+            },
+        };
+        let path = dir.join("models_cache.json");
+        let readable = dir.is_absolute()
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_MODEL_CACHE);
+        let Some(cache) = readable
+            .then(|| std::fs::read(&path).ok())
+            .flatten()
+            .filter(|raw| raw.len() as u64 <= MAX_MODEL_CACHE)
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        else {
+            return Value::Null;
+        };
+        let Some(rows) = cache.get("models").and_then(Value::as_array) else {
+            return Value::Null;
+        };
+        // Only short strings, so the report stays a few kilobytes whatever the cache holds: a longer value would be
+        // dropped by the controller anyway.
+        let short = |value: Option<&Value>, most: usize| {
+            value
+                .and_then(Value::as_str)
+                .filter(|text| text.chars().count() <= most)
+                .map_or(Value::Null, |text| json!(text))
+        };
+        let models: Vec<Value> = rows
+            .iter()
+            .take(MACHINE_CATALOG_MODELS)
+            .map(|row| {
+                let levels: Vec<Value> = row
+                    .get("supported_reasoning_levels")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .take(16)
+                    .map(|level| short(level.get("effort"), 16))
+                    .filter(|effort| !effort.is_null())
+                    .map(|effort| json!({"effort": effort}))
+                    .collect();
+                json!({
+                    "slug": short(row.get("slug"), 160),
+                    "display_name": short(row.get("display_name"), 160),
+                    "supported_reasoning_levels": levels,
+                    "default_reasoning_level": short(row.get("default_reasoning_level"), 16),
+                    "visibility": short(row.get("visibility"), 16),
+                })
+            })
+            .collect();
+        json!({"fetched_at": short(cache.get("fetched_at"), 80), "models": models})
+    }
+
     /// The capacity a registration sends: what the run loop registered (`LinkDeps::registered_capacity`), within
     /// what the controller accepts.
     pub(crate) fn sent_capacity(registered: &AtomicUsize) -> usize {
@@ -1377,6 +1451,8 @@ mod live {
                 &|name| std::env::var(name).ok(),
                 home.as_deref(),
             );
+            body["codex_model_catalog"] =
+                codex_model_report(&self.cfg.harnesses, &|name| std::env::var(name).ok(), home.as_deref());
             let scopes = self.publication_scopes();
             if !scopes.is_empty()
                 && let Some(list) = body["capabilities"].as_array_mut()
@@ -2140,6 +2216,76 @@ mod evidence_retry_tests {
         let answered = rx.recv_timeout(Duration::from_secs(10));
         drop(held);
         assert_eq!(answered.expect("answered while the link was held"), last);
+    }
+
+    // A worker reports the models its own Codex cache lists, cut to what the controller keeps; nothing when neither
+    // Codex nor Paseo runs there or the cache cannot be read safely.
+    #[test]
+    fn a_worker_reports_its_own_codex_models_only_when_it_can_read_them() {
+        use std::collections::BTreeMap;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(
+            home.join(".codex/models_cache.json"),
+            serde_json::json!({"fetched_at": "2026-11-19T00:00:00Z", "client_version": "1.2.3", "models": [
+                {"slug": "gpt-next", "display_name": "GPT Next", "base_instructions": "long text",
+                    "supported_reasoning_levels": [{"effort": "high", "description": "x"}],
+                    "default_reasoning_level": "high", "visibility": "list"},
+                {"slug": "m".repeat(161), "display_name": 7}]})
+            .to_string(),
+        )
+        .unwrap();
+        let no_env = |_: &str| None;
+        let mut harnesses: BTreeMap<String, Value> = BTreeMap::new();
+        assert_eq!(live::codex_model_report(&harnesses, &no_env, Some(&home)), Value::Null);
+        harnesses.insert("paseo".into(), serde_json::json!({"provider": "claude"}));
+        let report = live::codex_model_report(&harnesses, &no_env, Some(&home));
+        assert_eq!(
+            report,
+            serde_json::json!({"fetched_at": "2026-11-19T00:00:00Z", "models": [{"slug": "gpt-next",
+                "display_name": "GPT Next", "supported_reasoning_levels": [{"effort": "high"}],
+                "default_reasoning_level": "high", "visibility": "list"},
+                {"slug": null, "display_name": null, "supported_reasoning_levels": [],
+                "default_reasoning_level": null, "visibility": null}]}),
+            "only short strings are sent"
+        );
+        assert!(
+            kordlet_domain::exec_settings::clean_machine_catalog(Some(&report)).is_some(),
+            "the controller keeps what the worker sends"
+        );
+        harnesses.insert("paseo".into(), serde_json::json!({"enabled": false}));
+        assert_eq!(live::codex_model_report(&harnesses, &no_env, Some(&home)), Value::Null);
+        harnesses.insert("codex".into(), serde_json::json!({}));
+        let elsewhere = dir.path().join("codex-home");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let env_home = elsewhere.to_string_lossy().into_owned();
+        let env = move |name: &str| (name == "CODEX_HOME").then(|| env_home.clone());
+        assert_eq!(
+            live::codex_model_report(&harnesses, &env, Some(&home)),
+            Value::Null,
+            "CODEX_HOME comes first, and has no cache"
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                home.join(".codex/models_cache.json"),
+                elsewhere.join("models_cache.json"),
+            )
+            .unwrap();
+            assert_eq!(
+                live::codex_model_report(&harnesses, &env, Some(&home)),
+                Value::Null,
+                "a symlinked cache is not read"
+            );
+        }
+    }
+
+    // The Paseo providers the owner may pick are the ones the Paseo driver knows.
+    #[test]
+    fn the_paseo_providers_the_owner_may_pick_are_the_drivers() {
+        let ids: Vec<&str> = kordlet_exec::registry::PASEO_PROVIDERS.iter().map(|p| p.id).collect();
+        assert_eq!(ids, kordlet_domain::exec_settings::PASEO_PROVIDER_IDS);
     }
 
     // Every later registration (a managed project's sync, a hub change) sends the capacity the run loop registered:

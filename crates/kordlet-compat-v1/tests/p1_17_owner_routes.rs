@@ -303,6 +303,7 @@ async fn execution_defaults_are_owner_only_and_carry_the_catalog() {
     let defaults = json_of(&server.get("/api/v1/execution/defaults", ADMIN).await);
     assert!(defaults["defaults"]["codex"].is_object() && defaults["options"]["claude"].is_object());
     assert!(defaults["model_catalog"]["models"].is_array());
+    assert!(defaults["defaults"]["paseo"].is_object() && defaults["options"]["paseo"]["providers"].is_array());
     let set = server
         .post(
             "/api/v1/execution/defaults",
@@ -320,7 +321,7 @@ async fn execution_defaults_are_owner_only_and_carry_the_catalog() {
     let refused = server
         .post("/api/v1/execution/defaults", json!({"defaults": {"other": {}}}), ADMIN)
         .await;
-    assert_eq!(error_of(&refused), "Select Codex or Claude execution defaults");
+    assert_eq!(error_of(&refused), "Select Codex, Claude or Paseo execution defaults");
     assert_eq!(
         error_of(&server.post("/api/v1/execution/defaults", json!({}), BRAIN).await),
         "Execution defaults require owner access"
