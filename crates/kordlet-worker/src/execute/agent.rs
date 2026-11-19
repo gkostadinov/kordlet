@@ -428,6 +428,12 @@ pub struct WorkerHost {
     pub stop: Arc<AtomicBool>,
     pub hub: Option<Mutex<HubLink>>,
     pub hub_locks: HubLocks,
+    /// How many running jobs of this worker hold each hub resource ([`SharedLock`]); locked only while `hub` is.
+    hub_holders: Mutex<BTreeMap<String, usize>>,
+    /// One lock per project, held while a checkout of it is prepared ([`WorkerHost::preparing`]).
+    preparing: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    /// One lock per project with a machine reservation, held for a job's whole run ([`WorkerHost::reserving`]).
+    reserving: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     pub history: Option<Arc<dyn PrivateHistory>>,
     /// The owner's private-history grant bindings, read from the controller.
     pub history_grants: Arc<dyn Fn() -> Result<Value, String> + Send + Sync>,
@@ -438,9 +444,10 @@ pub struct WorkerHost {
     /// An authenticated GET of a controller path (its body, at most `kit_surface::MAX_KIT_ANSWER_BYTES`, `None` for
     /// 404): how a session's kit is fetched (`crate::kit_surface::for_job`). A job on the builtin kit never asks.
     pub kit_get: KitGet,
-    current: Mutex<Option<(String, PathBuf)>>,
-    /// The running job's event emitter and cancel signal, for the stages that run through [`StageHost`].
-    current_ctx: Mutex<Option<(Emitter, CancelSignal)>>,
+    /// Each running job's checkout, by job id: a worker with several slots runs jobs side by side.
+    current: Mutex<BTreeMap<String, PathBuf>>,
+    /// Each running job's event emitter and cancel signal, by job id, for the stages that run through [`StageHost`].
+    current_ctx: Mutex<BTreeMap<String, (Emitter, CancelSignal)>>,
     /// The account readings the worker keeps for its heartbeats (v1 `_accounts`).
     accounts: Mutex<Vec<Value>>,
 }
@@ -491,13 +498,16 @@ impl WorkerHost {
             stop: Arc::new(AtomicBool::new(false)),
             hub: None,
             hub_locks,
+            hub_holders: Mutex::new(BTreeMap::new()),
+            preparing: Mutex::new(BTreeMap::new()),
+            reserving: Mutex::new(BTreeMap::new()),
             history: None,
             history_grants: Arc::new(|| Err("Private history grants are unavailable".into())),
             fetch: Arc::new(|_| Err(FetchError::Network)),
             upload_evidence: Arc::new(|_| Err("Controller transport is unavailable".into())),
             kit_get: Arc::new(|_| Err("the controller's kit route is unavailable".into())),
-            current: Mutex::new(None),
-            current_ctx: Mutex::new(None),
+            current: Mutex::new(BTreeMap::new()),
+            current_ctx: Mutex::new(BTreeMap::new()),
             accounts: Mutex::new(Vec::new()),
         }
     }
@@ -577,38 +587,69 @@ impl WorkerHost {
         };
         let cancel = ctx.cancel.clone();
         let cancelled_fn = move || cancel.is_cancelled();
-        let mut hub = self.hub.as_ref().map(|h| h.lock().unwrap_or_else(|p| p.into_inner()));
         let nonce = format!("{:x}", kordlet_proc::continuous_us());
-        let (holds, taken) = reservation::acquire(
-            &local,
-            &root,
-            ids,
-            self.exec.as_ref(),
-            &cancelled_fn,
-            hub.as_mut()
-                .and_then(|link| link.bridge(kordlet_proc::continuous_us(), &nonce))
-                .map(|b| b as &mut dyn LockHub),
-            &self.hub_locks,
-        );
+        // A machine reservation is taken and given back per job, so jobs of a project that enrolls one run one at a
+        // time on this worker: a second job would ask again while the first holds it, or give it back under it.
+        let reserved = local
+            .get("reservation_command")
+            .is_some_and(|v| !v.is_null())
+            .then(|| self.reserving(project));
+        let _reserved = match reserved.as_ref().map(|r| wait_for_turn(r, &cancelled_fn)) {
+            Some(None) => return cancelled("Job cancelled while waiting for the project's machine reservation."),
+            Some(Some(guard)) => Some(guard),
+            None => None,
+        };
+        // The hub link is held only while the lock is taken and while it is given back, never for the job's run:
+        // a worker with several slots runs its other jobs meanwhile (live, 2026-11-19: a brainstorm waited ten
+        // minutes behind another card's implement job on a worker with four slots).
+        let (holds, taken) = {
+            let mut hub = self.hub.as_ref().map(|h| h.lock().unwrap_or_else(|p| p.into_inner()));
+            let mut holders = self.hub_holders.lock().unwrap_or_else(|p| p.into_inner());
+            take_shared(
+                hub.as_mut()
+                    .and_then(|link| link.bridge(kordlet_proc::continuous_us(), &nonce))
+                    .map(|b| b as &mut dyn LockHub),
+                &mut holders,
+                |lock| {
+                    reservation::acquire(
+                        &local,
+                        &root,
+                        ids,
+                        self.exec.as_ref(),
+                        &cancelled_fn,
+                        lock,
+                        &self.hub_locks,
+                    )
+                },
+            )
+        };
+        let granted = taken.is_ok() && holds.resource.is_some();
         let result = match taken {
             Ok(()) => self.in_checkout(job, ctx, &local),
             Err(e) => e.to_result(None, &self.secret_refs()),
         };
-        let released = reservation::release(
-            &holds,
-            &local,
-            &root,
-            self.exec.as_ref(),
-            hub.as_mut()
-                .and_then(|link| link.bridge(kordlet_proc::continuous_us(), &nonce))
-                .map(|b| b as &mut dyn LockHub),
-            &self.hub_locks,
-        );
+        let released = {
+            let mut hub = self.hub.as_ref().map(|h| h.lock().unwrap_or_else(|p| p.into_inner()));
+            let mut holders = self.hub_holders.lock().unwrap_or_else(|p| p.into_inner());
+            give_back_shared(
+                hub.as_mut()
+                    .and_then(|link| link.bridge(kordlet_proc::continuous_us(), &nonce))
+                    .map(|b| b as &mut dyn LockHub),
+                &mut holders,
+                &holds,
+                granted,
+                &self.hub_locks,
+                |lock| reservation::release(&holds, &local, &root, self.exec.as_ref(), lock, &self.hub_locks),
+            )
+        };
         if let Release::StopForInspection(_) = released {
             self.stop.store(true, Ordering::SeqCst);
         }
-        *self.current.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        *self.current_ctx.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.current.lock().unwrap_or_else(|p| p.into_inner()).remove(&job.id);
+        self.current_ctx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&job.id);
         self.workspace.finish(&job.id, self.clock.now());
         result
     }
@@ -676,16 +717,30 @@ impl WorkerHost {
         failure_result(code, &self.secret_refs())
     }
 
+    /// The lock that keeps one checkout of `project` being prepared at a time.
+    fn preparing(&self, project: &str) -> Arc<Mutex<()>> {
+        per_project(&self.preparing, project)
+    }
+
+    /// The lock a job of a project with a machine reservation holds for its whole run.
+    fn reserving(&self, project: &str) -> Arc<Mutex<()>> {
+        per_project(&self.reserving, project)
+    }
+
     fn checkout_stage(&self, job: &Job, ctx: &JobCtx, local: &Value) -> Result<JobResult, JobResult> {
         let spec = &job.spec;
         let stage = job.stage.as_str();
         let jobspec: JobSpec = serde_json::from_value(spec.clone())
             .map_err(|_| StageError::config("Invalid job workspace").to_result(None, &[]))?;
         let project = project_spec(local);
-        let checkout = self
-            .workspace
-            .prepare(&jobspec, &project, self.artifacts.as_ref())
-            .map_err(|e| self.failure(&e))?;
+        let checkout = {
+            // One checkout of a project is prepared at a time: jobs side by side would fetch into and add worktrees
+            // to the same source repository at once, and git's own lock files refuse the second.
+            let source = self.preparing(&jobspec.project);
+            let _preparing = source.lock().unwrap_or_else(|p| p.into_inner());
+            self.workspace.prepare(&jobspec, &project, self.artifacts.as_ref())
+        }
+        .map_err(|e| self.failure(&e))?;
         let cwd = checkout.path().to_path_buf();
         let base = checkout.base().to_string();
         let git = self.workspace.git();
@@ -713,8 +768,14 @@ impl WorkerHost {
             None
         };
         ctx.emit("workspace.ready", json!({"base_commit": base}));
-        *self.current.lock().unwrap_or_else(|p| p.into_inner()) = Some((job.id.clone(), cwd.clone()));
-        *self.current_ctx.lock().unwrap_or_else(|p| p.into_inner()) = Some((ctx.emitter.clone(), ctx.cancel.clone()));
+        self.current
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(job.id.clone(), cwd.clone());
+        self.current_ctx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(job.id.clone(), (ctx.emitter.clone(), ctx.cancel.clone()));
         let emit = |kind: &str, data: Value| ctx.emit(kind, data);
         let cancel = ctx.cancel.clone();
         let cancelled_fn = move || cancel.is_cancelled();
@@ -2062,6 +2123,124 @@ pub fn permission_policy(spec: &Value) -> Option<kordlet_kit::hooks::Envelope> {
     })
 }
 
+/// Lets this worker's jobs share a hub resource: the first job takes it from the hub, later jobs on the same resource
+/// count themselves in, and the last one out gives it back. Every job runs in its own checkout, so jobs of one worker
+/// on one project never need to wait for each other; the lock tells everyone else on the hub that this worker is on
+/// the project. Used only while the worker's hub link is held.
+struct SharedLock<'a> {
+    hub: &'a mut dyn LockHub,
+    holders: &'a mut BTreeMap<String, usize>,
+}
+
+impl LockHub for SharedLock<'_> {
+    fn owns(&self, resource: &str) -> bool {
+        self.hub.owns(resource)
+    }
+
+    fn acquire(&mut self, resource: &str) -> Result<(), crate::hub_bridge::HubError> {
+        // A lock this worker still owns is counted in, never taken again: also one whose last job ended while the
+        // hub link was down, so nothing gave it back then.
+        if !self.hub.owns(resource) {
+            self.hub.acquire(resource)?;
+        }
+        *self.holders.entry(resource.to_string()).or_default() += 1;
+        Ok(())
+    }
+
+    fn release(&mut self, resource: &str) -> Result<(), crate::hub_bridge::HubError> {
+        if let Some(n) = self.holders.get_mut(resource).filter(|n| **n > 1) {
+            *n -= 1;
+            return Ok(());
+        }
+        self.hub.release(resource)?;
+        self.holders.remove(resource);
+        Ok(())
+    }
+}
+
+/// Takes `lock` once the job holding it ends, checking for a cancel twice a second; `None` when cancelled first.
+fn wait_for_turn<'a>(lock: &'a Mutex<()>, cancelled: &dyn Fn() -> bool) -> Option<std::sync::MutexGuard<'a, ()>> {
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if cancelled() {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// The lock kept for `project` in `locks`, made on first use.
+fn per_project(locks: &Mutex<BTreeMap<String, Arc<Mutex<()>>>>, project: &str) -> Arc<Mutex<()>> {
+    locks
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(project.to_string())
+        .or_default()
+        .clone()
+}
+
+/// Takes a job's holds through [`SharedLock`], so a resource another job of this worker holds is shared, never waited
+/// for. `acquire` is [`reservation::acquire`] over the lock it is given.
+fn take_shared<T>(
+    hub: Option<&mut dyn LockHub>,
+    holders: &mut BTreeMap<String, usize>,
+    acquire: impl FnOnce(Option<&mut dyn LockHub>) -> T,
+) -> T {
+    let mut shared = hub.map(|hub| SharedLock { hub, holders });
+    acquire(shared.as_mut().map(|s| s as &mut dyn LockHub))
+}
+
+/// Gives a job's holds back through [`SharedLock`]: the hub lock goes back only with the last job of this worker that
+/// holds it, a job that was never granted it gives back nothing another job holds, and while another job still holds
+/// it the record stays, so a restart still frees it. `release` is [`reservation::release`] over the lock it is given.
+fn give_back_shared<T>(
+    hub: Option<&mut dyn LockHub>,
+    holders: &mut BTreeMap<String, usize>,
+    holds: &reservation::Holds,
+    granted: bool,
+    locks: &HubLocks,
+    release: impl FnOnce(Option<&mut dyn LockHub>) -> T,
+) -> T {
+    let held_by_others = |holders: &BTreeMap<String, usize>| {
+        holds
+            .resource
+            .as_ref()
+            .is_some_and(|r| holders.get(r).is_some_and(|n| *n > 0))
+    };
+    let others = !granted && held_by_others(holders);
+    let (counted, released) = {
+        let mut shared = hub.filter(|_| !others).map(|hub| SharedLock {
+            hub,
+            holders: &mut *holders,
+        });
+        (
+            shared.is_some(),
+            release(shared.as_mut().map(|s| s as &mut dyn LockHub)),
+        )
+    };
+    if granted
+        && !counted
+        && let Some(resource) = holds.resource.as_deref()
+    {
+        // No hub link to give it back through: the job still stops counting, so the lock goes back with a later job
+        // (or at restart) instead of looking held for good.
+        if let Some(n) = holders.get_mut(resource) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                holders.remove(resource);
+            }
+        }
+    }
+    if let Some(resource) = holds.resource.as_deref().filter(|_| held_by_others(holders)) {
+        let _ = locks.record(resource, true);
+    }
+    released
+}
+
 impl JobRunner for Arc<WorkerHost> {
     fn execute(&mut self, job: Job, ctx: JobCtx) -> JobResult {
         WorkerHost::execute(self, &job, &ctx)
@@ -2074,8 +2253,11 @@ impl StageHost for WorkerHost {
     }
 
     fn workspace(&self, job: &Job) -> Option<PathBuf> {
-        let current = self.current.lock().unwrap_or_else(|p| p.into_inner());
-        current.as_ref().filter(|(id, _)| *id == job.id).map(|(_, p)| p.clone())
+        self.current
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&job.id)
+            .cloned()
     }
 
     fn evidence_dir(&self, job: &Job) -> std::io::Result<PathBuf> {
@@ -2098,7 +2280,13 @@ impl StageHost for WorkerHost {
         let Some(cwd) = StageHost::workspace(self, job) else {
             return refused("The job's checkout is not prepared", "workspace_missing");
         };
-        let Some((emitter, cancel)) = self.current_ctx.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
+        let Some((emitter, cancel)) = self
+            .current_ctx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&job.id)
+            .cloned()
+        else {
             return refused("The job is not running", "workspace_missing");
         };
         let local = StageHost::local_enrollment(self, job).unwrap_or(Value::Null);
@@ -4668,6 +4856,162 @@ pub(crate) mod tests {
         assert_eq!(steps(&stalls), ["probe"], "no kill: {stalls:?}");
         assert_ne!(result["error"], "incomplete_agent_stream", "{result}");
         assert!(!calls.iter().any(|c| c == "close:Kill"), "{calls:?}");
+    }
+
+    /// Counts what reached the hub.
+    #[derive(Default)]
+    struct CountingHub {
+        owned: std::collections::BTreeSet<String>,
+        acquired: usize,
+        released: usize,
+    }
+
+    impl LockHub for CountingHub {
+        fn owns(&self, resource: &str) -> bool {
+            self.owned.contains(resource)
+        }
+        fn acquire(&mut self, resource: &str) -> Result<(), crate::hub_bridge::HubError> {
+            if !self.owned.insert(resource.to_string()) {
+                return Err(crate::hub_bridge::HubError("held".into()));
+            }
+            self.acquired += 1;
+            Ok(())
+        }
+        fn release(&mut self, resource: &str) -> Result<(), crate::hub_bridge::HubError> {
+            self.owned.remove(resource);
+            self.released += 1;
+            Ok(())
+        }
+    }
+
+    // 2026-11-19: a job held the worker's hub link for its whole run, so a worker with four slots ran one job at a
+    // time; jobs of one worker on one project now share the project's hub lock instead of waiting for it.
+    #[test]
+    fn jobs_of_one_worker_share_a_projects_hub_lock_and_the_last_one_gives_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = HubLocks::new(dir.path());
+        let local = json!({"hub_resource": "kordlet:managed:{worker_id}:{project_id}"});
+        let ids = |job_id| JobIds {
+            worker_id: "w",
+            project_id: "demo",
+            run_id: "run-1",
+            job_id,
+        };
+        let mut hub = CountingHub::default();
+        let mut holders = BTreeMap::new();
+        let take = |hub: &mut CountingHub, holders: &mut BTreeMap<String, usize>, job| {
+            take_shared(Some(hub as &mut dyn LockHub), holders, |lock| {
+                reservation::acquire(&local, dir.path(), ids(job), &NoExec, &|| false, lock, &locks)
+            })
+        };
+        let (first, taken) = take(&mut hub, &mut holders, "job-1");
+        taken.unwrap();
+        let (second, taken) = take(&mut hub, &mut holders, "job-2");
+        taken.expect("the second job shares the lock instead of being refused");
+        assert_eq!((hub.acquired, holders["kordlet:managed:w:demo"]), (1, 2));
+
+        let give_back = |hub: &mut CountingHub, holders: &mut BTreeMap<String, usize>, holds, granted| {
+            give_back_shared(Some(hub as &mut dyn LockHub), holders, holds, granted, &locks, |lock| {
+                reservation::release(holds, &local, dir.path(), &NoExec, lock, &locks)
+            })
+        };
+        assert_eq!(give_back(&mut hub, &mut holders, &first, true), Release::Clean);
+        assert_eq!(hub.released, 0, "the second job still holds it");
+        assert!(hub.owns("kordlet:managed:w:demo"));
+        assert_eq!(
+            locks.recorded(),
+            ["kordlet:managed:w:demo"],
+            "a restart must still free it"
+        );
+
+        // A third job that was never granted the lock gives back nothing the running job holds.
+        let never = reservation::Holds {
+            reservation: false,
+            resource: Some("kordlet:managed:w:demo".into()),
+        };
+        assert_eq!(give_back(&mut hub, &mut holders, &never, false), Release::Clean);
+        assert_eq!((hub.released, holders["kordlet:managed:w:demo"]), (0, 1));
+
+        assert_eq!(give_back(&mut hub, &mut holders, &second, true), Release::Clean);
+        assert_eq!(hub.released, 1);
+        assert!(holders.is_empty() && !hub.owns("kordlet:managed:w:demo"));
+        assert!(locks.recorded().is_empty());
+
+        // Once it is given back, the next job takes it from the hub again.
+        let (third, taken) = take(&mut hub, &mut holders, "job-3");
+        taken.unwrap();
+        assert_eq!(hub.acquired, 2);
+
+        // The last job ends while the hub link is down: it stops counting, the record stays for a restart, and the
+        // next job counts itself in on the lock this worker still owns and gives it back when it ends.
+        let none = give_back_shared(None, &mut holders, &third, true, &locks, |lock| {
+            reservation::release(&third, &local, dir.path(), &NoExec, lock, &locks)
+        });
+        assert_eq!(none, Release::Clean);
+        assert!(holders.is_empty() && hub.owns("kordlet:managed:w:demo"));
+        assert_eq!(locks.recorded(), ["kordlet:managed:w:demo"]);
+        let (fourth, taken) = take(&mut hub, &mut holders, "job-4");
+        taken.expect("an owned lock is counted in, never asked of the hub again");
+        assert_eq!((hub.acquired, holders["kordlet:managed:w:demo"]), (2, 1));
+        assert_eq!(give_back(&mut hub, &mut holders, &fourth, true), Release::Clean);
+        assert_eq!(hub.released, 2);
+        assert!(holders.is_empty() && locks.recorded().is_empty());
+    }
+
+    #[test]
+    fn a_project_with_a_machine_reservation_runs_one_job_at_a_time() {
+        let rig = rig(Script::default(), |_| {});
+        let host = rig.host.clone();
+        let held = host.reserving("demo");
+        let guard = held.lock().unwrap();
+        let other = host.reserving("other");
+        assert!(other.try_lock().is_ok(), "another project is not held up");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let lock = host.reserving("demo");
+            let _second = lock.lock().unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the second job waits"
+        );
+        assert!(wait_for_turn(&held, &|| true).is_none(), "and a cancel ends the wait");
+        drop(guard);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("and runs once the first ends");
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn jobs_side_by_side_keep_their_own_checkout_and_events() {
+        let rig = rig(Script::default(), |_| {});
+        let host = rig.host.as_ref();
+        let job = |id: &str| {
+            Job::from_claim(json!({"id": id, "run_id": "run-1", "project": "demo", "stage": "test",
+                                   "lease_token": "lease-token-0123456789abcdef"}))
+            .unwrap()
+        };
+        let (a, b) = (job("job-a"), job("job-b"));
+        host.current.lock().unwrap().insert("job-a".into(), PathBuf::from("/a"));
+        host.current.lock().unwrap().insert("job-b".into(), PathBuf::from("/b"));
+        assert_eq!(StageHost::workspace(host, &a), Some(PathBuf::from("/a")));
+        assert_eq!(StageHost::workspace(host, &b), Some(PathBuf::from("/b")));
+        host.current.lock().unwrap().remove("job-a");
+        assert_eq!(StageHost::workspace(host, &a), None);
+        assert_eq!(
+            StageHost::workspace(host, &b),
+            Some(PathBuf::from("/b")),
+            "one job ending keeps the other's"
+        );
+        let outcome = StageHost::run_commands(host, &b, "test", &[vec!["true".into()]], &|_, _| {});
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("workspace_missing"),
+            "no events channel was registered for job-b"
+        );
+        assert!(Arc::ptr_eq(&host.preparing("demo"), &host.preparing("demo")));
+        assert!(!Arc::ptr_eq(&host.preparing("demo"), &host.preparing("other")));
     }
 
     /// A rig whose controller serves `answer` for every kit.

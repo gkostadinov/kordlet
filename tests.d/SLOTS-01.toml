@@ -1,0 +1,5 @@
+# Rust tests added by work package SLOTS-01 (a worker with several slots runs its jobs side by side: the hub link is held only to take and give back a lock, jobs of one worker share a project's hub lock, and each job keeps its own checkout and events), per crate. See docs/v2/README.md.
+package = "SLOTS-01"
+
+[added]
+kordlet-worker = 3
