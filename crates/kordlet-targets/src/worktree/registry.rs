@@ -37,6 +37,9 @@ pub struct Entry {
     /// The owner's checkout, for `app-worktrees.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Further fields: `branch`, the attempt's branch, which a warm worktree's entry always records and a job
+    /// worktree's only when it is not the one its folder name gives (one built at an earlier attempt's path,
+    /// `LeadSession`).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
