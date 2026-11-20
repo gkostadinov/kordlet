@@ -180,6 +180,9 @@ pub struct TranscriptEntry {
     pub steer_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// The Remote Control URL of a `remote-control` entry that succeeded (v1 `_remote`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 impl TranscriptEntry {
@@ -200,6 +203,7 @@ impl TranscriptEntry {
             usage: BTreeMap::new(),
             steer_id: None,
             session_id: None,
+            url: None,
         }
     }
 

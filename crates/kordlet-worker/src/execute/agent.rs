@@ -185,6 +185,15 @@ pub fn executor_config(harness: &str, settings: &Value) -> Result<ExecutorConfig
     };
     // The Paseo driver's own keys (`package_dir`, `home`, `provider`, `mode`, `thinking`, `archive_on_close`), checked
     // by its `validate`.
+    // Whether a Claude stream-json session asks for Remote Control (v1's default is yes).
+    if harness == "claude"
+        && let Some(value) = settings.get("remote_control")
+    {
+        if !value.is_boolean() {
+            return Err("remote_control must be true or false".into());
+        }
+        cfg.driver_settings.insert("remote_control".into(), value.clone());
+    }
     if harness == "paseo" {
         for key in kordlet_exec::paseo::wire::SETTINGS_KEYS {
             if let Some(value) = settings.get(key) {
@@ -2427,6 +2436,10 @@ pub struct AgentRun {
     pub failure: Option<FailureCode>,
     pub steering_turns: u32,
     pub transport: String,
+    /// Why a native session fell back to the per-turn CLI before it ran anything (v1 `transport_fallback`).
+    pub transport_fallback: Option<String>,
+    /// The Remote Control URL a Claude stream-json session returned (v1 `remote_url`).
+    pub remote_url: Option<String>,
     pub permission_mode: String,
     /// The command could not be built or started (a refused enrollment argument, a disabled harness).
     pub start_failure: Option<String>,
@@ -2629,6 +2642,14 @@ fn stall_progress(event: &ExecEvent) -> crate::stall::Progress {
     }
 }
 
+/// The reason a driver's `transport-fallback` entry names: "<transport> unavailable (<reason>); using the per-turn
+/// CLI". Only a short snake_case word is taken, so no provider text can ride along.
+fn fallback_reason(text: &str) -> Option<String> {
+    let reason = text.split_once('(')?.1.split_once(')')?.0;
+    (!reason.is_empty() && reason.len() <= 64 && reason.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+        .then(|| reason.to_string())
+}
+
 /// Runs one session to its terminal event: delivers steers, honours cancellation and the deadline, and publishes
 /// transcript entries.
 ///
@@ -2765,6 +2786,19 @@ pub(crate) fn drive(
                 );
             }
             run.events_seen += 1;
+            if let ExecEvent::Entry(entry) = &event
+                && entry.id == "transport-fallback"
+            {
+                // The driver gave the prompt to the per-turn CLI before anything ran (v1 `transport_fallback`).
+                run.transport = "exec".into();
+                run.transport_fallback = entry.text.as_deref().and_then(fallback_reason);
+            }
+            if let ExecEvent::Entry(entry) = &event
+                && entry.id == "remote-control"
+                && let Some(url) = &entry.url
+            {
+                run.remote_url = Some(url.clone());
+            }
             match event {
                 ExecEvent::Entry(entry) if !private => {
                     ctx.emit("transcript", super::brainstorm::redacted(&entry.to_json(), &refs));
@@ -2936,6 +2970,12 @@ pub(crate) fn shape_result(
     data.insert("steering_turns".into(), json!(run.steering_turns));
     if !run.transport.is_empty() && run.transport != "exec" {
         data.insert("transport".into(), json!(run.transport));
+    }
+    if let Some(reason) = &run.transport_fallback {
+        data.insert("transport_fallback".into(), json!(reason));
+    }
+    if let Some(url) = &run.remote_url {
+        data.insert("remote_url".into(), json!(url));
     }
     let mut out = JobResult {
         ok: run.ok && run.error.is_none() && run.failure.is_none(),
@@ -3148,6 +3188,24 @@ pub(crate) mod tests {
         ] {
             assert_eq!(schema_text(&stage_schema(stage).unwrap()), literal, "{stage}");
         }
+    }
+
+    #[test]
+    fn a_transport_fallback_reason_is_only_the_drivers_short_word() {
+        assert_eq!(
+            super::fallback_reason("Codex app-server unavailable (thread_start_failed); using the per-turn CLI")
+                .as_deref(),
+            Some("thread_start_failed")
+        );
+        assert_eq!(
+            super::fallback_reason(
+                "Claude stream-json unavailable (session_exited_before_start); using the per-turn CLI"
+            )
+            .as_deref(),
+            Some("session_exited_before_start")
+        );
+        assert_eq!(super::fallback_reason("unavailable (Token sk-123 leaked)"), None);
+        assert_eq!(super::fallback_reason("no reason here"), None);
     }
 
     #[test]

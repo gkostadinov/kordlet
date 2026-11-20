@@ -1084,3 +1084,54 @@ fn the_sandbox_layer_changes_the_argv_not_the_policy() {
     assert!(os.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
     assert!(os.iter().any(|a| a == "--settings") && !provider.iter().any(|a| a == "--settings"));
 }
+
+/// A stream-json process that exits before its init has run nothing: the same prompt goes to the per-turn CLI, and
+/// the session says so (v1 `test_claude_stream_that_dies_before_init_falls_back_to_print_mode`).
+#[tokio::test]
+async fn a_stream_json_session_that_dies_before_init_falls_back_to_the_per_turn_cli() {
+    let bin = bin_dir();
+    // It replays the message it was given, as `--replay-user-messages` asks, and exits before its init.
+    let died = Scripted {
+        stdout: br#"{"type":"user","isReplay":true,"message":{"role":"user","content":[{"type":"text","text":"go"}]}}"#
+            .iter()
+            .copied()
+            .chain(*b"\n")
+            .collect(),
+        stderr: Vec::new(),
+        result: ok_result(3),
+    };
+    let lines = vec![
+        r#"{"type":"system","subtype":"init","session_id":"s1","model":"fake"}"#.to_string(),
+        r#"{"type":"result","subtype":"success","result":"print mode answer","session_id":"s1","usage":{"input_tokens":1}}"#.to_string(),
+    ];
+    let runner = Arc::new(ScriptedRunner::new([died, scripted(&lines, 0)]));
+    let mut opts = options(bin.path(), runner.clone(), stream_config());
+    opts.remote_control = true;
+    let mut exec = ClaudeCli::new(opts);
+    let mut stream = exec.events();
+    let handle = exec
+        .start(&test_grant(), SessionSpec::new("implement", std::env::temp_dir(), "go"))
+        .await
+        .unwrap();
+    assert_eq!(handle.transport, "stream-json");
+    let mut events = Vec::new();
+    while let Some(event) = stream.recv().await {
+        let terminal = event.is_terminal();
+        events.push(event);
+        if terminal {
+            break;
+        }
+    }
+    let Some(ExecEvent::Result(result)) = events.last() else {
+        panic!("no result: {events:?}");
+    };
+    assert_eq!(result.text, "print mode answer");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ExecEvent::Entry(en) if en.id == "transport-fallback")),
+        "{events:?}"
+    );
+    let record = exec.close(Close::Graceful).await;
+    assert!(record.failure.is_none(), "{record:?}");
+}

@@ -1,0 +1,6 @@
+# Rust tests added by work package CLAUDE-PARITY-01 (a Claude stream-json session that dies before its init falls back to the per-turn CLI and says so, the enrollment can turn Remote Control off, and a Remote Control URL reaches the transcript and the job result), per crate. See docs/v2/README.md.
+package = "CLAUDE-PARITY-01"
+
+[added]
+kordlet-exec = 1
+kordlet-worker = 1

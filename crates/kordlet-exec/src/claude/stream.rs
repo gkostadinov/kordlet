@@ -699,6 +699,7 @@ impl Core {
             (true, Some(url)) if remote_url_ok(url) => {
                 entry.status = Some(EntryStatus::Ok);
                 entry.text = Some(format!("Remote Control: {url}"));
+                entry.url = Some(url.to_string());
             }
             _ => {
                 let reason = if ok {
@@ -757,7 +758,12 @@ impl Core {
             self.stream_event(event.get("event").unwrap_or(&Value::Null), parent);
             return;
         }
-        self.events_seen += 1;
+        // The CLI's replay of the message it was given is not something the session ran: a process that echoes its
+        // prompt and exits before its init still falls back to the per-turn CLI (v1 decides on `initialized` alone).
+        let replay = kind == "user" && event.get("isReplay").and_then(Value::as_bool) == Some(true);
+        if !replay {
+            self.events_seen += 1;
+        }
         if init {
             if let Some(model) = event
                 .get("model")
@@ -1495,7 +1501,9 @@ impl Executor for ClaudeCli {
                 entropy: self.opts.entropy.clone(),
                 deadline_us: Some(deadline_us),
                 transport,
-                remote_control: self.opts.remote_control,
+                // The enrollment turns it off with `remote_control = false` (v1 `settings.get("remote_control", True)`).
+                remote_control: self.opts.remote_control
+                    && cfg.driver_settings.get("remote_control") != Some(&Value::Bool(false)),
                 steering: Steering::new(&stage, spec.steer_cap),
                 ts: TranscriptState::new(&secrets, Some(&cwd_text), first_turn),
                 out: Vec::new(),
