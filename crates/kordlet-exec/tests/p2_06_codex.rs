@@ -306,6 +306,53 @@ async fn the_app_server_falls_back_to_exec_only_before_the_first_turn() {
     assert_eq!(runner.calls().len(), 1, "no fallback after the first turn");
 }
 
+/// `LeadSession`: a repair resumes the implementation's saved thread with `exec resume <id>` from its first process,
+/// never through a new app-server thread; a thread that is gone ends the session in one failure before any turn entry,
+/// which the worker reads as "start a fresh session with the brief" in the same job.
+#[tokio::test]
+async fn a_session_started_with_a_resume_point_resumes_the_thread_and_a_missing_one_fails_before_any_entry() {
+    let bin = bin_dir();
+    let runner = Arc::new(ScriptedRunner::new([scripted(&recorded("exec-resumed-turn.jsonl"), 0)]));
+    let mut exec = CodexAppServer::new(options(bin.path(), runner.clone(), "app-server"));
+    let mut stream = exec.events();
+    let mut spec = SessionSpec::new("implement", std::env::temp_dir(), "repair the findings");
+    spec.resume = Some("thread-lead".into());
+    let handle = exec.start(&test_grant(), spec.clone()).await.unwrap();
+    assert_eq!(handle.transport, "exec");
+    let events = drain(&mut exec, &mut stream).await;
+    assert!(
+        matches!(events.last(), Some(ExecEvent::Result(r)) if r.text == "README updated"),
+        "{events:?}"
+    );
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 1);
+    let argv: Vec<String> = calls[0].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(argv[1], "exec");
+    let at = argv
+        .iter()
+        .position(|a| a == "resume")
+        .expect("the first process resumes");
+    assert_eq!(&argv[at..], ["resume", "thread-lead", "-"]);
+
+    let gone = Scripted {
+        stdout: Vec::new(),
+        stderr: b"Error: thread/resume failed: no rollout found for thread id thread-lead\n".to_vec(),
+        result: ok_result(1),
+    };
+    let runner = Arc::new(ScriptedRunner::new([gone]));
+    let mut exec = CodexAppServer::new(options(bin.path(), runner, "app-server"));
+    let mut stream = exec.events();
+    exec.start(&test_grant(), spec).await.unwrap();
+    let events = drain(&mut exec, &mut stream).await;
+    assert!(matches!(events.last(), Some(ExecEvent::Failure(_))), "{events:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ExecEvent::Entry(_) | ExecEvent::Result(_))),
+        "no turn ran: {events:?}"
+    );
+}
+
 /// Context-only and read-only work uses the per-turn CLI, never the app-server, and fails closed without isolation.
 #[tokio::test]
 async fn evidence_only_work_uses_exec_and_fails_closed() {

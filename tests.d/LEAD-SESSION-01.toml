@@ -1,0 +1,10 @@
+# Rust tests added by work package LEAD-SESSION-01 (flag LeadSession made real: the lead session is recorded when an implementation completes, a repair or integration prefers the lead's worker for a bounded time and resumes the CLI session in the same directory, and a session that cannot be resumed restarts with the handoff brief), per crate. See docs/v2/README.md.
+package = "LEAD-SESSION-01"
+
+[added]
+kordlet-types = 1
+kordlet-domain = 7
+kordlet-compat-v1 = 1
+kordlet-targets = 1
+kordlet-worker = 4
+kordlet-exec = 3

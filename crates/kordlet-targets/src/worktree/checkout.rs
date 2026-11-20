@@ -811,6 +811,24 @@ impl Workspace {
         project: &ProjectSpec,
         artifacts: &dyn ArtifactSource,
     ) -> Result<Checkout, FailureCode> {
+        self.prepare_reusing(job, project, artifacts, None)
+    }
+
+    /// [`Workspace::prepare`], building the attempt's worktree at `reuse` instead of its own path when that is
+    /// possible (`LeadSession`: a repair resumes the CLI session of an earlier attempt of the run, and a CLI keys its
+    /// sessions to the working directory, so the resumed turn must run at the same path). `reuse` must be a job
+    /// worktree of the same run on this worker ([`Workspace::reclaim`]: finished, not retained, holding no work, its
+    /// lock free), and the attempt must get a plain job worktree (no warm worktree, no owner checkout). The finished
+    /// worktree is removed (its branch stays, as retention leaves it) and the attempt's is created in its place, from
+    /// the attempt's own base and bundles exactly as at its own path. Otherwise the attempt gets its own path; the
+    /// caller compares [`Checkout::path`] with `reuse` to know which.
+    pub fn prepare_reusing(
+        &self,
+        job: &JobSpec,
+        project: &ProjectSpec,
+        artifacts: &dyn ArtifactSource,
+        reuse: Option<&Path>,
+    ) -> Result<Checkout, FailureCode> {
         let root = project.root.canonicalize().ok().filter(|r| r.is_dir()).ok_or_else(|| {
             checkout_failed("Enrolled project root is unavailable").with_param("v1_reason", "runtime_missing")
         })?;
@@ -820,7 +838,19 @@ impl Workspace {
             .worktrees
             .join(identifier(&job.project, "project")?)
             .join(identifier(&job.run_id, "run id")?);
-        let path = parent.join(&attempt);
+        let own = parent.join(&attempt);
+        let path = match reuse {
+            Some(earlier)
+                if earlier.parent() == Some(parent.as_path())
+                    && earlier != own
+                    && !job.warm_worktrees
+                    && self.owner_checkout(project).is_none()
+                    && self.reclaim(earlier) =>
+            {
+                earlier.to_path_buf()
+            }
+            _ => own,
+        };
         if self.cfg.external_worktrees {
             std::fs::create_dir_all(&parent).map_err(|e| checkout_failed(&e.to_string()))?;
         } else {
@@ -1240,6 +1270,78 @@ mod tests {
             "{:?}",
             c.path()
         );
+    }
+
+    // `LeadSession`: a repair of the run is built at the path of the finished implementation it resumes, from its own
+    // base and bundles; a running, dirty or foreign worktree is never reclaimed and the attempt gets its own path.
+    #[test]
+    fn a_lead_turn_is_built_at_the_finished_worktree_path_it_resumes_and_only_there() {
+        let rig = rig(false);
+        let first = rig
+            .ws
+            .prepare(&job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        commit(&first, "feature.txt", "done\n");
+        let tested = reference(&first.upload_bundle(&rig.art).unwrap());
+        let lead = first.path().to_path_buf();
+        drop(first);
+        let mut repair = job("j2", "implement", 1);
+        repair.workspace.base_commit = Some(rig.repo.head().to_string());
+        repair.workspace.bundles = vec![tested.clone()];
+        // Not finished yet (its job has not ended): its own path, and the earlier worktree is untouched.
+        let own = rig
+            .ws
+            .prepare_reusing(&repair, &project(&rig), &rig.art, Some(&lead))
+            .unwrap();
+        assert_ne!(own.path(), lead);
+        assert!(lead.join("feature.txt").is_file());
+        drop(own);
+        let now = kordlet_proc::clock::wall_us();
+        rig.ws.finish("j1", now);
+        rig.ws.finish("j2", now);
+        // Finished and clean: the next attempt is built in its place, on its own branch, at the tested head.
+        let mut again = repair.clone();
+        again.id = "j3".into();
+        let resumed = rig
+            .ws
+            .prepare_reusing(&again, &project(&rig), &rig.art, Some(&lead))
+            .unwrap();
+        assert_eq!(resumed.path(), lead);
+        assert_eq!(resumed.branch(), Some("codex/swarm-worker-1-j3-attempt-1"));
+        assert_eq!(resumed.head().unwrap(), tested.head);
+        let branches = rig
+            .ws
+            .git
+            .git(rig.repo.path(), &["branch", "--list", "codex/*"])
+            .unwrap();
+        assert!(
+            branches.text().contains("codex/swarm-worker-1-j1-attempt-1"),
+            "the earlier attempt's branch stays"
+        );
+        std::fs::write(lead.join("unsaved.txt"), "mine\n").unwrap();
+        drop(resumed);
+        rig.ws.finish("j3", now);
+        // Holding uncommitted work: never reclaimed.
+        let mut dirty = repair.clone();
+        dirty.id = "j4".into();
+        let kept = rig
+            .ws
+            .prepare_reusing(&dirty, &project(&rig), &rig.art, Some(&lead))
+            .unwrap();
+        assert_ne!(kept.path(), lead);
+        assert!(lead.join("unsaved.txt").is_file());
+        drop(kept);
+        // Another run's path, or one outside the worktrees, is never even looked at.
+        let mut other = repair.clone();
+        other.id = "j5".into();
+        other.run_id = "run-2".into();
+        other.workspace.bundles.clear();
+        let elsewhere = rig
+            .ws
+            .prepare_reusing(&other, &project(&rig), &rig.art, Some(&lead))
+            .unwrap();
+        assert_ne!(elsewhere.path(), lead);
+        assert!(lead.join("unsaved.txt").is_file());
     }
 
     #[test]

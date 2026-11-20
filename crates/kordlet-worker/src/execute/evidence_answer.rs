@@ -288,6 +288,7 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
             tree: None,
             job_id: job.id.clone(),
             confine: None,
+            resume: None,
         },
         ctx,
     );

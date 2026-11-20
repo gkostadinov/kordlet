@@ -140,6 +140,43 @@ impl Workspace {
         report
     }
 
+    /// Removes a finished job worktree of this worker at once so a later attempt of its run can be built at the same
+    /// path (`LeadSession`, [`Workspace::prepare_reusing`]). Only what a retention pass would remove when due: an entry
+    /// of the job worktree registry whose job finished, that is not retained, is a real linked worktree (not a link),
+    /// is still on its own attempt branch and holds no uncommitted work, and whose lock no live holder has. Its branch
+    /// stays. Answers whether it was removed; anything else leaves it untouched.
+    pub fn reclaim(&self, path: &Path) -> bool {
+        let text = path.to_string_lossy().into_owned();
+        let Some(entry) = self.registry.load(JOB_WORKTREES).get(&text).cloned() else {
+            return false;
+        };
+        let marker_is_file = std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_file());
+        if entry.finished_at.is_none() || entry.retained == Some(true) || is_link(path) || !marker_is_file {
+            return false;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let expected = format!("codex/swarm-{}-{name}", self.cfg.worker_id);
+        if !matches!(self.holds_work(path, Some(&expected)), Ok(false)) {
+            return false;
+        }
+        let Ok(guard) = WorktreeLock::acquire(path, Holder::current("reclaim", 0, 0)) else {
+            return false;
+        };
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let digest = sha256_hex(resolved.to_string_lossy().as_bytes());
+        if !matches!(self.remove_worktree(path), Removal::Done) {
+            return false;
+        }
+        let _ = self.registry.forget(JOB_WORKTREES, &text);
+        let _ = std::fs::remove_file(self.cfg.state.join("dependency-cache").join(format!("{digest}.json")));
+        drop(guard);
+        WorktreeLock::remove(path);
+        true
+    }
+
     /// Whether the checkout at `path` holds work that must not be removed: uncommitted changes (installed
     /// dependencies excluded), or a head that is not the attempt's own branch. `expected_head` is the branch to
     /// compare with, when the worktree has one.

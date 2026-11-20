@@ -585,6 +585,63 @@ async fn a_queued_steer_resumes_the_provider_session_after_the_turn_exactly_once
     assert!(record.failure.is_none());
 }
 
+// `LeadSession`: a repair resumes the implementation's saved session from its first process, on the per-turn CLI
+// whatever the enrollment's transport.
+#[tokio::test]
+async fn a_session_started_with_a_resume_point_resumes_it_from_the_first_process() {
+    let bin = bin_dir();
+    let turn = vec![
+        r#"{"type":"system","subtype":"init","session_id":"sess-lead"}"#.to_string(),
+        r#"{"type":"result","subtype":"success","session_id":"sess-lead","result":"repaired","usage":{"input_tokens":2}}"#
+            .to_string(),
+    ];
+    let runner = Arc::new(ScriptedRunner::new([scripted(&turn, 0)]));
+    let mut exec = ClaudeCli::new(options(bin.path(), runner.clone(), stream_config()));
+    let mut spec = SessionSpec::new("implement", std::env::temp_dir(), "repair the findings");
+    spec.resume = Some("sess-lead".into());
+    let events = run_to_end(&mut exec, spec).await;
+    let Some(ExecEvent::Result(result)) = events.last() else {
+        panic!("no result: {events:?}");
+    };
+    assert_eq!(result.text, "repaired");
+    assert_eq!(result.session_id.as_deref(), Some("sess-lead"));
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 1);
+    let argv: Vec<String> = calls[0].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert!(argv.windows(2).any(|w| w == ["--resume", "sess-lead"]), "{argv:?}");
+    assert!(
+        !argv
+            .iter()
+            .any(|a| a == "stream-json" && argv.contains(&"--input-format".to_string()))
+    );
+}
+
+// `LeadSession`: a saved session that is gone (the CLI says so and exits) ends the session in one failure before any
+// turn entry, which is what the worker reads as "start a fresh session with the brief" in the same job.
+#[tokio::test]
+async fn a_resume_of_a_missing_session_fails_before_any_turn_entry() {
+    let bin = bin_dir();
+    let gone = Scripted {
+        stdout: Vec::new(),
+        stderr: b"No conversation found with session ID: sess-gone\n".to_vec(),
+        result: ok_result(1),
+    };
+    let runner = Arc::new(ScriptedRunner::new([gone]));
+    let mut exec = ClaudeCli::new(options(bin.path(), runner.clone(), config()));
+    let mut spec = SessionSpec::new("implement", std::env::temp_dir(), "repair the findings");
+    spec.resume = Some("sess-gone".into());
+    let events = run_to_end(&mut exec, spec).await;
+    assert!(
+        matches!(events.last(), Some(ExecEvent::Failure(_))),
+        "one terminal failure: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, ExecEvent::Entry(_))),
+        "no turn ran: {events:?}"
+    );
+    assert!(!events.iter().any(|e| matches!(e, ExecEvent::Result(_))));
+}
+
 // Review of 670a087: on the per-turn CLI transport an interrupt cancels the process, so Kordlet's note is refused
 // there and nothing is interrupted: the turn runs on to its own result, in one process.
 #[tokio::test]
