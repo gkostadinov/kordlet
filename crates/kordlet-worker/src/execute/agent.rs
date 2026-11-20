@@ -3053,7 +3053,8 @@ pub(crate) fn drive(
             }
             // A driver that learns the session from its stream (Codex's `thread.started`) names it here, so the
             // session is announced while the turn runs, as v1 announces it when the stream first names it.
-            if run.session_id.is_none() {
+            // Only once the session's start fields arrived, so the announcement carries them.
+            if run.session_id.is_none() && pending.is_some() {
                 run.session_id = exec.session_id();
             }
             if !private && !announced && announce(ctx, harness, run.session_id.as_deref(), pending.as_ref()) {
@@ -3703,6 +3704,11 @@ pub(crate) mod tests {
                     });
                 }
                 if !s.hang {
+                    if s.stream_session.is_some() {
+                        // A driver that names its session in the stream sends its start fields first.
+                        let start = kordlet_exec::contract::unknown_start();
+                        self.tx.send(ExecEvent::SessionStarted(start)).await;
+                    }
                     for (id, text) in &s.deltas {
                         self.tx
                             .send(ExecEvent::Delta(kordlet_exec::events::Delta {

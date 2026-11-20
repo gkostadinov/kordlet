@@ -731,3 +731,36 @@ async fn the_session_is_the_thread_the_stream_names() {
     assert!(result.session_id.is_some(), "{result:?}");
     assert_eq!(exec.session_id(), result.session_id);
 }
+
+/// Review of e5d97a9: an app-server thread that ran no turn is not the session once the per-turn CLI takes over, so
+/// the worker never announces it; the session is the one the CLI names (here none, as its stream names no thread).
+#[tokio::test]
+async fn a_fallback_to_the_per_turn_cli_drops_the_app_server_thread_that_ran_no_turn() {
+    let bin = bin_dir();
+    let mut refused = handshake();
+    refused.pop();
+    refused.push(r#"{"id":5,"error":{"code":-32603,"message":"turn refused"}}"#.into());
+    let exec_turn: Vec<String> = recorded("exec-resumed-turn.jsonl")
+        .into_iter()
+        .filter(|l| !l.contains("thread.started"))
+        .collect();
+    let runner = Arc::new(ScriptedRunner::new([scripted(&refused, 0), scripted(&exec_turn, 0)]));
+    let mut exec = CodexAppServer::new(options(bin.path(), runner.clone(), "app-server"));
+    let mut stream = exec.events();
+    exec.start(&test_grant(), SessionSpec::new("implement", std::env::temp_dir(), "go"))
+        .await
+        .unwrap();
+    let events = drain(&mut exec, &mut stream).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ExecEvent::Entry(en) if en.id == "transport-fallback")),
+        "{events:?}"
+    );
+    let Some(ExecEvent::Result(result)) = events.last() else {
+        panic!("no result: {events:?}");
+    };
+    assert_eq!(runner.calls().len(), 2);
+    assert_ne!(exec.session_id().as_deref(), Some(SESSION), "the app-server's thread");
+    assert_eq!(exec.session_id(), result.session_id);
+}

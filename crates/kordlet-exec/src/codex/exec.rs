@@ -664,6 +664,8 @@ fn supervise(core: &Arc<Mutex<CodexCore>>, ctx: &Ctx, emit: &Emitter, map: &dyn 
                 );
                 c.ts.turn = 0;
                 c.app = None;
+                // The app-server's thread had no turn; the per-turn CLI names the session it runs.
+                c.session_id = resume.clone();
                 transport = Transport::Exec;
                 let events = c.take_events();
                 drop(c);
