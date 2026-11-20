@@ -808,6 +808,9 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
             replay: replay_attester,
             routes: route_attester,
             registered_capacity: live.registered_capacity(),
+            // `Slots`: the governor reads this machine's memory pressure, load and the state directory's free space,
+            // and keeps the machine awake while a job is held, once the controller's beats say the flag is on.
+            machine: Some(Arc::new(kordlet_worker::governor::Machine::live(state.to_path_buf()))),
         }),
     };
     let reason = run_loop::run(&cfg, deps);

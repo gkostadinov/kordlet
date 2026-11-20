@@ -337,6 +337,8 @@ pub struct BeatReply {
     pub renewed: Vec<String>,
     /// The deadline they were renewed to, in wall-clock seconds (v1's `lease_until`).
     pub lease_until: Option<f64>,
+    /// The controller has `Slots` on (`"slots": true`): the worker's machine governor and power assertion act.
+    pub slots: bool,
 }
 
 /// A journaled frame that left the spool, with what the controller answered for it.
@@ -421,6 +423,7 @@ impl LinkClient {
                 .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .unwrap_or_default(),
             lease_until: reply.get("lease_until").and_then(Value::as_f64),
+            slots: reply.get("slots").and_then(Value::as_bool) == Some(true),
         })
     }
 
@@ -664,6 +667,8 @@ pub(crate) mod fake {
         pub lose_request: u64,
         pub lose_answer: u64,
         pub posts: Mutex<u64>,
+        /// Beat answers say the controller has `Slots` on.
+        pub slots: AtomicBool,
     }
 
     impl FakeLink {
@@ -784,7 +789,11 @@ pub(crate) mod fake {
                     .iter()
                     .map(|h| h["job_id"].clone())
                     .collect();
-                json!({"ok": true, "renewed": renewed, "lease_until": 2_000_000.0})
+                let mut answer = json!({"ok": true, "renewed": renewed, "lease_until": 2_000_000.0});
+                if self.slots.load(Ordering::SeqCst) {
+                    answer["slots"] = json!(true);
+                }
+                answer
             } else if path.ends_with("/accept") {
                 let mut offers = self.offers.lock().unwrap();
                 let offer = body["offer_id"].as_str().unwrap_or_default();
