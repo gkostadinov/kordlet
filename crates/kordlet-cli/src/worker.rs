@@ -712,7 +712,13 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         .map(|_| install_routes(&cfg, imported, &worktrees, replay_attester.clone()));
     agent::install(host.clone());
     install_archive(&cfg, &grant, runtime.handle(), &client, host.clone());
-    start_account_telemetry(&cfg, host.clone(), state.clone(), stop.clone());
+    // The reader runs in an empty directory of its own, never beside the worker's state and credentials.
+    let reader_dir = state.join("account-reader");
+    if std::fs::create_dir_all(&reader_dir).is_ok() {
+        start_account_telemetry(&cfg, host.clone(), reader_dir, stop.clone());
+    } else {
+        tracing::warn!("account observations unavailable: the reader's directory could not be made");
+    }
     let live = live::Live::new(&cfg, host.clone(), client.clone(), &state, &worktrees);
     // The hub is tried before the first registration, so the worker advertises what it can really do.
     live.hub_heartbeat("active", false);

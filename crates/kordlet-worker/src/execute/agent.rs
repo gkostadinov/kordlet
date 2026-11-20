@@ -185,14 +185,10 @@ pub fn executor_config(harness: &str, settings: &Value) -> Result<ExecutorConfig
     };
     // The Paseo driver's own keys (`package_dir`, `home`, `provider`, `mode`, `thinking`, `archive_on_close`), checked
     // by its `validate`.
-    // Whether a Claude stream-json session asks for Remote Control (v1's default is yes).
-    if harness == "claude"
-        && let Some(value) = settings.get("remote_control")
-    {
-        if !value.is_boolean() {
-            return Err("remote_control must be true or false".into());
-        }
-        cfg.driver_settings.insert("remote_control".into(), value.clone());
+    // Whether a Claude stream-json session asks for Remote Control: only `false` turns it off, as in v1
+    // (`settings.get("remote_control", True) is not False`).
+    if harness == "claude" && settings.get("remote_control") == Some(&Value::Bool(false)) {
+        cfg.driver_settings.insert("remote_control".into(), Value::Bool(false));
     }
     if harness == "paseo" {
         for key in kordlet_exec::paseo::wire::SETTINGS_KEYS {
