@@ -7,12 +7,16 @@
 //! unknown, never zero. [`observation`] wraps a read in the account observation a worker reports on its heartbeat
 //! (v1's shape, which `kordlet_domain::usage` merges and the controller's accounts service applies to the ledger).
 //! Nothing of a raw provider payload, an account identity or a reader's error text leaves this module: an identity
-//! becomes a pseudonym and a failure a fixed reason. No reader starts a provider CLI: the Codex reader asks on the
-//! connection the session already holds, and a configured command runs only through a [`CommandRunner`] with an
-//! argument vector (never a shell), a deadline and an output bound. Ported from `swarmhub/usage.py:54-150, 204-344`.
+//! becomes a pseudonym and a failure a fixed reason. In a session the Codex reader asks on the connection the session
+//! already holds. An idle worker reads its accounts with [`collect`] (v1's telemetry thread), which, exactly as v1,
+//! starts a short-lived, read-only `codex app-server --listen stdio://` ([`read_codex_app_server`]): through
+//! `kordlet_proc` with an argument vector (never a shell), a deadline and an output bound, sending only `initialize`,
+//! `initialized` and `account/rateLimits/read`, refusing every request of the server and never starting a thread or a
+//! turn. A configured command runs only through a [`CommandRunner`] under the same bounds. Ported from
+//! `swarmhub/usage.py:54-150, 204-344`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kordlet_types::{TsUs, rfc3339};
@@ -573,6 +577,241 @@ impl CommandRunner for ProcRunner {
     }
 }
 
+impl<R: CommandRunner + ?Sized> CommandRunner for &R {
+    fn run(&self, argv: &[String], deadline: Duration, max_output: usize) -> Result<Vec<u8>, CommandFailed> {
+        (**self).run(argv, deadline, max_output)
+    }
+}
+
+/// The arguments after the Codex binary of the idle quota reader (v1 `_codex_rate_limits`).
+pub const CODEX_READER_ARGS: [&str; 3] = ["app-server", "--listen", "stdio://"];
+
+/// What the idle reader has seen of the app server so far.
+enum Phase {
+    /// `initialize` is sent; its answer is awaited.
+    Initializing,
+    /// `account/rateLimits/read` is sent; its answer is awaited.
+    Reading,
+    /// The read answered with an object.
+    Answered(Value),
+    /// Anything else: an error answer, a line that is not JSON-RPC, too much output. Its text is never kept.
+    Failed,
+}
+
+/// The idle reader's side of the app server's stdout: one complete line per call.
+struct ReaderSink {
+    writer: kordlet_proc::run::StdinWriter,
+    cancel: kordlet_proc::run::CancelToken,
+    phase: Phase,
+    seen: usize,
+}
+
+impl ReaderSink {
+    const INITIALIZE: i64 = 0;
+    const READ: i64 = 1;
+
+    fn send(&self, message: &kordlet_types::jsonrpc::Message) {
+        let _ = self
+            .writer
+            .write(message.encode_in(kordlet_types::jsonrpc::Dialect::Lite));
+    }
+
+    fn end(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.cancel.cancel();
+    }
+
+    fn line(&mut self, line: &[u8]) {
+        use kordlet_types::jsonrpc::{Id, Message, Notification, Request, Response, codes};
+        if !matches!(self.phase, Phase::Initializing | Phase::Reading) {
+            return;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        let Ok(message) = Message::decode_line(line) else {
+            return self.end(Phase::Failed);
+        };
+        match message {
+            // Never satisfy a request of the provider: credentials, approvals and tools are not the reader's to give.
+            Message::Request(request) => self.send(&Message::Response(Response::err(
+                Some(request.id),
+                codes::METHOD_NOT_FOUND,
+                "Read-only quota client",
+            ))),
+            Message::Notification(_) => {}
+            Message::Response(response) => {
+                let waiting = match self.phase {
+                    Phase::Initializing => Self::INITIALIZE,
+                    _ => Self::READ,
+                };
+                if response.id != Some(Id::Num(waiting)) {
+                    return;
+                }
+                match (response.outcome, waiting) {
+                    (Ok(_), Self::INITIALIZE) => {
+                        self.phase = Phase::Reading;
+                        self.send(&Message::Notification(Notification::new(
+                            "initialized",
+                            Some(json!({})),
+                        )));
+                        self.send(&Message::Request(Request::new(
+                            Id::Num(Self::READ),
+                            "account/rateLimits/read",
+                            None,
+                        )));
+                    }
+                    (Ok(result), _) if result.is_object() => self.end(Phase::Answered(result)),
+                    _ => self.end(Phase::Failed),
+                }
+            }
+        }
+    }
+}
+
+impl kordlet_proc::run::OutputSink for ReaderSink {
+    fn stdout(&mut self, chunk: &[u8]) {
+        self.seen = self.seen.saturating_add(chunk.len());
+        if self.seen > MAX_OUTPUT {
+            return self.end(Phase::Failed);
+        }
+        self.line(chunk);
+    }
+
+    fn stderr(&mut self, _: &[u8]) {}
+}
+
+/// v1 `_codex_rate_limits`: starts `binary app-server --listen stdio://` in `cwd`, sends `initialize`, then
+/// `initialized` and `account/rateLimits/read`, and ends the process as soon as the read answered, or at `deadline`.
+/// Every request of the server is answered "method not found"; at most [`MAX_OUTPUT`] bytes are read. Any failure is
+/// `account_reader_unavailable`, never the server's own text.
+pub fn read_codex_app_server(binary: &str, cwd: &Path, deadline: Duration) -> Result<Value, ReadFailure> {
+    use kordlet_proc::run::{BoundedCommand, CancelToken, LongLines, StdinSpec, StreamCaps};
+    use kordlet_types::jsonrpc::{Id, Message, Request};
+    let failed = ReadFailure("account_reader_unavailable");
+    if binary.is_empty() {
+        return Err(failed);
+    }
+    let initialize = Message::Request(Request::new(
+        Id::Num(ReaderSink::INITIALIZE),
+        "initialize",
+        Some(
+            json!({"clientInfo": {"name": "kordlet_quota", "title": "Kordlet quota observation",
+            "version": env!("CARGO_PKG_VERSION")}}),
+        ),
+    ));
+    let (stdin, writer) = StdinSpec::feed(initialize.encode_in(kordlet_types::jsonrpc::Dialect::Lite));
+    let mut cmd = BoundedCommand::new(std::iter::once(binary).chain(CODEX_READER_ARGS), cwd, deadline);
+    cmd.stdin = stdin;
+    cmd.caps = StreamCaps {
+        line: MAX_OUTPUT,
+        general: MAX_OUTPUT,
+        session: MAX_OUTPUT,
+        long_lines: LongLines::Kill,
+    };
+    let cancel = CancelToken::new();
+    let mut sink = ReaderSink {
+        writer: writer.clone(),
+        cancel: cancel.clone(),
+        phase: Phase::Initializing,
+        seen: 0,
+    };
+    // The run ends cancelled once the read answered: the server is stopped, never left running.
+    let _ = kordlet_proc::run::run(&cmd, &mut sink, &cancel);
+    writer.close();
+    match sink.phase {
+        Phase::Answered(answer) => Ok(answer),
+        _ => Err(failed),
+    }
+}
+
+/// The observation of an answer of `account/rateLimits/read` (v1 `normalize_codex`): the account is named only by
+/// a pseudonym of its `accountId`.
+pub fn codex_observation(provider: &str, answer: Result<Value, ReadFailure>, now: TsUs) -> Value {
+    let account = answer
+        .as_ref()
+        .ok()
+        .and_then(|a| a.get("accountId"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let read = answer.and_then(|a| from_codex_rate_limits(&a, provider));
+    let mut obs = observation(provider, Source::CodexConnection, read, account.as_deref(), now);
+    // The server's whole percentages stay whole, as v1 publishes them (`25`, never `25.0`).
+    if let Some(limits) = obs.get_mut("limits").and_then(Value::as_array_mut) {
+        for used in limits.iter_mut().filter_map(|l| l.get_mut("used_percent")) {
+            if let Some(whole) = used.as_f64().filter(|u| u.fract() == 0.0) {
+                *used = json!(whole as i64);
+            }
+        }
+    }
+    obs
+}
+
+/// v1's truthiness of a setting.
+fn set(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Number(n)) => n.as_f64() != Some(0.0),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+        Some(Value::Bool(true)) => true,
+    }
+}
+
+/// The providers an idle worker reads (v1 `collect`: Codex, then Claude), by the harness names of the registry's
+/// built-in CLIs: each with the binary searched on `PATH` when the enrollment names none, and whether the read-only
+/// app server reads it.
+fn idle_providers() -> Vec<(String, String, bool)> {
+    [
+        (crate::registry::codex(), true),
+        (crate::registry::claude_code(), false),
+    ]
+    .into_iter()
+    .filter_map(|(spec, app_server)| spec.cli.map(|c| (c.harness, c.binary, app_server)))
+    .collect()
+}
+
+/// v1 `collect`: one observation per enrolled harness of the built-in CLIs, without reading session logs or
+/// credential files and without running a turn. A harness whose collection is off or whose executor is disabled is
+/// reported without starting anything ([`disabled`]); a configured `usage_command` runs through `commands`; the
+/// app-server CLI is read by `app_server` (in production [`read_codex_app_server`] with the harness's configured
+/// `binary`, else the registry's binary name); any other harness has no supported reader.
+pub fn collect(
+    harnesses: &BTreeMap<String, Value>,
+    app_server: &dyn Fn(&str) -> Result<Value, ReadFailure>,
+    commands: &dyn CommandRunner,
+    now: TsUs,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (provider, default_binary, reads_app_server) in idle_providers() {
+        let provider = provider.as_str();
+        let Some(settings) = harnesses.get(provider) else {
+            continue;
+        };
+        if let Some(gated) = disabled(provider, settings, now) {
+            out.push(gated);
+            continue;
+        }
+        let observation = if set(settings.get("usage_command")) {
+            let command = settings.get("usage_command").cloned().unwrap_or(Value::Null);
+            let read = CommandReader::new(provider, &command, commands).read(now.0.div_euclid(TsUs::SECOND));
+            observation(provider, Source::UsageCommand, read, None, now)
+        } else if reads_app_server {
+            let binary = settings
+                .get("binary")
+                .and_then(Value::as_str)
+                .filter(|b| !b.is_empty())
+                .unwrap_or(&default_binary);
+            codex_observation(provider, app_server(binary), now)
+        } else {
+            unavailable(provider, "no_supported_account_reader_configured", now)
+        };
+        out.push(observation);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -796,5 +1035,132 @@ mod tests {
         let read = headers.read(0).unwrap();
         assert!((read[0].utilization_pct.unwrap() - 20.0).abs() < 1e-9);
         assert!(read[0].reset_at.is_some());
+    }
+
+    /// A fake `codex` by explicit path: logs its argv and every line it reads, answers `initialize` and then asks
+    /// the client for an approval, and answers the rate-limit read with `read_reply` (a line of JSON, or nothing).
+    #[cfg(unix)]
+    fn fake_codex(dir: &Path, read_reply: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("fake-app-server");
+        let script = format!(
+            "#!/bin/sh\nd=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" > \"$d/argv.log\"\n\
+             while IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$d/in.log\"\n  case \"$line\" in\n    \
+             *'\"method\":\"initialize\"'*) echo '{{\"id\":0,\"result\":{{\"userAgent\":\"fake\"}}}}'; \
+             echo '{{\"id\":\"srv-1\",\"method\":\"item/commandExecution/requestApproval\",\"params\":{{}}}}' ;;\n    \
+             *'\"method\":\"account/rateLimits/read\"'*) printf '%s\\n' '{read_reply}' ;;\n  esac\ndone\n"
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_idle_reader_sends_only_the_handshake_and_the_read_and_refuses_every_server_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = json!({"id": 1, "result": {"accountId": "PRIVATE_ACCOUNT_0001", "rateLimitsByLimitId": {
+            "main": {"primary": {"usedPercent": 25, "resetsAt": 1_800_000_000, "windowDurationMins": 300}}}}});
+        let bin = fake_codex(dir.path(), &reply.to_string());
+        let answer = read_codex_app_server(bin.to_str().unwrap(), dir.path(), TIMEOUT);
+        assert!(answer.is_ok(), "{answer:?}");
+        let argv = std::fs::read_to_string(dir.path().join("argv.log")).unwrap();
+        assert_eq!(argv.trim(), CODEX_READER_ARGS.join(" "));
+        let sent: Vec<Value> = std::fs::read_to_string(dir.path().join("in.log"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let methods: Vec<&str> = sent.iter().filter_map(|m| m["method"].as_str()).collect();
+        assert_eq!(methods, ["initialize", "initialized", "account/rateLimits/read"]);
+        // The server's approval request is refused, never satisfied.
+        let refusal = sent.iter().find(|m| m["id"] == "srv-1").unwrap();
+        assert_eq!(refusal["error"]["code"], -32601);
+        assert!(refusal.get("result").is_none());
+        let obs = codex_observation(&codex(), answer, NOW);
+        assert_eq!(
+            (obs["availability"].as_str(), obs["source"].as_str()),
+            (Some("available"), Some("supported_reader"))
+        );
+        assert_eq!(obs["limits"][0]["name"], "main:primary");
+        assert!(
+            obs["limits"][0]["used_percent"].is_i64(),
+            "a whole percentage stays whole, as v1"
+        );
+        assert!(obs["account_ref"].as_str().unwrap().starts_with("acct-"));
+        assert!(!obs.to_string().contains("PRIVATE_ACCOUNT_0001"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_silent_or_missing_idle_reader_is_unavailable_without_its_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let unavailable_reason = ReadFailure("account_reader_unavailable");
+        let error = json!({"id": 1, "error": {"code": -32000, "message": "failed with PRIVATE_READER_TOKEN_0001"}});
+        let bin = fake_codex(dir.path(), &error.to_string());
+        let answer = read_codex_app_server(bin.to_str().unwrap(), dir.path(), TIMEOUT);
+        assert_eq!(answer, Err(unavailable_reason));
+        let obs = codex_observation(&codex(), answer, NOW);
+        assert_eq!(obs["reason"], "account_reader_unavailable");
+        assert!(!obs.to_string().contains("PRIVATE_READER_TOKEN"));
+        // A server that never answers the read is stopped at the deadline.
+        let silent = tempfile::tempdir().unwrap();
+        let bin = fake_codex(silent.path(), "");
+        let started = std::time::Instant::now();
+        let answer = read_codex_app_server(bin.to_str().unwrap(), silent.path(), Duration::from_millis(500));
+        assert_eq!(answer, Err(unavailable_reason));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // An answer that is not an object, and a binary that does not exist.
+        let odd = tempfile::tempdir().unwrap();
+        let bin = fake_codex(odd.path(), r#"{"id":1,"result":[1]}"#);
+        assert_eq!(
+            read_codex_app_server(bin.to_str().unwrap(), odd.path(), TIMEOUT),
+            Err(unavailable_reason)
+        );
+        let missing = dir.path().join("no-such-cli");
+        assert_eq!(
+            read_codex_app_server(missing.to_str().unwrap(), dir.path(), TIMEOUT),
+            Err(unavailable_reason)
+        );
+    }
+
+    #[test]
+    fn collect_reads_each_enrolled_harness_once_and_starts_nothing_for_a_disabled_one() {
+        let binaries = RefCell::new(Vec::new());
+        let codex_reader = |binary: &str| -> Result<Value, ReadFailure> {
+            binaries.borrow_mut().push(binary.to_string());
+            Ok(json!({"rateLimits": {"primary": {"usedPercent": 40}}}))
+        };
+        let runs = Rc::new(RefCell::new(0));
+        let none = Runner(runs.clone(), Err(CommandFailed));
+        let mut harnesses = BTreeMap::new();
+        harnesses.insert(codex(), json!({"binary": "/fake/bin/app-server"}));
+        harnesses.insert(claude(), json!({}));
+        harnesses.insert("omp".to_string(), json!({}));
+        let obs = collect(&harnesses, &codex_reader, &none, NOW);
+        assert_eq!(obs.len(), 2, "only the providers v1 reads");
+        assert_eq!(
+            (obs[0]["provider"].as_str(), obs[0]["availability"].as_str()),
+            (Some(codex().as_str()), Some("available"))
+        );
+        assert_eq!(obs[0]["limits"][0]["name"], format!("{}:primary", codex()));
+        assert_eq!(obs[1]["reason"], "no_supported_account_reader_configured");
+        assert_eq!(*binaries.borrow(), ["/fake/bin/app-server"]);
+        // Off or disabled: reported, nothing started.
+        harnesses.insert(
+            codex(),
+            json!({"binary": "/fake/bin/app-server", "usage_enabled": false}),
+        );
+        harnesses.insert(claude(), json!({"enabled": false}));
+        let obs = collect(&harnesses, &codex_reader, &none, NOW);
+        assert_eq!(obs[0]["reason"], "collection_disabled");
+        assert_eq!(obs[1]["reason"], "executor_disabled");
+        assert_eq!(binaries.borrow().len(), 1);
+        // A configured command replaces the built-in reader; its failure is a fixed reason.
+        harnesses.insert(codex(), json!({"usage_command": ["approved-quota-helper"]}));
+        let obs = collect(&harnesses, &codex_reader, &none, NOW);
+        assert_eq!(obs[0]["reason"], "account_reader_unavailable");
+        assert_eq!(obs[0]["source"], "configured_reader");
+        assert_eq!((*runs.borrow(), binaries.borrow().len()), (1, 1));
     }
 }

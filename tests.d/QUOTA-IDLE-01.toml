@@ -1,0 +1,6 @@
+# Rust tests added by work package QUOTA-IDLE-01 (an idle worker reads its accounts every 120 s through a bounded, read-only Codex app server, as v1's telemetry thread), per crate. See docs/v2/README.md.
+package = "QUOTA-IDLE-01"
+
+[added]
+kordlet-exec = 3
+kordlet-cli = 1
