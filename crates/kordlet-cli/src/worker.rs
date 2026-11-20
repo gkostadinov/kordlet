@@ -376,7 +376,6 @@ fn install_routes(
     )
 }
 
-/// The mode bits of a file, where the system has them.
 /// How often an idle worker reads its accounts again (v1 `_telemetry`).
 const ACCOUNT_TELEMETRY_EVERY: Duration = Duration::from_secs(120);
 
@@ -420,6 +419,7 @@ fn start_account_telemetry(cfg: &WorkerConfig, host: Arc<WorkerHost>, cwd: PathB
     }
 }
 
+/// The mode bits of a file, where the system has them.
 fn key_mode(path: &Path) -> Option<u32> {
     #[cfg(unix)]
     {
