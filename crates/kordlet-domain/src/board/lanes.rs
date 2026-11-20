@@ -147,8 +147,18 @@ fn implement(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Do
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let routed = work
-            .seam(|c| routing_policy::route_step(c, &run, "implement", harness.as_deref(), &allowed, &requirements));
+        let task_id = text(task, "id");
+        let routed = work.seam(|c| {
+            routing_policy::route_step(
+                c,
+                &run,
+                "implement",
+                harness.as_deref(),
+                &allowed,
+                &requirements,
+                task_id,
+            )
+        });
         let (harness, role_route) = match routed {
             Some(routed) => {
                 work.push(routed.card_event);
@@ -290,8 +300,8 @@ fn review(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) 
     }
     // `RoleRouting`: an Auto card's review that will run takes the reviewer's route (a carried approval runs nothing).
     let mut opts = opts;
-    let routed =
-        work.seam(|c| routing_policy::route_step(c, &run, "review", opts.harness.as_deref(), &allowed, &Map::new()));
+    let routed = work
+        .seam(|c| routing_policy::route_step(c, &run, "review", opts.harness.as_deref(), &allowed, &Map::new(), None));
     if let Some(routed) = routed {
         work.push(routed.card_event);
         opts.harness = Some(routed.harness);

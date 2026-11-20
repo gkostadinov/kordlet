@@ -387,18 +387,19 @@ pub struct Routed {
     pub card_event: Option<kordlet_types::NewEvent>,
 }
 
-/// Whether the card's external plan (written by the owner or a brain, not by Kordlet's planner) names `harness` for one
-/// of its tasks: that task's agent is then the plan author's choice, as `assignment_explicit` is the owner's.
-fn external_plan_names(card: &Value, harness: Option<&str>) -> bool {
-    let Some(harness) = harness.filter(|h| !h.is_empty()) else {
+/// Whether the card's external plan (written by the owner or a brain, not by Kordlet's planner) names `harness` for the
+/// task `task_id`: that task's agent is then the plan author's choice, as `assignment_explicit` is the owner's.
+fn external_plan_names(card: &Value, task_id: Option<&str>, harness: Option<&str>) -> bool {
+    let (Some(task_id), Some(harness)) = (task_id, harness.filter(|h| !h.is_empty())) else {
         return false;
     };
     card.pointer("/external_plan/tasks")
         .and_then(Value::as_array)
         .is_some_and(|tasks| {
-            tasks
-                .iter()
-                .any(|t| t.get("harness").and_then(Value::as_str) == Some(harness))
+            tasks.iter().any(|t| {
+                t.get("id").and_then(Value::as_str) == Some(task_id)
+                    && t.get("harness").and_then(Value::as_str) == Some(harness)
+            })
         })
 }
 
@@ -417,6 +418,7 @@ pub fn route_step(
     v1_harness: Option<&str>,
     allowed: &[String],
     requirements: &serde_json::Map<String, Value>,
+    task_id: Option<&str>,
 ) -> Option<Routed> {
     if !ctx.flags.on(kordlet_types::Flag::RoleRouting) {
         return None;
@@ -435,7 +437,7 @@ pub fn route_step(
         Some("card".to_string())
     } else if card.get("assignee").is_some_and(|a| truthy_at(a, "worker_id")) {
         Some("card_worker".to_string())
-    } else if stage == "implement" && external_plan_names(&card, v1_harness) {
+    } else if stage == "implement" && external_plan_names(&card, task_id, v1_harness) {
         Some("card_plan".to_string())
     } else {
         project_pins(stage)
@@ -958,6 +960,7 @@ mod tests {
         steps: Vec<Value>,
         u: f64,
         mode: &'static str,
+        task: Option<&'static str>,
     }
 
     impl Case {
@@ -973,6 +976,7 @@ mod tests {
                 steps: Vec::new(),
                 u: 0.5,
                 mode: "lane",
+                task: Some("feature"),
             }
         }
 
@@ -1005,7 +1009,15 @@ mod tests {
                     "card_id": self.card["id"], "cycle": 0});
                 let allowed = ["codex".to_string(), "claude".to_string()];
                 let requirements = requirements.as_object().cloned().unwrap_or_default();
-                route_step(&mut ctx, run.as_object().unwrap(), stage, v1, &allowed, &requirements)
+                route_step(
+                    &mut ctx,
+                    run.as_object().unwrap(),
+                    stage,
+                    v1,
+                    &allowed,
+                    &requirements,
+                    self.task,
+                )
             };
             (routed, entropy.1)
         }
@@ -1105,6 +1117,22 @@ mod tests {
             (None, 0),
             "not a card's lane run"
         );
+    }
+
+    // An external plan pins only the task it names an agent for: another task of the same plan whose harness came from
+    // elsewhere is routed like any task.
+    #[test]
+    fn an_external_plan_pins_only_the_task_it_names_an_agent_for() {
+        let plan = json!({"external_plan": {"tasks": [{"id": "feature", "harness": "codex"}, {"id": "docs"}]}});
+        let mut named = Case::new();
+        named.card = lane_card(plan.clone());
+        let routed = named.route("implement", Some("codex"), json!({})).0.unwrap();
+        assert_eq!(routed.record["pin"], "card_plan");
+        let mut other = Case::new();
+        other.card = lane_card(plan);
+        other.task = Some("docs");
+        let routed = other.route("implement", Some("codex"), json!({})).0.unwrap();
+        assert_eq!(routed.record["pinned"], false, "docs names no agent");
     }
 
     // A pin keeps the harness v1 gives the step whatever the draw: a card whose owner chose its agent or pinned a

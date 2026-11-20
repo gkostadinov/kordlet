@@ -1118,7 +1118,7 @@ pub fn submit(
         ));
         // `RoleRouting`: an Auto card's planner takes the brain's route; an external plan runs no planner session.
         let routed = if external.is_null() {
-            crate::routing_policy::route_step(ctx, &run.cur, "plan", Some(&brain), &allowed, &Map::new())
+            crate::routing_policy::route_step(ctx, &run.cur, "plan", Some(&brain), &allowed, &Map::new(), None)
         } else {
             None
         };
