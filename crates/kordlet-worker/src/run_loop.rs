@@ -806,6 +806,11 @@ impl Linked {
         }
         tracing::info!("the controller has no link v2; going back to the v1 protocol with capacity 1");
         self.registered_capacity.store(1, Ordering::SeqCst);
+        // `Slots` is a link v2 answer: a v1 controller never says it is on, so the governor and the power assertion
+        // stop with the link.
+        if let Some(machine) = &self.machine {
+            machine.set_on(false);
+        }
         self.down.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.register_v1();
     }
