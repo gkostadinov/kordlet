@@ -2449,6 +2449,8 @@ pub struct AgentRun {
     pub accounts: Vec<Value>,
     /// `RoutedPermissionPrompts`: commands the session asked to run that need the owner's decision (declined for now).
     pub permission_decisions: Vec<String>,
+    /// Lines of the provider's output skipped as over the line cap (v1 `skipped_stream_lines`).
+    pub skipped_stream_lines: u64,
 }
 
 /// Seconds an account reading stays fresh (v1 `ACCOUNT_FRESHNESS_S`).
@@ -2864,6 +2866,7 @@ pub(crate) fn drive(
         if stalled.is_some() {
             exec.close(Close::Kill).await;
         }
+        run.skipped_stream_lines = exec.skipped_lines();
         if run.failure.is_none() && !run.ok {
             run.failure = record.failure;
         }
@@ -2976,6 +2979,9 @@ pub(crate) fn shape_result(
     }
     if let Some(url) = &run.remote_url {
         data.insert("remote_url".into(), json!(url));
+    }
+    if run.skipped_stream_lines > 0 {
+        data.insert("skipped_stream_lines".into(), json!(run.skipped_stream_lines));
     }
     let mut out = JobResult {
         ok: run.ok && run.error.is_none() && run.failure.is_none(),
@@ -4106,6 +4112,19 @@ pub(crate) mod tests {
                 .and_then(|d| d.get("permission_decisions"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn skipped_stream_lines_are_reported_only_when_there_were_some() {
+        let run = super::AgentRun {
+            ok: true,
+            skipped_stream_lines: 1,
+            ..super::AgentRun::default()
+        };
+        let out = super::shape_result(&run, "implement", "codex", &json!({}), &[]);
+        assert_eq!(out.extra["data"]["skipped_stream_lines"], json!(1));
+        let none = super::shape_result(&super::AgentRun::default(), "implement", "codex", &json!({}), &[]);
+        assert!(none.extra["data"].get("skipped_stream_lines").is_none());
     }
 
     // ------------------------------------------------------------------------------- uploads across a controller gap

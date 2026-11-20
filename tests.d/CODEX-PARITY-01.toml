@@ -1,0 +1,6 @@
+# Rust tests added by work package CODEX-PARITY-01 (a Codex session counts the provider lines it skipped as over the line cap and the worker publishes them as skipped_stream_lines), per crate. See docs/v2/README.md.
+package = "CODEX-PARITY-01"
+
+[added]
+kordlet-exec = 1
+kordlet-worker = 1
