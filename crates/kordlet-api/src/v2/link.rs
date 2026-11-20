@@ -219,10 +219,13 @@ async fn post_beat(
         }) => (renewed, Some(lease_until_us as f64 / 1_000_000.0)),
         _ => (Vec::new(), None),
     };
-    Ok(json_reply(
-        StatusCode::OK,
-        &json!({"ok": true, "renewed": renewed, "lease_until": until}),
-    ))
+    let mut answer = json!({"ok": true, "renewed": renewed, "lease_until": until});
+    // `Slots` (P4-10): the worker's machine governor and power assertion act only while the controller says so; with
+    // the flag off the answer is as before.
+    if state.controller.config().flags.on(kordlet_types::Flag::Slots) {
+        answer["slots"] = json!(true);
+    }
+    Ok(json_reply(StatusCode::OK, &answer))
 }
 
 async fn post_accept(

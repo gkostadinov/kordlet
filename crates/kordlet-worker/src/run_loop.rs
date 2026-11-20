@@ -425,6 +425,9 @@ pub struct LinkDeps {
     /// later (a managed project's sync, a hub readiness change): the link's slots while it speaks link v2, 1 after a
     /// fallback. A later registration that sent its own capacity 1 would otherwise take every slot but one away.
     pub registered_capacity: Arc<AtomicUsize>,
+    /// The machine governor and power assertion of `Slots` ([`crate::governor::Machine`]); they act only while the
+    /// controller's beat answers say the flag is on. `None`: never.
+    pub machine: Option<Arc<crate::governor::Machine>>,
 }
 
 /// How often the worker runs its canary and egress canary again: a little under a day, so the pass the controller
@@ -743,6 +746,8 @@ pub(crate) struct Linked {
     health: Option<Arc<dyn kordlet_targets::deploy::HealthGet>>,
     /// Probe answers waiting to be spooled as `probe_result` frames.
     probes: Arc<Mutex<Vec<Value>>>,
+    /// The machine governor and power assertion of `Slots` ([`LinkDeps::machine`]).
+    machine: Option<Arc<crate::governor::Machine>>,
 }
 
 /// Whether this node may probe `url` for the controller: some locally enrolled environment (a project's own settings
@@ -1457,6 +1462,7 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
                     projects: cfg.projects.clone(),
                     health: l.health,
                     probes: Arc::new(Mutex::new(Vec::new())),
+                    machine: l.machine,
                 });
                 let mut runners = l.runners;
                 runners.push(runner);
@@ -1691,7 +1697,10 @@ fn take_offers(
             continue;
         };
         let held = linked.held_count().max(busy) + jobs.len();
+        // `Slots`: while the governor has closed batch work on this machine, no offer is taken (the controller offers
+        // it elsewhere, or again later); running jobs go on.
         if held >= linked.capacity
+            || linked.machine.as_ref().is_some_and(|m| m.closed().is_some())
             || !offer_standing(received_us, sup.clock.continuous_us(), &frame.data)
             || !*disk.get_or_insert_with(|| disk_ok())
         {
@@ -1731,6 +1740,9 @@ fn keep_leases(sup: &Supervisor, linked: &Linked, done: &AtomicBool) {
     let mut last_beat: Option<u64> = None;
     loop {
         deliver(sup, linked);
+        if let Some(machine) = &linked.machine {
+            machine.keep_awake(linked.held_count() > 0);
+        }
         let now = sup.clock.continuous_us();
         if last_beat.is_none_or(|t| now.saturating_sub(t) >= BEAT_EVERY.as_micros() as u64) {
             last_beat = Some(now);
@@ -1742,6 +1754,9 @@ fn keep_leases(sup: &Supervisor, linked: &Linked, done: &AtomicBool) {
         sup.waiter.wait(TRANSCRIPT_FLUSH, &|| done.load(Ordering::SeqCst));
     }
     deliver(sup, linked);
+    if let Some(machine) = &linked.machine {
+        machine.keep_awake(false);
+    }
 }
 
 /// Sends the spooled frames (over the frames route, or the v1 routes after a fallback) and applies the answers.
@@ -1782,8 +1797,20 @@ fn renew(sup: &Supervisor, linked: &Linked) {
         .iter()
         .map(|(l, _, _)| (l.job_id.clone(), l.lease_token.clone()))
         .collect();
-    let free = u32::try_from(linked.capacity.saturating_sub(held.len())).unwrap_or(0);
+    let closed = linked.machine.as_ref().and_then(|m| {
+        m.sample();
+        m.closed()
+    });
+    // `Slots`: a closed governor offers no free slot, so the controller sends no offer this way.
+    let free = if closed.is_some() {
+        0
+    } else {
+        u32::try_from(linked.capacity.saturating_sub(held.len())).unwrap_or(0)
+    };
     let mut telemetry = json!({"capacity": linked.capacity, "held": held.len(), "stream": linked.client.streaming()});
+    if linked.machine.as_ref().is_some_and(|m| m.on()) {
+        telemetry["governor"] = json!({"closed": closed});
+    }
     if let Some(attester) = &linked.replay {
         attester.refresh_if_due(sup.clock.now().0);
         telemetry["replay"] = attester.telemetry();
@@ -1799,6 +1826,9 @@ fn renew(sup: &Supervisor, linked: &Linked) {
     }
     match linked.client.beat(free, telemetry, &tokens) {
         Ok(reply) => {
+            if let Some(machine) = &linked.machine {
+                machine.set_on(reply.slots);
+            }
             for (lease, cancel, _) in &held {
                 let result = if reply.renewed.contains(&lease.job_id) {
                     Ok(reply
@@ -2520,6 +2550,17 @@ pub(crate) mod tests {
         linked_worker_sharing(dir, fake, net, gate, slots, Arc::new(AtomicUsize::new(1)))
     }
 
+    /// [`linked_worker`] with a machine governor.
+    fn governed_worker(
+        dir: &std::path::Path,
+        fake: &Arc<FakeController>,
+        net: &Arc<crate::link::fake::FakeLink>,
+        gate: &Gate,
+        machine: Arc<crate::governor::Machine>,
+    ) -> (Arc<AtomicBool>, std::thread::JoinHandle<ExitReason>) {
+        linked_worker_with(dir, fake, net, gate, 1, Arc::new(AtomicUsize::new(1)), Some(machine))
+    }
+
     /// [`linked_worker`], sharing `registered` as the worker's registered capacity.
     fn linked_worker_sharing(
         dir: &std::path::Path,
@@ -2528,6 +2569,18 @@ pub(crate) mod tests {
         gate: &Gate,
         slots: usize,
         registered: Arc<AtomicUsize>,
+    ) -> (Arc<AtomicBool>, std::thread::JoinHandle<ExitReason>) {
+        linked_worker_with(dir, fake, net, gate, slots, registered, None)
+    }
+
+    fn linked_worker_with(
+        dir: &std::path::Path,
+        fake: &Arc<FakeController>,
+        net: &Arc<crate::link::fake::FakeLink>,
+        gate: &Gate,
+        slots: usize,
+        registered: Arc<AtomicUsize>,
+        machine: Option<Arc<crate::governor::Machine>>,
     ) -> (Arc<AtomicBool>, std::thread::JoinHandle<ExitReason>) {
         let clock = ManualClock::at_secs(1_000_000);
         let mut d = deps(fake, &clock, Box::new(gate.clone()), false);
@@ -2541,6 +2594,7 @@ pub(crate) mod tests {
             replay: None,
             routes: None,
             registered_capacity: registered,
+            machine,
         });
         let stop = d.stop.clone();
         let cfg = config(dir);
@@ -2613,6 +2667,7 @@ pub(crate) mod tests {
             replay: None,
             routes: None,
             registered_capacity: Arc::new(AtomicUsize::new(1)),
+            machine: None,
         });
         let stop = d.stop.clone();
         let mut cfg = config(dir.path());
@@ -2711,6 +2766,97 @@ pub(crate) mod tests {
             .flat_map(|b| b["frames"].as_array().unwrap().clone())
             .collect();
         assert!(frames.iter().all(|f| f["kind"] != "delta"), "never a spooled frame");
+    }
+
+    // P4-10 `Slots`: with the controller's flag on, a governor closed by memory pressure takes no offer and beats with
+    // no free slot and its reason; reopened, it takes the next offer and keeps the machine awake while the job runs.
+    // Before the controller said the flag was on, the governor did nothing.
+    #[test]
+    fn a_closed_governor_takes_no_offer_and_the_machine_stays_awake_only_while_a_job_runs() {
+        use crate::governor::{Gauges, Machine};
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeController::new();
+        let net = Arc::new(crate::link::fake::FakeLink::new());
+        let gauges = Arc::new(Mutex::new(Gauges {
+            memory_pressure_pct: 95.0,
+            ..Gauges::calm()
+        }));
+        let awake = Arc::new(AtomicUsize::new(0));
+        struct Held(Arc<AtomicUsize>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let machine = {
+            let (gauges, awake) = (gauges.clone(), awake.clone());
+            Arc::new(Machine::new(
+                Box::new(move || *gauges.lock().unwrap()),
+                Box::new(move || {
+                    awake.fetch_add(1, Ordering::SeqCst);
+                    Some(Box::new(Held(awake.clone())) as Box<dyn Send>)
+                }),
+            ))
+        };
+        let gate = Gate::default();
+        let (stop, worker) = governed_worker(dir.path(), &fake, &net, &gate, machine.clone());
+        assert!(
+            wait_until(10, || net.bodies("/beat").len() >= 2),
+            "it beats with the flag off"
+        );
+        assert!(
+            net.bodies("/beat")
+                .iter()
+                .all(|b| b["telemetry"].get("governor").is_none() && b["free_slots"] == 1),
+            "off: no governor in the beats"
+        );
+        net.slots.store(true, Ordering::SeqCst);
+        let closed_beat = || {
+            net.bodies("/beat")
+                .iter()
+                .any(|b| b["telemetry"]["governor"]["closed"] == "capacity.memory_pressure" && b["free_slots"] == 0)
+        };
+        assert!(
+            wait_until(10, closed_beat),
+            "on: the closed governor offers no free slot"
+        );
+        net.queue("offer", json!({"offer_id": "offer-0", "ttl_ms": 1_000_000_000u64}));
+        fake.answer("/claim", Ok(json!({ "job": far_job("j1") })));
+        let beats = net.bodies("/beat").len();
+        assert!(
+            wait_until(10, || net.bodies("/beat").len() >= beats + 2),
+            "the worker went on beating past the offer"
+        );
+        assert!(
+            !wait_until(1, || gate.running.load(Ordering::SeqCst) > 0),
+            "no offer is taken while the governor is closed"
+        );
+        assert!(net.bodies("/accept").is_empty(), "the offer was not accepted");
+        assert_eq!(awake.load(Ordering::SeqCst), 0, "no job held: the machine may sleep");
+        *gauges.lock().unwrap() = Gauges::calm();
+        let open_beat =
+            |n: usize| move |b: &Value| b["telemetry"]["governor"]["closed"].is_null() && b["free_slots"] == n;
+        assert!(
+            wait_until(10, || net.bodies("/beat").iter().any(open_beat(1))),
+            "reopened"
+        );
+        net.queue("offer", json!({"offer_id": "offer-1", "ttl_ms": 1_000_000_000u64}));
+        assert!(
+            wait_until(10, || gate.running.load(Ordering::SeqCst) == 1),
+            "the next offer is taken"
+        );
+        assert!(
+            wait_until(10, || awake.load(Ordering::SeqCst) == 1),
+            "held awake while the job runs"
+        );
+        gate.open.store(true, Ordering::SeqCst);
+        assert!(
+            wait_until(10, || awake.load(Ordering::SeqCst) == 0),
+            "released after it"
+        );
+        assert!(machine.on());
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
     }
 
     // P5-06: a delta leaves within the coalescing window (under 100 ms on loopback), what is left goes when the
