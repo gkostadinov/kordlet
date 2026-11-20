@@ -453,6 +453,7 @@ fn run_in(
             tree: None,
             job_id: job.id.clone(),
             confine: (payload.mode == Mode::Workspace).then(|| confinement(host, settings, dir)),
+            resume: None,
         },
         ctx,
     );
@@ -729,6 +730,7 @@ fn run_login(host: &WorkerHost, call: &LoginReplay, ctx: &JobCtx) -> LoginOutcom
             tree: None,
             job_id: call.title.clone(),
             confine: Some(confine),
+            resume: None,
         },
         ctx,
     );

@@ -196,7 +196,13 @@ fn candidates(work: &mut Work<'_, '_>, step: &Step, seams: &dyn Seams) -> Vec<Wo
                 all.push(worker);
             }
         }
-        if preferred.is_empty() { all } else { preferred }
+        let found = if preferred.is_empty() { all } else { preferred };
+        // `LeadSession`: a repair or integration waits a bounded time for the worker its lead session lives on.
+        if c.flags.on(kordlet_types::Flag::LeadSession) {
+            crate::workflow::lead::place(c.view, c.config, step, found, c.now)
+        } else {
+            found
+        }
     })
 }
 
@@ -730,6 +736,14 @@ fn grant(
     claimed.remove(WARM_WORKTREES_KEY);
     if work.ctx.flags.on(kordlet_types::Flag::WarmWorktrees) {
         claimed.insert(WARM_WORKTREES_KEY.into(), Value::Bool(true));
+    }
+    // `LeadSession`: a repair or integration is a turn of the run's lead session: where to resume it (for the worker
+    // it lives on), the handoff brief and the merged findings. Only in the reply; off, the claim is v1's.
+    claimed.remove(crate::workflow::lead::LEAD_SESSION_KEY);
+    if work.ctx.flags.on(kordlet_types::Flag::LeadSession)
+        && let Some(turn) = work.with(|c| crate::workflow::lead::claim_turn(c.view, &run, &step, worker_id))
+    {
+        claimed.insert(crate::workflow::lead::LEAD_SESSION_KEY.into(), turn);
     }
     let projects = work.with(|c| crate::config::effective_projects(c.view, c.config));
     let live = projects

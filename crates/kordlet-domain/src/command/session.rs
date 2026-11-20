@@ -5,15 +5,24 @@
 //! a read-only session (the plan, when the executor cannot hold per-turn permissions) is apart from it. `Turn` records
 //! a turn (implement, repair, integrate, review) and where the resume token is kept; a read-only session takes only
 //! plan turns. `Close` ends it.
+//!
+//! The pipeline records the lead session itself ([`record_turn`], called by `pipeline::advance`): when an
+//! implementation of a run succeeds, its CLI session becomes the run's lead, with the point a later turn resumes it
+//! at ([`ResumePoint`]: the CLI, its session id, the worker and the working directory the worker reported in the
+//! step's `data.session`). Each later implement turn of the run (a repair, an integration) moves that point to where
+//! its own session ended, or clears it when its CLI saved nothing. A run without a card is its own card
+//! ([`card_key`]). The run's completion or cancellation ends the session ([`end_with_run`]).
 
-use kordlet_types::events::session::{SessionEnded, SessionEvent, SessionStarted, SessionTurned};
-use kordlet_types::session::SessionStart;
+use kordlet_types::events::session::{ResumePoint, SessionEnded, SessionEvent, SessionStarted, SessionTurned};
+use kordlet_types::session::{Known, SessionStart};
 use kordlet_types::{EntityDoc, Envelope, Event, Flag, Flags, IndexArg, NewEvent, TsUs, new_id};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::config::Config;
-use crate::engine::{Ctx, Decision, Rejection, Submission};
+use crate::engine::{Ctx, Decision, Rejection, Submission, on_top};
+use crate::entities::run::Run;
 use crate::entities::session::{CARD_INDEX, KIND};
+use crate::entities::step::Step;
 use crate::view::View;
 
 /// The turns a session takes.
@@ -33,6 +42,9 @@ pub enum Cmd {
         turn: String,
         step_id: Option<String>,
         resume_ref: Option<String>,
+        /// Where the next turn resumes the session; `None` when the turn's CLI saved nothing. Boxed: every command
+        /// is as large as the largest.
+        resume: Option<Box<ResumePoint>>,
     },
     Close {
         session_id: String,
@@ -119,6 +131,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             turn,
             step_id,
             resume_ref,
+            resume,
         } => {
             let doc = open_doc(ctx.view, &session_id)?;
             if !TURNS.contains(&turn.as_str()) {
@@ -134,6 +147,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                     turn,
                     step_id,
                     resume_ref,
+                    resume,
                 }),
             );
             Ok(answered(&session_id, vec![e]))
@@ -173,6 +187,13 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &SessionEvent) {
             if let Some(r) = &t.resume_ref {
                 map.insert("resume_ref".into(), json!(r));
             }
+            // The latest turn decides where the next one resumes: a turn whose CLI saved nothing clears it.
+            let resume = t
+                .resume
+                .as_ref()
+                .and_then(|r| serde_json::to_value(r).ok())
+                .unwrap_or(Value::Null);
+            map.insert("resume".into(), resume);
         }
         SessionEvent::Ended(e) => {
             map.insert("status".into(), json!("ended"));
@@ -181,6 +202,254 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &SessionEvent) {
     }
     doc.status = map.get("status").and_then(Value::as_str).map(str::to_string);
     doc.doc = Value::Object(map);
+}
+
+/// The reason a run's lead session is ended with when another run of the same card takes the lead.
+pub const SUPERSEDED: &str = "superseded";
+/// The reason a lead session is ended with when its run completed.
+pub const CARD_DONE: &str = "card_done";
+/// The reason a lead session is ended with when its run was cancelled.
+pub const CANCELLED: &str = "cancelled";
+/// The role a lead session's start record names.
+pub const LEAD_ROLE: &str = "lead";
+/// The title of v1's integration of parallel changes (`recovery::wrapper`): its turn is `integrate`.
+pub const COMBINE_TITLE: &str = "Combine parallel changes";
+
+/// The card a run's sessions belong to: its card, or the run itself when it has none.
+pub fn card_key(run: &Value) -> String {
+    match run.get("card_id").and_then(Value::as_str).filter(|c| !c.is_empty()) {
+        Some(card) => card.to_string(),
+        None => run.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
+    }
+}
+
+/// The open lead session of a card (any run), as its document.
+fn open_lead(view: &dyn View, card: &str) -> Option<EntityDoc> {
+    view.query(CARD_INDEX, &[IndexArg::from(card)]).into_iter().find(|d| {
+        d.doc.get("status").and_then(Value::as_str) == Some("open")
+            && d.doc.get("read_only").and_then(Value::as_bool) == Some(false)
+    })
+}
+
+/// The open lead session of a run (a v1 run document), as its document: the card's open lead when it was opened for
+/// this run.
+pub fn lead_of_run(view: &dyn View, run: &Value) -> Option<EntityDoc> {
+    let run_id = run.get("id").and_then(Value::as_str)?;
+    open_lead(view, &card_key(run)).filter(|d| d.doc.get("run_id").and_then(Value::as_str) == Some(run_id))
+}
+
+/// Where a lead session document says its next turn resumes, if anywhere.
+pub fn resume_of(lead: &EntityDoc) -> Option<ResumePoint> {
+    lead.doc
+        .get("resume")
+        .filter(|r| r.is_object())
+        .and_then(|r| serde_json::from_value(r.clone()).ok())
+}
+
+/// The step id of a lead session's latest turn.
+pub fn last_turn_step(lead: &EntityDoc) -> Option<&str> {
+    lead.doc
+        .get("turns")
+        .and_then(Value::as_array)
+        .and_then(|t| t.last())
+        .and_then(|t| t.get("step_id"))
+        .and_then(Value::as_str)
+}
+
+fn text<'v>(doc: &'v Value, key: &str) -> &'v str {
+    doc.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// `[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}`: v1's grammar of a provider session id (`session_links.valid_session_id`).
+fn session_id_ok(id: &str) -> bool {
+    (1..=160).contains(&id.chars().count())
+        && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+}
+
+/// An absolute directory of a worker (POSIX, or a Windows drive or share), at most 4,096 characters, with no control
+/// characters.
+fn directory_ok(cwd: &str) -> bool {
+    let chars: Vec<char> = cwd.chars().collect();
+    let windows =
+        chars.len() >= 3 && chars[0].is_ascii_alphabetic() && chars[1] == ':' && matches!(chars[2], '\\' | '/')
+            || cwd.starts_with("\\\\");
+    (1..=4096).contains(&chars.len()) && !chars.iter().any(|c| c.is_control()) && (cwd.starts_with('/') || windows)
+}
+
+/// The point a finished agent step's session can be resumed at: the worker's record of the session (`data.session`,
+/// built by the worker from its own working directory, never from the agent's text) when it says the CLI saved the
+/// session (`resumable`), and it names the worker that held the step's lease. `None` otherwise.
+pub fn resume_point(step: &Value) -> Option<ResumePoint> {
+    let session = step.get("result")?.get("data")?.get("session")?;
+    if session.get("resumable") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let worker = text(step, "worker_id");
+    let harness = text(session, "harness");
+    let id = text(session, "session_id");
+    let cwd = text(session, "cwd");
+    if worker.is_empty()
+        || text(session, "worker_id") != worker
+        || harness.is_empty()
+        || harness != text(step, "harness")
+        || !session_id_ok(id)
+        || !directory_ok(cwd)
+    {
+        return None;
+    }
+    Some(ResumePoint {
+        harness: harness.to_string(),
+        session_id: id.to_string(),
+        worker_id: worker.to_string(),
+        machine: text(session, "machine").to_string(),
+        cwd: cwd.to_string(),
+    })
+}
+
+fn cycle_of(step: &Value) -> i64 {
+    step.get("cycle").and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// Whether an implement step (a v1 job document) is a turn of the run's lead session rather than one of the plan's
+/// implementations: a repair or an integration (a later cycle), or a task repaired in place by recovery.
+pub fn is_lead_turn(step: &Value) -> bool {
+    text(step, "stage") == "implement" && (cycle_of(step) > 0 || text(step, "recovery_action") == "repair")
+}
+
+/// The turn an implement step is in its run's lead session: `integrate` for an integration of parallel changes,
+/// `repair` for any other lead turn, `implement` for one of the plan's implementations.
+pub fn turn_of(step: &Value) -> &'static str {
+    if !is_lead_turn(step) {
+        "implement"
+    } else if text(step, "title") == COMBINE_TITLE {
+        "integrate"
+    } else {
+        "repair"
+    }
+}
+
+/// The learning fields of a lead session opened from a step: what the step records (its executor, the kit its claim
+/// recorded), `unknown` for the rest (rule R9), the role `lead`.
+fn lead_start(step: &Value) -> SessionStart {
+    let known = |key: &str| -> Known<String> {
+        step.get(key)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map_or(Known::Unknown, |v| Known::Value(v.to_string()))
+    };
+    let layers = step
+        .get("kit_layers")
+        .and_then(Value::as_array)
+        .map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    SessionStart {
+        executor: known("harness"),
+        provider: Known::Unknown,
+        model: Known::Unknown,
+        effort: Known::Unknown,
+        account: Known::Unknown,
+        kit_hash: known("kit_hash"),
+        kit_layers: layers,
+        retrieval_id: Known::Unknown,
+        route: Known::Unknown,
+        sandbox_profile: Known::Unknown,
+        role: Known::Value(LEAD_ROLE.to_string()),
+        parent_session: None,
+    }
+}
+
+/// `LeadSession`: records a succeeded implement step as a turn of its run's lead session, on top of `out` (the
+/// decision's events so far). The first implementation of a run opens the session (its id is the step's: `lead-<step
+/// id>`, so recording the same step again changes nothing); a card's open lead of an earlier run is ended first
+/// ([`SUPERSEDED`]). Every later implement turn of the run moves the session's resume point to where its own session
+/// ended ([`resume_point`]). A step already recorded is not recorded again. With the flag off nothing is recorded.
+pub fn record_turn(ctx: &mut Ctx<'_>, run: &Run, step: &Step, out: &mut Vec<NewEvent>) {
+    if !ctx.flags.on(Flag::LeadSession) {
+        return;
+    }
+    let doc = step.to_v1();
+    if text(&doc, "stage") != "implement" || text(&doc, "status") != "succeeded" {
+        return;
+    }
+    let run_doc = run.to_v1();
+    let card = card_key(&run_doc);
+    if card.is_empty() {
+        return;
+    }
+    let step_id = step.id().to_string();
+    let lead = on_top(ctx, out, |c| open_lead(c.view, &card));
+    let recorded = |lead: &EntityDoc| {
+        lead.doc.get("turns").and_then(Value::as_array).is_some_and(|t| {
+            t.iter()
+                .any(|t| t.get("step_id").and_then(Value::as_str) == Some(&step_id))
+        })
+    };
+    let turned = |session_id: &str| {
+        event(
+            session_id,
+            SessionEvent::Turned(SessionTurned {
+                session_id: session_id.to_string(),
+                turn: turn_of(&doc).to_string(),
+                step_id: Some(step_id.clone()),
+                resume_ref: None,
+                resume: resume_point(&doc).map(Box::new),
+            }),
+        )
+    };
+    match lead {
+        Some(lead) if lead.doc.get("run_id").and_then(Value::as_str) == Some(run.id()) => {
+            if !recorded(&lead) {
+                out.push(turned(&lead.id));
+            }
+        }
+        other => {
+            let session_id = format!("lead-{step_id}");
+            if on_top(ctx, out, |c| c.view.entity(KIND, &session_id)).is_some() {
+                return;
+            }
+            if let Some(old) = other {
+                out.push(event(
+                    &old.id,
+                    SessionEvent::Ended(SessionEnded {
+                        session_id: old.id.clone(),
+                        reason: SUPERSEDED.to_string(),
+                    }),
+                ));
+            }
+            out.push(event(
+                &session_id,
+                SessionEvent::Started(Box::new(SessionStarted {
+                    session_id: session_id.clone(),
+                    card_id: card,
+                    run_id: Some(run.id().to_string()),
+                    read_only: false,
+                    start: lead_start(&doc),
+                })),
+            ));
+            out.push(turned(&session_id));
+        }
+    }
+}
+
+/// `LeadSession`: ends the open lead session of a run that finished (`reason`: [`CARD_DONE`], [`CANCELLED`]), on top
+/// of `out`. Nothing with the flag off or without one.
+pub fn end_with_run(ctx: &mut Ctx<'_>, run: &Map<String, Value>, reason: &str, out: &mut Vec<NewEvent>) {
+    if !ctx.flags.on(Flag::LeadSession) {
+        return;
+    }
+    let run = Value::Object(run.clone());
+    if let Some(lead) = on_top(ctx, out, |c| lead_of_run(c.view, &run)) {
+        out.push(event(
+            &lead.id,
+            SessionEvent::Ended(SessionEnded {
+                session_id: lead.id.clone(),
+                reason: reason.to_string(),
+            }),
+        ));
+    }
 }
 
 /// Registration point: submissions this family reacts with after events were applied.
@@ -283,6 +552,7 @@ mod tests {
             turn: t.into(),
             step_id: None,
             resume_ref: None,
+            resume: None,
         };
         assert!(run(&mut view, &mut e, turn(&plan, "plan")).is_ok());
         assert!(matches!(

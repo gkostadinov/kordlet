@@ -10,6 +10,7 @@
 //! v1's owner retry and repair start again ([`end_open_sessions`], reason [`REASON`]); the next flip
 //! opens a new session with a handoff brief generated from the journal, which then holds v1's turns too.
 
+use kordlet_domain::command::session::card_key;
 use kordlet_domain::engine::Ctx;
 use kordlet_domain::entities::session::{CARD_INDEX, KIND};
 use kordlet_domain::view::View;
@@ -40,10 +41,12 @@ pub fn end_open_sessions(view: &dyn View) -> Vec<NewEvent> {
         );
     }
     for doc in runs {
-        let Some(card) = doc.get("card_id").and_then(Value::as_str).filter(|c| !c.is_empty()) else {
+        // A run without a card is its own card (`command::session::card_key`).
+        let card = card_key(&doc);
+        if card.is_empty() {
             continue;
-        };
-        for session in view.query(CARD_INDEX, &[IndexArg::from(card)]) {
+        }
+        for session in view.query(CARD_INDEX, &[IndexArg::from(card.as_str())]) {
             if session.doc.get("status").and_then(Value::as_str) == Some("open") && !ended.contains(&session.id) {
                 ended.push(session.id);
             }
@@ -137,6 +140,20 @@ mod tests {
             "a finished card's session is not v1's business"
         );
         assert!(end_open_sessions(&view).is_empty(), "a second handback ends nothing");
+    }
+
+    // A run without a card is its own card: its lead session (recorded mid-repair) ends at handback as a card's does,
+    // and v1 finishes the repair it holds as a job in a cold session.
+    #[test]
+    fn a_runs_own_lead_session_ends_at_handback_when_it_has_no_card() {
+        let mut view = MemView::new();
+        view.put(&Run::from_v1(&json!({"id": "run-9", "status": "implementing", "project": "demo"})).unwrap());
+        session(&mut view, "lead-job-1", "run-9", "open", false);
+        let events = end_open_sessions(&view);
+        assert_eq!(
+            events.iter().map(|e| e.stream.as_str()).collect::<Vec<_>>(),
+            ["session:lead-job-1"]
+        );
     }
 
     #[test]

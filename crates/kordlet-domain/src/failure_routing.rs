@@ -476,9 +476,19 @@ fn repair(
          do not weaken tests, review, or deployment gates.\nHuman request:\n{}\nFailure evidence:\n{summary}",
         run.str("idea")
     );
+    // `LeadSession`: unless the project names a repair harness, the repair runs on the CLI of the run's lead session,
+    // so the turn can resume it; v1 repairs on the run's planner harness.
+    let lead = || -> Option<Value> {
+        if !ctx.flags.on(kordlet_types::Flag::LeadSession) {
+            return None;
+        }
+        let lead = on_top(ctx, out, |c| crate::command::session::lead_of_run(c.view, &run.value()))?;
+        crate::command::session::resume_of(&lead).map(|p| json!(p.harness))
+    };
     let harness = project
         .get("repair_harness")
         .cloned()
+        .or_else(lead)
         .unwrap_or_else(|| run.cur.get("brain_harness").cloned().unwrap_or(json!("codex")));
     let opts = StepOptions {
         title: Some(format!("Repair {stage} findings")),

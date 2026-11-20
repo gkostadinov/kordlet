@@ -25,6 +25,25 @@ pub struct SessionStarted {
     pub start: SessionStart,
 }
 
+/// Where the session's provider conversation can be continued: the CLI, its session id, and the worker and working
+/// directory it lives in (a CLI keeps its sessions per local user and keys them to the directory). The id is no
+/// credential: it resumes nothing outside that user's account on that machine, and v1 shows the same id to the owner
+/// as the copyable resume command of the job's result (`data.session`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumePoint {
+    /// v1's harness name (`claude`, `codex`, `omp`).
+    pub harness: String,
+    /// The provider's session id.
+    pub session_id: String,
+    /// The worker that ran the turn.
+    pub worker_id: String,
+    /// The worker's machine.
+    #[serde(default)]
+    pub machine: String,
+    /// The worker's actual working directory of the turn.
+    pub cwd: String,
+}
+
 /// A turn ran in the session: `plan`, `implement`, `repair`, `integrate`, `review`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionTurned {
@@ -35,6 +54,11 @@ pub struct SessionTurned {
     /// Where the resume token is kept (a secret slot name), never the token.
     #[serde(default)]
     pub resume_ref: Option<String>,
+    /// Where the next turn resumes the conversation, when the turn's CLI saved it; `None` when it cannot be resumed
+    /// (a CLI that keeps no session, or one that turned saving off). Left out of a payload that has none, so an
+    /// earlier payload reads back and re-serialises unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Box<ResumePoint>>,
 }
 
 /// The session ended; `reason` is short (`card_done`, `not_resumable`, `owner`).
@@ -124,6 +148,20 @@ mod tests {
                 turn: "repair".into(),
                 step_id: Some("s2".into()),
                 resume_ref: Some("slot:sess-1".into()),
+                resume: None,
+            }),
+            SessionEvent::Turned(SessionTurned {
+                session_id: "sess-1".into(),
+                turn: "implement".into(),
+                step_id: Some("s1".into()),
+                resume_ref: None,
+                resume: Some(Box::new(ResumePoint {
+                    harness: "claude".into(),
+                    session_id: ["0a1b2c3d", "0000", "4000", "8000", "00000000abcd"].join("-"),
+                    worker_id: "worker-a".into(),
+                    machine: "host-a".into(),
+                    cwd: "/work/acme/run-1/job-1-attempt-1".into(),
+                })),
             }),
             SessionEvent::Ended(SessionEnded {
                 session_id: "sess-1".into(),
@@ -135,5 +173,21 @@ mod tests {
             assert_eq!(back, event);
             assert!(!event.v1_visible());
         }
+    }
+
+    // A turn that records no resume point writes exactly the payload it wrote before the field existed.
+    #[test]
+    fn a_turn_without_a_resume_point_keeps_its_earlier_payload() {
+        let turned = SessionEvent::Turned(SessionTurned {
+            session_id: "sess-1".into(),
+            turn: "repair".into(),
+            step_id: None,
+            resume_ref: None,
+            resume: None,
+        });
+        assert_eq!(
+            turned.payload(),
+            json!({"session_id": "sess-1", "turn": "repair", "step_id": null, "resume_ref": null})
+        );
     }
 }
