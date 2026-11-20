@@ -377,6 +377,49 @@ fn install_routes(
 }
 
 /// The mode bits of a file, where the system has them.
+/// How often an idle worker reads its accounts again (v1 `_telemetry`).
+const ACCOUNT_TELEMETRY_EVERY: Duration = Duration::from_secs(120);
+
+/// Whether the worker reads its accounts at all (v1: `usage.enabled`, on unless set to `false`).
+fn account_telemetry_enabled(cfg: &WorkerConfig) -> bool {
+    cfg.usage.get("enabled") != Some(&Value::Bool(false))
+}
+
+/// One idle reading of the worker's accounts, merged into what its heartbeats carry (v1 `collect`): Codex through a
+/// short-lived, read-only app server with the configured binary, run in `cwd`, a configured `usage_command` through
+/// the bounded runner, and a fixed reason for anything else.
+fn read_accounts(harnesses: &std::collections::BTreeMap<String, Value>, cwd: &Path) -> Vec<Value> {
+    use kordlet_exec::usage;
+    let codex = |binary: &str| usage::read_codex_app_server(binary, cwd, usage::TIMEOUT);
+    let commands = usage::ProcRunner { cwd: cwd.to_path_buf() };
+    usage::collect(harnesses, &codex, &commands, kordlet_proc::clock::wall_us())
+}
+
+/// v1's telemetry thread: once at start and then every [`ACCOUNT_TELEMETRY_EVERY`], the accounts of the enrolled
+/// harnesses are read and merged into what the heartbeats carry, on a thread of its own so no job waits for it. Each
+/// read is bounded ([`kordlet_exec::usage::TIMEOUT`] per reader); the thread ends with the worker.
+fn start_account_telemetry(cfg: &WorkerConfig, host: Arc<WorkerHost>, cwd: PathBuf, stop: Arc<AtomicBool>) {
+    if !account_telemetry_enabled(cfg) {
+        return;
+    }
+    let harnesses = cfg.harnesses.clone();
+    let spawned = std::thread::Builder::new()
+        .name("account-telemetry".into())
+        .spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let observations = read_accounts(&harnesses, &cwd);
+                host.merge_accounts(&observations);
+                let next = kordlet_proc::continuous_us() + ACCOUNT_TELEMETRY_EVERY.as_micros() as u64;
+                while !stop.load(Ordering::SeqCst) && kordlet_proc::continuous_us() < next {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        });
+    if spawned.is_err() {
+        tracing::warn!("account observations unavailable: the telemetry thread could not start");
+    }
+}
+
 fn key_mode(path: &Path) -> Option<u32> {
     #[cfg(unix)]
     {
@@ -669,6 +712,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         .map(|_| install_routes(&cfg, imported, &worktrees, replay_attester.clone()));
     agent::install(host.clone());
     install_archive(&cfg, &grant, runtime.handle(), &client, host.clone());
+    start_account_telemetry(&cfg, host.clone(), state.clone(), stop.clone());
     let live = live::Live::new(&cfg, host.clone(), client.clone(), &state, &worktrees);
     // The hub is tried before the first registration, so the worker advertises what it can really do.
     live.hub_heartbeat("active", false);
@@ -2184,6 +2228,40 @@ pub(crate) mod replay {
 mod evidence_retry_tests {
     use super::*;
     use kordlet_worker::v1_client::ControllerError;
+
+    // QUOTA-IDLE-01: an idle worker reads its accounts as v1's telemetry thread does, unless `usage.enabled` is off;
+    // a Codex reader that cannot start is a fixed reason, and Claude without a configured reader says so.
+    #[test]
+    fn an_idle_worker_reads_its_enrolled_accounts_unless_usage_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = |usage: Value| -> WorkerConfig {
+            serde_json::from_value(serde_json::json!({"id": "worker-1", "machine": "host-a",
+                "controller": "http://127.0.0.1:1", "token_file": dir.path().join("token"),
+                "state_dir": dir.path(), "usage": usage}))
+            .unwrap()
+        };
+        assert!(account_telemetry_enabled(&config(Value::Null)));
+        assert!(account_telemetry_enabled(&config(serde_json::json!({"enabled": true}))));
+        assert!(!account_telemetry_enabled(&config(
+            serde_json::json!({"enabled": false})
+        )));
+        let mut harnesses = std::collections::BTreeMap::new();
+        let missing = dir.path().join("no-such-codex");
+        harnesses.insert("codex".to_string(), serde_json::json!({"binary": missing}));
+        harnesses.insert("claude".to_string(), serde_json::json!({}));
+        let observations = read_accounts(&harnesses, dir.path());
+        let reasons: Vec<(&str, &str)> = observations
+            .iter()
+            .map(|o| (o["provider"].as_str().unwrap(), o["reason"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                ("codex", "account_reader_unavailable"),
+                ("claude", "no_supported_account_reader_configured")
+            ]
+        );
+    }
 
     // LEASE-01: a job holds the hub link for as long as it runs on a project with a hub resource, and a running job's
     // lease heartbeat reads the hub's status through the heartbeat fields on the v1 path. The read answers with what it
