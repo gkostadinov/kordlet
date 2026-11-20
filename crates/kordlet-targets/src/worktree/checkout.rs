@@ -974,6 +974,13 @@ impl Workspace {
                         e.stage = Some(job.stage.clone());
                         e.created_at = Some(now_s());
                         e.finished_at = None;
+                        // At an earlier attempt's path (`LeadSession`) the folder no longer names the branch: it is
+                        // recorded. Elsewhere the entry stays v1's.
+                        if path.file_name() == Some(std::ffi::OsStr::new(&attempt)) {
+                            e.extra.remove("branch");
+                        } else {
+                            e.extra.insert("branch".into(), branch.clone().into());
+                        }
                     })
                     .map_err(|e| checkout_failed(&e.to_string()))?;
                 self.git
@@ -1318,12 +1325,37 @@ mod tests {
             branches.text().contains("codex/swarm-worker-1-j1-attempt-1"),
             "the earlier attempt's branch stays"
         );
-        std::fs::write(lead.join("unsaved.txt"), "mine\n").unwrap();
         drop(resumed);
         rig.ws.finish("j3", now);
-        // Holding uncommitted work: never reclaimed.
+        // The next cycle reclaims the same path again: the reused worktree is on the branch its entry records, not
+        // the one its folder name gives.
+        let mut cycle2 = repair.clone();
+        cycle2.id = "j4".into();
+        let again = rig
+            .ws
+            .prepare_reusing(&cycle2, &project(&rig), &rig.art, Some(&lead))
+            .unwrap();
+        assert_eq!(again.path(), lead, "reclaimed in the second cycle too");
+        assert_eq!(again.branch(), Some("codex/swarm-worker-1-j4-attempt-1"));
+        let text = lead.to_string_lossy().into_owned();
+        let entries = rig.ws.registry().load(super::super::registry::JOB_WORKTREES);
+        assert_eq!(
+            entries[&text].extra.get("branch"),
+            Some(&serde_json::json!("codex/swarm-worker-1-j4-attempt-1"))
+        );
+        let own = entries.keys().find(|k| k.ends_with("j2-attempt-1")).unwrap();
+        assert!(
+            !entries[own].extra.contains_key("branch"),
+            "an attempt at its own path records no branch, as v1"
+        );
+        std::fs::write(lead.join("unsaved.txt"), "mine\n").unwrap();
+        drop(again);
+        rig.ws.finish("j4", now);
+        // On its own recorded branch, only the uncommitted work refuses it: never reclaimed.
+        let branch = "codex/swarm-worker-1-j4-attempt-1";
+        assert!(rig.ws.holds_work(&lead, Some(branch)).unwrap());
         let mut dirty = repair.clone();
-        dirty.id = "j4".into();
+        dirty.id = "j5".into();
         let kept = rig
             .ws
             .prepare_reusing(&dirty, &project(&rig), &rig.art, Some(&lead))
@@ -1333,7 +1365,7 @@ mod tests {
         drop(kept);
         // Another run's path, or one outside the worktrees, is never even looked at.
         let mut other = repair.clone();
-        other.id = "j5".into();
+        other.id = "j6".into();
         other.run_id = "run-2".into();
         other.workspace.bundles.clear();
         let elsewhere = rig
@@ -1342,6 +1374,19 @@ mod tests {
             .unwrap();
         assert_ne!(elsewhere.path(), lead);
         assert!(lead.join("unsaved.txt").is_file());
+        drop(elsewhere);
+        // Clean again, the retention pass removes the reused worktree when it is due and never keeps it as foreign.
+        std::fs::remove_file(lead.join("unsaved.txt")).unwrap();
+        assert!(!rig.ws.holds_work(&lead, Some(branch)).unwrap());
+        let due = GcPolicy {
+            job_retention_s: 0.0,
+            owner_retention_s: 0.0,
+            pressure: false,
+            min_free_bytes: 0,
+        };
+        let report = rig.ws.gc(&due, now);
+        assert!(!report.retained.contains(&lead), "{report:?}");
+        assert!(report.removed.contains(&lead), "{report:?}");
     }
 
     #[test]

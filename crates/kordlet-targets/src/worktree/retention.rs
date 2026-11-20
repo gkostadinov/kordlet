@@ -154,11 +154,7 @@ impl Workspace {
         if entry.finished_at.is_none() || entry.retained == Some(true) || is_link(path) || !marker_is_file {
             return false;
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let expected = format!("codex/swarm-{}-{name}", self.cfg.worker_id);
+        let expected = self.attempt_branch(path, &entry);
         if !matches!(self.holds_work(path, Some(&expected)), Ok(false)) {
             return false;
         }
@@ -175,6 +171,19 @@ impl Workspace {
         drop(guard);
         WorktreeLock::remove(path);
         true
+    }
+
+    /// The branch a job worktree's attempt runs on: the one its registry entry records (a worktree built at an earlier
+    /// attempt's path), else the one its folder name gives, as v1 names it.
+    fn attempt_branch(&self, path: &Path, entry: &Entry) -> String {
+        let recorded = entry.extra.get("branch").and_then(serde_json::Value::as_str);
+        recorded.map(str::to_string).unwrap_or_else(|| {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            format!("codex/swarm-{}-{name}", self.cfg.worker_id)
+        })
     }
 
     /// Whether the checkout at `path` holds work that must not be removed: uncommitted changes (installed
@@ -244,11 +253,7 @@ impl Workspace {
             if !retention_due(&entry, retention, now_s, created) {
                 continue;
             }
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let expected = format!("codex/swarm-{}-{name}", self.cfg.worker_id);
+            let expected = self.attempt_branch(&path, &entry);
             match self.holds_work(&path, Some(&expected)) {
                 Ok(true) => {
                     let _ = self.registry.record(JOB_WORKTREES, &path, |e| e.retained = Some(true));

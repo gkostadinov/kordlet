@@ -3,7 +3,7 @@ package = "LEAD-SESSION-01"
 
 [added]
 kordlet-types = 1
-kordlet-domain = 7
+kordlet-domain = 8
 kordlet-compat-v1 = 1
 kordlet-targets = 1
 kordlet-worker = 4

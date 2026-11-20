@@ -59,6 +59,10 @@ pub struct SessionTurned {
     /// earlier payload reads back and re-serialises unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<Box<ResumePoint>>,
+    /// The step's attempt the turn ran: a task repaired in place by recovery keeps its step id, and each of its
+    /// attempts is a turn. Left out of a payload that has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<i64>,
 }
 
 /// The session ended; `reason` is short (`card_done`, `not_resumable`, `owner`).
@@ -149,6 +153,7 @@ mod tests {
                 step_id: Some("s2".into()),
                 resume_ref: Some("slot:sess-1".into()),
                 resume: None,
+                attempt: None,
             }),
             SessionEvent::Turned(SessionTurned {
                 session_id: "sess-1".into(),
@@ -162,6 +167,7 @@ mod tests {
                     machine: "host-a".into(),
                     cwd: "/work/acme/run-1/job-1-attempt-1".into(),
                 })),
+                attempt: Some(2),
             }),
             SessionEvent::Ended(SessionEnded {
                 session_id: "sess-1".into(),
@@ -184,6 +190,7 @@ mod tests {
             step_id: None,
             resume_ref: None,
             resume: None,
+            attempt: None,
         });
         assert_eq!(
             turned.payload(),

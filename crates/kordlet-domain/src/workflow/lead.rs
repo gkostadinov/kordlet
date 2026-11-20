@@ -13,8 +13,8 @@
 //!   turn ([`claim_turn`], [`LEAD_SESSION_KEY`]): the resume point for that worker only, the handoff brief for a
 //!   session started fresh, and the merged findings of both gates.
 
-use kordlet_types::TsUs;
 use kordlet_types::events::session::ResumePoint;
+use kordlet_types::{Flags, TsUs};
 use serde_json::{Map, Value, json};
 
 use crate::command::session;
@@ -22,6 +22,8 @@ use crate::config::Config;
 use crate::entities::run::Run;
 use crate::entities::step::Step;
 use crate::entities::worker::Worker;
+use crate::sched::eligible::eligible_among;
+use crate::sched::quota::{Admission, Ledger};
 use crate::view::View;
 
 /// Where the plan runs.
@@ -295,10 +297,20 @@ fn lead_point(view: &dyn View, step: &Step) -> Option<ResumePoint> {
 }
 
 /// `LeadSession`: the workers that may take `step` now, of the eligible `found`. A lead turn goes to the worker its
-/// lead session lives on when that worker is eligible. When it is not (busy, say), the turn waits for it while the
-/// worker is online, has not failed the step before, offers the CLI and the project, the step is not pinned to another
-/// worker, and the step has waited less than [`LEAD_AFFINITY_S`]; otherwise every eligible worker may take it. Any other step's candidates are unchanged.
-pub fn place(view: &dyn View, config: &Config, step: &Step, found: Vec<Worker>, now: TsUs) -> Vec<Worker> {
+/// lead session lives on when that worker is eligible. When it is not, the turn waits for it only when capacity alone
+/// keeps it out: v1's eligibility of the step on that worker with no job counted (online, enrolled for the project and
+/// the CLI, not pinned elsewhere, every gate; `controller.py:574`'s capacity-free check), the step not failed there
+/// before, and its quota ledger admitting it. It waits less than [`LEAD_AFFINITY_S`] since the step became
+/// claimable; otherwise, or when anything but capacity refuses the lead's worker, every eligible worker may take it.
+/// Any other step's candidates are unchanged.
+pub fn place(
+    view: &dyn View,
+    config: &Config,
+    flags: &Flags,
+    step: &Step,
+    found: Vec<Worker>,
+    now: TsUs,
+) -> Vec<Worker> {
     let Some(point) = lead_point(view, step) else {
         return found;
     };
@@ -306,23 +318,17 @@ pub fn place(view: &dyn View, config: &Config, step: &Step, found: Vec<Worker>, 
         return vec![lead.clone()];
     }
     let job = step.to_v1();
-    let online = view
-        .worker_seen(&point.worker_id)
-        .is_some_and(|seen| (now.0 - seen.0) as f64 / 1e6 <= config.fresh_seconds as f64);
-    let could = view.worker(&point.worker_id).is_some_and(|w| {
-        let doc = w.to_v1();
-        contains(&doc["harnesses"], &point.harness) && contains(&doc["projects"], text(&job, "project"))
-    }) && !contains(&job["failed_workers"], &point.worker_id);
-    // A step pinned to another worker (a recovery target, a requirement) never goes to the lead's.
-    let pinned_elsewhere = [&job["recovery_target"]["worker_id"], &job["requirements"]["worker_id"]]
-        .iter()
-        .any(|w| w.as_str().is_some_and(|w| !w.is_empty() && w != point.worker_id));
-    let could = could && !pinned_elsewhere;
     let waited = now.0 as f64 / 1e6 - claimable_since(&job);
-    if online && could && waited < LEAD_AFFINITY_S {
-        return Vec::new();
+    if waited >= LEAD_AFFINITY_S || contains(&job["failed_workers"], &point.worker_id) {
+        return found;
     }
-    found
+    let (Some(lead), Some(run)) = (view.worker(&point.worker_id), view.run(step.run_id())) else {
+        return found;
+    };
+    let busy_only = eligible_among(view, config, now, step, &run, std::slice::from_ref(&lead), &[])
+        .is_ok_and(|w| w.iter().any(|w| w.id() == lead.id()))
+        && Ledger::new(view, config, flags).admit(step, &lead, now) == Admission::Admit;
+    if busy_only { Vec::new() } else { found }
 }
 
 /// The findings of both gates of the cycle a lead turn repairs, merged into one turn ([`merged_repair`]), when both
@@ -442,10 +448,33 @@ mod tests {
             world.view.seen.insert(id.to_string(), world.now);
         }
 
-        /// The worker is busy: it takes no more work (capacity 0) but stays online.
+        /// The worker is busy: its one slot runs a step of another run (leased for hours), and it stays online.
         fn busy(world: &mut World, id: &str) {
+            let created = "2027-01-15T08:00:00+00:00";
+            let run = json!({"id": "run-busy", "project": "demo", "status": "implementing", "idea": "other",
+                "created_at": created});
+            world.view.put(&crate::entities::run::Run::from_v1(&run).unwrap());
+            let step_id = format!("job-busy-{id}");
+            let step = json!({"id": step_id, "run_id": "run-busy", "project": "demo", "stage": "implement",
+                "status": "running", "worker_id": id, "attempt": 1, "created_at": created});
+            world.view.put(&crate::entities::step::Step::from_v1(&step).unwrap());
+            let now = u64::try_from(world.now.0).unwrap();
+            world.view.leases.insert(
+                step_id.clone(),
+                kordlet_types::LeaseState {
+                    step: step_id,
+                    attempt: 1,
+                    token_hash: vec![0; 32],
+                    lease_until_us: now + 36_000_000_000,
+                    last_beat_us: now,
+                },
+            );
+        }
+
+        /// The worker no longer offers this project: refused for a reason other than capacity.
+        fn unenrolled(world: &mut World, id: &str) {
             let mut doc = world.view.worker(id).unwrap().to_v1();
-            doc["capacity"] = json!(0);
+            doc["projects"] = json!([]);
             world.view.put(&Worker::from_v1(&doc).unwrap());
         }
 
@@ -675,7 +704,41 @@ mod tests {
         }
 
         #[test]
-        fn an_offline_lead_an_unsaved_session_or_a_pinned_step_never_holds_the_repair() {
+        fn a_task_repaired_in_place_is_a_turn_per_attempt_and_moves_the_resume_point() {
+            let (mut world, run_id, job) = at_repair(Flags::from_iter([Flag::LeadSession]), true);
+            let id = job["id"].as_str().unwrap().to_string();
+            let run = world.run(&run_id);
+            let again = |world: &mut World, step: &crate::entities::step::Step| {
+                let mut out = Vec::new();
+                sessions::record_turn(&mut world.ctx(), &run, step, &mut out);
+                world.apply(&out);
+                session_events(&out)
+            };
+            let first = world.view.step(&id).unwrap();
+            assert_eq!(again(&mut world, &first), 0, "the same attempt is recorded once");
+            // Recovery repaired the task in place: the same step, its next attempt, a fresh session of its own.
+            let fresh = ["0a1b2c3d", "0000", "4000", "8000", "0000000000ff"].join("-");
+            let mut result = first.to_v1()["result"].clone();
+            result["data"]["session"]["session_id"] = json!(fresh);
+            let mut row = crate::pipeline::Row::of_step(&first);
+            row.set("attempt", json!(first.attempt() + 1));
+            row.set("recovery_action", json!("repair"));
+            row.set("result", result);
+            let mut out = Vec::new();
+            row.put(&mut out);
+            world.apply(&out);
+            let repaired = world.view.step(&id).unwrap();
+            assert_eq!(again(&mut world, &repaired), 1, "its own turn");
+            assert_eq!(again(&mut world, &repaired), 0, "and only once");
+            let lead = lead_of_run(&world.view, &world.run(&run_id).to_v1()).unwrap();
+            assert_eq!(sessions::resume_of(&lead).unwrap().session_id, fresh);
+            let turns = lead.doc["turns"].as_array().unwrap();
+            assert_eq!(turns.last().unwrap()["turn"], "repair");
+            assert_eq!(turns.last().unwrap()["attempt"], json!(first.attempt() + 1));
+        }
+
+        #[test]
+        fn only_a_lead_kept_out_by_capacity_holds_the_repair() {
             let (mut world, _, _) = at_repair(Flags::from_iter([Flag::LeadSession]), true);
             world.view.seen.remove("alpha");
             let granted = claim(&mut world, "beta").expect("the lead's worker is offline");
@@ -698,6 +761,10 @@ mod tests {
                 claim(&mut world, "beta").is_some(),
                 "pinned to beta: no wait for the lead"
             );
+            // The lead's worker refused for anything but capacity (here: no longer enrolled) is never waited for.
+            let (mut world, _, _) = at_repair(Flags::from_iter([Flag::LeadSession]), true);
+            unenrolled(&mut world, "alpha");
+            assert!(claim(&mut world, "beta").is_some(), "never eligible: no wait");
         }
 
         #[test]

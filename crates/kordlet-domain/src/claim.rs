@@ -199,7 +199,7 @@ fn candidates(work: &mut Work<'_, '_>, step: &Step, seams: &dyn Seams) -> Vec<Wo
         let found = if preferred.is_empty() { all } else { preferred };
         // `LeadSession`: a repair or integration waits a bounded time for the worker its lead session lives on.
         if c.flags.on(kordlet_types::Flag::LeadSession) {
-            crate::workflow::lead::place(c.view, c.config, step, found, c.now)
+            crate::workflow::lead::place(c.view, c.config, c.flags, step, found, c.now)
         } else {
             found
         }
