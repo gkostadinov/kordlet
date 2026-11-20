@@ -1369,6 +1369,8 @@ fn retry_advice_of(
 pub fn advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
     let mut events = try_advance(ctx, run, step).unwrap_or_default();
     crate::routing_policy::append_outcome(ctx, step, &mut events);
+    // `LeadSession`: a succeeded implementation is a turn of its run's lead session (`command::session`).
+    crate::command::session::record_turn(ctx, run, step, &mut events);
     events
 }
 
@@ -2038,6 +2040,16 @@ pub fn finish(
     );
     if let (true, Some(cause)) = (parked, cause) {
         out.push(crate::wait::open(ctx, &run_id, cause, summary, &before));
+    }
+    // `LeadSession`: a completed or cancelled run's lead session ends; a failed or blocked one stays for the repair
+    // the owner may start.
+    let ended = match status {
+        RunStatus::Completed => Some(crate::command::session::CARD_DONE),
+        RunStatus::Cancelled => Some(crate::command::session::CANCELLED),
+        _ => None,
+    };
+    if let Some(reason) = ended {
+        crate::command::session::end_with_run(ctx, &run.cur, reason, out);
     }
 }
 

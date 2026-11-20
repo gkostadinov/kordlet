@@ -40,18 +40,27 @@ fn code_like(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':'))
 }
 
-/// The brief of `card_id` from the view.
+/// The brief of `card_id` from the view: the steps of the card's run.
 pub fn brief(view: &dyn View, card_id: &str) -> HandoffBrief {
+    let Some(card) = view.card(card_id).map(|c| c.to_v1()) else {
+        return HandoffBrief {
+            card_id: card_id.to_string(),
+            ..HandoffBrief::default()
+        };
+    };
+    brief_of_run(view, s(&card, "run_id"), card_id)
+}
+
+/// The brief of one run of a card (`card_id` is the run's own id for a run without a card): the run's steps, and the
+/// card's decisions when there is a card.
+pub fn brief_of_run(view: &dyn View, run_id: &str, card_id: &str) -> HandoffBrief {
     let mut out = HandoffBrief {
         card_id: card_id.to_string(),
         ..HandoffBrief::default()
     };
-    let Some(card) = view.card(card_id).map(|c| c.to_v1()) else {
-        return out;
-    };
-    let run_id = s(&card, "run_id").to_string();
+    let card = view.card(card_id).map(|c| c.to_v1()).unwrap_or(Value::Null);
     let mut files = BTreeSet::new();
-    for step in view.steps_of_run(&run_id) {
+    for step in view.steps_of_run(run_id) {
         let step = step.to_v1();
         out.steps.push((
             s(&step, "stage").to_string(),
