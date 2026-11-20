@@ -709,3 +709,25 @@ async fn a_skipped_oversized_line_is_counted_and_the_session_goes_on() {
     exec.close(Close::Graceful).await;
     assert_eq!(exec.skipped_lines(), 1);
 }
+
+/// The thread `thread.started` names is the session's from then on ([`Executor::session_id`]): none before the
+/// session starts, the result's own once the stream has named it.
+#[tokio::test]
+async fn the_session_is_the_thread_the_stream_names() {
+    let bin = bin_dir();
+    let runner = Arc::new(ScriptedRunner::new([scripted(&recorded("exec-resumed-turn.jsonl"), 0)]));
+    let mut exec = CodexExec::new(options(bin.path(), runner, "exec"));
+    assert_eq!(exec.session_id(), None);
+    let mut stream = exec.events();
+    let handle = exec
+        .start(&test_grant(), SessionSpec::new("implement", std::env::temp_dir(), "go"))
+        .await
+        .unwrap();
+    assert_eq!(handle.session_id, None, "exec learns its thread from the stream");
+    let events = drain(&mut exec, &mut stream).await;
+    let Some(ExecEvent::Result(result)) = events.last() else {
+        panic!("no result: {events:?}");
+    };
+    assert!(result.session_id.is_some(), "{result:?}");
+    assert_eq!(exec.session_id(), result.session_id);
+}

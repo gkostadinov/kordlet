@@ -3051,6 +3051,11 @@ pub(crate) fn drive(
                 }
                 _ => {}
             }
+            // A driver that learns the session from its stream (Codex's `thread.started`) names it here, so the
+            // session is announced while the turn runs, as v1 announces it when the stream first names it.
+            if run.session_id.is_none() {
+                run.session_id = exec.session_id();
+            }
             if !private && !announced && announce(ctx, harness, run.session_id.as_deref(), pending.as_ref()) {
                 announced = true;
             }
@@ -3557,6 +3562,9 @@ pub(crate) mod tests {
         pub persistent: bool,
         /// A resumed session fails before its turn runs, as a CLI whose saved session is gone does.
         pub fail_resume: bool,
+        /// The session the stream names once it runs ([`Executor::session_id`]), as Codex names its thread in
+        /// `thread.started`, while the start handle and the result name none.
+        pub stream_session: Option<String>,
     }
 
     /// A provider stand-in: no process, no binary, nothing outside the session's directory.
@@ -3568,6 +3576,8 @@ pub(crate) mod tests {
         pub seen: Arc<Mutex<Vec<SessionSpec>>>,
         /// What was asked of the session after it started: `interrupt`, `send:<text>`, `close:<how>`.
         pub calls: Arc<Mutex<Vec<String>>>,
+        /// The session its stream has named ([`Script::stream_session`]).
+        named: Option<String>,
     }
 
     pub struct FakeDrivers {
@@ -3633,6 +3643,7 @@ pub(crate) mod tests {
                 rx: Some(rx),
                 seen: self.seen.clone(),
                 calls: self.calls.clone(),
+                named: None,
             }))
         }
     }
@@ -3678,6 +3689,7 @@ pub(crate) mod tests {
                 }
                 self.seen.lock().unwrap().push(spec.clone());
                 let s = self.script.clone();
+                self.named = s.stream_session.clone();
                 if let Some(slot) = &s.sender {
                     *slot.lock().unwrap() = Some(self.tx.clone());
                 }
@@ -3760,6 +3772,9 @@ pub(crate) mod tests {
         fn close<'a>(&'a mut self, how: Close) -> BoxFut<'a, SessionRecord> {
             self.calls.lock().unwrap().push(format!("close:{how:?}"));
             Box::pin(async { closed() })
+        }
+        fn session_id(&self) -> Option<String> {
+            self.named.clone()
         }
     }
 
@@ -3924,6 +3939,44 @@ pub(crate) mod tests {
             let all = serde_json::to_string(&log.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>()).unwrap();
             assert!(!all.contains(needle), "{needle} reached the controller: {all}");
         }
+    }
+
+    // 2026-11-20, full-stack gate: a Codex session names its thread only in its stream (`thread.started`), so the
+    // worker announced it only after the turn, and a running step had no session while it ran. The session is now
+    // announced as soon as the stream names it, before the turn ends, as v1 announces it.
+    #[test]
+    fn a_session_the_stream_names_is_announced_while_the_turn_runs() {
+        let rig = rig(
+            Script {
+                stream_session: Some(session_id()),
+                entry: Some("Writing the alpha file.".into()),
+                text: "Done".into(),
+                ..Script::default()
+            },
+            |_| {},
+        );
+        let result = rig.run(rig.job("implement", json!({"harness": "codex"})));
+        assert_eq!(result["session_id"], session_id(), "{result}");
+        let kinds: Vec<(String, Value)> = rig
+            .fake
+            .bodies("/events")
+            .into_iter()
+            .map(|b| (b["kind"].as_str().unwrap_or_default().to_string(), b["data"].clone()))
+            .collect();
+        let started = kinds.iter().position(|(k, _)| k == "session.started");
+        let started = started.unwrap_or_else(|| panic!("no session.started: {kinds:?}"));
+        assert_eq!(kinds[started].1["session_id"], session_id());
+        let progress = |kind: &str| {
+            kinds
+                .iter()
+                .position(|(k, d)| k == "progress" && d["event_type"] == kind)
+                .unwrap_or_else(|| panic!("no {kind}: {kinds:?}"))
+        };
+        assert!(
+            progress("thread.started") < started && started < progress("turn.completed"),
+            "announced while the turn ran, not after it: {kinds:?}"
+        );
+        assert_eq!(rig.events("session.started").len(), 1);
     }
 
     // P6-02 `MemoryBriefs`: the controller's memory block reaches the prompt as labelled data before the task, and its

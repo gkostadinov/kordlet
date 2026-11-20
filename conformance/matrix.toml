@@ -314,3 +314,18 @@ reason = "the run is parked with an open wait instead of blocked; v1 sees it blo
 scenario = "an-answer-retry-after-a-lost-lease-keeps-its-evidence-scope"
 flag = "partition_grace"
 reason = "the lease is fenced after the partition grace, not at the deadline, so the retry attempt comes later"
+
+[[flag-difference]]
+scenario = "a-manual-card-moves-only-when-the-owner-moves-it"
+flag = "role_routing"
+reason = "the implementation is the card's lead: it takes the route table's harness (Claude Code first, the other allowed harness explored on 2.5% of cards by the card's draw) over the planner's pick, so the claimed harness is the plan's only when the draw keeps it"
+
+[[flag-difference]]
+scenario = "a-usage-limit-names-the-agent-and-the-reset-time"
+flag = "role_routing"
+reason = "the lead takes Claude Code over the planner's Codex on most cards, so the usage limit names the agent that ran: Claude, unless the card's draw explored Codex"
+
+[[flag-difference]]
+scenario = "a-blocked-merge-failure-reaches-the-question-bounded-and-without-private-fields"
+flag = "waits_stops"
+reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror, and the question still gets the bounded facts"

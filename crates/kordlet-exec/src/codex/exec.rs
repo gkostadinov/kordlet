@@ -1161,4 +1161,8 @@ impl<K: Kind> Executor for CodexDriver<K> {
     fn skipped_lines(&self) -> u64 {
         self.core.as_ref().map_or(0, |core| lock(core).skipped_lines)
     }
+
+    fn session_id(&self) -> Option<String> {
+        self.core.as_ref().and_then(|core| lock(core).session_id.clone())
+    }
 }

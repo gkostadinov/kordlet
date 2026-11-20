@@ -247,6 +247,13 @@ pub trait Executor: Send {
     fn skipped_lines(&self) -> u64 {
         0
     }
+    /// The provider session the stream has named so far, for a driver that learns it from the stream (Codex names
+    /// its thread in `thread.started`) instead of choosing it before the session starts
+    /// ([`SessionHandle::session_id`]); `None` before the stream names it and for a driver that
+    /// learns it no other way (this default).
+    fn session_id(&self) -> Option<String> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
