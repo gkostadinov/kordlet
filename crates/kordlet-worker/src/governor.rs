@@ -131,7 +131,9 @@ pub struct Machine {
     on: std::sync::atomic::AtomicBool,
     gauges: Box<dyn Fn() -> Gauges + Send + Sync>,
     hold_awake: Box<dyn Fn() -> Option<Box<dyn Send>> + Send + Sync>,
-    awake: Mutex<Option<Box<dyn Send>>>,
+    /// The assertion held, and whether it was asked for since the worker last held no job: a host that refuses it
+    /// is asked again only when the next job is held, not on every pass.
+    awake: Mutex<(Option<Box<dyn Send>>, bool)>,
 }
 
 impl std::fmt::Debug for Machine {
@@ -166,7 +168,7 @@ impl Machine {
             on: std::sync::atomic::AtomicBool::new(false),
             gauges,
             hold_awake,
-            awake: Mutex::new(None),
+            awake: Mutex::new((None, false)),
         }
     }
 
@@ -241,16 +243,17 @@ impl Machine {
     pub fn keep_awake(&self, busy: bool) {
         let want = busy && self.on();
         let mut awake = self.awake.lock().unwrap_or_else(|p| p.into_inner());
-        if want && awake.is_none() {
-            *awake = (self.hold_awake)();
+        if want && !awake.1 {
+            awake.0 = (self.hold_awake)();
+            awake.1 = true;
         } else if !want {
-            *awake = None;
+            *awake = (None, false);
         }
     }
 
     /// Whether the machine is held awake now.
     pub fn held_awake(&self) -> bool {
-        self.awake.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+        self.awake.lock().unwrap_or_else(|p| p.into_inner()).0.is_some()
     }
 }
 
@@ -310,6 +313,31 @@ mod tests {
         *gauges.lock().unwrap() = Gauges::calm();
         m.sample();
         assert_eq!(m.closed(), None);
+    }
+
+    // A host that refuses the assertion is asked once while jobs are held, and again only when the next job is held.
+    #[test]
+    fn a_refused_assertion_is_asked_again_only_for_the_next_job() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let m = {
+            let asked = asked.clone();
+            Machine::new(
+                Box::new(Gauges::calm),
+                Box::new(move || {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    None
+                }),
+            )
+        };
+        m.set_on(true);
+        for _ in 0..5 {
+            m.keep_awake(true);
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "not on every pass");
+        assert!(!m.held_awake());
+        m.keep_awake(false);
+        m.keep_awake(true);
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "again for the next job");
     }
 
     #[test]

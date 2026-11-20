@@ -2,4 +2,4 @@
 package = "SLOTS-GOVERNOR-01"
 
 [added]
-kordlet-worker = 3
+kordlet-worker = 4
