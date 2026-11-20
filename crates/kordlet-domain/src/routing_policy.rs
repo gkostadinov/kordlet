@@ -387,14 +387,29 @@ pub struct Routed {
     pub card_event: Option<kordlet_types::NewEvent>,
 }
 
+/// Whether the card's external plan (written by the owner or a brain, not by Kordlet's planner) names `harness` for one
+/// of its tasks: that task's agent is then the plan author's choice, as `assignment_explicit` is the owner's.
+fn external_plan_names(card: &Value, harness: Option<&str>) -> bool {
+    let Some(harness) = harness.filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    card.pointer("/external_plan/tasks")
+        .and_then(Value::as_array)
+        .is_some_and(|tasks| {
+            tasks
+                .iter()
+                .any(|t| t.get("harness").and_then(Value::as_str) == Some(harness))
+        })
+}
+
 /// `RoleRouting`: the harness a new role step of `run` takes, or `None` to leave the step exactly as v1 queues it (the
 /// flag off, a stage that is not a role, a run that is not a lane run of a card, no live eligible worker offering an
 /// allowed harness). With the flag off nothing is read and nothing is drawn.
 ///
 /// An Auto card's step takes the route [`route`] decides among the eligible harnesses, by the card's kit table
 /// ([`for_run`]). A pin keeps `v1_harness` as the decision's one candidate, never explored: the owner chose the card's
-/// agent (`assignment_explicit`), pinned it to a machine, or configured the stage's harness on the project
-/// ([`project_pins`]). The draw comes from the domain's entropy, once per card ([`CARD_DRAW_KEY`]).
+/// agent (`assignment_explicit`), pinned it to a machine, wrote a plan that names the task's agent
+/// ([`external_plan_names`]), or configured the stage's harness on the project ([`project_pins`]). The draw comes from the domain's entropy, once per card ([`CARD_DRAW_KEY`]).
 pub fn route_step(
     ctx: &mut crate::engine::Ctx<'_>,
     run: &serde_json::Map<String, Value>,
@@ -420,6 +435,8 @@ pub fn route_step(
         Some("card".to_string())
     } else if card.get("assignee").is_some_and(|a| truthy_at(a, "worker_id")) {
         Some("card_worker".to_string())
+    } else if stage == "implement" && external_plan_names(&card, v1_harness) {
+        Some("card_plan".to_string())
     } else {
         project_pins(stage)
             .iter()
@@ -1130,6 +1147,13 @@ mod tests {
                 "plan",
                 "codex",
                 "project:brain_harness",
+            ),
+            (
+                json!({"external_plan": {"tasks": [{"id": "feature", "harness": "codex"}]}}),
+                json!({}),
+                "implement",
+                "codex",
+                "card_plan",
             ),
         ];
         for (card, policy, stage, v1, pin) in cases {
