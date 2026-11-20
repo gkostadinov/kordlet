@@ -1,0 +1,6 @@
+# Rust tests added by work package EVIDENCE-PARITY-01 (a worker offers context-only answers only through a CLI whose help lists every isolation flag, and an isolation breach is published with v1's diagnostic), per crate. See docs/v2/README.md.
+package = "EVIDENCE-PARITY-01"
+
+[added]
+kordlet-exec = 1
+kordlet-worker = 1

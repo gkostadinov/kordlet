@@ -1185,7 +1185,15 @@ pub(crate) fn failure_for(
         return kordlet_types::failure::from_v1_reason("cancelled");
     }
     if facts.evidence_violation {
-        return code(FailureClass::Env, "runtime_error");
+        // v1 publishes the breach as `{category: runtime, message, source: isolation}`; the fixed text rides along.
+        let base = code(FailureClass::Env, "runtime_error");
+        return match facts.diagnostic {
+            Some((text, source)) => base
+                .with_param("diagnostic_category", "runtime")
+                .with_param("diagnostic_message", text.as_str())
+                .with_param("diagnostic_source", source.as_str()),
+            None => base,
+        };
     }
     match run {
         Ok(r) if r.timed_out => return map.map(&DriverSignal::Timeout, secrets),

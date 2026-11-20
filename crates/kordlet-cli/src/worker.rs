@@ -1396,14 +1396,25 @@ mod live {
                 .filter(|(h, s)| resolvable(h, s))
                 .map(|(h, _)| h.clone())
                 .collect();
-            let evidence = available
-                .iter()
-                .filter(|h| {
-                    let s = &cfg.harnesses[*h];
-                    s.get("context_only_enabled").is_none_or(|v| v == &Value::Bool(true)) && !truthy(s.get("args"))
-                })
-                .cloned()
-                .collect();
+            // Probed only for a worker the owner opted in: a CLI whose help lacks an isolation flag is never offered.
+            let probes = kordlet_exec::probe::ProcRunner::default();
+            let env = kordlet_exec::probe::Env::current();
+            let evidence = if cfg.evidence_answers() {
+                available
+                    .iter()
+                    .filter(|h| {
+                        kordlet_worker::execute::evidence_answer::offers_context_only(
+                            h,
+                            &cfg.harnesses[*h],
+                            &probes,
+                            &env,
+                        )
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let profiles = kordlet_worker::execute::modes::local_profiles(&cfg.harnesses).unwrap_or_else(|_| json!({}));
             Arc::new(Live {
                 cfg: cfg.clone(),

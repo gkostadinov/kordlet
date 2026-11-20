@@ -97,6 +97,32 @@ pub fn execute(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> JobResult {
     }
 }
 
+/// Whether this worker offers context-only answers through `harness` (v1 `_evidence_harnesses`): the enrollment
+/// allows them, and the CLI's help lists every isolation flag and feature its provider needs. The probe runs only
+/// model-free `--help` and listing commands; a provider that names no isolation flags is taken on the enrollment
+/// alone, as before.
+pub fn offers_context_only(
+    harness: &str,
+    settings: &Value,
+    runner: &dyn kordlet_exec::probe::ProbeRunner,
+    env: &kordlet_exec::probe::Env,
+) -> bool {
+    if !evidence_supported(settings) {
+        return false;
+    }
+    let registry = kordlet_exec::registry::Registry::builtin();
+    let Some(cli) = registry.by_harness(harness).and_then(|spec| spec.cli.as_ref()) else {
+        return true;
+    };
+    if cli.evidence_flags.is_empty() && cli.evidence_features.is_empty() {
+        return true;
+    }
+    match super::agent::executor_config(harness, settings) {
+        Ok(cfg) => kordlet_exec::probe::evidence_supported(cli, &cfg, env, runner),
+        Err(_) => false,
+    }
+}
+
 fn evidence_supported(settings: &Value) -> bool {
     settings
         .get("context_only_enabled")
@@ -371,6 +397,46 @@ mod tests {
     use super::super::agent::tests::{CANARY, Script, rig, session_id};
     use super::super::agent::{PrivateContext, PrivateHistory};
     use super::*;
+
+    /// Answers `--help` with a fixed text, as the CLI's help would.
+    struct Help(String);
+
+    impl kordlet_exec::probe::ProbeRunner for Help {
+        fn output(&self, _binary: &std::path::Path, _args: &[&str]) -> Option<String> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn only_a_cli_whose_help_lists_every_isolation_flag_is_offered_context_only_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        std::fs::write(&binary, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = kordlet_exec::probe::Env {
+            path: dir.path().as_os_str().to_owned(),
+            home: None,
+            os: std::env::consts::OS,
+        };
+        let settings = json!({"binary": binary});
+        let flags = kordlet_exec::registry::claude_code()
+            .cli
+            .unwrap()
+            .evidence_flags
+            .join("\n");
+        assert!(offers_context_only("claude", &settings, &Help(flags.clone()), &env));
+        let short = Help(flags.replace("--no-session-persistence", ""));
+        assert!(!offers_context_only("claude", &settings, &short, &env));
+        // Extra arguments or the owner's opt-out end it before any probe.
+        let args = json!({"binary": binary, "args": ["--x"]});
+        assert!(!offers_context_only("claude", &args, &Help(flags.clone()), &env));
+        let off = json!({"binary": binary, "context_only_enabled": false});
+        assert!(!offers_context_only("claude", &off, &Help(flags), &env));
+    }
 
     fn lease(prompt: &str, extra: Value) -> Value {
         let mut job = json!({

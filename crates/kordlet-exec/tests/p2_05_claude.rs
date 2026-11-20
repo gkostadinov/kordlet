@@ -1135,3 +1135,36 @@ async fn a_stream_json_session_that_dies_before_init_falls_back_to_the_per_turn_
     let record = exec.close(Close::Graceful).await;
     assert!(record.failure.is_none(), "{record:?}");
 }
+
+/// A context-only answer whose session starts with tools is an isolation breach, published with v1's diagnostic
+/// (`source: isolation`) so the answer is rejected as such.
+#[tokio::test]
+async fn a_context_only_session_that_exposes_tools_fails_as_an_isolation_breach() {
+    let bin = bin_dir();
+    let lines = vec![
+        r#"{"type":"system","subtype":"init","session_id":"s1","model":"fake","tools":["Bash"]}"#.to_string(),
+        r#"{"type":"result","subtype":"success","result":"LEAKED","session_id":"s1"}"#.to_string(),
+    ];
+    let runner = Arc::new(ScriptedRunner::new([scripted(&lines, 0)]));
+    let mut exec = ClaudeCli::new(options(bin.path(), runner, config()));
+    let mut stream = exec.events();
+    exec.start(
+        &test_grant(),
+        SessionSpec::new("evidence_answer", std::env::temp_dir(), "q"),
+    )
+    .await
+    .unwrap();
+    let mut failure = None;
+    while let Some(event) = stream.recv().await {
+        let terminal = event.is_terminal();
+        if let ExecEvent::Failure(code) = &event {
+            failure = Some(code.clone());
+        }
+        if terminal {
+            break;
+        }
+    }
+    let failure = failure.expect("the breach is a failure");
+    assert_eq!(failure.params.get("diagnostic_source"), Some(&Value::from("isolation")));
+    assert_eq!(failure.params.get("diagnostic_category"), Some(&Value::from("runtime")));
+}
