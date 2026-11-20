@@ -241,6 +241,12 @@ pub trait Executor: Send {
     fn events(&mut self) -> ExecEventStream;
     fn usage<'a>(&'a mut self) -> BoxFut<'a, UsageReport>;
     fn close<'a>(&'a mut self, how: Close) -> BoxFut<'a, SessionRecord>;
+    /// How many lines of the provider's output the session skipped because each was over the line cap (v1
+    /// `skipped_lines`, published as `skipped_stream_lines`). Read after [`Executor::close`]; 0 for a driver that
+    /// does not count them (this default).
+    fn skipped_lines(&self) -> u64 {
+        0
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------

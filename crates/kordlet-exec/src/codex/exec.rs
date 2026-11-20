@@ -22,7 +22,8 @@ use std::time::Duration;
 use kordlet_net::LiveGrant;
 use kordlet_proc::EnvSpec;
 use kordlet_proc::run::{
-    BoundedCommand, CancelToken, RunError, RunResult, Runner, StdinSpec, Stream, StreamCaps, SystemRunner, WindowMode,
+    BoundedCommand, CancelToken, OutputSink, RunError, RunResult, Runner, StdinSpec, Stream, StreamCaps, SystemRunner,
+    WindowMode,
 };
 use kordlet_proc::sandbox::profile::SandboxLayer;
 use kordlet_types::{BoxFut, Clock, Entropy, FailureClass, FailureCode, Known};
@@ -170,6 +171,8 @@ pub(crate) struct CodexCore {
     stderr_diagnostic: Option<(String, String)>,
     pub(crate) events_seen: u64,
     evidence_violation: bool,
+    /// Lines over the line cap the runner dropped, across every process of the session (v1 `skipped_lines`).
+    skipped_lines: u64,
 }
 
 impl CodexCore {
@@ -538,6 +541,28 @@ fn build_exec(ctx: &Ctx, resume: Option<&str>) -> Result<Vec<String>, FailureCod
     .map_err(|_| code(FailureClass::Env, "preflight_failed"))
 }
 
+/// A [`LineSink`] that also counts the lines the runner skipped as over the line cap into the core.
+struct CountingSink<'a, S: OutputSink> {
+    lines: S,
+    core: &'a Arc<Mutex<CodexCore>>,
+}
+
+impl<S: OutputSink> OutputSink for CountingSink<'_, S> {
+    fn stdout(&mut self, chunk: &[u8]) {
+        self.lines.stdout(chunk);
+    }
+    fn stderr(&mut self, chunk: &[u8]) {
+        self.lines.stderr(chunk);
+    }
+    fn skipped_line(&mut self, stream: Stream, bytes: u64) {
+        lock(self.core).skipped_lines += 1;
+        self.lines.skipped_line(stream, bytes);
+    }
+    fn spawned(&mut self, leader: kordlet_proc::tree::ProcIdentity) {
+        self.lines.spawned(leader);
+    }
+}
+
 /// Runs the turns of one session and returns how it ended; emits the one terminal event.
 fn supervise(core: &Arc<Mutex<CodexCore>>, ctx: &Ctx, emit: &Emitter, map: &dyn FailureMap) -> Finished {
     let mut transport = ctx.transport;
@@ -597,17 +622,20 @@ fn supervise(core: &Arc<Mutex<CodexCore>>, ctx: &Ctx, emit: &Emitter, map: &dyn 
             }
         };
         let (cmd, cancel, _profile) = built;
-        let mut sink = LineSink {
-            handler: |stream, line: &str| {
-                let mut c = lock(core);
-                match stream {
-                    Stream::Out => c.on_stdout(line),
-                    Stream::Err => c.on_stderr(line),
-                }
-                c.take_events()
+        let mut sink = CountingSink {
+            lines: LineSink {
+                handler: |stream, line: &str| {
+                    let mut c = lock(core);
+                    match stream {
+                        Stream::Out => c.on_stdout(line),
+                        Stream::Err => c.on_stderr(line),
+                    }
+                    c.take_events()
+                },
+                emit,
+                spawned: &ctx.on_spawn,
             },
-            emit,
-            spawned: &ctx.on_spawn,
+            core,
         };
         let run = ctx.runner.run(&cmd, &mut sink, &cancel);
         // Decide what follows, under the lock, so a steer arriving now is either taken or rejected.
@@ -965,6 +993,7 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 stderr_diagnostic: None,
                 events_seen: 0,
                 evidence_violation: false,
+                skipped_lines: 0,
             };
             let core = Arc::new(Mutex::new(core));
             let tx = self
@@ -1127,5 +1156,9 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 },
             }
         })
+    }
+
+    fn skipped_lines(&self) -> u64 {
+        self.core.as_ref().map_or(0, |core| lock(core).skipped_lines)
     }
 }

@@ -205,6 +205,8 @@ pub(crate) fn spawn_worker(
         .env("RUST_LOG", "warn")
         .env("GIT_CONFIG_GLOBAL", &git_config)
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        // The worker's own environment as the v1 SUT starts its worker: a scenario checks that a child keeps it.
+        .env("PYTHONUNBUFFERED", "1")
         // Hermetic: the worker never sees the developer's home, their CLI configuration or the PATH entries
         // where real claude and codex installs live, and only the configured fake binaries resolve.
         .env("HOME", &dir)

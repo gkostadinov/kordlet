@@ -625,3 +625,40 @@ async fn a_plan_above_24000_characters_arrives_whole_and_other_answers_keep_v1_s
         assert_eq!(result.text, expected, "{stage}");
     }
 }
+
+/// Skips one over-cap line per process, as the system runner does under `LongLines::Skip`, then replays the script.
+struct SkipsOneLine(ScriptedRunner);
+
+impl Runner for SkipsOneLine {
+    fn run(
+        &self,
+        cmd: &BoundedCommand,
+        sink: &mut dyn OutputSink,
+        cancel: &CancelToken,
+    ) -> Result<RunResult, RunError> {
+        sink.skipped_line(kordlet_proc::run::Stream::Out, 3 << 20);
+        self.0.run(cmd, sink, cancel)
+    }
+}
+
+/// A line the runner skipped as over the cap is counted, and the session goes on to its answer (v1 `skipped_lines`).
+#[tokio::test]
+async fn a_skipped_oversized_line_is_counted_and_the_session_goes_on() {
+    let bin = bin_dir();
+    let runner = Arc::new(SkipsOneLine(ScriptedRunner::new([scripted(
+        &recorded("exec-resumed-turn.jsonl"),
+        0,
+    )])));
+    let mut exec = CodexExec::new(options(bin.path(), runner, "exec"));
+    let mut stream = exec.events();
+    exec.start(&test_grant(), SessionSpec::new("implement", std::env::temp_dir(), "go"))
+        .await
+        .unwrap();
+    let events = drain(&mut exec, &mut stream).await;
+    assert!(
+        matches!(events.last(), Some(ExecEvent::Result(r)) if r.text == "README updated"),
+        "{events:?}"
+    );
+    exec.close(Close::Graceful).await;
+    assert_eq!(exec.skipped_lines(), 1);
+}
