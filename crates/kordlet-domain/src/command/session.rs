@@ -148,6 +148,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                     step_id,
                     resume_ref,
                     resume,
+                    attempt: None,
                 }),
             );
             Ok(answered(&session_id, vec![e]))
@@ -182,7 +183,11 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &SessionEvent) {
         SessionEvent::Turned(t) => {
             let turns = map.entry("turns").or_insert_with(|| json!([]));
             if let Some(list) = turns.as_array_mut() {
-                list.push(json!({"turn": t.turn, "step_id": t.step_id}));
+                let mut entry = json!({"turn": t.turn, "step_id": t.step_id});
+                if let Some(attempt) = t.attempt {
+                    entry["attempt"] = json!(attempt);
+                }
+                list.push(entry);
             }
             if let Some(r) = &t.resume_ref {
                 map.insert("resume_ref".into(), json!(r));
@@ -365,7 +370,8 @@ fn lead_start(step: &Value) -> SessionStart {
 /// decision's events so far). The first implementation of a run opens the session (its id is the step's: `lead-<step
 /// id>`, so recording the same step again changes nothing); a card's open lead of an earlier run is ended first
 /// ([`SUPERSEDED`]). Every later implement turn of the run moves the session's resume point to where its own session
-/// ended ([`resume_point`]). A step already recorded is not recorded again. With the flag off nothing is recorded.
+/// ended ([`resume_point`]). An attempt of a step already recorded is not recorded again; another attempt of the same
+/// step (a task repaired in place) is a turn of its own. With the flag off nothing is recorded.
 pub fn record_turn(ctx: &mut Ctx<'_>, run: &Run, step: &Step, out: &mut Vec<NewEvent>) {
     if !ctx.flags.on(Flag::LeadSession) {
         return;
@@ -380,11 +386,16 @@ pub fn record_turn(ctx: &mut Ctx<'_>, run: &Run, step: &Step, out: &mut Vec<NewE
         return;
     }
     let step_id = step.id().to_string();
+    let attempt = step.attempt();
     let lead = on_top(ctx, out, |c| open_lead(c.view, &card));
+    // A turn is one attempt of a step: a task repaired in place by recovery keeps its step id, and the attempt that
+    // repaired it is a turn of its own, whose session may be another.
     let recorded = |lead: &EntityDoc| {
         lead.doc.get("turns").and_then(Value::as_array).is_some_and(|t| {
-            t.iter()
-                .any(|t| t.get("step_id").and_then(Value::as_str) == Some(&step_id))
+            t.iter().any(|t| {
+                t.get("step_id").and_then(Value::as_str) == Some(&step_id)
+                    && t.get("attempt").and_then(Value::as_i64) == Some(attempt)
+            })
         })
     };
     let turned = |session_id: &str| {
@@ -396,6 +407,7 @@ pub fn record_turn(ctx: &mut Ctx<'_>, run: &Run, step: &Step, out: &mut Vec<NewE
                 step_id: Some(step_id.clone()),
                 resume_ref: None,
                 resume: resume_point(&doc).map(Box::new),
+                attempt: Some(attempt),
             }),
         )
     };
