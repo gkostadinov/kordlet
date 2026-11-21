@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 
 /// The read-back schedule, seconds after the effect became unknown.
 pub const SCHEDULE_S: [i64; 4] = [0, 30, 120, 600];
+/// The first read of the schedule whose `absent` is taken (two minutes in): an answer lost on its way can still land
+/// in the first seconds (a pull request the forge creates after the client gave up), so an earlier "nothing there"
+/// is not yet proof. A confirmation is taken at any read.
+pub const ABSENT_FROM_READ: usize = 2;
 
 /// An effect's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -93,6 +97,11 @@ pub enum Verdict {
     },
 }
 
+/// A full commit id: 40 lowercase hex characters.
+fn is_commit(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn unverifiable(cause: &str) -> Verdict {
     Verdict::Unverifiable {
         cause: cause.to_string(),
@@ -121,18 +130,34 @@ pub fn reconcile(expect: &Expect, seen: &Observation) -> Verdict {
             _ => unverifiable("ref_moved_elsewhere"),
         },
         (
-            Expect::Pr { merge_commit, .. },
+            Expect::Pr { merge_commit, head, .. },
             Observation::Pr {
                 found,
                 merged,
                 merge_commit: seen,
+                head: seen_head,
+                ..
             },
-        ) => match (found, merged, seen) {
-            (false, _, _) => Verdict::Absent,
-            (true, true, Some(c)) if c == merge_commit => Verdict::Confirmed,
-            (true, true, _) => unverifiable("merged_with_another_commit"),
-            (true, false, _) => unverifiable("pr_open_not_merged"),
-        },
+        ) => {
+            // An effect that names the verified head (written before the merge ran, so its merge commit is unknown)
+            // is confirmed only by a merged pull request of exactly that head; a pull request of another head is not
+            // this effect.
+            if *found
+                && let Some(head) = head
+                && seen_head.as_deref() != Some(head.as_str())
+            {
+                return unverifiable("pr_head_mismatch");
+            }
+            match (found, merged, seen) {
+                (false, _, _) => Verdict::Absent,
+                (true, true, Some(c)) if merge_commit.is_empty() && head.is_some() && is_commit(c) => {
+                    Verdict::Confirmed
+                }
+                (true, true, Some(c)) if !merge_commit.is_empty() && c == merge_commit => Verdict::Confirmed,
+                (true, true, _) => unverifiable("merged_with_another_commit"),
+                (true, false, _) => unverifiable("pr_open_not_merged"),
+            }
+        }
         (Expect::Health { revision, previous, .. }, Observation::Health { status, revision: seen }) => {
             if *status == 403 || *status == 401 {
                 return unverifiable("address_not_allowlisted");
@@ -338,11 +363,16 @@ mod tests {
             repo: "acme/demo".into(),
             number: 7,
             merge_commit: "m1".into(),
+            head: None,
+            source_branch: None,
+            target_branch: None,
         };
         let pr = |found, merged, commit: Option<&str>| Observation::Pr {
             found,
             merged,
             merge_commit: commit.map(str::to_string),
+            number: None,
+            head: None,
         };
         assert_eq!(reconcile(&expect, &pr(true, true, Some("m1"))), Verdict::Confirmed);
         assert_eq!(reconcile(&expect, &pr(false, false, None)), Verdict::Absent);
@@ -357,5 +387,68 @@ mod tests {
         assert_eq!(read_back_at(0), Some(0));
         assert_eq!(read_back_at(3), Some(600));
         assert_eq!(read_back_at(4), None);
+    }
+
+    // An uncertain merge does not know its merge commit: the effect names the verified head, and only a merged pull
+    // request of exactly that head (with a full merge commit) confirms it. Another head, an open pull request or a
+    // merge commit that is not a commit id is unverifiable; no pull request at all is absent.
+    #[test]
+    fn a_pr_whose_merge_commit_is_unknown_is_read_back_by_its_merged_state_and_head() {
+        let head = "b".repeat(40);
+        let commit = "c".repeat(40);
+        let expect = Expect::Pr {
+            repo: "acme/demo".into(),
+            number: 0,
+            merge_commit: String::new(),
+            head: Some(head.clone()),
+            source_branch: Some("kordlet/run-1".into()),
+            target_branch: Some("main".into()),
+        };
+        let pr = |found, merged, commit: Option<&str>, seen_head: Option<&str>| Observation::Pr {
+            found,
+            merged,
+            merge_commit: commit.map(str::to_string),
+            number: found.then_some(12),
+            head: seen_head.map(str::to_string),
+        };
+        assert_eq!(
+            reconcile(&expect, &pr(true, true, Some(&commit), Some(&head))),
+            Verdict::Confirmed
+        );
+        assert_eq!(reconcile(&expect, &pr(false, false, None, None)), Verdict::Absent);
+        assert_eq!(
+            reconcile(&expect, &pr(true, true, Some(&commit), Some(&"d".repeat(40)))),
+            unverifiable("pr_head_mismatch")
+        );
+        assert_eq!(
+            reconcile(&expect, &pr(true, true, Some(&commit), None)),
+            unverifiable("pr_head_mismatch"),
+            "a probe that did not read the head proves nothing"
+        );
+        assert_eq!(
+            reconcile(&expect, &pr(true, false, None, Some(&head))),
+            unverifiable("pr_open_not_merged")
+        );
+        assert_eq!(
+            reconcile(&expect, &pr(true, true, Some("short"), Some(&head))),
+            unverifiable("merged_with_another_commit")
+        );
+        assert_eq!(
+            reconcile(&expect, &pr(true, true, None, Some(&head))),
+            unverifiable("merged_with_another_commit")
+        );
+        // An effect with neither a merge commit nor a head is never confirmed.
+        let blind = Expect::Pr {
+            repo: "acme/demo".into(),
+            number: 7,
+            merge_commit: String::new(),
+            head: None,
+            source_branch: None,
+            target_branch: None,
+        };
+        assert!(matches!(
+            reconcile(&blind, &pr(true, true, Some(&commit), Some(&head))),
+            Verdict::Unverifiable { .. }
+        ));
     }
 }

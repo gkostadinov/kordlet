@@ -168,6 +168,38 @@ pub fn open(ctx: &mut Ctx<'_>, run_id: &str, cause: BlockCause, summary: &str, r
     }
 }
 
+/// The cause of a read-back wait (`EffectReconcile`): a merge whose outcome is uncertain is read back before the owner
+/// is asked.
+pub const READ_BACK: &str = "effect_read_back";
+/// How long a read-back wait holds the run: past the read-back schedule's last read (10 minutes) and the time a node
+/// may take to answer it. The effect's verdict clears it first; if none came, its poll timer clears it and the run
+/// stops for the owner without the merge being repeated ([`reopen_or_stop`]).
+pub const READ_BACK_S: i64 = 15 * 60;
+
+/// The `wait.opened` event that parks run `run_id` while the outcome of its merge step `step_id` is read back: a
+/// publication wait cleared by the read-back's verdict (a poll), not an owner stop. `summary` is what v1 would have
+/// shown; it is kept as the wait's cause text for the owner stop that may follow.
+pub fn open_read_back(ctx: &mut Ctx<'_>, run_id: &str, step_id: &str, resume_status: &str) -> NewEvent {
+    let wait_id = new_id("wait", ctx.now, ctx.entropy);
+    NewEvent {
+        stream: format!("{STREAM}:{wait_id}"),
+        event: Event::Wait(WaitEvent::Opened(Box::new(WaitOpened {
+            wait_id,
+            run_id: run_id.to_string(),
+            step_id: Some(step_id.to_string()),
+            kind: WaitKind::Publication,
+            cause: READ_BACK.to_string(),
+            clears_by: ClearingParty::Poll,
+            deadline_us: Some(ctx.now.0 + READ_BACK_S * TsUs::SECOND),
+            stop: None,
+            resume_status: Some(resume_status.to_string()).filter(|s| !s.is_empty()),
+        }))),
+        actor: "system".to_string(),
+        cause: None,
+        corr: None,
+    }
+}
+
 /// Commands of the `wait` family.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {

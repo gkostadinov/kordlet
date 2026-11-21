@@ -2039,7 +2039,15 @@ pub fn finish(
         Some(&run_id),
     );
     if let (true, Some(cause)) = (parked, cause) {
-        out.push(crate::wait::open(ctx, &run_id, cause, summary, &before));
+        // `EffectReconcile`: a merge whose outcome is uncertain is read back before the owner is asked.
+        let snapshot = out.clone();
+        let read_back = on_top(ctx, &snapshot, |c| {
+            crate::command::effect::reads_back(c, &run_id, cause)
+        });
+        out.push(match read_back {
+            Some(step_id) => crate::wait::open_read_back(ctx, &run_id, &step_id, &before),
+            None => crate::wait::open(ctx, &run_id, cause, summary, &before),
+        });
     }
     // `LeadSession`: a completed or cancelled run's lead session ends; a failed or blocked one stays for the repair
     // the owner may start.

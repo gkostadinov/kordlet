@@ -760,6 +760,16 @@ fn grant(
         ]),
         Some(run.id()),
     );
+    // `EffectReconcile`: a merge attempt's effect is written down with its lease, before the worker can act on it.
+    if work.ctx.flags.on(kordlet_types::Flag::EffectReconcile) && step.stage() == "merge" {
+        let head = workspace
+            .get("expected_commit")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let head = head.to_string();
+        let leased = job.clone();
+        work.part(|c| crate::command::effect::record_claim(c, &run, &leased, attempt, &head, worker_id));
+    }
     let mut claimed = job;
     claimed.remove("lease_token_sha256");
     claimed.insert("lease_token".into(), Value::from(token.as_str()));
