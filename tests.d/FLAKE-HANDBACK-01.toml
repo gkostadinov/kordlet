@@ -1,0 +1,8 @@
+# Rust tests added by work package FLAKE-HANDBACK-01 (the link v2 run-loop tests run on a clock that moves only while the test waits, a handback gives Rust workers v1's lease: the handback holds a link v2 worker's lease over to the end of its grace or suspension and the worker drops both at its first v1 heartbeat, and the atlas reader summarises subtrees through model calls on a worker's login within the project's privacy list), per crate. See docs/v2/README.md.
+package = "FLAKE-HANDBACK-01"
+
+[added]
+kordlet-worker = 2
+kordlet-compat-v1 = 1
+kordlet-memory = 1
+kordlet-controller = 1

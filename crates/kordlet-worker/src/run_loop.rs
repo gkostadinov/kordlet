@@ -22,7 +22,10 @@
 //! controller answers 404 on a link route or sends `use_v1` (a controller without link v2, or one that handed back
 //! to v1), the worker registers again with capacity 1, renews every job it still holds with its own v1 heartbeat,
 //! sends what is spooled over the v1 routes, and claims nothing until it holds no job; from then on it is a v1
-//! worker. Every link deadline (the beat period, an offer's second) is measured on `Clock::continuous_us`.
+//! worker. A job keeps its partition grace and suspension limit only while it is held over link v2: the first v1
+//! heartbeat of each held job drops them, and a job claimed over v1 never has them, because a v1 controller expires a
+//! lease at its deadline. Every link deadline (the beat period, an offer's second) is measured on
+//! `Clock::continuous_us`.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -578,6 +581,9 @@ pub const ATTEST_ROUTES_KEY: &str = "attest_routes";
 /// The claim key of an attempt's suspension limit in seconds (`Slots`; `kordlet_domain::lease::SUSPEND_LIMIT_FIELD`
 /// holds the same literal): time the machine sleeps up to it does not count against the lease.
 pub const SUSPEND_LIMIT_KEY: &str = "suspend_limit_s";
+/// The claim key of an attempt's partition grace in seconds (`PartitionGrace`; the field `kordlet_domain::claim`
+/// writes): the job keeps working that long past the deadline of its last successful beat.
+pub const PARTITION_GRACE_KEY: &str = "partition_grace_s";
 /// The most bytes the beat's `routes` take, so the beat's telemetry stays within the controller's cap
 /// (`kordlet_domain::command::link::MAX_TELEMETRY`, 4096).
 pub const ROUTES_BUDGET: usize = 2048;
@@ -1335,18 +1341,33 @@ fn steer_refusal(job: &Job) -> Option<String> {
 }
 
 impl<'a> JobState<'a> {
+    /// The state of a job claimed over the v1 protocol: v1's lease alone.
     pub fn new(sup: &'a Supervisor, job: &Job) -> Self {
+        Self::with_holds(sup, job, false)
+    }
+
+    /// The state of a job; `link_v2` says it was claimed over a live link v2, the only protocol on which the
+    /// controller holds an attempt past its deadline. Only then does the job keep the partition grace
+    /// (`PartitionGrace`) and the suspension limit (`Slots`) its claim carries. A v1 controller knows neither: a
+    /// handback's mirror still carries both fields on its steps, and a step it dispatches again hands them to whoever
+    /// claims it, but v1 expires the lease at its deadline, so a worker on v1 must stop before it.
+    pub fn with_holds(sup: &'a Supervisor, job: &Job, link_v2: bool) -> Self {
+        let held = |key: &str| {
+            Duration::from_secs(
+                job.spec
+                    .get(key)
+                    .and_then(Value::as_u64)
+                    .filter(|_| link_v2)
+                    .unwrap_or(0),
+            )
+        };
         JobState {
             sup,
             lease: job.lease(),
             cancel: CancelSignal::new(sup.clock.clone(), job.lease_until(), sup.stop.clone())
-                .with_partition_grace(Duration::from_secs(
-                    job.spec.get("partition_grace_s").and_then(Value::as_u64).unwrap_or(0),
-                ))
+                .with_partition_grace(held(PARTITION_GRACE_KEY))
                 // `Slots`: the suspension limit the controller granted this attempt (none from a v1 controller).
-                .with_suspension(Duration::from_secs(
-                    job.spec.get(SUSPEND_LIMIT_KEY).and_then(Value::as_u64).unwrap_or(0),
-                )),
+                .with_suspension(held(SUSPEND_LIMIT_KEY)),
             transcript: Arc::new(TranscriptBuffer::default()),
             inbox: Arc::new(SteerInbox::new()),
             posting_enabled: Arc::new(AtomicBool::new(true)),
@@ -1466,7 +1487,7 @@ impl Supervisor {
     /// completion is acknowledged, the lease keeper renews its lease, and its reports are journaled frames.
     fn run_job_on(&self, raw: Value, runner: &mut dyn JobRunner, link: Option<&Linked>) -> Result<(), ControllerError> {
         let job = Job::from_claim(raw)?;
-        let mut state = JobState::new(self, &job);
+        let mut state = JobState::with_holds(self, &job, link.is_some_and(|l| !l.fell_back()));
         if let Some(link) = link {
             state.link = Some(link);
             link.hold(&state);
@@ -2047,6 +2068,14 @@ fn renew(sup: &Supervisor, linked: &Linked) {
                 inbox.offer(reply.get("steer"));
             }
             absorb_heartbeat(&cancel, &result);
+            // On v1 the lease is v1's: no partition grace and no suspension past the deadline this heartbeat set (or,
+            // when it did not get through, the last one link v2 set), since a v1 controller expires the job there.
+            // They are dropped after the heartbeat, not at the fallback: until it the handback's mirror holds the link
+            // v2 deadline as long as the Rust controller would have (`kordlet_compat_v1::handback`), so a job whose
+            // controller came back inside its grace renews and goes on.
+            if cancel.holds() && cancel.drop_holds() {
+                tracing::info!(job = %lease.job_id, "back on v1 past the job's lease deadline: the job stops");
+            }
         }
         return;
     }
@@ -3172,10 +3201,15 @@ pub(crate) mod tests {
         open: Arc<AtomicBool>,
         cancelled: Arc<AtomicUsize>,
         ran: Arc<Mutex<Vec<String>>>,
+        /// Jobs that started with a partition grace or a suspension past their deadline.
+        held_past_deadline: Arc<AtomicUsize>,
     }
 
     impl JobRunner for Gate {
         fn execute(&mut self, job: Job, ctx: JobCtx) -> JobResult {
+            if ctx.cancel.holds() {
+                self.held_past_deadline.fetch_add(1, Ordering::SeqCst);
+            }
             let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
             self.ran.lock().unwrap().push(job.id.clone());
@@ -3909,5 +3943,75 @@ pub(crate) mod tests {
             3,
             "one claim per offer"
         );
+    }
+
+    // ARCHITECTURE 11.5, "tell Rust workers to use the v1 protocol": a v1 controller knows only its own lease and
+    // expires a job at its deadline. A job held over link v2 with a partition grace and a suspension limit keeps them
+    // only until its first v1 heartbeat after the fallback: from then on it stops 10 s before the deadline that
+    // heartbeat set, as a v1 worker, instead of working through its 20-minute grace while v1 hands the step to someone
+    // else. A step v1 dispatches again still carries both fields (the mirror keeps them), and a job claimed over v1
+    // never gets them.
+    #[test]
+    fn after_a_handback_a_job_keeps_v1s_lease_only_and_one_claimed_over_v1_never_has_a_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeController::new();
+        let net = Arc::new(crate::link::fake::FakeLink::new());
+        net.queue("offer", json!({"offer_id": "offer-0", "ttl_ms": 1_000_000_000u64}));
+        let held = |id: &str, until: f64| {
+            json!({"id": id, "stage": "implement", "lease_token": format!("tok-{id}"), "lease_until": until,
+                PARTITION_GRACE_KEY: 1200, SUSPEND_LIMIT_KEY: 1800})
+        };
+        fake.answer("/claim", Ok(json!({"job": held("j1", 1_000_090.0)})));
+        fake.answer("/claim", Ok(json!({"job": held("j2", 9.0e9)})));
+        let time = linked_time();
+        // The v1 controller renews j1 once, for 30 s; every later heartbeat of it is lost in transit.
+        let renewed_until = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        {
+            let (clock, renewed_until) = (time.clock.clone(), renewed_until.clone());
+            fake.script(move |path, body| {
+                if !path.ends_with("/heartbeat") || body.and_then(|b| b.get("job_id")) != Some(&json!("j1")) {
+                    return None;
+                }
+                if renewed_until.load(Ordering::SeqCst) != 0 {
+                    return Some(Err(ControllerError::transport()));
+                }
+                let until = clock.now().0 / 1_000_000 + 30;
+                renewed_until.store(until, Ordering::SeqCst);
+                Some(Ok(json!({"lease_until": until as f64})))
+            });
+        }
+        let gate = Gate::default();
+        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 1, &time);
+        assert!(time.wait_until(10, || gate.running.load(Ordering::SeqCst) == 1));
+        assert_eq!(
+            gate.held_past_deadline.load(Ordering::SeqCst),
+            1,
+            "over link v2 the job keeps its grace and its suspension"
+        );
+        // The handback: every link route answers 404.
+        net.gone.store(true, Ordering::SeqCst);
+        assert!(
+            time.wait_until(10, || gate.cancelled.load(Ordering::SeqCst) == 1),
+            "the job stops at the v1 deadline"
+        );
+        let until = renewed_until.load(Ordering::SeqCst);
+        assert!(until > 0, "it was renewed over v1 first");
+        let now = time.clock.now().0 / 1_000_000;
+        assert!(
+            now < until + 60,
+            "stopped at {now}, about 10 s before the v1 deadline {until}, not after a 1200 s grace"
+        );
+        // With j1 finished it claims over v1: the same fields, no hold.
+        assert!(time.wait_until(10, || gate.running.load(Ordering::SeqCst) == 1
+            && gate.ran.lock().unwrap().len() == 2));
+        assert_eq!(
+            gate.held_past_deadline.load(Ordering::SeqCst),
+            1,
+            "a job claimed over v1 keeps v1's lease"
+        );
+        gate.open.store(true, Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
+        assert_eq!(*gate.ran.lock().unwrap(), ["j1", "j2"]);
     }
 }
