@@ -680,6 +680,10 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     });
     if cfg.hub_configured() {
         host.hub = Some(std::sync::Mutex::new(HubLink::new(cfg.hub.clone(), &state, &cfg.id)));
+        // v1 releases its own stale hub locks at startup, not only before each lock request (`W:2395-2396`).
+        for resource in host.release_stale_hub_locks() {
+            tracing::info!(resource = %resource, "released a stale hub lock at startup");
+        }
     }
     // A session's kit comes from the controller's link route (#17); a worker without link v2 runs builtin-kit jobs
     // only. The body is capped before it is parsed: the kit's files hex-encoded, with room for the JSON around them.

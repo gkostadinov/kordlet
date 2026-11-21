@@ -748,6 +748,21 @@ impl HubLink {
         }
     }
 
+    /// Releases the stale locks `locks` recorded ([`HubLocks::release_stale`]) at worker startup, as v1 does after it
+    /// registers (`W:2395-2396`): a worker that restarted while the hub was down otherwise keeps its own stale lock
+    /// until its next job of that project asks for it. Nothing is recorded, nothing is done (the hub is not even
+    /// registered with); a hub that cannot be reached now leaves the record for the next acquire. Returns the
+    /// resources released.
+    pub fn release_stale(&mut self, locks: &HubLocks, now_us: u64, nonce: &str) -> Vec<String> {
+        if locks.recorded().is_empty() {
+            return Vec::new();
+        }
+        match self.bridge(now_us, nonce) {
+            Some(bridge) => locks.release_stale(bridge),
+            None => Vec::new(),
+        }
+    }
+
     /// Sends a hub heartbeat. Returns whether the hub took it, and whether availability changed (then the worker
     /// advertises again; an `offline` heartbeat never does).
     pub fn heartbeat(&mut self, status: &str, now_us: u64, nonce: &str) -> (bool, bool) {
@@ -950,5 +965,30 @@ esac
         assert!(HubLink::new(Value::Null, dir.path(), "w").bridge(0, "c").is_none());
         let (ok, changed) = link.heartbeat("offline", 40_000_000, "d");
         assert!(!ok && !changed);
+    }
+
+    // G5 (W:2395-2396): at startup the worker releases the hub locks it recorded and no job holds, before any job asks
+    // for one; without a record it does not even register with the hub. A lock it never recorded is never touched.
+    #[test]
+    fn stale_locks_are_released_at_startup_and_nothing_else_is() {
+        let (dir, path) = launcher();
+        let state = tempfile::tempdir().unwrap();
+        let hub = json!({"launcher": path.to_string_lossy(), "interpreter": "sh"});
+        let locks = HubLocks::new(state.path());
+        let mut link = HubLink::new(hub.clone(), state.path(), "w");
+        assert!(link.release_stale(&locks, 1, "a").is_empty());
+        assert!(calls(dir.path()).is_empty(), "no record: the hub is not asked");
+        locks.record("project:demo", true).unwrap();
+        let released = link.release_stale(&locks, 2, "b");
+        assert_eq!(released, ["project:demo"]);
+        let log = calls(dir.path());
+        assert!(log.iter().any(|c| c.starts_with("[register]")), "{log:?}");
+        assert!(
+            log.iter()
+                .any(|c| c.starts_with("[resource-release]") && c.contains("[project:demo]")),
+            "{log:?}"
+        );
+        assert!(!log.iter().any(|c| c.contains("project:other")), "{log:?}");
+        assert!(locks.recorded().is_empty(), "the record is forgotten");
     }
 }

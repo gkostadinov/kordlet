@@ -7,3 +7,4 @@ kordlet-domain = 9
 kordlet-kit = 1
 kordlet-api = 1
 kordlet-controller = 2
+kordlet-worker = 1
