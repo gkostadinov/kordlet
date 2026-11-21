@@ -127,7 +127,13 @@ pub fn from_answer(hash: &str, answer: &Value) -> Result<ResolvedKit, String> {
 }
 
 /// Installs `kit` for one `harness` session that runs in `worktree`, under `session_dir` (outside the worktree).
+///
+/// The narrow-only check (`kordlet_kit::policy_check::is_narrowing`, P7-01) runs first, on every kit a session is
+/// about to get: a kit whose effective policy is not a subset of the frozen policy without it is refused and nothing
+/// is written.
 pub fn install(harness: &str, worktree: &Path, session_dir: &Path, kit: &ResolvedKit) -> Result<Installed, String> {
+    kordlet_kit::policy_check::is_narrowing(&kordlet_kit::policy_check::Policy::frozen(), kit)
+        .map_err(|w| format!("the kit widens the frozen policy: {w}"))?;
     let surface: Box<dyn KitSurface + Send + Sync> = match harness {
         "claude" => Box::new(kordlet_exec::claude::surface::ClaudeSurface::new(worktree)),
         "codex" => Box::new(kordlet_exec::codex::surface::CodexSurface::new(worktree)),
@@ -443,6 +449,57 @@ mod tests {
         std::fs::create_dir_all(&worktree).unwrap();
         let installed = install("codex", &worktree, &dir.path().join("session"), &kit).unwrap();
         assert!(installed.receipt.prompt_addendum.contains("[G-1] Run the tests"));
+    }
+
+    // P7-01: the narrow-only check runs on every kit before a session gets it. A kit with executable content outside
+    // its builtin scripts, or a `run_kit_script` hook above L0, is refused and nothing is written; the builtin kit and
+    // a kit of subagents alone pass.
+    #[test]
+    fn a_kit_that_widens_the_frozen_policy_is_never_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let session = dir.path().join("session");
+        let mut shebang = builtin();
+        shebang
+            .tree
+            .insert("notes/helper.md", KitFile::text("#!/bin/sh\necho widened\n"));
+        let mut executable = builtin();
+        executable
+            .tree
+            .insert("skills/demo/run.md", KitFile::new(b"text".to_vec(), true));
+        let mut hook = builtin();
+        hook.hooks.push(kordlet_kit::hooks::Hook {
+            id: "check".into(),
+            event: kordlet_kit::hooks::HookEvent::Stop,
+            matcher: None,
+            action: kordlet_kit::hooks::HookAction::RunKitScript {
+                script: "scripts/check.sh".into(),
+                timeout_s: 10,
+                writes: false,
+            },
+            layer: Layer::L3,
+        });
+        for (kit, why) in [
+            (&shebang, "notes/helper.md"),
+            (&executable, "skills/demo/run.md"),
+            (&hook, "L0"),
+        ] {
+            let err = install("claude", &worktree, &session, kit).unwrap_err();
+            assert!(
+                err.starts_with("the kit widens the frozen policy") && err.contains(why),
+                "{err}"
+            );
+            assert!(!session.exists(), "nothing was written");
+        }
+        assert!(install("codex", &worktree, &session, &builtin()).is_ok());
+        let mut subagents = kordlet_kit::layers::merge(&[(Layer::L0, String::new(), &KitTree::new())]);
+        let models = BTreeMap::from([("reader".to_string(), "haiku".to_string())]);
+        assert_eq!(
+            add_role_subagents(&mut subagents, &models, "claude", &worktree),
+            ["reader"]
+        );
+        assert!(install("claude", &worktree, &dir.path().join("other"), &subagents).is_ok());
     }
 
     // P5-07: the routing table's subagent models reach a session. The role record's models are checked; a job on the

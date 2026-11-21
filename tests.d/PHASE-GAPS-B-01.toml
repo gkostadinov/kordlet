@@ -4,5 +4,5 @@ package = "PHASE-GAPS-B-01"
 [added]
 kordlet-domain = 3
 kordlet-compat-v1 = 1
-kordlet-worker = 5
+kordlet-worker = 6
 kordlet-targets = 2
