@@ -145,7 +145,7 @@ async fn get_link(
     if let Some(reason) = hub.use_v1() {
         // Handed back: the one frame down is `use_v1`, on either path.
         let frame = kordlet_controller::link_svc::Down {
-            id: after + 1,
+            id: after.saturating_add(1),
             kind: "use_v1".into(),
             data: json!({"reason": reason}),
         };

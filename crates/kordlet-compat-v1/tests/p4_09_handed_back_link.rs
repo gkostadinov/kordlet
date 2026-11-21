@@ -140,6 +140,12 @@ async fn a_controller_started_on_a_handed_back_journal_tells_link_v2_workers_to_
             .is_some_and(|r| r.contains("handed back")),
         "{frames:?}"
     );
+    // Whatever id the worker names.
+    let polled = server
+        .get(&format!("/api/v2/workers/worker-1/link?after={}", u64::MAX), WORKER_1)
+        .await;
+    assert_eq!(polled.status, StatusCode::OK, "{}", text(&polled));
+    assert_eq!(json_of(&polled)["frames"][0]["kind"], "use_v1");
 
     // The event stream carries the same frame and ends.
     let (status, body) = stream(&server).await;
