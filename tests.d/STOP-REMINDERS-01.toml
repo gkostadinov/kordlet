@@ -1,0 +1,9 @@
+# Rust tests added by work package STOP-REMINDERS-01 (an owner stop's reminders push with the time left to its default, a wait records when it opened so a taken default says how long nobody answered, and dependency setup takes npm trees from the warm-worktree cache by copy-on-write clone only, with a wider key and a receipt that says so), per crate. See docs/v2/README.md.
+package = "STOP-REMINDERS-01"
+
+[added]
+kordlet-types = 1
+kordlet-domain = 1
+kordlet-controller = 2
+kordlet-targets = 6
+kordlet-worker = 1

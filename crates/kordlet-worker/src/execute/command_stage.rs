@@ -292,6 +292,7 @@ pub fn prepare_dependencies(
     let resolver = ready.map(crate::preflight::resolver);
     let emit = input.emit.clone();
     let opts = deps::Prepare {
+        warm_npm: warm_npm(input.job, ready),
         exec: input.exec,
         cancelled: input.cancelled,
         emit: &move |kind, data| emit(kind, data),
@@ -309,6 +310,33 @@ pub fn prepare_dependencies(
         .and_then(|m| m.remove("python"))
         .and_then(|p| p.as_str().map(str::to_string));
     Ok(Some((receipt, python)))
+}
+
+/// `WarmWorktrees` (the claim reply's `warm_worktrees`): the toolchain that keys the dependency cache's npm trees,
+/// from the ready runtime's Node and npm versions, npm CLI and architecture. `None`, so setup is v1's, when the claim
+/// did not turn warm worktrees on or the runtime does not name all of them.
+pub fn warm_npm(
+    job: &Value,
+    runtime: Option<&PreflightResult>,
+) -> Option<kordlet_targets::worktree::cache::NpmToolchain> {
+    if job.get("warm_worktrees") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let runtime = runtime.filter(|r| r.ready)?;
+    let version = |name: &str| {
+        runtime
+            .versions
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    Some(kordlet_targets::worktree::cache::NpmToolchain {
+        node: version("node")?,
+        npm: version("npm")?,
+        npm_path: runtime.tools.get("npm").and_then(|argv| argv.last()).cloned()?,
+        platform: kordlet_targets::worktree::cache::platform(&version("arch")?),
+    })
 }
 
 fn dep_config(e: StageError) -> DependencyError {
@@ -1240,5 +1268,41 @@ mod tests {
         );
         assert_eq!(result.extra["error"], "destination_changed");
         assert_eq!(result.extra["data"]["destination"]["target_head"], moved);
+    }
+
+    // STOP-REMINDERS-01 (P4-13 first step): dependency setup keys the npm cache by the ready runtime's toolchain only
+    // when the claim turned warm worktrees on; without the flag, a ready runtime or every version, setup is v1's.
+    #[test]
+    fn the_npm_cache_is_keyed_by_the_ready_runtime_only_with_warm_worktrees() {
+        let mut runtime = PreflightResult {
+            ready: true,
+            ..PreflightResult::default()
+        };
+        for (k, v) in [("node", "20.11.1"), ("npm", "10.2.4"), ("arch", "arm64")] {
+            runtime.versions.insert(k.into(), json!(v));
+        }
+        runtime.tools.insert(
+            "npm".into(),
+            vec![
+                "/opt/node/bin/node".into(),
+                "/opt/node/lib/node_modules/npm/bin/npm-cli.js".into(),
+            ],
+        );
+        let warm = json!({"stage": "implement", "warm_worktrees": true});
+        let tool = warm_npm(&warm, Some(&runtime)).expect("keyed");
+        assert_eq!((tool.node.as_str(), tool.npm.as_str()), ("20.11.1", "10.2.4"));
+        assert_eq!(tool.npm_path, "/opt/node/lib/node_modules/npm/bin/npm-cli.js");
+        assert_eq!(tool.platform, kordlet_targets::worktree::cache::platform("arm64"));
+        assert!(
+            warm_npm(&json!({"stage": "implement"}), Some(&runtime)).is_none(),
+            "flag off"
+        );
+        assert!(warm_npm(&warm, None).is_none(), "no runtime");
+        let mut not_ready = runtime.clone();
+        not_ready.ready = false;
+        assert!(warm_npm(&warm, Some(&not_ready)).is_none());
+        let mut partial = runtime.clone();
+        partial.versions.remove("npm");
+        assert!(warm_npm(&warm, Some(&partial)).is_none(), "every version or none");
     }
 }

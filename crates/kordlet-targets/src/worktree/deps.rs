@@ -7,6 +7,10 @@
 //! the install (a change stops verification), and the install is isolated from the owner's source: it runs only in a
 //! worker-created worktree, never in the enrolled root.
 //!
+//! `WarmWorktrees` (the caller's [`Prepare::warm_npm`]): an npm package's tree may instead be cloned by copy-on-write
+//! from the dependency cache, where a fresh install with the same inputs stored it, and the receipt says so (status
+//! `cloned`); every other package, and every miss, installs as above ([`super::cache`] says what is safe and why).
+//!
 //! Ported from `swarmhub/dependencies.py:1-244`.
 
 use std::ffi::OsString;
@@ -850,8 +854,15 @@ fn venv_python(root: &Path) -> PathBuf {
 /// Resolves a JavaScript tool's argv to the selected runtime.
 pub type Resolver<'a> = dyn Fn(&[String]) -> Result<Vec<String>, DependencyError> + 'a;
 
+/// Where a dependency cache keeps its npm trees (`WarmWorktrees`, [`super::cache::store_npm`]).
+pub const NPM_TREES: &str = "npm-trees";
+
 /// What [`prepare`] needs besides the worktree and the commands.
 pub struct Prepare<'a> {
+    /// `WarmWorktrees`: the toolchain of the ready runtime, when the claim turned warm worktrees on. An npm package
+    /// then takes its tree from the dependency cache by copy-on-write clone when a fresh install with the same inputs
+    /// was stored, and a fresh install is stored ([`super::cache`]). `None` keeps v1's setup exactly.
+    pub warm_npm: Option<super::cache::NpmToolchain>,
     pub exec: &'a dyn CommandExec,
     pub cancelled: &'a (dyn Fn() -> bool + Sync),
     pub emit: &'a dyn Fn(&str, Value),
@@ -869,6 +880,92 @@ fn digest_files(files: &[PathBuf], root: &Path) -> Result<std::collections::BTre
         out.insert(rel(path, root), hex::encode(Sha256::digest(file_bytes(path, root)?)));
     }
     Ok(out)
+}
+
+/// Whether a manifest or lockfile names a package on the local disk: a linked package (`"link": true`) or a `file:`
+/// or `link:` specifier. Such a tree points outside itself and never comes from the cache.
+fn names_local_package(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.get("link") == Some(&Value::Bool(true)) || map.values().any(names_local_package),
+        Value::Array(items) => items.iter().any(names_local_package),
+        Value::String(s) => s.starts_with("file:") || s.starts_with("link:"),
+        _ => false,
+    }
+}
+
+/// A configuration file npm reads, by its bytes: `None` when absent; `Err` when it cannot be read within the
+/// manifest bound (the cache is then not used).
+fn config_bytes(path: &Path) -> Result<Option<Vec<u8>>, ()> {
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Ok(m) if m.is_file() && m.len() <= MAX_MANIFEST => std::fs::read(path).map(Some).map_err(|_| ()),
+        _ => Err(()),
+    }
+}
+
+/// `WarmWorktrees`: the dependency-cache key of an npm package's tree ([`super::cache::npm_key`]) over `files` (the
+/// digest of its manifest and lockfile), the toolchain, the project's and the user's `.npmrc` and every
+/// `npm_config_*` variable the install sees (`set` over the worker's own environment). `None` when the tree may not
+/// come from the cache: a package with workspaces or a local package, or a configuration file that cannot be read.
+fn npm_cache_key(
+    root: &Path,
+    item: &Setup,
+    files: &str,
+    set: &[(String, String)],
+    tool: &super::cache::NpmToolchain,
+) -> Option<String> {
+    if item.manager != "npm" {
+        return None;
+    }
+    let manifest = json_file(&item.package.join("package.json"), root).ok()?;
+    if truthy(manifest.get("workspaces")) || names_local_package(&manifest) {
+        return None;
+    }
+    for lock in item.files.iter().skip(1) {
+        if names_local_package(&json_file(lock, root).ok()?) {
+            return None;
+        }
+    }
+    let npm_reads = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        name.starts_with("npm_config_") || name == "home"
+    };
+    // A variable npm reads that is not text cannot be keyed: the cache is not used.
+    let mut inherited = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        match (k.into_string(), v.into_string()) {
+            (Ok(k), Ok(v)) => inherited.push((k, v)),
+            (Ok(k), Err(_)) if npm_reads(&k) => return None,
+            (Err(k), _) if npm_reads(&k.to_string_lossy()) => return None,
+            _ => {}
+        }
+    }
+    let mut vars: std::collections::BTreeMap<String, String> = inherited
+        .into_iter()
+        .chain(set.iter().cloned())
+        .filter(|(k, _)| npm_reads(k))
+        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+        .collect();
+    let home = vars.remove("home");
+    let user = vars
+        .get("npm_config_userconfig")
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| Path::new(&h).join(".npmrc")));
+    let mut config: Vec<(String, Option<Vec<u8>>)> = vec![
+        (
+            "package/.npmrc".into(),
+            config_bytes(&item.package.join(".npmrc")).ok()?,
+        ),
+        ("root/.npmrc".into(), config_bytes(&root.join(".npmrc")).ok()?),
+    ];
+    if let Some(user) = user {
+        config.push(("user/.npmrc".into(), config_bytes(&user).ok()?));
+    }
+    config.extend(
+        vars.into_iter()
+            .map(|(k, v)| (format!("env:{k}"), Some(v.into_bytes()))),
+    );
+    Some(super::cache::npm_key(files, &config, tool))
 }
 
 /// Installs the declared dependencies once per manifest digest in one worktree (v1 `prepare`). Returns
@@ -1027,6 +1124,33 @@ fn prepare_inner(root: &Path, trusted: &[Vec<String>], state: &Path, opts: &Prep
             )
             .into());
         }
+        // `WarmWorktrees`: an npm tree a fresh install with the same inputs stored is cloned instead of installed,
+        // checked against its seal; on any miss setup installs as before.
+        let trees = state.join(NPM_TREES);
+        let tree_key = match &opts.warm_npm {
+            Some(tool) if cfg!(unix) => npm_cache_key(root, item, &digest, &set, tool),
+            _ => None,
+        }
+        .filter(|_| kordlet_proc::private_dir(&trees).is_ok());
+        if let Some(tree_key) = tree_key.as_deref().filter(|k| super::cache::has_npm(&trees, k)) {
+            let cleared = !exists(&item.artifact) || std::fs::remove_dir_all(&item.artifact).is_ok();
+            if cleared && let Ok(Some(seal)) = super::cache::clone_npm(&trees, tree_key, &item.artifact) {
+                if digest_files(&item.files, root)? != before {
+                    return Err(dep(
+                        "dependency_lock_changed",
+                        "Dependency installer changed a declared manifest/lockfile; source verification stopped",
+                    )
+                    .into());
+                }
+                current.insert(key, json!(digest));
+                results.push(
+                    json!({"manager": item.manager, "path": rel(&item.package, root), "status": "cloned",
+                    "lock_sha256": digest, "scripts": "disabled",
+                    "cache": {"used": true, "how": "clone", "key": tree_key, "tree_sha256": seal}}),
+                );
+                continue;
+            }
+        }
         (opts.emit)(
             "command.started",
             json!({"stage": "dependencies", "manager": item.manager, "path": rel(&item.package, root)}),
@@ -1129,11 +1253,15 @@ fn prepare_inner(root: &Path, trusted: &[Vec<String>], state: &Path, opts: &Prep
             .into());
         }
         current.insert(key, json!(digest));
-        results.push(
-            json!({"manager": item.manager, "path": rel(&item.package, root), "status": "installed",
+        let mut entry = json!({"manager": item.manager, "path": rel(&item.package, root), "status": "installed",
             "lock_sha256": digest, "argv": command, "returncode": outcome.returncode, "duration_s": outcome.duration_s,
-            "scripts": "disabled"}),
-        );
+            "scripts": "disabled"});
+        // `WarmWorktrees`: the tree `npm ci` just installed, before anything else ran here, is stored for the next slot.
+        if let Some(tree_key) = &tree_key {
+            let stored = super::cache::store_npm(&item.artifact, &trees, tree_key).unwrap_or(false);
+            entry["cache"] = json!({"used": false, "stored": stored, "key": tree_key});
+        }
+        results.push(entry);
     }
     kordlet_proc::atomic_write(&record, Value::Object(current).to_string().as_bytes(), true)?;
     let python = setup
@@ -1197,7 +1325,17 @@ mod tests {
     }
 
     fn run(root: &Path, state: &Path, exec: &FakeExec) -> Result<Value, DependencyError> {
+        run_warm(root, state, exec, None)
+    }
+
+    fn run_warm(
+        root: &Path,
+        state: &Path,
+        exec: &FakeExec,
+        warm_npm: Option<super::super::cache::NpmToolchain>,
+    ) -> Result<Value, DependencyError> {
         let opts = Prepare {
+            warm_npm,
             exec,
             cancelled: &|| false,
             emit: &|_, _| {},
@@ -1358,6 +1496,7 @@ mod tests {
         std::fs::write(root.join("requirements.txt"), "requests>=2\n").unwrap();
         let exec = installer();
         let opts = Prepare {
+            warm_npm: None,
             exec: &exec,
             cancelled: &|| false,
             emit: &|_, _| {},
@@ -1374,5 +1513,188 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.reason, "dependency_requirements_policy");
+    }
+
+    mod warm {
+        use super::super::super::cache::{self, NpmToolchain};
+        use super::*;
+
+        fn tool(node: &str) -> NpmToolchain {
+            NpmToolchain {
+                node: node.into(),
+                npm: "10.2.4".into(),
+                npm_path: "/opt/node/lib/node_modules/npm/bin/npm-cli.js".into(),
+                platform: cache::platform("arm64"),
+            }
+        }
+
+        /// Plays `npm ci`: a package, a `.bin` link and npm's hidden lockfile.
+        fn npm_ci() -> FakeExec {
+            FakeExec {
+                calls: Mutex::new(Vec::new()),
+                act: Box::new(|req| {
+                    let modules = req.cwd.join("node_modules");
+                    let _ = std::fs::remove_dir_all(&modules);
+                    std::fs::create_dir_all(modules.join("left-pad")).unwrap();
+                    std::fs::write(modules.join("left-pad/index.js"), "module.exports = 1;\n").unwrap();
+                    std::fs::write(modules.join("left-pad/package.json"), "{}\n").unwrap();
+                    std::fs::write(modules.join(".package-lock.json"), "{}\n").unwrap();
+                    #[cfg(unix)]
+                    {
+                        std::fs::create_dir_all(modules.join(".bin")).unwrap();
+                        std::os::unix::fs::symlink("../left-pad/index.js", modules.join(".bin/left-pad")).unwrap();
+                    }
+                    ok()
+                }),
+            }
+        }
+
+        /// A worker's job directory with `n` worktrees of one npm project, and the worker's dependency cache.
+        fn worker(n: usize) -> (tempfile::TempDir, Vec<PathBuf>, PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let roots = (0..n)
+                .map(|i| {
+                    let root = dir.path().join(format!("wt-{i}"));
+                    std::fs::create_dir_all(&root).unwrap();
+                    std::fs::write(root.join(".git"), "gitdir: /elsewhere\n").unwrap();
+                    npm_project(&root);
+                    root
+                })
+                .collect();
+            let state = dir.path().join("dependency-cache");
+            (dir, roots, state)
+        }
+
+        fn calls(exec: &FakeExec) -> usize {
+            exec.calls.lock().unwrap().len()
+        }
+
+        // STOP-REMINDERS-01 (P4-13 first step): with warm worktrees, the next worktree of the same npm project on the
+        // same toolchain gets the tree a fresh install stored, by copy-on-write clone (never a hard link), checked
+        // against its seal, and the receipt says the cache was used. Where the filesystem does not clone, every
+        // worktree installs as before.
+        #[cfg(unix)]
+        #[test]
+        fn the_next_worktree_clones_the_stored_npm_tree_and_its_receipt_says_so() {
+            use std::os::unix::fs::MetadataExt;
+            let (dir, roots, state) = worker(3);
+            let cow = cache::clones_between(dir.path(), &roots[0]);
+            // APFS clones: on macOS this test always takes the clone path.
+            assert!(
+                cow || !cfg!(target_os = "macos"),
+                "a temporary directory on APFS clones"
+            );
+            let exec = npm_ci();
+            let first = run_warm(&roots[0], &state, &exec, Some(tool("20.11.1"))).unwrap();
+            let installed = &first["packages"][0];
+            assert_eq!(installed["status"], "installed");
+            assert_eq!(installed["cache"]["used"], json!(false));
+            assert_eq!(installed["cache"]["stored"], json!(cow));
+            let key = installed["cache"]["key"].as_str().unwrap().to_string();
+            let second = run_warm(&roots[1], &state, &exec, Some(tool("20.11.1"))).unwrap();
+            let entry = &second["packages"][0];
+            if !cow {
+                assert_eq!(entry["status"], "installed");
+                assert_eq!(calls(&exec), 2);
+                return;
+            }
+            assert_eq!(entry["status"], "cloned", "{entry}");
+            assert_eq!(calls(&exec), 1, "no second install");
+            assert_eq!(entry["cache"]["used"], json!(true));
+            assert_eq!(entry["cache"]["how"], "clone");
+            assert_eq!(entry["cache"]["key"], json!(key));
+            assert_eq!(entry["cache"]["tree_sha256"].as_str().unwrap().len(), 64);
+            assert_eq!(entry["lock_sha256"], installed["lock_sha256"]);
+            assert_eq!(entry["scripts"], "disabled");
+            let modules = roots[1].join("node_modules");
+            for f in ["left-pad/index.js", "left-pad/package.json", ".package-lock.json"] {
+                assert_eq!(
+                    std::fs::metadata(modules.join(f)).unwrap().nlink(),
+                    1,
+                    "{f} is not linked"
+                );
+            }
+            assert_eq!(
+                std::fs::read_link(modules.join(".bin/left-pad")).unwrap(),
+                PathBuf::from("../left-pad/index.js")
+            );
+            // A write in one clone stays there: the third worktree gets the stored tree unchanged.
+            std::fs::write(modules.join("left-pad/index.js"), "patched\n").unwrap();
+            let third = run_warm(&roots[2], &state, &exec, Some(tool("20.11.1"))).unwrap();
+            assert_eq!(third["packages"][0]["status"], "cloned");
+            assert_eq!(
+                std::fs::read_to_string(roots[2].join("node_modules/left-pad/index.js")).unwrap(),
+                "module.exports = 1;\n"
+            );
+            // The worktree's own record still answers a repeat run.
+            let again = run_warm(&roots[1], &state, &exec, Some(tool("20.11.1"))).unwrap();
+            assert_eq!(again["packages"][0]["status"], "cached");
+            assert_eq!(calls(&exec), 1);
+        }
+
+        // STOP-REMINDERS-01 (P4-13 first step): a stored tree is never taken on another toolchain, with the flag off,
+        // for a package with workspaces or local packages, or when it changed since it was sealed; each installs.
+        // With the flag off the receipt is v1's, without a cache entry.
+        #[test]
+        fn a_stored_tree_is_taken_only_for_the_same_inputs_and_unchanged() {
+            let (dir, roots, state) = worker(6);
+            let cow = cfg!(unix) && cache::clones_between(dir.path(), &roots[0]);
+            let exec = npm_ci();
+            let first = run_warm(&roots[0], &state, &exec, Some(tool("20.11.1"))).unwrap();
+            let key = first["packages"][0]["cache"]["key"].as_str().map(str::to_string);
+            assert_eq!(key.is_some(), cfg!(unix));
+            // Another Node version: another key, a fresh install.
+            let other = run_warm(&roots[1], &state, &exec, Some(tool("22.1.0"))).unwrap();
+            assert_eq!(other["packages"][0]["status"], "installed");
+            if cfg!(unix) {
+                assert_ne!(
+                    other["packages"][0]["cache"]["key"],
+                    first["packages"][0]["cache"]["key"]
+                );
+            }
+            // The flag off: v1's setup and receipt.
+            let off = run_warm(&roots[2], &state, &exec, None).unwrap();
+            assert_eq!(off["packages"][0]["status"], "installed");
+            assert!(off["packages"][0].get("cache").is_none(), "{off}");
+            // Workspaces never come from the cache.
+            std::fs::write(
+                roots[3].join("package.json"),
+                r#"{"devDependencies":{"left-pad":"1.3.0"},"workspaces":["packages/*"]}"#,
+            )
+            .unwrap();
+            let spaces = run_warm(&roots[3], &state, &exec, Some(tool("20.11.1"))).unwrap();
+            assert_eq!(spaces["packages"][0]["status"], "installed");
+            assert!(spaces["packages"][0].get("cache").is_none(), "{spaces}");
+            assert_eq!(calls(&exec), 4);
+            // A project `.npmrc` shapes the tree: another key, a fresh install.
+            std::fs::write(roots[5].join(".npmrc"), "omit=optional\n").unwrap();
+            let configured = run_warm(&roots[5], &state, &exec, Some(tool("20.11.1"))).unwrap();
+            assert_eq!(configured["packages"][0]["status"], "installed");
+            if cfg!(unix) {
+                assert_ne!(
+                    configured["packages"][0]["cache"]["key"],
+                    first["packages"][0]["cache"]["key"]
+                );
+            }
+            assert_eq!(calls(&exec), 5);
+            // The stored tree changed since it was sealed: the next worktree installs.
+            if cow {
+                let key = key.unwrap();
+                std::fs::write(state.join(NPM_TREES).join(&key).join("left-pad/index.js"), "poisoned\n").unwrap();
+                let fallback = run_warm(&roots[4], &state, &exec, Some(tool("20.11.1"))).unwrap();
+                assert_eq!(fallback["packages"][0]["status"], "installed", "{fallback}");
+                assert_eq!(fallback["packages"][0]["cache"]["used"], json!(false));
+                assert_eq!(
+                    fallback["packages"][0]["cache"]["stored"],
+                    json!(true),
+                    "the fresh tree replaces it"
+                );
+                assert_eq!(calls(&exec), 6);
+                assert_eq!(
+                    std::fs::read_to_string(roots[4].join("node_modules/left-pad/index.js")).unwrap(),
+                    "module.exports = 1;\n"
+                );
+            }
+        }
     }
 }
