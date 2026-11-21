@@ -160,48 +160,206 @@ pub struct PrProbe {
     pub gh: crate::forge::github::Gh,
 }
 
+fn unreachable_because(detail: &str) -> Observation {
+    Observation::Unreachable {
+        detail: detail.to_string(),
+    }
+}
+
+/// The forge read that finds a pull request expectation: the pull request by its number, or, for an effect written
+/// before the merge ran (number 0), the pull requests from the effect's source branch (in its own repository) into
+/// its target branch. `Err` names why the effect cannot be read back.
+pub fn pull_read(expect: &Expect) -> Result<String, String> {
+    use crate::forge::github::{branch_name, quote};
+    let Expect::Pr {
+        repo,
+        number,
+        source_branch,
+        target_branch,
+        ..
+    } = expect
+    else {
+        return Err("the effect is not a pull request".into());
+    };
+    if *number > 0 {
+        return Ok(format!("/pulls/{number}"));
+    }
+    let (Some(source), Some(target)) = (
+        source_branch.as_deref().and_then(branch_name),
+        target_branch.as_deref().and_then(branch_name),
+    ) else {
+        return Err("the effect names no pull request number and no source and target branch".into());
+    };
+    let owner = repo
+        .split_once('/')
+        .map(|(o, _)| o)
+        .filter(|o| !o.is_empty())
+        .ok_or("the effect names no repository owner")?;
+    Ok(format!(
+        "/pulls?state=all&head={}&base={}&per_page=100",
+        quote(&format!("{owner}:{source}"), ""),
+        quote(target, "")
+    ))
+}
+
+fn text_at<'v>(v: &'v Value, path: &[&str]) -> Option<&'v str> {
+    path.iter().try_fold(v, |v, k| v.get(*k))?.as_str()
+}
+
+/// Whether a pull request row is the effect's: its base repository is the effect's, and, when the effect names them,
+/// its base branch is the target and its head is the source branch of the same repository.
+fn is_effects_pull(expect: &Expect, row: &Value) -> bool {
+    let Expect::Pr {
+        repo,
+        source_branch,
+        target_branch,
+        ..
+    } = expect
+    else {
+        return false;
+    };
+    let same_repo =
+        |side: &str| text_at(row, &[side, "repo", "full_name"]).is_some_and(|r| r.eq_ignore_ascii_case(repo));
+    same_repo("base")
+        && target_branch
+            .as_deref()
+            .is_none_or(|t| text_at(row, &["base", "ref"]) == Some(t))
+        && source_branch
+            .as_deref()
+            .is_none_or(|s| text_at(row, &["head", "ref"]) == Some(s) && same_repo("head"))
+}
+
+fn observed_pull(row: &Value) -> Observation {
+    let merged = row.get("merged").and_then(Value::as_bool) == Some(true)
+        || row.get("merged_at").and_then(Value::as_str).is_some();
+    Observation::Pr {
+        found: true,
+        merged,
+        merge_commit: merged
+            .then(|| row.get("merge_commit_sha").and_then(Value::as_str).map(str::to_string))
+            .flatten(),
+        number: row.get("number").and_then(Value::as_u64),
+        head: text_at(row, &["head", "sha"]).map(str::to_string),
+    }
+}
+
+/// Reads the forge's answer to [`pull_read`]: `Ok(Some(_))` for the effect's pull request, `Ok(None)` when it has none
+/// (which proves absence only together with a readable repository that is no fork, [`absence`]), and `Err` with why
+/// when the answer proves nothing (a pull request of another base or source, or more than one candidate).
+pub fn pull_answer(expect: &Expect, answer: &Value) -> Result<Option<Observation>, String> {
+    let Expect::Pr { number, head, .. } = expect else {
+        return Err("the effect is not a pull request".into());
+    };
+    if *number > 0 {
+        if !is_effects_pull(expect, answer) {
+            return Err("the pull request read there does not target the effect's base repository".into());
+        }
+        return Ok(Some(observed_pull(answer)));
+    }
+    let Value::Array(rows) = answer else {
+        return Err("the forge answered no pull request list".into());
+    };
+    let mine: Vec<&Value> = rows.iter().filter(|r| is_effects_pull(expect, r)).collect();
+    match mine.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(observed_pull(one))),
+        many => {
+            // A source branch reused after a closed pull request: only the one merged from the exact head counts.
+            let exact: Vec<&&Value> = many
+                .iter()
+                .filter(|r| {
+                    matches!(observed_pull(r), Observation::Pr { merged: true, .. })
+                        && head.as_deref().is_some_and(|h| text_at(r, &["head", "sha"]) == Some(h))
+                })
+                .collect();
+            match exact.as_slice() {
+                [one] => Ok(Some(observed_pull(one))),
+                _ => Err("more than one pull request comes from the effect's source branch".into()),
+            }
+        }
+    }
+}
+
+/// The observation once the effect's pull request was not found, from the read of its repository: absent only when the
+/// repository reads and is no fork (GitHub answers 404 for a repository the credential cannot see too, and a number
+/// missing in a fork says nothing about the base).
+pub fn absence(repository: Option<&Value>) -> Observation {
+    match repository {
+        Some(meta) if meta.get("fork").and_then(Value::as_bool) == Some(false) => Observation::Pr {
+            found: false,
+            merged: false,
+            merge_commit: None,
+            number: None,
+            head: None,
+        },
+        Some(_) => unreachable_because("the repository may be a fork, so a missing pull request proves nothing"),
+        None => unreachable_because("the repository cannot be read, so a missing pull request proves nothing"),
+    }
+}
+
+/// The remote of a [`Expect::Ref`] read through the forge rather than `git ls-remote`: `github:<owner>/<repo>`.
+pub const FORGE_REMOTE: &str = "github:";
+
+/// For a ref expectation on a forge remote, the repository and the forge read of its branch.
+pub fn branch_read(expect: &Expect) -> Option<(String, String)> {
+    let Expect::Ref { remote, name, .. } = expect else {
+        return None;
+    };
+    let repo = remote.strip_prefix(FORGE_REMOTE)?;
+    let branch = name
+        .strip_prefix("refs/heads/")
+        .and_then(crate::forge::github::branch_name)?;
+    Some((
+        repo.to_string(),
+        format!("/branches/{}", crate::forge::github::quote(branch, "")),
+    ))
+}
+
+/// The forge's answer to [`branch_read`]: the branch's head. The tree is not read (the commit fixes it).
+pub fn branch_answer(answer: &Value) -> Observation {
+    match text_at(answer, &["commit", "sha"]) {
+        Some(sha) if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => Observation::Ref {
+            head: Some(sha.to_ascii_lowercase()),
+            tree: None,
+        },
+        _ => unreachable_because("the forge answered no branch head"),
+    }
+}
+
 impl PrProbe {
     /// What a read of the pull request (and, when it is missing, of its repository) shows.
     pub fn observe_pr(&self, repo: &str, number: u64) -> Observation {
+        self.observe_expect(&Expect::Pr {
+            repo: repo.to_string(),
+            number,
+            merge_commit: String::new(),
+            head: None,
+            source_branch: None,
+            target_branch: None,
+        })
+    }
+
+    /// What reading the pull request of an expectation shows: [`pull_read`], [`pull_answer`] and, when there is none,
+    /// [`absence`].
+    pub fn observe_expect(&self, expect: &Expect) -> Observation {
         use crate::forge::github::{GitHubReader, ReadError};
-        let unreachable = |detail: &str| Observation::Unreachable {
-            detail: detail.to_string(),
+        let Expect::Pr { repo, .. } = expect else {
+            return unreachable_because("the effect is not a pull request");
         };
-        if number == 0 {
-            return unreachable("the effect names no pull request number");
-        }
+        let path = match pull_read(expect) {
+            Ok(path) => path,
+            Err(why) => return Observation::Unreachable { detail: why },
+        };
         let reader = GitHubReader::new(self.gh.clone(), repo);
-        match reader.read(&format!("/pulls/{number}")) {
-            Ok(pr) => {
-                let base = pr
-                    .get("base")
-                    .and_then(|b| b.get("repo"))
-                    .and_then(|r| r.get("full_name"))
-                    .and_then(Value::as_str);
-                if !base.is_some_and(|b| b.eq_ignore_ascii_case(repo)) {
-                    return unreachable("the pull request read there does not target the effect's base repository");
-                }
-                let merged = pr.get("merged").and_then(Value::as_bool) == Some(true)
-                    || pr.get("merged_at").and_then(Value::as_str).is_some();
-                Observation::Pr {
-                    found: true,
-                    merged,
-                    merge_commit: merged
-                        .then(|| pr.get("merge_commit_sha").and_then(Value::as_str).map(str::to_string))
-                        .flatten(),
-                }
-            }
-            Err(ReadError::NotFound) => match reader.read("") {
-                // The base repository reads, is no fork, and has no such pull request: proof of absence.
-                Ok(meta) if meta.get("fork").and_then(Value::as_bool) == Some(false) => Observation::Pr {
-                    found: false,
-                    merged: false,
-                    merge_commit: None,
-                },
-                Ok(_) => unreachable("the repository may be a fork, so a missing pull request proves nothing"),
-                Err(_) => unreachable("the repository cannot be read, so a missing pull request proves nothing"),
-            },
-            Err(ReadError::Unavailable(detail)) => Observation::Unreachable { detail },
+        let found = match reader.read(&path) {
+            Ok(answer) => pull_answer(expect, &answer),
+            Err(ReadError::NotFound) => Ok(None),
+            Err(ReadError::Unavailable(detail)) => return Observation::Unreachable { detail },
+        };
+        match found {
+            Ok(Some(seen)) => seen,
+            Ok(None) => absence(reader.read("").ok().as_ref()),
+            Err(why) => Observation::Unreachable { detail: why },
         }
     }
 }
@@ -209,11 +367,11 @@ impl PrProbe {
 impl Probe for PrProbe {
     fn observe<'a>(&'a self, _g: &'a LiveGrant, expect: &'a Expect) -> BoxFut<'a, Result<Observation, FailureCode>> {
         Box::pin(async move {
-            let Expect::Pr { repo, number, .. } = expect else {
+            if !matches!(expect, Expect::Pr { .. }) {
                 return Err(unknown());
-            };
-            let (probe, repo, number) = (self.clone(), repo.clone(), *number);
-            tokio::task::spawn_blocking(move || probe.observe_pr(&repo, number))
+            }
+            let (probe, expect) = (self.clone(), expect.clone());
+            tokio::task::spawn_blocking(move || probe.observe_expect(&expect))
                 .await
                 .map_err(|_| unknown())
         })
@@ -228,6 +386,11 @@ pub fn observe<'a>(g: &'a LiveGrant, expect: &'a Expect) -> BoxFut<'a, Result<Ob
                 let probe = HealthProbe::new().map_err(|_| unknown())?;
                 probe.observe(g, expect).await
             }
+            // A branch on a forge is read through the forge with the project's own access (the controller's probe
+            // service does that); `git ls-remote` is never run with such a remote.
+            Expect::Ref { remote, .. } if remote.starts_with(FORGE_REMOTE) => Ok(unreachable_because(
+                "a forge branch is read through the project's forge access",
+            )),
             Expect::Ref { .. } => {
                 let probe = RefProbe {
                     cwd: std::env::temp_dir(),
@@ -307,7 +470,9 @@ mod tests {
             Observation::Pr {
                 found: true,
                 merged: true,
-                merge_commit: Some(commit.clone())
+                merge_commit: Some(commit.clone()),
+                number: Some(7),
+                head: None,
             }
         );
         let open = probe(vec![(
@@ -322,7 +487,9 @@ mod tests {
             Observation::Pr {
                 found: true,
                 merged: false,
-                merge_commit: None
+                merge_commit: None,
+                number: Some(7),
+                head: None,
             },
             "an open pull request's tentative merge commit is not a merge"
         );
@@ -339,7 +506,9 @@ mod tests {
             Observation::Pr {
                 found: false,
                 merged: false,
-                merge_commit: None
+                merge_commit: None,
+                number: None,
+                head: None,
             }
         );
         let hidden = probe(vec![
@@ -389,6 +558,9 @@ mod tests {
             repo: "acme/demo".into(),
             number: 7,
             merge_commit: commit.clone(),
+            head: None,
+            source_branch: None,
+            target_branch: None,
         };
         let grant = kordlet_testkit::sut::test_grant();
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
@@ -410,6 +582,133 @@ mod tests {
             runtime.block_on(merged.observe(&grant, &health)).is_err(),
             "only a PR expectation"
         );
+    }
+
+    // An effect written before its merge ran has no number: its pull request is looked up by the exact source branch
+    // of its own repository into its target branch. One candidate is read as it is; none is absent only with a
+    // readable repository that is no fork; a pull request from a fork's branch of the same name, or into another
+    // branch, is not the effect's; two candidates prove nothing unless exactly one merged the exact head.
+    #[test]
+    fn a_pull_request_without_a_number_is_found_by_its_source_branch() {
+        let head = "b".repeat(40);
+        let commit = "c".repeat(40);
+        let expect = Expect::Pr {
+            repo: "acme/demo".into(),
+            number: 0,
+            merge_commit: String::new(),
+            head: Some(head.clone()),
+            source_branch: Some("kordlet/run-1".into()),
+            target_branch: Some("main".into()),
+        };
+        let path = pull_read(&expect).unwrap();
+        assert_eq!(
+            path,
+            "/pulls?state=all&head=acme%3Akordlet%2Frun-1&base=main&per_page=100"
+        );
+        let row = |number: u64, head_repo: &str, base_ref: &str, sha: &str, merged: bool| {
+            serde_json::json!({"number": number, "merged_at": merged.then_some("2026-01-01T00:00:00Z"),
+                "merge_commit_sha": commit, "head": {"ref": "kordlet/run-1", "sha": sha,
+                "repo": {"full_name": head_repo}}, "base": {"ref": base_ref, "repo": {"full_name": "acme/demo"}}})
+        };
+        let found = pull_answer(&expect, &serde_json::json!([row(12, "acme/demo", "main", &head, true)])).unwrap();
+        assert_eq!(
+            found,
+            Some(Observation::Pr {
+                found: true,
+                merged: true,
+                merge_commit: Some(commit.clone()),
+                number: Some(12),
+                head: Some(head.clone()),
+            })
+        );
+        let foreign = serde_json::json!([
+            row(3, "fork/demo", "main", &head, true),
+            row(4, "acme/demo", "dev", &head, true)
+        ]);
+        assert_eq!(pull_answer(&expect, &foreign).unwrap(), None, "not the effect's");
+        let two = serde_json::json!([
+            row(12, "acme/demo", "main", &"d".repeat(40), false),
+            row(13, "acme/demo", "main", &head, true)
+        ]);
+        assert!(matches!(
+            pull_answer(&expect, &two).unwrap(),
+            Some(Observation::Pr { number: Some(13), .. })
+        ));
+        let ambiguous = serde_json::json!([
+            row(12, "acme/demo", "main", &head, false),
+            row(13, "acme/demo", "main", &head, false)
+        ]);
+        assert!(pull_answer(&expect, &ambiguous).is_err());
+        assert!(pull_answer(&expect, &serde_json::json!({"message": "x"})).is_err());
+        assert!(matches!(
+            absence(Some(&serde_json::json!({"fork": false}))),
+            Observation::Pr { found: false, .. }
+        ));
+        assert!(matches!(absence(None), Observation::Unreachable { .. }));
+        // Through the blocking forge reader, end to end.
+        let listed = probe(vec![
+            (
+                "repos/acme/demo/pulls?state=all&head=acme%3Akordlet%2Frun-1&base=main&per_page=100",
+                0,
+                "[]".into(),
+            ),
+            ("repos/acme/demo", 0, r#"{"fork": false}"#.into()),
+        ]);
+        assert!(matches!(
+            listed.observe_expect(&expect),
+            Observation::Pr { found: false, .. }
+        ));
+        // Without a number and a source branch nothing can be read.
+        let blind = Expect::Pr {
+            repo: "acme/demo".into(),
+            number: 0,
+            merge_commit: String::new(),
+            head: None,
+            source_branch: None,
+            target_branch: None,
+        };
+        assert!(pull_read(&blind).is_err());
+    }
+
+    // A branch on the forge is read through the forge, never with `git ls-remote`.
+    #[test]
+    fn a_forge_branch_is_read_through_the_forge() {
+        let expect = Expect::Ref {
+            remote: format!("{FORGE_REMOTE}acme/demo"),
+            name: "refs/heads/release/1".into(),
+            head: "b".repeat(40),
+            tree: String::new(),
+            before: Some("a".repeat(40)),
+        };
+        assert_eq!(
+            branch_read(&expect),
+            Some(("acme/demo".to_string(), "/branches/release%2F1".to_string()))
+        );
+        assert_eq!(
+            branch_answer(&serde_json::json!({"commit": {"sha": "B".repeat(40)}})),
+            Observation::Ref {
+                head: Some("b".repeat(40)),
+                tree: None
+            }
+        );
+        assert!(matches!(
+            branch_answer(&serde_json::json!({"commit": {}})),
+            Observation::Unreachable { .. }
+        ));
+        let plain = Expect::Ref {
+            remote: "origin".into(),
+            name: "refs/heads/main".into(),
+            head: "b".repeat(40),
+            tree: String::new(),
+            before: None,
+        };
+        assert_eq!(branch_read(&plain), None);
+        let grant = kordlet_testkit::sut::test_grant();
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert!(matches!(
+            runtime.block_on(observe(&grant, &expect)),
+            Ok(Observation::Unreachable { .. })
+        ));
     }
 
     #[test]
@@ -478,6 +777,9 @@ mod tests {
             repo: "acme/demo".into(),
             number: 1,
             merge_commit: "c".repeat(40),
+            head: None,
+            source_branch: None,
+            target_branch: None,
         };
         assert_eq!(observe_health(&reply(200, "{}"), &other, None), None);
     }

@@ -369,7 +369,16 @@ fn merge(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -
         "merging",
         &format!("Merging the verified card into {label}"),
         Some("review"),
-    )
+    )?;
+    // `LandingTrain`: the card joins its target's train (the controller-side form); its merge step is claimed when
+    // the train lets it into the target's critical section. Off, nothing is written and the merge is v1's.
+    if work.ctx.flags.on(kordlet_types::Flag::LandingTrain) {
+        let run = work.run(run_id).ok_or(Rejection::NotFound)?;
+        let step_id = text(&job, "id").unwrap_or_default().to_string();
+        let events = work.seam(|c| crate::command::landing::board_enqueue(c, &run, &step_id));
+        work.extend(events);
+    }
+    Ok(())
 }
 
 /// What a lane state change writes besides the run: the card's lane and the reset of the autopilot throttle.

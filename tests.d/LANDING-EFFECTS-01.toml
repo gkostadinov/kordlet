@@ -1,0 +1,8 @@
+# Rust tests added by work package LANDING-EFFECTS-01 (flags EffectReconcile and LandingTrain made real: a merge attempt's effect is recorded with its lease and an uncertain merge is read back through the project's forge access before the owner is asked; a verified card joins its target's train at the merge step and its v1 merge step runs only inside the target's critical section), per crate. See docs/v2/README.md.
+package = "LANDING-EFFECTS-01"
+
+[added]
+kordlet-types = 1
+kordlet-domain = 10
+kordlet-targets = 2
+kordlet-controller = 2

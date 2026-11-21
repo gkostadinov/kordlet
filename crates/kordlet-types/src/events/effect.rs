@@ -22,6 +22,13 @@ pub struct EffectIntended {
     pub expect: Expect,
     #[serde(default)]
     pub run_id: Option<String>,
+    /// The step whose attempt performs the effect (a merge step), when a step does. Added later: an older effect has
+    /// none, and an effect without one leaves its payload as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    /// That step's attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<i64>,
 }
 
 /// An effect moved to another state.
@@ -111,11 +118,22 @@ pub enum Expect {
         tree: String,
         before: Option<String>,
     },
-    /// A merged pull request with that merge commit.
+    /// A merged pull request with that merge commit. An effect written before the merge ran knows neither the number
+    /// nor the merge commit: `number` is 0 and `merge_commit` empty, and the pull request is found by its exact
+    /// source branch, target branch and head instead (the fields below; an older effect has none of them).
     Pr {
         repo: String,
         number: u64,
         merge_commit: String,
+        /// The verified head the pull request must carry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<String>,
+        /// The source branch the pull request is opened from, in `repo`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_branch: Option<String>,
+        /// The branch it merges into.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_branch: Option<String>,
     },
     /// The health URL reports `revision`; `previous` is the revision that served before.
     Health {
@@ -137,6 +155,12 @@ pub enum Observation {
         found: bool,
         merged: bool,
         merge_commit: Option<String>,
+        /// The pull request's number, when one was found (a probe that looked it up by its source branch reports it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<u64>,
+        /// The head commit the pull request carries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<String>,
     },
     Health {
         status: u16,
@@ -185,6 +209,8 @@ mod tests {
                 idem_key: "deploy:run-1:r2".into(),
                 expect,
                 run_id: Some("run-1".into()),
+                step_id: Some("job-1".into()),
+                attempt: Some(2),
             })),
             EffectEvent::StateChanged(EffectStateChanged {
                 effect_id: "effect-1".into(),
@@ -203,5 +229,46 @@ mod tests {
         ] {
             assert_eq!(EffectEvent::decode(e.kind(), e.ver(), &e.payload()).unwrap(), e);
         }
+    }
+
+    // The read-back fields are left out when empty, so an older effect's payload is unchanged, and a payload written
+    // with them still decodes where they are not known (a reader ignores fields it does not know).
+    #[test]
+    fn the_read_back_fields_are_additive() {
+        let old = Expect::Pr {
+            repo: "acme/demo".into(),
+            number: 7,
+            merge_commit: "m".into(),
+            head: None,
+            source_branch: None,
+            target_branch: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            serde_json::json!({"kind": "pr", "repo": "acme/demo", "number": 7, "merge_commit": "m"})
+        );
+        let new: Expect = serde_json::from_value(serde_json::json!({"kind": "pr", "repo": "acme/demo", "number": 0,
+            "merge_commit": "", "head": "h", "source_branch": "s", "target_branch": "main"}))
+        .unwrap();
+        assert!(matches!(new, Expect::Pr { head: Some(ref h), .. } if h == "h"));
+        let seen: Observation = serde_json::from_value(
+            serde_json::json!({"kind": "pr", "found": true, "merged": true, "merge_commit": "m", "number": 9}),
+        )
+        .unwrap();
+        assert!(matches!(
+            seen,
+            Observation::Pr {
+                number: Some(9),
+                head: None,
+                ..
+            }
+        ));
+        let intended: EffectIntended = serde_json::from_value(serde_json::json!({"effect_id": "e", "kind": "merge",
+            "target": "t", "payload_sha256": "00", "idem_key": "k", "expect": serde_json::to_value(&old).unwrap()}))
+        .unwrap();
+        assert_eq!(
+            (intended.step_id, intended.attempt, intended.run_id),
+            (None, None, None)
+        );
     }
 }

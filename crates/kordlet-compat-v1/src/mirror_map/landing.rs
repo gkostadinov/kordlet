@@ -15,10 +15,17 @@ use crate::mirror::MirrorMap;
 /// Mirror mapping for the `landing` family of state.
 pub struct Map;
 
-/// The entries in their critical section, by id.
+/// The entries in their critical section, by id. An entry of the controller-side form (it holds a v1 merge step,
+/// `merge_step_id`) is not in flight for the handback: its push, pull request and merge are that v1 step's, which v1
+/// finishes itself (a running step keeps its lease, a pull request waiting for checks keeps its poll).
 pub fn in_flight(entries: &[EntityDoc]) -> Vec<String> {
     entries
         .iter()
+        .filter(|d| {
+            d.doc
+                .get(kordlet_domain::command::landing::MERGE_STEP)
+                .is_none_or(Value::is_null)
+        })
         .filter(|d| {
             d.doc
                 .get("state")
@@ -96,5 +103,9 @@ mod tests {
             doc("land-4", "parked"),
         ];
         assert_eq!(in_flight(&entries), ["land-2"]);
+        // A controller-side entry holds a v1 merge step that v1 finishes itself: it holds no handback.
+        let mut held = doc("land-5", "pushing");
+        held.doc["merge_step_id"] = json!("job-merge");
+        assert!(in_flight(&[held]).is_empty());
     }
 }

@@ -12,8 +12,9 @@ use kordlet_types::{EntityDoc, Envelope, Event, Flag, Flags, IndexArg, NewEvent,
 use serde_json::{Value, json};
 
 use crate::config::Config;
-use crate::engine::{Ctx, Decision, Rejection, Submission};
+use crate::engine::{Actor, Command, Ctx, Decision, Rejection, Submission};
 use crate::entities::landing::{CARD_INDEX, KIND, TARGET_INDEX};
+use crate::entities::step::Step;
 use crate::landing::{LandingAction, LandingEntry, LandingObservation, LandingState, Train, advance_landing};
 use crate::view::View;
 
@@ -42,6 +43,9 @@ pub enum Cmd {
         delta_base: String,
         delta_head: String,
     },
+    /// The controller-side form of `target`'s train follows its merge steps ([`sync`]): an entry whose step landed
+    /// lands, one whose step ended otherwise leaves the train, and the next entry is let into the critical section.
+    Sync { target: String },
 }
 
 /// Whether a value is a commit id: 7 to 64 lowercase hex characters. Checked before anything reaches Git, so no
@@ -158,6 +162,8 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                     entry: serde_json::to_value(&entry).unwrap_or(Value::Null),
                     queued_at: ctx.now,
                     delta_ref,
+                    merge_step_id: None,
+                    run_id: None,
                 }),
             )]);
             reply(&mut d, entry, vec![LandingAction::Observe]);
@@ -203,6 +209,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             reply(&mut d, entry, actions);
             Ok(d)
         }
+        Cmd::Sync { target } => Ok(Decision::events(sync(ctx, &target))),
         Cmd::Resume { entry_id } => {
             let doc = ctx.view.entity(KIND, &entry_id).ok_or(Rejection::NotFound)?;
             let mut entry = entry_of(&doc).ok_or_else(|| Rejection::Conflict("The entry cannot be read".into()))?;
@@ -231,6 +238,12 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &LandingEvent) {
             map.insert("delta_base".into(), e.entry.get("base").cloned().unwrap_or(Value::Null));
             map.insert("delta_head".into(), e.entry.get("head").cloned().unwrap_or(Value::Null));
             map.insert("delta_ref".into(), json!(e.delta_ref));
+            if let Some(step_id) = &e.merge_step_id {
+                map.insert(MERGE_STEP.into(), json!(step_id));
+            }
+            if let Some(run_id) = &e.run_id {
+                map.insert("run_id".into(), json!(run_id));
+            }
             &e.entry
         }
         LandingEvent::Advanced(a) => {
@@ -261,7 +274,309 @@ pub(crate) fn react(
     flags: &Flags,
     config: &Config,
 ) -> Vec<Submission> {
-    let _ = (view, applied, now, flags, config);
+    let _ = (now, config);
+    if !flags.on(Flag::LandingTrain) {
+        return Vec::new();
+    }
+    let mut out: Vec<Submission> = Vec::new();
+    for env in applied.iter().filter(|e| e.kind == "step.fields_set") {
+        let Some(step) = env
+            .payload
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| view.step(id))
+        else {
+            continue;
+        };
+        if step.stage() != "merge" {
+            continue;
+        }
+        for doc in entries_of_step(view, &step) {
+            let Some(target) = doc.doc.get("target").and_then(Value::as_str) else {
+                continue;
+            };
+            let submission = Submission::new(
+                Command::Landing(Cmd::Sync {
+                    target: target.to_string(),
+                }),
+                Actor::new("system"),
+            );
+            if !out.contains(&submission) {
+                out.push(submission);
+            }
+        }
+    }
+    out
+}
+
+// --------------------------------------------------------------------- the controller-side form (P4-05)
+
+/// The document field that makes an entry the controller-side form of the train: the v1 merge step it holds.
+pub const MERGE_STEP: &str = "merge_step_id";
+
+/// Rounds of [`sync`] per decision: each lands or ejects at most one entry per target and admits the next.
+const SYNC_ROUNDS: usize = 8;
+
+/// A target's name on the train: the project's forge repository (or the project) and the branch.
+pub fn target_of(project: &Value, project_id: &str, branch: &str) -> String {
+    let repo = project
+        .get("github_repo")
+        .and_then(Value::as_str)
+        .filter(|r| !r.is_empty())
+        .unwrap_or(project_id);
+    format!("{repo}#{branch}")
+}
+
+/// The open controller-side entries that hold merge step `step`.
+fn entries_of_step(view: &dyn View, step: &Step) -> Vec<EntityDoc> {
+    let Some(card_id) = view.run(step.run_id()).and_then(|r| r.card_id.get().cloned()) else {
+        return Vec::new();
+    };
+    view.query(CARD_INDEX, &[IndexArg::from(card_id.as_str())])
+        .into_iter()
+        .filter(|d| d.doc.get(MERGE_STEP).and_then(Value::as_str) == Some(step.id()))
+        .collect()
+}
+
+/// Whether the train holds merge step `step` back (flag `LandingTrain`): its controller-side entry has not entered
+/// its target's critical section yet. A step whose entry landed, left the train or was parked is v1's again.
+///
+/// Only an entry that is still alive holds the step back: one in the critical section, or ahead of it in queue order,
+/// whose own merge step is still queued or running (an entry the service drives counts by its state alone). An
+/// entry whose merge step ended while nobody synced the train (after a handback, say) holds nothing; the next
+/// [`sync`] lands or removes it.
+pub fn holds(view: &dyn View, flags: &Flags, step: &Step) -> bool {
+    if !flags.on(Flag::LandingTrain) || step.stage() != "merge" {
+        return false;
+    }
+    let waiting = |e: &LandingEntry| {
+        !e.state.is_final()
+            && !e.state.is_critical()
+            && !matches!(e.state, LandingState::Parked | LandingState::Conflict)
+    };
+    let Some(own) = entries_of_step(view, step)
+        .iter()
+        .filter_map(|d| entry_of(&d.doc))
+        .find(waiting)
+    else {
+        return false;
+    };
+    let alive = |doc: &EntityDoc| match doc.doc.get(MERGE_STEP).and_then(Value::as_str) {
+        Some(id) => view.step(id).is_some_and(|s| {
+            matches!(
+                s.to_v1().get("status").and_then(Value::as_str),
+                Some("queued" | "running")
+            )
+        }),
+        None => true,
+    };
+    let mut docs = view.query(TARGET_INDEX, &[IndexArg::from(own.target.as_str())]);
+    docs.sort_by(|a, b| {
+        let at = |d: &EntityDoc| d.doc.get("queued_at").and_then(Value::as_i64).unwrap_or(0);
+        at(a).cmp(&at(b)).then_with(|| a.id.cmp(&b.id))
+    });
+    let mut ahead = true;
+    docs.iter().any(|doc| {
+        if doc.id == own.id {
+            ahead = false;
+            return false;
+        }
+        let Some(other) = entry_of(&doc.doc) else {
+            return false;
+        };
+        let blocks = other.state.is_critical() || (ahead && waiting(&other));
+        blocks && alive(doc)
+    })
+}
+
+/// Puts a card whose verified run just queued its v1 merge step on its target's train (flag `LandingTrain`): the
+/// controller-side form. The step's own merge (any policy: a pull request through the forge, or a direct push) is
+/// unchanged; the train only lets one merge step per target run at a time, in queue order, so two verified cards
+/// never invalidate each other at push time. An earlier open entry of the card on the same target is superseded.
+/// The first entry of an idle train is let in at once ([`sync`]). Nothing when the run has no exact base and head.
+pub fn board_enqueue(ctx: &mut Ctx<'_>, run: &serde_json::Map<String, Value>, step_id: &str) -> Vec<NewEvent> {
+    if !ctx.flags.on(Flag::LandingTrain) {
+        return Vec::new();
+    }
+    let text = |k: &str| run.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let (run_id, card_id, branch, project_id) = (text("id"), text("card_id"), text("target_branch"), text("project"));
+    let base = text("base_commit");
+    let head = Some(text("verified_commit"))
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| text("tested_commit"));
+    if [&run_id, &card_id, &branch].iter().any(|s| s.is_empty()) || !is_sha(&base) || !is_sha(&head) {
+        return Vec::new();
+    }
+    let project = crate::config::effective_project(ctx.view, ctx.config, &project_id)
+        .map(|p| p.to_v1())
+        .unwrap_or(Value::Null);
+    let target = target_of(&project, &project_id, &branch);
+    let mut out: Vec<NewEvent> = ctx
+        .view
+        .query(CARD_INDEX, &[IndexArg::from(card_id.as_str())])
+        .iter()
+        .filter_map(|d| entry_of(&d.doc))
+        .filter(|e| e.target == target && !e.state.is_final())
+        .map(|e| {
+            leave(
+                e,
+                json!({"kind": "superseded", "merge_step_id": step_id}),
+                "a newer merge of the card replaced it",
+            )
+        })
+        .collect();
+    let id = new_id("land", ctx.now, ctx.entropy);
+    let entry = LandingEntry::new(&id, &card_id, &target, &base, &head);
+    out.push(event(
+        &id,
+        LandingEvent::Enqueued(LandingEnqueued {
+            entry: serde_json::to_value(&entry).unwrap_or(Value::Null),
+            queued_at: ctx.now,
+            delta_ref: None,
+            merge_step_id: Some(step_id.to_string()),
+            run_id: Some(run_id),
+        }),
+    ));
+    let more = crate::engine::on_top(ctx, &out, |c| sync(c, &target));
+    out.extend(more);
+    out
+}
+
+/// An entry leaves the train: its merge step ended without landing (or was replaced), and the step's own v1
+/// handling (failure routing, recovery, destination update, the owner) owns the card from here.
+fn leave(mut entry: LandingEntry, observation: Value, reason: &str) -> NewEvent {
+    entry.state = LandingState::Ejected;
+    let actions = vec![LandingAction::Eject {
+        reason: reason.to_string(),
+    }];
+    advanced(&entry, observation, &actions)
+}
+
+/// Feeds observations to an entry through the train's state machine, one `landing.advanced` per step.
+fn feed(entry: &mut LandingEntry, observations: &[LandingObservation], may_enter: bool) -> Vec<NewEvent> {
+    observations
+        .iter()
+        .map(|o| {
+            let actions = advance_landing(entry, o, may_enter);
+            advanced(entry, serde_json::to_value(o).unwrap_or(Value::Null), &actions)
+        })
+        .collect()
+}
+
+/// The controller-side form of `target`'s train follows its v1 merge steps:
+///
+/// - an entry in the critical section whose merge step succeeded has landed (pushed, its pull request merged after
+///   its checks, the merge proved by the step's receipt, which the run's completion still checks as v1 does);
+/// - one whose merge step ended any other way (failed, blocked, lost, cancelled, gone) leaves the train, and v1's
+///   handling of that step goes on as before (a moved destination's catch-up, CI repair, the owner's reconciliation);
+/// - a queued entry whose merge step was cancelled or gone leaves the train;
+/// - the first queued entry may then enter: the run's own Test and Review steps verified its head on its base, so it
+///   moves through `testing` (the full trusted set ran in the run) into `pushing`, and its merge step may be claimed.
+///   A step that was claimed before its entry moved (no live entry held it, [`holds`]) is let in the same way and
+///   followed from there; one claimed while a live entry held the section leaves the train.
+///
+/// A merge step that is still queued or running keeps its entry where it is (a pull request waiting for checks
+/// holds the critical section). Entries the landing service drives itself are left alone.
+pub fn sync(ctx: &mut Ctx<'_>, target: &str) -> Vec<NewEvent> {
+    let mut out: Vec<NewEvent> = Vec::new();
+    for _ in 0..SYNC_ROUNDS {
+        let step = crate::engine::on_top(ctx, &out, |c| sync_once(c.view, target));
+        if step.is_empty() {
+            break;
+        }
+        out.extend(step);
+    }
+    out
+}
+
+fn sync_once(view: &dyn View, target: &str) -> Vec<NewEvent> {
+    let train = train(view, target);
+    let mut docs = view.query(TARGET_INDEX, &[IndexArg::from(target)]);
+    docs.sort_by(|a, b| {
+        let at = |d: &EntityDoc| d.doc.get("queued_at").and_then(Value::as_i64).unwrap_or(0);
+        at(a).cmp(&at(b)).then_with(|| a.id.cmp(&b.id))
+    });
+    for doc in &docs {
+        let Some(step_id) = doc.doc.get(MERGE_STEP).and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(mut entry) = entry_of(&doc.doc) else {
+            continue;
+        };
+        if entry.state.is_final() || entry.state == LandingState::Parked {
+            continue;
+        }
+        let step = view.step(step_id);
+        let status = step
+            .as_ref()
+            .map(|s| {
+                s.to_v1()
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "gone".into());
+        let ended = |status: &str| json!({"kind": "merge_step_ended", "merge_step_id": step_id, "status": status});
+        if entry.state.is_critical() {
+            match status.as_str() {
+                "queued" | "running" => continue,
+                "succeeded" => {
+                    let merge = step
+                        .as_ref()
+                        .and_then(|s| s.to_v1().pointer("/result/data/merge").cloned())
+                        .unwrap_or(Value::Null);
+                    let commit = merge
+                        .get("merge_commit")
+                        .and_then(Value::as_str)
+                        .unwrap_or(entry.head.as_str())
+                        .to_string();
+                    let number = merge.get("pr_number").and_then(Value::as_u64).unwrap_or(0);
+                    return feed(
+                        &mut entry,
+                        &[
+                            LandingObservation::Pushed,
+                            LandingObservation::PrOpened { number },
+                            LandingObservation::ChecksPassed,
+                            LandingObservation::Merged { commit },
+                            LandingObservation::Proved { ok: true },
+                        ],
+                        true,
+                    );
+                }
+                other => {
+                    return vec![leave(
+                        entry,
+                        ended(other),
+                        "the merge step ended without landing; its own handling owns the card",
+                    )];
+                }
+            }
+        }
+        match status.as_str() {
+            // A step claimed (or even finished) between the train's moves, because no live entry held it, is let in
+            // first and followed from there.
+            "queued" | "running" | "succeeded" if train.may_enter(&entry.id) => {
+                let base = entry.base.clone();
+                return feed(
+                    &mut entry,
+                    &[
+                        LandingObservation::TargetHead { head: base },
+                        LandingObservation::TestsPassed,
+                    ],
+                    true,
+                );
+            }
+            "queued" => {}
+            other => {
+                return vec![leave(
+                    entry,
+                    ended(other),
+                    "the merge step was not taken through the train; its own handling owns the card",
+                )];
+            }
+        }
+    }
     Vec::new()
 }
 
@@ -508,5 +823,197 @@ mod tests {
             (doc["delta_base"].as_str(), doc["delta_head"].as_str()),
             (Some("c1c1c1c"), Some("d2d2d2d"))
         );
+    }
+
+    // ------------------------------------------------------------------- the controller-side form
+
+    mod controller_side {
+        use kordlet_types::Flag;
+        use serde_json::{Value, json};
+
+        use crate::command::landing::{CARD_INDEX, KIND, MERGE_STEP, board_enqueue, entry_of, holds, sync, target_of};
+        use crate::entities::run::Run;
+        use crate::entities::step::Step;
+        use crate::landing::LandingState;
+        use crate::pipeline::testing::{A40, B40, World, demo_project};
+        use crate::view::View;
+
+        const TARGET: &str = "acme/demo#main";
+
+        fn world() -> World {
+            let mut project = demo_project();
+            project["github_repo"] = json!("acme/demo");
+            let mut world = World::with_project(project);
+            world.flags.set(Flag::LandingTrain, true);
+            world
+        }
+
+        /// A verified card whose run queued its merge step, put on the train as the board's merge lane does.
+        fn verified(world: &mut World, n: u8) -> String {
+            let (run_id, step_id) = (format!("run-{n}"), format!("job-{n}"));
+            let run = json!({"id": run_id, "project": "demo", "status": "merging", "card_id": format!("card-{n}"),
+                "base_commit": A40, "verified_commit": B40, "target_branch": "main", "cycle": 0});
+            world.view.put(&Run::from_v1(&run).unwrap());
+            set_step(world, &step_id, &run_id, json!({"status": "queued"}));
+            let events = board_enqueue(&mut world.ctx(), run.as_object().unwrap(), &step_id);
+            world.apply(&events);
+            step_id
+        }
+
+        fn set_step(world: &mut World, id: &str, run_id: &str, patch: Value) {
+            let mut doc = world.view.step(id).map(|s| s.to_v1()).unwrap_or_else(
+                || json!({"id": id, "run_id": run_id, "project": "demo", "stage": "merge", "cycle": 0}),
+            );
+            for (k, v) in patch.as_object().unwrap() {
+                doc[k] = v.clone();
+            }
+            world.view.put(&Step::from_v1(&doc).unwrap());
+        }
+
+        fn state_of(world: &World, card: &str) -> LandingState {
+            let docs = world.view.query(CARD_INDEX, &[kordlet_types::IndexArg::from(card)]);
+            let mut entries: Vec<_> = docs.iter().filter_map(|d| entry_of(&d.doc)).collect();
+            entries.sort_by(|a, b| a.id.cmp(&b.id));
+            entries.last().unwrap().state
+        }
+
+        fn held(world: &World, step: &str) -> bool {
+            holds(&world.view, &world.flags, &world.view.step(step).unwrap())
+        }
+
+        fn synced(world: &mut World) {
+            let events = sync(&mut world.ctx(), TARGET);
+            world.apply(&events);
+        }
+
+        // Two verified cards for one target: the first enters the critical section at once and its merge step may
+        // be claimed; the second waits with its step held. A pull request that waits for its checks keeps the
+        // section; once the first lands, the second is let in; a merge step that ends without landing leaves the
+        // train and is v1's again.
+        #[test]
+        fn one_merge_step_per_target_runs_at_a_time_in_queue_order() {
+            let mut w = world();
+            assert_eq!(target_of(&json!({"github_repo": "acme/demo"}), "demo", "main"), TARGET);
+            let first = verified(&mut w, 1);
+            assert_eq!(state_of(&w, "card-1"), LandingState::Pushing);
+            assert!(!held(&w, &first));
+            w.now = kordlet_types::TsUs(w.now.0 + 1);
+            let second = verified(&mut w, 2);
+            assert_eq!(state_of(&w, "card-2"), LandingState::Queued);
+            assert!(held(&w, &second), "the second card waits its turn");
+            let doc = w
+                .view
+                .query(CARD_INDEX, &[kordlet_types::IndexArg::from("card-2")])
+                .remove(0);
+            assert_eq!(doc.doc[MERGE_STEP], json!(second));
+            assert_eq!(doc.doc["target"], TARGET);
+
+            // A running merge, and a pull request queued again to wait for its checks, hold the section.
+            set_step(&mut w, &first, "run-1", json!({"status": "running"}));
+            synced(&mut w);
+            set_step(
+                &mut w,
+                &first,
+                "run-1",
+                json!({"status": "queued", "result": {"ok": false, "error": "publication_pending"}}),
+            );
+            synced(&mut w);
+            assert_eq!(state_of(&w, "card-1"), LandingState::Pushing);
+            assert!(!held(&w, &first), "its own poll is not held");
+            assert!(held(&w, &second));
+
+            // The first lands: the second is let in.
+            set_step(
+                &mut w,
+                &first,
+                "run-1",
+                json!({"status": "succeeded", "result": {"ok": true, "data": {"merge": {"merged": true,
+                    "pr_number": 7, "merge_commit": "c".repeat(40), "head": B40}}}}),
+            );
+            synced(&mut w);
+            assert_eq!(state_of(&w, "card-1"), LandingState::Landed);
+            assert_eq!(state_of(&w, "card-2"), LandingState::Pushing);
+            assert!(!held(&w, &second));
+            let landed = w
+                .view
+                .query(CARD_INDEX, &[kordlet_types::IndexArg::from("card-1")])
+                .remove(0);
+            assert_eq!(landed.doc["last_actions"], json!([]));
+
+            // The second's merge fails: it leaves the train and its step is v1's (its own failure handling).
+            set_step(&mut w, &second, "run-2", json!({"status": "failed"}));
+            synced(&mut w);
+            assert_eq!(state_of(&w, "card-2"), LandingState::Ejected);
+            assert!(!held(&w, &second));
+            assert!(sync(&mut w.ctx(), TARGET).is_empty(), "a settled train writes nothing");
+        }
+
+        // A queued entry whose merge step was cancelled leaves the train, and the next one goes in; a card merged
+        // again replaces its earlier entry. With the flag off, or without exact revisions, nothing is written and
+        // nothing is held.
+        #[test]
+        fn a_cancelled_or_replaced_merge_leaves_the_train_and_the_flag_off_is_v1() {
+            let mut w = world();
+            let first = verified(&mut w, 1);
+            w.now = kordlet_types::TsUs(w.now.0 + 1);
+            let second = verified(&mut w, 2);
+            w.now = kordlet_types::TsUs(w.now.0 + 1);
+            let third = verified(&mut w, 3);
+            set_step(&mut w, &second, "run-2", json!({"status": "cancelled"}));
+            synced(&mut w);
+            assert_eq!(state_of(&w, "card-2"), LandingState::Ejected);
+            assert!(held(&w, &third), "the first still holds the section");
+            set_step(&mut w, &first, "run-1", json!({"status": "lost"}));
+            synced(&mut w);
+            assert_eq!(state_of(&w, "card-1"), LandingState::Ejected);
+            assert_eq!(state_of(&w, "card-3"), LandingState::Pushing);
+            assert!(!held(&w, &third));
+            // The third card's merge is queued again in a new step: its earlier entry is replaced.
+            let run = w.view.run("run-3").unwrap().to_v1();
+            set_step(&mut w, "job-3b", "run-3", json!({"status": "queued"}));
+            let events = board_enqueue(&mut w.ctx(), run.as_object().unwrap(), "job-3b");
+            w.apply(&events);
+            let entries: Vec<_> = w
+                .view
+                .query(CARD_INDEX, &[kordlet_types::IndexArg::from("card-3")])
+                .iter()
+                .filter_map(|d| entry_of(&d.doc))
+                .filter(|e| !e.state.is_final())
+                .collect();
+            assert_eq!(entries.len(), 1, "one open entry per card and target");
+            assert!(!held(&w, "job-3b"));
+
+            let mut off = world();
+            off.flags.set(Flag::LandingTrain, false);
+            let step = verified(&mut off, 1);
+            assert_eq!(off.view.docs_of(&KIND).count(), 0);
+            assert!(!held(&off, &step));
+            let mut bare = world();
+            let run = json!({"id": "run-9", "project": "demo", "card_id": "card-9", "target_branch": "main",
+                "base_commit": A40});
+            assert!(board_enqueue(&mut bare.ctx(), run.as_object().unwrap(), "job-9").is_empty());
+        }
+
+        // An entry whose merge step ended while nobody synced the train (v1 finished it after a handback) holds
+        // nothing, so no step waits behind a stale entry; the next sync lands it and lets in the step that went ahead.
+        #[test]
+        fn a_stale_entry_holds_nothing_and_the_next_sync_catches_up() {
+            let mut w = world();
+            let first = verified(&mut w, 1);
+            w.now = kordlet_types::TsUs(w.now.0 + 1);
+            let second = verified(&mut w, 2);
+            assert!(held(&w, &second));
+            set_step(
+                &mut w,
+                &first,
+                "run-1",
+                json!({"status": "succeeded", "result": {"ok": true, "data": {"merge": {"merged": true}}}}),
+            );
+            assert!(!held(&w, &second), "a finished step's entry holds nothing");
+            set_step(&mut w, &second, "run-2", json!({"status": "running"}));
+            synced(&mut w);
+            assert_eq!(state_of(&w, "card-1"), LandingState::Landed);
+            assert_eq!(state_of(&w, "card-2"), LandingState::Pushing);
+        }
     }
 }

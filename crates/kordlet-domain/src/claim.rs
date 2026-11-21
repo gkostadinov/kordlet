@@ -309,6 +309,10 @@ fn scan(
         if run.is_terminal() && !after_completion(&job) {
             continue;
         }
+        // `LandingTrain`: a merge step waits until its card's entry may enter the target's critical section.
+        if work.with(|c| crate::command::landing::holds(c.view, c.flags, &step)) {
+            continue;
+        }
         if number(&job, "recovery_not_before", 0.0).max(number(&job, "publication_not_before", 0.0)) > now {
             continue;
         }
@@ -498,6 +502,9 @@ fn grant(
     };
     let mut job = dict(&step);
     if status_of(&step) != "queued" || paused(work) || (run.is_terminal() && !after_completion(&job)) {
+        return Ok(no_job(std::mem::take(&mut work.events)));
+    }
+    if work.with(|c| crate::command::landing::holds(c.view, c.flags, &step)) {
         return Ok(no_job(std::mem::take(&mut work.events)));
     }
     let pending_id = object(&job, "routing_pending").get("id").cloned();
@@ -760,6 +767,16 @@ fn grant(
         ]),
         Some(run.id()),
     );
+    // `EffectReconcile`: a merge attempt's effect is written down with its lease, before the worker can act on it.
+    if work.ctx.flags.on(kordlet_types::Flag::EffectReconcile) && step.stage() == "merge" {
+        let head = workspace
+            .get("expected_commit")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let head = head.to_string();
+        let leased = job.clone();
+        work.part(|c| crate::command::effect::record_claim(c, &run, &leased, attempt, &head, worker_id));
+    }
     let mut claimed = job;
     claimed.remove("lease_token_sha256");
     claimed.insert("lease_token".into(), Value::from(token.as_str()));

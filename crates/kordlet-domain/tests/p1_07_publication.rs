@@ -1000,6 +1000,122 @@ mod publication {
         );
     }
 
+    /// `EffectReconcile` (P4-03): the merge attempt's effect, recorded at its claim, made uncertain by a failed
+    /// attempt (v1 blocks the run), then read back. Answers the effect's id.
+    fn uncertain_merge(w: &mut World) -> String {
+        use kordlet_domain::command::effect::{Cmd, effect_of_attempt, record_claim};
+        use kordlet_domain::engine::{Actor, Command, Submission, decide};
+        w.flags.set(kordlet_types::Flag::EffectReconcile, true);
+        let run = w.run();
+        let step = w.step("job-merge").to_v1();
+        let events = record_claim(&mut w.ctx(), &run, step.as_object().unwrap(), 1, &head(), "worker-1");
+        w.view.apply_events(&events);
+        let id = effect_of_attempt(&w.view, "job-merge", 1).unwrap().id;
+        w.patch_step(
+            "job-merge",
+            json!({"status": "failed", "result": {"ok": false, "summary": "the merge helper was cut off"}}),
+        );
+        w.patch_run(json!({"status": "blocked"}));
+        let mark = Cmd::Mark {
+            effect_id: id.clone(),
+            to: kordlet_domain::effect::EffectState::Unknown,
+            reason: kordlet_domain::command::effect::WORKER_REPORTED.into(),
+        };
+        let d = decide(
+            &mut w.ctx(),
+            Submission::new(Command::Effect(mark), Actor::new("system")),
+        )
+        .unwrap();
+        w.apply(&d);
+        id
+    }
+
+    fn read_back(w: &mut World, id: &str, observation: kordlet_types::events::effect::Observation) {
+        use kordlet_domain::command::effect::Cmd;
+        use kordlet_domain::engine::{Actor, Command, Submission, decide};
+        let observe = Cmd::Observe {
+            effect_id: id.into(),
+            observation,
+        };
+        let d = decide(
+            &mut w.ctx(),
+            Submission::new(Command::Effect(observe), Actor::new("system")),
+        )
+        .unwrap();
+        w.apply(&d);
+    }
+
+    // A read-back that finds the exact pull request merged from the verified head does what the owner's
+    // reconciliation of that pull request does: the same merge step is queued once more to verify it and write its
+    // proof, through the operator path of `_publication_wait` with the controller's own forge read.
+    #[test]
+    fn a_read_back_that_finds_the_merged_pull_request_verifies_it_as_the_owner_would() {
+        use kordlet_domain::command::effect::settle_with;
+        use kordlet_types::events::effect::Observation;
+        let mut w = World::new();
+        let fake = Fake::default();
+        let id = uncertain_merge(&mut w);
+        read_back(
+            &mut w,
+            &id,
+            Observation::Pr {
+                found: true,
+                merged: true,
+                merge_commit: Some("c".repeat(40)),
+                number: Some(7),
+                head: Some(head()),
+            },
+        );
+        let decision = settle_with(&fake, &mut w.ctx(), &id).unwrap();
+        assert!(
+            kinds(&decision.events).contains(&"publication.reconciled".to_string()),
+            "{:?}",
+            kinds(&decision.events)
+        );
+        assert_eq!(
+            v1_data(&decision.events, "publication.waiting")["operator"],
+            json!(true)
+        );
+        w.apply(&decision);
+        let step = w.step("job-merge").to_v1();
+        assert_eq!(step["status"], "queued");
+        assert_eq!(step["publication_pending"]["pr_number"], 7);
+        assert_eq!(step["publication_pending"]["phase"], "reconciling");
+        assert_eq!(step["publication_pending"]["head"], json!(head()));
+        let run = w.run().to_v1();
+        assert_eq!(run["status"], "merging");
+        assert_eq!(run["summary"], "Verifying the known GitHub PR");
+        // The run moved on: the same verdict, settled again, changes nothing.
+        assert!(settle_with(&fake, &mut w.ctx(), &id).unwrap().events.is_empty());
+    }
+
+    // A read-back of a merged pull request of another head, or one still open, never verifies anything: the blocked
+    // run stays the owner's.
+    #[test]
+    fn a_read_back_of_another_head_or_an_open_pull_request_leaves_the_run_to_the_owner() {
+        use kordlet_domain::command::effect::settle_with;
+        use kordlet_types::events::effect::Observation;
+        for (merged, seen_head) in [(true, "d".repeat(40)), (false, head())] {
+            let mut w = World::new();
+            let fake = Fake::default();
+            let id = uncertain_merge(&mut w);
+            read_back(
+                &mut w,
+                &id,
+                Observation::Pr {
+                    found: true,
+                    merged,
+                    merge_commit: merged.then(|| "c".repeat(40)),
+                    number: Some(7),
+                    head: Some(seen_head),
+                },
+            );
+            assert!(settle_with(&fake, &mut w.ctx(), &id).unwrap().events.is_empty());
+            assert_eq!(w.step("job-merge").to_v1()["status"], "failed");
+            assert_eq!(w.run().to_v1()["status"], "blocked");
+        }
+    }
+
     #[test]
     fn the_poll_budget_is_kept_across_polls_and_never_reset() {
         // test_publication_wait.py::test_poll_budget_is_not_reset_by_another_successful_pending_command

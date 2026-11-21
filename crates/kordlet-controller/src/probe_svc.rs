@@ -62,6 +62,8 @@ pub struct Read {
     pub effect_id: String,
     /// The last read of the schedule: one skipped now ends the effect `node_unreachable`.
     pub last: bool,
+    /// Its place in the schedule, from 0.
+    pub n: usize,
 }
 
 impl Due {
@@ -78,6 +80,7 @@ impl Due {
                 out.push(Read {
                     effect_id: id.clone(),
                     last: kordlet_domain::effect::read_back_at(reads + 1).is_none(),
+                    n: reads,
                 });
             }
         }
@@ -421,7 +424,7 @@ pub async fn sweep(
     let ids: Vec<String> = found.iter().map(|(id, _, _)| id.clone()).collect();
     let config = handle.config();
     for read in due.due(&ids, now) {
-        let id = read.effect_id;
+        let id = read.effect_id.clone();
         let Some((_, doc, expect)) = found.iter().find(|(e, _, _)| *e == id) else {
             continue;
         };
@@ -429,7 +432,28 @@ pub async fn sweep(
             let live = handle.live();
             probe_target(&*live, &config.domain, doc, expect)
         };
+        let forge = through_forge(expect);
         let observation = match origin {
+            Origin::Controller if forge => {
+                let github = handle
+                    .service_state(crate::github::SERVICE)
+                    .and_then(|s| s.downcast::<crate::github::GitHubService>().ok());
+                let api = github.and_then(|service| {
+                    let live = handle.live();
+                    let project = doc
+                        .get("run_id")
+                        .and_then(Value::as_str)
+                        .and_then(|r| live.run(r))
+                        .map(|r| r.project().to_string())?;
+                    service.project_api(&*live, &project).ok()
+                });
+                match api {
+                    Some(api) => observe_through(&api, expect).await,
+                    None => Observation::Unreachable {
+                        detail: "the effect's project has no forge access here".into(),
+                    },
+                }
+            }
             Origin::Controller => match kordlet_targets::probe::observe(grant, expect).await {
                 Ok(o) => o,
                 Err(_) => Observation::Unreachable {
@@ -450,7 +474,78 @@ pub async fn sweep(
             Origin::Unresolved(why) if read.last => Observation::OriginUnresolved { detail: why },
             Origin::Unresolved(_) => continue,
         };
+        if !taken(expect, &observation, &read, forge) {
+            continue;
+        }
         let _ = observe(handle, id, observation, "system").await;
+    }
+}
+
+/// Whether a read is submitted now or skipped for a later one of the schedule: an `absent` before
+/// [`kordlet_domain::effect::ABSENT_FROM_READ`] is not yet proof, and a forge that could not be read now may answer
+/// at the next read. The last read is always taken.
+pub fn taken(expect: &Expect, observation: &Observation, read: &Read, forge: bool) -> bool {
+    if read.last {
+        return true;
+    }
+    if forge && matches!(observation, Observation::Unreachable { .. }) {
+        return false;
+    }
+    !(kordlet_domain::effect::reconcile(expect, observation) == kordlet_domain::effect::Verdict::Absent
+        && read.n < kordlet_domain::effect::ABSENT_FROM_READ)
+}
+
+/// The forge read an expectation needs, if it is read through the project's forge access: a pull request, or a
+/// branch on a `github:` remote.
+pub fn through_forge(expect: &Expect) -> bool {
+    match expect {
+        Expect::Pr { .. } => true,
+        Expect::Ref { .. } => kordlet_targets::probe::branch_read(expect).is_some(),
+        Expect::Health { .. } => false,
+    }
+}
+
+/// Reads a pull request or forge-branch expectation back through the project's own forge access (the read
+/// `crate::github` performs for every controller read of the forge, with the project's token, CLI or none).
+pub async fn observe_through(api: &crate::github::GitHubApi, expect: &Expect) -> Observation {
+    use kordlet_targets::probe::{absence, branch_answer, branch_read, pull_answer, pull_read};
+    let unreachable = |detail: &str| Observation::Unreachable {
+        detail: detail.to_string(),
+    };
+    let not_found = |e: &crate::github::ForgeError| e.kind == crate::github::ForgeErrorKind::NotFound;
+    match expect {
+        Expect::Pr { repo, .. } => {
+            if !api.repo().is_some_and(|r| r.eq_ignore_ascii_case(repo)) {
+                return unreachable("the effect's repository is not the project's");
+            }
+            let path = match pull_read(expect) {
+                Ok(path) => path,
+                Err(why) => return Observation::Unreachable { detail: why },
+            };
+            let found = match api.read(&path).await {
+                Ok(answer) => pull_answer(expect, &answer),
+                Err(e) if not_found(&e) => Ok(None),
+                Err(e) => return unreachable(e.message),
+            };
+            match found {
+                Ok(Some(seen)) => seen,
+                Ok(None) => absence(api.read("").await.ok().as_ref()),
+                Err(why) => Observation::Unreachable { detail: why },
+            }
+        }
+        Expect::Ref { .. } => {
+            let Some((repo, path)) = branch_read(expect) else {
+                return unreachable("the effect names no forge branch");
+            };
+            if !api.repo().is_some_and(|r| r.eq_ignore_ascii_case(&repo)) {
+                return unreachable("the effect's repository is not the project's");
+            }
+            match api.read(&path).await {
+                Ok(answer) => branch_answer(&answer),
+                Err(e) => unreachable(e.message),
+            }
+        }
+        Expect::Health { .. } => unreachable("a health address is not read through the forge"),
     }
 }
 
@@ -498,19 +593,20 @@ mod tests {
         let mut due = Due::default();
         let t0 = Instant::now();
         let ids = vec!["effect-1".to_string()];
-        let read = |last| {
+        let read = |n, last| {
             vec![Read {
                 effect_id: "effect-1".into(),
                 last,
+                n,
             }]
         };
-        assert_eq!(due.due(&ids, t0), read(false), "the first read is immediate");
+        assert_eq!(due.due(&ids, t0), read(0, false), "the first read is immediate");
         assert!(due.due(&ids, t0 + Duration::from_secs(10)).is_empty());
-        assert_eq!(due.due(&ids, t0 + Duration::from_secs(30)), read(false));
-        assert_eq!(due.due(&ids, t0 + Duration::from_secs(120)), read(false));
+        assert_eq!(due.due(&ids, t0 + Duration::from_secs(30)), read(1, false));
+        assert_eq!(due.due(&ids, t0 + Duration::from_secs(120)), read(2, false));
         assert_eq!(
             due.due(&ids, t0 + Duration::from_secs(600)),
-            read(true),
+            read(3, true),
             "the last read"
         );
         assert!(
@@ -519,7 +615,165 @@ mod tests {
         );
         // An effect no longer uncertain is forgotten; seen again later, it starts afresh.
         assert!(due.due(&[], t0 + Duration::from_secs(7000)).is_empty());
-        assert_eq!(due.due(&ids, t0 + Duration::from_secs(7001)), read(false));
+        assert_eq!(due.due(&ids, t0 + Duration::from_secs(7001)), read(0, false));
+    }
+
+    fn pr_expect() -> Expect {
+        Expect::Pr {
+            repo: "acme/demo".into(),
+            number: 0,
+            merge_commit: String::new(),
+            head: Some("b".repeat(40)),
+            source_branch: Some("codex/kordlet/run-1".into()),
+            target_branch: Some("main".into()),
+        }
+    }
+
+    // An absence is not proof before the two-minute read (an answer lost on its way may still land), a forge that
+    // could not be read is asked again at the next read, a confirmation is taken at once, and the last read is always
+    // taken.
+    #[test]
+    fn an_early_absence_and_an_unreadable_forge_wait_for_a_later_read() {
+        let at = |n: usize| Read {
+            effect_id: "effect-1".into(),
+            last: n == 3,
+            n,
+        };
+        let absent = Observation::Pr {
+            found: false,
+            merged: false,
+            merge_commit: None,
+            number: None,
+            head: None,
+        };
+        let merged = Observation::Pr {
+            found: true,
+            merged: true,
+            merge_commit: Some("c".repeat(40)),
+            number: Some(5),
+            head: Some("b".repeat(40)),
+        };
+        let down = Observation::Unreachable { detail: "down".into() };
+        let expect = pr_expect();
+        assert!(!taken(&expect, &absent, &at(0), true));
+        assert!(!taken(&expect, &absent, &at(1), true));
+        assert!(taken(&expect, &absent, &at(2), true));
+        assert!(taken(&expect, &merged, &at(0), true));
+        assert!(!taken(&expect, &down, &at(2), true));
+        assert!(taken(&expect, &down, &at(3), true), "the last read is taken");
+        // A health address that refused the connection is an answer, not a skipped read.
+        let health = Expect::Health {
+            url: URL.into(),
+            revision: "b".repeat(40),
+            previous: None,
+        };
+        assert!(taken(&health, &down, &at(0), false));
+        assert!(through_forge(&expect));
+        assert!(!through_forge(&health));
+    }
+
+    /// A scripted `gh`: answers by the read path.
+    struct Forge(Vec<(String, i32, String)>);
+
+    impl kordlet_proc::run::Runner for Forge {
+        fn run(
+            &self,
+            cmd: &kordlet_proc::BoundedCommand,
+            sink: &mut dyn kordlet_proc::run::OutputSink,
+            _c: &kordlet_proc::CancelToken,
+        ) -> Result<kordlet_proc::run::RunResult, kordlet_proc::run::RunError> {
+            let argv: Vec<String> = cmd.argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(!argv.iter().any(|a| a == "--method" || a == "--input"), "reads only");
+            let path = argv.last().cloned().unwrap_or_default();
+            let (code, body) = self
+                .0
+                .iter()
+                .find(|(p, _, _)| *p == path)
+                .map(|(_, c, b)| (*c, b.clone()))
+                .unwrap_or((1, r#"{"message": "Server Error", "status": "500"}"#.into()));
+            sink.stdout(body.as_bytes());
+            Ok(kordlet_proc::run::RunResult {
+                exit_code: Some(code),
+                signal: None,
+                timed_out: false,
+                stdout_truncated: false,
+                stderr_truncated: false,
+            })
+        }
+    }
+
+    fn api(answers: Vec<(&str, i32, String)>) -> crate::github::GitHubApi {
+        let runner: std::sync::Arc<dyn kordlet_proc::run::Runner> = std::sync::Arc::new(Forge(
+            answers.into_iter().map(|(p, c, b)| (p.to_string(), c, b)).collect(),
+        ));
+        let io = std::sync::Arc::new(crate::github::ForgeIo::with(
+            std::sync::Arc::new(crate::github::NetHttp::new(kordlet_net::NetPolicy::new())),
+            runner,
+            std::env::temp_dir(),
+            "https://forge.example.com",
+        ));
+        crate::github::GitHubApi::new(
+            &json!({"github_repo": "acme/demo", "github_cli": "gh"}),
+            io,
+            kordlet_testkit::sut::test_grant(),
+        )
+    }
+
+    // The controller reads a pull request expectation back through the project's own forge access: found by its
+    // source branch, absent only with a readable repository that is no fork, and a forge branch by its head.
+    #[tokio::test]
+    async fn a_merge_is_read_back_through_the_projects_forge_access() {
+        let list = "repos/acme/demo/pulls?state=all&head=acme%3Acodex%2Fkordlet%2Frun-1&base=main&per_page=100";
+        let row = json!([{"number": 5, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": "c".repeat(40),
+            "head": {"ref": "codex/kordlet/run-1", "sha": "b".repeat(40), "repo": {"full_name": "acme/demo"}},
+            "base": {"ref": "main", "repo": {"full_name": "acme/demo"}}}]);
+        let seen = observe_through(&api(vec![(list, 0, row.to_string())]), &pr_expect()).await;
+        assert_eq!(
+            kordlet_domain::effect::reconcile(&pr_expect(), &seen),
+            kordlet_domain::effect::Verdict::Confirmed
+        );
+        let none = observe_through(
+            &api(vec![
+                (list, 0, "[]".into()),
+                ("repos/acme/demo", 0, r#"{"fork": false}"#.into()),
+            ]),
+            &pr_expect(),
+        )
+        .await;
+        assert!(matches!(none, Observation::Pr { found: false, .. }));
+        let hidden = observe_through(&api(vec![(list, 0, "[]".into())]), &pr_expect()).await;
+        assert!(
+            matches!(hidden, Observation::Unreachable { .. }),
+            "the repository did not read"
+        );
+        let mut elsewhere = pr_expect();
+        if let Expect::Pr { repo, .. } = &mut elsewhere {
+            *repo = "other/demo".into();
+        }
+        assert!(matches!(
+            observe_through(&api(vec![]), &elsewhere).await,
+            Observation::Unreachable { .. }
+        ));
+        let branch = Expect::Ref {
+            remote: "github:acme/demo".into(),
+            name: "refs/heads/release".into(),
+            head: "b".repeat(40),
+            tree: String::new(),
+            before: Some("a".repeat(40)),
+        };
+        let at_base = observe_through(
+            &api(vec![(
+                "repos/acme/demo/branches/release",
+                0,
+                json!({"commit": {"sha": "a".repeat(40)}}).to_string(),
+            )]),
+            &branch,
+        )
+        .await;
+        assert_eq!(
+            kordlet_domain::effect::reconcile(&branch, &at_base),
+            kordlet_domain::effect::Verdict::Absent
+        );
     }
 
     const URL: &str = "https://staging.example.com/health";
