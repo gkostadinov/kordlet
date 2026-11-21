@@ -195,6 +195,7 @@ pub fn open_read_back(ctx: &mut Ctx<'_>, run_id: &str, step_id: &str, resume_sta
             deadline_us: Some(ctx.now.0 + READ_BACK_S * TsUs::SECOND),
             stop: None,
             resume_status: Some(resume_status.to_string()).filter(|s| !s.is_empty()),
+            opened_us: Some(ctx.now.0),
         }))),
         actor: "system".to_string(),
         cause: None,
