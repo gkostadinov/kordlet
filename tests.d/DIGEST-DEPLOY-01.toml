@@ -4,5 +4,5 @@ package = "DIGEST-DEPLOY-01"
 [added]
 kordlet-controller = 4
 kordlet-api = 2
-kordlet-domain = 6
+kordlet-domain = 7
 kordlet-worker = 1

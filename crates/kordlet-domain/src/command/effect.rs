@@ -2104,6 +2104,101 @@ mod tests {
         assert!(!step["failed_workers"].as_array().unwrap().contains(&json!(NODE)));
     }
 
+    /// Claims `job-d` for `worker-1` through the real claim and completes it with `result` through the real
+    /// completion (its evidence and source checks included). Answers the step as completed.
+    fn claim_and_complete(world: &mut World, mut result: Value) -> Step {
+        let mut run = world.view.run("run-1").unwrap().to_v1();
+        run["created_at"] = json!("2023-11-14T22:00:00+00:00");
+        world.view.put(&Run::from_v1(&run).unwrap());
+        let claimed = crate::claim::claim(&mut world.ctx(), NODE, false, None).unwrap();
+        world.commit(&claimed);
+        let crate::Reply::Claim { job: Some(job) } = &claimed.reply else {
+            panic!("{:?}", claimed.reply)
+        };
+        assert_eq!(job["id"], "job-d");
+        let token = job["lease_token"].as_str().unwrap().to_string();
+        result["data"]["git"] = json!({"base_commit": A40, "head": B40});
+        let body = json!({"job_id": "job-d", "lease_token": token, "result": result});
+        let done = crate::complete::complete(&mut world.ctx(), NODE, body.as_object().unwrap()).unwrap();
+        world.commit(&done);
+        world.view.step("job-d").unwrap()
+    }
+
+    /// A health-only check's answer as the Rust worker sends it, with `commands` as its command evidence.
+    fn health_only_answer(commands: Value) -> Value {
+        json!({"ok": true, "summary": "Health check passed: the environment reports the deployed revision.",
+            "data": {"commands": commands, "health_check_only": true, "health": served(B40, 200)}})
+    }
+
+    /// An uncertain deploy read back once: its step is queued again as a health-only check on its node.
+    fn read_back_queued() -> (World, String) {
+        let mut world = deploy_world(true);
+        let events = claim_deploy(&mut world);
+        world.apply(&events);
+        let effect_id = effect_of_attempt(&world.view, "job-d", 1).unwrap().id;
+        deploy_failed(&mut world, &effect_id);
+        world
+            .decide(Command::Effect(Cmd::CheckHealth {
+                effect_id: effect_id.clone(),
+                read: 0,
+                last: false,
+            }))
+            .unwrap();
+        assert_eq!(world.view.step("job-d").unwrap().to_v1()["status"], "queued");
+        (world, effect_id)
+    }
+
+    // DIGEST-DEPLOY-01: a healthy health-only check passes the completion's evidence checks (no command, its own
+    // marker, the enrolled address): the step succeeds with its health receipt, the read confirms the effect, and the
+    // run's deploy finishes. A health-only answer that lists a command is invalid evidence, and so is a normal deploy
+    // that shows no command: neither is taken as a deploy.
+    #[test]
+    fn a_healthy_health_only_check_completes_through_the_evidence_checks_and_finishes_the_deploy() {
+        let (mut world, effect_id) = read_back_queued();
+        let step = claim_and_complete(&mut world, health_only_answer(json!([])));
+        let job = step.to_v1();
+        assert_eq!(job["status"], "succeeded", "{}", job["result"]);
+        assert_eq!(job["result"]["data"]["health"], served(B40, 200));
+        let observe = health_check_ended(&world.view, &step).expect("a healthy answer is taken");
+        assert!(matches!(
+            &observe,
+            Cmd::Observe {
+                observation: Observation::Health { status: 200, .. },
+                ..
+            }
+        ));
+        world.decide(Command::Effect(observe)).unwrap();
+        assert_eq!(world.view.entity(KIND, &effect_id).unwrap()["state"], "confirmed");
+        assert_eq!(world.view.run("run-1").unwrap().status(), Some(RunStatus::Completed));
+        assert!(open_waits(&world).is_empty(), "no owner stop");
+
+        // A health-only answer that lists a command is not a health-only check.
+        let (mut world, _) = read_back_queued();
+        let commands = json!([{"argv": ["python3", "deploy.py"], "returncode": 0}]);
+        let job = claim_and_complete(&mut world, health_only_answer(commands)).to_v1();
+        assert_eq!(job["status"], "failed");
+        assert_eq!(
+            job["result"]["summary"],
+            "Invalid worker evidence: A health-only check must report no deploy command"
+        );
+        // Nor is one without the worker's marker.
+        let (mut world, _) = read_back_queued();
+        let mut unmarked = health_only_answer(json!([]));
+        unmarked["data"].as_object_mut().unwrap().remove("health_check_only");
+        let job = claim_and_complete(&mut world, unmarked).to_v1();
+        assert_eq!(job["status"], "failed");
+
+        // A normal deploy that shows no command is refused as before, whatever it says about itself.
+        let mut world = deploy_world(true);
+        patch_step(&mut world, json!({"status": "queued", "worker_id": null}));
+        let job = claim_and_complete(&mut world, health_only_answer(json!([]))).to_v1();
+        assert_eq!(job["status"], "failed");
+        assert_eq!(
+            job["result"]["summary"],
+            "Invalid worker evidence: Successful commands require matching exit-code evidence"
+        );
+    }
+
     // DIGEST-DEPLOY-01: a read whose node is offline is skipped; on the last read the effect is unverifiable with the
     // node's cause and the read-back wait becomes the owner stop. A run the owner acted on first is left alone.
     #[test]
