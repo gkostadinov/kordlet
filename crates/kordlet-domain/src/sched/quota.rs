@@ -293,9 +293,11 @@ struct Held(Vec<Reserved>);
 /// Only a node that is attesting now is held to its routes: its last link beat, within
 /// [`crate::command::link::ATTESTING_FRESH_S`], carried `routes` (`command::link::ROUTES_ATTESTING`). Such a node
 /// may run a harness only through a route of that provider whose last attestation passed and is fresh (twice the six
-/// hours a worker attests again in, so one missed refresh is no outage). A node that never attested, stopped
-/// attesting, or no longer beats over link v2 keeps v1's eligibility: it is never shut out by an old record.
-pub fn route_refusal(view: &dyn View, worker_id: &str, harness: &str, now: TsUs) -> Option<String> {
+/// hours a worker attests again in, so one missed refresh is no outage) and does not name `project` among the
+/// projects whose profile needs a tool the node lacks (`project_missing_tools`): one project's missing tool refuses
+/// the route for that project alone. A node that never attested, stopped attesting, or no longer beats over link v2
+/// keeps v1's eligibility: it is never shut out by an old record.
+pub fn route_refusal(view: &dyn View, worker_id: &str, harness: &str, project: &str, now: TsUs) -> Option<String> {
     if harness.is_empty() {
         return None;
     }
@@ -324,19 +326,45 @@ pub fn route_refusal(view: &dyn View, worker_id: &str, harness: &str, now: TsUs)
     if mine.is_empty() {
         return Some(format!("{harness} has no attested route on {worker_id}"));
     }
-    let ok = mine.iter().any(|a| {
+    let lacks = |a: &Value| -> Vec<String> {
+        a.get("project_missing_tools")
+            .and_then(|m| m.get(project))
+            .and_then(Value::as_array)
+            .map(|tools| tools.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let passed = |a: &Value| {
         a.get("eligible") == Some(&Value::Bool(true))
             && a.get("at").and_then(Value::as_i64).is_some_and(|at| now_s - at < fresh)
-    });
-    if ok {
+    };
+    // A project listed with no tool named still lacks one: listed at all, the route is refused for it.
+    let listed = |a: &Value| a.get("project_missing_tools").and_then(|m| m.get(project)).is_some();
+    if mine.iter().any(|a| passed(a) && !listed(a)) {
         return None;
     }
-    let reasons: Vec<&str> = mine
-        .iter()
-        .flat_map(|a| a.get("reasons").and_then(Value::as_array).into_iter().flatten())
-        .filter_map(Value::as_str)
-        .take(3)
-        .collect();
+    let mut reasons: Vec<String> = Vec::new();
+    for a in &mine {
+        if passed(a) {
+            let tools = lacks(a);
+            reasons.push(if tools.is_empty() {
+                format!("a tool project {project} needs is missing")
+            } else {
+                let names: Vec<String> = tools.iter().map(|t| format!("`{t}`")).collect();
+                format!("project {project} needs {} on this node", names.join(", "))
+            });
+        } else {
+            reasons.extend(
+                a.get("reasons")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string),
+            );
+        }
+    }
+    reasons.dedup();
+    reasons.truncate(3);
     Some(if reasons.is_empty() {
         format!("{harness}'s route on {worker_id} has no fresh passing attestation")
     } else {
@@ -364,7 +392,7 @@ fn decide(
     let harness = text(step, "harness");
     let worker_id = text(worker, "id");
     // P5-01: a route is eligible only while its last attestation passed (`command::link::route_attestations`).
-    if let Some(why) = route_refusal(view, worker_id, harness, now) {
+    if let Some(why) = route_refusal(view, worker_id, harness, text(step, "project"), now) {
         return Err((None, why));
     }
     let all = accounts_of(view, harness);

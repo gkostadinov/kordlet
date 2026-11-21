@@ -545,8 +545,8 @@ impl ReplayAttester {
 /// dispatch). A route is one enrolled harness on this node with its account, model and effort (`default` when the
 /// enrollment names none). `probe` answers what the node sees of the routes it is given now (the CLI runs each
 /// driver's own check, `Executor::attest`, and the sandbox canary afresh for each call), and
-/// [`kordlet_exec::attest::attest`] decides, requiring the tools of the project profile
-/// ([`RouteAttester::tools_of`]).
+/// [`kordlet_exec::attest::attest_projects`] decides, requiring the tools of each project's profile
+/// ([`RouteAttester::project_tools_of`]): a missing tool refuses the route only for the projects that need it.
 ///
 /// A route is attested again when [`kordlet_exec::attest::due`] says so: on enabling, when its CLI's version changed
 /// (read through `versions` at most every [`VERSION_CHECK_S`]), after a job on it failed with an `auth`, `model` or
@@ -558,7 +558,7 @@ pub struct RouteAttester {
     routes: Vec<kordlet_exec::attest::Route>,
     probe: RouteProbeFn,
     versions: Option<RouteVersionFn>,
-    required_tools: Vec<String>,
+    project_tools: BTreeMap<String, Vec<String>>,
     state: Mutex<RouteState>,
 }
 
@@ -667,22 +667,23 @@ pub fn driver_attest(
 
 impl RouteAttester {
     pub fn new(routes: Vec<kordlet_exec::attest::Route>, probe: RouteProbeFn) -> Arc<RouteAttester> {
-        RouteAttester::with_checks(routes, probe, None, Vec::new())
+        RouteAttester::with_checks(routes, probe, None, BTreeMap::new())
     }
 
     /// An attester that also reads its CLIs' versions through `versions` (a changed one is attested again) and
-    /// requires `required_tools` (the project profile's, [`RouteAttester::tools_of`]) of every route.
+    /// requires, for each project, the tools in `project_tools` (its profile's, [`RouteAttester::project_tools_of`]):
+    /// a missing tool makes every route ineligible for the projects that need it, and for those alone.
     pub fn with_checks(
         routes: Vec<kordlet_exec::attest::Route>,
         probe: RouteProbeFn,
         versions: Option<RouteVersionFn>,
-        required_tools: Vec<String>,
+        project_tools: BTreeMap<String, Vec<String>>,
     ) -> Arc<RouteAttester> {
         Arc::new(RouteAttester {
             routes,
             probe,
             versions,
-            required_tools,
+            project_tools,
             state: Mutex::new(RouteState::default()),
         })
     }
@@ -712,16 +713,35 @@ impl RouteAttester {
             .collect()
     }
 
-    /// The tools of the project profile a route needs on this node: the programs the enrolled projects' trusted
-    /// commands start (test and evidence commands, through their adapters), by bare name, sorted, at most
-    /// [`MAX_REQUIRED_TOOLS`]. A command named by a path (a script in the checkout) is the project's, and the tools
-    /// the runtime preflight selects itself (Node.js, its package managers, Python) are left to it.
+    /// The tools of the project profiles a route needs on this node, the ones the probe looks for: every tool of
+    /// [`RouteAttester::project_tools_of`], by bare name, sorted, at most [`MAX_REQUIRED_TOOLS`].
     pub fn tools_of(cfg: &WorkerConfig) -> Vec<String> {
-        let mut tools = std::collections::BTreeSet::new();
-        for project in cfg.projects.values() {
+        let all: std::collections::BTreeSet<String> =
+            RouteAttester::project_profiles(cfg).into_values().flatten().collect();
+        all.into_iter().take(MAX_REQUIRED_TOOLS).collect()
+    }
+
+    /// The tools each enrolled project's profile needs on this node, by project: the programs its trusted commands
+    /// start (test and evidence commands, through their adapters), by bare name, sorted. A command named by a path (a
+    /// script in the checkout) is the project's, and the tools the runtime preflight selects itself (Node.js, its
+    /// package managers, Python) are left to it. Only the tools of [`RouteAttester::tools_of`] (the ones probed) are
+    /// kept; a project that needs none is left out.
+    pub fn project_tools_of(cfg: &WorkerConfig) -> BTreeMap<String, Vec<String>> {
+        let probed = RouteAttester::tools_of(cfg);
+        RouteAttester::project_profiles(cfg)
+            .into_iter()
+            .map(|(id, tools)| (id, tools.into_iter().filter(|t| probed.contains(t)).collect::<Vec<_>>()))
+            .filter(|(_, tools)| !tools.is_empty())
+            .collect()
+    }
+
+    fn project_profiles(cfg: &WorkerConfig) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+        let mut out = BTreeMap::new();
+        for (id, project) in &cfg.projects {
             let Ok(commands) = crate::preflight::enrolled_for("implement", project) else {
                 continue;
             };
+            let mut tools = std::collections::BTreeSet::new();
             for argv in commands {
                 let Some(program) = argv.first() else {
                     continue;
@@ -734,13 +754,14 @@ impl RouteAttester {
                     tools.insert(tool);
                 }
             }
+            out.insert(id.clone(), tools);
         }
-        tools.into_iter().take(MAX_REQUIRED_TOOLS).collect()
+        out
     }
 
-    /// The tools every route attestation requires.
-    pub fn required_tools(&self) -> &[String] {
-        &self.required_tools
+    /// The tools each project's profile requires of every route, by project.
+    pub fn project_tools(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.project_tools
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, RouteState> {
@@ -846,7 +867,7 @@ impl RouteAttester {
                 .zip(&probes)
                 .zip(picked)
                 .map(|((r, p), &i)| {
-                    let mut a = kordlet_exec::attest::attest(r, p, &self.required_tools, now_s);
+                    let mut a = kordlet_exec::attest::attest_projects(r, p, &self.project_tools, now_s);
                     if a.cli_version.is_none() {
                         a.cli_version = versions.and_then(|v| v[i].clone());
                     }
@@ -862,6 +883,7 @@ impl RouteAttester {
                     layer: kordlet_exec::attest::SandboxLayer::None,
                     egress_enforced: false,
                     tools: Default::default(),
+                    project_missing_tools: Default::default(),
                     cli_version: None,
                     at: now_s,
                 })
@@ -2328,7 +2350,7 @@ pub(crate) mod tests {
     /// from `versions`.
     fn counted_attester(
         versions: Arc<Mutex<BTreeMap<String, String>>>,
-        required: Vec<String>,
+        required: BTreeMap<String, Vec<String>>,
         tools: BTreeMap<String, bool>,
     ) -> (Arc<RouteAttester>, Arc<Mutex<Vec<String>>>) {
         use kordlet_exec::attest::{Canary, Route, RouteProbe, SandboxLayer};
@@ -2382,7 +2404,7 @@ pub(crate) mod tests {
             ("alpha".to_string(), "1.0.0".to_string()),
             ("beta".to_string(), "2.0.0".to_string()),
         ])));
-        let (attester, probed) = counted_attester(versions.clone(), Vec::new(), BTreeMap::new());
+        let (attester, probed) = counted_attester(versions.clone(), BTreeMap::new(), BTreeMap::new());
         let take = || std::mem::take(&mut *probed.lock().unwrap());
         attester.set_enabled(true);
         attester.check(1_000);
@@ -2427,7 +2449,7 @@ pub(crate) mod tests {
     #[test]
     fn a_refresh_runs_its_check_at_the_version_interval_and_at_once_after_a_route_failure() {
         let versions = Arc::new(Mutex::new(BTreeMap::new()));
-        let (attester, probed) = counted_attester(versions, Vec::new(), BTreeMap::new());
+        let (attester, probed) = counted_attester(versions, BTreeMap::new(), BTreeMap::new());
         let count = || probed.lock().unwrap().len();
         attester.note_failure("alpha", "auth.login_expired");
         attester.refresh_if_due(1_000);
@@ -2513,20 +2535,30 @@ pub(crate) mod tests {
         assert!(attester.state().failures.is_empty());
     }
 
-    // The tools of the project profile: a route is eligible only while every one is present, and the tools come from
-    // the enrolled projects' trusted commands, not from paths into the checkout or the tools the preflight selects.
+    // The tools of the project profiles: a missing tool refuses the route for the projects whose commands start it,
+    // and for those alone; the tools come from each enrolled project's trusted commands, not from paths into the
+    // checkout or the tools the preflight selects.
     #[test]
     fn a_route_needs_the_tools_its_projects_commands_start() {
         let versions = Arc::new(Mutex::new(BTreeMap::new()));
-        let required = vec!["cargo".to_string(), "make".to_string()];
+        let required = BTreeMap::from([
+            ("demo".to_string(), vec!["cargo".to_string(), "make".to_string()]),
+            ("other".to_string(), vec!["cargo".to_string()]),
+        ]);
         let tools = BTreeMap::from([("cargo".to_string(), true), ("make".to_string(), false)]);
         let (attester, _) = counted_attester(versions, required, tools);
         attester.set_enabled(true);
         attester.check(1_000);
         let t = attester.telemetry().unwrap();
-        assert_eq!(t[0]["eligible"], false);
-        assert_eq!(t[0]["reasons"], json!(["tool `make` is missing"]));
-        assert_eq!(t[0]["tools"], json!({"cargo": true, "make": false}));
+        for route in t.as_array().unwrap() {
+            assert_eq!(
+                route["eligible"], true,
+                "one project's missing tool does not refuse the route"
+            );
+            assert_eq!(route["reasons"], json!([]));
+            assert_eq!(route["project_missing_tools"], json!({"demo": ["make"]}));
+            assert_eq!(route["tools"], json!({"cargo": true, "make": false}));
+        }
 
         let mut cfg = WorkerConfig::from_toml(
             "id = \"w\"\nmachine = \"m\"\ncontroller = \"http://127.0.0.1:8080\"\ntoken_file = \"/t\"\n\
@@ -2543,6 +2575,18 @@ pub(crate) mod tests {
             json!({"path": "/srv/other", "test_commands": [["/usr/bin/env", "true"], ["gradle.bat", "check"]]}),
         );
         assert_eq!(RouteAttester::tools_of(&cfg), ["cargo", "gradle", "make"]);
+        cfg.projects.insert(
+            "plain".into(),
+            json!({"path": "/srv/plain", "test_commands": [["npm", "test"]]}),
+        );
+        assert_eq!(
+            RouteAttester::project_tools_of(&cfg),
+            BTreeMap::from([
+                ("demo".to_string(), vec!["cargo".to_string(), "make".to_string()]),
+                ("other".to_string(), vec!["gradle".to_string()]),
+            ]),
+            "each project needs its own commands' tools; one that needs none is left out"
+        );
     }
 
     // The failure of a job that makes its route due again: an agent's auth, model or runtime failure, or a process
@@ -3466,7 +3510,8 @@ pub(crate) mod tests {
         let mut job = far_job("j1");
         job[ATTEST_ROUTES_KEY] = json!(true);
         fake.answer("/claim", Ok(json!({ "job": job })));
-        let (attester, probed) = counted_attester(Arc::new(Mutex::new(BTreeMap::new())), Vec::new(), BTreeMap::new());
+        let (attester, probed) =
+            counted_attester(Arc::new(Mutex::new(BTreeMap::new())), BTreeMap::new(), BTreeMap::new());
         let time = linked_time();
         let mut d = deps(&fake, &time.clock, Box::new(ExpiredLogin), false);
         d.waiter = time.waiter();
