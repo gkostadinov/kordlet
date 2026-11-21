@@ -175,6 +175,22 @@ pub fn install_with(
     Ok(target)
 }
 
+/// Replaces the turns of an installed fake CLI's script, keeping its help, its use counts and its log. The new script
+/// replaces the old one in one rename, so a run that starts meanwhile reads one or the other whole.
+pub fn rewrite_turns(exe: &Path, turns: Vec<ProviderScript>) -> std::io::Result<()> {
+    let paths = Paths::of(exe);
+    let Some(mut script) = Script::beside(exe) else {
+        return Err(std::io::Error::other("the fake's script cannot be read"));
+    };
+    if script.turns == turns {
+        return Ok(());
+    }
+    script.turns = turns;
+    let incoming = paths.script.with_extension("json.new");
+    std::fs::write(&incoming, serde_json::to_vec_pretty(&script).unwrap_or_default())?;
+    std::fs::rename(&incoming, &paths.script)
+}
+
 /// Reads the runs a fake CLI logged.
 pub fn invocations(exe: &Path) -> Vec<Invocation> {
     std::fs::read_to_string(Paths::of(exe).log)

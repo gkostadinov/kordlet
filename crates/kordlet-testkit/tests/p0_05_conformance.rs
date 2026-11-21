@@ -10,6 +10,8 @@
 //! * `KORDLET_CONFORMANCE_FILTER`: run only scenarios whose name contains this text.
 //! * `KORDLET_CONFORMANCE_JOBS`: scenarios run at the same time (default 4).
 //! * `KORDLET_CONFORMANCE_KEEP`: keep each scenario's working directory and print where it is.
+//! * `KORDLET_CONFORMANCE_FLAGS`: the flags the Rust controller runs with; `[[flag-only]]` scenarios of the matrix
+//!   run only when all of theirs are on.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -121,6 +123,20 @@ fn conformance() {
     scenarios.retain(|s| match changed.iter().find(|d| d.scenario == s.name) {
         Some(d) => {
             eprintln!("skip {} (changed by flag `{}`): {}", s.name, d.flag, d.reason);
+            false
+        }
+        None => true,
+    });
+    // A scenario of a behaviour that exists only behind flags runs on a Rust controller with them on, and nowhere else.
+    let flag_only = matrix.flag_only_skipped(&sut_name, &flags);
+    scenarios.retain(|s| match flag_only.iter().find(|f| f.scenario == s.name) {
+        Some(f) => {
+            eprintln!(
+                "skip {} (needs flags `{}` on a Rust controller): {}",
+                s.name,
+                f.flags.join(","),
+                f.reason
+            );
             false
         }
         None => true,

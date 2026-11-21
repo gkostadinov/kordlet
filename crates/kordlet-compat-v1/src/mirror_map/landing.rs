@@ -1,8 +1,9 @@
 //! Landing (flag `LandingTrain`, handback class degrade): a run in the landing train reaches v1 as `merging`, so v1
 //! sees a verified run whose merge is under way. Entries are v2 documents outside v1's tables and stay in the
 //! journal. The handback waits while an entry is in its critical section ([`in_flight`]): a push, pull request or
-//! merge v1 would not know to finish. An entry outside it is safe to leave: after the handback v1's own merge step
-//! lands the verified run.
+//! merge v1 would not know to finish, or a merge step running inside it (a publication critical section, which the
+//! handback always waits for). An entry outside it is safe to leave: after the handback v1's own merge step lands the
+//! verified run.
 
 use kordlet_domain::engine::Ctx;
 use kordlet_domain::landing::LandingState;
@@ -15,23 +16,28 @@ use crate::mirror::MirrorMap;
 /// Mirror mapping for the `landing` family of state.
 pub struct Map;
 
-/// The entries in their critical section, by id. An entry of the controller-side form (it holds a v1 merge step,
-/// `merge_step_id`) is not in flight for the handback: its push, pull request and merge are that v1 step's, which v1
-/// finishes itself (a running step keeps its lease, a pull request waiting for checks keeps its poll).
-pub fn in_flight(entries: &[EntityDoc]) -> Vec<String> {
+/// The entries in their critical section that hold the handback, by id.
+///
+/// - An entry the landing service drives (no `merge_step_id`) holds it for as long as it is in the section: its push,
+///   pull request and merge are the service's, which v1 would not know to finish.
+/// - An entry of the controller-side form holds a v1 merge step, whose push, pull request and merge v1 finishes
+///   itself. It holds the handback only while that step runs (`running(step_id)`): a merge in flight is a
+///   publication critical section, and the handback waits for it to end (`ARCHITECTURE.md` 11.5) rather than carry
+///   it across, so no merge outcome is in the air while the authority moves. One whose step is queued (not handed
+///   out yet, or queued again to wait for its pull request's checks) is carried: v1 claims and finishes it.
+pub fn in_flight(entries: &[EntityDoc], running: &dyn Fn(&str) -> bool) -> Vec<String> {
     entries
         .iter()
-        .filter(|d| {
-            d.doc
-                .get(kordlet_domain::command::landing::MERGE_STEP)
-                .is_none_or(Value::is_null)
-        })
         .filter(|d| {
             d.doc
                 .get("state")
                 .cloned()
                 .and_then(|s| serde_json::from_value::<LandingState>(s).ok())
                 .is_some_and(LandingState::is_critical)
+        })
+        .filter(|d| match d.doc.get(kordlet_domain::command::landing::MERGE_STEP) {
+            None | Some(Value::Null) => true,
+            Some(step) => step.as_str().is_some_and(running),
         })
         .map(|d| d.id.clone())
         .collect()
@@ -102,10 +108,20 @@ mod tests {
             doc("land-3", "landed"),
             doc("land-4", "parked"),
         ];
-        assert_eq!(in_flight(&entries), ["land-2"]);
-        // A controller-side entry holds a v1 merge step that v1 finishes itself: it holds no handback.
+        let none = |_: &str| false;
+        assert_eq!(in_flight(&entries, &none), ["land-2"]);
+        // A controller-side entry holds a v1 merge step that v1 finishes itself: it holds the handback only while
+        // that step runs, and never outside the critical section.
         let mut held = doc("land-5", "pushing");
         held.doc["merge_step_id"] = json!("job-merge");
-        assert!(in_flight(&[held]).is_empty());
+        let mut waiting = doc("land-6", "queued");
+        waiting.doc["merge_step_id"] = json!("job-next");
+        let controller_side = [held, waiting];
+        assert!(
+            in_flight(&controller_side, &none).is_empty(),
+            "a queued merge step is carried"
+        );
+        let running = |step: &str| step == "job-merge" || step == "job-next";
+        assert_eq!(in_flight(&controller_side, &running), ["land-5"]);
     }
 }
