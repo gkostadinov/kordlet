@@ -109,3 +109,158 @@ pub trait TargetDriver: Send + Sync {
     /// Sends once and never retries.
     fn perform<'a>(&'a self, g: &'a LiveGrant, step: &'a PlanStep) -> BoxFut<'a, Result<Ack, FailureCode>>;
 }
+
+/// The targets one custody process can act on: each configured target with the driver its private profile built.
+///
+/// An effect reaches a driver only through [`Targets::resolve`], which refuses a target nobody configured and an effect
+/// type the target's driver does not plan, so a permit for an unknown target or a catalogue type the driver lacks
+/// never reaches `perform`. Targets are added once, each checked by its driver ([`TargetDriver::validate`]).
+#[derive(Default)]
+pub struct Targets {
+    by_uri: BTreeMap<String, (std::sync::Arc<dyn TargetDriver>, TargetSpec)>,
+}
+
+impl std::fmt::Debug for Targets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Targets")
+            .field("targets", &self.by_uri.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl Targets {
+    pub fn new() -> Targets {
+        Targets::default()
+    }
+
+    /// Adds one target and its driver. Refused when the driver does not accept the target or the URI is taken.
+    pub fn add(&mut self, driver: std::sync::Arc<dyn TargetDriver>, target: TargetSpec) -> Result<(), Refusal> {
+        driver.validate(&target)?;
+        if self.by_uri.contains_key(&target.uri) {
+            return Err(Refusal::new(format!("the target {} is configured twice", target.uri)));
+        }
+        self.by_uri.insert(target.uri.clone(), (driver, target));
+        Ok(())
+    }
+
+    /// The configured target URIs, sorted.
+    pub fn uris(&self) -> Vec<&str> {
+        self.by_uri.keys().map(String::as_str).collect()
+    }
+
+    /// The driver and target an effect of `effect_type` on `uri` runs through.
+    pub fn resolve(&self, uri: &str, effect_type: &str) -> Result<(&dyn TargetDriver, &TargetSpec), Refusal> {
+        let (driver, target) = self
+            .by_uri
+            .get(uri)
+            .ok_or_else(|| Refusal::new(format!("no target {uri} is configured here")))?;
+        if !driver.manifest().effects.iter().any(|e| e == effect_type) {
+            return Err(Refusal::new(format!(
+                "the {} driver of {uri} does not plan {effect_type}",
+                driver.manifest().kind
+            )));
+        }
+        Ok((driver.as_ref(), target))
+    }
+}
+
+impl Outcome {
+    /// Whether the caller must observe the target before anything else happens (the answer was lost).
+    pub fn needs_observation(self) -> bool {
+        self == Outcome::Unknown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// A driver of one target that plans `probe.read` and `ssh.exec`; it never sends anything.
+    struct Stub {
+        manifest: TargetManifest,
+        uri: String,
+    }
+
+    impl Stub {
+        fn new(uri: &str) -> Arc<Stub> {
+            Arc::new(Stub {
+                manifest: TargetManifest {
+                    kind: "stub".into(),
+                    effects: vec!["probe.read".into(), "ssh.exec".into()],
+                },
+                uri: uri.into(),
+            })
+        }
+    }
+
+    impl TargetDriver for Stub {
+        fn manifest(&self) -> &TargetManifest {
+            &self.manifest
+        }
+        fn validate(&self, target: &TargetSpec) -> Result<(), Refusal> {
+            (target.uri == self.uri)
+                .then_some(())
+                .ok_or_else(|| Refusal::new("the target is not this stub's"))
+        }
+        fn plan(&self, _: &EffectRequest, _: &Facts) -> Result<EffectPlan, Refusal> {
+            Err(Refusal::new("a stub plans nothing"))
+        }
+        fn refusal(&self, _: &EffectRequest, _: &Facts) -> Option<Refusal> {
+            None
+        }
+        fn observe<'a>(&'a self, _: &'a LiveGrant, _: &'a TargetSpec) -> BoxFut<'a, Result<Facts, FailureCode>> {
+            unreachable!("never observed in these tests")
+        }
+        fn perform<'a>(&'a self, _: &'a LiveGrant, _: &'a PlanStep) -> BoxFut<'a, Result<Ack, FailureCode>> {
+            unreachable!("never performed in these tests")
+        }
+    }
+
+    fn spec(uri: &str) -> TargetSpec {
+        TargetSpec { uri: uri.into() }
+    }
+
+    // A target is reachable only when configured, once, accepted by its driver, and for an effect its driver plans.
+    #[test]
+    fn an_effect_resolves_only_to_a_configured_target_whose_driver_plans_it() {
+        let mut targets = Targets::new();
+        targets
+            .add(Stub::new("host:lab:host-a"), spec("host:lab:host-a"))
+            .unwrap();
+        assert_eq!(
+            targets.add(Stub::new("host:lab:host-a"), spec("host:lab:host-a")),
+            Err(Refusal::new("the target host:lab:host-a is configured twice"))
+        );
+        assert_eq!(
+            targets.add(Stub::new("host:lab:host-b"), spec("host:lab:worker-1")),
+            Err(Refusal::new("the target is not this stub's"))
+        );
+        assert_eq!(targets.uris(), ["host:lab:host-a"]);
+        let (driver, target) = targets.resolve("host:lab:host-a", "ssh.exec").unwrap();
+        assert_eq!(
+            (driver.manifest().kind.as_str(), target.uri.as_str()),
+            ("stub", "host:lab:host-a")
+        );
+        assert_eq!(
+            targets.resolve("host:lab:host-a", "vm.start").err(),
+            Some(Refusal::new(
+                "the stub driver of host:lab:host-a does not plan vm.start"
+            ))
+        );
+        assert_eq!(
+            targets.resolve("host:lab:worker-1", "ssh.exec").err(),
+            Some(Refusal::new("no target host:lab:worker-1 is configured here"))
+        );
+    }
+
+    // Only a lost answer sends the caller to observation; a dry run and an exit code are known outcomes.
+    #[test]
+    fn only_an_unknown_outcome_needs_observation() {
+        assert!(Outcome::Unknown.needs_observation());
+        assert!(!Outcome::NotSent.needs_observation());
+        assert!(!Outcome::Exited(0).needs_observation());
+        assert!(!Outcome::Exited(255).needs_observation());
+    }
+}
