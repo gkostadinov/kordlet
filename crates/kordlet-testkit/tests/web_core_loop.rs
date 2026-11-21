@@ -36,6 +36,32 @@ fn put<T: V1Entity>(journal: &Journal, entity: &T) {
         .expect("stored");
 }
 
+/// Whether Playwright's Chromium is installed where `npx playwright test` looks for it: `PLAYWRIGHT_BROWSERS_PATH`,
+/// else the per-user cache of each OS. The npm package alone is not enough to run the browser tests.
+fn playwright_chromium_installed() -> bool {
+    let root = match std::env::var_os("PLAYWRIGHT_BROWSERS_PATH") {
+        Some(p) if !p.is_empty() && p != "0" => PathBuf::from(p),
+        _ => {
+            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            if cfg!(target_os = "macos") {
+                home.join("Library/Caches/ms-playwright")
+            } else if cfg!(windows) {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_default()
+                    .join("ms-playwright")
+            } else {
+                home.join(".cache/ms-playwright")
+            }
+        }
+    };
+    std::fs::read_dir(root).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("chromium"))
+    })
+}
+
 fn classify(_result: &Value, _stage: &str) -> (Option<FailureCode>, Option<GateResult>) {
     (None, None)
 }
@@ -43,7 +69,7 @@ fn classify(_result: &Value, _stage: &str) -> (Option<FailureCode>, Option<GateR
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_core_loop_runs_in_a_browser_against_a_rust_controller() {
     let web = repo_root().join("web");
-    if !web.join("node_modules/@playwright/test").is_dir() {
+    if !web.join("node_modules/@playwright/test").is_dir() || !playwright_chromium_installed() {
         eprintln!("skipped: run `npm --prefix web ci` and `npx --prefix web playwright install chromium` first");
         return;
     }
