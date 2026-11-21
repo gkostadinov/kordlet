@@ -589,8 +589,12 @@ struct RouteState {
     enabled: bool,
     /// The last attestation of each route that has one, in the order of the routes.
     last: Vec<kordlet_exec::attest::RouteAttestation>,
-    /// The failure code of the last job on a provider since its routes were last attested, by provider.
-    failures: BTreeMap<String, String>,
+    /// The failure code of the last job on a provider since its routes were last attested, by provider, with the
+    /// number it was noted under: a probe clears only the failures it saw before it ran, so one noted while it ran
+    /// has the route attested again.
+    failures: BTreeMap<String, (String, u64)>,
+    /// How many route failures were noted.
+    noted: u64,
     /// When the CLIs' versions were last read.
     versions_at_s: Option<i64>,
     running: bool,
@@ -760,15 +764,23 @@ impl RouteAttester {
         let class = ["auth.", "model.", "env."].iter().any(|c| code.starts_with(c));
         let mut s = self.state();
         if s.enabled && routed && class {
-            s.failures.insert(provider.to_string(), code.to_string());
+            s.noted += 1;
+            let n = s.noted;
+            s.failures.insert(provider.to_string(), (code.to_string(), n));
         }
+    }
+
+    /// How many failures of a route's job were noted ([`RouteAttester::note_failure`]) while attestation was on.
+    pub fn failures_noted(&self) -> u64 {
+        self.state().noted
     }
 
     /// Probes and attests every route now, at `now_s`. A probe that panics records every route as failed.
     pub fn refresh(&self, now_s: i64) {
         let all: Vec<usize> = (0..self.routes.len()).collect();
+        let seen = self.state().failures.clone();
         let versions = self.read_versions();
-        self.attest_routes(&all, versions.as_deref(), now_s);
+        self.attest_routes(&all, versions.as_deref(), &seen, now_s);
     }
 
     /// Reads the versions of every route's CLI, or `None` without a reader; a reader that panics or answers for
@@ -795,7 +807,7 @@ impl RouteAttester {
             .filter(|(i, route)| {
                 let prev = last.iter().find(|a| &a.route == *route);
                 let version = versions.as_ref().and_then(|v| v[*i].as_deref());
-                let failure = failures.get(&route.provider).map(String::as_str);
+                let failure = failures.get(&route.provider).map(|(code, _)| code.as_str());
                 // A clock that went back past the last attestation attests again, as a refresh always did.
                 prev.is_some_and(|p| p.at > now_s) || kordlet_exec::attest::due(prev, version, failure, now_s).is_some()
             })
@@ -807,12 +819,19 @@ impl RouteAttester {
             s.running = false;
             return;
         }
-        self.attest_routes(&due, versions.as_deref(), now_s);
+        self.attest_routes(&due, versions.as_deref(), &failures, now_s);
     }
 
     /// Probes the routes at `picked` and stores their attestations in place of their last ones. An attestation whose
-    /// probe named no CLI version takes the one `versions` read, so a CLI that has not changed is not due again.
-    fn attest_routes(&self, picked: &[usize], versions: Option<&[Option<String>]>, now_s: i64) {
+    /// probe named no CLI version takes the one `versions` read, so a CLI that has not changed is not due again. The
+    /// failures in `seen` (read before the probe) of the probed providers are cleared; one noted since stays.
+    fn attest_routes(
+        &self,
+        picked: &[usize],
+        versions: Option<&[Option<String>]>,
+        seen: &BTreeMap<String, (String, u64)>,
+        now_s: i64,
+    ) {
         let routes: Vec<kordlet_exec::attest::Route> = picked.iter().map(|&i| self.routes[i].clone()).collect();
         let probed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.probe)(&routes)));
         let fresh: Vec<kordlet_exec::attest::RouteAttestation> = match probed {
@@ -860,7 +879,12 @@ impl RouteAttester {
         }
         s.last = merged;
         for route in &routes {
-            s.failures.remove(&route.provider);
+            if seen
+                .get(&route.provider)
+                .is_some_and(|(_, n)| s.failures.get(&route.provider).map(|f| f.1) == Some(*n))
+            {
+                s.failures.remove(&route.provider);
+            }
         }
     }
 
@@ -2396,6 +2420,67 @@ pub(crate) mod tests {
         assert_eq!(count(), 2, "the versions were read and nothing changed");
     }
 
+    // A failure noted while a probe runs is not cleared by that probe, which may have looked before the failure: the
+    // route is attested again at the next check.
+    #[test]
+    fn a_failure_noted_while_a_probe_runs_has_its_route_attested_again() {
+        use kordlet_exec::attest::{Canary, Route, RouteProbe, SandboxLayer};
+        let me: Arc<Mutex<Option<std::sync::Weak<RouteAttester>>>> = Arc::new(Mutex::new(None));
+        let fail_during = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (hook, failing, seen) = (me.clone(), fail_during.clone(), calls.clone());
+        let attester = RouteAttester::new(
+            vec![Route {
+                node: "worker-1".into(),
+                account: "default".into(),
+                provider: "alpha".into(),
+                model: "default".into(),
+                effort: "default".into(),
+            }],
+            Box::new(move |routes| {
+                seen.lock().unwrap().push(routes.len());
+                if failing.swap(false, Ordering::SeqCst)
+                    && let Some(a) = hook.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade)
+                {
+                    a.note_failure("alpha", "auth.login_expired");
+                }
+                routes
+                    .iter()
+                    .map(|_| RouteProbe {
+                        micro_request: Ok(()),
+                        tools: BTreeMap::new(),
+                        canary: Canary {
+                            can_write_worktree: true,
+                            can_run_toolchain: true,
+                            can_reach_registry: true,
+                            can_read_secret_store: false,
+                        },
+                        layer: SandboxLayer::KordletOs,
+                        egress_enforced: false,
+                        key_file_mode: None,
+                        cli_version: None,
+                    })
+                    .collect()
+            }),
+        );
+        *me.lock().unwrap() = Some(Arc::downgrade(&attester));
+        attester.set_enabled(true);
+        attester.check(1_000);
+        attester.note_failure("alpha", "model.not_available_on_account");
+        fail_during.store(true, Ordering::SeqCst);
+        attester.check(1_001);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(attester.failures_noted(), 2);
+        assert_eq!(
+            attester.state().failures.get("alpha").map(|f| f.0.as_str()),
+            Some("auth.login_expired"),
+            "the failure noted during the probe stays"
+        );
+        attester.check(1_002);
+        assert_eq!(calls.lock().unwrap().len(), 3, "attested again for it");
+        assert!(attester.state().failures.is_empty());
+    }
+
     // The tools of the project profile: a route is eligible only while every one is present, and the tools come from
     // the enrolled projects' trusted commands, not from paths into the checkout or the tools the preflight selects.
     #[test]
@@ -2587,6 +2672,36 @@ pub(crate) mod tests {
 
     /// Advances the manual clock instead of sleeping.
     pub struct ManualWaiter(pub Arc<ManualClock>);
+
+    /// A [`ManualWaiter`] that never moves the clock past `cap` (unix microseconds): at the cap a wait only yields, so
+    /// the clock stands still until the test raises the cap. Every waiting thread moves the shared clock, so without
+    /// a cap a loaded machine can let it run days ahead between two looks of the test (offers and leases then lapse
+    /// on their own); with one, the test decides how much time passes.
+    pub struct CappedWaiter {
+        pub clock: Arc<ManualClock>,
+        pub cap: Arc<std::sync::atomic::AtomicI64>,
+    }
+
+    impl CappedWaiter {
+        /// Lets the clock run `secs` further than the cap allows now.
+        pub fn allow(cap: &std::sync::atomic::AtomicI64, secs: i64) {
+            cap.fetch_add(secs * 1_000_000, Ordering::SeqCst);
+        }
+    }
+
+    impl Waiter for CappedWaiter {
+        fn wait(&self, d: Duration, wake: &dyn Fn() -> bool) {
+            if wake() {
+                return;
+            }
+            let step = i64::try_from(d.as_micros()).unwrap_or(i64::MAX);
+            let cap = self.cap.load(Ordering::SeqCst);
+            let _ = self.clock.0.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |t| {
+                Some(t.saturating_add(step).min(cap).max(t))
+            });
+            std::thread::yield_now();
+        }
+    }
 
     impl Waiter for ManualWaiter {
         fn wait(&self, d: Duration, wake: &dyn Fn() -> bool) {
@@ -3056,15 +3171,35 @@ pub(crate) mod tests {
         linked_worker_sharing(dir, fake, net, gate, slots, Arc::new(AtomicUsize::new(1)))
     }
 
-    /// [`linked_worker`] with a machine governor.
+    /// [`linked_worker`] with a machine governor, on a clock that runs only as far as `cap` lets it
+    /// ([`CappedWaiter`]); the clock starts at `cap`'s value less a minute.
     fn governed_worker(
         dir: &std::path::Path,
         fake: &Arc<FakeController>,
         net: &Arc<crate::link::fake::FakeLink>,
         gate: &Gate,
         machine: Arc<crate::governor::Machine>,
+        cap: &Arc<std::sync::atomic::AtomicI64>,
     ) -> (Arc<AtomicBool>, std::thread::JoinHandle<ExitReason>) {
-        linked_worker_with(dir, fake, net, gate, 1, Arc::new(AtomicUsize::new(1)), Some(machine))
+        let clock = ManualClock::at_secs(cap.load(Ordering::SeqCst) / 1_000_000 - 60);
+        let mut d = deps(fake, &clock, Box::new(gate.clone()), false);
+        d.waiter = Arc::new(CappedWaiter {
+            clock: clock.clone(),
+            cap: cap.clone(),
+        });
+        let spool = crate::spool::Spool::open(&dir.join("spool"), 1).unwrap();
+        d.link = Some(LinkDeps {
+            client: LinkClient::new("worker-1", net.clone(), spool),
+            runners: Vec::new(),
+            health: None,
+            replay: None,
+            routes: None,
+            registered_capacity: Arc::new(AtomicUsize::new(1)),
+            machine: Some(machine),
+        });
+        let stop = d.stop.clone();
+        let cfg = config(dir);
+        (stop, std::thread::spawn(move || run(&cfg, d)))
     }
 
     /// [`linked_worker`], sharing `registered` as the worker's registered capacity.
@@ -3238,7 +3373,8 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeController::new();
         let net = Arc::new(crate::link::fake::FakeLink::new());
-        net.queue("offer", json!({"offer_id": "offer-0", "ttl_ms": 1_000_000_000u64}));
+        // An offer that never lapses: every waiting thread moves the manual clock, by days on a loaded machine.
+        net.queue("offer", json!({"offer_id": "offer-0", "ttl_ms": u64::MAX}));
         let mut job = far_job("j1");
         job[ATTEST_ROUTES_KEY] = json!(true);
         fake.answer("/claim", Ok(json!({ "job": job })));
@@ -3258,13 +3394,21 @@ pub(crate) mod tests {
         let stop = d.stop.clone();
         let cfg = config(dir.path());
         let worker = std::thread::spawn(move || run(&cfg, d));
-        // Every route is probed on enabling and again when the idle bound passes on the manual clock; only the
-        // failure probes `alpha` alone.
-        let alone = || probed.lock().unwrap().iter().any(|call| call == "alpha");
-        assert!(wait_until(10, alone), "{:?}", probed.lock().unwrap());
+        // The finished job's failure is noted for its route; the next check after it probes `alpha` (alone, or with
+        // `beta` when the manual clock reached the idle bound first) and clears it.
+        assert!(
+            wait_until(10, || attester.failures_noted() == 1),
+            "{:?}",
+            probed.lock().unwrap()
+        );
+        assert!(wait_until(10, || attester.state().failures.is_empty() && !attester.state().running));
         stop.store(true, Ordering::SeqCst);
         assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
-        assert_eq!(probed.lock().unwrap()[0], "alpha,beta", "every route on enabling");
+        assert_eq!(
+            probed.lock().unwrap()[0],
+            "alpha,beta",
+            "every route on enabling, the failure's check perhaps with it"
+        );
     }
 
     // P5-06: over link v2 a job whose claim asked for token deltas posts them, coalesced and ephemeral (never a
@@ -3326,7 +3470,9 @@ pub(crate) mod tests {
 
     // P4-10 `Slots`: with the controller's flag on, a governor that closed every batch class (low disk) takes no offer
     // and beats with no free slot and its reasons per class; reopened, it takes the next offer and keeps the machine
-    // awake while the job runs. Before the controller said the flag was on, the governor did nothing.
+    // awake while the job runs. Before the controller said the flag was on, the governor did nothing. The clock runs
+    // only as far as the test allows, a minute at a time (twelve beats), so no offer or lease lapses on a loaded
+    // machine while the test looks elsewhere.
     #[test]
     fn a_closed_governor_takes_no_offer_and_the_machine_stays_awake_only_while_a_job_runs() {
         use crate::governor::{Gauges, Machine};
@@ -3355,7 +3501,9 @@ pub(crate) mod tests {
             ))
         };
         let gate = Gate::default();
-        let (stop, worker) = governed_worker(dir.path(), &fake, &net, &gate, machine.clone());
+        let cap = Arc::new(std::sync::atomic::AtomicI64::new(1_000_060 * 1_000_000));
+        let minute = || CappedWaiter::allow(&cap, 60);
+        let (stop, worker) = governed_worker(dir.path(), &fake, &net, &gate, machine.clone(), &cap);
         assert!(
             wait_until(10, || net.bodies("/beat").len() >= 2),
             "it beats with the flag off"
@@ -3367,6 +3515,7 @@ pub(crate) mod tests {
             "off: no governor in the beats"
         );
         net.slots.store(true, Ordering::SeqCst);
+        minute();
         let closed_beat = || {
             net.bodies("/beat").iter().any(|b| {
                 let g = &b["telemetry"]["governor"];
@@ -3385,6 +3534,7 @@ pub(crate) mod tests {
         net.queue("offer", json!({"offer_id": "offer-0", "ttl_ms": 1_000_000_000u64}));
         fake.answer("/claim", Ok(json!({ "job": far_job("j1") })));
         let beats = net.bodies("/beat").len();
+        minute();
         assert!(
             wait_until(10, || net.bodies("/beat").len() >= beats + 2),
             "the worker went on beating past the offer"
@@ -3395,13 +3545,19 @@ pub(crate) mod tests {
         );
         assert!(net.bodies("/accept").is_empty(), "the offer was not accepted");
         assert_eq!(awake.load(Ordering::SeqCst), 0, "no job held: the machine may sleep");
+        // Reopened means a beat sent after the gauges calmed whose governor report closes nothing: a beat from before
+        // the flag was on carries no governor at all and must not count, or the next offer could come down while the
+        // governor is still closed and be dropped.
+        let since = net.bodies("/beat").len();
         *gauges.lock().unwrap() = Gauges::calm();
-        let open_beat =
-            |n: usize| move |b: &Value| b["telemetry"]["governor"]["closed"].is_null() && b["free_slots"] == n;
-        assert!(
-            wait_until(10, || net.bodies("/beat").iter().any(open_beat(1))),
-            "reopened"
-        );
+        minute();
+        let reopened = || {
+            net.bodies("/beat")[since..].iter().any(|b| {
+                let g = &b["telemetry"]["governor"];
+                g.is_object() && g["closed"].is_null() && b["free_slots"] == 1
+            })
+        };
+        assert!(wait_until(10, reopened), "reopened");
         net.queue("offer", json!({"offer_id": "offer-1", "ttl_ms": 1_000_000_000u64}));
         assert!(
             wait_until(10, || gate.running.load(Ordering::SeqCst) == 1),
