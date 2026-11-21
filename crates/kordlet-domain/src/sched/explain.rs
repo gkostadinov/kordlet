@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 pub struct Explain {
     pub step_id: String,
     /// `queued.no_slot`, `queued.provider_unavailable`, `queued.quota`, `queued.resource`, `queued.workspace_busy`,
-    /// `capacity.memory_pressure`, `capacity.disk_low`, `queued.ineligible`.
+    /// `queued.landing_train`, `capacity.memory_pressure`, `capacity.disk_low`, `queued.ineligible`.
     pub code: String,
     /// The numbers: `4 of 4 agent slots busy`, the reset time, the binding reason.
     pub detail: String,

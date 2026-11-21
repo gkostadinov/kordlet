@@ -3,7 +3,9 @@
 //! [`schedule`] places ready steps on nodes. Steps go in lane order (interactive, landing, recovery, normal,
 //! background), and within a lane by `ready_at`, older first, so a lower lane never delays a higher one. A step is
 //! ready as the claim's scan decides it ([`ready`]: its run open, no recovery or publication holding it back, no
-//! routing ticket out, every dependency done). A placement is feasible when the node is eligible by v1's rules
+//! routing ticket out, every dependency done). A merge step the landing train holds back (`LandingTrain`,
+//! `command::landing::holds`) is not placed: the claim does not offer it, so it takes no slot and gets the explain
+//! record `queued.landing_train`. A placement is feasible when the node is eligible by v1's rules
 //! (online, enrolled, harness and provider constraints: a pinned provider is never switched), a lead turn's affinity
 //! allows it (`LeadSession`), the node has a free slot of the step's class with its governor open for that class, does
 //! not still run an earlier attempt in the card's worktree ([`worktree`]), enforces egress where the phase needs it,
@@ -433,6 +435,18 @@ pub fn schedule(
             .run(step.run_id())
             .map(|r| text(&r.to_v1(), "card_id").to_string())
             .unwrap_or_default();
+        // `LandingTrain`: a merge step the train holds back is not offered by the claim, so it takes no slot here
+        // either. A slot it held would refuse the merge steps of other targets placed behind it for as long as its
+        // own target's critical section stays busy.
+        if crate::command::landing::holds(view, flags, &step) {
+            explains.push(Explain::new(
+                &step_id,
+                "queued.landing_train",
+                "waits its turn on its target's landing train",
+                "the entry ahead of it on that target lands or leaves the train",
+            ));
+            continue;
+        }
         let candidates = match crate::sched::eligible::eligible_workers(view, &step, config, now) {
             Ok(c) => c,
             Err(raised) => {
@@ -987,6 +1001,80 @@ mod tests {
         assert!(
             explain_events(&folded, &explained, fixture::now()).is_empty(),
             "the same reason again"
+        );
+    }
+
+    // A merge step the landing train holds back takes no landing slot: the claim does not offer it, so a slot it held
+    // would refuse another target's merge step for as long as the first target's critical section stays busy (a pull
+    // request waiting for its checks: hours). Target one has card A in its critical section and card B waiting;
+    // target two's card C became ready after B; the worker has one landing slot.
+    #[test]
+    fn a_merge_step_the_landing_train_holds_back_takes_no_landing_slot() {
+        use crate::command::landing::{board_enqueue, holds};
+        use crate::entities::run::Run;
+        use crate::pipeline::testing::{A40, B40, World, demo_project};
+
+        let mut project = demo_project();
+        project["github_repo"] = json!("acme/demo");
+        let mut w = World::with_project(project);
+        w.flags.set(Flag::LandingTrain, true);
+        w.flags.set(Flag::Slots, true);
+        let mut node = worker("w1", &["codex"]);
+        node["slots"] = json!({"interactive": 1, "agent": 1, "command": 1, "heavy": 1, "landing": 1});
+        w.view.put(&Worker::from_v1(&node).unwrap());
+        let card = |w: &mut World, n: i64, branch: &str, patch: Value| {
+            let (run_id, step_id) = (format!("run-{n}"), format!("merge-{n}"));
+            let run = json!({"id": run_id, "project": "demo", "status": "merging", "card_id": format!("card-{n}"),
+                "base_commit": A40, "verified_commit": B40, "target_branch": branch, "cycle": 0});
+            w.view.put(&Run::from_v1(&run).unwrap());
+            let mut doc = json!({"id": step_id, "run_id": run_id, "project": "demo", "stage": "merge",
+                "status": "queued", "depends_on": [], "requirements": {}, "attempt": 0, "cycle": 0, "result": {},
+                "ready_at": NOW - 100 + n});
+            for (k, v) in patch.as_object().unwrap() {
+                doc[k] = v.clone();
+            }
+            w.view.put(&Step::from_v1(&doc).unwrap());
+            let events = board_enqueue(&mut w.ctx(), run.as_object().unwrap(), &step_id);
+            w.apply(&events);
+            w.now = TsUs(w.now.0 + 1);
+            step_id
+        };
+        // A's pull request waits for its checks: its step is queued again behind its publication poll.
+        let a = card(&mut w, 1, "main", json!({"publication_not_before": NOW + 3600}));
+        let b = card(&mut w, 2, "main", json!({}));
+        let c = card(&mut w, 3, "release", json!({}));
+        assert!(!holds(&w.view, &w.flags, &w.view.step(&a).unwrap()));
+        assert!(holds(&w.view, &w.flags, &w.view.step(&b).unwrap()), "B waits behind A");
+        assert!(
+            !holds(&w.view, &w.flags, &w.view.step(&c).unwrap()),
+            "C is first on its own target"
+        );
+
+        let (assigned, explained) = schedule(&w.view, fixture::now(), &w.config, &w.flags, &Policy::default());
+        let placed: Vec<(&str, SlotClass)> = assigned.iter().map(|a| (a.step_id.as_str(), a.slot)).collect();
+        assert_eq!(
+            placed,
+            [(c.as_str(), SlotClass::Landing)],
+            "C takes the one landing slot"
+        );
+        let held = explained.iter().find(|e| e.step_id == b).expect("B is explained");
+        assert_eq!(held.code, "queued.landing_train");
+        assert_eq!(held.cause(), "landing_train");
+        assert!(explained.iter().all(|e| e.step_id != a), "A is not ready: no record");
+        let w1 = w.view.worker("w1").unwrap();
+        assert_eq!(
+            admits(&w.view, &assigned, &w.view.step(&c).unwrap(), &w1),
+            Verdict::Take,
+            "no held step counts ahead of C"
+        );
+
+        // With the train off nothing is held, and B, ready first, takes the slot as v1 would.
+        let mut off = w.flags.clone();
+        off.set(Flag::LandingTrain, false);
+        let (assigned, _) = schedule(&w.view, fixture::now(), &w.config, &off, &Policy::default());
+        assert_eq!(
+            assigned.iter().map(|a| a.step_id.as_str()).collect::<Vec<_>>(),
+            [b.as_str()]
         );
     }
 }
