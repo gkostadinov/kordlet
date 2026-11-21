@@ -8,3 +8,10 @@
 /* A stop's default: what Kordlet does by itself, and when, if nobody answers. */
 .inbox-text .inbox-default { color: var(--text); font-weight: 600; }
 .inbox-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); justify-content: flex-end; }
+/* The daily digest: the stops still waiting after their reminders, first, with how long each has been open. */
+.inbox-digest { margin: 0 0 var(--space-5); padding: var(--space-3) var(--space-4); background: var(--attention-bg);
+  border-radius: var(--radius-lg); }
+.inbox-digest[hidden] { display: none; }
+.inbox-digest h3 { margin: 0; font-size: var(--font-size-lg); }
+.inbox-digest .inbox-digest-last { margin: var(--space-1) 0 var(--space-3); color: var(--text); font-size: var(--font-size-sm); }
+.inbox-text .inbox-facts { color: var(--attention); font-weight: 600; font-size: var(--font-size-sm); }

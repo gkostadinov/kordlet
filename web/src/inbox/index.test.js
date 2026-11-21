@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { items } from "./index.js";
+import { digest, items } from "./index.js";
 
 const NOW = Date.UTC(2026, 0, 1, 12, 0, 0);
 
@@ -76,4 +76,65 @@ test("the time left counts down with the clock", () => {
   assert.equal(later.next, "If nobody answers: Start a repair turn in 2 min.");
   const due = items(stops, null, async () => {}, NOW + 43 * 60_000)[0];
   assert.equal(due.next, "If nobody answers: Start a repair turn shortly.");
+});
+
+/** The daily digest (`GET /api/v2/stops/digest`) listing the first stop, open for three days, sent an hour ago. */
+const digestAnswer = {
+  generated_at: new Date(NOW).toISOString(),
+  count: 1,
+  stops: [
+    {
+      wait_id: "wait-1",
+      run_id: "run-1",
+      headline: "Automatic recovery stopped",
+      blocks: "This card",
+      primary: { id: "default", label: "Start a repair turn now", tier: 0 },
+      reminders: 3,
+      open_for_s: 3 * 86_400,
+      default: { remedy: "repair_turn", label: "Start a repair turn", at_us: (NOW + 42 * 60_000) * 1000 },
+    },
+  ],
+  last: { id: "digest-2026-01-01", day: 20_454, sent_us: (NOW - 60 * 60_000) * 1000, stops: ["wait-1"] },
+};
+
+test("the digest's stops are listed first, with how long they are open, their default and buttons, and only there", async () => {
+  const { calls, call } = recorder();
+  const section = digest(digestAnswer, stops, call, NOW);
+  assert.ok(section);
+  assert.equal(section.title, "Still waiting after reminders");
+  assert.equal(section.last, "The last digest went 1 h ago, with 1 stop.");
+  const [row, ...more] = section.items;
+  assert.equal(more.length, 0);
+  assert.equal(row.id, "stop-wait-1");
+  assert.equal(row.title, "Automatic recovery stopped");
+  assert.equal(row.facts, "Open for 3 days · 3 reminders sent · Holds up this card");
+  assert.equal(row.why, "The tests failed twice the same way.");
+  assert.equal(row.next, "If nobody answers: Start a repair turn in 42 min.");
+  assert.equal(row.action, "Start a repair turn now");
+  assert.deepEqual(
+    (row.more ?? []).map((m) => m.label),
+    ["Retry the step", "Cancel the run"],
+  );
+  await row.act();
+  for (const m of row.more ?? []) await m.act();
+  assert.deepEqual(calls, [
+    ["POST", "/api/v2/stops/wait-1/act", { action: "default" }],
+    ["POST", "/api/v2/stops/wait-1/act", { action: "retry" }],
+    ["POST", "/api/v2/stops/wait-1/act", { action: "cancel" }],
+  ]);
+  // The rest of the inbox leaves out the digest's stop, and the run it blocks is still not listed again by v1's list.
+  const rest = items(stops, null, call, NOW, section.ids);
+  assert.deepEqual(
+    rest.map((i) => i.id),
+    ["stop-wait-2"],
+  );
+});
+
+test("a digest that could not be read hides the section and leaves every stop in the inbox", () => {
+  assert.equal(digest(null, stops, async () => {}, NOW), null);
+  assert.equal(items(stops, null, async () => {}, NOW).length, 2);
+  // A digest with nothing in it still says when the last one went.
+  const empty = digest({ stops: [], last: null }, stops, async () => {}, NOW);
+  assert.deepEqual(empty?.items, []);
+  assert.equal(empty?.last, "No digest has gone yet.");
 });

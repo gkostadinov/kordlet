@@ -1,10 +1,12 @@
 // The needs-you inbox (BUILD_PLAN P10-02): every place the work waits for the owner, built from the stops and the
 // approvals, each with one primary action. It is read again when the stream says something changed, never polled.
 // A stop that names a default (a recovery ladder's, `recovery_ladders`) says what Kordlet does by itself and when if
-// nobody answers, and keeps its other buttons (Retry, Cancel) beside the primary "<default> now".
+// nobody answers, and keeps its other buttons (Retry, Cancel) beside the primary "<default> now". The stops nobody
+// answered past their pushed reminders (the daily digest, `GET /api/v2/stops/digest`) are listed first, under "Still
+// waiting after reminders", with how long each has been open and when the last digest went, and only there.
 
 import { newKey } from "../../core/protocol.js";
-import { actBody, actPath, defaultLine, stopButtons } from "../../core/stops.js";
+import { actBody, actPath, defaultLine, digestSection, stopButtons } from "../../core/stops.js";
 import { el, region, toast } from "../shell/index.js";
 
 /**
@@ -12,19 +14,20 @@ import { el, region, toast } from "../shell/index.js";
  * happens by itself if nobody answers.
  * @typedef {{label: string, act: () => Promise<unknown>}} More
  * @typedef {{id: string, title: string, why: string, action: string, act: () => Promise<unknown>, next?: string | null,
- *   more?: More[]}} Item
+ *   more?: More[], facts?: string}} Item
  */
 
 /**
  * The items of the inbox from the stops and approvals answers, at `nowMs`.
  * @param {any} stops @param {any} approvals @param {(method: string, path: string, body?: unknown) => Promise<unknown>} call
- * @param {number} [nowMs]
+ * @param {number} [nowMs] @param {Set<string>} [skip] the owner stops listed elsewhere already (the digest's)
  * @returns {Item[]}
  */
-export function items(stops, approvals, call, nowMs = Date.now()) {
+export function items(stops, approvals, call, nowMs = Date.now(), skip = new Set()) {
   /** @type {Item[]} */
   const out = [];
   for (const s of stops?.owner_stops ?? []) {
+    if (skip.has(String(s?.id))) continue;
     const [primary, ...secondary] = stopButtons(s);
     if (!primary) continue;
     const path = actPath(String(s.id));
@@ -73,16 +76,56 @@ export function items(stops, approvals, call, nowMs = Date.now()) {
   return out;
 }
 
+/**
+ * The digest section from the digest and stops answers, at `nowMs`: its title, its stops as inbox items (each with
+ * what the digest says about it in `facts`) and when the last digest went; `null` when the digest could not be read.
+ * @param {any} answer @param {any} stops @param {(method: string, path: string, body?: unknown) => Promise<unknown>} call
+ * @param {number} [nowMs]
+ * @returns {{title: string, last: string, ids: Set<string>, items: Item[]} | null}
+ */
+export function digest(answer, stops, call, nowMs = Date.now()) {
+  const section = digestSection(answer, stops, nowMs);
+  if (!section) return null;
+  return {
+    title: section.title,
+    last: section.last,
+    ids: new Set(section.stops.map((s) => s.id)),
+    items: section.stops.map((s) => {
+      const [primary, ...secondary] = s.buttons;
+      const path = actPath(s.id);
+      return {
+        id: `stop-${s.id}`,
+        title: s.title,
+        why: s.why,
+        facts: s.facts,
+        action: primary.label,
+        act: () => call("POST", path, actBody(primary)),
+        next: s.next,
+        more: secondary.map((b) => ({ label: b.label, act: () => call("POST", path, actBody(b)) })),
+      };
+    }),
+  };
+}
+
 /** @param {import("../../app.js").App} app */
 export function register(app) {
   const host = region(app, "inbox");
   if (!host) return;
   const list = el("ul", { class: "inbox" });
-  host.append(el("h2", { text: "Needs you" }), list);
+  // The daily digest's stops come first, so they are at the top of the inbox.
+  const digestTitle = el("h3", { text: "" });
+  const digestLast = el("p", { class: "inbox-digest-last", text: "" });
+  const digestList = el("ul", { class: "inbox" });
+  const digestHost = el("section", { class: "inbox-digest", "data-section": "digest", hidden: "" }, [
+    digestTitle,
+    digestLast,
+    digestList,
+  ]);
+  host.append(el("h2", { text: "Needs you" }), digestHost, list);
   let pending = false;
   /** The last answers read, so the time left to a default is redrawn each minute without reading them again. */
-  /** @type {[any, any]} */
-  let last = [null, null];
+  /** @type {[any, any, any]} */
+  let last = [null, null, null];
 
   /**
    * One button of a row; while one of the row's buttons acts, all of them are held.
@@ -104,33 +147,52 @@ export function register(app) {
     return b;
   }
 
+  /** One row of the inbox. @param {Item} item */
+  function rowOf(item) {
+    /** @type {HTMLElement[]} */
+    const row = [];
+    row.push(button(item.action, item.act, "primary", row));
+    for (const m of item.more ?? []) row.push(button(m.label, m.act, "secondary", row));
+    const text = [el("strong", { text: item.title })];
+    if (item.facts) text.push(el("p", { class: "inbox-facts", text: item.facts }));
+    text.push(el("p", { text: item.why }));
+    if (item.next) text.push(el("p", { class: "inbox-default", text: item.next }));
+    return el("li", { class: "inbox-item", "data-item": item.id }, [
+      el("div", { class: "inbox-text" }, text),
+      el("div", { class: "inbox-actions" }, row),
+    ]);
+  }
+
   function draw() {
-    const all = items(last[0], last[1], (m, p, b) => app.api.call(m, p, { body: b }));
+    /** @param {string} m @param {string} p @param {unknown} [b] */
+    const call = (m, p, b) => app.api.call(m, p, { body: b });
+    const section = digest(last[2], last[0], call);
+    // A digest that could not be read hides its section, and its stops are then listed with the rest; a digest with
+    // no stop in it has nothing to show.
+    const all = items(last[0], last[1], call, Date.now(), section?.ids);
+    if (section?.items.length) {
+      digestTitle.textContent = section.title;
+      digestLast.textContent = section.last;
+      digestList.replaceChildren(...section.items.map(rowOf));
+      digestHost.removeAttribute("hidden");
+    } else {
+      digestHost.setAttribute("hidden", "");
+    }
+    const count = all.length + (section?.items.length ?? 0);
     list.replaceChildren(
       ...(all.length
-        ? all.map((item) => {
-            /** @type {HTMLElement[]} */
-            const row = [];
-            row.push(button(item.action, item.act, "primary", row));
-            for (const m of item.more ?? []) row.push(button(m.label, m.act, "secondary", row));
-            const text = [el("strong", { text: item.title }), el("p", { text: item.why })];
-            if (item.next) text.push(el("p", { class: "inbox-default", text: item.next }));
-            return el("li", { class: "inbox-item", "data-item": item.id }, [
-              el("div", { class: "inbox-text" }, text),
-              el("div", { class: "inbox-actions" }, row),
-            ]);
-          })
-        : [el("li", { class: "empty", text: "Nothing needs you." })]),
+        ? all.map(rowOf)
+        : [el("li", { class: "empty", text: count ? "Nothing else needs you." : "Nothing needs you." })]),
     );
     const badge = app.root?.querySelector('[data-badge="inbox"]');
-    if (badge) badge.textContent = all.length ? String(all.length) : "";
+    if (badge) badge.textContent = count ? String(count) : "";
   }
 
   async function refresh() {
     pending = false;
     /** @param {string} path */
     const get = (path) => app.api.call("GET", path).catch(() => null);
-    last = await Promise.all([get("/api/v2/stops"), get("/api/v2/approvals")]);
+    last = await Promise.all([get("/api/v2/stops"), get("/api/v2/approvals"), get("/api/v2/stops/digest")]);
     draw();
   }
 
@@ -142,7 +204,8 @@ export function register(app) {
 
   // The time left to a default counts down while the page is open, from the answers already read.
   setInterval(() => {
-    if ((last[0]?.owner_stops ?? []).some((/** @type {any} */ s) => s?.default)) draw();
+    // How long a digest stop has been open, and since when the last digest went, grow with the clock too.
+    if (last[2]?.stops?.length || (last[0]?.owner_stops ?? []).some((/** @type {any} */ s) => s?.default)) draw();
   }, 60_000);
 
   app.store.subscribe((what) => {

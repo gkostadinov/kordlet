@@ -96,3 +96,120 @@ export function actBody(button) {
 export function actPath(stopId) {
   return `/api/v2/stops/${encodeURIComponent(stopId)}/act`;
 }
+
+// ------------------------------------------------------------------------------------------------ the daily digest
+// The owner stops nobody answered past their two pushed reminders (`GET /api/v2/stops/digest`, owner only). Once a day
+// one push says how many there are; it has no kind, so the phone opens its inbox, which lists them first under
+// `DIGEST_TITLE` with how long each has been open, its default if any and its buttons, and says when the last digest
+// went. Each digest entry names its stop by `wait_id`, the id the stop's buttons post to.
+
+/** The heading of the inbox section that lists the digest's stops. */
+export const DIGEST_TITLE = "Still waiting after reminders";
+
+/**
+ * A length of time in the few words a row shows: "under a minute", "42 min", "5 h", "3 days". `null` for a value
+ * that is not a number of seconds.
+ * @param {unknown} seconds
+ * @returns {string | null}
+ */
+export function durationWords(seconds) {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return null;
+  if (seconds < 60) return "under a minute";
+  const min = Math.floor(seconds / 60);
+  if (min < 60) return `${min} min`;
+  const h = Math.floor(min / 60);
+  if (h < 48) return `${h} h`;
+  return `${Math.floor(h / 24)} days`;
+}
+
+/**
+ * One stop of the digest, as the inbox shows it.
+ * @typedef {{id: string, runId: string | null, title: string, why: string, facts: string, next: string | null,
+ *   buttons: StopButton[]}} DigestStopView
+ */
+
+/**
+ * What a digest row says about its stop: how long it has been open, how many reminders went and what it holds up,
+ * "Open for 3 days · 4 reminders sent · Holds up this card". Parts the entry does not know are left out.
+ * @param {any} entry
+ */
+export function digestFacts(entry) {
+  const parts = [];
+  const open = durationWords(entry?.open_for_s);
+  if (open) parts.push(`Open for ${open}`);
+  const n = entry?.reminders;
+  if (typeof n === "number" && Number.isInteger(n) && n > 0) parts.push(n === 1 ? "1 reminder sent" : `${n} reminders sent`);
+  const blocks = typeof entry?.blocks === "string" ? entry.blocks.trim() : "";
+  if (blocks) parts.push(`Holds up ${blocks.charAt(0).toLowerCase()}${blocks.slice(1)}`);
+  return parts.join(" · ");
+}
+
+/**
+ * The digest's stops, oldest first as the controller lists them, each merged with the same stop of the `/api/v2/stops`
+ * answer (`stops`, may be null) for what the digest leaves out (its reason and its other buttons). An entry without a
+ * wait id or a usable primary action is left out, and each stop is listed once.
+ * @param {any} digest @param {any} stops @param {number} nowMs
+ * @returns {DigestStopView[]}
+ */
+export function digestStops(digest, stops, nowMs) {
+  /** @type {Map<string, any>} */
+  const owner = new Map();
+  for (const s of Array.isArray(stops?.owner_stops) ? stops.owner_stops : []) {
+    if (s && typeof s.id === "string") owner.set(s.id, s);
+  }
+  // How long a stop has been open was counted when the digest was read (`generated_at`); it grows from there.
+  const read = typeof digest?.generated_at === "string" ? Date.parse(digest.generated_at) : NaN;
+  const since = Number.isFinite(read) ? Math.max(0, Math.floor((nowMs - read) / 1000)) : 0;
+  /** @type {DigestStopView[]} */
+  const out = [];
+  for (const entry of Array.isArray(digest?.stops) ? digest.stops : []) {
+    const id = typeof entry?.wait_id === "string" ? entry.wait_id : "";
+    if (!id || out.some((x) => x.id === id)) continue;
+    const listed = owner.get(id);
+    const stop = { ...(listed ?? {}), ...entry, id, secondary: listed?.secondary ?? [] };
+    if (!stop.default && listed?.default) stop.default = listed.default;
+    const buttons = stopButtons(stop);
+    if (!buttons.length) continue;
+    out.push({
+      id,
+      runId: typeof stop.run_id === "string" ? stop.run_id : null,
+      title: typeof stop.headline === "string" && stop.headline ? stop.headline : "A run is waiting for you",
+      why: typeof listed?.because === "string" ? listed.because : "",
+      facts: digestFacts(
+        typeof entry.open_for_s === "number" ? { ...entry, open_for_s: entry.open_for_s + since } : entry,
+      ),
+      next: defaultLine(stop, nowMs),
+      buttons,
+    });
+  }
+  return out;
+}
+
+/**
+ * When the last digest went, as the section says it: "The last digest went 2 h ago, with 3 stops.", or "No digest
+ * has gone yet.". A time ahead of this device's clock reads as "just now"; a last digest without a time as "A digest
+ * went earlier.".
+ * @param {any} digest @param {number} nowMs
+ */
+export function lastDigestLine(digest, nowMs) {
+  const last = digest?.last;
+  if (!last || typeof last !== "object") return "No digest has gone yet.";
+  let sentMs = typeof last.sent_us === "number" && Number.isFinite(last.sent_us) ? last.sent_us / 1000 : NaN;
+  if (!Number.isFinite(sentMs) && typeof last.sent_at === "string") sentMs = Date.parse(last.sent_at);
+  const ago = Number.isFinite(sentMs) ? durationWords(Math.max(0, nowMs - sentMs) / 1000) : null;
+  const listed = Array.isArray(last.stops) ? last.stops.length : null;
+  const count = listed === null ? "" : listed === 1 ? ", with 1 stop" : `, with ${listed} stops`;
+  if (ago === null) return `A digest went earlier${count}.`;
+  return `The last digest went ${ago === "under a minute" ? "just now" : `${ago} ago`}${count}.`;
+}
+
+/**
+ * The digest section of the inbox, or `null` when the digest could not be read (an older controller, or a caller who
+ * is not the owner): its title, its stops and when the last digest went.
+ * @param {any} digest @param {any} stops @param {number} nowMs
+ * @returns {{title: string, stops: DigestStopView[], last: string} | null}
+ */
+export function digestSection(digest, stops, nowMs) {
+  if (!digest || typeof digest !== "object" || !Array.isArray(digest.stops)) return null;
+  return { title: DIGEST_TITLE, stops: digestStops(digest, stops, nowMs), last: lastDigestLine(digest, nowMs) };
+}
