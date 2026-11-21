@@ -68,30 +68,6 @@ fn extract(bytes: &[u8]) -> tempfile::TempDir {
     dir
 }
 
-#[test]
-fn the_bridge_digest_is_what_v1_computes_for_the_tree_it_extracts() {
-    let p = pins(&["worker-1"], b"binary");
-    let built = bridge::build(&repo(), &p).unwrap();
-    assert_eq!(built.info.bundle_sha256, sha256_hex(&built.bytes));
-    let dir = extract(&built.bytes);
-    let tree = dir.path().join("tree");
-    let out = Command::new(python())
-        .args(["-c", "import sys; from pathlib import Path; from swarmhub.release import compute_version; print(compute_version(Path(sys.argv[1])))"])
-        .arg(&tree)
-        .env("PYTHONPATH", repo())
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), built.info.version);
-    // The pins inside are the ones given, and the bundle carries the handover script.
-    let inside: Pins = serde_json::from_slice(&std::fs::read(tree.join(bridge::PINS_FILE)).unwrap()).unwrap();
-    assert_eq!(inside, p);
-    assert!(tree.join(bridge::HANDOVER_FILE).is_file());
-    // Building twice gives the same bytes.
-    assert_eq!(bridge::build(&repo(), &p).unwrap().bytes, built.bytes);
-}
-
 /// A fake `kordlet` that logs its arguments and behaves as `mode` says for the trial.
 fn fake_binary(dir: &Path, mode: &str) -> Vec<u8> {
     let log = dir.join("calls.log");
@@ -177,170 +153,200 @@ fn calls(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn without_pins_or_without_this_worker_the_hook_does_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let (tree, config) = setup(dir.path(), &["worker-1"], "ok", false);
-    maybe_run(&tree, &config);
-    assert!(calls(dir.path()).is_empty());
-    assert_eq!(state(dir.path()), Value::Null);
-    let other = tempfile::tempdir().unwrap();
-    let (tree, config) = setup(other.path(), &["worker-2"], "ok", true);
-    maybe_run(&tree, &config);
-    assert!(calls(other.path()).is_empty());
-}
+mod tests {
+    mod bridge {
+        use super::super::*;
 
-#[test]
-fn a_trial_that_hangs_or_fails_returns_to_the_python_loop_and_is_not_retried() {
-    for mode in ["hang", "fail"] {
-        let dir = tempfile::tempdir().unwrap();
-        let (tree, config) = setup(dir.path(), &["worker-1"], mode, true);
-        let started = std::time::Instant::now();
-        maybe_run(&tree, &config);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(20),
-            "{mode}: the hang was cut at the deadline"
-        );
-        assert_eq!(state(dir.path())["status"], "failed", "{mode}");
-        let after_first = calls(dir.path()).len();
-        assert!(
-            !calls(dir.path()).iter().any(|c| c.starts_with("service")),
-            "{mode}: no service was touched"
-        );
-        maybe_run(&tree, &config);
-        assert_eq!(
-            calls(dir.path()).len(),
-            after_first,
-            "{mode}: the failed version is not tried again"
-        );
-    }
-}
+        #[test]
+        fn the_bridge_digest_is_what_v1_computes_for_the_tree_it_extracts() {
+            let p = pins(&["worker-1"], b"binary");
+            let built = bridge::build(&repo(), &p).unwrap();
+            assert_eq!(built.info.bundle_sha256, sha256_hex(&built.bytes));
+            let dir = extract(&built.bytes);
+            let tree = dir.path().join("tree");
+            let out = Command::new(python())
+        .args(["-c", "import sys; from pathlib import Path; from swarmhub.release import compute_version; print(compute_version(Path(sys.argv[1])))"])
+        .arg(&tree)
+        .env("PYTHONPATH", repo())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), built.info.version);
+            // The pins inside are the ones given, and the bundle carries the handover script.
+            let inside: Pins = serde_json::from_slice(&std::fs::read(tree.join(bridge::PINS_FILE)).unwrap()).unwrap();
+            assert_eq!(inside, p);
+            assert!(tree.join(bridge::HANDOVER_FILE).is_file());
+            // Building twice gives the same bytes.
+            assert_eq!(bridge::build(&repo(), &p).unwrap().bytes, built.bytes);
+        }
 
-#[test]
-fn a_confirmed_trial_installs_beside_the_old_service_and_starts_the_switch() {
-    let dir = tempfile::tempdir().unwrap();
-    let (tree, config) = setup(dir.path(), &["worker-1"], "ok", true);
-    maybe_run(&tree, &config);
-    let log = calls(dir.path());
-    let install = log
-        .iter()
-        .find(|c| c.starts_with("service install"))
-        .expect("installed");
-    assert!(install.contains("--adopt-from kordlet-worker") && install.contains("--name kordlet-worker-v2"));
-    assert!(install.contains("--apply"));
-    assert!(
-        log.iter()
-            .any(|c| c == "service switch --from kordlet-worker --to kordlet-worker-v2")
-    );
-    // The switch never stopped this process (the fake does nothing), so the handover counts as failed and the
-    // Python loop resumes.
-    assert_eq!(state(dir.path())["status"], "failed");
-    assert!(dir.path().join("state/handover/install/current.json").is_file());
-}
+        #[test]
+        fn without_pins_or_without_this_worker_the_hook_does_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let (tree, config) = setup(dir.path(), &["worker-1"], "ok", false);
+            maybe_run(&tree, &config);
+            assert!(calls(dir.path()).is_empty());
+            assert_eq!(state(dir.path()), Value::Null);
+            let other = tempfile::tempdir().unwrap();
+            let (tree, config) = setup(other.path(), &["worker-2"], "ok", true);
+            maybe_run(&tree, &config);
+            assert!(calls(other.path()).is_empty());
+        }
 
-#[test]
-fn only_a_selected_worker_is_offered_the_published_bridge() {
-    let dir = tempfile::tempdir().unwrap();
-    let j = p1_13_support::journal(dir.path());
-    let built = bridge::build(&repo(), &pins(&["worker-1"], b"binary")).unwrap();
-    bridge::publish(&j, &built).unwrap();
-    assert_eq!(bridge::offer(&j, "worker-1"), None, "nobody is selected yet");
-    bridge::select(&j, &["worker-1".to_string()]).unwrap();
-    let offered = bridge::offer(&j, "worker-1").unwrap();
-    assert_eq!(offered, built.info);
-    assert_eq!(bridge::bundle_bytes(&j, &offered).unwrap(), built.bytes);
-    assert_eq!(bridge::offer(&j, "worker-2"), None);
-    bridge::select(&j, &[]).unwrap();
-    assert_eq!(bridge::offer(&j, "worker-1"), None);
-}
+        #[test]
+        fn a_trial_that_hangs_or_fails_returns_to_the_python_loop_and_is_not_retried() {
+            for mode in ["hang", "fail"] {
+                let dir = tempfile::tempdir().unwrap();
+                let (tree, config) = setup(dir.path(), &["worker-1"], mode, true);
+                let started = std::time::Instant::now();
+                maybe_run(&tree, &config);
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(20),
+                    "{mode}: the hang was cut at the deadline"
+                );
+                assert_eq!(state(dir.path())["status"], "failed", "{mode}");
+                let after_first = calls(dir.path()).len();
+                assert!(
+                    !calls(dir.path()).iter().any(|c| c.starts_with("service")),
+                    "{mode}: no service was touched"
+                );
+                maybe_run(&tree, &config);
+                assert_eq!(
+                    calls(dir.path()).len(),
+                    after_first,
+                    "{mode}: the failed version is not tried again"
+                );
+            }
+        }
 
-// The owner's handover ops: a bridge is built only for enrolled workers and pins the channel's signed release; it is
-// offered to nobody until selected, only workers its pins name can be selected, and a new bridge withdraws the offer.
-#[test]
-fn a_bridge_is_offered_only_to_workers_the_owner_selects_from_its_pins() {
-    let dir = tempfile::tempdir().unwrap();
-    let j = p1_13_support::journal(dir.path());
-    let enrolled = |w: &str| w == "worker-1" || w == "worker-2";
-    let op = |req: Value| bridge::admin_op(&j, &enrolled, &req);
-    let build = |workers: Value| json!({"op": "build", "workers": workers});
-    // Only the flip's pinned tree, and only with the digest recorded when it was pinned.
-    let data = j.dir().to_path_buf();
-    let refused = op(build(json!(["worker-1"])));
-    assert!(refused["error"].as_str().unwrap().contains("no digest"), "{refused}");
-    kordlet_compat_v1::flip::pin_v1_tree(&repo(), &data).unwrap();
-    bridge::record_pinned_digest(&data).unwrap();
-    let elsewhere = op(json!({"op": "build", "workers": ["worker-1"], "v1_root": repo().to_string_lossy()}));
-    assert!(
-        elsewhere["error"]
-            .as_str()
-            .unwrap()
-            .contains("only from the flip's pinned"),
-        "a request names no tree: {elsewhere}"
-    );
-    let readme = bridge::default_root(&data).join("pyproject.toml");
-    let original = std::fs::read(&readme).unwrap();
-    std::fs::write(&readme, b"[project]\nname = \"changed\"\n").unwrap();
-    let changed = op(build(json!(["worker-1"])));
-    assert!(
-        changed["error"]
-            .as_str()
-            .unwrap()
-            .contains("changed since it was pinned"),
-        "{changed}"
-    );
-    std::fs::write(&readme, original).unwrap();
-    let refused = op(build(json!(["worker-1"])));
-    assert_eq!(refused["ok"], false);
-    assert!(
-        refused["error"].as_str().unwrap().contains("no fleet release"),
-        "{refused}"
-    );
-    let manifest = json!({"manifest": {"version": "2.1.0", "sequence": 1,
+        #[test]
+        fn a_confirmed_trial_installs_beside_the_old_service_and_starts_the_switch() {
+            let dir = tempfile::tempdir().unwrap();
+            let (tree, config) = setup(dir.path(), &["worker-1"], "ok", true);
+            maybe_run(&tree, &config);
+            let log = calls(dir.path());
+            let install = log
+                .iter()
+                .find(|c| c.starts_with("service install"))
+                .expect("installed");
+            assert!(install.contains("--adopt-from kordlet-worker") && install.contains("--name kordlet-worker-v2"));
+            assert!(install.contains("--apply"));
+            assert!(
+                log.iter()
+                    .any(|c| c == "service switch --from kordlet-worker --to kordlet-worker-v2")
+            );
+            // The switch never stopped this process (the fake does nothing), so the handover counts as failed and the
+            // Python loop resumes.
+            assert_eq!(state(dir.path())["status"], "failed");
+            assert!(dir.path().join("state/handover/install/current.json").is_file());
+        }
+
+        #[test]
+        fn only_a_selected_worker_is_offered_the_published_bridge() {
+            let dir = tempfile::tempdir().unwrap();
+            let j = p1_13_support::journal(dir.path());
+            let built = bridge::build(&repo(), &pins(&["worker-1"], b"binary")).unwrap();
+            bridge::publish(&j, &built).unwrap();
+            assert_eq!(bridge::offer(&j, "worker-1"), None, "nobody is selected yet");
+            bridge::select(&j, &["worker-1".to_string()]).unwrap();
+            let offered = bridge::offer(&j, "worker-1").unwrap();
+            assert_eq!(offered, built.info);
+            assert_eq!(bridge::bundle_bytes(&j, &offered).unwrap(), built.bytes);
+            assert_eq!(bridge::offer(&j, "worker-2"), None);
+            bridge::select(&j, &[]).unwrap();
+            assert_eq!(bridge::offer(&j, "worker-1"), None);
+        }
+
+        // The owner's handover ops: a bridge is built only for enrolled workers and pins the channel's signed release; it is
+        // offered to nobody until selected, only workers its pins name can be selected, and a new bridge withdraws the offer.
+        #[test]
+        fn a_bridge_is_offered_only_to_workers_the_owner_selects_from_its_pins() {
+            let dir = tempfile::tempdir().unwrap();
+            let j = p1_13_support::journal(dir.path());
+            let enrolled = |w: &str| w == "worker-1" || w == "worker-2";
+            let op = |req: Value| bridge::admin_op(&j, &enrolled, &req);
+            let build = |workers: Value| json!({"op": "build", "workers": workers});
+            // Only the flip's pinned tree, and only with the digest recorded when it was pinned.
+            let data = j.dir().to_path_buf();
+            let refused = op(build(json!(["worker-1"])));
+            assert!(refused["error"].as_str().unwrap().contains("no digest"), "{refused}");
+            kordlet_compat_v1::flip::pin_v1_tree(&repo(), &data).unwrap();
+            bridge::record_pinned_digest(&data).unwrap();
+            let elsewhere = op(json!({"op": "build", "workers": ["worker-1"], "v1_root": repo().to_string_lossy()}));
+            assert!(
+                elsewhere["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("only from the flip's pinned"),
+                "a request names no tree: {elsewhere}"
+            );
+            let readme = bridge::default_root(&data).join("pyproject.toml");
+            let original = std::fs::read(&readme).unwrap();
+            std::fs::write(&readme, b"[project]\nname = \"changed\"\n").unwrap();
+            let changed = op(build(json!(["worker-1"])));
+            assert!(
+                changed["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("changed since it was pinned"),
+                "{changed}"
+            );
+            std::fs::write(&readme, original).unwrap();
+            let refused = op(build(json!(["worker-1"])));
+            assert_eq!(refused["ok"], false);
+            assert!(
+                refused["error"].as_str().unwrap().contains("no fleet release"),
+                "{refused}"
+            );
+            let manifest = json!({"manifest": {"version": "2.1.0", "sequence": 1,
         "targets": {"aarch64-apple-darwin": {"sha256": "cd".repeat(32), "size": 9}},
         "min_launcher": "2.0.0", "protocols": [1]}, "signature": "00".repeat(64)});
-    j.writer()
-        .submit(move |tx| tx.put_setting(&kordlet_controller::release::channel_key("fleet"), &manifest))
-        .wait()
-        .unwrap();
-    let refused = op(build(json!(["worker-9"])));
-    assert!(
-        refused["error"].as_str().unwrap().contains("not an enrolled worker"),
-        "{refused}"
-    );
-    assert_eq!(op(build(json!([])))["ok"], false, "a bridge names its workers");
-    let refused = op(json!({"op": "select", "workers": ["worker-1"]}));
-    assert!(
-        refused["error"].as_str().unwrap().contains("no bridge is published"),
-        "{refused}"
-    );
-    let built = op(build(json!(["worker-1"])));
-    assert_eq!(built["ok"], true, "{built}");
-    assert_eq!(built["pins"]["version"], "2.1.0");
-    assert_eq!(built["pins"]["binaries"]["aarch64-apple-darwin"]["size"], 9);
-    assert_eq!(built["selected"], json!([]));
-    assert_eq!(bridge::offer(&j, "worker-1"), None, "publishing offers it to nobody");
-    let refused = op(json!({"op": "select", "workers": ["worker-2"]}));
-    assert!(
-        refused["error"]
-            .as_str()
-            .unwrap()
-            .contains("does not pin worker worker-2"),
-        "{refused}"
-    );
-    assert_eq!(
-        op(json!({"op": "select", "workers": ["worker-1"]}))["selected"],
-        json!(["worker-1"])
-    );
-    assert!(bridge::offer(&j, "worker-1").is_some());
-    assert_eq!(bridge::offer(&j, "worker-2"), None);
-    assert_eq!(op(build(json!(["worker-1", "worker-2"])))["ok"], true);
-    assert_eq!(bridge::offer(&j, "worker-1"), None, "a new bridge withdraws the offer");
-    assert_eq!(op(json!({"op": "select", "workers": ["worker-2"]}))["ok"], true);
-    assert_eq!(op(json!({"op": "clear"}))["selected"], json!([]));
-    assert_eq!(bridge::offer(&j, "worker-2"), None);
-    assert_eq!(
-        op(json!({"op": "status"}))["pins"]["workers"],
-        json!(["worker-1", "worker-2"])
-    );
-    assert_eq!(op(json!({"op": "nope"}))["ok"], false);
+            j.writer()
+                .submit(move |tx| tx.put_setting(&kordlet_controller::release::channel_key("fleet"), &manifest))
+                .wait()
+                .unwrap();
+            let refused = op(build(json!(["worker-9"])));
+            assert!(
+                refused["error"].as_str().unwrap().contains("not an enrolled worker"),
+                "{refused}"
+            );
+            assert_eq!(op(build(json!([])))["ok"], false, "a bridge names its workers");
+            let refused = op(json!({"op": "select", "workers": ["worker-1"]}));
+            assert!(
+                refused["error"].as_str().unwrap().contains("no bridge is published"),
+                "{refused}"
+            );
+            let built = op(build(json!(["worker-1"])));
+            assert_eq!(built["ok"], true, "{built}");
+            assert_eq!(built["pins"]["version"], "2.1.0");
+            assert_eq!(built["pins"]["binaries"]["aarch64-apple-darwin"]["size"], 9);
+            assert_eq!(built["selected"], json!([]));
+            assert_eq!(bridge::offer(&j, "worker-1"), None, "publishing offers it to nobody");
+            let refused = op(json!({"op": "select", "workers": ["worker-2"]}));
+            assert!(
+                refused["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("does not pin worker worker-2"),
+                "{refused}"
+            );
+            assert_eq!(
+                op(json!({"op": "select", "workers": ["worker-1"]}))["selected"],
+                json!(["worker-1"])
+            );
+            assert!(bridge::offer(&j, "worker-1").is_some());
+            assert_eq!(bridge::offer(&j, "worker-2"), None);
+            assert_eq!(op(build(json!(["worker-1", "worker-2"])))["ok"], true);
+            assert_eq!(bridge::offer(&j, "worker-1"), None, "a new bridge withdraws the offer");
+            assert_eq!(op(json!({"op": "select", "workers": ["worker-2"]}))["ok"], true);
+            assert_eq!(op(json!({"op": "clear"}))["selected"], json!([]));
+            assert_eq!(bridge::offer(&j, "worker-2"), None);
+            assert_eq!(
+                op(json!({"op": "status"}))["pins"]["workers"],
+                json!(["worker-1", "worker-2"])
+            );
+            assert_eq!(op(json!({"op": "nope"}))["ok"], false);
+        }
+    }
 }

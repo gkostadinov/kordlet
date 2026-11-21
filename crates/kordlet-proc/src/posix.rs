@@ -418,6 +418,65 @@ pub fn parse_proc_stat(pid: u32, text: &str) -> Option<ProcRow> {
     })
 }
 
+/// The CPU time (user plus system) one process has used so far, in microseconds; `None` when it cannot be read (it
+/// exited, or belongs to a user this process may not inspect). macOS reports Mach time units, converted with the
+/// timebase, so a reading means the same on Intel and Apple silicon.
+#[cfg(target_os = "macos")]
+pub fn cpu_time_us(pid: u32) -> Option<u64> {
+    // SAFETY: proc_taskinfo is plain data.
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: the buffer is a live local of the size passed.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if n != size {
+        return None;
+    }
+    let units = info.pti_total_user.saturating_add(info.pti_total_system);
+    let (numer, denom) = mach_timebase();
+    Some(((units as u128 * numer as u128) / (denom as u128 * 1_000)) as u64)
+}
+
+/// The Mach timebase (`numer / denom` nanoseconds per unit); 1/1 when it cannot be read.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn mach_timebase() -> (u32, u32) {
+    let mut info = libc::mach_timebase_info { numer: 0, denom: 0 };
+    // SAFETY: writes into a live local.
+    let rc = unsafe { libc::mach_timebase_info(&mut info) };
+    if rc != 0 || info.numer == 0 || info.denom == 0 {
+        return (1, 1);
+    }
+    (info.numer, info.denom)
+}
+
+/// The CPU time (user plus system) one process has used so far, in microseconds (Linux: `/proc/<pid>/stat`).
+#[cfg(not(target_os = "macos"))]
+pub fn cpu_time_us(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // SAFETY: a plain query with no pointers.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    parse_proc_cpu_us(&text, u64::try_from(hz).ok().filter(|h| *h > 0).unwrap_or(100))
+}
+
+/// The CPU time in `/proc/<pid>/stat`, in microseconds: fields 14 (utime) and 15 (stime), in clock ticks of `hz` per
+/// second, read after the last `)` as [`parse_proc_stat`] does.
+pub fn parse_proc_cpu_us(text: &str, hz: u64) -> Option<u64> {
+    let (_, rest) = text.rsplit_once(") ")?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // rest starts at field 3.
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    Some(utime.saturating_add(stime).saturating_mul(1_000_000) / hz.max(1))
+}
+
 // ------------------------------------------------------------------------------------------------------ files
 
 /// Takes an exclusive `flock` without waiting. `Ok(false)` when another holder has it.
@@ -626,6 +685,32 @@ mod tests {
         let zombie = "7 (z) Z 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5 0 0";
         assert!(parse_proc_stat(7, zombie).unwrap().zombie);
         assert!(parse_proc_stat(7, "garbage").is_none());
+    }
+
+    #[test]
+    fn proc_stat_cpu_time_is_utime_plus_stime_in_microseconds() {
+        // Fields 14 and 15 (utime 250, stime 50 ticks) after a name with a parenthesis.
+        let text = "4242 (odd) name (x)) S 17 4242 4242 0 -1 4194560 1 0 0 0 250 50 0 0 20 0 1 0 98765 0 0";
+        assert_eq!(parse_proc_cpu_us(text, 100), Some(3_000_000));
+        assert_eq!(parse_proc_cpu_us(text, 1000), Some(300_000));
+        assert!(parse_proc_cpu_us("garbage", 100).is_none());
+    }
+
+    #[test]
+    fn this_process_cpu_time_is_readable_and_grows_while_it_works() {
+        let before = cpu_time_us(pid()).expect("this process's CPU time is readable");
+        let start = std::time::Instant::now();
+        let mut x = 0u64;
+        while start.elapsed() < std::time::Duration::from_millis(200) {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        }
+        std::hint::black_box(x);
+        let after = cpu_time_us(pid()).expect("still readable");
+        assert!(after > before, "{before} -> {after}");
+        assert!(
+            after - before < 60_000_000,
+            "a reading is in microseconds: {before} -> {after}"
+        );
     }
 
     #[test]

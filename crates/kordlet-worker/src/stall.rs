@@ -15,7 +15,9 @@
 //! A tool that runs past its declared timeout is `transient.tool_timeout`. The thresholds are configuration
 //! (`stall_probe_s`, `stall_interrupt_s`, `stall_kill_s`); the defaults are checked against the silent gaps of the
 //! imported transcripts before the flag is turned on. The watchdog is pure: the caller feeds it observations and the
-//! time and performs what [`Watchdog::tick`] answers. The time is awake time (`Clock::monotonic_us`:
+//! time and performs what [`Watchdog::tick`] answers; the CPU time of the session's process trees comes from
+//! [`CpuWatch`], read while the stream is silent, so a CLI that writes only complete messages is not interrupted while
+//! it reads a long answer. The time is awake time (`Clock::monotonic_us`:
 //! `CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on Linux), so a laptop asleep with its lid closed is not a silent
 //! session: after it wakes the silence counts on from where it stopped.
 
@@ -78,6 +80,13 @@ pub enum Progress {
         id: String,
         timeout: Option<Duration>,
     },
+    /// A tool call started that declares no timeout of its own (an agent CLI's tool entry): it may run as long as
+    /// the session gives signs of life (a subagent's messages, the tree's CPU time). Past `idle_limit` with none it
+    /// is `transient.tool_timeout`, so a hung tool is still caught.
+    ToolRunning {
+        id: String,
+        idle_limit: Duration,
+    },
     /// The running tool printed something.
     ToolOutput,
     /// The running tool's child CPU time so far; progress when it grew.
@@ -89,8 +98,10 @@ pub enum Progress {
     },
 }
 
-/// The timeout of a running tool that declares none: past it the tool is `transient.tool_timeout`, so a hung tool is
-/// caught whatever it said. Above the agent CLIs' own longest command timeouts.
+/// How long a running tool that declares no timeout may go without any sign of life in the session
+/// ([`Progress::ToolRunning`]): past it the tool is `transient.tool_timeout`, so a hung tool is caught whatever it
+/// said. Above the agent CLIs' own longest command timeouts. A tool that keeps working (its output, its CPU time, a
+/// subagent's messages) is never timed out by it: a subagent may run for hours.
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// The most tool calls tracked at once; one started beyond it is not tracked.
 const MAX_TOOLS: usize = 64;
@@ -116,6 +127,8 @@ pub const TOOL_TIMEOUT: &str = "transient.tool_timeout";
 struct Tool {
     started_us: u64,
     timeout: Option<Duration>,
+    /// The timeout counts from the session's last sign of life, not from the start ([`Progress::ToolRunning`]).
+    idle: bool,
 }
 
 /// The watchdog of one session.
@@ -161,6 +174,20 @@ impl Watchdog {
         }
     }
 
+    fn start_tool(&mut self, id: String, timeout: Option<Duration>, idle: bool, now_us: u64) {
+        if self.tools.len() < MAX_TOOLS || self.tools.contains_key(&id) {
+            self.tools.insert(
+                id,
+                Tool {
+                    started_us: now_us,
+                    timeout,
+                    idle,
+                },
+            );
+        }
+        self.progress(now_us);
+    }
+
     /// Feeds one observation made at `now_us`.
     pub fn observe(&mut self, p: Progress, now_us: u64) {
         match p {
@@ -173,18 +200,8 @@ impl Watchdog {
                     self.progress(now_us);
                 }
             }
-            Progress::ToolStarted { id, timeout } => {
-                if self.tools.len() < MAX_TOOLS || self.tools.contains_key(&id) {
-                    self.tools.insert(
-                        id,
-                        Tool {
-                            started_us: now_us,
-                            timeout,
-                        },
-                    );
-                }
-                self.progress(now_us);
-            }
+            Progress::ToolStarted { id, timeout } => self.start_tool(id, timeout, false, now_us),
+            Progress::ToolRunning { id, idle_limit } => self.start_tool(id, Some(idle_limit), true, now_us),
             Progress::ToolCpu { cpu_ms } => {
                 let grew = !self.tools.is_empty() && cpu_ms > self.tool_cpu_ms;
                 self.tool_cpu_ms = self.tool_cpu_ms.max(cpu_ms);
@@ -215,9 +232,15 @@ impl Watchdog {
         if !self.tools.is_empty() {
             // Running tools are judged by their own timeouts; their CPU and output already move the watermark, and
             // silence counts only while no tool runs.
+            let watermark = self.watermark_us;
             let late = self.tools.values().any(|tool| {
+                let since = if tool.idle {
+                    tool.started_us.max(watermark)
+                } else {
+                    tool.started_us
+                };
                 tool.timeout
-                    .is_some_and(|timeout| now_us.saturating_sub(tool.started_us) > us(timeout))
+                    .is_some_and(|timeout| now_us.saturating_sub(since) > us(timeout))
             });
             if late {
                 self.stage = 3;
@@ -244,6 +267,100 @@ impl Watchdog {
             return Some(StallAction::Probe);
         }
         None
+    }
+}
+
+/// How often the CPU time of a silent session's process trees is read ([`CpuWatch`]).
+pub const CPU_SAMPLE: Duration = Duration::from_secs(10);
+/// The least CPU time a session's process trees must use between two readings to count as work: a CLI that reads a
+/// model's answer as it streams (with only complete messages on its own output) uses far more, while the timers of an
+/// idle one stay under it.
+pub const CPU_MIN_US: u64 = 20_000;
+/// The most process trees one session's watch keeps (a driver that restarts its CLI starts a new tree).
+const MAX_LEADERS: usize = 16;
+
+/// The CPU time of a session's process trees, as one counter that only grows while they work
+/// ([`Progress::Process`]). The driver tells it the leader of each tree it starts (`ExecutorConfig::on_spawn`);
+/// [`CpuWatch::sample`] reads the leaders and their descendants. A tree that cannot be read (another user's, a
+/// platform without the reading) gives no reading, and the session is judged by its stream alone.
+///
+/// This is the one part of the watchdog that does I/O: it reads the process table.
+#[derive(Clone, Default)]
+pub struct CpuWatch {
+    inner: std::sync::Arc<std::sync::Mutex<CpuState>>,
+}
+
+#[derive(Default)]
+struct CpuState {
+    leaders: Vec<kordlet_proc::tree::ProcIdentity>,
+    last: std::collections::HashMap<kordlet_proc::tree::ProcIdentity, u64>,
+    total_us: u64,
+}
+
+impl std::fmt::Debug for CpuWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CpuWatch")
+    }
+}
+
+impl CpuWatch {
+    /// Records the leader of a process tree the session started.
+    pub fn record(&self, leader: kordlet_proc::tree::ProcIdentity) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.leaders.contains(&leader) {
+            return;
+        }
+        if state.leaders.len() >= MAX_LEADERS {
+            state.leaders.remove(0);
+        }
+        state.leaders.push(leader);
+    }
+
+    /// Reads the CPU time of every live process of the recorded trees and answers the work counter in milliseconds;
+    /// `None` when nothing could be read (no tree recorded, or none readable).
+    pub fn sample(&self) -> Option<u64> {
+        let leaders = self.inner.lock().unwrap_or_else(|e| e.into_inner()).leaders.clone();
+        if leaders.is_empty() {
+            return None;
+        }
+        let rows = kordlet_proc::tree::processes()?;
+        let mut readings = Vec::new();
+        for leader in &leaders {
+            let alive = rows.iter().any(|r| r.identity() == *leader && !r.zombie);
+            let members = kordlet_proc::tree::descendants(leader.pid, &rows)
+                .into_iter()
+                .filter(|r| !r.zombie)
+                .map(|r| r.identity())
+                .chain(alive.then_some(*leader));
+            for id in members {
+                if let Some(us) = kordlet_proc::tree::cpu_time_us(id.pid) {
+                    readings.push((id, us));
+                }
+            }
+        }
+        if readings.is_empty() {
+            return None;
+        }
+        Some(self.fold(&readings) / 1_000)
+    }
+
+    /// Folds one reading of the trees (each process's CPU time so far, in microseconds) into the counter and answers
+    /// it in microseconds. A process seen for the first time counts all its time; one that is gone drops out. The
+    /// counter moves only when the trees used at least [`CPU_MIN_US`] since the last reading.
+    pub fn fold(&self, readings: &[(kordlet_proc::tree::ProcIdentity, u64)]) -> u64 {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut work = 0u64;
+        let mut next = std::collections::HashMap::with_capacity(readings.len());
+        for (id, us) in readings {
+            let before = state.last.get(id).copied().unwrap_or(0);
+            work = work.saturating_add(us.saturating_sub(before));
+            next.insert(*id, (*us).max(before));
+        }
+        state.last = next;
+        if work >= CPU_MIN_US {
+            state.total_us = state.total_us.saturating_add(work);
+        }
+        state.total_us
     }
 }
 
@@ -398,6 +515,91 @@ mod tests {
                 }
             )]
         );
+    }
+
+    // A tool entry of an agent CLI declares no timeout (a subagent among them): it runs as long as the session gives
+    // signs of life, and is timed out only after the default limit without any.
+    #[test]
+    fn a_tool_that_declares_no_timeout_runs_while_the_session_lives_and_a_hung_one_times_out() {
+        let running = |w: &mut Watchdog, at: u64| {
+            w.observe(
+                Progress::ToolRunning {
+                    id: "subagent".into(),
+                    idle_limit: DEFAULT_TOOL_TIMEOUT,
+                },
+                at * S,
+            )
+        };
+        let mut w = Watchdog::new(Thresholds::default(), true, 0);
+        running(&mut w, 0);
+        // A subagent's messages arrive every few minutes for two hours.
+        let actions = run(&mut w, 0, 2 * 3600, |w, s| {
+            if s % 240 == 0 {
+                w.observe(Progress::Stream, s * S);
+            }
+        });
+        assert!(actions.is_empty(), "{actions:?}");
+        // Then nothing at all: timed out the default limit after the last sign of life (7200 s).
+        let actions = run(&mut w, 2 * 3600 + 1, 4 * 3600, |_, _| {});
+        assert_eq!(
+            actions,
+            [(
+                2 * 3600 + DEFAULT_TOOL_TIMEOUT.as_secs() + 1,
+                StallAction::Kill {
+                    failure_code: TOOL_TIMEOUT
+                }
+            )]
+        );
+        // The CPU time of the tree is a sign of life too.
+        let mut w = Watchdog::new(Thresholds::default(), true, 0);
+        running(&mut w, 0);
+        let actions = run(&mut w, 0, 3 * 3600, |w, s| {
+            w.observe(
+                Progress::Process {
+                    cpu_ms: s * 100,
+                    net_bytes: 0,
+                },
+                s * S,
+            );
+        });
+        assert!(actions.is_empty(), "{actions:?}");
+    }
+
+    #[test]
+    fn the_cpu_watch_counts_work_of_every_process_once_and_ignores_idle_timers() {
+        let id = |pid: u32| kordlet_proc::tree::ProcIdentity { pid, start: 7 };
+        let watch = CpuWatch::default();
+        // First reading: all the time so far counts.
+        assert_eq!(watch.fold(&[(id(1), 500_000), (id(2), 100_000)]), 600_000);
+        // An idle CLI's timers (a few milliseconds) do not move the counter.
+        assert_eq!(watch.fold(&[(id(1), 505_000), (id(2), 100_000)]), 600_000);
+        // Work of the CLI and of a new child counts once; a child that is gone drops out without moving it back.
+        assert_eq!(watch.fold(&[(id(1), 545_000), (id(3), 30_000)]), 670_000);
+        assert_eq!(watch.fold(&[(id(1), 545_000)]), 670_000);
+        // A pid reused by a new process (another birth time) is a new process.
+        let reused = kordlet_proc::tree::ProcIdentity { pid: 3, start: 9 };
+        assert_eq!(watch.fold(&[(id(1), 545_000), (reused, 25_000)]), 695_000);
+    }
+
+    #[test]
+    fn the_cpu_watch_reads_a_recorded_tree_and_grows_while_it_works() {
+        let watch = CpuWatch::default();
+        assert_eq!(watch.sample(), None, "nothing recorded, nothing read");
+        let me = kordlet_proc::tree::current().expect("this process is visible");
+        watch.record(me);
+        watch.record(me);
+        let Some(first) = watch.sample() else {
+            // A platform without the reading: the session is judged by its stream alone.
+            return;
+        };
+        let start = std::time::Instant::now();
+        let mut x = 0u64;
+        while start.elapsed() < Duration::from_millis(150) {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        }
+        std::hint::black_box(x);
+        let second = watch.sample().expect("still readable");
+        assert!(second > first, "{first} -> {second}");
     }
 
     #[test]
