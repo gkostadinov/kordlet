@@ -265,7 +265,31 @@ fn scan(
 ) -> Result<Decision, Rejection> {
     let now = v1_time(work.ctx.now);
     let caller_lane = caller.interactive_lane.get() == Some(&true);
-    let ids: Vec<String> = work.with(|c| c.view.queued_steps().iter().map(|s| s.id().to_string()).collect());
+    let mut ids: Vec<String> = work.with(|c| c.view.queued_steps().iter().map(|s| s.id().to_string()).collect());
+    // `Slots`: the lane scheduler's pass decides the order and the candidates; the scan goes in its lane order and a
+    // step's candidates are the workers the pass admits for it ([`crate::sched::lanes::admits`]). Off, the scan is v1's.
+    let slots = work.ctx.flags.on(kordlet_types::Flag::Slots);
+    let assignments = if slots {
+        let (assigned, order) = work.with(|c| {
+            use crate::sched::lanes::{Policy, lane_of, ready_at, schedule};
+            let (assigned, _) = schedule(c.view, c.now, c.config, c.flags, &Policy::default());
+            let mut order: Vec<(crate::sched::lanes::Lane, i64, String)> = c
+                .view
+                .queued_steps()
+                .iter()
+                .map(|s| {
+                    let doc = s.to_v1();
+                    (lane_of(&doc), ready_at(&doc), s.id().to_string())
+                })
+                .collect();
+            order.sort();
+            (assigned, order.into_iter().map(|(_, _, id)| id).collect::<Vec<_>>())
+        });
+        ids = order;
+        assigned
+    } else {
+        Vec::new()
+    };
     let mut prepared = None;
     for id in ids {
         let Some(step) = work.step(&id) else {
@@ -319,7 +343,21 @@ fn scan(
         let Some(step) = work.step(&id) else {
             continue;
         };
-        let found = candidates(work, &step, seams);
+        let mut found = candidates(work, &step, seams);
+        // `Slots`: the candidates are the workers the pass admits for the step (a free slot of its class after the
+        // steps placed ahead of it, an open governor, a free worktree), so the route never names a worker whose slots
+        // or governor keep the step out; the router still chooses among them.
+        if slots {
+            found = work.with(|c| {
+                found
+                    .into_iter()
+                    .filter(|w| {
+                        crate::sched::lanes::admits(c.view, &assignments, &step, w)
+                            == crate::sched::lanes::Verdict::Take
+                    })
+                    .collect()
+            });
+        }
         if !found.iter().any(|w| w.id() == worker_id) {
             continue;
         }
@@ -623,6 +661,23 @@ fn grant(
         );
     } else {
         job.remove("partition_grace_s");
+    }
+    // `Slots`: on a worker that measures its sleep, a workspace-confined phase carries how long it may stay suspended
+    // while the machine sleeps; a phase with an effect never does.
+    let limit = crate::lease::suspend_limit_s(job.get("stage").and_then(Value::as_str).unwrap_or(""));
+    let measures_sleep = work.with(|c| {
+        c.view
+            .volatile(crate::command::link::LINK, worker_id, crate::command::link::MACHINE)
+            .is_some_and(|m| m.get("sleep_watch") == Some(&Value::Bool(true)))
+    });
+    if work.ctx.flags.on(kordlet_types::Flag::Slots)
+        && limit > 0
+        && measures_sleep
+        && !is_set(&job, "publication_pending")
+    {
+        job.insert(crate::lease::SUSPEND_LIMIT_FIELD.into(), Value::from(limit));
+    } else {
+        job.remove(crate::lease::SUSPEND_LIMIT_FIELD);
     }
     let mut run_doc = dict(&run);
     if is_set(&job, "publication_pending") {
@@ -1653,5 +1708,69 @@ mod tests {
             }
         }
         assert_eq!(played, baseline);
+    }
+
+    // P4-10 `Slots`: the claim follows the lane scheduler. The scan goes in lane order, so a recovery step (a card
+    // already in flight) is taken before an older normal one; a worker whose governor closed the step's class takes
+    // nothing while another worker with room does; a worker that measures its sleep gets the phase's suspension limit
+    // on its grant. Off, the scan is v1's insertion order and nothing of this is written.
+    #[test]
+    fn with_slots_the_claim_follows_the_lane_scheduler() {
+        let setup = || {
+            let mut w = world();
+            queued(&mut w, "job-a", "plan", json!("codex"));
+            queued(&mut w, "job-b", "plan", json!("codex"));
+            let mut b = w.view.step("job-b").unwrap();
+            b.ext.insert("recovery_action".into(), json!("retry"));
+            w.view.put(&b);
+            w
+        };
+        let fake = Fake::default();
+        // Off: insertion order.
+        let mut w = setup();
+        let job = job_of(&take(&mut w, "worker-1", &fake)).expect("granted");
+        assert_eq!(job["id"], "job-a");
+        assert!(job.get(crate::lease::SUSPEND_LIMIT_FIELD).is_none());
+        // On: the recovery lane first, and the suspension limit for a worker that measures its sleep. (worker-2 is
+        // offline for now, so the pass has one worker to place on.)
+        let mut w = setup();
+        w.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::Slots]);
+        let seen = w.now;
+        w.view
+            .seen
+            .insert("worker-2".into(), kordlet_types::TsUs(seen.0 - 3_600_000_000));
+        let link = crate::command::link::LINK;
+        w.view.volatile.insert(
+            (
+                link.as_str().into(),
+                "worker-1".into(),
+                crate::command::link::MACHINE.into(),
+            ),
+            json!({"classes": {}, "slots": {}, "sleep_watch": true}),
+        );
+        let job = job_of(&take(&mut w, "worker-1", &fake)).expect("granted");
+        assert_eq!(job["id"], "job-b");
+        assert_eq!(job[crate::lease::SUSPEND_LIMIT_FIELD], json!(900));
+        // A closed governor keeps worker-1 from the next step; worker-2 takes it.
+        w.view.leases.clear();
+        let mut done = w.view.step("job-b").unwrap();
+        done.status.set(crate::entities::step::StepStatus::Succeeded);
+        w.view.put(&done);
+        w.view.volatile.insert(
+            (
+                link.as_str().into(),
+                "worker-1".into(),
+                crate::command::link::MACHINE.into(),
+            ),
+            json!({"classes": {"agent": "capacity.memory_pressure"}, "slots": {}}),
+        );
+        assert_eq!(job_of(&take(&mut w, "worker-1", &fake)), None);
+        w.view.seen.insert("worker-2".into(), w.now);
+        let job = job_of(&take(&mut w, "worker-2", &fake)).expect("granted");
+        assert_eq!(job["id"], "job-a");
+        assert!(
+            job.get(crate::lease::SUSPEND_LIMIT_FIELD).is_none(),
+            "worker-2 does not measure its sleep"
+        );
     }
 }

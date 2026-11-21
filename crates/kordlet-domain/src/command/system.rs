@@ -150,6 +150,20 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             // A model call that waited past its deadline is failed, so it never runs late or holds the queue.
             let expired = on_top(ctx, &decision.events, crate::model_call::expire);
             decision.events.extend(expired);
+            // `Slots`: every ready step the scheduler leaves waiting keeps why on the step, written when it changes.
+            if ctx.flags.on(kordlet_types::Flag::Slots) {
+                let explained = on_top(ctx, &decision.events, |c| {
+                    let (_, explains) = crate::sched::lanes::schedule(
+                        c.view,
+                        c.now,
+                        c.config,
+                        c.flags,
+                        &crate::sched::lanes::Policy::default(),
+                    );
+                    crate::sched::lanes::explain_events(c.view, &explains, c.now)
+                });
+                decision.events.extend(explained);
+            }
             Ok(decision)
         }
         Cmd::Started { last_alive } => {

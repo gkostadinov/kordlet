@@ -36,7 +36,7 @@ fn live_attempt(view: &dyn View, run_id: &str, now: TsUs) -> bool {
         if doc.get("status").and_then(Value::as_str) != Some("running") {
             return false;
         }
-        if crate::lease::attempt_state(view, s, now) == "disconnected" {
+        if matches!(crate::lease::attempt_state(view, s, now), "disconnected" | "suspended") {
             return true;
         }
         let id = doc.get("id").and_then(Value::as_str).unwrap_or_default();

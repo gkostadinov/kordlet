@@ -1,29 +1,42 @@
 //! Lanes, slot classes and the scheduling pass (`ARCHITECTURE.md` 4.3, 4.4). Flag `Slots`.
 //!
 //! [`schedule`] places ready steps on nodes. Steps go in lane order (interactive, landing, recovery, normal,
-//! background), and within a lane by `ready_at`, older first, so a lower lane never delays a higher one. A placement
-//! is feasible when the node is eligible by v1's rules (online, enrolled, harness and provider constraints: a pinned
-//! provider is never switched), has a free slot of the step's class with its governor open for that class, does not
-//! still hold the card's worktree for an earlier attempt, and the quota ledger admits it (`sched::quota::Ledger`, flag
-//! `QuotaDispatch`: off, quota plays no part, whatever accounts the journal holds). A placement reserves its share of
-//! the account's windows for the rest of the pass, so two steps never both take the last headroom. The interactive
-//! slot is reserved: batch work never takes it. Among feasible nodes the [`score`] decides, ties on a stable hash.
-//! Every ready step left unassigned gets an [`Explain`] with the binding constraint.
+//! background), and within a lane by `ready_at`, older first, so a lower lane never delays a higher one. A step is
+//! ready as the claim's scan decides it ([`ready`]: its run open, no recovery or publication holding it back, no
+//! routing ticket out, every dependency done). A placement is feasible when the node is eligible by v1's rules
+//! (online, enrolled, harness and provider constraints: a pinned provider is never switched), a lead turn's affinity
+//! allows it (`LeadSession`), the node has a free slot of the step's class with its governor open for that class, does
+//! not still run an earlier attempt in the card's worktree ([`worktree`]), enforces egress where the phase needs it,
+//! and the quota ledger admits it (`sched::quota::Ledger`, flag `QuotaDispatch`: off, quota plays no part, whatever
+//! accounts the journal holds; on, a binding runs at most 2 sessions until its CLI passed the concurrent-refresh
+//! check). A placement reserves its share of the account's windows for the rest of the pass, so two steps never both
+//! take the last headroom. The interactive slot is reserved: batch work never takes it. Among feasible nodes the
+//! [`score`] decides (warm-worktree affinity ignored where an expired attempt's end is unconfirmed), ties on a stable
+//! hash. Every ready step left unassigned gets an [`Explain`] with the binding constraint.
 //!
-//! A node's slots come from its document (`slots: {agent: 4, ...}`); without them, from its cores with the default
-//! counts: `interactive 1`, `agent clamp(cores / 2, 2, 6)`, `command max(1, cores / 4)`, `heavy 1`, `landing 1`.
-//! v1's capacity (1 to 8) caps the classes other than interactive when the node reports no slots.
+//! With `Slots` on the claim follows the pass (`claim::scan` through [`admits`]): the scan goes in lane order, and a
+//! step's candidates are the eligible workers with a free slot of its class once the steps placed on them ahead of it
+//! are counted, an open governor, a free worktree and egress where needed; v1's routing then chooses among them. The tick keeps each waiting
+//! step's explain record on the step ([`explain_events`]), and `GET /api/v2/machines/queue` shows the pass.
+//!
+//! A node's slots come from its document (`slots: {agent: 4, ...}`), else from what its beats report
+//! (`command::link::MACHINE`), else from its cores with the default counts: `interactive 1`, `agent clamp(cores / 2,
+//! 2, 6)`, `command max(1, cores / 4)`, `heavy 1`, `landing 1`. v1's capacity (1 to 8) caps the classes other than
+//! interactive when the node reports no slots.
 
 use std::collections::BTreeMap;
 
-use kordlet_types::{Flags, TsUs};
-use serde_json::Value;
+use kordlet_types::{Flag, Flags, TsUs};
+use serde_json::{Value, json};
 
 use super::explain::Explain;
 use super::quota::{Admission, Ledger};
 use super::score::{NodeLoad, Weights, score, stable_hash};
+use crate::command::link::{HELD, LINK, MACHINE, REPLAY_ATTESTED};
 use crate::config::Config;
-use crate::entities::step::Step;
+use crate::entities::run::V1Entity;
+use crate::entities::step::{Step, StepStatus};
+use crate::entities::worker::Worker;
 use crate::view::View;
 
 /// A lane, highest first.
@@ -135,21 +148,40 @@ pub fn slots_of(node: &Value) -> BTreeMap<SlotClass, u32> {
             })
             .collect();
     }
-    let cores = node.get("cores").and_then(Value::as_u64).unwrap_or(2);
     let capacity = node.get("capacity").and_then(Value::as_u64).unwrap_or(1).clamp(1, 8);
+    let capacity = u32::try_from(capacity).unwrap_or(1);
+    // A node that names neither its slots nor its cores gets v1's promise: every batch class may use its capacity
+    // (v1's total cap still applies through eligibility), so the classes never hold it below what v1 would run.
+    let Some(cores) = node.get("cores").and_then(Value::as_u64) else {
+        let mut slots = default_slots(2);
+        for (class, n) in slots.iter_mut() {
+            if *class != SlotClass::Interactive {
+                *n = capacity;
+            }
+        }
+        return slots;
+    };
     let mut slots = default_slots(u32::try_from(cores).unwrap_or(2));
     for (class, n) in slots.iter_mut() {
         if *class != SlotClass::Interactive {
-            *n = (*n).min(u32::try_from(capacity).unwrap_or(1));
+            *n = (*n).min(capacity);
         }
     }
     slots
 }
 
-/// Whether a node's governor admits a class (`governor: {"agent": false}` closes it; missing means open), with the
-/// reason it gives when closed.
+/// Why a node's governor has closed a class, or `None` while it admits it. The node's document may say so
+/// (`governor: {"agent": false, "reason": ...}`); a link worker's beats say it per class (`command::link::MACHINE`,
+/// merged into the document by [`node_doc`] as `governor.reasons`).
 fn governor_closed(node: &Value, class: SlotClass) -> Option<String> {
     let g = node.get("governor")?;
+    if let Some(reason) = g
+        .get("reasons")
+        .and_then(|r| r.get(class.as_str()))
+        .and_then(Value::as_str)
+    {
+        return Some(reason.to_string());
+    }
     (g.get(class.as_str()).and_then(Value::as_bool) == Some(false))
         .then(|| text(g, "reason").to_string())
         .map(|r| {
@@ -159,6 +191,112 @@ fn governor_closed(node: &Value, class: SlotClass) -> Option<String> {
                 r
             }
         })
+}
+
+/// A worker's document as the scheduler reads it: its registration, with what its last beat said about its machine
+/// (`Slots`, `command::link::MACHINE`): the classes its governor closed (`governor.reasons`) and, when the document
+/// names no slots of its own, its slot counts per class.
+pub fn node_doc(view: &dyn View, worker: &Worker) -> Value {
+    let mut doc = worker.to_v1();
+    let Some(machine) = view.volatile(LINK, worker.id(), MACHINE) else {
+        return doc;
+    };
+    if let Some(reasons) = machine
+        .get("classes")
+        .filter(|c| c.as_object().is_some_and(|m| !m.is_empty()))
+    {
+        doc["governor"] = json!({"reasons": reasons});
+    }
+    if doc.get("slots").is_none()
+        && let Some(slots) = machine
+            .get("slots")
+            .filter(|s| s.as_object().is_some_and(|m| !m.is_empty()))
+    {
+        doc["slots"] = slots.clone();
+    }
+    doc
+}
+
+/// Whether the card's worktree on a node is still in use by an earlier attempt (`ARCHITECTURE.md` 4.3, 4.12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Worktree {
+    /// No earlier attempt of the run ended there unconfirmed.
+    Free,
+    /// An earlier attempt there expired and the node has not beaten since: it may still run. Feasible (the worker's
+    /// worktree lock makes the new attempt wait), but warm affinity does not count.
+    Unconfirmed,
+    /// The node's last beat, after the expiry, still held the earlier attempt: its process tree is alive.
+    Held,
+}
+
+fn micros_of(step: &Value, key: &str) -> Option<i64> {
+    match step.get(key)? {
+        Value::Number(n) => n.as_f64().map(|s| (s * 1_000_000.0) as i64),
+        Value::String(s) => kordlet_types::parse_rfc3339(s).map(|t| t.0),
+        _ => None,
+    }
+}
+
+/// [`Worktree`] of `step`'s run on `worker_id`: an earlier step of the run that ran there and was fenced by an expiry,
+/// whose end the node has not confirmed. A worker without link beats (v1's protocol, capacity 1) claims only when it
+/// holds nothing, so its claim confirms the end.
+pub fn worktree(view: &dyn View, step: &Step, worker_id: &str) -> Worktree {
+    let beat = view
+        .volatile(LINK, worker_id, "beat")
+        .and_then(|b| b.get("at").and_then(Value::as_i64));
+    let Some(beat_at) = beat else {
+        return Worktree::Free;
+    };
+    let held = view.volatile(LINK, worker_id, HELD);
+    let held_ids: Vec<String> = held
+        .as_ref()
+        .and_then(|h| h.get("jobs"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let mut state = Worktree::Free;
+    for earlier in view.steps_of_run(step.run_id()) {
+        if earlier.id() == step.id() {
+            continue;
+        }
+        let doc = earlier.to_v1();
+        if text(&doc, "worker_id") != worker_id
+            || doc.get("lease_fenced").and_then(Value::as_bool) != Some(true)
+            || doc.get("outcome_reconciled").and_then(Value::as_bool) == Some(true)
+        {
+            continue;
+        }
+        let fenced_at = micros_of(&doc, "completed_at").unwrap_or(i64::MAX);
+        if beat_at <= fenced_at {
+            state = Worktree::Unconfirmed;
+        } else if held_ids.iter().any(|h| h == earlier.id()) {
+            return Worktree::Held;
+        }
+    }
+    state
+}
+
+/// Whether a step needs a node that enforces egress (`requirements.egress_enforced`), and whether `node` does: its
+/// last beat attested it (`command::link::REPLAY_ATTESTED`) or its registration lists the `egress_enforced`
+/// capability.
+fn egress_refused(view: &dyn View, step: &Value, node: &Value) -> bool {
+    let needs = step
+        .get("requirements")
+        .and_then(|r| r.get("egress_enforced"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !needs {
+        return false;
+    }
+    let id = text(node, "id");
+    let attested = view
+        .volatile(LINK, id, REPLAY_ATTESTED)
+        .is_some_and(|a| a.get("egress_enforced") == Some(&Value::Bool(true)));
+    let listed = node
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|c| c.iter().any(|c| c.as_str() == Some("egress_enforced")));
+    !(attested || listed)
 }
 
 /// One placement.
@@ -179,20 +317,49 @@ pub struct Policy {
 
 /// When a step became ready: `ready_at`, else the time its recovery queued it, else its creation (microseconds).
 pub fn ready_at(step: &Value) -> i64 {
-    let micros = |k: &str| -> Option<i64> {
-        match step.get(k)? {
-            Value::Number(n) => n.as_f64().map(|s| (s * 1_000_000.0) as i64),
-            Value::String(s) => kordlet_types::parse_rfc3339(s).map(|t| t.0),
-            _ => None,
-        }
-    };
-    micros("ready_at")
-        .or_else(|| micros("recovery_queue_since"))
-        .or_else(|| micros("created_at"))
+    micros_of(step, "ready_at")
+        .or_else(|| micros_of(step, "recovery_queue_since"))
+        .or_else(|| micros_of(step, "created_at"))
         .unwrap_or(0)
 }
 
-/// The scheduling pass: assignments for the ready steps that can run now, and an explain record for every other.
+/// Whether a queued step may start now, before any node is considered, as the claim's scan decides it: its run is
+/// open (or the step may run on a finished one), no recovery or publication holds it back, no routing ticket is
+/// outstanding, and every dependency succeeded. A step that is not ready gets no explain record: it does not wait
+/// for a slot.
+pub fn ready(view: &dyn View, step: &Value, now: TsUs) -> bool {
+    if text(step, "status") != "queued" {
+        return false;
+    }
+    let Some(run) = view.run(text(step, "run_id")) else {
+        return false;
+    };
+    if run.is_terminal() && !crate::sched::eligible::after_completion(step) {
+        return false;
+    }
+    let now_s = now.0 as f64 / 1e6;
+    let number = |k: &str| step.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    if number("recovery_not_before").max(number("publication_not_before")) > now_s {
+        return false;
+    }
+    let pending_until = step
+        .get("routing_pending")
+        .and_then(|p| p.get("until"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    if pending_until > now_s {
+        return false;
+    }
+    step.get("depends_on")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .all(|d| view.step(d).is_some_and(|s| s.status() == Some(StepStatus::Succeeded)))
+}
+
+/// The scheduling pass: assignments for the ready steps that can run now, and an explain record for every other ready
+/// step. Nothing is placed while the controller is paused.
 pub fn schedule(
     view: &dyn View,
     now: TsUs,
@@ -200,25 +367,30 @@ pub fn schedule(
     flags: &Flags,
     policy: &Policy,
 ) -> (Vec<Assignment>, Vec<Explain>) {
+    if view.setting("paused").is_some_and(|p| crate::entities::run::truthy(&p)) {
+        return (Vec::new(), Vec::new());
+    }
     let mut ledger = Ledger::new(view, config, flags);
-    let mut ready: Vec<(Step, Value)> = view
+    let mut ready_steps: Vec<(Step, Value)> = view
         .queued_steps()
         .into_iter()
         .map(|s| {
             let doc = s.to_v1();
             (s, doc)
         })
+        .filter(|(_, doc)| ready(view, doc, now))
         .collect();
-    ready.sort_by(|(_, a), (_, b)| {
+    ready_steps.sort_by(|(_, a), (_, b)| {
         (lane_of(a), ready_at(a), text(a, "id")).cmp(&(lane_of(b), ready_at(b), text(b, "id")))
     });
     // Free slots and load per node, from what runs now.
     let running = view.running_steps();
     let mut free: BTreeMap<String, BTreeMap<SlotClass, u32>> = BTreeMap::new();
     let mut load: BTreeMap<String, NodeLoad> = BTreeMap::new();
+    let mut docs: BTreeMap<String, Value> = BTreeMap::new();
     for worker in view.workers() {
-        let doc = worker.to_v1();
-        let id = text(&doc, "id").to_string();
+        let doc = node_doc(view, &worker);
+        let id = worker.id().to_string();
         let slots = slots_of(&doc);
         let mut f = slots.clone();
         let mut n = 0;
@@ -249,11 +421,12 @@ pub fn schedule(
                 unconfirmed_worktree: false,
             },
         );
-        free.insert(id, f);
+        free.insert(id.clone(), f);
+        docs.insert(id, doc);
     }
     let mut assignments = Vec::new();
     let mut explains = Vec::new();
-    for (step, doc) in ready {
+    for (step, doc) in ready_steps {
         let step_id = text(&doc, "id").to_string();
         let class = slot_of(&doc);
         let lane = lane_of(&doc);
@@ -283,14 +456,32 @@ pub fn schedule(
             ));
             continue;
         }
+        // `LeadSession`: a lead turn waits a bounded time for the worker its session lives on.
+        let candidates = if flags.on(Flag::LeadSession) {
+            let placed = crate::workflow::lead::place(view, config, flags, &step, candidates, now);
+            if placed.is_empty() {
+                explains.push(Explain::new(
+                    &step_id,
+                    "queued.lead_affinity",
+                    "waits for the worker its lead session lives on",
+                    "that worker frees a slot, or the wait ends",
+                ));
+                continue;
+            }
+            placed
+        } else {
+            candidates
+        };
         let mut best: Option<(f64, u64, String)> = None;
         let mut binding: Option<Explain> = None;
         for worker in &candidates {
-            let wdoc = worker.to_v1();
-            let wid = text(&wdoc, "id").to_string();
+            let wid = worker.id().to_string();
+            let Some(wdoc) = docs.get(&wid) else {
+                continue;
+            };
             let open = free.get(&wid).and_then(|f| f.get(&class)).copied().unwrap_or(0);
             if open == 0 {
-                let total = slots_of(&wdoc).get(&class).copied().unwrap_or(0);
+                let total = slots_of(wdoc).get(&class).copied().unwrap_or(0);
                 binding.get_or_insert_with(|| {
                     Explain::new(
                         &step_id,
@@ -301,7 +492,7 @@ pub fn schedule(
                 });
                 continue;
             }
-            if let Some(reason) = governor_closed(&wdoc, class) {
+            if let Some(reason) = governor_closed(wdoc, class) {
                 binding.get_or_insert_with(|| {
                     Explain::new(
                         &step_id,
@@ -312,21 +503,25 @@ pub fn schedule(
                 });
                 continue;
             }
-            // The card's worktree on this node is still held by an earlier, fenced attempt that has not been
-            // confirmed ended.
-            let held = running.iter().any(|r| {
-                let r = r.to_v1();
-                text(&r, "worker_id") == wid
-                    && text(&r, "run_id") == step.run_id()
-                    && r.get("lease_fenced").and_then(Value::as_bool) == Some(true)
-            });
-            if held {
+            let tree = worktree(view, &step, &wid);
+            if tree == Worktree::Held {
                 binding.get_or_insert_with(|| {
                     Explain::new(
                         &step_id,
                         "queued.workspace_busy",
-                        format!("{wid} has not confirmed the end of an earlier attempt"),
+                        format!("{wid} still runs an earlier attempt in the card's worktree"),
                         "the earlier attempt's process tree is confirmed ended",
+                    )
+                });
+                continue;
+            }
+            if egress_refused(view, &doc, wdoc) {
+                binding.get_or_insert_with(|| {
+                    Explain::new(
+                        &step_id,
+                        "queued.egress",
+                        format!("the phase needs enforced egress and {wid} does not attest it"),
+                        "a node that enforces egress comes online",
                     )
                 });
                 continue;
@@ -335,8 +530,11 @@ pub fn schedule(
                 binding.get_or_insert_with(|| Explain::new(&step_id, "queued.quota", reason, "the window resets"));
                 continue;
             }
-            let l = load.get(&wid).copied().unwrap_or_default();
-            let s = score(&card_id, &wdoc, l, &policy.weights);
+            let l = NodeLoad {
+                unconfirmed_worktree: tree == Worktree::Unconfirmed,
+                ..load.get(&wid).copied().unwrap_or_default()
+            };
+            let s = score(&card_id, wdoc, l, &policy.weights);
             let h = stable_hash(&step_id, &wid);
             let better = match &best {
                 None => true,
@@ -374,6 +572,91 @@ pub fn schedule(
         }
     }
     (assignments, explains)
+}
+
+/// What the claim of a worker may do with a step under `Slots` ([`admits`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    /// The worker can run it now: it is one of the step's candidates.
+    Take,
+    /// The worker cannot run it now.
+    Leave,
+}
+
+/// `Slots`: whether `worker` is a candidate for `step` now, given the pass's `assignments`: it has a free slot of the
+/// step's class once the steps the pass placed on it ahead of this one (an earlier lane, or an older `ready_at`) are
+/// counted, its governor admits the class, it does not still run an earlier attempt in the card's worktree, and it
+/// enforces egress where the phase needs it. The claim keeps v1's routing among the candidates (the external router,
+/// or the deterministic rule), so the pass decides who may run a step and in what order, never which of them the
+/// router picks.
+pub fn admits(view: &dyn View, assignments: &[Assignment], step: &Step, worker: &Worker) -> Verdict {
+    let doc = step.to_v1();
+    let class = slot_of(&doc);
+    let key = (lane_of(&doc), ready_at(&doc), step.id().to_string());
+    let wdoc = node_doc(view, worker);
+    let total = slots_of(&wdoc).get(&class).copied().unwrap_or(0);
+    let busy = view
+        .running_steps()
+        .iter()
+        .map(V1Entity::to_v1)
+        .filter(|r| text(r, "worker_id") == worker.id() && slot_of(r) == class)
+        .count();
+    let ahead = assignments
+        .iter()
+        .filter(|a| a.worker_id == worker.id() && a.slot == class && a.step_id != step.id())
+        .filter(|a| {
+            view.step(&a.step_id).is_some_and(|s| {
+                let d = s.to_v1();
+                (lane_of(&d), ready_at(&d), a.step_id.clone()) < key
+            })
+        })
+        .count();
+    let free = (total as usize).saturating_sub(busy + ahead);
+    if free == 0
+        || governor_closed(&wdoc, class).is_some()
+        || worktree(view, step, worker.id()) == Worktree::Held
+        || egress_refused(view, &doc, &wdoc)
+    {
+        Verdict::Leave
+    } else {
+        Verdict::Take
+    }
+}
+
+/// The explain records of a pass as the step field a tick keeps them in ([`EXPLAIN_FIELD`]): only the steps whose
+/// record changed, with the events that write it.
+pub const EXPLAIN_FIELD: &str = "queued_explain";
+
+/// `Slots`: the events that keep each unassigned ready step's [`EXPLAIN_FIELD`] current: `{code, detail, lifts, at}`,
+/// written only when the code or the detail changed, so a pass that finds the same reasons writes nothing. A step the
+/// pass placed keeps its last record until it starts (the time ledger reads it only while the step is queued).
+pub fn explain_events(view: &dyn View, explains: &[Explain], now: TsUs) -> Vec<kordlet_types::NewEvent> {
+    let mut out = Vec::new();
+    for e in explains {
+        let Some(step) = view.step(&e.step_id) else {
+            continue;
+        };
+        let doc = step.to_v1();
+        let current = doc.get(EXPLAIN_FIELD);
+        let same = current.is_some_and(|c| text(c, "code") == e.code && text(c, "detail") == e.detail);
+        if same {
+            continue;
+        }
+        let mut record = e.to_json();
+        if let Some(r) = record.as_object_mut() {
+            r.remove("step_id");
+            r.insert("at".into(), json!(now.0));
+        }
+        let mut set = serde_json::Map::new();
+        set.insert(EXPLAIN_FIELD.into(), record);
+        out.push(crate::view::fields_set(
+            crate::entities::step::KIND,
+            &e.step_id,
+            set,
+            Vec::new(),
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -515,5 +798,183 @@ mod tests {
             3_000_000
         );
         assert_eq!(ready_at(&json!({"created_at": "1970-01-01T00:00:01Z"})), 1_000_000);
+    }
+
+    fn set_volatile(view: &mut crate::view::MemView, worker: &str, key: &str, value: Value) {
+        view.volatile
+            .insert((LINK.as_str().to_string(), worker.to_string(), key.to_string()), value);
+    }
+
+    fn pass_on(view: &crate::view::MemView) -> (Vec<Assignment>, Vec<Explain>) {
+        schedule(view, fixture::now(), &demo(), &Flags::none(), &Policy::default())
+    }
+
+    // What a link worker's beats report closes admission per class: memory pressure closes the agent class, so a
+    // test (command class) still runs there while an implementation waits with the governor's reason. The slot counts
+    // per class come from the beats when the registration names none.
+    #[test]
+    fn the_governor_a_worker_reports_closes_admission_per_class() {
+        let mut w = worker("w1", &["codex"]);
+        w["capacity"] = json!(4);
+        let mut view = fixture::view(&json!({"runs": [run()], "workers": [w], "jobs": [
+            queued("impl", "implement", Some("codex"), NOW - 20),
+            queued("test", "test", Some("codex"), NOW - 10),
+        ]}));
+        set_volatile(
+            &mut view,
+            "w1",
+            MACHINE,
+            json!({"classes": {"agent": "capacity.memory_pressure"}, "slots": {"agent": 3, "command": 1}}),
+        );
+        let (assigned, explained) = pass_on(&view);
+        assert_eq!(
+            assigned
+                .iter()
+                .map(|a| (a.step_id.as_str(), a.slot))
+                .collect::<Vec<_>>(),
+            [("test", SlotClass::Command)]
+        );
+        assert_eq!(explained.len(), 1);
+        assert_eq!(
+            (explained[0].step_id.as_str(), explained[0].code.as_str()),
+            ("impl", "capacity.memory_pressure")
+        );
+        let doc = node_doc(&view, &view.worker("w1").unwrap());
+        assert_eq!(slots_of(&doc)[&SlotClass::Agent], 3, "the counts the beats report");
+        // Reopened, both run.
+        set_volatile(
+            &mut view,
+            "w1",
+            MACHINE,
+            json!({"classes": {}, "slots": {"agent": 3, "command": 1}}),
+        );
+        assert_eq!(pass_on(&view).0.len(), 2);
+    }
+
+    // Only a ready step takes a slot or is explained: one whose dependency has not succeeded, whose recovery holds it
+    // back, or that waits for the router does not hold a slot another ready step could use.
+    #[test]
+    fn a_step_that_is_not_ready_takes_no_slot_and_gets_no_explain() {
+        let mut w = worker("w1", &["codex"]);
+        w["slots"] = json!({"agent": 1});
+        let mut blocked = queued("blocked", "implement", Some("codex"), NOW - 100);
+        blocked["depends_on"] = json!(["missing"]);
+        let mut held = queued("held", "implement", Some("codex"), NOW - 90);
+        held["recovery_not_before"] = json!(NOW + 60);
+        let mut routing = queued("routing", "implement", Some("codex"), NOW - 80);
+        routing["routing_pending"] = json!({"id": "t", "until": NOW + 30});
+        let ready_one = queued("ready", "implement", Some("codex"), NOW - 10);
+        let (assigned, explained) = pass(vec![blocked, held, routing, ready_one], vec![w]);
+        assert_eq!(assigned.len(), 1);
+        assert_eq!(assigned[0].step_id, "ready");
+        assert!(explained.is_empty(), "{explained:?}");
+    }
+
+    // An earlier attempt of the run expired on a node: while the node's last beat still holds it, its process tree is
+    // alive and the card's worktree is busy there; a node that has not beaten since is unconfirmed (feasible, without
+    // warm affinity); a beat without it confirms the end. A worker on v1's protocol (no beats) confirms by claiming.
+    #[test]
+    fn an_earlier_attempts_worktree_keeps_its_node_busy_until_the_node_confirms_its_end() {
+        let mut fenced = job("old", "implement", Some("codex"));
+        fenced["status"] = json!("blocked");
+        fenced["worker_id"] = json!("w1");
+        fenced["lease_fenced"] = json!(true);
+        fenced["completed_at"] = json!("2027-01-15T08:00:00+00:00");
+        let fenced_at = kordlet_types::parse_rfc3339("2027-01-15T08:00:00+00:00").unwrap().0;
+        let mut w1 = worker("w1", &["codex"]);
+        w1["slots"] = json!({"agent": 2});
+        let mut view = fixture::view(&json!({"runs": [run()], "workers": [w1],
+            "jobs": [fenced, queued("new", "implement", Some("codex"), NOW)]}));
+        let new = view.step("new").unwrap();
+        assert_eq!(worktree(&view, &new, "w1"), Worktree::Free, "no beats: a v1 worker");
+        set_volatile(&mut view, "w1", "beat", json!({"at": fenced_at - 1}));
+        assert_eq!(worktree(&view, &new, "w1"), Worktree::Unconfirmed);
+        set_volatile(&mut view, "w1", "beat", json!({"at": fenced_at + 1}));
+        set_volatile(&mut view, "w1", HELD, json!({"jobs": ["old"], "at": fenced_at + 1}));
+        assert_eq!(worktree(&view, &new, "w1"), Worktree::Held);
+        let (assigned, explained) = pass_on(&view);
+        assert!(assigned.is_empty());
+        assert_eq!(explained[0].code, "queued.workspace_busy");
+        set_volatile(&mut view, "w1", HELD, json!({"jobs": [], "at": fenced_at + 1}));
+        assert_eq!(worktree(&view, &new, "w1"), Worktree::Free);
+        assert_eq!(pass_on(&view).0.len(), 1);
+    }
+
+    // A phase that needs enforced egress goes only to a node that attests it, or lists it among its capabilities.
+    #[test]
+    fn a_phase_that_needs_enforced_egress_goes_only_to_a_node_that_enforces_it() {
+        let mut step = queued("j", "implement", Some("codex"), NOW);
+        step["requirements"] = json!({"egress_enforced": true});
+        let (assigned, explained) = pass(vec![step.clone()], vec![worker("w1", &["codex"])]);
+        assert!(assigned.is_empty());
+        assert_eq!(explained[0].code, "queued.egress");
+        let mut enforcing = worker("w2", &["codex"]);
+        enforcing["capabilities"] = json!(["egress_enforced"]);
+        let (assigned, _) = pass(vec![step], vec![worker("w1", &["codex"]), enforcing]);
+        assert_eq!(assigned[0].worker_id, "w2");
+    }
+
+    // The claim's candidates follow the pass: a worker is one when it has a free slot of the step's class after the
+    // steps placed on it ahead of this one, and an open governor. Every such worker stays a candidate, so v1's router
+    // still chooses among them.
+    #[test]
+    fn the_claims_candidates_are_the_workers_with_room_ahead_of_the_step() {
+        let view = fixture::view(&json!({"runs": [run()], "workers": [worker("w1", &["codex"]),
+            worker("w2", &["codex"])], "jobs": [queued("old", "implement", Some("codex"), NOW - 10),
+            queued("new", "implement", Some("codex"), NOW)]}));
+        let (assigned, _) = pass_on(&view);
+        assert_eq!(assigned.len(), 2, "one agent slot each");
+        let old = view.step("old").unwrap();
+        let new = view.step("new").unwrap();
+        let old_on = assigned.iter().find(|a| a.step_id == "old").unwrap().worker_id.clone();
+        let other = if old_on == "w1" { "w2" } else { "w1" };
+        for w in ["w1", "w2"] {
+            assert_eq!(
+                admits(&view, &assigned, &old, &view.worker(w).unwrap()),
+                Verdict::Take,
+                "{w}"
+            );
+        }
+        assert_eq!(
+            admits(&view, &assigned, &new, &view.worker(&old_on).unwrap()),
+            Verdict::Leave,
+            "the older step holds that worker's one slot"
+        );
+        assert_eq!(
+            admits(&view, &assigned, &new, &view.worker(other).unwrap()),
+            Verdict::Take
+        );
+        let step = old;
+        let mut closed = view.clone();
+        set_volatile(
+            &mut closed,
+            "w1",
+            MACHINE,
+            json!({"classes": {"agent": "capacity.load_high"}}),
+        );
+        assert_eq!(
+            admits(&closed, &[], &step, &closed.worker("w1").unwrap()),
+            Verdict::Leave
+        );
+    }
+
+    // The tick keeps each waiting step's explain record on the step, written only when its reason changed.
+    #[test]
+    fn explain_records_are_written_only_when_they_change() {
+        let view = fixture::view(&json!({"runs": [run()], "workers": [],
+            "jobs": [queued("j", "implement", Some("codex"), NOW)]}));
+        let (_, explained) = pass_on(&view);
+        let events = explain_events(&view, &explained, fixture::now());
+        assert_eq!(events.len(), 1);
+        let mut folded = view.clone();
+        folded.apply_events(&events);
+        let record = folded.step("j").unwrap().to_v1()[EXPLAIN_FIELD].clone();
+        assert_eq!(record["code"], "queued.provider_unavailable");
+        assert_eq!(record["at"], fixture::now().0);
+        assert!(record.get("step_id").is_none());
+        assert!(
+            explain_events(&folded, &explained, fixture::now()).is_empty(),
+            "the same reason again"
+        );
     }
 }

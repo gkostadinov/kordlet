@@ -1520,14 +1520,77 @@ pub fn grace_us(step: &Step) -> i64 {
         .map_or(0, |g| (g + 120).saturating_mul(1_000_000))
 }
 
+/// The longest a phase's attempt stays `suspended` while its worker's machine sleeps (`Slots`, `ARCHITECTURE.md`
+/// 4.9 "Laptop sleeps"), in seconds; zero for a phase with an effect outside the workspace (merge, deploy, a
+/// publication), which is never suspended. An answer is short: the owner waits for it, so a sleeping machine gives
+/// it back soon.
+pub fn suspend_limit_s(stage: &str) -> u64 {
+    match stage {
+        "implement" => 1_800,
+        "plan" | "brainstorm" | "review" | "test" => 900,
+        "answer" => 300,
+        _ => 0,
+    }
+}
+
+/// The step field a `Slots` grant writes with the phase's [`suspend_limit_s`], only for a worker that measures its
+/// sleep; the worker reads it from its claim.
+pub const SUSPEND_LIMIT_FIELD: &str = "suspend_limit_s";
+
+/// How long a step's lease may be held `suspended` past its deadline: the `suspend_limit_s` its grant carries plus
+/// 120 s (so the worker, which keeps working at most the limit past its deadline and only for time it measured
+/// asleep, always stops first), in microseconds; zero for a step without one.
+pub fn suspend_us(step: &Step) -> i64 {
+    step.ext
+        .get(SUSPEND_LIMIT_FIELD)
+        .and_then(Value::as_i64)
+        .filter(|g| *g > 0)
+        .map_or(0, |g| (g + 120).saturating_mul(1_000_000))
+}
+
+/// Whether the suspension of `step` still holds: its worker has not beaten since the deadline (it may be asleep), or
+/// its last beat still held the step. A worker that beat after the deadline without the step (it restarted, or gave
+/// the job up) lets it expire at once, so a crash never waits out the limit.
+fn suspension_holds(view: &dyn View, step: &Step, deadline: i64) -> bool {
+    let Some(worker) = step.worker_id.as_deref() else {
+        return true;
+    };
+    let beat_at = view
+        .volatile(crate::command::link::LINK, worker, "beat")
+        .and_then(|b| b.get("at").and_then(Value::as_i64));
+    match beat_at {
+        Some(at) if at > deadline => view
+            .volatile(crate::command::link::LINK, worker, crate::command::link::HELD)
+            .and_then(|h| h.get("jobs").cloned())
+            .and_then(|j| j.as_array().cloned())
+            .is_some_and(|jobs| jobs.iter().any(|j| j.as_str() == Some(step.id()))),
+        _ => true,
+    }
+}
+
+/// How long past its deadline a running step's lease is held before it expires: its partition grace, or its
+/// suspension while that holds ([`suspension_holds`]), whichever is longer.
+pub fn hold_us(view: &dyn View, step: &Step) -> i64 {
+    let suspend = suspend_us(step);
+    let suspend = if suspend > 0 && suspension_holds(view, step, deadline_us(view, step)) {
+        suspend
+    } else {
+        0
+    };
+    grace_us(step).max(suspend)
+}
+
 /// The state of a running step's attempt at `now`: `running` before its deadline, `disconnected` past it within its
-/// partition grace (same token, fence still current), `expired` after.
+/// partition grace (same token, fence still current), `suspended` past that within its suspension (`Slots`: the
+/// worker's machine may be asleep; same token, fence still current), `expired` after.
 pub fn attempt_state(view: &dyn View, step: &Step, now: TsUs) -> &'static str {
     let deadline = deadline_us(view, step);
     if now.0 < deadline {
         "running"
     } else if now.0 < deadline.saturating_add(grace_us(step)) {
         "disconnected"
+    } else if now.0 < deadline.saturating_add(hold_us(view, step)) {
+        "suspended"
     } else {
         "expired"
     }
@@ -1568,9 +1631,9 @@ pub fn check(
             "Job is no longer running; inspect its recorded outcome".to_string(),
         ));
     }
-    // Within a partition grace the attempt is disconnected, not expired: the same token reconnects. After it, every
-    // state change is refused.
-    if status == "running" && deadline_us(view, &step).saturating_add(grace_us(&step)) <= now.0 {
+    // Within a partition grace the attempt is disconnected, and within a suspension suspended, not expired: the same
+    // token reconnects. After it, every state change is refused.
+    if status == "running" && deadline_us(view, &step).saturating_add(hold_us(view, &step)) <= now.0 {
         return Err(Rejection::Conflict(
             "Job lease expired; former ownership cannot be renewed or completed".to_string(),
         ));
@@ -3265,6 +3328,41 @@ mod tests {
         assert_eq!(attempt_state(&view, &step, TsUs(999_000_000)), "running");
         assert_eq!(attempt_state(&view, &step, TsUs(2_000_000_000)), "disconnected");
         assert_eq!(attempt_state(&view, &step, TsUs(2_400_000_000)), "expired");
+    }
+
+    // `Slots`: each workspace-confined phase has its own suspension limit, an effect phase none; a step's suspension
+    // holds past its partition grace and a report from the same token is still accepted within it.
+    #[test]
+    fn suspension_limits_follow_the_phase_and_hold_past_the_partition_grace() {
+        assert_eq!(suspend_limit_s("implement"), 1_800);
+        assert_eq!(suspend_limit_s("review"), 900);
+        assert_eq!(suspend_limit_s("answer"), 300);
+        assert_eq!((suspend_limit_s("merge"), suspend_limit_s("deploy")), (0, 0));
+        let mut step = Step::from_v1(
+            &json!({"id": "s1", "status": "running", "attempt": 1, "worker_id": "w1",
+            "lease_token_sha256": hex::encode(token_sha256("tok"))}),
+        )
+        .unwrap();
+        step.ext.insert("partition_grace_s".into(), json!(1200));
+        step.ext.insert(SUSPEND_LIMIT_FIELD.into(), json!(1800));
+        assert_eq!(suspend_us(&step), 1_920_000_000);
+        let mut view = crate::view::MemView::new();
+        view.put(&step);
+        view.leases.insert(
+            "s1".into(),
+            LeaseState {
+                step: "s1".into(),
+                attempt: 1,
+                token_hash: token_sha256("tok").to_vec(),
+                lease_until_us: 1_000_000_000,
+                last_beat_us: 0,
+            },
+        );
+        assert_eq!(attempt_state(&view, &step, TsUs(2_000_000_000)), "disconnected");
+        assert_eq!(attempt_state(&view, &step, TsUs(2_500_000_000)), "suspended");
+        assert!(check(&view, "w1", "s1", "tok", TsUs(2_500_000_000), false).is_ok());
+        assert_eq!(attempt_state(&view, &step, TsUs(3_000_000_000)), "expired");
+        assert!(check(&view, "w1", "s1", "tok", TsUs(3_000_000_000), false).is_err());
     }
 
     #[test]

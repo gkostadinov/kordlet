@@ -156,9 +156,17 @@ pub fn primary(view: &dyn View, card_id: &str) -> Option<Want> {
     if status == "landing" && !parked {
         return Some(Want::new(SpanKind::Landing, "waiting_turn", None));
     }
-    // 4. Queued: a step is ready and waits for a slot.
+    // 4. Queued: a step is ready and waits for a slot. With `Slots` the scheduler's explain record on the step names
+    // the binding constraint (`queued.quota` is cause `quota`); without one the cause is `no_slot`, as before.
     if let Some(s) = queued.first() {
-        return Some(Want::new(SpanKind::Queued, "no_slot", step_id(s)));
+        let cause = s
+            .get(crate::sched::lanes::EXPLAIN_FIELD)
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_str)
+            .map(|code| code.strip_prefix("queued.").unwrap_or(code))
+            .filter(|c| !c.is_empty())
+            .unwrap_or("no_slot");
+        return Some(Want::new(SpanKind::Queued, cause, step_id(s)));
     }
     // 5. Waiting: a parked landing entry, or an open wait of the run, the owner's or the world's.
     if let Some(e) = entries.iter().rfind(|d| field(&d.doc, "state") == "parked") {
