@@ -146,6 +146,7 @@ pub fn open(ctx: &mut Ctx<'_>, run_id: &str, cause: BlockCause, summary: &str, r
                 }],
                 blocks: blocks.to_string(),
                 does_not_block: "Other cards and projects".to_string(),
+                default: None,
             }),
         ),
     };
@@ -184,6 +185,219 @@ pub enum Cmd {
     /// A permission wait whose approvals were not all accepted (declined or expired): it closes without reopening the
     /// run, and an owner stop (Retry or Cancel) takes its place.
     ToStop { wait_id: String, summary: String },
+    /// `RecoveryLadders`: nobody answered a stop that names a default ([`offer_default`]) by its time: the default is
+    /// taken and reported ([`take_default`]).
+    TakeDefault { wait_id: String },
+}
+
+/// The action id of a stop's default: its primary button, and what the policy presses when nobody answers.
+pub const DEFAULT_ACTION: &str = "default";
+
+/// Names on the recovery stop of run `run_id` that `events` just opened ([`open`] for
+/// [`BlockCause::RecoveryStopped`]) the default a recovery ladder takes when nobody answers: the stop's primary
+/// action becomes the default (`remedy`, `label`, [`DEFAULT_ACTION`]), "Retry the step" and "Cancel the run" stay as
+/// the two secondary ones, and the cause says what happens at `at`. Whether such a stop was found.
+pub fn offer_default(events: &mut [NewEvent], run_id: &str, remedy: &str, label: &str, at: TsUs) -> bool {
+    let recovery = cause_code(BlockCause::RecoveryStopped);
+    let opened = events.iter_mut().rev().find_map(|e| match &mut e.event {
+        Event::Wait(WaitEvent::Opened(o)) if o.run_id == run_id && o.cause == recovery && o.stop.is_some() => Some(o),
+        _ => None,
+    });
+    let Some(stop) = opened.and_then(|o| o.stop.as_mut()) else {
+        return false;
+    };
+    if remedy.is_empty() || label.is_empty() {
+        return false;
+    }
+    let retry = stop.primary.clone();
+    stop.primary = StopAction {
+        id: DEFAULT_ACTION.into(),
+        label: format!("{label} now"),
+        tier: 0,
+    };
+    stop.secondary.retain(|a| a.id != retry.id && a.id != DEFAULT_ACTION);
+    stop.secondary.insert(0, retry);
+    stop.secondary.truncate(2);
+    let when = kordlet_types::rfc3339(at);
+    let note = format!(" If nobody answers, Kordlet will {} at {when}.", lower_first(label));
+    let room = 600usize.saturating_sub(note.chars().count());
+    stop.because = format!("{}{note}", stop.because.chars().take(room).collect::<String>());
+    stop.default = Some(kordlet_types::events::wait::StopDefault {
+        remedy: remedy.to_string(),
+        label: label.to_string(),
+        at_us: at.0,
+    });
+    true
+}
+
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) => c.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The open stops whose default is due at `now` and may be taken: what the watchdog takes ([`Cmd::TakeDefault`]). A
+/// default that may not be taken (a step that publishes, a landing without merge permission) is left to the owner.
+pub fn defaults_due(view: &dyn View, now: TsUs) -> Vec<String> {
+    view.query(
+        crate::entities::wait::OPEN_INDEX,
+        &[kordlet_types::IndexArg::from("open")],
+    )
+    .into_iter()
+    .filter(|d| {
+        d.doc
+            .get("stop")
+            .and_then(|s| s.get("default"))
+            .and_then(|s| s.get("at_us"))
+            .and_then(Value::as_i64)
+            .is_some_and(|t| t <= now.0)
+    })
+    .filter(|d| default_refused(view, &d.doc).is_ok())
+    .map(|d| d.id)
+    .collect()
+}
+
+/// Why a stop's default may not be taken now, or `None` when it may: the stop names no known default; or the step it
+/// would run again publishes (a merge or a deploy is never repeated by a default, as v1 never repeats one on its own);
+/// or the default lands a change (`landing_iteration`) on a run whose card has no merge permission.
+fn default_refused(view: &dyn View, doc: &Value) -> Result<crate::recovery::ladders::Remedy, String> {
+    let remedy = doc
+        .get("stop")
+        .and_then(|s| s.get("default"))
+        .and_then(|d| d.get("remedy"))
+        .and_then(Value::as_str)
+        .and_then(crate::recovery::ladders::Remedy::parse)
+        .filter(|r| r.action().is_applied())
+        .ok_or("This stop names no default")?;
+    let run_id = doc.get("run_id").and_then(Value::as_str).unwrap_or_default();
+    let step = doc
+        .get("step_id")
+        .and_then(Value::as_str)
+        .and_then(|id| view.step(id))
+        .or_else(|| blocking_step(view, run_id).and_then(|id| view.step(&id)))
+        .ok_or("The stopped step is gone")?;
+    let run = view.run(run_id).map(|r| r.to_v1()).unwrap_or(Value::Null);
+    default_allowed(&run, &step.to_v1(), remedy)?;
+    Ok(remedy)
+}
+
+/// Whether Kordlet may take the default `remedy` of a stop of run `run` on its step `step` by itself: never for a
+/// step that publishes (a merge or a deploy is never repeated by a default, as v1 never repeats one on its own), and
+/// a default that lands a change (`landing_iteration`) only on a run whose card may merge. Every other default only
+/// runs workspace-confined work again; what the run publishes afterwards still passes its own permission gates.
+pub fn default_allowed(run: &Value, step: &Value, remedy: crate::recovery::ladders::Remedy) -> Result<(), String> {
+    let publishing = matches!(step.get("stage").and_then(Value::as_str), Some("merge" | "deploy"))
+        || step.get("environment").is_some_and(|v| !v.is_null() && v != "");
+    if publishing {
+        return Err("A merge or deploy is never repeated by a default".into());
+    }
+    let may_merge = run
+        .get("terminal_permissions")
+        .and_then(|p| p.get("merge"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if remedy == crate::recovery::ladders::Remedy::LandingIteration && !may_merge {
+        return Err("The card has no permission to merge".into());
+    }
+    Ok(())
+}
+
+/// Takes the default of the open stop `doc` ([`offer_default`]), `by` the owner (its primary button) or the policy
+/// when nobody answered in time: the stop closes (`wait.acted`, `wait.cleared`), the run resumes its status, and the
+/// recovery transition of the stopped failure is decided again with the default in place of the owner decision
+/// ([`crate::recovery::wrapper::take_default`]), so it runs through the same machinery, budgets and history as any
+/// automatic recovery. The run's conversation says what was done. When recovery cannot take it now (the work is
+/// blocked, recovery is off, v1 now stops for a spent budget), the run stays parked behind a stop without a default.
+fn take_default(ctx: &mut Ctx<'_>, wait_id: &str, doc: &Value, by: &str) -> Result<Vec<NewEvent>, Rejection> {
+    let remedy = default_refused(ctx.view, doc).map_err(Rejection::Conflict)?;
+    let run_id = doc
+        .get("run_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let label = doc
+        .get("stop")
+        .and_then(|s| s.get("default"))
+        .and_then(|d| d.get("label"))
+        .and_then(Value::as_str)
+        .unwrap_or(remedy.label())
+        .to_string();
+    let mut out = vec![
+        event(
+            wait_id,
+            WaitEvent::Acted(WaitActed {
+                wait_id: wait_id.to_string(),
+                run_id: run_id.clone(),
+                action: DEFAULT_ACTION.to_string(),
+                by: by.to_string(),
+            }),
+            by,
+        ),
+        event(
+            wait_id,
+            WaitEvent::Cleared(WaitCleared {
+                wait_id: wait_id.to_string(),
+                run_id: run_id.clone(),
+                by: by.to_string(),
+            }),
+            by,
+        ),
+    ];
+    let run = ctx.view.run(&run_id).ok_or(Rejection::NotFound)?;
+    let resume = doc.get("resume_status").and_then(Value::as_str).unwrap_or("running");
+    if run.status() == Some(crate::entities::run::RunStatus::Parked) {
+        let mut row = crate::pipeline::Row::of_run(&run);
+        row.set("status", json!(resume));
+        row.put(&mut out);
+    }
+    let step_id = doc
+        .get("step_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| blocking_step(ctx.view, &run_id))
+        .ok_or(Rejection::NotFound)?;
+    let taken = crate::engine::on_top(ctx, &out, |ctx| {
+        let run = ctx.view.run(&run_id)?;
+        let step = ctx.view.step(&step_id)?;
+        crate::recovery::wrapper::take_default(ctx, &run, &step, remedy)
+    });
+    let who = if by == "owner" {
+        "as the owner chose".to_string()
+    } else {
+        "because nobody answered the stop in time".to_string()
+    };
+    match taken {
+        Some(taken) => {
+            out.extend(taken.events);
+            let text = if taken.taken {
+                format!("Recovery default taken {who}: {}.", lower_first(&label))
+            } else {
+                format!(
+                    "Recovery default not taken {who}: automatic recovery decided differently now ({}).",
+                    lower_first(&label)
+                )
+            };
+            // The journal holds the rest: `wait.acted` (action `default`, by the owner or the policy) and the
+            // recovery transition's own `recovery.<action>` event and history entry.
+            crate::pipeline::put_message(ctx, &mut out, &run_id, "assistant", &text);
+        }
+        None => {
+            // Recovery does not handle the failure now: the run parks again behind a stop that waits for the owner.
+            let summary = format!(
+                "The recovery default ({}) could not be taken: automatic recovery is not available for this run now.",
+                lower_first(&label)
+            );
+            let mut back = out[..2].to_vec();
+            let stop = crate::engine::on_top(ctx, &back, |ctx| {
+                open(ctx, &run_id, BlockCause::WorkBlocked, &summary, resume)
+            });
+            back.push(stop);
+            out = back;
+        }
+    }
+    Ok(out)
 }
 
 /// Replies of the `wait` family.
@@ -420,6 +634,12 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            if action == DEFAULT_ACTION && stop.default.is_some() {
+                let out = take_default(ctx, &wait_id, &doc, &by)?;
+                let mut d = Decision::events(out);
+                d.reply = crate::Reply::Wait(Reply::Acted { run_id, action });
+                return Ok(d);
+            }
             let mut out = vec![
                 event(
                     &wait_id,
@@ -482,6 +702,38 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             out.push(stop);
             let mut d = Decision::events(out);
             d.reply = crate::Reply::Wait(Reply::Cleared { run_id });
+            Ok(d)
+        }
+        Cmd::TakeDefault { wait_id } => {
+            let doc = wait_doc(ctx.view, &wait_id).ok_or(Rejection::NotFound)?;
+            if doc.get("status").and_then(Value::as_str) != Some("open") {
+                return Err(Rejection::Conflict("The stop is no longer open".into()));
+            }
+            if !ctx.flags.on(kordlet_types::Flag::RecoveryLadders) {
+                return Err(Rejection::Conflict(
+                    "Recovery ladders are off: the stop waits for the owner".into(),
+                ));
+            }
+            let at = doc
+                .get("stop")
+                .and_then(|s| s.get("default"))
+                .and_then(|d| d.get("at_us"))
+                .and_then(Value::as_i64)
+                .ok_or_else(|| Rejection::Conflict("This stop names no default".into()))?;
+            if ctx.now.0 < at {
+                return Err(Rejection::Conflict("The stop's default is not due yet".into()));
+            }
+            let run_id = doc
+                .get("run_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let out = take_default(ctx, &wait_id, &doc, "policy")?;
+            let mut d = Decision::events(out);
+            d.reply = crate::Reply::Wait(Reply::Acted {
+                run_id,
+                action: DEFAULT_ACTION.into(),
+            });
             Ok(d)
         }
         Cmd::Escalate { wait_id } => {
@@ -608,5 +860,259 @@ mod tests {
         }
         assert_eq!(waits + stops, 13);
         assert!(waits >= 5, "the causes that clear without the owner are waits");
+    }
+
+    mod defaults {
+        use kordlet_types::Flag;
+
+        use super::*;
+        use crate::engine::Command;
+        use crate::pipeline::testing::*;
+
+        const REFUSAL: &str = "model.refusal";
+
+        /// A recovering project with two registered workers seen now, a submitted run with its plan accepted, and
+        /// `flags` on.
+        fn world(flags: &[Flag]) -> (World, String) {
+            let mut world = World::new();
+            for flag in flags {
+                world.flags.set(*flag, true);
+            }
+            world.project_mut().insert("recovery".into(), json!({"enabled": true}));
+            for id in ["alpha", "beta"] {
+                let worker =
+                    crate::entities::worker::Worker::from_v1(&json!({"id": id, "machine": format!("host-{id}"),
+                    "projects": ["demo"], "harnesses": ["codex", "claude"], "capacity": 1, "capabilities": []}))
+                    .unwrap();
+                world.view.put(&worker);
+                world.view.seen.insert(id.to_string(), world.now);
+            }
+            let run = world.submit(json!({})).unwrap();
+            let run_id = run["id"].as_str().unwrap().to_string();
+            world.plan(&run_id, one_task());
+            (world, run_id)
+        }
+
+        /// Fails the run's implement step as a model refusal a Rust worker reported, and answers the last recovery
+        /// decision.
+        fn refuse(world: &mut World, run_id: &str) -> Value {
+            let step = world.step_of(run_id, "implement");
+            world.finish(
+                step.id(),
+                json!({"ok": false, "summary": "The model refused the task",
+                    "data": {"failure_code": REFUSAL, "failure": {"category": "model"}}}),
+            );
+            last(world, run_id)
+        }
+
+        fn last(world: &World, run_id: &str) -> Value {
+            world.view.setting(&format!("recovery:{run_id}")).unwrap_or(Value::Null)["history"]
+                .as_array()
+                .and_then(|h| h.last())
+                .cloned()
+                .unwrap_or(Value::Null)
+        }
+
+        fn open_stops(world: &World) -> Vec<kordlet_types::EntityDoc> {
+            world
+                .view
+                .query(
+                    crate::entities::wait::OPEN_INDEX,
+                    &[kordlet_types::IndexArg::from("open")],
+                )
+                .into_iter()
+                .filter(|d| d.doc.get("stop").is_some_and(|s| !s.is_null()))
+                .collect()
+        }
+
+        fn later(world: &mut World, seconds: i64) {
+            world.now = TsUs(world.now.0 + seconds * TsUs::SECOND);
+            for id in ["alpha", "beta"] {
+                world.view.seen.insert(id.to_string(), world.now);
+            }
+        }
+
+        // F3 (BUILD_PLAN P4-02, ARCHITECTURE 4.10): a recovery ladder that ends in an owner decision names a default.
+        // The stop waits for the owner until it is due, then the policy takes it once (an automatic recovery of the
+        // same failure, counted like any attempt), says so in the run's conversation and journals it. The same
+        // failure stopping again waits for the owner, as v1's blocked run does.
+        #[test]
+        fn an_unanswered_ladder_decision_takes_its_default_once_and_reports_it() {
+            let (mut world, run_id) = world(&[Flag::WaitsStops, Flag::RecoveryLadders]);
+            let first = refuse(&mut world, &run_id);
+            assert_eq!(first["reason"], json!("ladder:model.refusal:0"), "{first}");
+            let second = refuse(&mut world, &run_id);
+            assert_eq!(second["reason"], json!("ladder:model.refusal:1"), "{second}");
+            let stopped = refuse(&mut world, &run_id);
+            assert_eq!(stopped["action"], json!("stop"), "{stopped}");
+            assert_eq!(stopped["reason"], json!("ladder:model.refusal:2"));
+            assert_eq!(
+                world.run(&run_id).status(),
+                Some(crate::entities::run::RunStatus::Parked)
+            );
+            let stops = open_stops(&world);
+            assert_eq!(stops.len(), 1);
+            let stop: Stop = serde_json::from_value(stops[0].doc["stop"].clone()).unwrap();
+            assert_eq!(crate::stop::check(&stop), Ok(()), "{stop:?}");
+            assert_eq!(stop.primary.id, DEFAULT_ACTION);
+            assert_eq!(stop.primary.label, "Try another provider now");
+            assert_eq!(
+                stop.secondary.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+                ["retry", "cancel"]
+            );
+            let default = stop.default.clone().expect("the stop names its default");
+            assert_eq!(default.remedy, "other_provider");
+            assert_eq!(default.at_us, world.now.0 + 3600 * TsUs::SECOND);
+            assert!(
+                stop.because
+                    .contains("If nobody answers, Kordlet will try another provider at "),
+                "{}",
+                stop.because
+            );
+            let wait_id = stops[0].id.clone();
+            // Before its time the stop waits for the owner: nothing is due and the policy may not take it.
+            later(&mut world, 3599);
+            assert!(defaults_due(&world.view, world.now).is_empty());
+            assert!(matches!(
+                world.decide(Command::Wait(Cmd::TakeDefault {
+                    wait_id: wait_id.clone()
+                })),
+                Err(Rejection::Conflict(_))
+            ));
+            later(&mut world, 1);
+            assert_eq!(defaults_due(&world.view, world.now), vec![wait_id.clone()]);
+            let taken = world
+                .decide(Command::Wait(Cmd::TakeDefault {
+                    wait_id: wait_id.clone(),
+                }))
+                .unwrap();
+            let kinds = kinds(&taken.events);
+            for kind in ["wait.acted", "wait.cleared"] {
+                assert!(kinds.iter().any(|k| k == kind), "{kind}: {kinds:?}");
+            }
+            assert!(
+                kinds.iter().any(|k| k == "recovery.retry" || k == "recovery.failover"),
+                "{kinds:?}"
+            );
+            let acted = taken.events.iter().find_map(|e| match &e.event {
+                Event::Wait(WaitEvent::Acted(a)) => Some(a.clone()),
+                _ => None,
+            });
+            assert_eq!(
+                acted.map(|a| (a.action, a.by)),
+                Some((DEFAULT_ACTION.to_string(), "policy".to_string())),
+                "the journal says the policy took the default"
+            );
+            assert!(open_stops(&world).is_empty());
+            let decision = last(&world, &run_id);
+            assert_eq!(decision["reason"], json!("ladder:model.refusal:default"), "{decision}");
+            assert_eq!(decision["applied"], json!(true));
+            assert!(
+                ["retry", "failover"].contains(&decision["action"].as_str().unwrap()),
+                "{decision}"
+            );
+            assert_eq!(
+                decision["budget"],
+                json!("infrastructure"),
+                "v1's total counts the default"
+            );
+            let step = world.step_of(&run_id, "implement");
+            assert_eq!(step.status(), Some(crate::entities::step::StepStatus::Queued));
+            assert_ne!(
+                world.run(&run_id).status(),
+                Some(crate::entities::run::RunStatus::Parked)
+            );
+            let told = world.view.messages_of_run(&run_id);
+            assert!(
+                told.iter().any(|m| m.text.as_deref().is_some_and(|t| t.starts_with(
+                    "Recovery default taken because nobody answered the stop in time: try another provider"
+                ))),
+                "the run's conversation says what was done"
+            );
+            // The same failure stopping again waits for the owner: a default is taken once per lineage.
+            let again = refuse(&mut world, &run_id);
+            assert_eq!(again["action"], json!("stop"), "{again}");
+            let stops = open_stops(&world);
+            assert_eq!(stops.len(), 1);
+            assert!(
+                stops[0].doc["stop"].get("default").is_none_or(Value::is_null),
+                "{}",
+                stops[0].doc
+            );
+            later(&mut world, 30 * 86_400);
+            assert!(defaults_due(&world.view, world.now).is_empty());
+        }
+
+        // The owner may take the default at once with the stop's primary button; the run says it was their choice.
+        #[test]
+        fn the_owner_may_take_the_default_before_its_time() {
+            let (mut world, run_id) = world(&[Flag::WaitsStops, Flag::RecoveryLadders]);
+            for _ in 0..3 {
+                refuse(&mut world, &run_id);
+            }
+            let wait_id = open_stops(&world)[0].id.clone();
+            world
+                .decide(Command::Wait(Cmd::Act {
+                    wait_id,
+                    action: DEFAULT_ACTION.into(),
+                    by: "owner".into(),
+                }))
+                .unwrap();
+            assert!(open_stops(&world).is_empty());
+            assert_eq!(last(&world, &run_id)["reason"], json!("ladder:model.refusal:default"));
+            let told = world.view.messages_of_run(&run_id);
+            assert!(told.iter().any(|m| {
+                m.text
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("Recovery default taken as the owner chose"))
+            }));
+        }
+
+        // With the ladders off the stop names no default and waits for the owner however long it stays open (v1).
+        #[test]
+        fn without_the_ladders_a_stop_waits_for_the_owner() {
+            let (mut world, run_id) = world(&[Flag::WaitsStops]);
+            for _ in 0..12 {
+                if world.run(&run_id).status() == Some(crate::entities::run::RunStatus::Parked) {
+                    break;
+                }
+                let d = refuse(&mut world, &run_id);
+                assert!(d.get(crate::recovery::wrapper::LADDER_DEFAULT).is_none(), "{d}");
+            }
+            let stops = open_stops(&world);
+            assert_eq!(stops.len(), 1, "v1 stops in the end");
+            assert!(stops[0].doc["stop"].get("default").is_none_or(Value::is_null));
+            later(&mut world, 30 * 86_400);
+            assert!(defaults_due(&world.view, world.now).is_empty());
+            assert!(
+                world
+                    .decide(Command::Wait(Cmd::TakeDefault {
+                        wait_id: stops[0].id.clone()
+                    }))
+                    .is_err()
+            );
+        }
+
+        // A default may never repeat a merge or a deploy, and a landing default needs the card's merge permission.
+        #[test]
+        fn a_default_never_publishes_without_permission() {
+            use crate::recovery::ladders::Remedy;
+            let run = json!({"terminal_permissions": {"merge": false, "deploy": false}});
+            let implement = json!({"stage": "implement"});
+            assert!(default_allowed(&run, &implement, Remedy::OtherProvider).is_ok());
+            assert!(default_allowed(&run, &json!({"stage": "merge"}), Remedy::OtherProvider).is_err());
+            assert!(default_allowed(&run, &json!({"stage": "deploy"}), Remedy::RepairTurn).is_err());
+            assert!(
+                default_allowed(
+                    &run,
+                    &json!({"stage": "implement", "environment": "staging"}),
+                    Remedy::RepairTurn
+                )
+                .is_err()
+            );
+            assert!(default_allowed(&run, &implement, Remedy::LandingIteration).is_err());
+            let may_merge = json!({"terminal_permissions": {"merge": true}});
+            assert!(default_allowed(&may_merge, &implement, Remedy::LandingIteration).is_ok());
+        }
     }
 }

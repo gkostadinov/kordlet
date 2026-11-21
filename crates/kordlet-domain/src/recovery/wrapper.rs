@@ -401,6 +401,8 @@ struct Facts {
     decision: Value,
     classification: Value,
     policy: Value,
+    /// `RecoveryLadders`: the history entry of the one policy renewal this decision took ([`ladders::renewal`]).
+    renewal: Option<Value>,
 }
 
 /// v1 `_recover_failure(run, job)` with the real seams: `None` when recovery does not handle this failure (v1
@@ -411,6 +413,52 @@ pub fn recover_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Option<Vec<
 
 /// [`recover_failure`] through the given seams.
 pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &Seams) -> Option<Vec<NewEvent>> {
+    recover(ctx, run, step, seams, None).map(|(events, _)| events)
+}
+
+/// What taking a stop's default did ([`take_default`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DefaultTaken {
+    pub events: Vec<NewEvent>,
+    /// Whether the decision was the default; otherwise what v1 or the ladder decides now (a stop for a spent budget,
+    /// a wait) was done instead.
+    pub taken: bool,
+}
+
+/// With `RecoveryLadders`: takes the default `remedy` of the owner decision a recovery ladder stopped `step` on
+/// ([`ladders::default_for`]), as the recovery transition of the same failure decided again
+/// ([`ladders::take_default`]): the default runs through the same machinery as any automatic recovery (the target and
+/// checkpoint v1 prepares, v1's budget label, the history entry), so it resets no budget and is counted like any
+/// applied attempt. `None` when recovery does not handle the failure now (the work is blocked, recovery is off).
+pub fn take_default(ctx: &mut Ctx<'_>, run: &Run, step: &Step, remedy: ladders::Remedy) -> Option<DefaultTaken> {
+    take_default_with(ctx, run, step, &Seams::DEFAULT, remedy)
+}
+
+/// [`take_default`] through the given seams.
+pub fn take_default_with(
+    ctx: &mut Ctx<'_>,
+    run: &Run,
+    step: &Step,
+    seams: &Seams,
+    remedy: ladders::Remedy,
+) -> Option<DefaultTaken> {
+    if !ctx.flags.on(kordlet_types::Flag::RecoveryLadders) {
+        return None;
+    }
+    let (events, decision) = recover(ctx, run, step, seams, Some(remedy))?;
+    let taken = text_of(&decision, "reason").ends_with(&format!(":{}", ladders::DEFAULT_RUNG))
+        && ["retry", "failover", "repair", "replan"].contains(&text_of(&decision, "action"));
+    Some(DefaultTaken { events, taken })
+}
+
+/// The recovery transition, with a stop's default to take (`forced`): its events and the decision it applied.
+fn recover(
+    ctx: &mut Ctx<'_>,
+    run: &Run,
+    step: &Step,
+    seams: &Seams,
+    forced: Option<ladders::Remedy>,
+) -> Option<(Vec<NewEvent>, Value)> {
     if (seams.block_reason)(ctx.view, ctx.config, run, ctx.now).is_some() || !enabled(ctx.view, ctx.config, run) {
         return None;
     }
@@ -425,11 +473,12 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
     let attempt = step.attempt();
     let mut run_doc = run.to_v1();
     let stage = step.stage().to_string();
-    let facts = gather(ctx, seams, &mut tx, &mut run_doc, &job, &jobs, &state, now);
+    let facts = gather(ctx, seams, &mut tx, &mut run_doc, &job, &jobs, &state, now, forced);
     let Facts {
         mut decision,
         classification,
         policy,
+        renewal,
     } = facts.unwrap_or_else(|Fault(detail)| {
         let failure_id = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
             format!("{job_id}:{attempt}").as_bytes(),
@@ -439,8 +488,12 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
                 "category": "integrity", "budget": null, "failure_id": failure_id, "detail": detail}),
             classification: json!({"category": "integrity", "failure_kind": "unknown"}),
             policy: json!({}),
+            renewal: None,
         }
     });
+    if let Some(entry) = renewal {
+        state.history.push(entry);
+    }
     let pnum =
         |key: &str, default: i64| -> PyNum { policy.get(key).and_then(PyNum::of).unwrap_or(PyNum::Int(default)) };
     let mut action = text_of(&decision, "action").to_string();
@@ -448,7 +501,7 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
         if state.waiting.remove(&job_id).is_some() {
             tx.events.push(settings::put(&key, state.to_v1()));
         }
-        return Some(tx.events);
+        return Some((tx.events, decision));
     }
     let failure_id = text_of(&decision, "failure_id").to_string();
     let applied_actions = ["retry", "failover", "repair", "replan"];
@@ -1014,6 +1067,22 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
                     Some(BlockCause::RecoveryStopped),
                 )
             });
+            // `RecoveryLadders` with `WaitsStops`: the stop of a ladder that ends in an owner decision names the
+            // default Kordlet takes when nobody answers, and when.
+            let offered = decision.get(LADDER_DEFAULT).filter(|d| {
+                ladders::Remedy::parse(text_of(d, "remedy"))
+                    .is_some_and(|r| crate::wait::default_allowed(&run_doc, &job, r).is_ok())
+            });
+            if let Some(default) = offered {
+                let after = default.get("after_s").and_then(Value::as_i64).unwrap_or(0);
+                crate::wait::offer_default(
+                    &mut tx.events,
+                    &run_id,
+                    text_of(default, "remedy"),
+                    text_of(default, "label"),
+                    TsUs(ctx.now.0 + after * TsUs::SECOND),
+                );
+            }
             for pending in &jobs {
                 if text_of(pending, "stage") != "answer" && text_of(pending, "status") == "queued" {
                     let mut cancelled = pending.clone();
@@ -1039,7 +1108,7 @@ pub fn recover_failure_with(ctx: &mut Ctx<'_>, run: &Run, step: &Step, seams: &S
         "next_job_id": public.get("job_id"), "budget": decision.get("budget"), "origin": decision.get("origin"),
         "target": decision.get("target"), "counts": counts, "category": kind});
     tx.event(&format!("recovery.{action}"), data, &run_id);
-    Some(tx.events)
+    Some((tx.events, decision))
 }
 
 fn set(doc: &mut Value, key: &str, value: Value) {
@@ -1060,6 +1129,7 @@ fn gather(
     jobs: &[Value],
     state: &RecoveryLedger,
     now: f64,
+    forced: Option<ladders::Remedy>,
 ) -> Result<Facts, Fault> {
     let mut facts = job.clone();
     let execution = format!(
@@ -1232,17 +1302,45 @@ fn gather(
         }
         out
     };
-    let mut decision = decide_recovery_with(
-        &workflow,
-        &facts,
-        &float(now),
-        &state.history,
-        &candidates,
-        &points,
-        &policy,
-        &behaviour,
-    )?;
-    if ctx.flags.on(kordlet_types::Flag::RecoveryLadders) {
+    let ladders_on = ctx.flags.on(kordlet_types::Flag::RecoveryLadders);
+    // `RecoveryLadders`: a budget the policy renewed once for this run holds every later decision of the run.
+    let mut policy = policy;
+    if ladders_on {
+        for (key, limit) in ladders::renewed_limits(&state.history, text_of(run_doc, "id")) {
+            policy = with_limit(&policy, key, limit);
+        }
+    }
+    let decide = |policy: &Value| {
+        decide_recovery_with(
+            &workflow,
+            &facts,
+            &float(now),
+            &state.history,
+            &candidates,
+            &points,
+            policy,
+            &behaviour,
+        )
+    };
+    let mut decision = decide(&policy)?;
+    let mut renewal = None;
+    if ladders_on && let Some((_, key, _)) = ladders::RENEWABLE.iter().find(|(r, _, _)| *r == decision.reason) {
+        let limit = policy
+            .get(*key)
+            .and_then(Value::as_i64)
+            .or_else(|| default_policy()[*key].as_i64())
+            .unwrap_or(0);
+        if let Some(renewed) = ladders::renewal(&decision, &state.history, limit) {
+            // The one policy renewal (4.8): the budget ran out while the failure kept changing, so it is renewed
+            // once by half, within its frozen ceiling, before the owner is asked; the decision is taken again.
+            let raised = with_limit(&policy, renewed.key, renewed.limit);
+            let again = decide(&raised)?;
+            renewal = Some(ladders::renewal_entry(&decision, &renewed));
+            policy = raised;
+            decision = again;
+        }
+    }
+    if ladders_on {
         let code = facts
             .get("result")
             .and_then(|r| r.get("data"))
@@ -1269,24 +1367,53 @@ fn gather(
             reset_in_s: reported_reset_in(job, now),
             elapsed_left_s: max_elapsed.map(|max| max - decision.elapsed_s.as_f64()),
         };
-        if ladders::apply_with(table, &mut decision, &state.history, code, hints)
+        let decided = ladders::apply_with(table, &mut decision, &state.history, code, hints);
+        // Taking a stop's default (`forced`): the failure is decided again, and the ladder's owner decision becomes
+        // the default it named, counted like any applied attempt. Anything else v1 or the ladder now decides stands.
+        let took =
+            forced.is_some_and(|remedy| ladders::take_default(table, &mut decision, &state.history, code, remedy));
+        let default = ladders::default_for(table, &decision, &state.history, code);
+        let mut out = with_attempt(decision.to_v1());
+        if (decided || took)
             && let Some(kit) = kit
         {
-            let mut out = with_attempt(decision.to_v1());
             set(&mut out, "kit_hash", json!(kit.hash));
             set(&mut out, "kit_layers", json!(kit.layers));
-            return Ok(Facts {
-                decision: out,
-                classification: classification.to_v1(),
-                policy,
-            });
         }
+        if let Some((remedy, after_s)) = default {
+            set(
+                &mut out,
+                LADDER_DEFAULT,
+                json!({"remedy": remedy.name(), "label": remedy.label(), "after_s": after_s}),
+            );
+        }
+        return Ok(Facts {
+            decision: out,
+            classification: classification.to_v1(),
+            policy,
+            renewal,
+        });
     }
     Ok(Facts {
         decision: with_attempt(decision.to_v1()),
         classification: classification.to_v1(),
         policy,
+        renewal,
     })
+}
+
+/// The key of a ladder stop's decision that names the default its owner decision takes after a bounded wait
+/// ([`ladders::default_for`]); the wrapper puts it on the stop it opens ([`crate::wait::offer_default`]).
+pub const LADDER_DEFAULT: &str = "ladder_default";
+
+/// `policy` with one limit set to `limit`.
+fn with_limit(policy: &Value, key: &str, limit: i64) -> Value {
+    let mut out = match policy {
+        Value::Object(map) => map.clone(),
+        _ => Map::new(),
+    };
+    out.insert(key.to_string(), json!(limit));
+    Value::Object(out)
 }
 
 /// A v1 time (seconds, or an RFC 3339 text) in seconds.
@@ -2575,6 +2702,48 @@ mod tests {
             assert!(!d["reason"].as_str().unwrap_or_default().starts_with("ladder:"), "{d}");
             assert!(d.get("kit_hash").is_none(), "{d}");
         }
+    }
+
+    // F4 (4.8): with the ladders on, a code-repair budget that ran out while the failures kept changing is renewed once
+    // by half (6 to 9) before the owner is asked, and the repair goes ahead; the renewal is recorded unapplied and the
+    // public state shows the new limit. With the flag off v1 stops for the owner.
+    #[test]
+    fn a_spent_repair_budget_is_renewed_once_while_the_failures_change() {
+        let seeded = || {
+            let mut world = World::new();
+            let history: Vec<Value> = (0..6)
+                .map(|n| {
+                    json!({"run_id": "run-1", "job_id": format!("job-{n}"), "failure_id": format!("f-{n}"),
+                        "fingerprint": format!("older-{n}"), "action": "repair", "budget": "code", "applied": true,
+                        "at": 1_700_000_000})
+                })
+                .collect();
+            world.view.apply_events(&[settings::put(
+                "recovery:run-1",
+                json!({"history": history, "waiting": {}}),
+            )]);
+            world
+        };
+        let mut off = seeded();
+        off.recover_on("run-1", "job-review", &FAKES, &Flags::none(), &EchoKit)
+            .unwrap();
+        assert_eq!(
+            last_decision(&off, "run-1")["reason"],
+            json!("code_repair_budget_exhausted")
+        );
+        let mut on = seeded();
+        on.recover_on("run-1", "job-review", &FAKES, &ladders_on(), &EchoKit)
+            .unwrap();
+        let history = on.ledger()["history"].as_array().cloned().unwrap();
+        let renewed: Vec<&Value> = history.iter().filter(|e| e["action"] == json!("renewed")).collect();
+        assert_eq!(renewed.len(), 1, "{history:?}");
+        assert_eq!(renewed[0]["limit"], json!(9));
+        assert_eq!(renewed[0]["applied"], json!(false));
+        let decision = last_decision(&on, "run-1");
+        assert_eq!(decision["action"], json!("repair"), "{decision}");
+        assert_eq!(decision["applied"], json!(true));
+        assert_eq!(on.run()["recovery"]["limit"], json!(9));
+        assert_eq!(on.run()["recovery"]["attempt"], json!(7));
     }
 
     // Quota has no retry budget (4.8): with the ladders on, a card that hits quota window after window never spends v1's

@@ -137,6 +137,22 @@ pub struct Stop {
     pub blocks: String,
     #[serde(default)]
     pub does_not_block: String,
+    /// What Kordlet does by itself when nobody answers (`recovery_ladders`: a recovery ladder that ends in an owner
+    /// decision names a default, taken after a bounded wait and reported). Absent on every other stop, which then
+    /// serializes exactly as before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<StopDefault>,
+}
+
+/// The default a stop takes by itself at `at_us` when the owner has not answered by then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopDefault {
+    /// The recovery remedy taken (`other_provider`, `repair_turn`, `integrate_turn`, ...).
+    pub remedy: String,
+    /// What it does, in the owner's words ("Try another provider").
+    pub label: String,
+    /// When it is taken, microseconds since the epoch.
+    pub at_us: i64,
 }
 
 /// A wait was opened.
@@ -272,7 +288,18 @@ mod tests {
             secondary: vec![],
             blocks: "This card's publication".into(),
             does_not_block: "Other cards".into(),
+            default: None,
         };
+        // A stop without a default serializes as before the field existed; one with a default round-trips.
+        assert!(serde_json::to_value(&stop).unwrap().get("default").is_none());
+        let mut with_default = stop.clone();
+        with_default.default = Some(StopDefault {
+            remedy: "other_provider".into(),
+            label: "Try another provider".into(),
+            at_us: 7,
+        });
+        let back: Stop = serde_json::from_value(serde_json::to_value(&with_default).unwrap()).unwrap();
+        assert_eq!(back, with_default);
         let samples = vec![
             WaitEvent::Opened(Box::new(WaitOpened {
                 wait_id: "wait-1".into(),

@@ -103,6 +103,49 @@ impl Remedy {
         })
     }
 
+    /// The table's name of a remedy ([`Remedy::parse`] reads it back).
+    pub fn name(self) -> String {
+        match self {
+            Remedy::OwnerItem(class) => return format!("owner_item:{}", class.as_str()),
+            Remedy::NudgeSession => "nudge_session",
+            Remedy::InterruptResume => "interrupt_resume",
+            Remedy::ResumeOtherAccount => "resume_other_account",
+            Remedy::OtherProvider => "other_provider",
+            Remedy::ExcludeRoute => "exclude_route",
+            Remedy::OtherNode => "other_node",
+            Remedy::Compact => "compact",
+            Remedy::NewSessionFromCheckpoint => "new_session_from_checkpoint",
+            Remedy::RepairTurn => "repair_turn",
+            Remedy::EscalateRole => "escalate_role",
+            Remedy::IntegrateTurn => "integrate_turn",
+            Remedy::LandingIteration => "landing_iteration",
+            Remedy::Reconcile => "reconcile",
+            Remedy::EvictDisk => "evict_disk",
+            Remedy::ParkUntil => "park_until",
+        }
+        .to_string()
+    }
+
+    /// What the remedy does, in the owner's words: the label of a stop's default button.
+    pub fn label(self) -> &'static str {
+        match self {
+            Remedy::NudgeSession | Remedy::InterruptResume => "Resume the session",
+            Remedy::ResumeOtherAccount => "Resume on another account",
+            Remedy::OtherProvider => "Try another provider",
+            Remedy::ExcludeRoute | Remedy::OtherNode => "Move to another machine",
+            Remedy::Compact => "Compact the session and continue",
+            Remedy::NewSessionFromCheckpoint => "Retry from the last checkpoint",
+            Remedy::RepairTurn => "Start a repair turn",
+            Remedy::EscalateRole => "Plan the step again",
+            Remedy::IntegrateTurn => "Start an integration turn",
+            Remedy::LandingIteration => "Run the landing step again",
+            Remedy::Reconcile => "Check the outcome again",
+            Remedy::EvictDisk => "Free disk space",
+            Remedy::ParkUntil => "Wait and retry",
+            Remedy::OwnerItem(_) => "Ask the owner",
+        }
+    }
+
     /// The v1 recovery action that performs this remedy today.
     pub fn action(self) -> RecoveryAction {
         match self {
@@ -613,6 +656,193 @@ fn label(decision: &mut super::decide::RecoveryDecision, class: FailureClass, co
     } else if unbudgeted(class, code) {
         decision.budget = None;
     }
+}
+
+/// The last part of the reason of a decision that took a ladder's default: `ladder:<class>.<code>:default`.
+pub const DEFAULT_RUNG: &str = "default";
+/// The earliest a default is taken after its stop opened, whatever a kit's `default_after_s` says: the owner always
+/// gets the first reminder (15 minutes) before Kordlet acts on its own.
+pub const DEFAULT_AFTER_MIN_S: i64 = 15 * 60;
+/// The latest a default is taken after its stop opened.
+pub const DEFAULT_AFTER_MAX_S: i64 = 7 * 86_400;
+
+/// The ladder of a decision whose failure code was reported at the source (as [`apply_with`] finds it).
+fn reported_ladder<'t>(
+    table: &'t Table,
+    decision: &super::decide::RecoveryDecision,
+    failure_code: Option<&str>,
+) -> Option<(FailureClass, String, &'t Ladder)> {
+    let reported = failure_code.filter(|c| c.contains('.'))?;
+    let (class, code) = code_of(Some(reported), &decision.category);
+    let ladder = table.ladder_for(class, &code).filter(|l| !l.remedies.is_empty())?;
+    Some((class, code, ladder))
+}
+
+/// The reason of a decision that took the default of `class.code`'s ladder.
+pub fn default_reason(class: FailureClass, code: &str) -> String {
+    format!("ladder:{}.{code}:{DEFAULT_RUNG}", class.as_str())
+}
+
+/// With `RecoveryLadders`: the default the owner decision of a ladder names, when [`apply_with`] just stopped
+/// `decision` on that rung, as `(remedy, seconds after the stop opened)`. A ladder that ends in an owner decision
+/// names a default that is taken after a bounded wait and reported (`ARCHITECTURE.md` 4.10): the stop waits for the
+/// owner until then. `None` for every other stop (a budget, an approval, a stop v1 decided), for a default that is
+/// not something Kordlet does by itself (a wait or another owner item), and once the failure's lineage (its
+/// fingerprint, on this code's ladder) already took the default: a default is taken at most once per lineage, so the
+/// next stop of the same failure waits for the owner as v1's does. The wait is clamped to
+/// [`DEFAULT_AFTER_MIN_S`]..=[`DEFAULT_AFTER_MAX_S`].
+pub fn default_for(
+    table: &Table,
+    decision: &super::decide::RecoveryDecision,
+    history: &[serde_json::Value],
+    failure_code: Option<&str>,
+) -> Option<(Remedy, i64)> {
+    if decision.action != RecoveryAction::Stop {
+        return None;
+    }
+    let (class, code, ladder) = reported_ladder(table, decision, failure_code)?;
+    let rung: usize = decision
+        .reason
+        .strip_prefix(&format!("ladder:{}.{code}:", class.as_str()))?
+        .parse()
+        .ok()?;
+    if ladder.remedies.get(rung) != Some(&Remedy::OwnerItem(StopClass::Decision)) {
+        return None;
+    }
+    let (remedy, after) = ladder.default?;
+    if !remedy.action().is_applied() || after <= 0 {
+        return None;
+    }
+    let taken = default_reason(class, &code);
+    let already = history.iter().any(|e| {
+        e.get("fingerprint").and_then(serde_json::Value::as_str) == Some(decision.fingerprint.as_str())
+            && e.get("reason").and_then(serde_json::Value::as_str) == Some(taken.as_str())
+    });
+    if already {
+        return None;
+    }
+    Some((remedy, after.clamp(DEFAULT_AFTER_MIN_S, DEFAULT_AFTER_MAX_S)))
+}
+
+/// Takes the default `remedy` of the stop [`default_for`] offered for `decision`, which [`apply_with`] has just
+/// decided again for the same failure: the decision becomes the remedy's action (a failover without a prepared
+/// target retries, a repair without a verified checkpoint retries, as in [`apply_with`]), with the reason
+/// [`default_reason`] and v1's budget label, so v1's own totals count it like any applied attempt. Nothing changes
+/// (`false`) when the decision is no longer that stop: v1 now stops for a budget, the elapsed or cost limit, or waits,
+/// or the lineage already took its default. A default never resets a budget and never loosens a v1 stop.
+pub fn take_default(
+    table: &Table,
+    decision: &mut super::decide::RecoveryDecision,
+    history: &[serde_json::Value],
+    failure_code: Option<&str>,
+    remedy: Remedy,
+) -> bool {
+    if default_for(table, decision, history, failure_code).map(|(r, _)| r) != Some(remedy) {
+        return false;
+    }
+    let Some((class, code, _)) = reported_ladder(table, decision, failure_code) else {
+        return false;
+    };
+    let action = match remedy.action() {
+        RecoveryAction::Failover if decision.target.is_none() => RecoveryAction::Retry,
+        RecoveryAction::Repair if decision.checkpoint.is_none() => RecoveryAction::Retry,
+        other => other,
+    };
+    if !action.is_applied()
+        || (action == RecoveryAction::Replan && decision.counts.replan >= ceiling("replan").unwrap_or(0))
+    {
+        return false;
+    }
+    decision.action = action;
+    label(decision, class, &code);
+    decision.reason = default_reason(class, &code);
+    true
+}
+
+/// v1 stops that end a spent recovery budget the policy may renew once ([`renewal`]): the stop's reason, the
+/// policy key of the limit, and the budget class.
+pub const RENEWABLE: [(&str, &str, &str); 2] = [
+    ("code_repair_budget_exhausted", "max_code_repairs", "code"),
+    (
+        "infrastructure_budget_exhausted",
+        "max_infrastructure_retries",
+        "infrastructure",
+    ),
+];
+
+/// The action of the recovery history entry that records a renewal ([`renewal_entry`]). It is never applied, so
+/// v1's totals do not count it.
+pub const RENEWED: &str = "renewed";
+
+/// One renewal of a spent budget: the policy key whose limit it raises, and the raised limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renewal {
+    pub budget: String,
+    pub key: &'static str,
+    pub limit: i64,
+}
+
+/// The limits earlier renewals of the run raised, by policy key: what every later decision of the run is held to.
+pub fn renewed_limits(history: &[serde_json::Value], run_id: &str) -> BTreeMap<&'static str, i64> {
+    let mut out = BTreeMap::new();
+    for entry in history {
+        let text = |k: &str| entry.get(k).and_then(serde_json::Value::as_str);
+        if text("action") != Some(RENEWED) || text("run_id") != Some(run_id) {
+            continue;
+        }
+        let Some((_, key, budget)) = RENEWABLE.iter().find(|(_, _, b)| Some(*b) == text("budget")) else {
+            continue;
+        };
+        if let Some(limit) = entry.get("limit").and_then(serde_json::Value::as_i64) {
+            let capped = limit.min(ceiling(budget).unwrap_or(limit));
+            let slot = out.entry(*key).or_insert(capped);
+            *slot = (*slot).max(capped);
+        }
+    }
+    out
+}
+
+/// With `RecoveryLadders`: the one policy renewal of 4.8, when v1 just stopped `decision` because a recovery budget
+/// ran out (`limit` attempts) while the card was still making progress: the failure's fingerprint is not the one the
+/// last counted attempt of that budget failed with. It renews by half ([`renew`]), never past the class's frozen
+/// ceiling, once per budget per run; a metered-cost cap, the elapsed limit and every other stop are never renewed.
+pub fn renewal(
+    decision: &super::decide::RecoveryDecision,
+    history: &[serde_json::Value],
+    limit: i64,
+) -> Option<Renewal> {
+    if decision.action != RecoveryAction::Stop {
+        return None;
+    }
+    let (_, key, budget) = RENEWABLE.iter().find(|(reason, _, _)| *reason == decision.reason)?;
+    let text = |e: &serde_json::Value, k: &str| e.get(k).and_then(serde_json::Value::as_str).map(str::to_string);
+    let of_run: Vec<&serde_json::Value> = history
+        .iter()
+        .filter(|e| text(e, "run_id").as_deref() == Some(decision.run_id.as_str()))
+        .collect();
+    let renewed_before = of_run
+        .iter()
+        .any(|e| text(e, "action").as_deref() == Some(RENEWED) && text(e, "budget").as_deref() == Some(budget));
+    let last_counted = of_run.iter().rev().find(|e| {
+        e.get("applied") == Some(&serde_json::Value::Bool(true)) && text(e, "budget").as_deref() == Some(budget)
+    });
+    let progress =
+        last_counted.is_some_and(|e| text(e, "fingerprint").as_deref() != Some(decision.fingerprint.as_str()));
+    let raised = renew(budget, limit, renewed_before, progress)?;
+    Some(Renewal {
+        budget: (*budget).to_string(),
+        key,
+        limit: raised,
+    })
+}
+
+/// The recovery history entry that records `renewal` of the budget `decision` ran out of: never applied, so v1's
+/// totals do not count it, and named by its budget so [`renewed_limits`] finds it.
+pub fn renewal_entry(decision: &super::decide::RecoveryDecision, renewal: &Renewal) -> serde_json::Value {
+    serde_json::json!({"version": 1, "run_id": decision.run_id, "job_id": decision.job_id,
+        "failure_id": decision.failure_id, "fingerprint": decision.fingerprint, "action": RENEWED,
+        "reason": "ladder:renewal", "budget": renewal.budget, "limit": renewal.limit, "applied": false,
+        "at": decision.at.to_value()})
 }
 
 #[cfg(test)]
@@ -1207,6 +1437,189 @@ mod tests {
             Some("code.tests_failed")
         ));
         assert_eq!((d.action, d.budget.as_deref()), (RecoveryAction::Stop, Some("code")));
+    }
+
+    // F3: the stop a ladder makes on its owner decision names the ladder's default, once per lineage; a stop on any
+    // other rung (a budget, a login) or a decision that is not a stop names none, and a kit cannot shorten the wait
+    // below the first reminder.
+    #[test]
+    fn an_owner_decision_names_its_default_once_per_lineage() {
+        let table = builtin();
+        let history = |n: usize| -> Vec<serde_json::Value> {
+            (0..n)
+                .map(|_| serde_json::json!({"fingerprint": "fp", "action": "retry", "applied": true}))
+                .collect()
+        };
+        let mut d = decision("model", RecoveryAction::Retry);
+        assert!(apply_on(table, &mut d, &history(2), Some("model.refusal")));
+        assert_eq!(
+            (d.action, d.reason.as_str()),
+            (RecoveryAction::Stop, "ladder:model.refusal:2")
+        );
+        assert_eq!(
+            default_for(table, &d, &history(2), Some("model.refusal")),
+            Some((Remedy::OtherProvider, 3600))
+        );
+        assert_eq!(
+            default_for(table, &d, &history(2), None),
+            None,
+            "a ladder needs a reported code"
+        );
+        let mut taken = history(2);
+        taken.push(
+            serde_json::json!({"fingerprint": "fp", "action": "retry", "applied": true,
+            "reason": "ladder:model.refusal:default"}),
+        );
+        assert_eq!(
+            default_for(table, &d, &taken, Some("model.refusal")),
+            None,
+            "once per lineage"
+        );
+        let mut other = taken.clone();
+        other[2]["fingerprint"] = serde_json::json!("another");
+        assert!(
+            default_for(table, &d, &other, Some("model.refusal")).is_some(),
+            "another lineage"
+        );
+        // A spent code budget stops on owner.budget: no default.
+        let mut budget = decision("code", RecoveryAction::Repair);
+        budget.checkpoint = Some(serde_json::json!({"job_id": "job-1"}));
+        assert!(apply_on(table, &mut budget, &history(6), Some("code.tests_failed")));
+        assert_eq!(budget.action, RecoveryAction::Stop);
+        assert_eq!(
+            default_for(table, &budget, &history(6), Some("code.tests_failed")),
+            None
+        );
+        // A kit's default is never taken before the first reminder.
+        let quick = parse_variant(
+            "[[ladder]]\ncode = \"model.refusal\"\nremedies = [\"new_session_from_checkpoint\", \"other_provider\", \
+             \"owner_item:owner.decision\"]\nbudget = \"infrastructure\"\ndefault = \"other_provider\"\ndefault_after_s = 1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            default_for(&quick, &d, &history(2), Some("model.refusal")),
+            Some((Remedy::OtherProvider, DEFAULT_AFTER_MIN_S))
+        );
+    }
+
+    // F3: taking the default turns the same stop, decided again, into the default's action with v1's budget label;
+    // without a prepared target a failover retries, and a decision that is no longer that stop is left alone.
+    #[test]
+    fn taking_a_default_applies_its_remedy_only_to_that_stop() {
+        let table = builtin();
+        let history: Vec<serde_json::Value> = (0..2)
+            .map(|_| serde_json::json!({"fingerprint": "fp", "action": "retry", "applied": true}))
+            .collect();
+        let stopped = || {
+            let mut d = decision("model", RecoveryAction::Retry);
+            d.budget = Some("infrastructure".into());
+            assert!(apply_on(table, &mut d, &history, Some("model.refusal")));
+            d
+        };
+        let mut d = stopped();
+        assert!(take_default(
+            table,
+            &mut d,
+            &history,
+            Some("model.refusal"),
+            Remedy::OtherProvider
+        ));
+        assert_eq!(d.action, RecoveryAction::Retry, "no target was prepared");
+        assert_eq!(d.reason, "ladder:model.refusal:default");
+        assert_eq!(d.budget.as_deref(), Some("infrastructure"));
+        let mut targeted = stopped();
+        targeted.target = Some(super::super::decide::Target {
+            worker_id: "worker-b".into(),
+            harness: Some("codex".into()),
+            stage: "implement".into(),
+        });
+        assert!(take_default(
+            table,
+            &mut targeted,
+            &history,
+            Some("model.refusal"),
+            Remedy::OtherProvider
+        ));
+        assert_eq!(targeted.action, RecoveryAction::Failover);
+        // Another remedy than the one offered, or a v1 stop, is not taken.
+        let mut wrong = stopped();
+        assert!(!take_default(
+            table,
+            &mut wrong,
+            &history,
+            Some("model.refusal"),
+            Remedy::RepairTurn
+        ));
+        assert_eq!(wrong.action, RecoveryAction::Stop);
+        let mut v1_stop = decision("model", RecoveryAction::Stop);
+        v1_stop.reason = "elapsed_budget_exhausted".into();
+        assert!(!take_default(
+            table,
+            &mut v1_stop,
+            &history,
+            Some("model.refusal"),
+            Remedy::OtherProvider
+        ));
+        assert_eq!(v1_stop.reason, "elapsed_budget_exhausted");
+    }
+
+    // F4: a spent code budget is renewed once by half while the failure keeps changing, never past the ceiling; the
+    // same failure again, a second renewal, an infrastructure budget already at its ceiling and every other stop are
+    // never renewed. The renewal is recorded unapplied and holds every later decision of the run.
+    #[test]
+    fn a_spent_budget_is_renewed_once_while_the_failure_changes() {
+        let spent = |reason: &str| {
+            let mut d = decision("code", RecoveryAction::Stop);
+            d.reason = reason.into();
+            d
+        };
+        let counted = |fingerprint: &str| {
+            serde_json::json!({"run_id": "run-1", "fingerprint": fingerprint, "action": "repair", "budget": "code",
+                "applied": true})
+        };
+        let changed = vec![counted("fp"), counted("older")];
+        let d = spent("code_repair_budget_exhausted");
+        let renewed = renewal(&d, &changed, 6).expect("renewed");
+        assert_eq!(
+            renewed,
+            Renewal {
+                budget: "code".into(),
+                key: "max_code_repairs",
+                limit: 9
+            }
+        );
+        assert_eq!(
+            renewal(&d, &[counted("older"), counted("fp")], 6),
+            None,
+            "the same failure again"
+        );
+        let entry = renewal_entry(&d, &renewed);
+        assert_eq!(entry["applied"], serde_json::json!(false));
+        let mut after = changed.clone();
+        after.push(entry);
+        assert_eq!(renewal(&d, &after, 9), None, "once");
+        assert_eq!(renewed_limits(&after, "run-1").get("max_code_repairs"), Some(&9));
+        assert!(renewed_limits(&after, "run-2").is_empty());
+        let infra = |fingerprint: &str| {
+            serde_json::json!({"run_id": "run-1", "fingerprint": fingerprint, "action": "retry",
+                "budget": "infrastructure", "applied": true})
+        };
+        assert_eq!(
+            renewal(&spent("infrastructure_budget_exhausted"), &[infra("older")], 8),
+            None,
+            "8 is the frozen ceiling"
+        );
+        assert_eq!(
+            renewal(&spent("infrastructure_budget_exhausted"), &[infra("older")], 4).map(|r| r.limit),
+            Some(6)
+        );
+        for other in [
+            "cost_budget_exhausted",
+            "elapsed_budget_exhausted",
+            "replan_budget_exhausted",
+        ] {
+            assert_eq!(renewal(&spent(other), &changed, 6), None, "{other}");
+        }
     }
 
     #[test]
