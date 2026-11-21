@@ -183,6 +183,7 @@ mod tests {
             quote: quote.into(),
             locator: locator.into(),
             sha256: Some(kordlet_types::hash::sha256_hex(SOURCE)),
+            retracts: false,
         }
     }
 
@@ -240,6 +241,7 @@ mod tests {
             quote: "Run cargo xtask ci before every push".into(),
             locator: "message:m1".into(),
             sha256: Some(hash.clone()),
+            retracts: false,
         };
         let (kept, dropped) = check(
             &Principal::Owner,

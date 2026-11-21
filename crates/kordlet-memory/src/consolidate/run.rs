@@ -80,7 +80,7 @@ impl Report {
         json!({
             "card": self.card, "model": self.model, "skipped": self.skipped, "candidates": self.candidates,
             "dropped": self.dropped, "added": self.applied.added, "updated": self.applied.updated,
-            "disputed": self.applied.disputed, "unchanged": self.applied.unchanged,
+            "disputed": self.applied.disputed, "invalidated": self.applied.invalidated, "unchanged": self.applied.unchanged,
             "refused": self.applied.refused.len(), "procedures": self.procedures,
             "preferences": self.preferences, "expired": self.decayed.expired, "retired": self.decayed.retired,
             "kit_proposals": self.decayed.kit_proposals,

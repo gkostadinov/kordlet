@@ -1,5 +1,7 @@
 //! Reconciliation (P6-03): what a checked candidate does to memory: add a new fact, update (supersede) the current
-//! one, or nothing. A candidate that contradicts an owner-stated or verified fact becomes a dispute, never an update.
+//! one, invalidate it, or nothing. A candidate that contradicts an owner-stated or verified fact becomes a dispute,
+//! never an update or an invalidation. A retraction (`retracts`, the cited span says the subject's current fact no
+//! longer holds) invalidates the newest current fact of its subject, and is nothing when there is none.
 //! The deltas carry only the candidate's statement and its quoted span, never more of the source.
 //!
 //! [`apply`] writes the deltas through the fact store's own rules (evidence verified again, an owner-stated fact
@@ -19,6 +21,7 @@ pub enum MemoryDelta {
     Add { checked: Checked },
     Update { supersedes: String, checked: Checked },
     Dispute { with: String, checked: Checked },
+    Invalidate { fact: String, checked: Checked },
     NoOp { fact: String },
 }
 
@@ -27,7 +30,8 @@ impl MemoryDelta {
         match self {
             MemoryDelta::Add { checked }
             | MemoryDelta::Update { checked, .. }
-            | MemoryDelta::Dispute { checked, .. } => Some(&checked.evidence),
+            | MemoryDelta::Dispute { checked, .. }
+            | MemoryDelta::Invalidate { checked, .. } => Some(&checked.evidence),
             MemoryDelta::NoOp { .. } => None,
         }
     }
@@ -41,7 +45,9 @@ pub fn reconcile(checked: Checked, current: &[Fact]) -> MemoryDelta {
             f.scope == checked.candidate.scope && f.subject == checked.candidate.subject && f.system.1.is_none()
         })
         .collect();
-    if let Some(f) = same.iter().find(|f| f.statement == checked.candidate.statement) {
+    if !checked.candidate.retracts
+        && let Some(f) = same.iter().find(|f| f.statement == checked.candidate.statement)
+    {
         return MemoryDelta::NoOp { fact: f.id.clone() };
     }
     // An owner-stated fact anywhere among the current ones wins, then a verified one: the candidate disputes it,
@@ -54,8 +60,18 @@ pub fn reconcile(checked: Checked, current: &[Fact]) -> MemoryDelta {
             };
         }
     }
-    // Otherwise the newest current fact is the one updated.
-    match same.iter().max_by(|a, b| (a.system.0, &a.id).cmp(&(b.system.0, &b.id))) {
+    // Otherwise the newest current fact is the one updated, or invalidated by a retraction.
+    let newest = same.iter().max_by(|a, b| (a.system.0, &a.id).cmp(&(b.system.0, &b.id)));
+    if checked.candidate.retracts {
+        return match newest {
+            None => MemoryDelta::NoOp { fact: String::new() },
+            Some(f) => MemoryDelta::Invalidate {
+                fact: f.id.clone(),
+                checked,
+            },
+        };
+    }
+    match newest {
         None => MemoryDelta::Add { checked },
         Some(f) => MemoryDelta::Update {
             supersedes: f.id.clone(),
@@ -75,7 +91,8 @@ pub fn deltas(mem: &Memory, checked: Vec<Checked>, now_us: i64) -> Vec<MemoryDel
         let repeat = out.iter().any(|d: &MemoryDelta| match d {
             MemoryDelta::Add { checked }
             | MemoryDelta::Update { checked, .. }
-            | MemoryDelta::Dispute { checked, .. } => {
+            | MemoryDelta::Dispute { checked, .. }
+            | MemoryDelta::Invalidate { checked, .. } => {
                 checked.candidate.scope == c.candidate.scope
                     && checked.candidate.subject == c.candidate.subject
                     && checked.candidate.statement == c.candidate.statement
@@ -96,6 +113,8 @@ pub struct Applied {
     pub updated: Vec<String>,
     /// The new facts now in dispute with an existing one.
     pub disputed: Vec<String>,
+    /// The facts a checked retraction invalidated.
+    pub invalidated: Vec<String>,
     pub unchanged: usize,
     /// Why a delta was refused by the store.
     pub refused: Vec<String>,
@@ -146,6 +165,21 @@ pub fn apply(mem: &Memory, deltas: &[MemoryDelta], resolve: &dyn Fn(&str) -> Opt
                     now_us,
                 )
                 .and_then(|id| mem.dispute(&id, with).map(|()| done.disputed.push(id))),
+            // The retraction's evidence is checked again before the fact is invalidated, as an assertion's is.
+            MemoryDelta::Invalidate { fact, checked } => {
+                match crate::evidence::verify(std::slice::from_ref(&checked.evidence), resolve) {
+                    Ok(()) => {
+                        let why: String = checked.candidate.statement.chars().take(200).collect();
+                        mem.invalidate(
+                            fact,
+                            &format!("retracted ({}): {why}", checked.evidence.locator),
+                            now_us,
+                        )
+                        .map(|()| done.invalidated.push(fact.clone()))
+                    }
+                    Err(e) => Err(crate::facts::Rejected::Evidence(e)),
+                }
+            }
         };
         if let Err(e) = result {
             done.refused.push(e.to_string());
@@ -216,6 +250,7 @@ mod tests {
                 quote: "q".into(),
                 locator: "l".into(),
                 sha256: None,
+                retracts: false,
             },
             evidence: EvidenceLink {
                 locator: "l".into(),
@@ -293,5 +328,55 @@ mod tests {
         assert_eq!(mem.disputes(10).len(), 1);
         let kept = mem.get(&owner).unwrap();
         assert_eq!((kept.statement.as_str(), kept.system.1), ("small commits", None));
+    }
+
+    fn retraction(statement: &str) -> Checked {
+        let mut c = checked(statement);
+        c.candidate.retracts = true;
+        c
+    }
+
+    #[test]
+    fn a_checked_retraction_invalidates_an_inferred_fact_but_only_disputes_the_owner() {
+        assert!(matches!(
+            reconcile(retraction("commits are no longer squashed"), &[]),
+            MemoryDelta::NoOp { fact } if fact.is_empty()
+        ));
+        let inferred = [fact("F-2", "commits are squashed", Trust::ModelInferred)];
+        assert!(matches!(
+            reconcile(retraction("commits are no longer squashed"), &inferred),
+            MemoryDelta::Invalidate { fact, .. } if fact == "F-2"
+        ));
+        let owner = [fact("F-1", "commits are squashed", Trust::OwnerStated)];
+        assert!(matches!(
+            reconcile(retraction("commits are no longer squashed"), &owner),
+            MemoryDelta::Dispute { with, .. } if with == "F-1"
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Memory::new(crate::schema::open(&dir.path().join("memory.db")).unwrap());
+        let resolve = |_: &str| Some(b"x".to_vec());
+        let id = mem
+            .assert(
+                &fact_of(&checked("commits are squashed")),
+                &[checked("x").evidence],
+                &resolve,
+                1,
+            )
+            .unwrap();
+        // Evidence that no longer hashes to its value invalidates nothing.
+        let d = deltas(&mem, vec![retraction("commits are no longer squashed")], 2);
+        let changed = |_: &str| Some(b"changed".to_vec());
+        let refused = apply(&mem, &d, &changed, 2);
+        assert!(
+            refused.invalidated.is_empty() && refused.refused.len() == 1,
+            "{refused:?}"
+        );
+        let done = apply(&mem, &d, &resolve, 3);
+        assert_eq!(done.invalidated, std::slice::from_ref(&id));
+        let current = mem
+            .query(&Principal::Owner, &Scope::Project("demo".into()), None, AsOf::now(4))
+            .unwrap();
+        assert!(current.iter().all(|f| f.id != id), "no longer current");
     }
 }
