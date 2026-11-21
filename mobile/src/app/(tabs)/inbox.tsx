@@ -3,7 +3,7 @@ import { RefreshControl, Text, View } from "react-native";
 import { Button, colors, Empty, Loading, Note, s, Screen } from "../../components/ui";
 import { useSession } from "../../lib/session";
 import { useLive } from "../../stream/useLive";
-import { actionKey, buttonLabel, inboxItems, needsUnlock, type InboxItem } from "../../screens/inbox/model";
+import { actionKey, buttonLabel, digestHeading, inboxItems, needsUnlock, type InboxItem } from "../../screens/inbox/model";
 import { confirmFailure, PREFERENCES_TITLE } from "../../../../web/core/preferences.js";
 import { approveAction, declineAllowed } from "../../screens/approvals/policy";
 import { openApprovalSheet } from "../../screens/approvals/sheet";
@@ -15,6 +15,8 @@ export default function Inbox() {
   const { connection, locked } = useSession();
   const { live, error: liveError, changes } = useLive();
   const [items, setItems] = useState<InboxItem[] | null>(null);
+  /** The daily digest's heading and when the last one went, while the inbox lists its stops. */
+  const [digest, setDigest] = useState<{ title: string; last: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [prefError, setPrefError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -24,7 +26,7 @@ export default function Inbox() {
   const generation = useRef(0);
   const mounted = useRef(true);
   /** The last answers read, so the time left to a stop's default is redrawn each minute without reading them again. */
-  const answers = useRef<[unknown, unknown, unknown] | null>(null);
+  const answers = useRef<[unknown, unknown, unknown, unknown] | null>(null);
   /** An action in flight, so a fast second tap sends nothing. */
   const acting = useRef(false);
   useEffect(
@@ -42,7 +44,8 @@ export default function Inbox() {
       // Both must answer: an inbox that could not be read is never shown as empty.
       // The rules waiting for the owner's OK are read too; a controller without memory simply has none, and any
       // other failure is said, so a missing list never reads as "nothing waiting".
-      const [stops, approvals, preferences] = await Promise.all([
+      // The daily digest is read too; one that cannot be read (an older controller) leaves its stops with the rest.
+      const [stops, approvals, preferences, digestAnswer] = await Promise.all([
         live.api.call("GET", "/api/v2/stops"),
         live.api.call("GET", "/api/v2/approvals"),
         live.api.preferences().then(
@@ -55,10 +58,13 @@ export default function Inbox() {
                 : `Could not read the rules waiting for your OK: ${e instanceof Error ? e.message : String(e)}`,
           }),
         ),
+        live.api.call("GET", "/api/v2/stops/digest").catch(() => null),
       ]);
       if (!mounted.current || mine !== generation.current) return;
-      answers.current = [stops, approvals, preferences.answer];
-      setItems(inboxItems(stops, approvals, !locked, connection.url, preferences.answer));
+      answers.current = [stops, approvals, preferences.answer, digestAnswer];
+      const now = Date.now();
+      setItems(inboxItems(stops, approvals, !locked, connection.url, preferences.answer, now, digestAnswer));
+      setDigest(digestHeading(digestAnswer, stops, now));
       setPrefError(preferences.failed);
       setError(null);
     } catch (e) {
@@ -75,12 +81,16 @@ export default function Inbox() {
     return () => clearTimeout(t);
   }, [load, changes]);
 
-  // The time left to a stop's default counts down while the inbox is open.
+  // The time left to a stop's default counts down while the inbox is open, and how long a digest stop has been open
+  // and since when the last digest went grow with it.
   useEffect(() => {
-    if (!connection || !items?.some((i) => i.next)) return;
+    if (!connection || !items?.some((i) => i.next || i.digest)) return;
     const t = setInterval(() => {
       const a = answers.current;
-      if (a && mounted.current) setItems(inboxItems(a[0], a[1], !locked, connection.url, a[2]));
+      if (!a || !mounted.current) return;
+      const now = Date.now();
+      setItems(inboxItems(a[0], a[1], !locked, connection.url, a[2], now, a[3]));
+      setDigest(digestHeading(a[3], a[0], now));
     }, 60_000);
     return () => clearInterval(t);
   }, [items, locked, connection]);
@@ -178,11 +188,21 @@ export default function Inbox() {
       ) : items.length ? (
         items.map((item, i) => (
           <View key={item.id} style={{ gap: 8 }}>
+            {item.digest && i === 0 && digest && (
+              <View style={{ gap: 4 }}>
+                <Text style={s.sectionHeading}>{digest.title}</Text>
+                <Text style={s.bodyMuted}>{digest.last}</Text>
+              </View>
+            )}
+            {!item.digest && items[i - 1]?.digest && item.action.kind !== "confirm" && (
+              <Text style={s.sectionHeading}>Also needs you</Text>
+            )}
             {item.action.kind === "confirm" && items[i - 1]?.action.kind !== "confirm" && (
               <Text style={s.sectionHeading}>{PREFERENCES_TITLE}</Text>
             )}
-            <View style={[s.card, { gap: 8 }]}>
+            <View style={[s.card, { gap: 8 }, item.digest ? { borderColor: colors.amber } : null]}>
               <Text style={s.cardTitle}>{item.title}</Text>
+              {!!item.facts && <Text style={s.body}>{item.facts}</Text>}
               {!!item.why && <Text style={s.bodyMuted}>{item.why}</Text>}
               {!!item.next && <Text style={s.body}>{item.next}</Text>}
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>

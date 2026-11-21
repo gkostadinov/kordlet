@@ -4,7 +4,7 @@
 //
 // The controller sends `{kind, id}` (`kordlet_api::v2::push_native::expo_message`): `run` for a blocked run, its id a
 // run id, and `approval` for an approval waiting for the owner, its id an approval id. A push with no kind (the
-// sentinel's page) opens the inbox.
+// sentinel's page, or the daily digest, its id `digest-<day>`) opens the inbox, which lists the digest's stops first.
 
 /** Where a notification leads. */
 export type PushTarget =

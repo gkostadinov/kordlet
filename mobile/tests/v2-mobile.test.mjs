@@ -75,6 +75,9 @@ test("the kinds the controller pushes open their own screen", () => {
   assert.deepEqual(pushTarget({ kind: "run", id: "run/7" }), { screen: "inbox" });
   // The sentinel's page has no kind.
   assert.deepEqual(pushTarget({ id: "controller" }), { screen: "inbox" });
+  // Nor has the daily digest (`kordlet_controller::push::digest_id`): it opens the inbox, whose top lists its stops.
+  assert.deepEqual(pushTarget({ id: "digest-2026-11-21" }), { screen: "inbox" });
+  assert.equal(pushTitle({ id: "digest-2026-11-21" }), "Kordlet needs you");
 });
 
 test("a stream wanted no longer never follows, a failed load retries, and stop ends everything", async () => {
@@ -340,4 +343,70 @@ test("a stop that names a default says what happens and when, with the default n
   assert.equal(plain.next, null);
   const later = inboxItems({ owner_stops: [stop] }, null, true, "x", null, now + 43 * 60_000)[0];
   assert.equal(later.next, "If nobody answers: Start a repair turn shortly.");
+});
+
+import { digestHeading } from "../src/screens/inbox/model.ts";
+
+test("the daily digest's stops come first, with how long each has been open, its default and buttons, and only there", () => {
+  const now = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const stop = (id, extra = {}) => ({
+    id,
+    run_id: `run-${id}`,
+    headline: `Stop ${id}`,
+    because: `Because ${id}.`,
+    primary: { id: "retry", label: "Retry the step", tier: 0 },
+    secondary: [{ id: "cancel", label: "Cancel the run", tier: 0 }],
+    ...extra,
+  });
+  const recovery = stop("w1", {
+    primary: { id: "default", label: "Start a repair turn now", tier: 0 },
+    default: { remedy: "repair_turn", label: "Start a repair turn", at_us: (now + 42 * 60_000) * 1000 },
+  });
+  const stops = { owner_stops: [stop("w0"), recovery], stops: [{ run_id: "run-w1", job_id: "j1", task: "x" }] };
+  // `GET /api/v2/stops/digest`: the recovery stop, open for three days after four reminders; the last digest an hour ago.
+  const digest = {
+    generated_at: new Date(now).toISOString(),
+    count: 1,
+    stops: [
+      {
+        wait_id: "w1",
+        run_id: "run-w1",
+        headline: "Stop w1",
+        blocks: "This card",
+        primary: recovery.primary,
+        default: recovery.default,
+        reminders: 4,
+        open_for_s: 3 * 86_400,
+      },
+    ],
+    last: { id: "digest-2026-01-01", day: 20_454, sent_us: (now - 3_600_000) * 1000, stops: ["w1"] },
+  };
+  const [first, second, ...rest] = inboxItems(stops, null, true, "https://k.example", null, now, digest);
+  assert.equal(rest.length, 0, "the digest's stop is listed once, and its run is not listed again by v1's list");
+  assert.equal(first.id, "stop-w1");
+  assert.equal(first.digest, true);
+  assert.equal(first.facts, "Open for 3 days · 4 reminders sent · Holds up this card");
+  assert.equal(first.why, "Because w1.");
+  assert.equal(first.next, "If nobody answers: Start a repair turn in 42 min.");
+  assert.equal(buttonLabel(first), "Start a repair turn now");
+  assert.deepEqual(first.more, [{ actionId: "cancel", label: "Cancel the run" }]);
+  assert.equal(second.id, "stop-w0");
+  assert.equal(second.digest, undefined);
+  // The same stop has the same idempotency key in the digest as among the other stops.
+  const [plain] = inboxItems({ owner_stops: [recovery] }, null, true, "https://k.example", null, now);
+  assert.equal(actionKey(first), actionKey(plain));
+  assert.equal(actionKey(first, false, "cancel"), actionKey(plain, false, "cancel"));
+  assert.deepEqual(digestHeading(digest, stops, now), {
+    title: "Still waiting after reminders",
+    last: "The last digest went 1 h ago, with 1 stop.",
+  });
+  // How long a stop has been open grows from when the digest was read.
+  assert.equal(inboxItems(stops, null, true, "x", null, now + 86_400_000, digest)[0].facts.split(" · ")[0], "Open for 4 days");
+  // A digest that could not be read, or lists no stop, leaves the inbox as it was and shows no heading.
+  assert.deepEqual(
+    inboxItems(stops, null, true, "x", null, now, null).map((i) => i.id),
+    ["stop-w0", "stop-w1"],
+  );
+  assert.equal(digestHeading(null, stops, now), null);
+  assert.equal(digestHeading({ ...digest, stops: [] }, stops, now), null);
 });

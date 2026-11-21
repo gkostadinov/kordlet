@@ -4,11 +4,14 @@
 // waiting for their OK (`GET /api/v2/memory/preferences`), is listed with its quote and a Confirm button: nothing
 // confirms it but that tap, on an unlocked device. A stop that names a default (a recovery ladder's) says what Kordlet
 // does by itself and when if nobody answers, and keeps its other buttons (Retry, Cancel) beside the primary
-// "<default> now", in the words of the shared client core (`web/core/stops.js`).
+// "<default> now", in the words of the shared client core (`web/core/stops.js`). The stops nobody answered past their
+// pushed reminders (the daily digest, `GET /api/v2/stops/digest`) come first, under "Still waiting after reminders",
+// each with how long it has been open, and only there: the digest's push has no kind, so it opens this inbox, and
+// those stops are at its top.
 
 import { approveAction, type ApproveAction } from "../approvals/policy.ts";
 import { pendingPreferences, preferenceWords } from "../../../../web/core/preferences.js";
-import { defaultLine, stopButtons } from "../../../../web/core/stops.js";
+import { defaultLine, digestSection, stopButtons } from "../../../../web/core/stops.js";
 
 /** One inbox item. */
 export interface InboxItem {
@@ -31,6 +34,20 @@ export interface InboxItem {
   more?: { actionId: string; label: string }[];
   /** For a stop that names a default: what happens by itself, and when, if nobody answers. */
   next?: string | null;
+  /** A stop of the daily digest: listed first, under the digest's heading. */
+  digest?: boolean;
+  /** For a stop of the digest: how long it has been open, the reminders sent and what it holds up. */
+  facts?: string;
+}
+
+/** The heading of the digest's stops and when the last digest went, or `null` when the inbox lists none of them. */
+export function digestHeading(
+  digest: unknown,
+  stops: unknown,
+  nowMs: number = Date.now(),
+): { title: string; last: string } | null {
+  const section = digestSection(digest, stops, nowMs);
+  return section && section.stops.length ? { title: section.title, last: section.last } : null;
 }
 
 const str = (v: unknown, fallback = ""): string => (typeof v === "string" ? v : fallback);
@@ -53,8 +70,9 @@ export function preferenceItems(preferences: unknown, unlocked: boolean): InboxI
 }
 
 /**
- * The inbox from the `/api/v2/stops`, `/api/v2/approvals` and `/api/v2/memory/preferences` answers, for a device that
- * is `unlocked` or not, on the controller at `base`, at `nowMs`.
+ * The inbox from the `/api/v2/stops`, `/api/v2/approvals`, `/api/v2/memory/preferences` and `/api/v2/stops/digest`
+ * answers, for a device that is `unlocked` or not, on the controller at `base`, at `nowMs`. The digest's stops come
+ * first (`digest: true`); a digest that could not be read (`null`) leaves them with the other stops.
  */
 export function inboxItems(
   stops: unknown,
@@ -63,11 +81,29 @@ export function inboxItems(
   base: string,
   preferences: unknown = null,
   nowMs: number = Date.now(),
+  digest: unknown = null,
 ): InboxItem[] {
   const out: InboxItem[] = [];
+  const listed = new Set<string>();
+  for (const d of digestSection(digest, stops, nowMs)?.stops ?? []) {
+    const [primary, ...secondary] = d.buttons;
+    listed.add(d.id);
+    out.push({
+      id: `stop-${d.id}`,
+      title: d.title,
+      why: d.why,
+      occurrence: d.id,
+      action: { kind: "stop", stopId: d.id, actionId: primary.id, label: primary.label },
+      more: secondary.map((b) => ({ actionId: b.id, label: b.label })),
+      next: d.next,
+      digest: true,
+      facts: d.facts,
+    });
+  }
   const s = (stops ?? {}) as { owner_stops?: unknown[]; stops?: unknown[] };
   const owner = Array.isArray(s.owner_stops) ? (s.owner_stops as Record<string, any>[]) : [];
   for (const stop of owner) {
+    if (listed.has(str(stop?.id))) continue;
     const [primary, ...secondary] = stopButtons(stop);
     if (!primary) continue;
     out.push({
