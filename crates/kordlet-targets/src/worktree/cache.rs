@@ -11,6 +11,21 @@
 //! share checks the tree against that seal first, so a card that made a linked file writable again and changed it
 //! (the change reaches the cache through the shared inode) poisons no other slot: the share is refused. Symbolic links
 //! (`node_modules/.bin`) are part of the manifest by their target, recreated in a linked slot, and checked like files.
+//!
+//! Not yet called by dependency setup (`deps::prepare`), on purpose, even with `WarmWorktrees` on:
+//!
+//! - The key is the lockfile's hash alone, but an installed tree also depends on the package manager's version, the
+//!   Node ABI and the platform (native addons, platform-only optional packages): two slots with the same lockfile on
+//!   different toolchains would share a wrong tree. The key needs those inputs first.
+//! - Where there is no copy-on-write (ext4, NTFS) the shared tree is read-only hard links, and common build tools
+//!   write into it (`node_modules/.cache`, `node_modules/.vite`): such a project would fail until it is marked as
+//!   writing into its tree, and no project setting for that exists yet.
+//! - A Python virtual environment records absolute paths and is not relocatable, so it cannot be shared at all.
+//! - Setup's receipt reports the manifest and lockfile digests checked around a real install; a shared tree needs its
+//!   own receipt (the seal checked by [`verify`]) so the evidence does not change silently.
+//!
+//! A safe first use is narrower: npm trees only, cloned (never linked) on a copy-on-write filesystem, keyed by the
+//! lockfile, the Corepack pin, the Node version and the platform.
 
 use std::collections::BTreeMap;
 use std::io;
