@@ -9,6 +9,11 @@
 //!
 //! The lease deadline is wall-clock seconds, as the controller sends it.
 //!
+//! Over link v2 a job may keep working past the deadline for its partition grace (`PartitionGrace`) or while its
+//! machine slept (`Slots`). Those holds exist only between a Rust worker and a Rust controller: a job claimed over the
+//! v1 protocol never gets them, and a worker that goes back to v1 (a handback) drops them with
+//! [`CancelSignal::drop_holds`].
+//!
 //! This file is a frozen safety surface (`frozen.d/`).
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -170,6 +175,21 @@ impl CancelSignal {
             .grace_us
             .store(i64::try_from(grace.as_micros()).unwrap_or(i64::MAX), Ordering::SeqCst);
         self
+    }
+
+    /// Drops the partition grace and the suspension: from now on the job keeps v1's lease, cancelling itself 10 s
+    /// before its deadline however its beats fare and however long the machine slept. A worker that went back to the
+    /// v1 protocol (a handback) calls it after the first v1 heartbeat of each held job, because a v1 controller knows
+    /// only its own lease and expires the job at its deadline. Answers whether the job must stop now.
+    pub fn drop_holds(&self) -> bool {
+        self.shared.grace_us.store(0, Ordering::SeqCst);
+        self.shared.suspend_us.store(0, Ordering::SeqCst);
+        self.is_cancelled()
+    }
+
+    /// Whether the job still keeps a partition grace or a suspension past its deadline.
+    pub fn holds(&self) -> bool {
+        self.shared.grace_us.load(Ordering::SeqCst) > 0 || self.shared.suspend_us.load(Ordering::SeqCst) > 0
     }
 
     /// The lease deadline in wall-clock microseconds.
@@ -523,5 +543,42 @@ pub(crate) mod tests {
         clock.advance(Duration::from_secs(3600));
         assert!(signal.is_cancelled());
         assert_eq!(signal.cause(), Some(CancelCause::Deadline));
+    }
+
+    // A handback: once the worker speaks v1 again the job keeps v1's lease only. Renewed by a v1 heartbeat it runs on to
+    // the new deadline less the margin, and no lost beat or sleep keeps it past that; a job whose holds are dropped
+    // past its old deadline stops at once.
+    #[test]
+    fn dropping_the_holds_gives_a_job_v1s_lease_again() {
+        let clock = SleepyClock::at_secs(1000);
+        let s = CancelSignal::new(clock.clone(), 1090.0, Arc::new(AtomicBool::new(false)))
+            .with_partition_grace(Duration::from_secs(1200))
+            .with_suspension(Duration::from_secs(1800));
+        assert!(s.holds());
+        assert_eq!(
+            absorb_heartbeat(&s, &Ok(json!({"lease_until": 1100.0}))),
+            Verdict::Continue
+        );
+        assert!(!s.drop_holds(), "renewed: it keeps running");
+        assert!(!s.holds());
+        clock.awake_for(Duration::from_secs(89));
+        assert!(!s.is_cancelled());
+        clock.awake_for(Duration::from_secs(1));
+        assert!(s.is_cancelled(), "10 s before the v1 deadline, as v1");
+        assert_eq!(s.cause(), Some(CancelCause::Deadline));
+        // Asleep past the deadline: the suspension no longer holds it.
+        let clock = SleepyClock::at_secs(1000);
+        let s = CancelSignal::new(clock.clone(), 1090.0, Arc::new(AtomicBool::new(false)))
+            .with_suspension(Duration::from_secs(1800));
+        assert!(!s.drop_holds());
+        clock.asleep_for(Duration::from_secs(300));
+        assert!(s.is_cancelled());
+        // Inside its grace past the old deadline: dropping the holds stops it.
+        let clock = ManualClock::at_secs(1000);
+        let s = signal(&clock, 1090.0).with_partition_grace(Duration::from_secs(1200));
+        clock.advance(Duration::from_secs(300));
+        assert!(!s.is_cancelled());
+        assert!(s.drop_holds());
+        assert_eq!(s.cause(), Some(CancelCause::Deadline));
     }
 }

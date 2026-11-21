@@ -13,7 +13,8 @@
 //! 2. in one transaction: runs the [`crate::mirror::MirrorMap::at_handback`] of every mapping whose flag is on, in the
 //!    order of [`crate::mirror::maps`], against the journal's state as that transaction reads it (a domain `Ctx` over
 //!    a `TxView`, which also reads the volatile values such as the link v2 beats), journals the events they return and
-//!    folds them into the stored documents, then journals `system.authority_released` for the open authority epoch
+//!    folds them into the stored documents, holds over the leases of link v2 workers that carry a partition grace or a
+//!    suspension (see below), then journals `system.authority_released` for the open authority epoch
 //!    and closes it, so a controller started on this journal again sees that v1 held authority since. The mappings'
 //!    events come before the release, and a crash leaves either all of it or none. With no open epoch (the journal
 //!    never took authority, or a handback already released it) nothing is journaled: v2 decided nothing a mapping
@@ -27,6 +28,17 @@
 //! heartbeat to the Python controller is accepted. That holds for a worker on link v2 too: it takes every attempt
 //! through the v1 claim route after accepting an offer, and that route puts the token in the vault
 //! ([`crate::tokens`]).
+//!
+//! "Tell Rust workers to use the v1 protocol": the Python controller has no link v2, so a Rust worker's next link
+//! request after the swap is answered 404 and the worker goes back to the v1 protocol with capacity 1
+//! (`kordlet_worker::run_loop`). What v1 does not have is the partition grace and the suspension: a link v2 worker
+//! keeps working past its deadline while it cannot reach a controller, which it cannot tell from a controller restart,
+//! so through the swap it may work past the deadline the mirror would otherwise give v1, and v1 would expire the step
+//! there and dispatch it again while that worker still runs it. Two halves close this. The handback holds the lease
+//! row of each such step over to the end of the hold the Rust controller gave it ([`held_over`], so v1 expires it no
+//! earlier than the Rust controller would have), and the worker gives every job v1's lease at its first v1 heartbeat
+//! after the fallback (`kordlet_worker::lease::CancelSignal::drop_holds`) and never grants a hold to a job claimed over
+//! v1, though a step v1 dispatches again still carries the fields.
 
 use std::path::{Path, PathBuf};
 
@@ -104,6 +116,8 @@ pub struct HandbackReport {
     pub released_epoch: Option<i64>,
     /// The events the mappings' `at_handback` journaled before the release.
     pub mapped_events: usize,
+    /// The leases of link v2 workers held over to the end of their partition grace or suspension ([`held_over`]).
+    pub held_leases: usize,
     /// The checked mirror the Python controller is started on.
     pub mirror: MirrorReport,
 }
@@ -113,9 +127,9 @@ pub fn handback(journal: &Journal, opts: &HandbackOpts) -> Result<HandbackReport
     refuse_unmapped(&opts.flags)?;
     refuse_open_attempts(journal, opts.now)?;
     refuse_landing_in_flight(journal)?;
-    let (released_epoch, mapped_events) = match release(journal, opts)? {
-        Some((epoch, mapped)) => (Some(epoch), mapped),
-        None => (None, 0),
+    let (released_epoch, mapped_events, held_leases) = match release(journal, opts)? {
+        Some((epoch, mapped, held)) => (Some(epoch), mapped, held),
+        None => (None, 0, 0),
     };
     let report = mirror::build(journal, &opts.mirror)?;
     let head = journal.readers().head()?.map_or(0, |h| h.seq);
@@ -128,6 +142,7 @@ pub fn handback(journal: &Journal, opts: &HandbackOpts) -> Result<HandbackReport
     Ok(HandbackReport {
         released_epoch,
         mapped_events,
+        held_leases,
         mirror: report,
     })
 }
@@ -219,8 +234,9 @@ fn refuse_landing_in_flight(journal: &Journal) -> Result<(), HandbackError> {
 }
 
 /// Journals the active mappings' handback events, then closes the open authority epoch and journals the release, all
-/// in one transaction; answers the epoch and the number of mapped events, or `None` when no epoch is open.
-fn release(journal: &Journal, opts: &HandbackOpts) -> Result<Option<(i64, usize)>, HandbackError> {
+/// in one transaction; answers the epoch, the number of mapped events and the number of leases held over, or `None`
+/// when no epoch is open.
+fn release(journal: &Journal, opts: &HandbackOpts) -> Result<Option<(i64, usize, usize)>, HandbackError> {
     let epoch = journal.readers().epoch()?;
     if epoch == 0 {
         return Ok(None);
@@ -243,7 +259,7 @@ fn release(journal: &Journal, opts: &HandbackOpts) -> Result<Option<(i64, usize)
     // Offline under the directory's lock: the catalog of stored documents cannot move before the transaction reads.
     let catalog = Catalog::load(&journal.readers())?;
     let ctx_opts = opts.clone();
-    let mapped_events = journal
+    let (mapped_events, held_leases) = journal
         .writer()
         .submit(move |tx| {
             let events = mapped(tx, &catalog, &maps, &ctx_opts);
@@ -251,6 +267,10 @@ fn release(journal: &Journal, opts: &HandbackOpts) -> Result<Option<(i64, usize)
             if !events.is_empty() {
                 let envelopes = tx.append(events, now)?;
                 fold_envelopes(tx, &envelopes)?;
+            }
+            let held = held_over(tx, &catalog, now);
+            for lease in &held {
+                tx.lease_put(lease)?;
             }
             tx.authority_release(epoch, &note, now)?;
             tx.append(
@@ -267,12 +287,44 @@ fn release(journal: &Journal, opts: &HandbackOpts) -> Result<Option<(i64, usize)
                 }],
                 now,
             )?;
-            Ok(count)
+            Ok((count, held.len()))
         })
         .wait()
         .map_err(|e| HandbackError::Release(e.to_string()))?
         .value;
-    Ok(Some((epoch, mapped_events)))
+    Ok(Some((epoch, mapped_events, held_leases)))
+}
+
+/// The lease rows a handback holds over for v1: every running step that a link v2 worker holds (its worker has a
+/// recorded beat) with a partition grace or a suspension, its lease row moved from the deadline to the end of that
+/// hold, as long as the Rust controller would have kept the attempt before expiring it ([`lease::hold_us`]).
+///
+/// Such a worker learns of the handback only when it next reaches a controller: until then it keeps working through
+/// its grace (it cannot tell a handback from a restart), and once it is back on the v1 protocol its first v1
+/// heartbeat gives the job v1's lease (`kordlet_worker::lease::CancelSignal::drop_holds`). A v1 controller started on
+/// the deadline alone would expire the step at it and dispatch it again while that worker still runs it; held over,
+/// the step stays the worker's until it reconnects (its v1 heartbeat renews the lease as v1 does) or until it has
+/// stopped itself, which it does before the hold ends. A v1-protocol worker never keeps a hold, so its rows stay v1's.
+fn held_over(tx: &Tx<'_>, catalog: &Catalog, now: TsUs) -> Vec<kordlet_types::LeaseState> {
+    let view = TxView::new(tx, catalog);
+    view.running_steps()
+        .iter()
+        .filter(|step| {
+            step.worker_id
+                .as_deref()
+                .is_some_and(|w| view.volatile(kordlet_domain::command::link::LINK, w, "beat").is_some())
+        })
+        .filter_map(|step| {
+            let hold = lease::hold_us(&view, step);
+            let lease = view.lease(step.id()).filter(|l| l.attempt == step.attempt())?;
+            let deadline = i64::try_from(lease.lease_until_us).ok()?;
+            // Only a step before its deadline: one past it is refused before this runs.
+            (hold > 0 && now.0 < deadline).then(|| kordlet_types::LeaseState {
+                lease_until_us: lease.lease_until_us.saturating_add(u64::try_from(hold).unwrap_or(0)),
+                ..lease
+            })
+        })
+        .collect()
 }
 
 /// What [`install`] did.

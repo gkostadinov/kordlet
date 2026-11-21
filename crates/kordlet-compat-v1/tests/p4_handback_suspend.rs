@@ -181,3 +181,51 @@ fn the_fields_slots_and_partition_grace_write_on_steps_reach_v1_and_pass_the_mir
     assert!(job["lease_token"].is_string(), "the worker's token keeps working");
     assert_eq!(data(&plan)[EXPLAIN_FIELD], explain);
 }
+
+/// The `lease_until` (seconds) of job `id` in the mirror a handback built.
+fn mirrored_lease_until(report: &handback::HandbackReport, id: &str) -> f64 {
+    let conn = db::open(&report.mirror.path, Mode::ReadOnly, pragmas()).unwrap();
+    let text: String = conn
+        .query_row("SELECT data FROM jobs WHERE id = ?1", [id], |r| r.get(0))
+        .unwrap();
+    let data: Value = serde_json::from_str(&text).unwrap();
+    data["lease_until"].as_f64().unwrap()
+}
+
+// "Tell Rust workers to use the v1 protocol": a link v2 worker cannot tell the swap from a controller restart, so it
+// may work past its deadline inside its grace (or asleep inside its suspension) until it reaches the Python controller
+// and goes back to v1. The handback therefore holds the lease of each step such a worker holds with a hold over to the
+// end of that hold, as the Rust controller would have kept it; v1 expires the step no earlier, and the worker's first
+// v1 heartbeat renews it with v1's lease. A worker that never spoke link v2 keeps no hold, and its row stays v1's.
+#[test]
+fn a_link_v2_workers_lease_is_held_over_to_the_end_of_its_hold_and_a_v1_workers_is_not() {
+    let (_v1, _dir, j, running, deadline) = holding(json!({"partition_grace_s": 1200, SUSPEND_LIMIT_FIELD: 1800}));
+    let report = handback::handback(&j, &opts(deadline - SECOND)).unwrap();
+    assert_eq!(report.held_leases, 0, "no link beat: a v1-protocol worker");
+    assert!((mirrored_lease_until(&report, &running) - deadline as f64 / 1e6).abs() < 1e-3);
+    assert_eq!(
+        j.readers().lease(&running).unwrap().unwrap().lease_until_us,
+        u64::try_from(deadline).unwrap()
+    );
+
+    let (_v1, _dir, j, running, deadline) = holding(json!({"partition_grace_s": 1200, SUSPEND_LIMIT_FIELD: 1800}));
+    beat(&j, deadline - 30 * SECOND, &[&running]);
+    let report = handback::handback(&j, &opts(deadline - SECOND)).unwrap();
+    assert_eq!(report.held_leases, 1);
+    // The longer of the grace and the suspension, each plus the 120 s the Rust controller adds.
+    let held = deadline + (1800 + 120) * SECOND;
+    assert_eq!(
+        j.readers().lease(&running).unwrap().unwrap().lease_until_us,
+        u64::try_from(held).unwrap(),
+        "held over in the journal's lease row, in the release's transaction"
+    );
+    assert!((mirrored_lease_until(&report, &running) - held as f64 / 1e6).abs() < 1e-3);
+    assert_eq!(report.mirror.tokens_restored, 1, "the worker's token keeps working");
+
+    // A grace alone holds it over by the grace.
+    let (_v1, _dir, j, running, deadline) = holding(json!({"partition_grace_s": 60}));
+    beat(&j, deadline - 30 * SECOND, &[&running]);
+    let report = handback::handback(&j, &opts(deadline - SECOND)).unwrap();
+    assert_eq!(report.held_leases, 1);
+    assert!((mirrored_lease_until(&report, &running) - (deadline + 180 * SECOND) as f64 / 1e6).abs() < 1e-3);
+}

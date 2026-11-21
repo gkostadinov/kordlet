@@ -227,6 +227,11 @@ impl ModelCallModel {
         })
     }
 
+    /// The harness the calls run on: the provider that reads what a call carries.
+    pub fn harness(&self) -> &str {
+        &self.harness
+    }
+
     /// The client with another wait and poll interval (tests).
     pub fn with_wait(mut self, wait: Duration, poll: Duration) -> ModelCallModel {
         self.wait = wait;

@@ -673,13 +673,17 @@ mod tests {
         let seen_alive = Arc::new(AtomicBool::new(false));
         let seen_after = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        // Written by the watcher once it saw the oracle file after the candidate ended; the lane's last check waits for
+        // it, so the watcher sees the file however slowly it is scheduled.
+        let saw = tmp.path().join("watcher-saw-the-oracle");
         let watcher = {
-            let (alive, seen_alive, seen_after, stop, root) = (
+            let (alive, seen_alive, seen_after, stop, root, saw) = (
                 alive.clone(),
                 seen_alive.clone(),
                 seen_after.clone(),
                 stop.clone(),
                 tmp.path().to_path_buf(),
+                saw.clone(),
             );
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
@@ -692,6 +696,7 @@ mod tests {
                                     seen_alive.store(true, Ordering::SeqCst);
                                 } else {
                                     seen_after.store(true, Ordering::SeqCst);
+                                    let _ = std::fs::write(&saw, b"");
                                 }
                             }
                             if e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -717,11 +722,17 @@ mod tests {
         // The candidate has ended; its sandbox is destroyed; only then does it stop counting as alive.
         std::fs::remove_dir_all(&sandbox).unwrap();
         alive.store(false, Ordering::SeqCst);
-        // The lane writes its oracle file on purpose slowly enough for the watcher to see it at least once.
+        // The lane's last check holds its oracle file until the watcher has seen it (at most 30 s), so the check that the
+        // watcher is not blind depends on no scheduling.
         let mut slow = oracle();
         slow.checks.push(OracleCheck {
             name: "slow".into(),
-            argv: vec!["sleep".into(), "0.2".into()],
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                "i=0; while [ ! -e \"$0\" ] && [ $i -lt 3000 ]; do sleep 0.01; i=$((i+1)); done".into(),
+                saw.to_string_lossy().into_owned(),
+            ],
         });
         let results = verify(&lane, &sandbox, &repo, PATCH, &slow, "n2").unwrap();
         stop.store(true, Ordering::SeqCst);

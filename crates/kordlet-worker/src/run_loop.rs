@@ -22,7 +22,10 @@
 //! controller answers 404 on a link route or sends `use_v1` (a controller without link v2, or one that handed back
 //! to v1), the worker registers again with capacity 1, renews every job it still holds with its own v1 heartbeat,
 //! sends what is spooled over the v1 routes, and claims nothing until it holds no job; from then on it is a v1
-//! worker. Every link deadline (the beat period, an offer's second) is measured on `Clock::continuous_us`.
+//! worker. A job keeps its partition grace and suspension limit only while it is held over link v2: the first v1
+//! heartbeat of each held job drops them, and a job claimed over v1 never has them, because a v1 controller expires a
+//! lease at its deadline. Every link deadline (the beat period, an offer's second) is measured on
+//! `Clock::continuous_us`.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -578,6 +581,9 @@ pub const ATTEST_ROUTES_KEY: &str = "attest_routes";
 /// The claim key of an attempt's suspension limit in seconds (`Slots`; `kordlet_domain::lease::SUSPEND_LIMIT_FIELD`
 /// holds the same literal): time the machine sleeps up to it does not count against the lease.
 pub const SUSPEND_LIMIT_KEY: &str = "suspend_limit_s";
+/// The claim key of an attempt's partition grace in seconds (`PartitionGrace`; the field `kordlet_domain::claim`
+/// writes): the job keeps working that long past the deadline of its last successful beat.
+pub const PARTITION_GRACE_KEY: &str = "partition_grace_s";
 /// The most bytes the beat's `routes` take, so the beat's telemetry stays within the controller's cap
 /// (`kordlet_domain::command::link::MAX_TELEMETRY`, 4096).
 pub const ROUTES_BUDGET: usize = 2048;
@@ -1335,18 +1341,33 @@ fn steer_refusal(job: &Job) -> Option<String> {
 }
 
 impl<'a> JobState<'a> {
+    /// The state of a job claimed over the v1 protocol: v1's lease alone.
     pub fn new(sup: &'a Supervisor, job: &Job) -> Self {
+        Self::with_holds(sup, job, false)
+    }
+
+    /// The state of a job; `link_v2` says it was claimed over a live link v2, the only protocol on which the
+    /// controller holds an attempt past its deadline. Only then does the job keep the partition grace
+    /// (`PartitionGrace`) and the suspension limit (`Slots`) its claim carries. A v1 controller knows neither: a
+    /// handback's mirror still carries both fields on its steps, and a step it dispatches again hands them to whoever
+    /// claims it, but v1 expires the lease at its deadline, so a worker on v1 must stop before it.
+    pub fn with_holds(sup: &'a Supervisor, job: &Job, link_v2: bool) -> Self {
+        let held = |key: &str| {
+            Duration::from_secs(
+                job.spec
+                    .get(key)
+                    .and_then(Value::as_u64)
+                    .filter(|_| link_v2)
+                    .unwrap_or(0),
+            )
+        };
         JobState {
             sup,
             lease: job.lease(),
             cancel: CancelSignal::new(sup.clock.clone(), job.lease_until(), sup.stop.clone())
-                .with_partition_grace(Duration::from_secs(
-                    job.spec.get("partition_grace_s").and_then(Value::as_u64).unwrap_or(0),
-                ))
+                .with_partition_grace(held(PARTITION_GRACE_KEY))
                 // `Slots`: the suspension limit the controller granted this attempt (none from a v1 controller).
-                .with_suspension(Duration::from_secs(
-                    job.spec.get(SUSPEND_LIMIT_KEY).and_then(Value::as_u64).unwrap_or(0),
-                )),
+                .with_suspension(held(SUSPEND_LIMIT_KEY)),
             transcript: Arc::new(TranscriptBuffer::default()),
             inbox: Arc::new(SteerInbox::new()),
             posting_enabled: Arc::new(AtomicBool::new(true)),
@@ -1466,7 +1487,7 @@ impl Supervisor {
     /// completion is acknowledged, the lease keeper renews its lease, and its reports are journaled frames.
     fn run_job_on(&self, raw: Value, runner: &mut dyn JobRunner, link: Option<&Linked>) -> Result<(), ControllerError> {
         let job = Job::from_claim(raw)?;
-        let mut state = JobState::new(self, &job);
+        let mut state = JobState::with_holds(self, &job, link.is_some_and(|l| !l.fell_back()));
         if let Some(link) = link {
             state.link = Some(link);
             link.hold(&state);
@@ -2047,6 +2068,14 @@ fn renew(sup: &Supervisor, linked: &Linked) {
                 inbox.offer(reply.get("steer"));
             }
             absorb_heartbeat(&cancel, &result);
+            // On v1 the lease is v1's: no partition grace and no suspension past the deadline this heartbeat set (or,
+            // when it did not get through, the last one link v2 set), since a v1 controller expires the job there.
+            // They are dropped after the heartbeat, not at the fallback: until it the handback's mirror holds the link
+            // v2 deadline as long as the Rust controller would have (`kordlet_compat_v1::handback`), so a job whose
+            // controller came back inside its grace renews and goes on.
+            if cancel.holds() && cancel.drop_holds() {
+                tracing::info!(job = %lease.job_id, "back on v1 past the job's lease deadline: the job stops");
+            }
         }
         return;
     }
@@ -2696,10 +2725,66 @@ pub(crate) mod tests {
             }
             let step = i64::try_from(d.as_micros()).unwrap_or(i64::MAX);
             let cap = self.cap.load(Ordering::SeqCst);
-            let _ = self.clock.0.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |t| {
-                Some(t.saturating_add(step).min(cap).max(t))
-            });
-            std::thread::yield_now();
+            let before = self
+                .clock
+                .0
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |t| {
+                    Some(t.saturating_add(step).min(cap).max(t))
+                })
+                .unwrap_or(cap);
+            if before.saturating_add(step) > cap {
+                // Held at the cap: park briefly instead of spinning, so the threads waiting for the test to let time
+                // run on do not take the processor from the threads that have work to do.
+                std::thread::park_timeout(Duration::from_millis(5));
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// The time of a test whose worker runs on its own threads while the test watches it from outside: a manual clock
+    /// that the worker's waits move only up to a cap ([`CappedWaiter`]), and that runs on a second at a time only while
+    /// the test waits for something ([`Paced::wait_until`]) and only once the worker's waits have caught up with the
+    /// cap. With a plain [`ManualWaiter`] every waiting thread moves the clock as fast as it is scheduled, so on a loaded
+    /// machine the clock ran days ahead between two looks of the test and offers and leases lapsed on their own; here
+    /// it moves at most a second per millisecond of the test's waiting, and never further than the worker waited.
+    #[derive(Clone)]
+    pub struct Paced {
+        pub clock: Arc<ManualClock>,
+        pub cap: Arc<std::sync::atomic::AtomicI64>,
+    }
+
+    impl Paced {
+        /// A clock at `secs`, held there until the test waits.
+        pub fn at_secs(secs: i64) -> Paced {
+            Paced {
+                clock: ManualClock::at_secs(secs),
+                cap: Arc::new(std::sync::atomic::AtomicI64::new(secs * 1_000_000)),
+            }
+        }
+
+        /// The waiter the worker under test runs with.
+        pub fn waiter(&self) -> Arc<CappedWaiter> {
+            Arc::new(CappedWaiter {
+                clock: self.clock.clone(),
+                cap: self.cap.clone(),
+            })
+        }
+
+        /// Waits up to `secs` of real time for `cond`; answers whether it held. While it waits, each time the worker's
+        /// waits have brought the clock to the cap, the cap moves a second on.
+        pub fn wait_until(&self, secs: u64, cond: impl Fn() -> bool) -> bool {
+            let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+            while !cond() {
+                if std::time::Instant::now() > deadline {
+                    return false;
+                }
+                if self.clock.0.load(Ordering::SeqCst) >= self.cap.load(Ordering::SeqCst) {
+                    CappedWaiter::allow(&self.cap, 1);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            true
         }
     }
 
@@ -3116,10 +3201,15 @@ pub(crate) mod tests {
         open: Arc<AtomicBool>,
         cancelled: Arc<AtomicUsize>,
         ran: Arc<Mutex<Vec<String>>>,
+        /// Jobs that started with a partition grace or a suspension past their deadline.
+        held_past_deadline: Arc<AtomicUsize>,
     }
 
     impl JobRunner for Gate {
         fn execute(&mut self, job: Job, ctx: JobCtx) -> JobResult {
+            if ctx.cancel.holds() {
+                self.held_past_deadline.fetch_add(1, Ordering::SeqCst);
+            }
             let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
             self.ran.lock().unwrap().push(job.id.clone());
@@ -3160,15 +3250,22 @@ pub(crate) mod tests {
         json!({"id": id, "stage": "implement", "lease_token": format!("tok-{id}"), "lease_until": 9.0e9})
     }
 
-    /// A worker with link v2 and `slots` runners against `net` (link v2) and `fake` (v1), running on its own thread.
+    /// The time of a linked worker's test: the clock starts at 1,000,000 s and runs only while the test waits.
+    fn linked_time() -> Paced {
+        Paced::at_secs(1_000_000)
+    }
+
+    /// A worker with link v2 and `slots` runners against `net` (link v2) and `fake` (v1), running on its own thread
+    /// on `time`.
     fn linked_worker(
         dir: &std::path::Path,
         fake: &Arc<FakeController>,
         net: &Arc<crate::link::fake::FakeLink>,
         gate: &Gate,
         slots: usize,
+        time: &Paced,
     ) -> (Arc<AtomicBool>, std::thread::JoinHandle<ExitReason>) {
-        linked_worker_sharing(dir, fake, net, gate, slots, Arc::new(AtomicUsize::new(1)))
+        linked_worker_sharing(dir, fake, net, gate, slots, Arc::new(AtomicUsize::new(1)), time)
     }
 
     /// [`linked_worker`] with a machine governor, on a clock that runs only as far as `cap` lets it
@@ -3187,7 +3284,7 @@ pub(crate) mod tests {
             clock: clock.clone(),
             cap: cap.clone(),
         });
-        let spool = crate::spool::Spool::open(&dir.join("spool"), 1).unwrap();
+        let spool = crate::spool::Spool::open(&dir.join("spool"), 1).unwrap().in_memory();
         d.link = Some(LinkDeps {
             client: LinkClient::new("worker-1", net.clone(), spool),
             runners: Vec::new(),
@@ -3210,22 +3307,11 @@ pub(crate) mod tests {
         gate: &Gate,
         slots: usize,
         registered: Arc<AtomicUsize>,
+        time: &Paced,
     ) -> (Arc<AtomicBool>, std::thread::JoinHandle<ExitReason>) {
-        linked_worker_with(dir, fake, net, gate, slots, registered, None)
-    }
-
-    fn linked_worker_with(
-        dir: &std::path::Path,
-        fake: &Arc<FakeController>,
-        net: &Arc<crate::link::fake::FakeLink>,
-        gate: &Gate,
-        slots: usize,
-        registered: Arc<AtomicUsize>,
-        machine: Option<Arc<crate::governor::Machine>>,
-    ) -> (Arc<AtomicBool>, std::thread::JoinHandle<ExitReason>) {
-        let clock = ManualClock::at_secs(1_000_000);
-        let mut d = deps(fake, &clock, Box::new(gate.clone()), false);
-        let spool = crate::spool::Spool::open(&dir.join("spool"), 1).unwrap();
+        let mut d = deps(fake, &time.clock, Box::new(gate.clone()), false);
+        d.waiter = time.waiter();
+        let spool = crate::spool::Spool::open(&dir.join("spool"), 1).unwrap().in_memory();
         d.link = Some(LinkDeps {
             client: LinkClient::new("worker-1", net.clone(), spool),
             runners: (1..slots)
@@ -3235,7 +3321,7 @@ pub(crate) mod tests {
             replay: None,
             routes: None,
             registered_capacity: registered,
-            machine,
+            machine: None,
         });
         let stop = d.stop.clone();
         let cfg = config(dir);
@@ -3297,10 +3383,13 @@ pub(crate) mod tests {
         net.queue("probe", probe("p3", stranger, "node:worker-1"));
         net.queue("probe", probe("p4", edge, "node:worker-2"));
         net.queue("probe", probe("p5", ctl, "node:worker-1"));
-        let clock = ManualClock::at_secs(1_000_000);
+        let time = linked_time();
         let gate = Gate::default();
-        let mut d = deps(&fake, &clock, Box::new(gate.clone()), false);
-        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1).unwrap();
+        let mut d = deps(&fake, &time.clock, Box::new(gate.clone()), false);
+        d.waiter = time.waiter();
+        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1)
+            .unwrap()
+            .in_memory();
         d.link = Some(LinkDeps {
             client: LinkClient::new("worker-1", net.clone(), spool),
             runners: Vec::new(),
@@ -3327,7 +3416,7 @@ pub(crate) mod tests {
                 .map(|f| f["body"].clone())
                 .collect()
         };
-        assert!(wait_until(10, || results().len() == 5), "{:?}", results());
+        assert!(time.wait_until(10, || results().len() == 5), "{:?}", results());
         stop.store(true, Ordering::SeqCst);
         assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
         let by = |id: &str| results().into_iter().find(|r| r["probe_id"] == id).unwrap();
@@ -3373,15 +3462,17 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeController::new();
         let net = Arc::new(crate::link::fake::FakeLink::new());
-        // An offer that never lapses: every waiting thread moves the manual clock, by days on a loaded machine.
         net.queue("offer", json!({"offer_id": "offer-0", "ttl_ms": u64::MAX}));
         let mut job = far_job("j1");
         job[ATTEST_ROUTES_KEY] = json!(true);
         fake.answer("/claim", Ok(json!({ "job": job })));
         let (attester, probed) = counted_attester(Arc::new(Mutex::new(BTreeMap::new())), Vec::new(), BTreeMap::new());
-        let clock = ManualClock::at_secs(1_000_000);
-        let mut d = deps(&fake, &clock, Box::new(ExpiredLogin), false);
-        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1).unwrap();
+        let time = linked_time();
+        let mut d = deps(&fake, &time.clock, Box::new(ExpiredLogin), false);
+        d.waiter = time.waiter();
+        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1)
+            .unwrap()
+            .in_memory();
         d.link = Some(LinkDeps {
             client: LinkClient::new("worker-1", net.clone(), spool),
             runners: Vec::new(),
@@ -3397,11 +3488,11 @@ pub(crate) mod tests {
         // The finished job's failure is noted for its route; the next check after it probes `alpha` (alone, or with
         // `beta` when the manual clock reached the idle bound first) and clears it.
         assert!(
-            wait_until(10, || attester.failures_noted() == 1),
+            time.wait_until(10, || attester.failures_noted() == 1),
             "{:?}",
             probed.lock().unwrap()
         );
-        assert!(wait_until(10, || attester.state().failures.is_empty() && !attester.state().running));
+        assert!(time.wait_until(10, || attester.state().failures.is_empty() && !attester.state().running));
         stop.store(true, Ordering::SeqCst);
         assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
         assert_eq!(
@@ -3428,10 +3519,11 @@ pub(crate) mod tests {
             fake.answer("/claim", Ok(json!({ "job": job })));
         }
         let gate = Gate::default();
-        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 2);
-        assert!(wait_until(10, || gate.running.load(Ordering::SeqCst) == 2));
+        let time = linked_time();
+        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 2, &time);
+        assert!(time.wait_until(10, || gate.running.load(Ordering::SeqCst) == 2));
         assert!(
-            wait_until(10, || !net.bodies("/deltas").is_empty()),
+            time.wait_until(10, || !net.bodies("/deltas").is_empty()),
             "the deltas leave while the job runs"
         );
         gate.open.store(true, Ordering::SeqCst);
@@ -3443,7 +3535,7 @@ pub(crate) mod tests {
                 .count()
                 >= 2
         };
-        assert!(wait_until(10, completes));
+        assert!(time.wait_until(10, completes));
         stop.store(true, Ordering::SeqCst);
         assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
         let deltas: Vec<Value> = net
@@ -3583,27 +3675,34 @@ pub(crate) mod tests {
     fn deltas_leave_within_the_coalescing_window_and_a_refusal_stops_them() {
         let dir = tempfile::tempdir().unwrap();
         let net = Arc::new(crate::link::fake::FakeLink::new());
-        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1).unwrap();
+        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1)
+            .unwrap()
+            .in_memory();
         let client = LinkClient::new("worker-1", net.clone(), spool);
         let feed = DeltaFeed::new("job-1", 1, "lease-token-0123456789");
         let closing = AtomicBool::new(false);
-        std::thread::scope(|scope| {
+        // Nothing inside a scope may fail before `closing` is set: the delivery thread ends only on it, and a panic
+        // there would leave the scope waiting for it for good. The checks run after the scope.
+        let (arrived, latency, first) = std::thread::scope(|scope| {
             scope.spawn(|| deliver_deltas(&feed, &client, &closing));
             let began = std::time::Instant::now();
             feed.push("m:0", "Hel");
             feed.push("m:0", "lo ");
-            assert!(wait_until(5, || !net.bodies("/deltas").is_empty()));
+            let arrived = wait_until(5, || !net.bodies("/deltas").is_empty());
             let latency = began.elapsed();
-            assert!(latency < Duration::from_millis(100), "{latency:?}");
-            assert_eq!(
-                net.bodies("/deltas")[0],
-                json!({"attempt": 1, "lease_token": "lease-token-0123456789",
-                    "deltas": [{"step_id": "job-1", "item_id": "m:0", "text": "Hello "}]})
-            );
+            let first = net.bodies("/deltas").first().cloned();
             feed.push("m:0", "world ");
             closing.store(true, Ordering::SeqCst);
             feed.wake();
+            (arrived, latency, first)
         });
+        assert!(arrived);
+        assert!(latency < Duration::from_millis(100), "{latency:?}");
+        assert_eq!(
+            first,
+            Some(json!({"attempt": 1, "lease_token": "lease-token-0123456789",
+                "deltas": [{"step_id": "job-1", "item_id": "m:0", "text": "Hello "}]}))
+        );
         let last = net.bodies("/deltas").pop().unwrap();
         assert_eq!(last["deltas"][0]["text"], "world ", "what was left went at the end");
 
@@ -3620,16 +3719,18 @@ pub(crate) mod tests {
         let idle = DeltaFeed::new("job-3", 1, "lease-token-0123456789");
         let closing = AtomicBool::new(false);
         let before = net.log.lock().unwrap().len();
-        std::thread::scope(|scope| {
+        let (posted_idle, woken_in) = std::thread::scope(|scope| {
             let worker = scope.spawn(|| deliver_deltas(&idle, &client, &closing));
             std::thread::sleep(Duration::from_millis(200));
-            assert_eq!(net.log.lock().unwrap().len(), before, "nothing posted while idle");
+            let posted_idle = net.log.lock().unwrap().len();
             let began = std::time::Instant::now();
             closing.store(true, Ordering::SeqCst);
             idle.wake();
             worker.join().unwrap();
-            assert!(began.elapsed() < DELTA_PARK, "woken, not timed out");
+            (posted_idle, began.elapsed())
         });
+        assert_eq!(posted_idle, before, "nothing posted while idle");
+        assert!(woken_in < DELTA_PARK, "woken, not timed out");
     }
 
     fn held_in_beats(net: &crate::link::fake::FakeLink) -> usize {
@@ -3653,13 +3754,14 @@ pub(crate) mod tests {
             fake.answer("/claim", Ok(json!({"job": far_job(id)})));
         }
         let gate = Gate::default();
-        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 2);
+        let time = linked_time();
+        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 2, &time);
         assert!(
-            wait_until(10, || gate.running.load(Ordering::SeqCst) == 2),
+            time.wait_until(10, || gate.running.load(Ordering::SeqCst) == 2),
             "both offers run at once"
         );
         assert!(
-            wait_until(10, || held_in_beats(&net) == 2),
+            time.wait_until(10, || held_in_beats(&net) == 2),
             "one beat names both leases"
         );
         gate.open.store(true, Ordering::SeqCst);
@@ -3672,10 +3774,10 @@ pub(crate) mod tests {
                 >= 2
         };
         assert!(
-            wait_until(10, completes),
+            time.wait_until(10, completes),
             "events, transcripts and completions arrive as frames"
         );
-        assert!(wait_until(10, || held_in_beats_after_completion(&net)));
+        assert!(time.wait_until(10, || held_in_beats_after_completion(&net)));
         stop.store(true, Ordering::SeqCst);
         assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
         assert_eq!(
@@ -3707,13 +3809,10 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(gate.cancelled.load(Ordering::SeqCst), 0);
+        // Every frame that left was acknowledged exactly once (the spool keeps a frame until then: its own tests).
         assert!(
-            !dir.path().join("spool").read_dir().unwrap().any(|e| e
-                .unwrap()
-                .path()
-                .extension()
-                .is_some_and(|x| x == "json")),
-            "the spool is empty"
+            net.applied.lock().unwrap().values().all(|(_, n)| *n == 1),
+            "no frame applied twice"
         );
     }
 
@@ -3733,14 +3832,15 @@ pub(crate) mod tests {
         fake.answer("/claim", Err(ControllerError::transport()));
         fake.answer("/claim", Ok(json!({"job": far_job("j3")})));
         let gate = Gate::default();
-        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 3);
+        let time = linked_time();
+        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 3, &time);
         assert!(
-            wait_until(10, || gate.running.load(Ordering::SeqCst) == 1),
+            time.wait_until(10, || gate.running.load(Ordering::SeqCst) == 1),
             "j1, claimed before the failure, runs"
         );
         net.queue("offer", json!({"offer_id": "offer-again", "ttl_ms": 1_000_000_000u64}));
         assert!(
-            wait_until(10, || gate.running.load(Ordering::SeqCst) == 2),
+            time.wait_until(10, || gate.running.load(Ordering::SeqCst) == 2),
             "the offer the controller made again is claimed"
         );
         gate.open.store(true, Ordering::SeqCst);
@@ -3773,12 +3873,13 @@ pub(crate) mod tests {
         }
         let gate = Gate::default();
         let shared = Arc::new(AtomicUsize::new(1));
-        let (stop, worker) = linked_worker_sharing(dir.path(), &fake, &net, &gate, 3, shared.clone());
+        let time = linked_time();
+        let (stop, worker) = linked_worker_sharing(dir.path(), &fake, &net, &gate, 3, shared.clone(), &time);
         assert!(
-            wait_until(10, || gate.running.load(Ordering::SeqCst) == 3),
+            time.wait_until(10, || gate.running.load(Ordering::SeqCst) == 3),
             "three attempts held at once"
         );
-        assert!(wait_until(10, || held_in_beats(&net) == 3));
+        assert!(time.wait_until(10, || held_in_beats(&net) == 3));
         assert_eq!(
             shared.load(Ordering::SeqCst),
             3,
@@ -3788,19 +3889,19 @@ pub(crate) mod tests {
         net.gone.store(true, Ordering::SeqCst);
         let beaten = |job: &str| fake.bodies("/heartbeat").iter().any(|b| b["job_id"] == job);
         assert!(
-            wait_until(10, || ["j1", "j2", "j3"].iter().all(|j| beaten(j))),
+            time.wait_until(10, || ["j1", "j2", "j3"].iter().all(|j| beaten(j))),
             "each held lease is renewed with its own v1 heartbeat"
         );
-        assert!(wait_until(10, || fake.bodies("/register").len() == 2));
+        assert!(time.wait_until(10, || fake.bodies("/register").len() == 2));
         let claims_before = fake.paths().iter().filter(|p| p.ends_with("/claim")).count();
         gate.open.store(true, Ordering::SeqCst);
         assert!(
-            wait_until(10, || fake.bodies("/complete").len() == 3),
+            time.wait_until(10, || fake.bodies("/complete").len() == 3),
             "every attempt completes over v1"
         );
         let claimed_again = || fake.paths().iter().filter(|p| p.ends_with("/claim")).count() > claims_before;
         assert!(
-            wait_until(10, claimed_again),
+            time.wait_until(10, claimed_again),
             "with nothing held it claims again, as a v1 worker"
         );
         stop.store(true, Ordering::SeqCst);
@@ -3842,5 +3943,75 @@ pub(crate) mod tests {
             3,
             "one claim per offer"
         );
+    }
+
+    // ARCHITECTURE 11.5, "tell Rust workers to use the v1 protocol": a v1 controller knows only its own lease and
+    // expires a job at its deadline. A job held over link v2 with a partition grace and a suspension limit keeps them
+    // only until its first v1 heartbeat after the fallback: from then on it stops 10 s before the deadline that
+    // heartbeat set, as a v1 worker, instead of working through its 20-minute grace while v1 hands the step to someone
+    // else. A step v1 dispatches again still carries both fields (the mirror keeps them), and a job claimed over v1
+    // never gets them.
+    #[test]
+    fn after_a_handback_a_job_keeps_v1s_lease_only_and_one_claimed_over_v1_never_has_a_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeController::new();
+        let net = Arc::new(crate::link::fake::FakeLink::new());
+        net.queue("offer", json!({"offer_id": "offer-0", "ttl_ms": 1_000_000_000u64}));
+        let held = |id: &str, until: f64| {
+            json!({"id": id, "stage": "implement", "lease_token": format!("tok-{id}"), "lease_until": until,
+                PARTITION_GRACE_KEY: 1200, SUSPEND_LIMIT_KEY: 1800})
+        };
+        fake.answer("/claim", Ok(json!({"job": held("j1", 1_000_090.0)})));
+        fake.answer("/claim", Ok(json!({"job": held("j2", 9.0e9)})));
+        let time = linked_time();
+        // The v1 controller renews j1 once, for 30 s; every later heartbeat of it is lost in transit.
+        let renewed_until = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        {
+            let (clock, renewed_until) = (time.clock.clone(), renewed_until.clone());
+            fake.script(move |path, body| {
+                if !path.ends_with("/heartbeat") || body.and_then(|b| b.get("job_id")) != Some(&json!("j1")) {
+                    return None;
+                }
+                if renewed_until.load(Ordering::SeqCst) != 0 {
+                    return Some(Err(ControllerError::transport()));
+                }
+                let until = clock.now().0 / 1_000_000 + 30;
+                renewed_until.store(until, Ordering::SeqCst);
+                Some(Ok(json!({"lease_until": until as f64})))
+            });
+        }
+        let gate = Gate::default();
+        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 1, &time);
+        assert!(time.wait_until(10, || gate.running.load(Ordering::SeqCst) == 1));
+        assert_eq!(
+            gate.held_past_deadline.load(Ordering::SeqCst),
+            1,
+            "over link v2 the job keeps its grace and its suspension"
+        );
+        // The handback: every link route answers 404.
+        net.gone.store(true, Ordering::SeqCst);
+        assert!(
+            time.wait_until(10, || gate.cancelled.load(Ordering::SeqCst) == 1),
+            "the job stops at the v1 deadline"
+        );
+        let until = renewed_until.load(Ordering::SeqCst);
+        assert!(until > 0, "it was renewed over v1 first");
+        let now = time.clock.now().0 / 1_000_000;
+        assert!(
+            now < until + 60,
+            "stopped at {now}, about 10 s before the v1 deadline {until}, not after a 1200 s grace"
+        );
+        // With j1 finished it claims over v1: the same fields, no hold.
+        assert!(time.wait_until(10, || gate.running.load(Ordering::SeqCst) == 1
+            && gate.ran.lock().unwrap().len() == 2));
+        assert_eq!(
+            gate.held_past_deadline.load(Ordering::SeqCst),
+            1,
+            "a job claimed over v1 keeps v1's lease"
+        );
+        gate.open.store(true, Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
+        assert_eq!(*gate.ran.lock().unwrap(), ["j1", "j2"]);
     }
 }

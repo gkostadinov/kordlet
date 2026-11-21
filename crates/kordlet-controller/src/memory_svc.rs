@@ -16,8 +16,11 @@
 //!
 //! The service also writes the episodes (P6-01) and the repo atlas (P6-04) from the journal ([`write_episodes`]): an
 //! episode per closed step, run and card, with references and no text, scoped to its project; and the atlas from the
-//! repository structure a worker observed at a step's head (`data.atlas`), summarised structurally, so no provider
-//! reads a project's material for it and the project's privacy list is never crossed.
+//! repository structure a worker observed at a step's head (`data.atlas`), summarised structurally. When model calls
+//! on a worker's harness login are set up (`[policy.model_calls]`), the atlas reader ([`read_atlas`]) then replaces a
+//! structural summary with the reader role's: one model call per subtree, a worker job on that login (no API key on
+//! the controller), and only when that harness is on the project's privacy list ([`atlas_privacy`]); otherwise no
+//! provider reads the project's material for the atlas.
 //!
 //! With the flag off, or when `memory.db` does not open, the service does not run, [`attach_brief`] changes nothing,
 //! nothing is consolidated, no episode or atlas entry is written and every prompt is exactly what it was.
@@ -364,6 +367,104 @@ pub fn write_batch(memory: &Memory, view: &dyn View, batch: &[kordlet_types::Env
     )
 }
 
+/// The reader role of the atlas (P6-04): the model that summarises a subtree. In the controller it is a model call on
+/// an allowlisted worker's harness login (`crate::model_calls::ModelCallModel`: a worker job, no API key on the
+/// controller).
+pub trait AtlasModel: Send + Sync {
+    /// The provider that reads the names: the harness the calls run on, checked against the project's privacy list.
+    fn provider(&self) -> String;
+    /// Answers `prompt` with a JSON object of `schema`.
+    fn ask(&self, prompt: &str, schema: Value) -> Result<Value, String>;
+}
+
+impl AtlasModel for crate::model_calls::ModelCallModel {
+    fn provider(&self) -> String {
+        self.harness().to_string()
+    }
+
+    fn ask(&self, prompt: &str, schema: Value) -> Result<Value, String> {
+        crate::model_calls::ModelCallModel::ask(self, prompt, Some(schema))
+    }
+}
+
+/// The providers that may read `project`'s material: its privacy list as the archive import keeps it (the owner's
+/// `archive_privacy`, else the harnesses that ran the project's work, never one it does not allow). Empty when the
+/// project is unknown or its list is malformed, so nothing is read.
+pub fn atlas_privacy(view: &dyn View, config: &kordlet_domain::config::Config, project: &str) -> Vec<String> {
+    kordlet_domain::pipeline::project_policy(view, config, project)
+        .ok()
+        .and_then(|policy| kordlet_domain::command::system::archive_privacy(view, project, &policy).ok())
+        .map(|(list, _)| list)
+        .unwrap_or_default()
+}
+
+/// Has the reader summarise the subtrees of an observation that still hold their structural summary, one model call
+/// each, when the model's provider is on the project's privacy list (`privacy`); otherwise nothing is read and the
+/// structural summaries stay (`kordlet_memory::atlas::read`). The first call that fails ends the pass for this
+/// observation: the caps and the backoff of model calls are the domain's, and the next observation of the project
+/// brings its unread subtrees again. Answers how many summaries were stored. Blocking.
+pub fn read_atlas(
+    memory: &Memory,
+    project: &str,
+    privacy: &[String],
+    seen: &kordlet_memory::atlas::Observation,
+    model: &dyn AtlasModel,
+    now_us: &dyn Fn() -> i64,
+) -> Result<usize, String> {
+    let read = kordlet_memory::atlas::read(
+        memory.conn(),
+        project,
+        privacy,
+        seen,
+        &model.provider(),
+        &mut |prompt, schema| model.ask(prompt, schema),
+        now_us,
+    )?;
+    if let Some(why) = &read.failed {
+        tracing::info!(target: "kordlet::memory", project, error = %why,
+            "the atlas reader did not answer; the structural summaries stay");
+    }
+    Ok(read.stored)
+}
+
+/// The observations the reader has waiting at most; more are dropped (the next observation of a project brings its
+/// unread subtrees again).
+pub const ATLAS_QUEUE: usize = 64;
+
+/// Starts the atlas reader on its own thread and connection to `memory.db`: it takes the observations the episode
+/// writer stored ([`LiveSink::with_reader`]) and reads them ([`read_atlas`]) with the project's privacy list from the
+/// live state. `None` when model calls are not set up (`[policy.model_calls]`) or `memory.db` does not open: the atlas
+/// then keeps its structural summaries.
+fn atlas_reader(
+    handle: &crate::Handle,
+    path: &std::path::Path,
+) -> Option<std::sync::mpsc::SyncSender<(String, kordlet_memory::atlas::Observation)>> {
+    let model = crate::model_calls::ModelCallModel::new(
+        handle.clone(),
+        tokio::runtime::Handle::current(),
+        kordlet_memory::atlas::READER_PURPOSE,
+    )?;
+    let memory = match kordlet_memory::schema::open(path) {
+        Ok(conn) => Memory::new(conn),
+        Err(e) => {
+            tracing::warn!(target: "kordlet::memory", error = %e, "the atlas reader is off: memory.db does not open");
+            return None;
+        }
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(String, kordlet_memory::atlas::Observation)>(ATLAS_QUEUE);
+    let handle = handle.clone();
+    std::thread::spawn(move || {
+        while let Ok((project, seen)) = rx.recv() {
+            let privacy = atlas_privacy(&*handle.live(), &handle.config().domain, &project);
+            let now = || handle.now().0;
+            if let Err(e) = read_atlas(&memory, &project, &privacy, &seen, &model, &now) {
+                tracing::warn!(target: "kordlet::memory", project, error = %e, "the atlas reader could not store");
+            }
+        }
+    });
+    Some(tx)
+}
+
 /// How the episode writer reads and writes, so its loop runs the same against the controller and in tests.
 pub trait EpisodeSink: Send + Sync + 'static {
     /// The stored watermark; on first enable, set to `head` first (no backfill).
@@ -378,6 +479,8 @@ pub trait EpisodeSink: Send + Sync + 'static {
 pub struct LiveSink {
     memory: Mutex<Memory>,
     live: Arc<dyn View + Send + Sync>,
+    /// The atlas reader ([`atlas_reader`]), given every atlas observation a written batch stored.
+    reader: Option<std::sync::mpsc::SyncSender<(String, kordlet_memory::atlas::Observation)>>,
 }
 
 impl LiveSink {
@@ -385,7 +488,18 @@ impl LiveSink {
         LiveSink {
             memory: Mutex::new(memory),
             live,
+            reader: None,
         }
+    }
+
+    /// The sink that hands each atlas observation it stored to `reader`, after its batch committed. A full queue drops
+    /// the observation: the structural summaries stay until the project's next one.
+    pub fn with_reader(
+        mut self,
+        reader: Option<std::sync::mpsc::SyncSender<(String, kordlet_memory::atlas::Observation)>>,
+    ) -> LiveSink {
+        self.reader = reader;
+        self
     }
 
     fn memory(&self) -> std::sync::MutexGuard<'_, Memory> {
@@ -399,7 +513,15 @@ impl EpisodeSink for LiveSink {
     }
 
     fn write(&self, batch: &[kordlet_types::Envelope]) -> Result<usize, String> {
-        write_batch(&self.memory(), &*self.live, batch)
+        let written = write_batch(&self.memory(), &*self.live, batch)?;
+        if let Some(reader) = &self.reader {
+            for seen in batch.iter().filter_map(|e| atlas_of(&*self.live, e)) {
+                if reader.try_send(seen).is_err() {
+                    tracing::info!(target: "kordlet::memory", "the atlas reader is busy; an observation waits for the next");
+                }
+            }
+        }
+        Ok(written)
     }
 
     fn set_watermark(&self, seq: i64) -> Result<i64, String> {
@@ -547,7 +669,8 @@ pub async fn follow<S, F>(
 
 /// Starts the writer against the controller.
 async fn write_episodes(handle: crate::Handle, path: std::path::PathBuf) {
-    let opened = tokio::task::spawn_blocking(move || kordlet_memory::schema::open(&path)).await;
+    let db = path.clone();
+    let opened = tokio::task::spawn_blocking(move || kordlet_memory::schema::open(&db)).await;
     let memory = match opened {
         Ok(Ok(conn)) => Memory::new(conn),
         Ok(Err(e)) => {
@@ -557,7 +680,8 @@ async fn write_episodes(handle: crate::Handle, path: std::path::PathBuf) {
         Err(_) => return,
     };
     let live: Arc<dyn View + Send + Sync> = handle.live();
-    let sink: Arc<dyn EpisodeSink> = Arc::new(LiveSink::new(memory, live));
+    let reader = atlas_reader(&handle, &path);
+    let sink: Arc<dyn EpisodeSink> = Arc::new(LiveSink::new(memory, live).with_reader(reader));
     let head = {
         let handle = handle.clone();
         move || handle.live().last_seq()
@@ -1159,5 +1283,71 @@ mod tests {
         let (asked, _) = run(sink(dir.path(), n, 0), 0, vec![(n, End::Lingers)], journal(n)).await;
         assert_eq!(asked, [0, n]);
         assert_eq!(episodes(dir.path()).len(), n as usize);
+    }
+
+    /// A reader model on a fixed provider that records what it was asked.
+    struct Reader {
+        provider: &'static str,
+        asked: Mutex<Vec<String>>,
+        fail_after: usize,
+    }
+
+    impl AtlasModel for Reader {
+        fn provider(&self) -> String {
+            self.provider.to_string()
+        }
+        fn ask(&self, prompt: &str, schema: Value) -> Result<Value, String> {
+            assert_eq!(schema, kordlet_memory::atlas::reader_schema());
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(prompt.to_string());
+            if asked.len() > self.fail_after {
+                return Err("the model call x failed (runtime)".into());
+            }
+            Ok(json!({"summary": format!("Summary {}", asked.len())}))
+        }
+    }
+
+    // P6-04 with model calls on a worker's login: the reader summarises the structural entries of an observation, one
+    // call each, only with a provider on the project's privacy list; a failed call ends the pass and leaves the rest
+    // structural, and the next observation reads only what is still structural. An unknown project has an empty list.
+    #[test]
+    fn the_atlas_reader_reads_only_on_the_privacy_list_and_only_what_is_still_structural() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = Memory::new(kordlet_memory::schema::open(&dir.path().join("memory.db")).unwrap());
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let seen = kordlet_memory::atlas::observation(&json!({"head": "1".repeat(40), "subtrees": [
+            {"path": ".", "tree": a, "entries": ["src/", "README.md"]},
+            {"path": "src", "tree": b, "entries": ["lib.rs"]}]}))
+        .unwrap();
+        kordlet_memory::atlas::observe(memory.conn(), "demo", &seen, None, 1).unwrap();
+        let now = || 2;
+        let reader = |provider, fail_after| Reader {
+            provider,
+            asked: Mutex::new(Vec::new()),
+            fail_after,
+        };
+        let off_list = reader("codex", usize::MAX);
+        let privacy = vec!["claude".to_string()];
+        assert_eq!(
+            read_atlas(&memory, "demo", &privacy, &seen, &off_list, &now).unwrap(),
+            0
+        );
+        assert!(
+            off_list.asked.lock().unwrap().is_empty(),
+            "a provider off the list reads nothing"
+        );
+        let flaky = reader("claude", 1);
+        assert_eq!(read_atlas(&memory, "demo", &privacy, &seen, &flaky, &now).unwrap(), 1);
+        assert_eq!(flaky.asked.lock().unwrap().len(), 2, "the failed call ended the pass");
+        assert!(flaky.asked.lock().unwrap()[0].contains("<<<NAMES\nsrc/\nREADME.md\nNAMES>>>"));
+        let lookup = |path: &str, tree: &str| kordlet_memory::atlas::lookup(memory.conn(), "demo", path, tree);
+        assert_eq!(lookup(".", &a).as_deref(), Some("Summary 1"));
+        assert_eq!(lookup("src", &b).as_deref(), Some("src: files lib.rs"));
+        let steady = reader("claude", usize::MAX);
+        assert_eq!(read_atlas(&memory, "demo", &privacy, &seen, &steady, &now).unwrap(), 1);
+        assert_eq!(steady.asked.lock().unwrap().len(), 1, "only what was still structural");
+        assert_eq!(lookup("src", &b).as_deref(), Some("Summary 1"));
+        let empty = kordlet_domain::view::MemView::new();
+        assert!(atlas_privacy(&empty, &kordlet_domain::config::Config::default(), "demo").is_empty());
     }
 }
