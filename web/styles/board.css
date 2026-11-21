@@ -4,6 +4,10 @@
 .new-card button { justify-self: start; }
 .lanes { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(180px, 1fr); gap: var(--space-3); overflow-x: auto; }
 .lane[hidden] { display: none; }
+/* One row of lanes per workflow in use; the titles show only when there is more than one row. */
+.board-rows { display: grid; gap: var(--space-5); }
+.board-row-title { margin: 0 0 var(--space-2); font-size: var(--font-size-md); }
+.board-row-title[hidden] { display: none; }
 /* A card held as a likely duplicate: what the check found, and the owner's "Start anyway". */
 .held-evidence { margin: 0; padding-left: var(--space-3); font-size: var(--font-size-sm); color: var(--muted); }
 .card button { justify-self: start; }

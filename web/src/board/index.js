@@ -1,8 +1,9 @@
 // The board (BUILD_PLAN P10-02): the lanes with their cards, kept current by patches from the stream (never a board
-// refetch), and a form for a new card whose draft survives a reload. A card held as a likely duplicate (`PlanDedupe`)
+// refetch), and a form for a new card whose draft survives a reload. Lanes come from the workflow: v1's for code
+// changes, and a template's own for a card on another workflow template. A card held as a likely duplicate (`PlanDedupe`)
 // shows in the held lane, with the duplicate check's evidence and the owner's one action, "Start anyway".
 
-import { BOARD_LANES, cardState, heldEvidence, laneName } from "../../core/model.js";
+import { boardRows, cardState, heldEvidence, laneCards, laneName } from "../../core/model.js";
 import { el, load, region, save, toast } from "../shell/index.js";
 
 const DRAFT = "kordlet.draft.card";
@@ -88,29 +89,56 @@ export function register(app) {
     }
   });
 
-  const lanes = el("div", { class: "lanes" });
-  /** @type {Map<string, HTMLElement>} */
-  const lists = new Map();
-  /** @type {Map<string, HTMLElement>} */
-  const sections = new Map();
-  for (const lane of BOARD_LANES) {
-    const list = el("ul", { class: "lane-cards", "data-lane": lane });
-    lists.set(lane, list);
-    const section = el("section", { class: "lane", "data-lane": lane }, [el("h3", { text: laneName(lane) }), list]);
-    sections.set(lane, section);
-    lanes.append(section);
+  // One row of lanes per workflow in use: v1's lanes, then each template's own (`WorkflowTemplates`), so a card on a
+  // template is never off the board.
+  const rows = el("div", { class: "board-rows" });
+  host.append(form, rows);
+
+  /**
+   * The rows built so far, by template: a row's lanes are rebuilt only when its list of lanes changes, so a patch keeps
+   * the row's scroll position. @type {Map<string, {node: HTMLElement, lanes: string, lists: Map<string, HTMLElement>}>}
+   */
+  const built = new Map();
+  /** @param {{template: string | null, label: string, lanes: string[]}} row */
+  function rowNode(row) {
+    const key = row.template ?? "code-change";
+    const have = built.get(key);
+    if (have && have.lanes === row.lanes.join(" ")) return have;
+    const lanes = el("div", { class: "lanes", "data-template": key });
+    /** @type {Map<string, HTMLElement>} */
+    const lists = new Map();
+    for (const lane of row.lanes) {
+      const list = el("ul", { class: "lane-cards", "data-lane": lane });
+      lists.set(lane, list);
+      lanes.append(el("section", { class: "lane", "data-lane": lane }, [el("h3", { text: laneName(lane) }), list]));
+    }
+    const node = el("section", { class: "board-row", "data-template": key }, [el("h2", { class: "board-row-title", text: row.label }), lanes]);
+    const fresh = { node, lanes: row.lanes.join(" "), lists };
+    built.set(key, fresh);
+    return fresh;
   }
-  host.append(form, lanes);
 
   let queued = false;
   function render() {
     queued = false;
-    for (const lane of BOARD_LANES) {
-      const cards = app.store.lane(lane);
-      lists.get(lane)?.replaceChildren(...cards.map((card) => cardNode(app, card)));
-      // The held lane shows only while it holds a card.
-      if (lane === "held") sections.get(lane)?.toggleAttribute("hidden", cards.length === 0);
+    const cards = [...app.store.cards.values()];
+    const all = boardRows(cards);
+    const nodes = all.map((row) => {
+      const r = rowNode(row);
+      for (const [lane, list] of r.lists) {
+        const inLane = laneCards(cards, row.template, lane);
+        list.replaceChildren(...inLane.map((card) => cardNode(app, card)));
+        // The held lane shows only while it holds a card.
+        if (lane === "held") list.parentElement?.toggleAttribute("hidden", inLane.length === 0);
+      }
+      // A row's title shows only while there is more than one row.
+      r.node.querySelector(".board-row-title")?.toggleAttribute("hidden", all.length === 1);
+      return r.node;
+    });
+    for (const key of [...built.keys()]) {
+      if (!all.some((row) => (row.template ?? "code-change") === key)) built.delete(key);
     }
+    if (nodes.length !== rows.children.length || nodes.some((n, i) => rows.children[i] !== n)) rows.replaceChildren(...nodes);
   }
   app.store.subscribe((what) => {
     if ((what === "board" || what === "card") && !queued) {
