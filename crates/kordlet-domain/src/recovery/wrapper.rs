@@ -1330,9 +1330,19 @@ fn gather(
             .and_then(Value::as_i64)
             .or_else(|| default_policy()[*key].as_i64())
             .unwrap_or(0);
-        if let Some(renewed) = ladders::renewal(&decision, &state.history, limit) {
-            // The one policy renewal (4.8): the budget ran out while the failure kept changing, so it is renewed
-            // once by half, within its frozen ceiling, before the owner is asked; the decision is taken again.
+        // The open findings of a review step of this run, by id: the failed step as it stands now, else the run's.
+        let findings = |id: &str| {
+            if text_of(job, "id") == id {
+                return ladders::open_findings(job);
+            }
+            jobs.iter()
+                .find(|j| text_of(j, "id") == id)
+                .and_then(ladders::open_findings)
+        };
+        if let Some(renewed) = ladders::renewal_by(&decision, &state.history, limit, &findings) {
+            // The one policy renewal (4.8): the budget ran out while the failure kept changing or the open review
+            // findings fell, so it is renewed once by half, within its frozen ceiling, before the owner is asked;
+            // the decision is taken again.
             let raised = with_limit(&policy, renewed.key, renewed.limit);
             let again = decide(&raised)?;
             renewal = Some(ladders::renewal_entry(&decision, &renewed));
@@ -2744,6 +2754,79 @@ mod tests {
         assert_eq!(decision["applied"], json!(true));
         assert_eq!(on.run()["recovery"]["limit"], json!(9));
         assert_eq!(on.run()["recovery"]["attempt"], json!(7));
+    }
+
+    // STOP-DEFAULT-UI-01 (F4): the same review failure again (the same fingerprint) is still progress when the review
+    // lists fewer open findings than the review the last counted repair answered, so the spent code budget is renewed
+    // once; as many findings as before is not, and v1 stops for the owner.
+    #[test]
+    fn a_spent_repair_budget_is_renewed_once_while_the_open_review_findings_fall() {
+        let findings = |n: usize| json!(vec![json!({"file": "src/page.rs", "line": 3, "severity": "high"}); n]);
+        // The fingerprint of the failed review, as v1 decides it.
+        let mut probe = World::new();
+        probe
+            .recover_on("run-1", "job-review", &FAKES, &Flags::none(), &EchoKit)
+            .unwrap();
+        let fingerprint = last_decision(&probe, "run-1")["fingerprint"].clone();
+        assert!(fingerprint.is_string(), "{fingerprint}");
+        let seeded = |now: usize| {
+            let mut world = World::new();
+            // The earlier review the last counted repair answered, with three open findings.
+            let mut earlier = world.step("job-review");
+            earlier["id"] = json!("job-review-0");
+            earlier["status"] = json!("succeeded");
+            earlier["result"]["data"]["findings"] = findings(3);
+            world.view.put(&Step::from_v1(&earlier).unwrap());
+            let mut review = world.step("job-review");
+            review["result"]["data"]["findings"] = findings(now);
+            world.view.put(&Step::from_v1(&review).unwrap());
+            let history: Vec<Value> = (0..6)
+                .map(|n| {
+                    json!({"run_id": "run-1", "job_id": if n == 5 { "job-review-0".to_string() } else { format!("job-{n}") },
+                        "failure_id": format!("f-{n}"), "fingerprint": fingerprint, "action": "repair",
+                        "budget": "code", "applied": true, "at": 1_700_000_000})
+                })
+                .collect();
+            world.view.apply_events(&[settings::put(
+                "recovery:run-1",
+                json!({"history": history, "waiting": {}}),
+            )]);
+            world
+        };
+        let renewed = |world: &World| {
+            world.ledger()["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["action"] == json!("renewed"))
+                .count()
+        };
+        // One finding left of three: renewed, and the repair goes ahead.
+        let mut fell = seeded(1);
+        fell.recover_on("run-1", "job-review", &FAKES, &ladders_on(), &EchoKit)
+            .unwrap();
+        assert_eq!(renewed(&fell), 1);
+        let decision = last_decision(&fell, "run-1");
+        assert_eq!(decision["action"], json!("repair"));
+        assert_eq!(
+            decision["fingerprint"], fingerprint,
+            "the same failure: only the findings fell"
+        );
+        // As many as before: v1's stop stands.
+        let mut same = seeded(3);
+        same.recover_on("run-1", "job-review", &FAKES, &ladders_on(), &EchoKit)
+            .unwrap();
+        assert_eq!(renewed(&same), 0);
+        assert_ne!(last_decision(&same, "run-1")["action"], json!("repair"));
+        // With the flag off nothing is renewed.
+        let mut off = seeded(1);
+        off.recover_on("run-1", "job-review", &FAKES, &Flags::none(), &EchoKit)
+            .unwrap();
+        assert_eq!(renewed(&off), 0);
+        assert_eq!(
+            last_decision(&off, "run-1")["reason"],
+            json!("code_repair_budget_exhausted")
+        );
     }
 
     // Quota has no retry budget (4.8): with the ladders on, a card that hits quota window after window never spends v1's

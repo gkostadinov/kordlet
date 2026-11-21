@@ -1,0 +1,6 @@
+# Rust tests added by work package STOP-DEFAULT-UI-01 (a recovery stop's default shown to the owner: an owner stop opened with waits_stops pushes, the push says what a named default does and when, a default the policy took pushes a short notice, and the one policy renewal also counts open review findings that fell), per crate. See docs/v2/README.md.
+package = "STOP-DEFAULT-UI-01"
+
+[added]
+kordlet-domain = 2
+kordlet-controller = 2

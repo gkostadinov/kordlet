@@ -806,10 +806,36 @@ pub fn renewed_limits(history: &[serde_json::Value], run_id: &str) -> BTreeMap<&
 /// ran out (`limit` attempts) while the card was still making progress: the failure's fingerprint is not the one the
 /// last counted attempt of that budget failed with. It renews by half ([`renew`]), never past the class's frozen
 /// ceiling, once per budget per run; a metered-cost cap, the elapsed limit and every other stop are never renewed.
+/// [`renewal_by`] also counts open review findings that fell as progress.
 pub fn renewal(
     decision: &super::decide::RecoveryDecision,
     history: &[serde_json::Value],
     limit: i64,
+) -> Option<Renewal> {
+    renewal_by(decision, history, limit, &|_| None)
+}
+
+/// The open findings a review step (a v1 step document) lists in its result (`result.data.findings`, the list a
+/// repair turn is given, `workflow::lead::merged_repair`): `None` for a step that is not a review, or a result that
+/// lists none, so nothing is compared. Each review sees the whole change again, so its list is what is still open.
+pub fn open_findings(step: &serde_json::Value) -> Option<usize> {
+    if step.get("stage").and_then(serde_json::Value::as_str) != Some("review") {
+        return None;
+    }
+    step.pointer("/result/data/findings")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::len)
+}
+
+/// [`renewal`], where progress is also the open findings falling: `findings` answers the open findings of a step by
+/// its id ([`open_findings`]), and when the step `decision` failed on lists fewer than the step the last counted
+/// attempt of the budget failed on, the card is making progress even if the failure's fingerprint stayed the same.
+/// Both counts must be known; a step that counts none (a test step, a review without a list) never counts as fewer.
+pub fn renewal_by(
+    decision: &super::decide::RecoveryDecision,
+    history: &[serde_json::Value],
+    limit: i64,
+    findings: &dyn Fn(&str) -> Option<usize>,
 ) -> Option<Renewal> {
     if decision.action != RecoveryAction::Stop {
         return None;
@@ -826,8 +852,15 @@ pub fn renewal(
     let last_counted = of_run.iter().rev().find(|e| {
         e.get("applied") == Some(&serde_json::Value::Bool(true)) && text(e, "budget").as_deref() == Some(budget)
     });
-    let progress =
+    let changed =
         last_counted.is_some_and(|e| text(e, "fingerprint").as_deref() != Some(decision.fingerprint.as_str()));
+    let fell = || {
+        let before = last_counted
+            .and_then(|e| text(e, "job_id"))
+            .and_then(|id| findings(&id));
+        matches!((before, findings(&decision.job_id)), (Some(before), Some(now)) if now < before)
+    };
+    let progress = changed || fell();
     let raised = renew(budget, limit, renewed_before, progress)?;
     Some(Renewal {
         budget: (*budget).to_string(),
@@ -1620,6 +1653,61 @@ mod tests {
         ] {
             assert_eq!(renewal(&spent(other), &changed, 6), None, "{other}");
         }
+    }
+
+    // STOP-DEFAULT-UI-01 (F4): the same failure again is still progress when the open review findings fell since the
+    // last counted attempt; equal or more findings, a step that counts none, or an unknown step are not.
+    #[test]
+    fn a_spent_budget_is_renewed_once_while_the_open_review_findings_fall() {
+        let mut d = decision("code", RecoveryAction::Stop);
+        d.reason = "code_repair_budget_exhausted".into();
+        d.job_id = "review-2".into();
+        // The last counted repair answered review-1 with the same fingerprint.
+        let same = vec![
+            serde_json::json!({"run_id": "run-1", "job_id": "review-1", "fingerprint": "fp",
+            "action": "repair", "budget": "code", "applied": true}),
+        ];
+        let review = |n: usize| serde_json::json!({"stage": "review", "result": {"data": {"findings": vec![serde_json::json!({"file": "src/a.rs"}); n]}}});
+        assert_eq!(open_findings(&review(3)), Some(3));
+        assert_eq!(open_findings(&review(0)), Some(0));
+        assert_eq!(
+            open_findings(&serde_json::json!({"stage": "test", "result": {"data": {"findings": []}}})),
+            None
+        );
+        assert_eq!(
+            open_findings(&serde_json::json!({"stage": "review", "result": {}})),
+            None
+        );
+        let counts = |before: Option<usize>, now: Option<usize>| {
+            move |id: &str| match id {
+                "review-1" => before,
+                "review-2" => now,
+                _ => None,
+            }
+        };
+        let fell = renewal_by(&d, &same, 6, &counts(Some(4), Some(1))).expect("the findings fell");
+        assert_eq!(fell.limit, 9);
+        assert_eq!(renewal_by(&d, &same, 6, &counts(Some(2), Some(2))), None, "as many");
+        assert_eq!(renewal_by(&d, &same, 6, &counts(Some(2), Some(3))), None, "more");
+        assert_eq!(
+            renewal_by(&d, &same, 6, &counts(None, Some(0))),
+            None,
+            "the earlier step counts none"
+        );
+        assert_eq!(
+            renewal_by(&d, &same, 6, &counts(Some(2), None)),
+            None,
+            "this step counts none"
+        );
+        assert_eq!(
+            renewal(&d, &same, 6),
+            None,
+            "without counts the same failure is no progress"
+        );
+        // Still once: a recorded renewal holds.
+        let mut after = same.clone();
+        after.push(renewal_entry(&d, &fell));
+        assert_eq!(renewal_by(&d, &after, 9, &counts(Some(4), Some(0))), None, "once");
     }
 
     #[test]
