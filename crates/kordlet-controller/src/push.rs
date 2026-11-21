@@ -4,7 +4,10 @@
 //! `blocked` (`run.blocked`) and when an approval starts waiting for the owner (v1's `approval.requested`, a deploy
 //! approval recorded on a run, a participant's deploy request included, and the approval entity's `approval.opened`).
 //! A push carries an opaque id and a fixed title only, never card or run text: the phone opens the hub to read the
-//! rest. Each fixed title stands for one kind ([`kind_of`]), which the phone app uses to open the right screen.
+//! rest. Each fixed title stands for one kind ([`kind_of`]), which the phone app uses to open the right screen. With
+//! `waits_stops` an owner stop (`wait.opened`) pushes as a blocked run does, and a stop that names a recovery default
+//! (`recovery_ladders`) says in Kordlet's own words what happens by itself and when; a default the policy took because
+//! nobody answered pushes once more ([`push_for`]).
 //!
 //! The encryption (RFC 8291) and the VAPID token live in `kordlet_api::v2::push`, the crate with the cryptography;
 //! the binary installs that [`Sender`] at start ([`install`]). The service sends only while this controller holds
@@ -19,6 +22,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use kordlet_journal::{Journal, TxError};
+use kordlet_types::TsUs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -63,14 +67,80 @@ pub const BLOCKED_TITLE: &str = "A run needs you";
 /// The generic title of an approval waiting for the owner.
 pub const APPROVAL_TITLE: &str = "An approval is waiting for you";
 
+/// The title of a recovery default the policy took because nobody answered its stop (`recovery_ladders`), before the
+/// default's fixed label.
+pub const DEFAULT_TAKEN_TITLE: &str = "Nobody answered, so Kordlet took its default";
+
 /// The kind a push's fixed title stands for, as the phone app reads it (`mobile/src/push/payload.ts`): `run` for a
-/// blocked run (the id a run id), `approval` for a waiting approval (the id an approval id). Any other title, such as
-/// the sentinel's page, has no kind, and the phone opens its inbox.
+/// blocked run or an owner stop, with or without the default it names, and for a default the policy took (the id a
+/// run id); `approval` for a waiting approval (the id an approval id). Any other title, such as the sentinel's page,
+/// has no kind, and the phone opens its inbox.
 pub fn kind_of(body: &PushBody) -> Option<&'static str> {
-    match body.title.as_str() {
+    let title = body.title.as_str();
+    match title {
         BLOCKED_TITLE => Some("run"),
         APPROVAL_TITLE => Some("approval"),
+        _ if title
+            .strip_prefix(BLOCKED_TITLE)
+            .is_some_and(|rest| rest.starts_with(". "))
+            || title.starts_with(DEFAULT_TAKEN_TITLE) =>
+        {
+            Some("run")
+        }
         _ => None,
+    }
+}
+
+/// The fixed label of a recovery default named by its remedy id (`kordlet_domain::recovery::ladders::Remedy`), never
+/// the label stored with it: a push carries only Kordlet's own words. `None` for a remedy that is not a default.
+fn default_label(remedy: &str) -> Option<&'static str> {
+    kordlet_domain::recovery::ladders::Remedy::parse(remedy)
+        .filter(|r| r.action().is_applied())
+        .map(|r| r.label())
+}
+
+/// A span of time in the few words a notification shows: "under a minute", "42 min", "2 h 5 min", "3 days".
+fn span_words(us: i64) -> String {
+    if us < 60 * TsUs::SECOND {
+        return "under a minute".into();
+    }
+    let min = (us + 60 * TsUs::SECOND - 1) / (60 * TsUs::SECOND);
+    if min < 60 {
+        return format!("{min} min");
+    }
+    let (h, rest) = (min / 60, min % 60);
+    match (h < 48, rest) {
+        (true, 0) => format!("{h} h"),
+        (true, rest) => format!("{h} h {rest} min"),
+        (false, _) => format!("{} days", (h + 12) / 24),
+    }
+}
+
+/// The title of an owner stop `stop` opened at `at`: the generic [`BLOCKED_TITLE`], and, when the stop names a
+/// default (`recovery_ladders`), what Kordlet does by itself and when if nobody answers, in Kordlet's own words: the
+/// remedy's fixed label and the time left, nothing from the stop's text.
+fn stop_title(stop: &Value, at: TsUs) -> String {
+    let default = stop.get("default").filter(|d| !d.is_null());
+    let label = default
+        .and_then(|d| d.get("remedy"))
+        .and_then(Value::as_str)
+        .and_then(default_label);
+    let when = default.and_then(|d| d.get("at_us")).and_then(Value::as_i64);
+    match (label, when) {
+        (Some(label), Some(when)) => {
+            let until = if when > at.0 {
+                format!("in {}", span_words(when - at.0))
+            } else {
+                "shortly".into()
+            };
+            let mut chars = label.chars();
+            let lower: String = chars
+                .next()
+                .map(|c| c.to_lowercase().chain(chars).collect())
+                .unwrap_or_default();
+            format!("{BLOCKED_TITLE}. If nobody answers, Kordlet will {lower} {until}")
+        }
+        _ => BLOCKED_TITLE.to_string(),
     }
 }
 
@@ -179,11 +249,42 @@ fn prune(journal: &Journal, gone: Vec<(String, String)>) -> Result<usize, String
     })
 }
 
-/// The push an event calls for, if any: a fixed title and an opaque id, nothing else from the event.
-pub fn push_for(kind: &str, stream: &str, payload: &Value) -> Option<PushBody> {
+/// The push an event committed at `at` calls for, if any: a fixed title and an opaque id, nothing else from the event.
+/// `wait` reads a wait's stored document by id (the live state's), for a default the policy took.
+///
+/// With `waits_stops` a stop opens on `wait.opened` instead of `run.blocked`: it pushes the run's id and the generic
+/// title, which for a stop that names a default (`recovery_ladders`) also says what Kordlet does by itself and when.
+/// A default the policy took because nobody answered (`wait.acted`, action `default` by `policy`) pushes once more, so
+/// the owner learns what was done instead of finding the stop gone. Neither event exists with those flags off.
+pub fn push_for(
+    kind: &str,
+    stream: &str,
+    payload: &Value,
+    at: TsUs,
+    wait: &dyn Fn(&str) -> Option<Value>,
+) -> Option<PushBody> {
     let field = |pointer: &str| payload.pointer(pointer).and_then(Value::as_str);
+    let owned: String;
     let (id, title) = match kind {
         "run.blocked" => (stream.strip_prefix("run:").or_else(|| field("/run_id"))?, BLOCKED_TITLE),
+        // An owner stop; a wait the controller clears by itself pushes nothing.
+        "wait.opened" => {
+            let stop = payload.get("stop").filter(|s| !s.is_null())?;
+            owned = stop_title(stop, at);
+            (field("/run_id")?, owned.as_str())
+        }
+        "wait.acted" if field("/action") == Some("default") && field("/by") == Some("policy") => {
+            let label = field("/wait_id").and_then(wait).and_then(|doc| {
+                doc.pointer("/stop/default/remedy")
+                    .and_then(Value::as_str)
+                    .and_then(default_label)
+            });
+            owned = match label {
+                Some(label) => format!("{DEFAULT_TAKEN_TITLE}: {label}"),
+                None => DEFAULT_TAKEN_TITLE.to_string(),
+            };
+            (field("/run_id")?, owned.as_str())
+        }
         // v1's approval recorded on a run: a deploy waiting for the owner, a participant's deploy request included.
         "approval.requested" => (
             field("/data/approval_id").or_else(|| field("/approval_id"))?,
@@ -275,7 +376,11 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
                 match item {
                     StreamItem::Event(e) => {
                         after = e.seq;
-                        if let Some(body) = push_for(&e.kind, &e.stream, &e.payload) {
+                        let wait = |id: &str| {
+                            use kordlet_domain::View;
+                            handle.live().entity(kordlet_domain::entities::wait::KIND, id)
+                        };
+                        if let Some(body) = push_for(&e.kind, &e.stream, &e.payload, e.ts, &wait) {
                             use std::sync::atomic::Ordering::SeqCst;
                             if queued.fetch_add(1, SeqCst) >= MAX_FAN_OUTS + MAX_WAITING_FAN_OUTS {
                                 queued.fetch_sub(1, SeqCst);
@@ -369,9 +474,115 @@ mod tests {
         }
     }
 
+    /// The push of an event that needs no wait document (every v1 event).
+    fn v1_push(kind: &str, stream: &str, payload: &Value) -> Option<PushBody> {
+        push_for(kind, stream, payload, TsUs(0), &|_| None)
+    }
+
+    const AT: TsUs = TsUs(1_767_225_600_000_000);
+
+    /// An owner stop as `wait.opened` carries it, its text all canaries, naming `default` if any.
+    fn stop_opened(default: Option<Value>) -> Value {
+        let mut stop = json!({"class": "owner.decision", "code": "recovery_stopped",
+            "headline": "SECRET-HEADLINE", "because": "SECRET-BECAUSE the card text", "kept": "SECRET-KEPT",
+            "primary": {"id": "default", "label": "SECRET-PRIMARY now", "tier": 0},
+            "secondary": [{"id": "retry", "label": "Retry the step", "tier": 0}],
+            "blocks": "SECRET-BLOCKS"});
+        if let Some(d) = default {
+            stop["default"] = d;
+        }
+        json!({"wait_id": "wait-1", "run_id": "run-7", "step_id": "job-1", "kind": "owner",
+            "cause": "recovery_stopped", "clears_by": "owner", "stop": stop, "resume_status": "running"})
+    }
+
+    // STOP-DEFAULT-UI-01: with `waits_stops` a stop opens on `wait.opened`, not `run.blocked`; it pushes as a blocked
+    // run does, and a stop that names a default says what Kordlet does by itself and when, in Kordlet's own words.
+    #[test]
+    fn an_owner_stop_pushes_and_a_named_default_says_what_happens_and_when() {
+        let none = |_: &str| None;
+        let plain = push_for("wait.opened", "wait:wait-1", &stop_opened(None), AT, &none).unwrap();
+        assert_eq!((plain.id.as_str(), plain.title.as_str()), ("run-7", BLOCKED_TITLE));
+        assert_eq!(kind_of(&plain), Some("run"));
+
+        let in_42 = AT.0 + 42 * 60 * TsUs::SECOND;
+        let default = json!({"remedy": "repair_turn", "label": "SECRET-LABEL", "at_us": in_42});
+        let body = push_for("wait.opened", "wait:wait-1", &stop_opened(Some(default)), AT, &none).unwrap();
+        assert_eq!(body.id, "run-7");
+        assert_eq!(
+            body.title,
+            "A run needs you. If nobody answers, Kordlet will start a repair turn in 42 min"
+        );
+        assert_eq!(kind_of(&body), Some("run"), "the phone opens the run");
+        assert!(
+            body.title.chars().count() <= 120,
+            "the service worker shows 120 characters"
+        );
+        // An hour and a quarter, and a default already due.
+        let later = json!({"remedy": "other_provider", "label": "x", "at_us": AT.0 + 75 * 60 * TsUs::SECOND});
+        let later = push_for("wait.opened", "w", &stop_opened(Some(later)), AT, &none).unwrap();
+        assert!(
+            later.title.ends_with("will try another provider in 1 h 15 min"),
+            "{}",
+            later.title
+        );
+        let due = json!({"remedy": "other_node", "label": "x", "at_us": AT.0});
+        let due = push_for("wait.opened", "w", &stop_opened(Some(due)), AT, &none).unwrap();
+        assert!(
+            due.title.ends_with("will move to another machine shortly"),
+            "{}",
+            due.title
+        );
+        // A remedy that is not a default, or a malformed one, falls back to the generic title.
+        for bad in [
+            json!({"remedy": "SECRET-REMEDY", "label": "x", "at_us": in_42}),
+            json!({"remedy": "owner.decision", "label": "x", "at_us": in_42}),
+            json!({"remedy": "repair_turn", "label": "x"}),
+            Value::Null,
+        ] {
+            let body = push_for("wait.opened", "w", &stop_opened(Some(bad)), AT, &none).unwrap();
+            assert_eq!(body.title, BLOCKED_TITLE);
+        }
+        // A wait Kordlet clears by itself (no stop) pushes nothing.
+        let timer = json!({"wait_id": "wait-2", "run_id": "run-7", "kind": "timer", "clears_by": "timer",
+            "cause": "lease_expired", "stop": null});
+        assert!(push_for("wait.opened", "wait:wait-2", &timer, AT, &none).is_none());
+    }
+
+    // STOP-DEFAULT-UI-01: a default the policy took because nobody answered pushes a short notice with the default's
+    // fixed label; the owner's own press, or any other action, pushes nothing. No stop text reaches the push.
+    #[test]
+    fn a_default_taken_by_the_policy_pushes_a_short_notice_and_nothing_private() {
+        let doc = stop_opened(Some(
+            json!({"remedy": "repair_turn", "label": "SECRET-LABEL", "at_us": AT.0}),
+        ));
+        let wait = |id: &str| (id == "wait-1").then(|| doc.clone());
+        let acted =
+            |action: &str, by: &str| json!({"wait_id": "wait-1", "run_id": "run-7", "action": action, "by": by});
+        let body = push_for("wait.acted", "wait:wait-1", &acted("default", "policy"), AT, &wait).unwrap();
+        assert_eq!(body.id, "run-7");
+        assert_eq!(
+            body.title,
+            "Nobody answered, so Kordlet took its default: Start a repair turn"
+        );
+        assert_eq!(kind_of(&body), Some("run"));
+        let opened = push_for("wait.opened", "wait:wait-1", &doc, AT, &wait).unwrap();
+        for b in [&body, &opened] {
+            let text = serde_json::to_string(b).unwrap();
+            assert!(!text.contains("SECRET"), "{text}");
+        }
+        // The wait's document gone: the notice without the label.
+        let none = |_: &str| None;
+        let bare = push_for("wait.acted", "w", &acted("default", "policy"), AT, &none).unwrap();
+        assert_eq!(bare.title, DEFAULT_TAKEN_TITLE);
+        // The owner pressed it, or another button: nothing.
+        assert!(push_for("wait.acted", "w", &acted("default", "owner"), AT, &wait).is_none());
+        assert!(push_for("wait.acted", "w", &acted("retry", "policy"), AT, &wait).is_none());
+        assert!(push_for("wait.cleared", "w", &acted("default", "policy"), AT, &wait).is_none());
+    }
+
     #[test]
     fn a_blocked_run_pushes_an_opaque_id_and_a_generic_title_only() {
-        let body = push_for(
+        let body = v1_push(
             "run.blocked",
             "run:run-7",
             &json!({"summary": "SECRET-CARD-TEXT the deploy needs a token"}),
@@ -381,13 +592,13 @@ mod tests {
         assert_eq!(body.title, BLOCKED_TITLE);
         assert_eq!(kind_of(&body), Some("run"));
         assert!(!serde_json::to_string(&body).unwrap().contains("SECRET-CARD-TEXT"));
-        assert!(push_for("run.completed", "run:run-7", &json!({})).is_none());
+        assert!(v1_push("run.completed", "run:run-7", &json!({})).is_none());
     }
 
     #[test]
     fn a_new_approval_pushes_its_id_and_a_fixed_title_only() {
         // v1's deploy approval recorded on a run (the owner's own or a participant's request).
-        let v1 = push_for(
+        let v1 = v1_push(
             "approval.requested",
             "run:run-7",
             &json!({"data": {"approval_id": "approval-1", "environment": "SECRET-ENV", "head": "SECRET-HEAD"},
@@ -398,7 +609,7 @@ mod tests {
         assert_eq!(v1.title, APPROVAL_TITLE);
         assert_eq!(kind_of(&v1), Some("approval"));
         // The approval entity.
-        let v2 = push_for(
+        let v2 = v1_push(
             "approval.opened",
             "approval:ap-9",
             &json!({"id": "ap-9", "preview": "SECRET-PREVIEW", "subject": "SECRET-SUBJECT"}),
@@ -411,9 +622,9 @@ mod tests {
             assert!(!text.contains("SECRET"), "{text}");
         }
         // A decision, or an id that is not plain, pushes nothing.
-        assert!(push_for("approval.decided", "approval:ap-9", &json!({})).is_none());
-        assert!(push_for("approval.opened", "approval:../x", &json!({})).is_none());
-        assert!(push_for("approval.requested", "run:r", &json!({"data": {}})).is_none());
+        assert!(v1_push("approval.decided", "approval:ap-9", &json!({})).is_none());
+        assert!(v1_push("approval.opened", "approval:../x", &json!({})).is_none());
+        assert!(v1_push("approval.requested", "run:r", &json!({"data": {}})).is_none());
         // A title of no kind (the sentinel's page) opens the inbox.
         let page = PushBody {
             id: "controller".into(),
