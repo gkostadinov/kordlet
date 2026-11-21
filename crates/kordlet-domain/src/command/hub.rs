@@ -172,6 +172,14 @@ pub fn hub_state(view: &dyn View) -> HubState {
     state
 }
 
+/// Whether a Kordlet resource id is a hub lock's (`hub.<sha256 of the lock's name>`, as [`take_lease`] defines it).
+/// Such a lease belongs to the hub's own lock rules: the resources sweep never expires or releases it (while the
+/// share is authoritative, before stage H4, its holder renews it there; from H4 on the hub service does).
+pub fn is_lock_resource(id: &str) -> bool {
+    id.strip_prefix("hub.")
+        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
 /// The lease a held lock holds, by the lock's resource name.
 pub fn lock_lease(view: &dyn View, resource: &str) -> Option<HubLease> {
     let id = format!("lock/{}", kordlet_types::api::hub::lock_key(resource));

@@ -11,6 +11,7 @@
 //! `expired_unreleased`, which still holds the resource and can leave only through `AutoRelease` (the controller,
 //! with end-of-attempt evidence naming the lease's own holder; never a provider-proved lease) or `ReleaseExternal`
 //! (an external holder's lease, on the owner's recently consumed T3 approval whose payload is exactly that release).
+//! A hub lock's lease (`crate::command::hub::is_lock_resource`) is never marked: it follows the hub's lock rules.
 //! `Hold` starts one hold budget with safe-release steps and `EndHold` ends it; `Stop` takes a resource out of
 //! service (and ends its holds); `Restore` is the owner's, only once nothing holds it.
 
@@ -310,6 +311,11 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             Ok(done(vec![event(&resource, e, &by)], resource))
         }
         Cmd::MarkExpired { resource, lease_id } => {
+            if crate::command::hub::is_lock_resource(&resource) {
+                return Err(Rejection::Forbidden(
+                    "A hub lock's lease follows the hub's lock rules, never the resources sweep".into(),
+                ));
+            }
             let doc = doc_of(ctx.view, &resource)?;
             let l = lease_doc(&doc, &lease_id).ok_or(Rejection::NotFound)?;
             if l.get("state").and_then(Value::as_str) != Some("active")
@@ -730,6 +736,29 @@ mod tests {
             capacity: 1.0,
         })
         .unwrap();
+    }
+
+    #[test]
+    fn a_hub_locks_lease_is_never_marked_expired() {
+        let mut w = World::new();
+        let hub = format!("hub.{}", "ab".repeat(32));
+        define(&mut w, &hub, "exclusive");
+        let (lease, _) = w.acquire_on(&hub, "external:agent-1", None).unwrap();
+        w.now += 61_000_000;
+        assert!(matches!(
+            w.run(Cmd::MarkExpired {
+                resource: hub.clone(),
+                lease_id: lease.clone(),
+            }),
+            Err(Rejection::Forbidden(_))
+        ));
+        // A resource merely named like one is not a hub lock.
+        assert!(!crate::command::hub::is_lock_resource("hub.demo"));
+        assert!(!crate::command::hub::is_lock_resource(&format!(
+            "hub.{}",
+            "AB".repeat(32)
+        )));
+        assert!(crate::command::hub::is_lock_resource(&hub));
     }
 
     #[test]
