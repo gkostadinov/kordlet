@@ -290,8 +290,9 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
             confine: None,
             resume: None,
             env_allowlist: crate::execute::agent::job_env_allowlist(spec),
-            // An evidence answer is never steered.
+            // An evidence answer is never steered and installs no subagents.
             steer_cap: None,
+            subagents: Default::default(),
         },
         ctx,
     );

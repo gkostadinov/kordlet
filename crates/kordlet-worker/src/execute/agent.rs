@@ -1375,9 +1375,11 @@ impl WorkerHost {
         call: &SessionCall<'_>,
         stage_settings: Option<&Value>,
     ) -> Result<Option<crate::kit_surface::Installed>, StageError> {
-        let Some(kit) = &call.kit else {
+        // P5-07: the routing table's subagent models of the step's role record are installed for the session too; a
+        // job on the builtin kit with none installs nothing, as before.
+        if call.kit.is_none() && call.subagents.is_empty() {
             return Ok(None);
-        };
+        }
         let refused = |why: &str| StageError::new(&format!("The session's kit: {why}"), "kit_unavailable", "kit");
         let attempt = call
             .cwd
@@ -1390,13 +1392,18 @@ impl WorkerHost {
         let _ = std::fs::remove_dir_all(&session_dir);
         kordlet_proc::private_dir(&session_dir).map_err(|e| refused(&e.to_string()))?;
         let get = |path: &str| (self.kit_get)(path);
-        let installed = crate::kit_surface::for_job(
-            &json!({"kit_hash": kit.hash}),
+        let job = match &call.kit {
+            Some(kit) => json!({"kit_hash": kit.hash}),
+            None => json!({}),
+        };
+        let installed = crate::kit_surface::for_job_with(
+            &job,
             call.harness,
             call.cwd,
             &session_dir,
             &self.worker_id,
             &get,
+            &call.subagents,
         )
         .map_err(|e| refused(&e))?;
         if let Some(installed) = &installed {
@@ -1662,6 +1669,7 @@ impl WorkerHost {
             resume: None,
             env_allowlist: job_env_allowlist(spec),
             steer_cap: job_steer_limit(spec),
+            subagents: crate::kit_surface::job_subagent_models(spec),
         };
         let (run, receipt) = match (&lead, resume) {
             (Some(turn), Some(session_id)) => {
@@ -1788,6 +1796,9 @@ pub(crate) struct SessionCall<'a> {
     pub env_allowlist: bool,
     /// `SteerLimit`: the steering cap the claim set ([`job_steer_limit`]); `None` keeps v1's 10.
     pub steer_cap: Option<u32>,
+    /// P5-07: the routing table's model per subagent role of the step's role record
+    /// ([`crate::kit_surface::job_subagent_models`]), installed for the session; empty installs none.
+    pub subagents: BTreeMap<String, String>,
 }
 
 /// Paths a session's OS profile denies besides its standard ones, and denied ones it may read after all (the
@@ -5070,6 +5081,42 @@ pub(crate) mod tests {
 
     fn rig_with_default_host(script: Script) -> Rig {
         rig(script, |_| {})
+    }
+
+    // P5-07: a routed step's record names the table's subagent models; the session on the builtin kit then gets them
+    // installed (the kit surface's arguments, its settings in place while it ran, nothing fetched from the controller),
+    // and a step without a record runs exactly as before, with no kit arguments.
+    #[test]
+    fn a_routed_steps_subagent_models_are_installed_for_its_session() {
+        let script = Script {
+            write: vec![("feature.txt".into(), "done\n".into())],
+            text: "Implemented".into(),
+            ..Script::default()
+        };
+        let rig = rig(script, |h| {
+            h.kit_get = Arc::new(|path| panic!("nothing is fetched: {path}"));
+        });
+        let record = json!({"role": "lead", "harness": "claude",
+            crate::kit_surface::SUBAGENTS_KEY: {"implementer": "sonnet", "reader": "haiku"}});
+        let routed = rig.run(rig.job("implement", json!({"role_route": record})));
+        assert_eq!(routed["ok"], true, "{routed}");
+        let plain = rig.run(rig.job("implement", json!({"id": "job-2"})));
+        assert_eq!(plain["ok"], true, "{plain}");
+        let kit_args = rig.drivers.kit_args.lock().unwrap().clone();
+        let (args, present) = &kit_args[0];
+        assert!(
+            *present,
+            "the subagents' settings were in place while the session ran: {args:?}"
+        );
+        assert!(args.iter().any(|a| a == "--add-dir"), "{args:?}");
+        assert_eq!(kit_args[1], (Vec::new(), false));
+        assert!(
+            std::fs::read_dir(rig.host.state.join("kit-sessions"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "no session directory is left"
+        );
     }
 
     /// An L3 kit variant of `files` above the builtin kit: the controller's answer for it and the kit's hash.
