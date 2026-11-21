@@ -260,8 +260,8 @@ fn scan(
     let now = v1_time(work.ctx.now);
     let caller_lane = caller.interactive_lane.get() == Some(&true);
     let mut ids: Vec<String> = work.with(|c| c.view.queued_steps().iter().map(|s| s.id().to_string()).collect());
-    // `Slots`: the lane scheduler's pass decides which worker takes which step; the scan goes in its lane order and
-    // takes only what the pass gives this worker ([`crate::sched::lanes::admits`]). Off, the scan is v1's.
+    // `Slots`: the lane scheduler's pass decides the order and the candidates; the scan goes in its lane order and a
+    // step's candidates are the workers the pass admits for it ([`crate::sched::lanes::admits`]). Off, the scan is v1's.
     let slots = work.ctx.flags.on(kordlet_types::Flag::Slots);
     let assignments = if slots {
         let (assigned, order) = work.with(|c| {
@@ -338,8 +338,9 @@ fn scan(
             continue;
         };
         let mut found = candidates(work, &step, seams);
-        // `Slots`: the candidates are the workers the pass admits for the step (its own worker when it placed it), so
-        // the route never names a worker whose slots or governor keep the step out.
+        // `Slots`: the candidates are the workers the pass admits for the step (a free slot of its class after the
+        // steps placed ahead of it, an open governor, a free worktree), so the route never names a worker whose slots
+        // or governor keep the step out; the router still chooses among them.
         if slots {
             found = work.with(|c| {
                 found

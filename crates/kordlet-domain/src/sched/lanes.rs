@@ -14,8 +14,9 @@
 //! [`score`] decides (warm-worktree affinity ignored where an expired attempt's end is unconfirmed), ties on a stable
 //! hash. Every ready step left unassigned gets an [`Explain`] with the binding constraint.
 //!
-//! With `Slots` on the claim follows the pass (`claim::scan` through [`admits`]): a worker takes a step only when the
-//! pass placed it there, or placed it nowhere and the worker has a free slot of its class. The tick keeps each waiting
+//! With `Slots` on the claim follows the pass (`claim::scan` through [`admits`]): the scan goes in lane order, and a
+//! step's candidates are the eligible workers with a free slot of its class once the steps placed on them ahead of it
+//! are counted, an open governor, a free worktree and egress where needed; v1's routing then chooses among them. The tick keeps each waiting
 //! step's explain record on the step ([`explain_events`]), and `GET /api/v2/machines/queue` shows the pass.
 //!
 //! A node's slots come from its document (`slots: {agent: 4, ...}`), else from what its beats report
@@ -147,12 +148,23 @@ pub fn slots_of(node: &Value) -> BTreeMap<SlotClass, u32> {
             })
             .collect();
     }
-    let cores = node.get("cores").and_then(Value::as_u64).unwrap_or(2);
     let capacity = node.get("capacity").and_then(Value::as_u64).unwrap_or(1).clamp(1, 8);
+    let capacity = u32::try_from(capacity).unwrap_or(1);
+    // A node that names neither its slots nor its cores gets v1's promise: every batch class may use its capacity
+    // (v1's total cap still applies through eligibility), so the classes never hold it below what v1 would run.
+    let Some(cores) = node.get("cores").and_then(Value::as_u64) else {
+        let mut slots = default_slots(2);
+        for (class, n) in slots.iter_mut() {
+            if *class != SlotClass::Interactive {
+                *n = capacity;
+            }
+        }
+        return slots;
+    };
     let mut slots = default_slots(u32::try_from(cores).unwrap_or(2));
     for (class, n) in slots.iter_mut() {
         if *class != SlotClass::Interactive {
-            *n = (*n).min(u32::try_from(capacity).unwrap_or(1));
+            *n = (*n).min(capacity);
         }
     }
     slots
@@ -562,29 +574,25 @@ pub fn schedule(
     (assignments, explains)
 }
 
-/// What the claim of `worker_id` may do with `step` under `Slots` ([`admits`]).
+/// What the claim of a worker may do with a step under `Slots` ([`admits`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
-    /// The pass placed it on this worker, or placed it nowhere and this worker can run it now.
+    /// The worker can run it now: it is one of the step's candidates.
     Take,
-    /// Another worker takes it, or this one cannot run it now.
+    /// The worker cannot run it now.
     Leave,
 }
 
-/// `Slots`: whether the claim of `worker_id` takes `step`, given the pass's `assignments`. A step the pass placed goes
-/// only to its worker. A step it placed nowhere (the claim's harness fallback may since have made it runnable) goes to
-/// this worker when the worker has a free slot of the step's class with its governor open, does not still run an
-/// earlier attempt in the card's worktree, and enforces egress where the phase needs it.
+/// `Slots`: whether `worker` is a candidate for `step` now, given the pass's `assignments`: it has a free slot of the
+/// step's class once the steps the pass placed on it ahead of this one (an earlier lane, or an older `ready_at`) are
+/// counted, its governor admits the class, it does not still run an earlier attempt in the card's worktree, and it
+/// enforces egress where the phase needs it. The claim keeps v1's routing among the candidates (the external router,
+/// or the deterministic rule), so the pass decides who may run a step and in what order, never which of them the
+/// router picks.
 pub fn admits(view: &dyn View, assignments: &[Assignment], step: &Step, worker: &Worker) -> Verdict {
-    if let Some(a) = assignments.iter().find(|a| a.step_id == step.id()) {
-        return if a.worker_id == worker.id() {
-            Verdict::Take
-        } else {
-            Verdict::Leave
-        };
-    }
     let doc = step.to_v1();
     let class = slot_of(&doc);
+    let key = (lane_of(&doc), ready_at(&doc), step.id().to_string());
     let wdoc = node_doc(view, worker);
     let total = slots_of(&wdoc).get(&class).copied().unwrap_or(0);
     let busy = view
@@ -593,11 +601,17 @@ pub fn admits(view: &dyn View, assignments: &[Assignment], step: &Step, worker: 
         .map(V1Entity::to_v1)
         .filter(|r| text(r, "worker_id") == worker.id() && slot_of(r) == class)
         .count();
-    let placed_here = assignments
+    let ahead = assignments
         .iter()
-        .filter(|a| a.worker_id == worker.id() && a.slot == class)
+        .filter(|a| a.worker_id == worker.id() && a.slot == class && a.step_id != step.id())
+        .filter(|a| {
+            view.step(&a.step_id).is_some_and(|s| {
+                let d = s.to_v1();
+                (lane_of(&d), ready_at(&d), a.step_id.clone()) < key
+            })
+        })
         .count();
-    let free = (total as usize).saturating_sub(busy + placed_here);
+    let free = (total as usize).saturating_sub(busy + ahead);
     if free == 0
         || governor_closed(&wdoc, class).is_some()
         || worktree(view, step, worker.id()) == Worktree::Held
@@ -900,25 +914,37 @@ mod tests {
         assert_eq!(assigned[0].worker_id, "w2");
     }
 
-    // The claim follows the pass: a placed step goes only to its worker; one placed nowhere goes to a worker with a
-    // free slot of its class and an open governor.
+    // The claim's candidates follow the pass: a worker is one when it has a free slot of the step's class after the
+    // steps placed on it ahead of this one, and an open governor. Every such worker stays a candidate, so v1's router
+    // still chooses among them.
     #[test]
-    fn the_claim_takes_what_the_pass_placed_on_its_worker() {
+    fn the_claims_candidates_are_the_workers_with_room_ahead_of_the_step() {
         let view = fixture::view(&json!({"runs": [run()], "workers": [worker("w1", &["codex"]),
-            worker("w2", &["codex"])], "jobs": [queued("j", "implement", Some("codex"), NOW)]}));
+            worker("w2", &["codex"])], "jobs": [queued("old", "implement", Some("codex"), NOW - 10),
+            queued("new", "implement", Some("codex"), NOW)]}));
         let (assigned, _) = pass_on(&view);
-        let step = view.step("j").unwrap();
-        let chosen = assigned[0].worker_id.clone();
-        let other = if chosen == "w1" { "w2" } else { "w1" };
+        assert_eq!(assigned.len(), 2, "one agent slot each");
+        let old = view.step("old").unwrap();
+        let new = view.step("new").unwrap();
+        let old_on = assigned.iter().find(|a| a.step_id == "old").unwrap().worker_id.clone();
+        let other = if old_on == "w1" { "w2" } else { "w1" };
+        for w in ["w1", "w2"] {
+            assert_eq!(
+                admits(&view, &assigned, &old, &view.worker(w).unwrap()),
+                Verdict::Take,
+                "{w}"
+            );
+        }
         assert_eq!(
-            admits(&view, &assigned, &step, &view.worker(&chosen).unwrap()),
+            admits(&view, &assigned, &new, &view.worker(&old_on).unwrap()),
+            Verdict::Leave,
+            "the older step holds that worker's one slot"
+        );
+        assert_eq!(
+            admits(&view, &assigned, &new, &view.worker(other).unwrap()),
             Verdict::Take
         );
-        assert_eq!(
-            admits(&view, &assigned, &step, &view.worker(other).unwrap()),
-            Verdict::Leave
-        );
-        assert_eq!(admits(&view, &[], &step, &view.worker("w1").unwrap()), Verdict::Take);
+        let step = old;
         let mut closed = view.clone();
         set_volatile(
             &mut closed,
