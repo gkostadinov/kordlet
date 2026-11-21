@@ -76,6 +76,20 @@ pub fn process(pid: u32) -> Option<ProcRow> {
     row.filter(|r| !r.zombie)
 }
 
+/// The CPU time (user plus system) a process has used so far, in microseconds; `None` when it cannot be read, and
+/// always on Windows, where nothing asks for it yet.
+pub fn cpu_time_us(pid: u32) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        crate::posix::cpu_time_us(pid)
+    }
+    #[cfg(windows)]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// The identity of a live process.
 pub fn identity(pid: u32) -> Option<ProcIdentity> {
     process(pid).map(|r| r.identity())

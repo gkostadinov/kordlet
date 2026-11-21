@@ -1257,9 +1257,18 @@ impl WorkerHost {
         config.job_id = Some(call.job_id.clone());
         // `WarmWorktrees`: the lock of the session's warm worktree names the session's own process tree, not this
         // worker, so the card's next attempt stops whatever of it is left before it reuses the worktree.
-        if let Some(recorder) = call.tree.clone() {
+        // `StallWatchdog`: the watchdog reads the CPU time of the same trees while the stream is silent.
+        let cpu = call.stall.map(|_| crate::stall::CpuWatch::default());
+        let recorder = call.tree.clone();
+        if recorder.is_some() || cpu.is_some() {
+            let watch = cpu.clone();
             config.on_spawn = kordlet_exec::registry::SpawnObserver::new(move |leader| {
-                if !recorder.record(leader) {
+                if let Some(watch) = &watch {
+                    watch.record(leader);
+                }
+                if let Some(recorder) = &recorder
+                    && !recorder.record(leader)
+                {
                     tracing::warn!(target: "kordlet::worktree", "the session's process tree could not be recorded in its worktree lock");
                 }
             });
@@ -1334,7 +1343,8 @@ impl WorkerHost {
             call.steerable,
             call.private,
             call.harness,
-            call.stall.map(|t| (t, self.stall_clock.clone())),
+            call.stall
+                .map(|t| (t, self.stall_clock.clone(), cpu.unwrap_or_default())),
         );
         run.permission_mode = effective;
         if let Some(secret) = &proxy_secret {
@@ -2823,14 +2833,15 @@ fn start_json(start: &SessionStart) -> Value {
 }
 
 /// What the stall watchdog sees in one event: a tool entry that runs starts a tool call, one that settled ends it, and
-/// everything else is a sign of life of the stream.
+/// everything else is a sign of life of the stream. A running tool declares no timeout of its own (a subagent may run
+/// for hours): it is timed out only after the default limit without any sign of life.
 fn stall_progress(event: &ExecEvent) -> crate::stall::Progress {
     use crate::stall::Progress;
     match event {
         ExecEvent::Entry(entry) if entry.kind == kordlet_exec::events::EntryKind::Tool => match entry.status {
-            Some(kordlet_exec::events::EntryStatus::Running) => Progress::ToolStarted {
+            Some(kordlet_exec::events::EntryStatus::Running) => Progress::ToolRunning {
                 id: entry.id.clone(),
-                timeout: Some(crate::stall::DEFAULT_TOOL_TIMEOUT),
+                idle_limit: crate::stall::DEFAULT_TOOL_TIMEOUT,
             },
             // Waiting on an approval: not silence, and not timed out.
             Some(kordlet_exec::events::EntryStatus::Pending) => Progress::ToolStarted {
@@ -2875,7 +2886,7 @@ pub(crate) fn drive(
     steerable: bool,
     private: bool,
     harness: &str,
-    stall: Option<(crate::stall::Thresholds, Arc<dyn Clock>)>,
+    stall: Option<(crate::stall::Thresholds, Arc<dyn Clock>, crate::stall::CpuWatch)>,
 ) -> AgentRun {
     let deadline = spec.deadline.unwrap_or(Duration::from_secs(1800));
     let secrets = spec.secrets.clone();
@@ -2899,8 +2910,10 @@ pub(crate) fn drive(
         let mut pending: Option<SessionStart> = None;
         let mut watchdog = stall
             .as_ref()
-            .map(|(t, clock)| crate::stall::Watchdog::new(*t, true, clock.monotonic_us()));
+            .map(|(t, clock, _)| crate::stall::Watchdog::new(*t, true, clock.monotonic_us()));
         let mut continues = 0u32;
+        // When the CPU time of the session's trees was last read (`CpuWatch`), on the watchdog's clock.
+        let mut cpu_read_us = 0u64;
         // The watchdog's kill, decided: what the stream already holds is drained first (a final result wins).
         let mut stalled: Option<&'static str> = None;
         loop {
@@ -2932,8 +2945,17 @@ pub(crate) fn drive(
                     }
                 }
             }
-            if let (Some(w), Some((_, clock)), None) = (watchdog.as_mut(), stall.as_ref(), stalled) {
+            if let (Some(w), Some((_, clock, cpu)), None) = (watchdog.as_mut(), stall.as_ref(), stalled) {
                 let now = clock.monotonic_us();
+                // A silent stream may still be a CLI at work (it writes only complete messages): the CPU time of its
+                // trees is read every `CPU_SAMPLE` of silence before the watchdog decides.
+                let sample = crate::stall::CPU_SAMPLE.as_micros() as u64;
+                if w.silence(now).as_micros() as u64 >= sample && now.saturating_sub(cpu_read_us) >= sample {
+                    cpu_read_us = now;
+                    if let Some(cpu_ms) = cpu.sample() {
+                        w.observe(crate::stall::Progress::Process { cpu_ms, net_bytes: 0 }, now);
+                    }
+                }
                 if let Some(action) = w.tick(now) {
                     let silence_s = w.silence(now).as_secs();
                     match action {
@@ -2977,7 +2999,7 @@ pub(crate) fn drive(
                 Err(_) if stalled.is_some() => break,
                 Err(_) => continue,
             };
-            if let (Some(w), Some((_, clock))) = (watchdog.as_mut(), stall.as_ref()) {
+            if let (Some(w), Some((_, clock, _))) = (watchdog.as_mut(), stall.as_ref()) {
                 w.observe(stall_progress(&event), clock.monotonic_us());
             }
             if !private && run.events_seen == 0 {
@@ -3064,7 +3086,7 @@ pub(crate) fn drive(
         // The watchdog's kill, unless the stream held the session's end (a result or a failure, which wins): the
         // session is closed as any is (its input closed, its process given the driver's grace), then its process tree
         // is killed.
-        if let (Some(failure_code), Some((_, clock)), Some(w)) = (stalled, stall.as_ref(), watchdog.as_ref()) {
+        if let (Some(failure_code), Some((_, clock, _)), Some(w)) = (stalled, stall.as_ref(), watchdog.as_ref()) {
             let silence_s = w.silence(clock.monotonic_us()).as_secs();
             ctx.emit(
                 "progress",
@@ -3566,6 +3588,8 @@ pub(crate) mod tests {
         /// The session the stream names once it runs ([`Executor::session_id`]), as Codex names its thread in
         /// `thread.started`, while the start handle and the result name none.
         pub stream_session: Option<String>,
+        /// The leader of a process tree the driver reports it started (`ExecutorConfig::on_spawn`).
+        pub leader: Option<kordlet_proc::tree::ProcIdentity>,
     }
 
     /// A provider stand-in: no process, no binary, nothing outside the session's directory.
@@ -3636,6 +3660,9 @@ pub(crate) mod tests {
                 .unwrap()
                 .push((config.kit_args.clone(), settings_present));
             self.token_deltas.lock().unwrap().push(config.token_deltas);
+            if let Some(leader) = self.script.lock().unwrap().leader {
+                config.on_spawn.observe(leader);
+            }
             let (tx, rx) = ExecEventStream::channel(64);
             Ok(Box::new(FakeExec {
                 spec: kordlet_exec::registry::claude_code(),
@@ -5383,6 +5410,62 @@ pub(crate) mod tests {
         assert_eq!(steps(&stalls), ["probe"], "no kill: {stalls:?}");
         assert_ne!(result["error"], "incomplete_agent_stream", "{result}");
         assert!(!calls.iter().any(|c| c == "close:Kill"), "{calls:?}");
+    }
+
+    // P4-14: a CLI that writes only complete messages (Claude without partial messages) is silent while it reads a
+    // long answer; the CPU time of its process tree keeps the watermark moving, so it is neither probed, interrupted
+    // nor killed, and its result is taken when it comes.
+    #[test]
+    fn a_silent_session_whose_process_works_is_not_interrupted() {
+        let slot: Arc<Mutex<Option<ExecEventSender>>> = Arc::default();
+        let clock = Arc::new(LidClock {
+            result_after: Some((Duration::from_secs(900), slot.clone())),
+            ..LidClock::default()
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let burner = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut x = 0u64;
+                while !stop.load(Ordering::SeqCst) {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                }
+                std::hint::black_box(x);
+            })
+        };
+        let leader = kordlet_proc::tree::current();
+        let (result, stalls, calls, _) = silent_session(
+            Script {
+                hang: true,
+                steerable: true,
+                note_ok: true,
+                sender: Some(slot),
+                leader,
+                ..Script::default()
+            },
+            json!({STALL_WATCHDOG_KEY: true}),
+            clock.clone(),
+            awake_ticks,
+        );
+        stop.store(true, Ordering::SeqCst);
+        burner.join().unwrap();
+        if leader.is_none() || kordlet_proc::tree::cpu_time_us(std::process::id()).is_none() {
+            // A platform without the reading: nothing more to show.
+            return;
+        }
+        assert!(
+            clock.sent.load(Ordering::SeqCst),
+            "the session ran until its result came"
+        );
+        assert!(
+            !steps(&stalls).iter().any(|s| *s == "interrupt" || *s == "kill"),
+            "{stalls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.starts_with("note:") || c == "close:Kill"),
+            "{calls:?}"
+        );
+        assert_ne!(result["error"], "incomplete_agent_stream", "{result}");
     }
 
     /// Counts what reached the hub.
