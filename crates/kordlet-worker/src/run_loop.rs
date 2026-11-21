@@ -2862,7 +2862,10 @@ pub(crate) mod tests {
             register_body: json!({"id": "worker-1"}),
             secrets: vec!["secret-token-value".into()],
             once,
-            lock_wait: Duration::ZERO,
+            // A test runs the worker on the same state again right after a run released it. A child that another
+            // test of this process forked keeps a copy of the lock until it execs, which a loaded machine stretches
+            // past the lock's 250 ms settle: the worker waits for it as long as it may (`MAX_WAIT`, 5 s).
+            lock_wait: kordlet_proc::lock::MAX_WAIT,
             link: None,
         }
     }
@@ -3119,10 +3122,9 @@ pub(crate) mod tests {
         let clock = ManualClock::at_secs(1_000_000);
         let fake = FakeController::new();
         let (runner, _) = stub(true);
-        assert!(matches!(
-            run(&cfg, deps(&fake, &clock, runner, true)),
-            ExitReason::StateLocked(_)
-        ));
+        let mut d = deps(&fake, &clock, runner, true);
+        d.lock_wait = Duration::ZERO;
+        assert!(matches!(run(&cfg, d), ExitReason::StateLocked(_)));
         assert!(fake.paths().is_empty(), "nothing was registered");
     }
 

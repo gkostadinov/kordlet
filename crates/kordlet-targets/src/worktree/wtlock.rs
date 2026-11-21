@@ -515,6 +515,29 @@ mod tests {
             .expect("a child that sleeps")
     }
 
+    /// What `take` answers once a lock this test released has settled: tried again, for at most 30 s, while `held`
+    /// says the answer is only that the lock still looks held; any other answer is returned at once. A child that
+    /// another test of this process forked keeps a copy of the lock's open file, and so the lock, until it execs;
+    /// the lock waits that out for `FORK_SETTLE` (250 ms), which a loaded machine outlasts.
+    fn settled<T>(mut take: impl FnMut() -> T, held: impl Fn(&T) -> bool) -> T {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let answer = take();
+            if !held(&answer) || std::time::Instant::now() >= deadline {
+                return answer;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// [`WorktreeLock::acquire`] of a lock this test released ([`settled`]).
+    fn acquire_released(dir: &Path, holder: Holder) -> Result<Guard, Busy> {
+        settled(
+            || WorktreeLock::acquire(dir, holder.clone()),
+            |r| matches!(r, Err(b) if b.error.is_none() && !b.leftover),
+        )
+    }
+
     fn holder_of(child: &std::process::Child, step: &str, attempt: u32) -> Holder {
         let id = tree::identity(child.id()).expect("the child is alive");
         Holder {
@@ -544,7 +567,7 @@ mod tests {
         assert!(busy.kill_holder_tree(Duration::from_secs(5)));
         let _ = sleeper.wait();
         assert!(!busy.holder_alive());
-        let guard = WorktreeLock::acquire(&dir, ours).unwrap();
+        let guard = acquire_released(&dir, ours).unwrap();
         assert_eq!(guard.holder().attempt, 2);
         // While the guard lives a second taker is refused by the operating system lock itself.
         assert!(WorktreeLock::acquire(&dir, Holder::current("step-1", 3, 5)).is_err());
@@ -576,7 +599,7 @@ mod tests {
         assert!(!stale.holder_alive());
         WorktreeLock::acquire(&dir, stale).unwrap().leave_record();
         // The same pid now names a different process: the old record does not block a new holder.
-        let guard = WorktreeLock::acquire(&dir, Holder::current("step-1", 2, 2)).unwrap();
+        let guard = acquire_released(&dir, Holder::current("step-1", 2, 2)).unwrap();
         assert_eq!(guard.holder().attempt, 2);
     }
 
@@ -605,14 +628,14 @@ mod tests {
         );
         // The same worker, the card's next attempt: the session left running is a leftover, stopped before reuse.
         let next = Holder::current("step-1", 2, 2);
-        let busy = WorktreeLock::acquire(&dir, next.clone()).unwrap_err();
+        let busy = acquire_released(&dir, next.clone()).unwrap_err();
         assert!(
             busy.leftover && busy.holder.as_ref().is_some_and(|h| h.tree),
             "{busy:?}"
         );
         assert!(busy.kill_holder_tree(Duration::from_secs(5)));
         let _ = session.wait();
-        let guard = WorktreeLock::acquire(&dir, next).unwrap();
+        let guard = acquire_released(&dir, next).unwrap();
         assert_eq!(guard.holder().attempt, 2);
         // A live holder that keeps the lock is never a leftover.
         let busy = WorktreeLock::acquire(&dir, Holder::current("step-1", 3, 3)).unwrap_err();
@@ -645,12 +668,12 @@ mod tests {
         let _ = leader.wait();
         let recorded = WorktreeLock::read_holder(&dir).unwrap();
         assert!(recorded.holder_alive(), "the member keeps the tree alive");
-        let busy = WorktreeLock::acquire(&dir, Holder::current("step-1", 2, 2)).unwrap_err();
+        let busy = acquire_released(&dir, Holder::current("step-1", 2, 2)).unwrap_err();
         assert!(busy.leftover);
         assert!(busy.kill_holder_tree(Duration::from_secs(5)));
         let _ = member.wait();
         assert!(!recorded.holder_alive());
-        assert!(WorktreeLock::acquire(&dir, Holder::current("step-1", 2, 2)).is_ok());
+        assert!(acquire_released(&dir, Holder::current("step-1", 2, 2)).is_ok());
     }
 
     fn row(pid: u32, ppid: u32, pgid: u32, start: u64) -> tree::ProcRow {
@@ -764,7 +787,7 @@ mod tests {
         stale.boot = "up:1".into();
         assert!(!stale.holder_alive());
         WorktreeLock::acquire(&dir, stale).unwrap().leave_record();
-        assert!(WorktreeLock::acquire(&dir, Holder::current("step-1", 2, 2)).is_ok());
+        assert!(acquire_released(&dir, Holder::current("step-1", 2, 2)).is_ok());
         let _ = sleeper.kill();
         let _ = sleeper.wait();
         assert!(same_boot("up:1000", "up:1100") && !same_boot("up:1000", "up:5000"));
@@ -781,10 +804,14 @@ mod tests {
         drop(WorktreeLock::acquire(&cards.join("b"), Holder::current("step-2", 1, 1)).unwrap());
         assert!(WorktreeLock::hold_all(std::slice::from_ref(&cards)).is_none());
         drop(a);
-        let held = WorktreeLock::hold_all(&[cards.clone(), root.path().join("gates")]).unwrap();
+        let held = settled(
+            || WorktreeLock::hold_all(&[cards.clone(), root.path().join("gates")]),
+            Option::is_none,
+        )
+        .unwrap();
         assert_eq!(held.len(), 2);
         assert!(WorktreeLock::acquire(&cards.join("a"), Holder::current("step-1", 2, 2)).is_err());
         drop(held);
-        assert!(WorktreeLock::acquire(&cards.join("a"), Holder::current("step-1", 2, 2)).is_ok());
+        assert!(acquire_released(&cards.join("a"), Holder::current("step-1", 2, 2)).is_ok());
     }
 }
