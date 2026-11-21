@@ -280,7 +280,46 @@ fn sample_vars(key: PromptKey) -> PromptVars {
             checks: v("checks"),
             failure: v("failure"),
         }),
+        PromptKey::LaneReview => PromptVars::LaneReview(LaneReviewVars {
+            standard: v("standard"),
+            destination_update: v("destination_update"),
+            repair_rounds: v("repair_rounds"),
+            idea: v("idea"),
+        }),
     }
+}
+
+/// G3: the builtin kit renders a card's lane review exactly as the board built it in code before the kit did: v1's
+/// lane wording, the review brief, then the task (`board.py:620-623`), so the L0 kit changes no lane review.
+#[test]
+fn the_builtin_lane_review_is_v1s_text_byte_for_byte() {
+    use kordlet_domain::board::completion::{REVIEW_PROMPT, review_brief};
+    use kordlet_domain::prompts::LaneReviewVars;
+    let kit = kit();
+    let run = serde_json::json!({"id": "run-1", "idea": "Add a page\nwith two lines", "cycle": 1,
+        "recovery_kind": "destination_update"});
+    let run = run.as_object().cloned().unwrap();
+    let jobs = vec![
+        serde_json::json!({"stage": "review", "status": "failed", "cycle": 0,
+            "result": {"summary": "[P1] The page crashes"}})
+        .as_object()
+        .cloned()
+        .unwrap(),
+    ];
+    let brief = review_brief(&run, &jobs);
+    let vars = kordlet_domain::board::completion::review_brief_vars(&run, &jobs);
+    let rendered = kit.render(
+        PromptKey::LaneReview,
+        &PromptVars::LaneReview(LaneReviewVars {
+            standard: vars.standard,
+            destination_update: vars.destination_update,
+            repair_rounds: vars.repair_rounds,
+            idea: vars.idea,
+        }),
+    );
+    let expected = format!("{REVIEW_PROMPT}{brief}\nTask:\nAdd a page\nwith two lines");
+    assert!(expected.contains("This is repair round 1") && expected.contains("up to date with a newer"));
+    assert_eq!(rendered.text, expected);
 }
 
 #[test]
@@ -394,6 +433,10 @@ const V1_VERBATIM: &[(&str, &str)] = &[
     (
         "prompts/code-change/destination-update.md",
         "389b03d9c08c349607e8e8a7513ca749b34a32bbc9b76e80edc1d7c3448f2a74",
+    ),
+    (
+        "prompts/code-change/lane-review.md",
+        "61f1999ce889dfbe8605e56b3d502579909dba01f6113fad5398887c8431433d",
     ),
     (
         "prompts/code-change/fragments.toml",

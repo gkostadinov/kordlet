@@ -142,15 +142,11 @@ impl Seams for Live {
 
 /// v1's `REVIEW_STANDARD` (`controller.py:30-34`), which `kits/builtin/review/rubric.md` holds verbatim from P1-11.
 ///
-/// DEVIATION until P1-12: the lane review prompt is built here, from this copy, and not rendered from the kit. The
-/// plan gives the variables of `PromptKey::ReviewBrief` to P1-03 (`pipeline::review_brief`, which keeps a copy of
-/// the same text until the kit supplies it) and the text to P1-11, neither of which this package depends on. The
-/// board's [`review_brief_vars`] returns the same [`ReviewBriefVars`], so P1-12 deletes it and this constant, the
-/// destination-update constant and [`review_brief`], and takes the variables from P1-03's builder: the brief is
-/// `standard + destination_update + repair_rounds`. The lane prompt's own wording ([`REVIEW_PROMPT`] and the
-/// `Task:` line, `board.py:620-623`) differs from the pipeline's review prompt (`controller.py:1527-1530`) and has
-/// no `PromptKey`; to render it from the kit with its hash recorded, P1-12 adds one (`prompts.rs`, frozen by P1-01)
-/// and a template for it (P1-11). Until then a kit change reaches only the pipeline's reviews.
+/// The lane review prompt is rendered from the card's kit (`PromptKey::LaneReview`, the builtin template
+/// `prompts/code-change/lane-review.md`, which holds [`REVIEW_PROMPT`] and the `Task:` line of `board.py:620-623`
+/// verbatim) with the variables of [`lane_review_vars`]: this standard, the destination-update addition and the
+/// earlier rounds, the first two replaced by the kit's own `review/rubric.md` and `review/standards.toml` when the
+/// card runs on layers above L0, exactly as the pipeline's review (`pipeline::review_brief_on_kit`).
 pub const REVIEW_STANDARD: &str = "Set approved to false only for a blocking problem: a stated requirement of the task is not implemented; \
 a [P0]/[P1] defect in normal use (crash, data loss or corruption, wrong results, security or privacy exposure, broken build); \
 or a regression of existing behavior. [P2]/[P3] findings (rare edge cases, unusual timing races, polish, extra tests, \
@@ -166,8 +162,46 @@ the two work together. Do not reopen the approved change's design.";
 pub const TEST_PROMPT: &str = "Run the enrolled trusted tests against this card's exact combined implementation.";
 pub const MERGE_PROMPT: &str = "Merge only this exact tested and independently reviewed head into the card's requested branch using enrolled commands and normal PR protection. Never bypass protection.";
 pub const DEPLOY_PROMPT: &str = "Deploy the exact tested, reviewed and merged source using only enrolled commands, then verify the deployed revision and health.";
+/// v1's lane review wording (`board.py:620-623`), which the builtin `prompts/code-change/lane-review.md` holds
+/// verbatim before the brief and the `Task:` line. The lane renders the kit's template, never this constant.
 pub const REVIEW_PROMPT: &str = "Independently review the exact tested card snapshot, original task, repository rules and test evidence. \
 Do not modify files or merge. Return ONLY JSON {\"approved\":boolean,\"summary\":string}. ";
+
+/// The variables of a card's lane review on `executor` (`PromptKey::LaneReview`): [`review_brief_vars`] of the run
+/// and its steps `jobs`, with the blocking standard and the destination-update addition read from the card's kit
+/// when it runs on layers above L0 ([`crate::prompts::step_data`]); a variant text that is empty, only whitespace or
+/// missing keeps v1's, so a kit can reword the standard, never drop it. Without a layer nothing is read.
+pub fn lane_review_vars(ctx: &Ctx<'_>, run: &Doc, jobs: &[Doc], executor: &str) -> crate::prompts::LaneReviewVars {
+    let brief = review_brief_vars(run, jobs);
+    let mut vars = crate::prompts::LaneReviewVars {
+        standard: brief.standard,
+        destination_update: brief.destination_update,
+        repair_rounds: brief.repair_rounds,
+        idea: brief.idea,
+    };
+    if crate::command::kit::step_layers(ctx.view, run, executor, ctx.now).is_empty() {
+        return vars;
+    }
+    if let Some(rubric) =
+        crate::prompts::step_data(ctx, run, executor, crate::pipeline::RUBRIC_PATH).filter(|t| !t.trim().is_empty())
+    {
+        vars.standard = rubric.into_owned();
+    }
+    if !vars.destination_update.is_empty()
+        && let Some(addition) = crate::prompts::step_data(ctx, run, executor, crate::pipeline::STANDARDS_PATH)
+            .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
+            .and_then(|t| {
+                t.get("destination_update")?
+                    .get("addition")?
+                    .as_str()
+                    .filter(|t| !t.trim().is_empty())
+                    .map(str::to_string)
+            })
+    {
+        vars.destination_update = addition;
+    }
+    vars
+}
 
 fn cycle_of(doc: &Doc) -> i64 {
     doc.get("cycle").and_then(Value::as_i64).unwrap_or(0)
@@ -538,8 +572,21 @@ pub(crate) mod fixtures {
 
     impl Prompts for NoKit {
         fn render(&self, key: PromptKey, vars: &PromptVars) -> Rendered {
+            let get = |name: &str| vars.get(name).unwrap_or_default().to_string();
+            let text = match key {
+                // v1's lane review text, as the builtin template renders it.
+                PromptKey::LaneReview => format!(
+                    "{}{}{}{}\nTask:\n{}",
+                    crate::board::completion::REVIEW_PROMPT,
+                    get("standard"),
+                    get("destination_update"),
+                    get("repair_rounds"),
+                    get("idea")
+                ),
+                _ => format!("{}:{}", key.name(), vars.fields().len()),
+            };
             Rendered {
-                text: format!("{}:{}", key.name(), vars.fields().len()),
+                text,
                 kit_hash: "none".into(),
             }
         }
@@ -713,6 +760,10 @@ pub(crate) mod fixtures {
                 "cycle": cycle, "requirements": opts.requirements});
             if let Some(record) = opts.role_route {
                 doc[crate::routing_policy::STEP_KEY] = record;
+            }
+            // As `pipeline::queue_step`: the kit that rendered the prompt, when layers above L0 did.
+            if let Some(map) = doc.as_object_mut() {
+                crate::prompts::mark(map, opts.kit_executor);
             }
             let step = Step::from_v1(&doc).map_err(|_| Rejection::NotFound)?;
             let mut events = frozen;
