@@ -1262,6 +1262,9 @@ pub fn advertise(
         "trusted-commands-v1".to_string(),
         hub.to_string(),
         format!("os:{}", std::env::consts::OS),
+        // The deploy stage's health-only check (`execute::deploy`): the controller reads an uncertain deploy back with
+        // it and never sends one to a worker without this capability.
+        kordlet_types::events::effect::HEALTH_CHECK_CAPABILITY.to_string(),
     ];
     if cfg.model_calls() {
         capabilities.push(kordlet_types::model_call::CAPABILITY.to_string());

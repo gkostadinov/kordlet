@@ -6,6 +6,11 @@
 //! (`kordlet_targets::deploy`). A health check that cannot be made (a 403, a refused connection) is reported as
 //! unverified with its probable cause, not as the old revision serving; the result keeps v1's shape.
 //!
+//! A deploy job that carries `health_check` is a health-only check (`effect_reconcile`): the controller reads an
+//! uncertain deploy back with it, on this worker only because it registers `deploy-health-check-v1`. It runs the same
+//! enrollment checks and the environment's health check, and never the deploy commands; its result is the receipt
+//! (`data.health`, `data.deploy`) with no command in it.
+//!
 //! Ported from `swarmhub/worker.py:1399-1420` and `:1581-1614`. Where the commands run and how they are sandboxed is the
 //! host's business ([`StageHost::run_commands`]); the host is installed with [`super::merge::install_host`].
 
@@ -107,32 +112,58 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
     })
 }
 
-/// Runs a deploy job: the checks, the enrolled commands, then the health check.
+/// Whether a deploy job is a health-only check (`health_check`, an object): the controller reads an uncertain deploy
+/// back with it. It runs the enrollment checks and the environment's health check, and never the deploy commands.
+pub fn health_check_only(job: &Value) -> bool {
+    job.get(kordlet_types::events::effect::HEALTH_CHECK_KEY)
+        .is_some_and(Value::is_object)
+}
+
+/// The summary of a health-only check, healthy or not.
+pub const HEALTH_CHECK_PASSED: &str = "Health check passed: the environment reports the deployed revision.";
+/// See [`HEALTH_CHECK_PASSED`].
+pub const HEALTH_CHECK_FAILED: &str = "Health check did not confirm the deployed revision.";
+
+/// Runs a deploy job: the checks, the enrolled commands, then the health check. A health-only check
+/// ([`health_check_only`]) runs the same enrollment checks and the health check only: no deploy command, and its
+/// result says so (`data.commands` empty, `data.health_check_only`).
 pub fn execute(host: &dyn StageHost, job: &Job, emit: &dyn Fn(&str, Value)) -> JobResult {
     let run = || -> Result<JobResult, Refusal> {
         let local = host
             .local_enrollment(job)
             .ok_or_else(|| Refusal::new("Deployment is not enrolled on this worker"))?;
         let plan = enforce(&job.spec, &local)?;
-        let CommandsOutcome {
-            ok,
-            error,
-            summary,
-            commands,
-        } = host.run_commands(job, "deploy", &plan.commands, emit);
-        let mut data = json!({"commands": commands});
-        if !ok {
-            return Ok(super::deploy::failed(&summary, error.as_deref(), data));
-        }
+        let only_health = health_check_only(&job.spec);
+        let mut data = if only_health {
+            json!({"commands": [], "health_check_only": true})
+        } else {
+            let CommandsOutcome {
+                ok,
+                error,
+                summary,
+                commands,
+            } = host.run_commands(job, "deploy", &plan.commands, emit);
+            let data = json!({"commands": commands});
+            if !ok {
+                return Ok(super::deploy::failed(&summary, error.as_deref(), data));
+            }
+            data
+        };
         let site = ProbeSite::Worker { node: host.node_id() };
         let receipt = check_health(&plan.environment, &plan.head, &site, host.health_probe().as_ref())
             .map_err(|e| Refusal::new(&e.to_string()))?;
         let v1 = receipt.to_v1();
         data["health"] = v1["data"]["health"].clone();
         data["deploy"] = serde_json::to_value(&receipt).unwrap_or(Value::Null);
+        let ok = v1["ok"] == true;
+        let summary = match (only_health, ok) {
+            (true, true) => HEALTH_CHECK_PASSED.to_string(),
+            (true, false) => HEALTH_CHECK_FAILED.to_string(),
+            (false, _) => v1["summary"].as_str().unwrap_or_default().to_string(),
+        };
         let mut out = JobResult {
-            ok: v1["ok"] == true,
-            summary: v1["summary"].as_str().unwrap_or_default().to_string(),
+            ok,
+            summary,
             extra: Default::default(),
         };
         out.extra.insert("data".into(), data);
@@ -257,6 +288,71 @@ mod tests {
             probe: answer(200, &format!("{{\"revision\":\"{}\"}}", "2".repeat(40))),
         };
         assert!(!execute(&old, &job(json!("staging"), json!({})), &|_, _| {}).ok);
+    }
+
+    /// A host whose deploy commands must never run.
+    struct NoCommands(Arc<dyn HealthGet>);
+
+    impl StageHost for NoCommands {
+        fn local_enrollment(&self, _: &Job) -> Option<Value> {
+            Some(local())
+        }
+        fn workspace(&self, _: &Job) -> Option<PathBuf> {
+            None
+        }
+        fn evidence_dir(&self, _: &Job) -> std::io::Result<PathBuf> {
+            Ok(Path::new(".").to_path_buf())
+        }
+        fn run_commands(&self, _: &Job, _: &str, _: &[Vec<String>], _: &dyn Fn(&str, Value)) -> CommandsOutcome {
+            panic!("a health-only check ran the deploy commands");
+        }
+        fn health_probe(&self) -> Arc<dyn HealthGet> {
+            self.0.clone()
+        }
+        fn node_id(&self) -> String {
+            "worker-1".into()
+        }
+    }
+
+    fn health_check_job() -> Job {
+        let mut job = job(json!("staging"), json!({})).spec;
+        job["health_check"] = json!({"effect_id": "effect-1", "read": 0, "last": false});
+        Job::from_claim(job).expect("a claimed job")
+    }
+
+    // DIGEST-DEPLOY-01: a health-only check runs the enrollment checks and the health check, never a deploy command,
+    // and answers the receipt the controller finishes a confirmed deploy with.
+    #[test]
+    fn a_health_only_check_never_runs_the_deploy_commands_and_answers_the_receipt() {
+        assert!(health_check_only(&health_check_job().spec));
+        assert!(!health_check_only(&job(json!("staging"), json!({})).spec));
+        let healthy = NoCommands(answer(200, &format!("{{\"revision\":\"{HEAD}\"}}")));
+        let out = execute(&healthy, &health_check_job(), &|_, _| {});
+        assert!(out.ok, "{}", out.summary);
+        assert_eq!(out.summary, HEALTH_CHECK_PASSED);
+        let data = &out.extra["data"];
+        assert_eq!(data["commands"], json!([]));
+        assert_eq!(data["health_check_only"], true);
+        assert_eq!(
+            data["health"],
+            json!({"url": URL, "ok": true, "status": 200, "revision": HEAD})
+        );
+        assert_eq!(data["deploy"]["status"], "healthy");
+        assert_eq!(data["deploy"]["head"], HEAD);
+        // The old revision still serving, or a 403: not ok, and still no command.
+        let old = NoCommands(answer(200, &format!("{{\"revision\":\"{}\"}}", "2".repeat(40))));
+        let out = execute(&old, &health_check_job(), &|_, _| {});
+        assert!(!out.ok);
+        assert_eq!(out.summary, HEALTH_CHECK_FAILED);
+        assert_eq!(out.extra["data"]["health"]["revision"], "2".repeat(40));
+        let forbidden = NoCommands(answer(403, ""));
+        let out = execute(&forbidden, &health_check_job(), &|_, _| {});
+        assert_eq!(out.extra["data"]["health"]["probable_cause"], "address_not_allowlisted");
+        // An environment this worker does not enroll is refused before anything, as a deploy is.
+        let mut other = health_check_job().spec;
+        other["environment"] = json!("production");
+        let refused = execute(&healthy, &Job::from_claim(other).unwrap(), &|_, _| {});
+        assert!(!refused.ok);
     }
 
     #[test]

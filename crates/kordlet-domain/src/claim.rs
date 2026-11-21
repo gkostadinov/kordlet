@@ -770,8 +770,8 @@ fn grant(
         ]),
         Some(run.id()),
     );
-    // `EffectReconcile`: a merge attempt's effect is written down with its lease, before the worker can act on it.
-    if work.ctx.flags.on(kordlet_types::Flag::EffectReconcile) && step.stage() == "merge" {
+    // `EffectReconcile`: a merge or deploy attempt's effect is written down with its lease, before the worker acts.
+    if work.ctx.flags.on(kordlet_types::Flag::EffectReconcile) && matches!(step.stage(), "merge" | "deploy") {
         let head = workspace
             .get("expected_commit")
             .and_then(Value::as_str)

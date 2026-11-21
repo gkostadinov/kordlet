@@ -176,12 +176,26 @@ pub fn retry_rows(
         );
         job.set("limits", Value::Object(limits));
     }
+    // A deploy read back with a health-only check (`EffectReconcile`) is retried as the deploy it is: the check's marker
+    // and node pin go, the step's own requirements come back, and the node that only checked health failed nothing.
+    let health_check = match job.pop(kordlet_types::events::effect::HEALTH_CHECK_KEY) {
+        Some(Value::Object(check)) => {
+            match check.get("requirements_before") {
+                Some(before) if !before.is_null() => job.set("requirements", before.clone()),
+                _ => {
+                    job.pop("requirements");
+                }
+            }
+            true
+        }
+        _ => false,
+    };
     let mut failed: Vec<String> = job
         .get("failed_workers")
         .as_array()
         .map(|w| w.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
-    if let Some(worker) = job.get("worker_id").as_str().filter(|w| !w.is_empty()) {
+    if let Some(worker) = job.get("worker_id").as_str().filter(|w| !w.is_empty() && !health_check) {
         failed.push(worker.to_string());
     }
     failed.retain(|w| !w.is_empty());
@@ -262,7 +276,7 @@ pub fn retry_rows(
 
 /// v1's `job.update(status="queued", worker_id=None, lease_token=None, lease_until=None, routing={})`. The token's
 /// hash goes with the token, so the old lease authorises nothing on the requeued step.
-fn requeue(job: &mut Row) {
+pub(crate) fn requeue(job: &mut Row) {
     job.set("status", json!("queued"));
     job.set("worker_id", Value::Null);
     job.set("lease_token", Value::Null);

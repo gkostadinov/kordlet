@@ -213,6 +213,21 @@ async fn stops_names_one_typed_cause_per_blocked_run() {
     assert_eq!(stop["classified"], true);
 }
 
+// DIGEST-DEPLOY-01: the daily digest is readable by the owner only, with its schedule and when the next one may go.
+#[tokio::test]
+async fn the_daily_digest_is_served_to_the_owner_only() {
+    let (_dir, _state, router) = seeded(true);
+    let (status, answer) = call(&router, "/api/v2/stops/digest", Some(ADMIN)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["count"], 0);
+    assert_eq!(answer["stops"], serde_json::json!([]));
+    assert_eq!(answer["last"], serde_json::Value::Null);
+    assert_eq!(answer["schedule"]["hour"], 8);
+    assert!(answer["next_at"].is_string(), "{answer}");
+    let (status, _) = call(&router, "/api/v2/stops/digest", Some(BRAIN)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
 #[tokio::test]
 async fn stops_answers_503_without_a_classifier() {
     let (_dir, _state, router) = seeded(false);
