@@ -6,5 +6,5 @@ kordlet-domain = 3
 kordlet-compat-v1 = 1
 kordlet-worker = 6
 kordlet-targets = 2
-kordlet-api = 1
+kordlet-api = 2
 kordlet-cli = 1
