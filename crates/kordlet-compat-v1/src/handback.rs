@@ -6,7 +6,7 @@
 //! 1. refuses while a flag of class degrade or park is on and no [`crate::mirror::MirrorMap`] translates it (an exact
 //!    flag needs none), while any attempt is `disconnected` or `suspended`, states v1 cannot represent, and while a
 //!    landing entry is in its critical section (push, pull request, checks, merge, proof: the handback waits for it
-//!    to end). An attempt's state is derived as the expiry derives it ([`kordlet_domain::lease::attempt_state`] at
+//!    to end; an entry holding a v1 merge step only while that step runs, [`crate::mirror_map::landing::in_flight`]). An attempt's state is derived as the expiry derives it ([`kordlet_domain::lease::attempt_state`] at
 //!    the handback's time): a running step past its lease deadline but inside its partition grace (`PartitionGrace`)
 //!    or its suspension (`Slots`) is still live on its worker, and v1, which knows only its own lease, would expire it
 //!    and dispatch the step again while the worker still runs it;
@@ -209,8 +209,22 @@ fn held_past_deadline(journal: &Journal, now: TsUs) -> Result<Vec<String>, Handb
 }
 
 fn refuse_landing_in_flight(journal: &Journal) -> Result<(), HandbackError> {
+    let readers = journal.readers();
+    // A merge step running inside an entry's critical section is a publication critical section: waited for.
+    let running = |step: &str| {
+        readers
+            .entity(kordlet_domain::entities::step::KIND, step)
+            .ok()
+            .flatten()
+            .is_some_and(|d| {
+                d.status
+                    .as_deref()
+                    .or_else(|| d.doc.get("status").and_then(serde_json::Value::as_str))
+                    == Some("running")
+            })
+    };
     let open =
-        crate::mirror_map::landing::in_flight(&journal.readers().entities_of(kordlet_domain::entities::landing::KIND)?);
+        crate::mirror_map::landing::in_flight(&readers.entities_of(kordlet_domain::entities::landing::KIND)?, &running);
     if open.is_empty() {
         Ok(())
     } else {

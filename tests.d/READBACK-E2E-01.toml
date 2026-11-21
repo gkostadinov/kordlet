@@ -1,0 +1,6 @@
+# Rust tests added by work package READBACK-E2E-01 (the effect read-back and the landing train exercised end to end in a running controller by flag-only conformance scenarios, provider turns that take scenario variables, and a handback that waits for a merge step running in a landing entry's critical section), per crate. See docs/v2/README.md.
+package = "READBACK-E2E-01"
+
+[added]
+kordlet-testkit = 2
+kordlet-compat-v1 = 1
