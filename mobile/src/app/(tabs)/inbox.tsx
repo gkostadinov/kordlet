@@ -23,6 +23,8 @@ export default function Inbox() {
   /** The newest load: an older one that finishes later is dropped. */
   const generation = useRef(0);
   const mounted = useRef(true);
+  /** The last answers read, so the time left to a stop's default is redrawn each minute without reading them again. */
+  const answers = useRef<[unknown, unknown, unknown] | null>(null);
   /** An action in flight, so a fast second tap sends nothing. */
   const acting = useRef(false);
   useEffect(
@@ -55,6 +57,7 @@ export default function Inbox() {
         ),
       ]);
       if (!mounted.current || mine !== generation.current) return;
+      answers.current = [stops, approvals, preferences.answer];
       setItems(inboxItems(stops, approvals, !locked, connection.url, preferences.answer));
       setPrefError(preferences.failed);
       setError(null);
@@ -72,18 +75,29 @@ export default function Inbox() {
     return () => clearTimeout(t);
   }, [load, changes]);
 
+  // The time left to a stop's default counts down while the inbox is open.
+  useEffect(() => {
+    if (!connection || !items?.some((i) => i.next)) return;
+    const t = setInterval(() => {
+      const a = answers.current;
+      if (a && mounted.current) setItems(inboxItems(a[0], a[1], !locked, connection.url, a[2]));
+    }, 60_000);
+    return () => clearInterval(t);
+  }, [items, locked, connection]);
+
   const act = useCallback(
-    async (item: InboxItem, decline = false) => {
+    async (item: InboxItem, decline = false, other?: string) => {
       if (!live || !connection || acting.current) return;
       acting.current = true;
       setBusy(item.id);
-      // The same tap retried is the same request; the same run waiting again later is a new one.
-      const key = actionKey(item, decline);
+      // The same tap retried is the same request; the same run waiting again later is a new one. A stop's other
+      // button (`other`: Retry or Cancel beside the primary one) is a request of its own.
+      const key = actionKey(item, decline, other);
       try {
         const a = item.action;
         if (a.kind === "stop") {
           await live.api.call("POST", `/api/v2/stops/${encodeURIComponent(a.stopId)}/act`, {
-            body: { action: a.actionId },
+            body: { action: other ?? a.actionId },
             key,
           });
         } else if (a.kind === "confirm") {
@@ -170,13 +184,23 @@ export default function Inbox() {
             <View style={[s.card, { gap: 8 }]}>
               <Text style={s.cardTitle}>{item.title}</Text>
               {!!item.why && <Text style={s.bodyMuted}>{item.why}</Text>}
-              <View style={{ flexDirection: "row", gap: 8 }}>
+              {!!item.next && <Text style={s.body}>{item.next}</Text>}
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                 <Button
                   title={buttonLabel(item)}
                   busy={busy === item.id}
                   disabled={busy !== null || needsUnlock(item)}
                   onPress={() => void act(item)}
                 />
+                {(item.more ?? []).map((m) => (
+                  <Button
+                    key={m.actionId}
+                    title={m.label}
+                    variant="secondary"
+                    disabled={busy !== null}
+                    onPress={() => void act(item, false, m.actionId)}
+                  />
+                ))}
                 {item.action.kind === "approve" && (
                   <Button
                     title="Decline"

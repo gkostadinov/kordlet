@@ -307,3 +307,37 @@ test("the token goes to the controller once, and a refusal is shown as one", asy
   assert.equal(refused.ok, false);
   assert.match(refused.message, /did not take it: Not an Expo push token/);
 });
+
+test("a stop that names a default says what happens and when, with the default now, Retry and Cancel", () => {
+  const now = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const stop = {
+    id: "w1",
+    run_id: "r1",
+    headline: "Automatic recovery stopped",
+    because: "The tests failed twice the same way.",
+    primary: { id: "default", label: "Start a repair turn now", tier: 0 },
+    secondary: [
+      { id: "retry", label: "Retry the step", tier: 0 },
+      { id: "cancel", label: "Cancel the run", tier: 0 },
+    ],
+    default: { remedy: "repair_turn", label: "Start a repair turn", at_us: (now + 42 * 60_000) * 1000 },
+  };
+  const [item] = inboxItems({ owner_stops: [stop] }, null, true, "https://k.example", null, now);
+  assert.equal(buttonLabel(item), "Start a repair turn now");
+  assert.equal(item.action.actionId, "default");
+  assert.deepEqual(item.more, [
+    { actionId: "retry", label: "Retry the step" },
+    { actionId: "cancel", label: "Cancel the run" },
+  ]);
+  assert.equal(item.next, "If nobody answers: Start a repair turn in 42 min.");
+  // Each button is a request of its own; the same button pressed again is the same one.
+  const keys = [actionKey(item), actionKey(item, false, "retry"), actionKey(item, false, "cancel")];
+  assert.equal(new Set(keys).size, 3);
+  assert.equal(actionKey(item, false, "retry"), keys[1]);
+  for (const key of keys) assert.match(key, /^[A-Za-z0-9._:-]{8,128}$/, key);
+  // A stop without a default reads as before.
+  const [plain] = inboxItems({ owner_stops: [{ ...stop, default: undefined }] }, null, true, "x", null, now);
+  assert.equal(plain.next, null);
+  const later = inboxItems({ owner_stops: [stop] }, null, true, "x", null, now + 43 * 60_000)[0];
+  assert.equal(later.next, "If nobody answers: Start a repair turn shortly.");
+});

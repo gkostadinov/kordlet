@@ -2,10 +2,13 @@
 // the approvals, each with one action. The same rules as the web inbox: a run with an owner stop is listed once, by
 // its stop; an approval says what approving it takes on this device (`../approvals/policy.ts`). A rule the owner said,
 // waiting for their OK (`GET /api/v2/memory/preferences`), is listed with its quote and a Confirm button: nothing
-// confirms it but that tap, on an unlocked device.
+// confirms it but that tap, on an unlocked device. A stop that names a default (a recovery ladder's) says what Kordlet
+// does by itself and when if nobody answers, and keeps its other buttons (Retry, Cancel) beside the primary
+// "<default> now", in the words of the shared client core (`web/core/stops.js`).
 
 import { approveAction, type ApproveAction } from "../approvals/policy.ts";
 import { pendingPreferences, preferenceWords } from "../../../../web/core/preferences.js";
+import { defaultLine, stopButtons } from "../../../../web/core/stops.js";
 
 /** One inbox item. */
 export interface InboxItem {
@@ -24,6 +27,10 @@ export interface InboxItem {
     | { kind: "retry"; runId: string; jobId: string }
     | { kind: "approve"; approvalId: string; tier: string; how: ApproveAction }
     | { kind: "confirm"; preferenceId: string; unlocked: boolean };
+  /** A stop's other buttons (Retry, Cancel), each acting through the stop's act route with its own action id. */
+  more?: { actionId: string; label: string }[];
+  /** For a stop that names a default: what happens by itself, and when, if nobody answers. */
+  next?: string | null;
 }
 
 const str = (v: unknown, fallback = ""): string => (typeof v === "string" ? v : fallback);
@@ -47,7 +54,7 @@ export function preferenceItems(preferences: unknown, unlocked: boolean): InboxI
 
 /**
  * The inbox from the `/api/v2/stops`, `/api/v2/approvals` and `/api/v2/memory/preferences` answers, for a device that
- * is `unlocked` or not, on the controller at `base`.
+ * is `unlocked` or not, on the controller at `base`, at `nowMs`.
  */
 export function inboxItems(
   stops: unknown,
@@ -55,19 +62,22 @@ export function inboxItems(
   unlocked: boolean,
   base: string,
   preferences: unknown = null,
+  nowMs: number = Date.now(),
 ): InboxItem[] {
   const out: InboxItem[] = [];
   const s = (stops ?? {}) as { owner_stops?: unknown[]; stops?: unknown[] };
   const owner = Array.isArray(s.owner_stops) ? (s.owner_stops as Record<string, any>[]) : [];
   for (const stop of owner) {
-    const primary = stop?.primary;
-    if (!primary || typeof primary.id !== "string") continue;
+    const [primary, ...secondary] = stopButtons(stop);
+    if (!primary) continue;
     out.push({
       id: `stop-${str(stop.id)}`,
       title: str(stop.headline, "A run is waiting for you"),
       why: str(stop.because),
       occurrence: str(stop.id),
-      action: { kind: "stop", stopId: str(stop.id), actionId: primary.id, label: str(primary.label, "Act") },
+      action: { kind: "stop", stopId: str(stop.id), actionId: primary.id, label: primary.label },
+      more: secondary.map((b) => ({ actionId: b.id, label: b.label })),
+      next: defaultLine(stop, nowMs),
     });
   }
   const stopped = new Set(owner.map((x) => x?.run_id));
@@ -110,10 +120,12 @@ function fnv(text: string, seed = 0x811c9dc5): string {
 /**
  * The idempotency key of acting on `item`: the same for a tap sent again while the item is the same occurrence, and a
  * new one when the same run or job waits again later, so a second Retry is never answered with the first one's
- * replay. Plain characters only, 8 to 128 of them (`valid_idempotency_key`).
+ * replay. A stop's other button (`actionId`, Retry or Cancel beside its primary one) has a key of its own, so pressing
+ * one after another is never answered with the other's replay. Plain characters only, 8 to 128 of them
+ * (`valid_idempotency_key`).
  */
-export function actionKey(item: InboxItem, decline = false): string {
-  const which = `${item.id}\n${item.occurrence}`;
+export function actionKey(item: InboxItem, decline = false, actionId?: string): string {
+  const which = `${item.id}\n${item.occurrence}${actionId ? `\n${actionId}` : ""}`;
   const plain = item.id.replace(/[^A-Za-z0-9._:-]/g, "_").slice(0, 60);
   return `mobile-${decline ? "decline" : "act"}-${plain}-${fnv(which)}${fnv(which, 0x9747b28c)}`;
 }
