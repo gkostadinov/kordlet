@@ -162,6 +162,7 @@ pub fn open(ctx: &mut Ctx<'_>, run_id: &str, cause: BlockCause, summary: &str, r
             deadline_us: Some(ctx.now.0 + after_s * TsUs::SECOND),
             stop,
             resume_status: Some(resume_status.to_string()).filter(|s| !s.is_empty()),
+            opened_us: Some(ctx.now.0),
         }))),
         actor: "system".to_string(),
         cause: None,
@@ -550,6 +551,7 @@ pub fn park_for_approval(ctx: &mut Ctx<'_>, run_id: &str, step_id: &str, summary
             deadline_us: None,
             stop: None,
             resume_status: Some(resume),
+            opened_us: Some(ctx.now.0),
         }))),
         actor: "system".to_string(),
         cause: None,
@@ -818,6 +820,10 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &WaitEvent) {
             map.insert("resume_status".into(), json!(o.resume_status));
             map.insert("status".into(), json!("open"));
             map.insert("escalations".into(), json!(0));
+            // A wait opened before the field existed keeps the document it had.
+            if let Some(at) = o.opened_us {
+                map.insert("opened_us".into(), json!(at));
+            }
         }
         WaitEvent::Cleared(c) => {
             map.insert("status".into(), json!("cleared"));
@@ -1098,6 +1104,41 @@ mod tests {
                     .as_deref()
                     .is_some_and(|t| t.starts_with("Recovery default taken as the owner chose"))
             }));
+        }
+
+        // STOP-REMINDERS-01: a wait records when it opened, so a default taken later can say how long nobody
+        // answered; a reminder keeps it; and a wait journaled before the field existed folds to the document it had.
+        #[test]
+        fn a_stop_records_when_it_opened_and_a_reminder_keeps_it() {
+            let (mut world, run_id) = world(&[Flag::WaitsStops, Flag::RecoveryLadders]);
+            let opened_at = world.now.0;
+            for _ in 0..3 {
+                refuse(&mut world, &run_id);
+            }
+            let stop = open_stops(&world).remove(0);
+            assert_eq!(stop.doc["opened_us"], json!(opened_at), "{}", stop.doc);
+            later(&mut world, 15 * 60);
+            world
+                .decide(Command::Wait(Cmd::Escalate {
+                    wait_id: stop.id.clone(),
+                }))
+                .unwrap();
+            let doc = world.view.entity(crate::entities::wait::KIND, &stop.id).unwrap();
+            assert_eq!(doc["escalations"], json!(1));
+            assert_eq!(doc["opened_us"], json!(opened_at));
+            let old = json!({"wait_id": "wait-0", "run_id": "run-0", "kind": "owner", "cause": "work_blocked",
+                "clears_by": "owner", "deadline_us": 1, "stop": null, "resume_status": "running"});
+            let old = <WaitEvent as kordlet_types::event::EventFamily>::decode("wait.opened", 1, &old).unwrap();
+            let mut folded = EntityDoc {
+                kind: crate::entities::wait::KIND,
+                id: "wait-0".into(),
+                rev: 0,
+                status: None,
+                doc: json!({}),
+            };
+            apply(&mut folded, &old);
+            assert!(folded.doc.get("opened_us").is_none(), "{}", folded.doc);
+            assert_eq!(folded.status.as_deref(), Some("open"));
         }
 
         // With the ladders off the stop names no default and waits for the owner however long it stays open (v1).

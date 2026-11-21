@@ -62,6 +62,7 @@ fn seed(journal: &kordlet_journal::Journal) {
             }),
         }),
         resume_status: Some("implementing".into()),
+        opened_us: Some(T0),
     };
     // The wait as `wait.opened` folds it.
     let mut doc = serde_json::to_value(&opened).unwrap();

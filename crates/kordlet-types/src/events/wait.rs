@@ -173,6 +173,11 @@ pub struct WaitOpened {
     /// The run's status before it parked, restored when the wait clears.
     #[serde(default)]
     pub resume_status: Option<String>,
+    /// When the wait opened, microseconds since the epoch: how long a stop went unanswered is said from it. Left out
+    /// of a payload that has none, so a payload written before the field existed reads back and re-serialises
+    /// unchanged, and a release that does not know the field ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_us: Option<i64>,
 }
 
 /// A wait was cleared.
@@ -311,6 +316,7 @@ mod tests {
                 deadline_us: Some(1),
                 stop: Some(stop),
                 resume_status: Some("merging".into()),
+                opened_us: Some(1),
             })),
             WaitEvent::Cleared(WaitCleared {
                 wait_id: "wait-1".into(),
@@ -336,5 +342,34 @@ mod tests {
         assert_eq!(StopClass::ALL.len(), 6);
         assert_eq!(WaitKind::ALL.len(), 11);
         assert_eq!(serde_json::to_value(StopClass::Budget).unwrap(), "owner.budget");
+    }
+
+    // STOP-REMINDERS-01 (R13): `opened_us` is additive. A payload written before the field existed decodes to `None`
+    // and re-serialises to the same bytes; one that has it keeps it; and a decoder that does not know a field (the
+    // previous release reading this one's payload, played here by a key this release does not know) still reads it.
+    #[test]
+    fn the_opened_time_is_additive_and_an_old_payload_keeps_its_bytes() {
+        let old = serde_json::json!({"wait_id": "wait-1", "run_id": "run-1", "step_id": null, "kind": "owner",
+            "cause": "recovery_stopped", "clears_by": "owner", "deadline_us": 5, "stop": null,
+            "resume_status": "running"});
+        let decoded = WaitEvent::decode("wait.opened", WAIT_VER, &old).unwrap();
+        let WaitEvent::Opened(o) = &decoded else {
+            panic!("not an opened wait: {decoded:?}");
+        };
+        assert_eq!(o.opened_us, None);
+        assert_eq!(
+            crate::canonical_json(&decoded.payload()),
+            crate::canonical_json(&old),
+            "an old payload keeps its bytes"
+        );
+        let mut new = old.clone();
+        new["opened_us"] = serde_json::json!(4);
+        let WaitEvent::Opened(o) = WaitEvent::decode("wait.opened", WAIT_VER, &new).unwrap() else {
+            panic!("not an opened wait");
+        };
+        assert_eq!(o.opened_us, Some(4));
+        let mut newer = new.clone();
+        newer["a_later_field"] = serde_json::json!({"x": 1});
+        assert!(WaitEvent::decode("wait.opened", WAIT_VER, &newer).is_ok());
     }
 }

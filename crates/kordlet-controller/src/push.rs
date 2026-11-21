@@ -6,8 +6,9 @@
 //! A push carries an opaque id and a fixed title only, never card or run text: the phone opens the hub to read the
 //! rest. Each fixed title stands for one kind ([`kind_of`]), which the phone app uses to open the right screen. With
 //! `waits_stops` an owner stop (`wait.opened`) pushes as a blocked run does, and a stop that names a recovery default
-//! (`recovery_ladders`) says in Kordlet's own words what happens by itself and when; a default the policy took because
-//! nobody answered pushes once more ([`push_for`]).
+//! (`recovery_ladders`) says in Kordlet's own words what happens by itself and when; the stop's first two reminders
+//! (15 minutes and 2 hours) push again with the time left; a default the policy took because nobody answered pushes
+//! once more and says how long nobody answered ([`push_for`]).
 //!
 //! The encryption (RFC 8291) and the VAPID token live in `kordlet_api::v2::push`, the crate with the cryptography;
 //! the binary installs that [`Sender`] at start ([`install`]). The service sends only while this controller holds
@@ -70,20 +71,28 @@ pub const APPROVAL_TITLE: &str = "An approval is waiting for you";
 /// The title of a recovery default the policy took because nobody answered its stop (`recovery_ladders`), before the
 /// default's fixed label.
 pub const DEFAULT_TAKEN_TITLE: &str = "Nobody answered, so Kordlet took its default";
+/// A taken default whose stop recorded when it opened says how long nobody answered: "After 1 h <this>", then the
+/// default's fixed label.
+pub const DEFAULT_TAKEN_AFTER: &str = "without an answer, Kordlet took its default";
+/// The generic title of a reminder of an owner stop nobody answered yet (`wait.escalated`: 15 minutes, then 2 hours).
+pub const REMINDER_TITLE: &str = "A run still needs you";
+/// The reminders that push: the first (15 minutes) and the second (2 hours). Later ones belong to the daily digest.
+pub const PUSHED_REMINDERS: u64 = 2;
 
 /// The kind a push's fixed title stands for, as the phone app reads it (`mobile/src/push/payload.ts`): `run` for a
-/// blocked run or an owner stop, with or without the default it names, and for a default the policy took (the id a
-/// run id); `approval` for a waiting approval (the id an approval id). Any other title, such as the sentinel's page,
-/// has no kind, and the phone opens its inbox.
+/// blocked run or an owner stop and its reminders, with or without the default it names, and for a default the
+/// policy took (the id a run id); `approval` for a waiting approval (the id an approval id). Any other title, such as
+/// the sentinel's page, has no kind, and the phone opens its inbox.
 pub fn kind_of(body: &PushBody) -> Option<&'static str> {
     let title = body.title.as_str();
+    let with_default = |base: &str| title.strip_prefix(base).is_some_and(|rest| rest.starts_with(". "));
     match title {
-        BLOCKED_TITLE => Some("run"),
+        BLOCKED_TITLE | REMINDER_TITLE => Some("run"),
         APPROVAL_TITLE => Some("approval"),
-        _ if title
-            .strip_prefix(BLOCKED_TITLE)
-            .is_some_and(|rest| rest.starts_with(". "))
-            || title.starts_with(DEFAULT_TAKEN_TITLE) =>
+        _ if with_default(BLOCKED_TITLE)
+            || with_default(REMINDER_TITLE)
+            || title.starts_with(DEFAULT_TAKEN_TITLE)
+            || (title.starts_with("After ") && title.contains(DEFAULT_TAKEN_AFTER)) =>
         {
             Some("run")
         }
@@ -116,10 +125,11 @@ fn span_words(us: i64) -> String {
     }
 }
 
-/// The title of an owner stop `stop` opened at `at`: the generic [`BLOCKED_TITLE`], and, when the stop names a
-/// default (`recovery_ladders`), what Kordlet does by itself and when if nobody answers, in Kordlet's own words: the
-/// remedy's fixed label and the time left, nothing from the stop's text.
-fn stop_title(stop: &Value, at: TsUs) -> String {
+/// The title of an owner stop `stop` at `at` (when it opened, or a reminder of it): the generic `base`
+/// ([`BLOCKED_TITLE`] or [`REMINDER_TITLE`]), and, when the stop names a default (`recovery_ladders`), what Kordlet
+/// does by itself and when if nobody answers, in Kordlet's own words: the remedy's fixed label and the time left,
+/// nothing from the stop's text.
+fn stop_title(base: &str, stop: &Value, at: TsUs) -> String {
     let default = stop.get("default").filter(|d| !d.is_null());
     let label = default
         .and_then(|d| d.get("remedy"))
@@ -138,9 +148,31 @@ fn stop_title(stop: &Value, at: TsUs) -> String {
                 .next()
                 .map(|c| c.to_lowercase().chain(chars).collect())
                 .unwrap_or_default();
-            format!("{BLOCKED_TITLE}. If nobody answers, Kordlet will {lower} {until}")
+            format!("{base}. If nobody answers, Kordlet will {lower} {until}")
         }
-        _ => BLOCKED_TITLE.to_string(),
+        _ => base.to_string(),
+    }
+}
+
+/// The notice of a default the policy took at `at` for the stop `doc` (the wait's document, if still known): its fixed
+/// label, and how long nobody answered when the wait recorded when it opened (`opened_us`).
+fn default_taken_title(doc: Option<&Value>, at: TsUs) -> String {
+    let label = doc
+        .and_then(|d| d.pointer("/stop/default/remedy"))
+        .and_then(Value::as_str)
+        .and_then(default_label);
+    let waited = doc
+        .and_then(|d| d.get("opened_us"))
+        .and_then(Value::as_i64)
+        .filter(|opened| *opened <= at.0)
+        .map(|opened| span_words(at.0 - opened));
+    let head = match waited {
+        Some(span) => format!("After {span} {DEFAULT_TAKEN_AFTER}"),
+        None => DEFAULT_TAKEN_TITLE.to_string(),
+    };
+    match label {
+        Some(label) => format!("{head}: {label}"),
+        None => head,
     }
 }
 
@@ -250,12 +282,15 @@ fn prune(journal: &Journal, gone: Vec<(String, String)>) -> Result<usize, String
 }
 
 /// The push an event committed at `at` calls for, if any: a fixed title and an opaque id, nothing else from the event.
-/// `wait` reads a wait's stored document by id (the live state's), for a default the policy took.
+/// `wait` reads a wait's stored document by id (the live state's), for a reminder and for a default the policy took.
 ///
 /// With `waits_stops` a stop opens on `wait.opened` instead of `run.blocked`: it pushes the run's id and the generic
 /// title, which for a stop that names a default (`recovery_ladders`) also says what Kordlet does by itself and when.
-/// A default the policy took because nobody answered (`wait.acted`, action `default` by `policy`) pushes once more, so
-/// the owner learns what was done instead of finding the stop gone. Neither event exists with those flags off.
+/// The first two reminders of a stop nobody answered (`wait.escalated`, 15 minutes and 2 hours) push the run's id and
+/// [`REMINDER_TITLE`], with the time left to the default when the stop names one. A default the policy took because
+/// nobody answered (`wait.acted`, action `default` by `policy`) pushes once more, so the owner learns what was done
+/// instead of finding the stop gone, and says how long nobody answered when the wait recorded when it opened. None of
+/// these events exists with those flags off.
 pub fn push_for(
     kind: &str,
     stream: &str,
@@ -270,19 +305,31 @@ pub fn push_for(
         // An owner stop; a wait the controller clears by itself pushes nothing.
         "wait.opened" => {
             let stop = payload.get("stop").filter(|s| !s.is_null())?;
-            owned = stop_title(stop, at);
+            owned = stop_title(BLOCKED_TITLE, stop, at);
+            (field("/run_id")?, owned.as_str())
+        }
+        // A reminder of an owner stop nobody answered: the first two push; a stop answered or cleared since pushes
+        // nothing. Only `escalate` writes the event, and only for an open stop.
+        "wait.escalated" => {
+            let level = payload.get("level").and_then(Value::as_u64)?;
+            if !(1..=PUSHED_REMINDERS).contains(&level) {
+                return None;
+            }
+            let doc = field("/wait_id").and_then(wait);
+            if doc
+                .as_ref()
+                .is_some_and(|d| d.get("status").and_then(Value::as_str) != Some("open"))
+            {
+                return None;
+            }
+            owned = match doc.as_ref().and_then(|d| d.get("stop")).filter(|s| !s.is_null()) {
+                Some(stop) => stop_title(REMINDER_TITLE, stop, at),
+                None => REMINDER_TITLE.to_string(),
+            };
             (field("/run_id")?, owned.as_str())
         }
         "wait.acted" if field("/action") == Some("default") && field("/by") == Some("policy") => {
-            let label = field("/wait_id").and_then(wait).and_then(|doc| {
-                doc.pointer("/stop/default/remedy")
-                    .and_then(Value::as_str)
-                    .and_then(default_label)
-            });
-            owned = match label {
-                Some(label) => format!("{DEFAULT_TAKEN_TITLE}: {label}"),
-                None => DEFAULT_TAKEN_TITLE.to_string(),
-            };
+            owned = default_taken_title(field("/wait_id").and_then(wait).as_ref(), at);
             (field("/run_id")?, owned.as_str())
         }
         // v1's approval recorded on a run: a deploy waiting for the owner, a participant's deploy request included.
@@ -578,6 +625,149 @@ mod tests {
         assert!(push_for("wait.acted", "w", &acted("default", "owner"), AT, &wait).is_none());
         assert!(push_for("wait.acted", "w", &acted("retry", "policy"), AT, &wait).is_none());
         assert!(push_for("wait.cleared", "w", &acted("default", "policy"), AT, &wait).is_none());
+    }
+
+    /// The live document of the owner stop `stop_opened(default)` after the domain folded its `wait.opened` (opened at
+    /// `opened`, if recorded) and `escalations` reminders, as the push service reads it.
+    fn folded_stop(default: Option<Value>, opened: Option<TsUs>, escalations: u32) -> Value {
+        use kordlet_types::events::wait::{WaitEscalated, WaitEvent, WaitOpened};
+        let mut payload = stop_opened(default);
+        if let Some(at) = opened {
+            payload["opened_us"] = json!(at.0);
+        }
+        let opened: WaitOpened = serde_json::from_value(payload).unwrap();
+        let mut doc = kordlet_types::EntityDoc {
+            kind: kordlet_domain::entities::wait::KIND,
+            id: "wait-1".into(),
+            rev: 0,
+            status: None,
+            doc: json!({}),
+        };
+        kordlet_domain::apply(
+            &mut doc,
+            &kordlet_types::Event::Wait(WaitEvent::Opened(Box::new(opened))),
+        );
+        for level in 1..=escalations {
+            let reminder = WaitEscalated {
+                wait_id: "wait-1".into(),
+                run_id: "run-7".into(),
+                level,
+                next_us: None,
+            };
+            kordlet_domain::apply(&mut doc, &kordlet_types::Event::Wait(WaitEvent::Escalated(reminder)));
+        }
+        doc.doc
+    }
+
+    fn escalated(level: u32) -> Value {
+        json!({"wait_id": "wait-1", "run_id": "run-7", "level": level, "next_us": null})
+    }
+
+    // STOP-REMINDERS-01: under `waits_stops` an owner stop nobody answered is escalated at 15 minutes and at 2 hours;
+    // both reminders push the run's id and a generic title, with the time left to the stop's default when it names
+    // one, in Kordlet's own words only. A later reminder (the daily digest's), or a stop answered since, pushes
+    // nothing.
+    #[test]
+    fn the_reminders_of_an_unanswered_stop_push_with_the_time_left_to_its_default() {
+        let opened = TsUs(AT.0 - 15 * 60 * TsUs::SECOND);
+        // The default is due an hour after the stop opened: 45 minutes are left at the first reminder.
+        let default =
+            json!({"remedy": "repair_turn", "label": "SECRET-LABEL", "at_us": opened.0 + 3600 * TsUs::SECOND});
+        let doc = folded_stop(Some(default), Some(opened), 1);
+        let wait = |id: &str| (id == "wait-1").then(|| doc.clone());
+        let first = push_for("wait.escalated", "wait:wait-1", &escalated(1), AT, &wait).unwrap();
+        assert_eq!(first.id, "run-7");
+        assert_eq!(
+            first.title,
+            "A run still needs you. If nobody answers, Kordlet will start a repair turn in 45 min"
+        );
+        assert_eq!(kind_of(&first), Some("run"), "the phone opens the run");
+        // The second reminder, two hours later: the default is due by now.
+        let later = TsUs(AT.0 + 2 * 3600 * TsUs::SECOND);
+        let second = push_for("wait.escalated", "wait:wait-1", &escalated(2), later, &wait).unwrap();
+        assert!(
+            second.title.ends_with("will start a repair turn shortly"),
+            "{}",
+            second.title
+        );
+        // A stop that names no default: the generic reminder.
+        let plain_doc = folded_stop(None, Some(opened), 2);
+        let plain_wait = |_: &str| Some(plain_doc.clone());
+        for level in [1, 2] {
+            let body = push_for("wait.escalated", "w", &escalated(level), later, &plain_wait).unwrap();
+            assert_eq!((body.id.as_str(), body.title.as_str()), ("run-7", REMINDER_TITLE));
+            assert_eq!(kind_of(&body), Some("run"));
+        }
+        // The wait's document not known: the generic reminder still goes out.
+        let none = |_: &str| None;
+        let bare = push_for("wait.escalated", "w", &escalated(1), AT, &none).unwrap();
+        assert_eq!(bare.title, REMINDER_TITLE);
+        for b in [&first, &second, &bare] {
+            let text = serde_json::to_string(b).unwrap();
+            assert!(!text.contains("SECRET"), "{text}");
+            assert!(b.title.chars().count() <= 120, "{}", b.title);
+        }
+        // The daily digest's reminders do not push one by one, nor does a malformed one.
+        assert!(push_for("wait.escalated", "w", &escalated(3), later, &wait).is_none());
+        assert!(
+            push_for(
+                "wait.escalated",
+                "w",
+                &json!({"wait_id": "wait-1", "run_id": "run-7"}),
+                AT,
+                &wait
+            )
+            .is_none()
+        );
+        // Answered or cleared since: nothing.
+        let mut cleared = doc.clone();
+        cleared["status"] = json!("cleared");
+        let gone = |_: &str| Some(cleared.clone());
+        assert!(push_for("wait.escalated", "w", &escalated(1), AT, &gone).is_none());
+    }
+
+    // STOP-REMINDERS-01: the wait records when it opened, so the notice of a default the policy took says how long
+    // nobody answered; a wait opened before the field existed keeps the earlier notice.
+    #[test]
+    fn a_default_taken_by_the_policy_says_how_long_nobody_answered() {
+        let opened = TsUs(AT.0 - 3600 * TsUs::SECOND);
+        let doc = folded_stop(
+            Some(json!({"remedy": "repair_turn", "label": "SECRET-LABEL", "at_us": AT.0})),
+            Some(opened),
+            2,
+        );
+        let wait = |_: &str| Some(doc.clone());
+        let acted = json!({"wait_id": "wait-1", "run_id": "run-7", "action": "default", "by": "policy"});
+        let body = push_for("wait.acted", "wait:wait-1", &acted, AT, &wait).unwrap();
+        assert_eq!(body.id, "run-7");
+        assert_eq!(
+            body.title,
+            "After 1 h without an answer, Kordlet took its default: Start a repair turn"
+        );
+        assert_eq!(kind_of(&body), Some("run"));
+        assert!(!serde_json::to_string(&body).unwrap().contains("SECRET"));
+        // Without a label the notice still says how long.
+        let no_default = folded_stop(None, Some(TsUs(AT.0 - 90 * 60 * TsUs::SECOND)), 0);
+        let wait = |_: &str| Some(no_default.clone());
+        let body = push_for("wait.acted", "w", &acted, AT, &wait).unwrap();
+        assert_eq!(
+            body.title,
+            "After 1 h 30 min without an answer, Kordlet took its default"
+        );
+        assert_eq!(kind_of(&body), Some("run"));
+        // A wait opened before the field existed: as before.
+        let old = folded_stop(
+            Some(json!({"remedy": "repair_turn", "label": "x", "at_us": AT.0})),
+            None,
+            1,
+        );
+        assert!(old.get("opened_us").is_none());
+        let wait = |_: &str| Some(old.clone());
+        let body = push_for("wait.acted", "w", &acted, AT, &wait).unwrap();
+        assert_eq!(
+            body.title,
+            "Nobody answered, so Kordlet took its default: Start a repair turn"
+        );
     }
 
     #[test]
