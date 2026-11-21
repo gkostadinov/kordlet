@@ -2173,19 +2173,19 @@ pub fn clean_entries(
 }
 
 /// The parts of v1's `steer_block_reason` (`swarmhub/live.py`) that the job document answers, in v1's order and
-/// wording; the last check, a read of the live transcript, stays with the route.
-fn steer_block_on_document(job: &Map<String, Value>) -> Option<&'static str> {
+/// wording; the last check, a read of the live transcript, stays with the route. `limit` is the steering cap in force
+/// ([`crate::config::steer_limit`]: v1's 10 unless `SteerLimit` lets the configuration set it).
+fn steer_block_on_document(job: &Map<String, Value>, limit: usize) -> Option<String> {
     const STEERABLE: [&str; 4] = ["implement", "plan", "review", "answer"];
-    const MAX_STEERS: usize = 10;
     if job.get("status").and_then(Value::as_str) != Some("running") {
-        return Some("The agent is not running");
+        return Some("The agent is not running".into());
     }
     let stage = job.get("stage").and_then(Value::as_str).unwrap_or("");
     if !STEERABLE.contains(&stage) || !job.get("harness").is_some_and(truthy) {
-        return Some("Trusted command stages cannot be steered");
+        return Some("Trusted command stages cannot be steered".into());
     }
     if job.get("evidence_only").is_some_and(truthy) {
-        return Some("Context-only answers cannot be steered");
+        return Some("Context-only answers cannot be steered".into());
     }
     let live = job
         .get("steering")
@@ -2194,8 +2194,8 @@ fn steer_block_on_document(job: &Map<String, Value>) -> Option<&'static str> {
         .flatten()
         .filter(|s| matches!(s.get("status").and_then(Value::as_str), Some("pending" | "applied")))
         .count();
-    if live >= MAX_STEERS {
-        return Some("This agent already received the maximum of 10 steering messages");
+    if live >= limit {
+        return Some(crate::config::steer_limit_reason(limit));
     }
     None
 }
@@ -2250,8 +2250,9 @@ pub fn steer(ctx: &mut Ctx<'_>, job_id: &str, body: &Map<String, Value>) -> Resu
     // v1 checks the block reason inside its lock. The route checked it on a snapshot, so the parts that the job
     // document answers are checked again here, against the state this decision commits on: a job that finished
     // meanwhile, or a concurrent steer that reached the limit, is refused instead of left pending for good.
-    if let Some(reason) = steer_block_on_document(&job) {
-        return Err(Rejection::Conflict(reason.to_string()));
+    let limit = crate::config::steer_limit(ctx.flags, ctx.config);
+    if let Some(reason) = steer_block_on_document(&job, limit) {
+        return Err(Rejection::Conflict(reason));
     }
     let now = ctx.now;
     let steer_id = kordlet_types::new_id("steer", now, ctx.entropy);
@@ -3506,25 +3507,84 @@ mod tests {
             }
             job
         };
-        assert_eq!(steer_block_on_document(&running(json!({}))), None);
+        assert_eq!(steer_block_on_document(&running(json!({})), 10), None);
         let finished = body(json!({"status": "done", "stage": "implement", "harness": "codex"}));
-        assert_eq!(steer_block_on_document(&finished), Some("The agent is not running"));
+        assert_eq!(
+            steer_block_on_document(&finished, 10).as_deref(),
+            Some("The agent is not running")
+        );
         let full: Vec<Value> = (0..10)
             .map(|i| json!({"status": if i % 2 == 0 { "pending" } else { "applied" }}))
             .collect();
         assert_eq!(
-            steer_block_on_document(&running(json!({"steering": full}))),
+            steer_block_on_document(&running(json!({"steering": full.clone()})), 10).as_deref(),
             Some("This agent already received the maximum of 10 steering messages")
         );
-        let settled: Vec<Value> = (0..10).map(|_| json!({"status": "rejected"})).collect();
-        assert_eq!(steer_block_on_document(&running(json!({"steering": settled}))), None);
+        // `SteerLimit`: a configured cap above 10 lets the eleventh through and refuses at its own count.
         assert_eq!(
-            steer_block_on_document(&running(json!({"stage": "test"}))),
+            steer_block_on_document(&running(json!({"steering": full.clone()})), 12),
+            None
+        );
+        let twelve: Vec<Value> = (0..12).map(|_| json!({"status": "applied"})).collect();
+        assert_eq!(
+            steer_block_on_document(&running(json!({"steering": twelve})), 12).as_deref(),
+            Some("This agent already received the maximum of 12 steering messages")
+        );
+        let settled: Vec<Value> = (0..10).map(|_| json!({"status": "rejected"})).collect();
+        assert_eq!(
+            steer_block_on_document(&running(json!({"steering": settled})), 10),
+            None
+        );
+        assert_eq!(
+            steer_block_on_document(&running(json!({"stage": "test"})), 10).as_deref(),
             Some("Trusted command stages cannot be steered")
         );
         assert_eq!(
-            steer_block_on_document(&running(json!({"evidence_only": true}))),
+            steer_block_on_document(&running(json!({"evidence_only": true})), 10).as_deref(),
             Some("Context-only answers cannot be steered")
+        );
+    }
+
+    // `SteerLimit` off: the eleventh steer is refused with v1's text whatever the configuration says. On, the
+    // configured cap applies to the writer's own check.
+    #[test]
+    fn the_steer_cap_is_v1s_unless_steer_limit_lets_the_configuration_raise_it() {
+        let steer_n = |w: &mut World, n: usize| {
+            let body = body(json!({"text": format!("note {n}")}));
+            crate::lease::steer(&mut w.ctx(), "job-1", &body)
+        };
+        let fill = |w: &mut World| {
+            w.running("job-1", "worker-1", "tok-1");
+            let mut job = dict(&w.view.step("job-1").unwrap());
+            job.insert("harness".into(), json!("codex"));
+            job.insert(
+                "steering".into(),
+                Value::Array((0..10).map(|_| json!({"status": "applied"})).collect()),
+            );
+            w.view.put(&Step::from_v1(&Value::Object(job)).unwrap());
+        };
+        let mut off = World::new();
+        off.config.v1.insert("steer_limit".into(), json!(12));
+        fill(&mut off);
+        assert_eq!(
+            steer_n(&mut off, 11).err(),
+            Some(Rejection::Conflict(
+                "This agent already received the maximum of 10 steering messages".into()
+            ))
+        );
+        let mut on = World::new();
+        on.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::SteerLimit]);
+        on.config.v1.insert("steer_limit".into(), json!(12));
+        fill(&mut on);
+        for n in 11..=12 {
+            let decision = steer_n(&mut on, n).expect("under the configured cap");
+            on.commit(&decision);
+        }
+        assert_eq!(
+            steer_n(&mut on, 13).err(),
+            Some(Rejection::Conflict(
+                "This agent already received the maximum of 12 steering messages".into()
+            ))
         );
     }
 }

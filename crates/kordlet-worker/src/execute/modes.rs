@@ -540,6 +540,32 @@ pub fn session_sandbox(
     })
 }
 
+/// `EnvAllowlist` (`ARCHITECTURE.md` 10.1): a new enrollment's session environment starts from nothing plus an
+/// allowlist instead of the worker's stripped environment: the base set of [`EnvSpec::Allowlist`] (`PATH`, `HOME`,
+/// locale, temporary directory, what Windows needs), the names the enrollment declares in `allow_env` and `pass_env`,
+/// and, applied later by the caller, the job's own variables. Never a provider key, even when declared.
+///
+/// `env` is what [`session_sandbox`] chose; it is returned unchanged for an imported enrollment, for an undeclared
+/// enrollment on a worker whose default is `bypass` (it runs like an imported one), and for an owner-marked full
+/// inheritance (`InheritFull`, badged): those keep the stripped (or full) environment.
+pub fn allowlisted_env(local: &Value, imported: bool, node: NodeSandbox, env: EnvSpec) -> EnvSpec {
+    let undeclared = local.get("sandbox").and_then(Value::as_str).is_none();
+    if imported || (node.default_bypass && undeclared) || matches!(env, EnvSpec::InheritFull) {
+        return env;
+    }
+    let mut names: Vec<String> = Vec::new();
+    for key in ["allow_env", "pass_env"] {
+        for name in local.get(key).and_then(Value::as_array).into_iter().flatten() {
+            if let Some(name) = name.as_str().map(str::trim).filter(|n| !n.is_empty())
+                && !names.iter().any(|n| n.eq_ignore_ascii_case(name))
+            {
+                names.push(name.to_string());
+            }
+        }
+    }
+    EnvSpec::Allowlist(names)
+}
+
 /// Registration point: a stage this worker does not run (v1 "Unsupported job stage").
 pub fn run(job: &Job, ctx: &mut JobCtx) -> JobResult {
     let _ = ctx;
@@ -820,6 +846,59 @@ mod tests {
         assert!(os.profile.is_some());
         assert_eq!(os.label, "kordlet_os:read_only");
         assert!(matches!(os.env, EnvSpec::InheritStrippedWith { .. }));
+    }
+
+    // `EnvAllowlist`: a new enrollment's session gets the base set plus its declared names; an imported enrollment, an
+    // undeclared one on a bypass-default worker and an owner-marked full inheritance keep what they had. The built
+    // environment never carries an undeclared or a provider-key variable, and the job's variables still come last.
+    #[test]
+    fn with_the_env_allowlist_a_new_enrollment_gets_only_the_base_set_and_its_declared_names() {
+        let os = NodeSandbox {
+            provider_tool_attested: false,
+            kordlet_os_supported: true,
+            default_bypass: false,
+        };
+        let local = json!({"allow_env": ["DEMO_REGION", " "], "pass_env": ["DEMO_TOKEN", "demo_region"]});
+        let stripped = EnvSpec::stripped(vec!["DEMO_TOKEN".into()]);
+        let env = allowlisted_env(&local, false, os, stripped.clone());
+        assert_eq!(env, EnvSpec::Allowlist(vec!["DEMO_REGION".into(), "DEMO_TOKEN".into()]));
+        assert_eq!(allowlisted_env(&local, true, os, stripped.clone()), stripped);
+        let bypass_default = NodeSandbox {
+            default_bypass: true,
+            ..os
+        };
+        assert_eq!(
+            allowlisted_env(&local, false, bypass_default, stripped.clone()),
+            stripped
+        );
+        let declared = json!({"sandbox": "kordlet_os", "allow_env": ["DEMO_REGION"]});
+        assert_eq!(
+            allowlisted_env(&declared, false, bypass_default, stripped.clone()),
+            EnvSpec::Allowlist(vec!["DEMO_REGION".into()])
+        );
+        assert_eq!(
+            allowlisted_env(&local, false, os, EnvSpec::InheritFull),
+            EnvSpec::InheritFull
+        );
+        let service = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/user"),
+            ("LC_ALL", "C"),
+            ("DEMO_REGION", "eu"),
+            ("DEMO_TOKEN", "t-1"),
+            ("OTHER_SETTING", "x"),
+            ("ANTHROPIC_API_KEY", "k"),
+        ];
+        let job = kordlet_proc::env::JobVars {
+            metadata: vec![("KORDLET_JOB_ID".into(), "job-1".into())],
+            ..Default::default()
+        };
+        let built = kordlet_proc::env::build_env(&env.with_job(job), service, &Default::default());
+        let names: Vec<String> = built.iter().map(|(n, _)| n.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            names,
+            ["PATH", "HOME", "LC_ALL", "DEMO_REGION", "DEMO_TOKEN", "KORDLET_JOB_ID"]
+        );
     }
 
     #[test]

@@ -454,6 +454,8 @@ fn run_in(
             job_id: job.id.clone(),
             confine: (payload.mode == Mode::Workspace).then(|| confinement(host, settings, dir)),
             resume: None,
+            env_allowlist: super::agent::job_env_allowlist(spec),
+            steer_cap: None,
         },
         ctx,
     );
@@ -731,6 +733,9 @@ fn run_login(host: &WorkerHost, call: &LoginReplay, ctx: &JobCtx) -> LoginOutcom
             job_id: call.title.clone(),
             confine: Some(confine),
             resume: None,
+            // A replay's environment is the stripped one its sandbox chose, as before.
+            env_allowlist: false,
+            steer_cap: None,
         },
         ctx,
     );

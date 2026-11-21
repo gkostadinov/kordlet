@@ -56,6 +56,12 @@ pub const STALL_WATCHDOG_KEY: &str = "stall_watchdog";
 /// The key of the claim reply that gives the attempt a warm worktree of the project's mirror (`WarmWorktrees`;
 /// `kordlet_targets::worktree::checkout::JobSpec::warm_worktrees` reads it).
 pub const WARM_WORKTREES_KEY: &str = "warm_worktrees";
+/// The key of the claim reply that tells the worker to build its agent sessions' environments from an allowlist
+/// (`EnvAllowlist`; `kordlet_worker::execute::agent::ENV_ALLOWLIST_KEY` holds the same literal).
+pub const ENV_ALLOWLIST_KEY: &str = "env_allowlist";
+/// The key of the claim reply that carries the steering cap of the job's sessions (`SteerLimit`, the configured cap of
+/// [`crate::config::steer_limit`]; `kordlet_worker::execute::agent::STEER_LIMIT_KEY` holds the same literal).
+pub const STEER_LIMIT_KEY: &str = "steer_limit";
 
 /// The project configuration a claimed step carries to its worker (`controller.py:871`).
 pub const PROJECT_CONFIG_KEYS: [&str; 16] = [
@@ -736,6 +742,19 @@ fn grant(
     claimed.remove(WARM_WORKTREES_KEY);
     if work.ctx.flags.on(kordlet_types::Flag::WarmWorktrees) {
         claimed.insert(WARM_WORKTREES_KEY.into(), Value::Bool(true));
+    }
+    // `EnvAllowlist`: the worker builds a new enrollment's agent environment from the base set and the names the
+    // enrollment declares, instead of the stripped inherited one. Only in the reply; off, the claim is v1's.
+    claimed.remove(ENV_ALLOWLIST_KEY);
+    if work.ctx.flags.on(kordlet_types::Flag::EnvAllowlist) {
+        claimed.insert(ENV_ALLOWLIST_KEY.into(), Value::Bool(true));
+    }
+    // `SteerLimit`: the steering cap the worker's sessions take, the same cap the steer command checks. Only in the
+    // reply; off, there is none and the worker keeps v1's 10.
+    claimed.remove(STEER_LIMIT_KEY);
+    if work.ctx.flags.on(kordlet_types::Flag::SteerLimit) {
+        let limit = work.with(|c| crate::config::steer_limit(c.flags, c.config));
+        claimed.insert(STEER_LIMIT_KEY.into(), Value::from(limit));
     }
     // `LeadSession`: a repair or integration is a turn of the run's lead session: where to resume it (for the worker
     // it lives on), the handoff brief and the merged findings. Only in the reply; off, the claim is v1's.
@@ -1445,6 +1464,37 @@ mod tests {
         let granted = job_of(&take(&mut off, "worker-1", &fake)).expect("granted");
         assert!(granted.get(STALL_WATCHDOG_KEY).is_none(), "{granted}");
         assert!(granted.get(WARM_WORKTREES_KEY).is_none(), "{granted}");
+    }
+
+    // `EnvAllowlist` and `SteerLimit` ride on the claim reply only: the allowlist switch, and the cap the steer command
+    // checks (the configured one, or v1's 10 when none is set). Off, the reply has neither key, whatever the stored step
+    // or the configuration holds. The worker reads the same literals.
+    #[test]
+    fn the_env_allowlist_and_the_steer_limit_ride_on_the_claim_reply_only() {
+        assert_eq!(ENV_ALLOWLIST_KEY, "env_allowlist");
+        assert_eq!(STEER_LIMIT_KEY, "steer_limit");
+        let fake = Fake::default();
+        let mut w = world();
+        w.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::EnvAllowlist, kordlet_types::Flag::SteerLimit]);
+        w.config.v1.insert(crate::config::STEER_LIMIT_KEY.into(), json!(25));
+        queued(&mut w, "job-1", "plan", json!("codex"));
+        let granted = job_of(&take(&mut w, "worker-1", &fake)).expect("granted");
+        assert_eq!(granted[ENV_ALLOWLIST_KEY], json!(true));
+        assert_eq!(granted[STEER_LIMIT_KEY], json!(25));
+        let step = w.view.step("job-1").unwrap().to_v1();
+        assert!(step.get(ENV_ALLOWLIST_KEY).is_none() && step.get(STEER_LIMIT_KEY).is_none());
+        let mut unset = world();
+        unset.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::SteerLimit]);
+        queued(&mut unset, "job-1", "plan", json!("codex"));
+        let granted = job_of(&take(&mut unset, "worker-1", &fake)).expect("granted");
+        assert_eq!(granted[STEER_LIMIT_KEY], json!(10));
+        assert!(granted.get(ENV_ALLOWLIST_KEY).is_none(), "{granted}");
+        let mut off = world();
+        off.config.v1.insert(crate::config::STEER_LIMIT_KEY.into(), json!(25));
+        queued(&mut off, "job-1", "plan", json!("codex"));
+        let granted = job_of(&take(&mut off, "worker-1", &fake)).expect("granted");
+        assert!(granted.get(ENV_ALLOWLIST_KEY).is_none(), "{granted}");
+        assert!(granted.get(STEER_LIMIT_KEY).is_none(), "{granted}");
     }
 
     // The reply of a `QuotaDispatch` grant names the account it reserved the attempt on, for the worker's session

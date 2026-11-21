@@ -289,6 +289,9 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
             job_id: job.id.clone(),
             confine: None,
             resume: None,
+            env_allowlist: crate::execute::agent::job_env_allowlist(spec),
+            // An evidence answer is never steered.
+            steer_cap: None,
         },
         ctx,
     );

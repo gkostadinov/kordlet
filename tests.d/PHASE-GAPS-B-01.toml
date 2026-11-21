@@ -1,0 +1,7 @@
+# Rust tests added by work package PHASE-GAPS-B-01 (the flags EnvAllowlist and SteerLimit given production callers, and acceptance gaps of phases 5 to 8 closed), per crate. See docs/v2/README.md.
+package = "PHASE-GAPS-B-01"
+
+[added]
+kordlet-domain = 3
+kordlet-compat-v1 = 1
+kordlet-worker = 2
