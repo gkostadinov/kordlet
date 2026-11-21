@@ -1025,6 +1025,19 @@ fn now_s() -> f64 {
     kordlet_proc::continuous_us() as f64 / 1_000_000.0
 }
 
+/// Creates an empty file only its owner can read (0600 on POSIX; on Windows it takes the private directory's
+/// protected DACL), refusing one that already exists. v1: `Path.touch(mode=0o600)` in a private temporary directory.
+fn touch_private(path: &Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map(drop)
+}
+
 impl<'a> Probes<'a> {
     fn new(settings: &Map<String, Value>, opts: &'a AssessOpts<'a>) -> Result<Self, PreflightError> {
         let timeout = match settings.get("timeout_s") {
@@ -1071,7 +1084,11 @@ impl<'a> Probes<'a> {
             ("global.npmrc", "npm_config_globalconfig"),
         ] {
             let path = dir.join(name);
-            let _ = kordlet_proc::atomic_write(&path, b"", true);
+            // An empty private file in a fresh private directory, as v1 touches it: the probe reads it and it is
+            // removed right after, so it needs no flush to disk. A durable write here (six per assessment) waits
+            // behind other processes' disk flushes, which on a busy machine took seconds each and ran the probes out of
+            // their 20 s budget (`runtime_probe_timeout` with every probe answered at once).
+            let _ = touch_private(&path);
             set.push((variable.into(), path.to_string_lossy().into_owned()));
         }
         let mut req = CommandRequest::new(argv.to_vec(), cwd, Duration::from_secs_f64(remaining.min(3.0)));
@@ -1773,6 +1790,73 @@ mod tests {
         );
         let public = result.public().to_string();
         assert!(!public.contains(&*dir.path().to_string_lossy()));
+    }
+
+    /// [`Scripted`], first checking the probe's npm configuration: two distinct empty files only their owner can read.
+    struct NpmrcChecked(Scripted, Mutex<Vec<String>>);
+
+    impl CommandExec for NpmrcChecked {
+        fn run(
+            &self,
+            req: &CommandRequest,
+            on_line: &mut dyn FnMut(Channel, &str),
+            cancelled: &(dyn Fn() -> bool + Sync),
+        ) -> Result<CommandOutcome, ExecError> {
+            let file = |name: &str| {
+                req.set
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_else(|| panic!("{name} is not set"))
+            };
+            let (user, global) = (file("npm_config_userconfig"), file("npm_config_globalconfig"));
+            assert_ne!(user, global, "npm refuses one file for both");
+            for path in [&user, &global] {
+                let meta = std::fs::symlink_metadata(path).unwrap();
+                assert!(meta.is_file() && meta.len() == 0, "{path}");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{path}");
+                }
+            }
+            self.1.lock().unwrap().extend([user, global]);
+            self.0.run(req, on_line, cancelled)
+        }
+    }
+
+    // Every probe reads its npm configuration from two empty private files of its own (v1 touches them with mode
+    // 0600), which are gone once the probe ran.
+    #[test]
+    fn each_probe_gets_two_empty_private_npm_configurations_removed_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("package.json"), r#"{"engines":{"node":">=20"}}"#).unwrap();
+        let node = fake_node(&dir.path().join("node20"));
+        let exec = NpmrcChecked(
+            Scripted(Mutex::new(vec![
+                ("process.versions.node".into(), ok(), r#"{"version":"20.11.0","arch":"x64","platform":"linux"}"#.into()),
+                ("npm-cli.js".into(), ok(), "10.2.4".into()),
+                ("semver".into(), ok(), r#"{"valid":true,"node":{"contradictory":false},"npm":{"contradictory":false},"compatible":true,"npm_compatible":true}"#.into()),
+            ])),
+            Mutex::new(Vec::new()),
+        );
+        let requirements = read_requirements(&project, &[vec!["node".into(), "test.js".into()]]).unwrap();
+        let settings = json!({"node_path": node.to_string_lossy(), "search_known_roots": false});
+        let result = assess(&requirements, &settings, &opts(&exec, dir.path(), &|| false));
+        assert!(result.ready, "{result:?}");
+        let seen = exec.1.lock().unwrap().clone();
+        assert_eq!(seen.len(), 6, "three probes, two files each");
+        assert_eq!(
+            seen.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            6,
+            "{seen:?}"
+        );
+        assert!(seen.iter().all(|p| !Path::new(p).exists()), "{seen:?}");
+        let path = dir.path().join("touched");
+        touch_private(&path).unwrap();
+        assert!(touch_private(&path).is_err(), "an existing file is refused");
     }
 
     #[test]

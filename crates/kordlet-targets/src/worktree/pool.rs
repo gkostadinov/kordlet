@@ -630,7 +630,7 @@ fn dir_bytes(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::*;
     use crate::worktree::checkout::Git;
@@ -673,8 +673,9 @@ mod tests {
         std::fs::write(origin.join("f0.txt"), "changed\n").unwrap();
         git(&origin, &["commit", "-q", "-am", "next"]);
         let next = git(&origin, &["rev-parse", "HEAD"]);
+        let runner = std::sync::Arc::new(Recording::default());
         let mirror = BareMirror::open(
-            Git::new(&tmp.path().join("state")),
+            Git::with_runner(&tmp.path().join("state"), runner.clone()),
             &project.join("mirror.git"),
             &origin.to_string_lossy(),
         )
@@ -683,9 +684,27 @@ mod tests {
         assert_eq!(mirror.head("main").unwrap(), next);
         let pool = Pool::new(mirror, &project, 2);
         assert_eq!(pool.prepare(&base).unwrap(), 2);
-        let started = Instant::now();
+        // Fast because nothing is checked out anew: a prepared worktree is moved into place and only switched to the
+        // revision it already has. Counted in Git commands, not in seconds, which a loaded machine stretches (one
+        // such allocation took 5 s).
+        let before = runner.0.lock().unwrap().len();
         let card = pool.allocate("card-1", &base).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        let ran: Vec<String> = runner.0.lock().unwrap()[before..]
+            .iter()
+            .map(|c| {
+                c.argv
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        assert!(ran.iter().any(|c| c.contains(" worktree move ")), "{ran:?}");
+        assert!(
+            !ran.iter().any(|c| c.contains(" worktree add ")),
+            "no new checkout: {ran:?}"
+        );
+        assert!(ran.len() <= 3, "a move, a checkout and a clean: {ran:?}");
         assert_eq!(pool.prepared().len(), 1, "it took a prepared worktree");
         assert_eq!(git(&card, &["rev-parse", "HEAD"]), base);
         // The agent edits; the card keeps its worktree and moves to a new base.

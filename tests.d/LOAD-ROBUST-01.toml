@@ -1,0 +1,6 @@
+# Rust tests added by work package LOAD-ROBUST-01 (a controller started on a handed-back journal answers link v2 with use_v1; worker tests with real-time bounds made independent of machine load), per crate. See docs/v2/README.md.
+package = "LOAD-ROBUST-01"
+
+[added]
+kordlet-compat-v1 = 2
+kordlet-worker = 1

@@ -884,21 +884,62 @@ esac
         drop(dir);
     }
 
+    /// The system runner, keeping the bridge's deadline for the one command named and giving every other command at
+    /// least a minute: those are real processes too, and on a machine running many suites a `sh` reading its
+    /// launcher took longer than the 1 s the timed command is given.
+    struct OnlyTimed(&'static str);
+
+    impl Runner for OnlyTimed {
+        fn run(
+            &self,
+            cmd: &BoundedCommand,
+            sink: &mut dyn kordlet_proc::run::OutputSink,
+            cancel: &CancelToken,
+        ) -> Result<kordlet_proc::run::RunResult, RunError> {
+            let mut cmd = cmd.clone();
+            if cmd.argv.get(2).is_none_or(|a| a != self.0) {
+                cmd.deadline = cmd.deadline.max(Duration::from_secs(60));
+            }
+            SystemRunner.run(&cmd, sink, cancel)
+        }
+    }
+
+    /// [`HubBridge::register_persistent`] once the receipt's lock has settled: asked again, for at most 30 s, only
+    /// while the answer is that the receipt is busy, which it answers before it runs the launcher or touches the
+    /// receipt. A child that another test of this process forked keeps a copy of the lock this test just released
+    /// until it execs; the lock waits that out for `FORK_SETTLE` (250 ms), which a loaded machine outlasts.
+    fn registered(hub: &mut HubBridge, project: &str, thread: &str, receipt: &Path) -> Result<String, HubError> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let answer = hub.register_persistent(project, thread, receipt);
+            match &answer {
+                Err(e) if e.0.starts_with("Hub registration receipt is busy") => {
+                    if std::time::Instant::now() >= deadline {
+                        return answer;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => return answer,
+            }
+        }
+    }
+
     #[test]
     fn a_timeout_leaves_an_intent_receipt_and_is_never_retried() {
         let (dir, path) = launcher();
         std::fs::write(dir.path().join("mode"), "slow").unwrap();
         let receipt = dir.path().join("state/hub-registration.json");
-        let mut hub = bridge(&path, None).with_timeout(Duration::from_secs(1));
-        let error = hub.register_persistent("SwarmHub", "worker-w-1", &receipt).unwrap_err();
+        // The registration is what runs out of time (it sleeps 10 s, given 1 s); the discovery before it finishes.
+        let mut hub = bridge(&path, None)
+            .with_timeout(Duration::from_secs(1))
+            .with_runner(Arc::new(OnlyTimed("register")));
+        let error = registered(&mut hub, "SwarmHub", "worker-w-1", &receipt).unwrap_err();
         assert_eq!(error.0, UNAVAILABLE);
         let record: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
         assert_eq!(record["phase"], "intent");
         std::fs::remove_file(dir.path().join("mode")).unwrap();
         let mut again = bridge(&path, None);
-        let error = again
-            .register_persistent("SwarmHub", "worker-w-2", &receipt)
-            .unwrap_err();
+        let error = registered(&mut again, "SwarmHub", "worker-w-2", &receipt).unwrap_err();
         assert!(error.0.contains("unconfirmed"));
         let registers = calls(dir.path()).iter().filter(|c| c.starts_with("[register]")).count();
         assert_eq!(registers, 1);
@@ -910,12 +951,9 @@ esac
         let (dir, path) = launcher();
         let receipt = dir.path().join("hub-registration.json");
         let mut first = bridge(&path, None);
-        let id = first.register_persistent("SwarmHub", "worker-w-1", &receipt).unwrap();
+        let id = registered(&mut first, "SwarmHub", "worker-w-1", &receipt).unwrap();
         let mut second = bridge(&path, None);
-        assert_eq!(
-            second.register_persistent("SwarmHub", "worker-w-9", &receipt).unwrap(),
-            id
-        );
+        assert_eq!(registered(&mut second, "SwarmHub", "worker-w-9", &receipt).unwrap(), id);
         let registers = calls(dir.path()).iter().filter(|c| c.starts_with("[register]")).count();
         assert_eq!(registers, 1);
         // An intent whose registration did land is confirmed from the shared listing, without a second write.
@@ -928,7 +966,7 @@ esac
         )
         .unwrap();
         let mut third = bridge(&path, None);
-        assert_eq!(third.register_persistent("SwarmHub", "x", &receipt).unwrap(), id);
+        assert_eq!(registered(&mut third, "SwarmHub", "x", &receipt).unwrap(), id);
         let registers = calls(dir.path()).iter().filter(|c| c.starts_with("[register]")).count();
         assert_eq!(registers, 1);
     }

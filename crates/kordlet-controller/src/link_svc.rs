@@ -14,6 +14,13 @@
 //! `GET /api/v2/workers/<id>/kits/<hash>`), to install its skills, subagents and hooks for the session
 //! (`kordlet_worker::kit_surface`). Only a kit recorded on a running attempt this worker holds a live lease for is
 //! served, and at most [`MAX_KIT_BYTES`].
+//!
+//! Handed back: a controller started on a journal whose latest authority epoch was released (`kordlet admin
+//! handback`, `ARCHITECTURE.md` 11.5) holds no authority, so it serves no link v2. Its hub says `use_v1`
+//! ([`LinkHub::use_v1`]) and makes no offers: the link route answers a `use_v1` frame and every other link route
+//! refuses with 404, so a Rust worker pointed at it goes back to the v1 protocol with capacity 1 instead of taking
+//! offers or renewing leases on a journal v1 now owns. A journal that never took authority (a sidecar) is not
+//! handed back.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -66,11 +73,29 @@ pub struct LinkHub {
     workers: Mutex<BTreeMap<String, WorkerLink>>,
     notify: Notify,
     offers_made: std::sync::atomic::AtomicU64,
+    /// Why this controller serves no link v2 (it was handed back): every worker is told to use v1.
+    use_v1: Option<String>,
 }
+
+/// Why a handed-back controller tells workers to use the v1 protocol.
+pub const HANDED_BACK: &str = "authority was handed back to the v1 controller";
 
 impl LinkHub {
     pub fn new() -> Arc<LinkHub> {
         Arc::new(LinkHub::default())
+    }
+
+    /// A hub that serves no link v2: every worker is told to use the v1 protocol, for `reason`.
+    pub fn handed_back(reason: &str) -> Arc<LinkHub> {
+        Arc::new(LinkHub {
+            use_v1: Some(reason.to_string()),
+            ..LinkHub::default()
+        })
+    }
+
+    /// Why every worker must use the v1 protocol, when this hub serves no link v2.
+    pub fn use_v1(&self) -> Option<&str> {
+        self.use_v1.as_deref()
     }
 
     fn with<R>(&self, worker: &str, f: impl FnOnce(&mut WorkerLink) -> R) -> R {
@@ -195,11 +220,30 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
 }
 
+/// Whether the journal was handed back: it took authority and its latest epoch is released. A journal that never
+/// took authority (epoch 0, a sidecar) was not; one that cannot be read is taken as not, as before.
+pub fn handed_back(journal: &kordlet_journal::Journal) -> bool {
+    let readers = journal.readers();
+    readers.epoch().unwrap_or(0) > 0
+        && readers
+            .with(|c| Ok(kordlet_journal::retention::authority_held(c)?))
+            .is_ok_and(|held| !held)
+}
+
 /// Registration point: starts the offer loop when `LinkV2` is on. Its state is the [`LinkHub`] the link routes use
-/// (`service_state("link")`).
+/// (`service_state("link")`). On a journal that was handed back the hub tells every worker to use v1 and nothing
+/// is offered.
 pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
     if !deps.config.flags.on(Flag::LinkV2) {
         return None;
+    }
+    if handed_back(deps.handle.journal()) {
+        tracing::info!(target: "kordlet::link", "authority was handed back: link v2 tells every worker to use v1");
+        return Some(crate::ServiceHandle {
+            name: "link",
+            state: Some(LinkHub::handed_back(HANDED_BACK)),
+            task: tokio::spawn(std::future::pending::<()>()),
+        });
     }
     let hub = LinkHub::new();
     let handle = deps.handle.clone();
