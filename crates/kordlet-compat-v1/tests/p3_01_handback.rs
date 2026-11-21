@@ -197,6 +197,50 @@ mod tests {
             );
         }
 
+        // A merge or deploy step that runs is in its publication or deploy critical section, which the handback always
+        // waits for, under any merge policy and with no flag on; the same step queued is carried, since v1 claims it.
+        #[test]
+        fn a_handback_waits_for_a_running_merge_or_deploy_step_and_carries_a_queued_one() {
+            let set_step = |j: &kordlet_journal::Journal, id: &str, stage: &str, status: &str| {
+                let mut doc = j
+                    .readers()
+                    .entity(kordlet_domain::entities::step::KIND, id)
+                    .unwrap()
+                    .unwrap();
+                doc.doc["stage"] = json!(stage);
+                doc.doc["status"] = json!(status);
+                doc.status = Some(status.into());
+                doc.rev += 1;
+                j.writer().submit(move |tx| tx.put_entity(&doc)).wait().unwrap();
+            };
+            for stage in ["merge", "deploy"] {
+                let (v1, dir, j) = imported();
+                let running = v1.info["running_job"].as_str().unwrap().to_string();
+                set_step(&j, &running, stage, "running");
+                let head = j.readers().head().unwrap().unwrap().seq;
+                match handback::handback(&j, &handback_opts()) {
+                    Err(HandbackError::CriticalRunning(ids)) => assert_eq!(ids, format!("{running} ({stage})")),
+                    other => panic!("{stage}: expected a refusal, got {:?}", other.map(|r| r.released_epoch)),
+                }
+                assert_eq!(j.readers().head().unwrap().unwrap().seq, head, "nothing journaled");
+                assert!(!mirror::mirror_dir(dir.path()).join(MIRROR_DB).exists());
+                // A drill asks the same question of a journal a controller holds.
+                assert_eq!(
+                    handback::critical_running_in(dir.path(), &pragmas()).unwrap(),
+                    [format!("{running} ({stage})")]
+                );
+
+                set_step(&j, &running, stage, "queued");
+                assert!(
+                    handback::critical_running_in(dir.path(), &pragmas())
+                        .unwrap()
+                        .is_empty()
+                );
+                let report = handback::handback(&j, &handback_opts()).unwrap();
+                assert_eq!(report.mirror.watermark, j.readers().head().unwrap().unwrap().seq);
+            }
+        }
+
         #[test]
         fn installing_keeps_the_v1_database_that_was_there() {
             let (v1, _dir, j) = imported();
