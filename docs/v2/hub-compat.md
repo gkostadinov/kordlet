@@ -37,7 +37,22 @@ Stages move one at a time, each after its gate; H2 and H4 also need the owner's 
 file every session depends on and where the truth lives. An installation runs at whichever stage it has reached.
 
 The shim keeps a per-machine enable list, so machines move one at a time, and restoring the one file rolls every
-machine back. From H4, exclusive verbs fail closed with exit 3 when the controller is unreachable, which sessions
+machine back. `kordlet hub --shim <file>` prints the shim for a configuration file and writes nothing; putting it on
+the share is the owner's step:
+
+```toml
+# Every machine id of the hub, and the ones that use kordlet hub.
+machines = ["host-a", "worker-1"]
+enabled = ["host-a"]
+# legacy (the original code), file or controller, per verb class; legacy when left out.
+read = "file"
+append = "legacy"
+exclusive = "legacy"
+# Where kordlet is on the machines that run the shim.
+kordlet = "/usr/local/bin/kordlet"
+```
+
+Controller mode is refused unless every machine is enabled and exclusive verbs are in controller mode too. From H4, exclusive verbs fail closed with exit 3 when the controller is unreachable, which sessions
 already handle by continuing independent work; append-only verbs fall back to the share and are imported later.
 
 ## The H4 cutover
