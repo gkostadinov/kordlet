@@ -51,7 +51,8 @@ try{
    npm_compatible:q.npm.every(r=>s.satisfies(q.npm_version,r))}));
 }catch{console.log(JSON.stringify({valid:false}));}
 "#;
-const KNOWN_TOOLS: &[&str] = &["node", "npm", "npx", "corepack", "pnpm", "yarn", "python"];
+/// The tools the runtime preflight selects itself, from candidate paths and pins, rather than from `PATH`.
+pub const KNOWN_TOOLS: &[&str] = &["node", "npm", "npx", "corepack", "pnpm", "yarn", "python"];
 
 /// A preflight finding: a reason code and its category (`configuration` or `runtime`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

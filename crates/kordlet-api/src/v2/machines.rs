@@ -3,6 +3,10 @@
 //! online, its total slots per class, the harnesses it runs and the permission mode each runs in, so a machine
 //! whose agents run without permission checks carries a visible badge. Owner only.
 //!
+//! With `Slots` on, `slots` are the counts the scheduler places work by: the worker's own, else what its last beat
+//! reported (`command::link::MACHINE`), and the answer adds `in_use` (its running steps per class) and `closed` (each
+//! class its governor closed, with why, as the beats or its document say). With `Slots` off the answer is unchanged.
+//!
 //! `routes` are the routes the node attested (P5-01, journaled with `QuotaDispatch`), keyed
 //! `account|provider|model|effort`, each with whether it is eligible and why not; `null` when it never attested any,
 //! rather than an empty list.
@@ -13,7 +17,8 @@ use axum::response::Response;
 use axum::routing::get;
 use http::{HeaderMap, StatusCode};
 use kordlet_domain::View;
-use kordlet_domain::sched::lanes::{SlotClass, slots_of};
+use kordlet_domain::sched::lanes::{SlotClass, governor_closed, node_doc, slot_of, slots_of};
+use kordlet_types::{Flag, Flags};
 use serde_json::{Map, Value, json};
 
 use super::ask::require_owner;
@@ -28,6 +33,7 @@ pub const BYPASS_MODES: [&str; 2] = ["bypass_permissions", "full_access"];
 pub fn machine_json(
     view: &dyn View,
     config: &kordlet_domain::config::Config,
+    flags: &Flags,
     now: kordlet_types::TsUs,
     doc: &Value,
 ) -> Value {
@@ -57,7 +63,16 @@ pub fn machine_json(
     let bypass = modes
         .values()
         .any(|m| m.as_str().is_some_and(|m| BYPASS_MODES.contains(&m)));
-    let slots = slots_of(doc);
+    // `Slots`: the document the scheduler reads, with what the worker's last beat said about its machine.
+    let slotted = flags.on(Flag::Slots);
+    let sched_doc = if slotted {
+        kordlet_domain::entities::worker::Worker::from_v1(doc)
+            .ok()
+            .map_or_else(|| doc.clone(), |w| node_doc(view, &w))
+    } else {
+        doc.clone()
+    };
+    let slots = slots_of(&sched_doc);
     let mut slot_map = Map::new();
     for class in SlotClass::ALL {
         slot_map.insert(class.as_str().into(), json!(slots.get(&class).copied().unwrap_or(0)));
@@ -76,7 +91,7 @@ pub fn machine_json(
         "enabled"
     };
     let online = status == "enabled" && kordlet_domain::projects::is_fresh(view, config, now, &id);
-    json!({
+    let mut answer = json!({
         "id": id,
         "machine": doc.get("machine").and_then(Value::as_str).unwrap_or(&id),
         "status": status,
@@ -95,7 +110,25 @@ pub fn machine_json(
             .filter(|r| r.as_object().is_some_and(|m| !m.is_empty()))
             .cloned()
             .unwrap_or(Value::Null),
-    })
+    });
+    if slotted {
+        let mut in_use: Map<String, Value> = SlotClass::ALL.iter().map(|c| (c.as_str().into(), json!(0))).collect();
+        for step in view.running_steps() {
+            let step = step.to_v1();
+            if step.get("worker_id").and_then(Value::as_str) == Some(id.as_str())
+                && let Some(n) = in_use.get_mut(slot_of(&step).as_str())
+            {
+                *n = json!(n.as_u64().unwrap_or(0) + 1);
+            }
+        }
+        let closed: Map<String, Value> = SlotClass::ALL
+            .into_iter()
+            .filter_map(|c| governor_closed(&sched_doc, c).map(|why| (c.as_str().to_string(), json!(why))))
+            .collect();
+        answer["in_use"] = Value::Object(in_use);
+        answer["closed"] = Value::Object(closed);
+    }
+    answer
 }
 
 async fn get_machines(State(state): State<AppState>, caller: Identity) -> Result<Response, ApiError> {
@@ -129,7 +162,7 @@ async fn get_machines(State(state): State<AppState>, caller: Identity) -> Result
                 .cmp(&b.get("id").and_then(Value::as_str))
         });
         docs.iter()
-            .map(|d| machine_json(&*live, &config.domain, now, d))
+            .map(|d| machine_json(&*live, &config.domain, &config.flags, now, d))
             .collect::<Vec<_>>()
     })
     .await
@@ -244,7 +277,7 @@ mod tests {
         let config = kordlet_domain::config::Config::default();
         let doc =
             json!({"id": "mac", "machine": "MacBook", "harnesses": ["claude", "codex"], "capacity": 2, "cores": 8});
-        let m = machine_json(&view, &config, kordlet_types::TsUs(0), &doc);
+        let m = machine_json(&view, &config, &Flags::none(), kordlet_types::TsUs(0), &doc);
         assert_eq!(m["machine"], "MacBook");
         assert_eq!(m["permission_modes"]["claude"], "bypass_permissions");
         assert_eq!(m["bypass"], true);
@@ -255,11 +288,12 @@ mod tests {
         let routes = json!({"default|claude|default|default": {"eligible": false,
             "reasons": ["the micro-request failed: env.tool_missing"]}});
         attested.put(&kordlet_domain::entities::node::Node::from_v1(&json!({"id": "mac", "routes": routes})).unwrap());
-        let m = machine_json(&attested, &config, kordlet_types::TsUs(0), &doc);
+        let m = machine_json(&attested, &config, &Flags::none(), kordlet_types::TsUs(0), &doc);
         assert_eq!(m["routes"], routes);
         let none = machine_json(
             &view,
             &config,
+            &Flags::none(),
             kordlet_types::TsUs(0),
             &json!({"id": "w", "harnesses": []}),
         );
@@ -267,6 +301,7 @@ mod tests {
         let other = machine_json(
             &view,
             &config,
+            &Flags::none(),
             kordlet_types::TsUs(0),
             &json!({"id": "g", "harnesses": ["gemini"]}),
         );
@@ -275,7 +310,13 @@ mod tests {
             other["bypass"], false,
             "a harness the controller has no settings for is no bypass claim"
         );
-        let pending = machine_json(&view, &config, kordlet_types::TsUs(0), &json!({"id": "n"}));
+        let pending = machine_json(
+            &view,
+            &config,
+            &Flags::none(),
+            kordlet_types::TsUs(0),
+            &json!({"id": "n"}),
+        );
         assert_eq!(
             (pending["status"].as_str(), pending["online"].as_bool()),
             (Some("pending"), Some(false))
@@ -289,14 +330,74 @@ mod tests {
         let view = MemView::default();
         let config = kordlet_domain::config::Config::default();
         let at = kordlet_types::TsUs(0);
-        let m = machine_json(&view, &config, at, &json!({"id": "p", "harnesses": ["paseo"]}));
+        let m = machine_json(
+            &view,
+            &config,
+            &Flags::none(),
+            at,
+            &json!({"id": "p", "harnesses": ["paseo"]}),
+        );
         assert_eq!(m["permission_modes"]["paseo"], "full_access");
         assert_eq!(m["bypass"], true);
         let doc = json!({"id": "o", "harnesses": ["omp", "paseo"],
             "local_harness_profiles": {"omp": {"permission_mode": "read_only"}, "paseo": {"permission_mode": "read_only"}}});
-        let m = machine_json(&view, &config, at, &doc);
+        let m = machine_json(&view, &config, &Flags::none(), at, &doc);
         assert_eq!(m["permission_modes"], json!({"omp": "read_only", "paseo": "read_only"}));
         assert_eq!(m["bypass"], false);
+    }
+
+    // P4-10: with `Slots` on a machine shows the slots its beats report (the scheduler's counts), the steps it runs per
+    // class and the classes its governor closed with why; off, the registration's counts and nothing more.
+    #[test]
+    fn with_slots_on_a_machine_shows_the_slots_its_beats_report_what_runs_and_what_its_governor_closed() {
+        use kordlet_domain::command::link::{LINK, MACHINE};
+        let mut view = MemView::default();
+        let config = kordlet_domain::config::Config::default();
+        let doc = json!({"id": "worker-1", "machine": "host-a", "harnesses": ["claude"], "capacity": 2, "cores": 8});
+        view.put(&kordlet_domain::entities::worker::Worker::from_v1(&doc).unwrap());
+        view.volatile.insert(
+            (LINK.as_str().into(), "worker-1".into(), MACHINE.into()),
+            json!({"classes": {"agent": "capacity.memory_pressure"},
+                "slots": {"interactive": 1, "agent": 4, "command": 3, "heavy": 1, "landing": 1},
+                "sleep_watch": true, "at": 1}),
+        );
+        for (id, stage, worker) in [
+            ("s1", "implement", "worker-1"),
+            ("s2", "test", "worker-1"),
+            ("s3", "implement", "worker-2"),
+        ] {
+            view.put(
+                &kordlet_domain::entities::step::Step::from_v1(&json!({"id": id, "run_id": "run-1",
+                    "project": "demo", "stage": stage, "status": "running", "harness": "claude",
+                    "worker_id": worker, "depends_on": [], "attempt": 1, "cycle": 0, "result": {}}))
+                .unwrap(),
+            );
+        }
+        let at = kordlet_types::TsUs(0);
+        let off = machine_json(&view, &config, &Flags::none(), at, &doc);
+        assert_eq!(
+            off["slots"]["agent"], 2,
+            "the registration: four agent slots for eight cores, capped by capacity 2"
+        );
+        assert!(off.get("closed").is_none() && off.get("in_use").is_none(), "{off}");
+
+        let on = machine_json(&view, &config, &Flags::from_iter([Flag::Slots]), at, &doc);
+        assert_eq!(
+            on["slots"],
+            json!({"interactive": 1, "agent": 4, "command": 3, "heavy": 1, "landing": 1})
+        );
+        assert_eq!(
+            on["in_use"],
+            json!({"interactive": 0, "agent": 1, "command": 1, "heavy": 0, "landing": 0})
+        );
+        assert_eq!(on["closed"], json!({"agent": "capacity.memory_pressure"}));
+
+        // A worker that has not beaten on link v2 keeps its registration's counts and has nothing closed.
+        let quiet = json!({"id": "worker-2", "harnesses": ["claude"], "capacity": 1});
+        let on = machine_json(&view, &config, &Flags::from_iter([Flag::Slots]), at, &quiet);
+        assert_eq!(on["slots"]["agent"], 1);
+        assert_eq!(on["in_use"]["agent"], 1);
+        assert_eq!(on["closed"], json!({}));
     }
 
     // P4-10: the queue answer shows where each ready step would go and, for every ready step left waiting, why and what

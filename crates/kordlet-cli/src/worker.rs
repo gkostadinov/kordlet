@@ -305,9 +305,12 @@ fn install_archive(
 
 /// The route attester of this node (P5-01): one route per enrolled harness ([`run_loop::RouteAttester::routes_of`]).
 /// It probes only while the controller asks (`QuotaDispatch`, in its claim replies), and each probe reads afresh:
-/// - the route answers only when its executable resolves here (the driver's own micro-request, `Executor::attest`,
-///   is not run from here yet, so a resolvable CLI with an expired login still attests; its first `auth` failure
-///   is the controller's to see);
+/// - the driver's own check (`Executor::attest` through [`run_loop::driver_attest`]): it resolves the CLI as a
+///   session would and asks it for its version, spending no tokens; its failure code is the micro-request's, and the
+///   version it read is the route's CLI version, which the attester reads again every
+///   [`run_loop::VERSION_CHECK_S`] so a changed CLI is attested again (a login that expired is found by the first job
+///   that fails with an `auth` code, which has the route attested again);
+/// - the tools of the project profile ([`run_loop::RouteAttester::tools_of`]), present when they resolve on `PATH`;
 /// - for a native enrollment, Kordlet's sandbox canary (`kordlet_proc::sandbox::canary`: can write the worktree and
 ///   run a toolchain, cannot read a planted secret; a local child only, no connection), run again at every
 ///   attestation, so a canary that failed once is not held against the node for good; the layer is Kordlet's OS
@@ -321,11 +324,35 @@ fn install_routes(
     imported: bool,
     worktrees: &Path,
     replay: Option<Arc<run_loop::ReplayAttester>>,
+    grant: &LiveGrant,
+    helper: &Path,
 ) -> Arc<run_loop::RouteAttester> {
     use kordlet_exec::attest::{Canary, RouteProbe, SandboxLayer};
     let harnesses = cfg.harnesses.clone();
     let worktrees = worktrees.to_path_buf();
-    run_loop::RouteAttester::new(
+    let tools = run_loop::RouteAttester::tools_of(cfg);
+    let drivers = Arc::new(SystemDrivers {
+        helper: helper.to_path_buf(),
+    });
+    let check = {
+        let (harnesses, grant) = (harnesses.clone(), grant.clone());
+        move |route: &kordlet_exec::attest::Route| {
+            let settings = harnesses.get(&route.provider).cloned().unwrap_or(Value::Null);
+            run_loop::driver_attest(&*drivers, &route.provider, &settings, &grant)
+        }
+    };
+    let check = Arc::new(check);
+    let versions: run_loop::RouteVersionFn = {
+        let check = check.clone();
+        Box::new(move |routes| {
+            routes
+                .iter()
+                .map(|r| check(r).ok().and_then(|a| a.cli_version))
+                .collect()
+        })
+    };
+    let probed_tools = tools.clone();
+    run_loop::RouteAttester::with_checks(
         run_loop::RouteAttester::routes_of(cfg),
         Box::new(move |routes| {
             let (canary, layer) = if imported {
@@ -348,6 +375,14 @@ fn install_routes(
                 (canary, layer)
             };
             let egress = replay.as_ref().is_some_and(|r| r.egress_enforced());
+            let path = std::env::var_os("PATH");
+            let present: std::collections::BTreeMap<String, bool> = probed_tools
+                .iter()
+                .map(|t| {
+                    let found = kordlet_targets::worktree::deps::which(t, path.as_deref()).is_some();
+                    (t.clone(), found)
+                })
+                .collect();
             routes
                 .iter()
                 .map(|route| {
@@ -357,22 +392,21 @@ fn install_routes(
                         .and_then(Value::as_str)
                         .filter(|p| !p.is_empty())
                         .and_then(|p| key_mode(Path::new(p)).map(|m| (p.to_string(), m)));
+                    let attested = check(route);
                     RouteProbe {
-                        micro_request: if live::resolvable(&route.provider, &settings) {
-                            Ok(())
-                        } else {
-                            Err("env.tool_missing".into())
-                        },
-                        tools: Default::default(),
+                        micro_request: attested.as_ref().map(|_| ()).map_err(Clone::clone),
+                        tools: present.clone(),
                         canary,
                         layer,
                         egress_enforced: egress,
                         key_file_mode,
-                        cli_version: None,
+                        cli_version: attested.ok().and_then(|a| a.cli_version),
                     }
                 })
                 .collect()
         }),
+        Some(versions),
+        tools,
     )
 }
 
@@ -635,7 +669,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         projects: cfg.projects.clone(),
         harnesses: cfg.harnesses.clone(),
         grant: grant.clone(),
-        drivers: Arc::new(SystemDrivers { helper }),
+        drivers: Arc::new(SystemDrivers { helper: helper.clone() }),
         artifacts: Arc::new(ControllerArtifacts(client.clone())),
         exec: Arc::new(ProcExec::default()),
         clock: Arc::new(kordlet_proc::clock::SystemClock),
@@ -709,7 +743,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     // P5-01: what the node attests of its routes in every link beat (enforced by the controller with QuotaDispatch).
     let route_attester = link_client
         .as_ref()
-        .map(|_| install_routes(&cfg, imported, &worktrees, replay_attester.clone()));
+        .map(|_| install_routes(&cfg, imported, &worktrees, replay_attester.clone(), &grant, &helper));
     agent::install(host.clone());
     install_archive(&cfg, &grant, runtime.handle(), &client, host.clone());
     // The reader runs in an empty directory of its own, never beside the worker's state and credentials.

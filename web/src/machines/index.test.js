@@ -1,7 +1,25 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { ageText, hubSummary } from "./index.js";
+import { ageText, hubSummary, routeCount, slotsText } from "./index.js";
+
+test("the slots line shows what runs and what the governor closed only when the controller reports them", () => {
+  const slots = { interactive: 1, agent: 4, command: 0 };
+  assert.equal(slotsText({ slots }), "Slots in all: 1 interactive, 4 agent");
+  assert.equal(slotsText({ slots, in_use: { agent: 2 }, closed: {} }), "Slots in use: 0 of 1 interactive, 2 of 4 agent");
+  assert.equal(
+    slotsText({ slots, in_use: { agent: 1 }, closed: { agent: "capacity.memory_pressure" } }),
+    "Slots in use: 0 of 1 interactive, 1 of 4 agent. Closed: agent (capacity.memory_pressure)",
+  );
+  assert.equal(slotsText({}), "Slots in all: none");
+});
+
+test("attested routes are counted whether the controller answers them as a map or a list", () => {
+  assert.equal(routeCount({ routes: null }), null);
+  assert.equal(routeCount({}), null);
+  assert.equal(routeCount({ routes: { "default|claude|default|default": { eligible: true } } }), 1);
+  assert.equal(routeCount({ routes: [{}, {}] }), 2);
+});
 
 /** One listing as `GET /api/v2/hub/{which}` answers it. @param {unknown} items @param {Record<string, unknown>} [o] */
 const listing = (items, o = {}) => ({ items, available: true, scanned_at_us: 1_700_000_000_000_000, failures: 0, ...o });

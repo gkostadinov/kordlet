@@ -20,9 +20,25 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default)]
 pub struct AttestProbe;
 
-/// A driver's live check passed: the micro-request went through.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Attestation;
+/// A driver's live check passed: the micro-request went through. It carries the CLI's version as the CLI reported
+/// it ([`version_line`]), so a worker can tell when the CLI changed under it and attest again.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Attestation {
+    pub cli_version: Option<String>,
+}
+
+/// The most characters of a CLI version the attestation keeps.
+pub const VERSION_CHARS: usize = 80;
+
+/// The version a CLI's `--version` output names: its first non-empty line, trimmed, at most [`VERSION_CHARS`]
+/// characters; `None` for output with no text.
+pub fn version_line(output: &str) -> Option<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(VERSION_CHARS).collect())
+}
 
 /// How long an idle route's attestation holds.
 pub const IDLE_REATTEST_S: i64 = 6 * 3600;
@@ -260,6 +276,16 @@ mod tests {
         probe.layer = SandboxLayer::ProviderTool;
         let a = attest(&route(), &probe, &[], 0);
         assert!(a.eligible, "{:?}", a.reasons);
+    }
+
+    #[test]
+    fn the_version_is_the_first_line_of_the_clis_answer_cut_short() {
+        assert_eq!(
+            version_line("\n  2.1.0 (Example CLI)\nmore\n").as_deref(),
+            Some("2.1.0 (Example CLI)")
+        );
+        assert_eq!(version_line(" \n\t"), None);
+        assert_eq!(version_line(&"9".repeat(200)).map(|v| v.len()), Some(VERSION_CHARS));
     }
 
     #[test]

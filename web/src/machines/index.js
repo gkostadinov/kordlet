@@ -20,9 +20,29 @@ export function modeText(mode) {
   );
 }
 
+/**
+ * The slots line of a machine: its slots per class and, with Slots on (`in_use` and `closed` present), how many of
+ * each run now and which classes its governor closed, with why.
+ * @param {any} m
+ */
+export function slotsText(m) {
+  const slots = Object.entries(m.slots ?? {}).filter(([, n]) => Number(n) > 0);
+  const inUse = m.in_use ?? null;
+  const parts = slots.map(([k, n]) => (inUse ? `${Number(inUse[k] ?? 0)} of ${n} ${k}` : `${n} ${k}`));
+  const closed = Object.entries(m.closed ?? {}).map(([k, why]) => `${k} (${why})`);
+  const line = inUse ? `Slots in use: ${parts.join(", ") || "none"}` : `Slots in all: ${parts.join(", ") || "none"}`;
+  return closed.length ? `${line}. Closed: ${closed.join(", ")}` : line;
+}
+
+/** How many routes the machine attested, or null when it never attested any. @param {any} m */
+export function routeCount(m) {
+  if (m.routes === null || m.routes === undefined) return null;
+  return Array.isArray(m.routes) ? m.routes.length : Object.keys(m.routes).length;
+}
+
 /** One machine as the route answers it. @param {any} m */
 export function machineView(m) {
-  const slots = Object.entries(m.slots ?? {}).filter(([, n]) => Number(n) > 0);
+  const routes = routeCount(m);
   return el("article", { class: `machine${m.online ? " online" : ""}`, "data-machine": String(m.id) }, [
     el("header", {}, [
       el("h3", { text: String(m.machine ?? m.id) }),
@@ -33,13 +53,13 @@ export function machineView(m) {
       ...(m.bypass ? [el("span", { class: "pill warn bypass", text: "Bypass", title: "Agents here run without their own permission checks" })] : []),
     ]),
     el("p", { class: "muted", text: `${m.id}${m.version ? ` · ${m.version}` : ""}` }),
-    el("p", { text: `Slots in all: ${slots.map(([k, n]) => `${n} ${k}`).join(", ") || "none"}` }),
+    el("p", { class: m.closed && Object.keys(m.closed).length ? "warn" : "", text: slotsText(m) }),
     el(
       "ul",
       { class: "machine-harnesses" },
       Object.entries(m.permission_modes ?? {}).map(([h, mode]) => el("li", { text: `${h}: ${modeText(String(mode))}` })),
     ),
-    el("p", { class: "muted", text: m.routes === null || m.routes === undefined ? "Attested routes: not recorded yet." : `Attested routes: ${m.routes.length}` }),
+    el("p", { class: "muted", text: routes === null ? "Attested routes: not recorded yet." : `Attested routes: ${routes}` }),
   ]);
 }
 

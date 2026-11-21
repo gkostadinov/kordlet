@@ -173,7 +173,7 @@ pub fn slots_of(node: &Value) -> BTreeMap<SlotClass, u32> {
 /// Why a node's governor has closed a class, or `None` while it admits it. The node's document may say so
 /// (`governor: {"agent": false, "reason": ...}`); a link worker's beats say it per class (`command::link::MACHINE`,
 /// merged into the document by [`node_doc`] as `governor.reasons`).
-fn governor_closed(node: &Value, class: SlotClass) -> Option<String> {
+pub fn governor_closed(node: &Value, class: SlotClass) -> Option<String> {
     let g = node.get("governor")?;
     if let Some(reason) = g
         .get("reasons")

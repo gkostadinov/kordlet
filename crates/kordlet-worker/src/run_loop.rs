@@ -540,20 +540,37 @@ impl ReplayAttester {
 /// [`ATTEST_ROUTES_KEY`] (sent only with `QuotaDispatch`) turns it on, one without it turns it off. Off, it probes
 /// nothing and the beat carries no `routes`, so the controller treats the node as one that never attested (v1's
 /// dispatch). A route is one enrolled harness on this node with its account, model and effort (`default` when the
-/// enrollment names none). `probe` answers what the node sees of every route now (the CLI runs the sandbox canary
-/// afresh for each call), and [`kordlet_exec::attest::attest`] decides. The probes run once on enabling and again
-/// every [`kordlet_exec::attest::IDLE_REATTEST_S`], off the beat's thread; a probe that panics records every route
-/// as failed with that reason, and attestation carries on at the next refresh. The beat's `routes` stay within
-/// [`ROUTES_BUDGET`] bytes.
+/// enrollment names none). `probe` answers what the node sees of the routes it is given now (the CLI runs each
+/// driver's own check, `Executor::attest`, and the sandbox canary afresh for each call), and
+/// [`kordlet_exec::attest::attest`] decides, requiring the tools of the project profile
+/// ([`RouteAttester::tools_of`]).
+///
+/// A route is attested again when [`kordlet_exec::attest::due`] says so: on enabling, when its CLI's version changed
+/// (read through `versions` at most every [`VERSION_CHECK_S`]), after a job on it failed with an `auth`, `model` or
+/// `env` code ([`RouteAttester::note_failure`], from [`route_failure`]), and every
+/// [`kordlet_exec::attest::IDLE_REATTEST_S`]. Only the routes that are due are probed, off the beat's thread; a probe
+/// that panics records those routes as failed with that reason, and attestation carries on at the next refresh. The
+/// beat's `routes` stay within [`ROUTES_BUDGET`] bytes.
 pub struct RouteAttester {
     routes: Vec<kordlet_exec::attest::Route>,
     probe: RouteProbeFn,
+    versions: Option<RouteVersionFn>,
+    required_tools: Vec<String>,
     state: Mutex<RouteState>,
 }
 
-/// What a [`RouteAttester`] asks: the probes of every route, in order, now.
+/// What a [`RouteAttester`] asks: the probes of the given routes, in order, now.
 pub type RouteProbeFn =
     Box<dyn Fn(&[kordlet_exec::attest::Route]) -> Vec<kordlet_exec::attest::RouteProbe> + Send + Sync>;
+
+/// What a [`RouteAttester`] asks to tell a changed CLI: the version each route's CLI reports now, in order (`None`
+/// where it cannot tell).
+pub type RouteVersionFn = Box<dyn Fn(&[kordlet_exec::attest::Route]) -> Vec<Option<String>> + Send + Sync>;
+
+/// How often a [`RouteAttester`] reads its CLIs' versions to tell whether one changed.
+pub const VERSION_CHECK_S: i64 = 600;
+/// The most tools of the project profile a route attestation requires.
+pub const MAX_REQUIRED_TOOLS: usize = 16;
 
 /// The claim key that asks the worker to attest its routes (`kordlet_domain::claim::ATTEST_ROUTES_KEY`, the same
 /// literal).
@@ -570,16 +587,96 @@ const REASON_CHARS: usize = 160;
 #[derive(Debug, Default)]
 struct RouteState {
     enabled: bool,
+    /// The last attestation of each route that has one, in the order of the routes.
     last: Vec<kordlet_exec::attest::RouteAttestation>,
-    checked_at_s: Option<i64>,
+    /// The failure code of the last job on a provider since its routes were last attested, by provider, with the
+    /// number it was noted under: a probe clears only the failures it saw before it ran, so one noted while it ran
+    /// has the route attested again.
+    failures: BTreeMap<String, (String, u64)>,
+    /// How many route failures were noted.
+    noted: u64,
+    /// When the CLIs' versions were last read.
+    versions_at_s: Option<i64>,
     running: bool,
+}
+
+/// The failure of an agent job that makes its route due for attestation again (`kordlet_exec::attest::due`): the
+/// job's harness and the failure as a code of the `auth`, `model` or `env` class, from the v1 result the worker
+/// reports (`data.failure.category` and its reason, or the `process_start_failed` error). `None` for a job that
+/// succeeded, a job that ran no agent (no `data.harness`) and every other failure (a failed test is the project's,
+/// not the route's).
+pub fn route_failure(result: &JobResult) -> Option<(String, String)> {
+    if result.ok {
+        return None;
+    }
+    let data = result.extra.get("data")?;
+    let harness = data.get("harness").and_then(Value::as_str).filter(|h| !h.is_empty())?;
+    let failure = data.get("failure").filter(|f| f.is_object());
+    let error = result.extra.get("error").and_then(Value::as_str).unwrap_or_default();
+    let reason = failure
+        .and_then(|f| f.get("reason"))
+        .and_then(Value::as_str)
+        .filter(|r| !r.is_empty())
+        .unwrap_or(if error.is_empty() { "unknown" } else { error });
+    let class = match failure.and_then(|f| f.get("category")).and_then(Value::as_str) {
+        Some("authentication") => "auth",
+        Some("model") => "model",
+        Some("runtime" | "sandbox") => "env",
+        _ if error == "process_start_failed" => "env",
+        _ => return None,
+    };
+    Some((harness.to_string(), format!("{class}.{reason}")))
+}
+
+/// A route's driver check (`Executor::attest`, the micro-request of `ARCHITECTURE.md` 5.3) for the enrollment
+/// `settings` of `provider`, through `drivers`, with no sandbox layer and the stripped environment: the driver resolves
+/// its CLI as a session would and asks it for its version, which spends no tokens. `Err` is the failure as its full
+/// code (`env.tool_missing`, ...), which the attestation names; an enrollment the drivers cannot build is
+/// `env.preflight_failed`.
+pub fn driver_attest(
+    drivers: &dyn crate::execute::agent::DriverFactory,
+    provider: &str,
+    settings: &Value,
+    grant: &kordlet_net::LiveGrant,
+) -> Result<kordlet_exec::attest::Attestation, String> {
+    let preflight = || "env.preflight_failed".to_string();
+    let config = crate::execute::agent::executor_config(provider, settings).map_err(|_| preflight())?;
+    let sandbox = crate::execute::modes::SessionSandbox {
+        layer: kordlet_proc::sandbox::profile::SandboxLayer::None,
+        profile: None,
+        env: kordlet_proc::EnvSpec::InheritStripped,
+        label: "none:read_only".into(),
+        mode: kordlet_exec::contract::SandboxMode::ReadOnly,
+        app_root: None,
+    };
+    let mut exec = drivers.driver(provider, config, &sandbox).map_err(|_| preflight())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(|_| "internal.unclassified".to_string())?;
+    runtime
+        .block_on(exec.attest(grant, kordlet_exec::attest::AttestProbe))
+        .map_err(|code| code.full_code())
 }
 
 impl RouteAttester {
     pub fn new(routes: Vec<kordlet_exec::attest::Route>, probe: RouteProbeFn) -> Arc<RouteAttester> {
+        RouteAttester::with_checks(routes, probe, None, Vec::new())
+    }
+
+    /// An attester that also reads its CLIs' versions through `versions` (a changed one is attested again) and
+    /// requires `required_tools` (the project profile's, [`RouteAttester::tools_of`]) of every route.
+    pub fn with_checks(
+        routes: Vec<kordlet_exec::attest::Route>,
+        probe: RouteProbeFn,
+        versions: Option<RouteVersionFn>,
+        required_tools: Vec<String>,
+    ) -> Arc<RouteAttester> {
         Arc::new(RouteAttester {
             routes,
             probe,
+            versions,
+            required_tools,
             state: Mutex::new(RouteState::default()),
         })
     }
@@ -609,6 +706,37 @@ impl RouteAttester {
             .collect()
     }
 
+    /// The tools of the project profile a route needs on this node: the programs the enrolled projects' trusted
+    /// commands start (test and evidence commands, through their adapters), by bare name, sorted, at most
+    /// [`MAX_REQUIRED_TOOLS`]. A command named by a path (a script in the checkout) is the project's, and the tools
+    /// the runtime preflight selects itself (Node.js, its package managers, Python) are left to it.
+    pub fn tools_of(cfg: &WorkerConfig) -> Vec<String> {
+        let mut tools = std::collections::BTreeSet::new();
+        for project in cfg.projects.values() {
+            let Ok(commands) = crate::preflight::enrolled_for("implement", project) else {
+                continue;
+            };
+            for argv in commands {
+                let Some(program) = argv.first() else {
+                    continue;
+                };
+                if program.is_empty() || program.contains(['/', '\\']) || program.starts_with(['.', '@']) {
+                    continue;
+                }
+                let tool = crate::preflight::tool(program);
+                if !crate::preflight::KNOWN_TOOLS.contains(&tool.as_str()) && tool != "pytest" {
+                    tools.insert(tool);
+                }
+            }
+        }
+        tools.into_iter().take(MAX_REQUIRED_TOOLS).collect()
+    }
+
+    /// The tools every route attestation requires.
+    pub fn required_tools(&self) -> &[String] {
+        &self.required_tools
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, RouteState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -618,7 +746,8 @@ impl RouteAttester {
         let mut s = self.state();
         if s.enabled != on {
             s.enabled = on;
-            s.checked_at_s = None;
+            s.versions_at_s = None;
+            s.failures.clear();
             s.last.clear();
         }
     }
@@ -628,18 +757,97 @@ impl RouteAttester {
         self.state().enabled
     }
 
+    /// Records that a job on `provider` failed with `code`: when the code is of the `auth`, `model` or `env` class,
+    /// the provider's routes are attested again at the next refresh.
+    pub fn note_failure(&self, provider: &str, code: &str) {
+        let routed = self.routes.iter().any(|r| r.provider == provider);
+        let class = ["auth.", "model.", "env."].iter().any(|c| code.starts_with(c));
+        let mut s = self.state();
+        if s.enabled && routed && class {
+            s.noted += 1;
+            let n = s.noted;
+            s.failures.insert(provider.to_string(), (code.to_string(), n));
+        }
+    }
+
+    /// How many failures of a route's job were noted ([`RouteAttester::note_failure`]) while attestation was on.
+    pub fn failures_noted(&self) -> u64 {
+        self.state().noted
+    }
+
     /// Probes and attests every route now, at `now_s`. A probe that panics records every route as failed.
     pub fn refresh(&self, now_s: i64) {
-        let probed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.probe)(&self.routes)));
-        let last: Vec<kordlet_exec::attest::RouteAttestation> = match probed {
-            Ok(probes) if probes.len() == self.routes.len() => self
-                .routes
+        let all: Vec<usize> = (0..self.routes.len()).collect();
+        let seen = self.state().failures.clone();
+        let versions = self.read_versions();
+        self.attest_routes(&all, versions.as_deref(), &seen, now_s);
+    }
+
+    /// Reads the versions of every route's CLI, or `None` without a reader; a reader that panics or answers for
+    /// other routes knows none.
+    fn read_versions(&self) -> Option<Vec<Option<String>>> {
+        let read = self.versions.as_ref()?;
+        let n = self.routes.len();
+        let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&self.routes)));
+        Some(answer.ok().filter(|v| v.len() == n).unwrap_or_else(|| vec![None; n]))
+    }
+
+    /// Attests the routes that [`kordlet_exec::attest::due`] says are due at `now_s`, if any, and records that the
+    /// versions were read.
+    pub fn check(&self, now_s: i64) {
+        let versions = self.read_versions();
+        let (last, failures) = {
+            let s = self.state();
+            (s.last.clone(), s.failures.clone())
+        };
+        let due: Vec<usize> = self
+            .routes
+            .iter()
+            .enumerate()
+            .filter(|(i, route)| {
+                let prev = last.iter().find(|a| &a.route == *route);
+                let version = versions.as_ref().and_then(|v| v[*i].as_deref());
+                let failure = failures.get(&route.provider).map(|(code, _)| code.as_str());
+                // A clock that went back past the last attestation attests again, as a refresh always did.
+                prev.is_some_and(|p| p.at > now_s) || kordlet_exec::attest::due(prev, version, failure, now_s).is_some()
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if due.is_empty() {
+            let mut s = self.state();
+            s.versions_at_s = Some(now_s);
+            s.running = false;
+            return;
+        }
+        self.attest_routes(&due, versions.as_deref(), &failures, now_s);
+    }
+
+    /// Probes the routes at `picked` and stores their attestations in place of their last ones. An attestation whose
+    /// probe named no CLI version takes the one `versions` read, so a CLI that has not changed is not due again. The
+    /// failures in `seen` (read before the probe) of the probed providers are cleared; one noted since stays.
+    fn attest_routes(
+        &self,
+        picked: &[usize],
+        versions: Option<&[Option<String>]>,
+        seen: &BTreeMap<String, (String, u64)>,
+        now_s: i64,
+    ) {
+        let routes: Vec<kordlet_exec::attest::Route> = picked.iter().map(|&i| self.routes[i].clone()).collect();
+        let probed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.probe)(&routes)));
+        let fresh: Vec<kordlet_exec::attest::RouteAttestation> = match probed {
+            Ok(probes) if probes.len() == routes.len() => routes
                 .iter()
                 .zip(&probes)
-                .map(|(r, p)| kordlet_exec::attest::attest(r, p, &[], now_s))
+                .zip(picked)
+                .map(|((r, p), &i)| {
+                    let mut a = kordlet_exec::attest::attest(r, p, &self.required_tools, now_s);
+                    if a.cli_version.is_none() {
+                        a.cli_version = versions.and_then(|v| v[i].clone());
+                    }
+                    a
+                })
                 .collect(),
-            _ => self
-                .routes
+            _ => routes
                 .iter()
                 .map(|r| kordlet_exec::attest::RouteAttestation {
                     route: r.clone(),
@@ -654,20 +862,49 @@ impl RouteAttester {
                 .collect(),
         };
         let mut s = self.state();
-        s.last = last;
-        s.checked_at_s = Some(now_s);
         s.running = false;
+        if versions.is_some() {
+            s.versions_at_s = Some(now_s);
+        }
+        if !s.enabled {
+            return;
+        }
+        let mut merged = Vec::with_capacity(self.routes.len());
+        for route in &self.routes {
+            if let Some(a) = fresh.iter().find(|a| &a.route == route) {
+                merged.push(a.clone());
+            } else if let Some(a) = s.last.iter().find(|a| &a.route == route) {
+                merged.push(a.clone());
+            }
+        }
+        s.last = merged;
+        for route in &routes {
+            if seen
+                .get(&route.provider)
+                .is_some_and(|(_, n)| s.failures.get(&route.provider).map(|f| f.1) == Some(*n))
+            {
+                s.failures.remove(&route.provider);
+            }
+        }
     }
 
-    /// Attests on a thread of its own when it is on and never did, or did [`kordlet_exec::attest::IDLE_REATTEST_S`]
-    /// ago.
+    /// Attests on a thread of its own when it is on and something may be due: it never attested a route, one's last
+    /// attestation is [`kordlet_exec::attest::IDLE_REATTEST_S`] old, a job on one failed for the route, or the CLIs'
+    /// versions were last read [`VERSION_CHECK_S`] ago. The thread attests only the routes that are due.
     pub fn refresh_if_due(self: &Arc<Self>, now_s: i64) {
         {
             let mut s = self.state();
-            let due = s
-                .checked_at_s
-                .is_none_or(|at| now_s - at >= kordlet_exec::attest::IDLE_REATTEST_S || at > now_s);
-            if !s.enabled || !due || s.running {
+            if !s.enabled || s.running {
+                return;
+            }
+            let idle = s.last.len() < self.routes.len()
+                || s.last
+                    .iter()
+                    .any(|a| now_s - a.at >= kordlet_exec::attest::IDLE_REATTEST_S || a.at > now_s);
+            let versions = self.versions.is_some()
+                && s.versions_at_s
+                    .is_none_or(|at| now_s - at >= VERSION_CHECK_S || at > now_s);
+            if !(idle || versions || !s.failures.is_empty()) {
                 return;
             }
             s.running = true;
@@ -675,7 +912,7 @@ impl RouteAttester {
         let me = self.clone();
         let spawned = std::thread::Builder::new()
             .name("kordlet-route-attest".into())
-            .spawn(move || me.refresh(now_s));
+            .spawn(move || me.check(now_s));
         if spawned.is_err() {
             self.state().running = false;
         }
@@ -1309,6 +1546,12 @@ impl Supervisor {
             .clone()
             .unwrap_or_else(|| "the agent already finished this job".into());
         state.refuse_steers(result.steering_turns(), Some(&reason));
+        // P5-01: a job that failed for its route (auth, model, env) has the route attested again.
+        if let Some(routes) = state.link.and_then(|l| l.routes.as_ref())
+            && let Some((provider, code)) = route_failure(result)
+        {
+            routes.note_failure(&provider, &code);
+        }
         state.flush(true);
         let body = state.lease.with(json!({"result": result.to_json()}));
         if let Some(link) = state.link {
@@ -2048,6 +2291,336 @@ pub(crate) mod tests {
         assert_eq!(attester.telemetry(), None);
     }
 
+    /// A route attester over `alpha` and `beta` whose probe records each call (the providers it was asked for, joined
+    /// by commas) and passes, naming the version `versions` holds for the provider, and whose version reader answers
+    /// from `versions`.
+    fn counted_attester(
+        versions: Arc<Mutex<BTreeMap<String, String>>>,
+        required: Vec<String>,
+        tools: BTreeMap<String, bool>,
+    ) -> (Arc<RouteAttester>, Arc<Mutex<Vec<String>>>) {
+        use kordlet_exec::attest::{Canary, Route, RouteProbe, SandboxLayer};
+        let route = |p: &str| Route {
+            node: "worker-1".into(),
+            account: "default".into(),
+            provider: p.into(),
+            model: "default".into(),
+            effort: "default".into(),
+        };
+        let probed = Arc::new(Mutex::new(Vec::new()));
+        let (seen, probe_versions) = (probed.clone(), versions.clone());
+        let attester = RouteAttester::with_checks(
+            vec![route("alpha"), route("beta")],
+            Box::new(move |routes| {
+                let asked: Vec<&str> = routes.iter().map(|r| r.provider.as_str()).collect();
+                seen.lock().unwrap().push(asked.join(","));
+                routes
+                    .iter()
+                    .map(|r| RouteProbe {
+                        micro_request: Ok(()),
+                        tools: tools.clone(),
+                        canary: Canary {
+                            can_write_worktree: true,
+                            can_run_toolchain: true,
+                            can_reach_registry: true,
+                            can_read_secret_store: false,
+                        },
+                        layer: SandboxLayer::KordletOs,
+                        egress_enforced: false,
+                        key_file_mode: None,
+                        cli_version: probe_versions.lock().unwrap().get(&r.provider).cloned(),
+                    })
+                    .collect()
+            }),
+            Some(Box::new(move |routes| {
+                let v = versions.lock().unwrap();
+                routes.iter().map(|r| v.get(&r.provider).cloned()).collect()
+            })),
+            required,
+        );
+        (attester, probed)
+    }
+
+    // P5-01: the attester attests every route on enabling, then only the route whose CLI version changed, only the
+    // provider whose job failed for its route, and nothing while nothing is due; the reader runs every
+    // VERSION_CHECK_S, and a failure is attested at the next refresh without waiting for it.
+    #[test]
+    fn a_route_is_attested_again_when_its_cli_changes_or_a_job_fails_for_it_and_only_then() {
+        let versions = Arc::new(Mutex::new(BTreeMap::from([
+            ("alpha".to_string(), "1.0.0".to_string()),
+            ("beta".to_string(), "2.0.0".to_string()),
+        ])));
+        let (attester, probed) = counted_attester(versions.clone(), Vec::new(), BTreeMap::new());
+        let take = || std::mem::take(&mut *probed.lock().unwrap());
+        attester.set_enabled(true);
+        attester.check(1_000);
+        assert_eq!(take(), ["alpha,beta"], "every route at enrollment");
+        let t = attester.telemetry().unwrap();
+        assert_eq!(
+            (t[0]["cli_version"].as_str(), t[0]["eligible"].as_bool()),
+            (Some("1.0.0"), Some(true))
+        );
+
+        attester.check(1_000 + VERSION_CHECK_S);
+        assert_eq!(take(), Vec::<String>::new(), "nothing changed: nothing is probed");
+
+        versions.lock().unwrap().insert("beta".into(), "2.1.0".into());
+        attester.check(1_000 + 2 * VERSION_CHECK_S);
+        assert_eq!(take(), ["beta"], "only the CLI that changed");
+        assert_eq!(attester.telemetry().unwrap()[1]["cli_version"], "2.1.0");
+        assert_eq!(
+            attester.telemetry().unwrap()[0]["at"],
+            1_000,
+            "alpha keeps its attestation"
+        );
+
+        // A failed test is the project's; a failure of another class or of an unknown provider is ignored.
+        attester.note_failure("alpha", "code.tests_failed");
+        attester.note_failure("gamma", "auth.login_expired");
+        attester.check(1_100 + 2 * VERSION_CHECK_S);
+        assert_eq!(take(), Vec::<String>::new());
+        attester.note_failure("alpha", "auth.login_expired");
+        attester.check(1_200 + 2 * VERSION_CHECK_S);
+        assert_eq!(take(), ["alpha"], "the route a job failed for");
+        attester.check(1_300 + 2 * VERSION_CHECK_S);
+        assert_eq!(take(), Vec::<String>::new(), "the failure was attested once");
+
+        // The idle bound still holds for every route.
+        attester.check(1_200 + 2 * VERSION_CHECK_S + kordlet_exec::attest::IDLE_REATTEST_S);
+        assert_eq!(take(), ["alpha,beta"]);
+    }
+
+    // When a refresh spawns its thread: on enabling, at the version reader's interval, and at once after a route
+    // failure; never while off.
+    #[test]
+    fn a_refresh_runs_its_check_at_the_version_interval_and_at_once_after_a_route_failure() {
+        let versions = Arc::new(Mutex::new(BTreeMap::new()));
+        let (attester, probed) = counted_attester(versions, Vec::new(), BTreeMap::new());
+        let count = || probed.lock().unwrap().len();
+        attester.note_failure("alpha", "auth.login_expired");
+        attester.refresh_if_due(1_000);
+        assert_eq!(count(), 0, "off, nothing runs and no failure is kept");
+        attester.set_enabled(true);
+        attester.refresh_if_due(1_000);
+        assert!(wait_until(10, || count() == 1 && !attester.state().running));
+        attester.refresh_if_due(1_001);
+        assert_eq!(attester.state().versions_at_s, Some(1_000), "not due: no thread");
+        attester.note_failure("beta", "env.process_start_failed");
+        attester.refresh_if_due(1_002);
+        assert!(wait_until(10, || count() == 2 && !attester.state().running));
+        assert_eq!(
+            attester.state().versions_at_s,
+            Some(1_002),
+            "a check reads the versions too"
+        );
+        attester.refresh_if_due(1_001 + VERSION_CHECK_S);
+        assert!(!attester.state().running, "not yet a full interval since the last read");
+        attester.refresh_if_due(1_002 + VERSION_CHECK_S);
+        assert!(wait_until(10, || attester.state().versions_at_s == Some(1_002 + VERSION_CHECK_S)));
+        assert_eq!(count(), 2, "the versions were read and nothing changed");
+    }
+
+    // A failure noted while a probe runs is not cleared by that probe, which may have looked before the failure: the
+    // route is attested again at the next check.
+    #[test]
+    fn a_failure_noted_while_a_probe_runs_has_its_route_attested_again() {
+        use kordlet_exec::attest::{Canary, Route, RouteProbe, SandboxLayer};
+        let me: Arc<Mutex<Option<std::sync::Weak<RouteAttester>>>> = Arc::new(Mutex::new(None));
+        let fail_during = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (hook, failing, seen) = (me.clone(), fail_during.clone(), calls.clone());
+        let attester = RouteAttester::new(
+            vec![Route {
+                node: "worker-1".into(),
+                account: "default".into(),
+                provider: "alpha".into(),
+                model: "default".into(),
+                effort: "default".into(),
+            }],
+            Box::new(move |routes| {
+                seen.lock().unwrap().push(routes.len());
+                if failing.swap(false, Ordering::SeqCst)
+                    && let Some(a) = hook.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade)
+                {
+                    a.note_failure("alpha", "auth.login_expired");
+                }
+                routes
+                    .iter()
+                    .map(|_| RouteProbe {
+                        micro_request: Ok(()),
+                        tools: BTreeMap::new(),
+                        canary: Canary {
+                            can_write_worktree: true,
+                            can_run_toolchain: true,
+                            can_reach_registry: true,
+                            can_read_secret_store: false,
+                        },
+                        layer: SandboxLayer::KordletOs,
+                        egress_enforced: false,
+                        key_file_mode: None,
+                        cli_version: None,
+                    })
+                    .collect()
+            }),
+        );
+        *me.lock().unwrap() = Some(Arc::downgrade(&attester));
+        attester.set_enabled(true);
+        attester.check(1_000);
+        attester.note_failure("alpha", "model.not_available_on_account");
+        fail_during.store(true, Ordering::SeqCst);
+        attester.check(1_001);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(attester.failures_noted(), 2);
+        assert_eq!(
+            attester.state().failures.get("alpha").map(|f| f.0.as_str()),
+            Some("auth.login_expired"),
+            "the failure noted during the probe stays"
+        );
+        attester.check(1_002);
+        assert_eq!(calls.lock().unwrap().len(), 3, "attested again for it");
+        assert!(attester.state().failures.is_empty());
+    }
+
+    // The tools of the project profile: a route is eligible only while every one is present, and the tools come from
+    // the enrolled projects' trusted commands, not from paths into the checkout or the tools the preflight selects.
+    #[test]
+    fn a_route_needs_the_tools_its_projects_commands_start() {
+        let versions = Arc::new(Mutex::new(BTreeMap::new()));
+        let required = vec!["cargo".to_string(), "make".to_string()];
+        let tools = BTreeMap::from([("cargo".to_string(), true), ("make".to_string(), false)]);
+        let (attester, _) = counted_attester(versions, required, tools);
+        attester.set_enabled(true);
+        attester.check(1_000);
+        let t = attester.telemetry().unwrap();
+        assert_eq!(t[0]["eligible"], false);
+        assert_eq!(t[0]["reasons"], json!(["tool `make` is missing"]));
+        assert_eq!(t[0]["tools"], json!({"cargo": true, "make": false}));
+
+        let mut cfg = WorkerConfig::from_toml(
+            "id = \"w\"\nmachine = \"m\"\ncontroller = \"http://127.0.0.1:8080\"\ntoken_file = \"/t\"\n\
+             state_dir = \"/s\"\nevidence_answers = true\n",
+        )
+        .unwrap();
+        cfg.projects.insert(
+            "demo".into(),
+            json!({"path": "/srv/demo", "test_commands": [["cargo", "test"], ["./scripts/check.sh"], ["npm", "test"],
+                ["python3", "-m", "pytest"], ["make", "lint"]], "evidence_commands": [["cargo", "clippy"]]}),
+        );
+        cfg.projects.insert(
+            "other".into(),
+            json!({"path": "/srv/other", "test_commands": [["/usr/bin/env", "true"], ["gradle.bat", "check"]]}),
+        );
+        assert_eq!(RouteAttester::tools_of(&cfg), ["cargo", "gradle", "make"]);
+    }
+
+    // The failure of a job that makes its route due again: an agent's auth, model or runtime failure, or a process
+    // that could not start; never a success, a stage that ran no agent or a failure of the project's code.
+    #[test]
+    fn a_job_fails_for_its_route_only_with_an_auth_model_or_environment_failure_of_its_agent() {
+        let result = |ok: bool, error: Option<&str>, data: Value| {
+            let mut r = JobResult {
+                ok,
+                summary: String::new(),
+                extra: Map::new(),
+            };
+            if let Some(e) = error {
+                r.extra.insert("error".into(), json!(e));
+            }
+            r.extra.insert("data".into(), data);
+            r
+        };
+        let failure = |category: &str, reason: &str| json!({"harness": "claude", "failure": {"category": category, "reason": reason}});
+        assert_eq!(
+            route_failure(&result(
+                false,
+                Some("authentication"),
+                failure("authentication", "authentication")
+            )),
+            Some(("claude".into(), "auth.authentication".into()))
+        );
+        assert_eq!(
+            route_failure(&result(
+                false,
+                Some("model_unavailable"),
+                failure("model", "model_unavailable")
+            )),
+            Some(("claude".into(), "model.model_unavailable".into()))
+        );
+        assert_eq!(
+            route_failure(&result(false, Some("tool_missing"), failure("runtime", "tool_missing"))),
+            Some(("claude".into(), "env.tool_missing".into()))
+        );
+        assert_eq!(
+            route_failure(&result(
+                false,
+                Some("process_start_failed"),
+                json!({"harness": "codex", "failure": null})
+            )),
+            Some(("codex".into(), "env.process_start_failed".into()))
+        );
+        // A diagnosed failure carries a category and a message but no reason: the error names it.
+        assert_eq!(
+            route_failure(&result(
+                false,
+                Some("agent_failed"),
+                json!({"harness": "claude", "failure": {"category": "authentication", "message": "log in again"}})
+            )),
+            Some(("claude".into(), "auth.agent_failed".into()))
+        );
+        assert_eq!(
+            route_failure(&result(true, None, failure("authentication", "authentication"))),
+            None
+        );
+        assert_eq!(
+            route_failure(&result(false, Some("quota"), failure("quota", "quota"))),
+            None
+        );
+        assert_eq!(
+            route_failure(&result(false, Some("tests_failed"), failure("code", "tests_failed"))),
+            None
+        );
+        assert_eq!(
+            route_failure(&result(false, Some("process_start_failed"), json!({"commands": []}))),
+            None,
+            "a command stage ran no agent"
+        );
+    }
+
+    // The driver's own check through the system drivers: a CLI that answers its version attests with it, an
+    // enrollment the drivers cannot build is the environment's failure. The fake CLI is named by its path.
+    #[cfg(unix)]
+    #[test]
+    fn the_drivers_own_check_reads_the_clis_version_and_spends_no_model_call() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("fake-cli");
+        let calls = dir.path().join("calls");
+        std::fs::write(
+            &cli,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\necho '3.4.5 (fake)'\n", calls.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let drivers = crate::execute::agent::SystemDrivers {
+            helper: dir.path().join("no-helper"),
+        };
+        let grant = kordlet_testkit::sut::test_grant();
+        let settings = json!({"binary": cli.to_str().unwrap()});
+        for provider in ["claude", "codex"] {
+            let a = driver_attest(&drivers, provider, &settings, &grant).unwrap();
+            assert_eq!(a.cli_version.as_deref(), Some("3.4.5 (fake)"), "{provider}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            "--version\n--version\n",
+            "the version only, never a session"
+        );
+        assert_eq!(
+            driver_attest(&drivers, "gemini", &settings, &grant).unwrap_err(),
+            "env.preflight_failed"
+        );
+    }
+
     // The attestation runs both canaries at start and again once a day, off the beat's thread; it sends the canary's
     // time only for a pass, egress enforcement as found, its uid, and the dedicated user as asked for every beat.
     #[test]
@@ -2099,6 +2672,36 @@ pub(crate) mod tests {
 
     /// Advances the manual clock instead of sleeping.
     pub struct ManualWaiter(pub Arc<ManualClock>);
+
+    /// A [`ManualWaiter`] that never moves the clock past `cap` (unix microseconds): at the cap a wait only yields, so
+    /// the clock stands still until the test raises the cap. Every waiting thread moves the shared clock, so without
+    /// a cap a loaded machine can let it run days ahead between two looks of the test (offers and leases then lapse
+    /// on their own); with one, the test decides how much time passes.
+    pub struct CappedWaiter {
+        pub clock: Arc<ManualClock>,
+        pub cap: Arc<std::sync::atomic::AtomicI64>,
+    }
+
+    impl CappedWaiter {
+        /// Lets the clock run `secs` further than the cap allows now.
+        pub fn allow(cap: &std::sync::atomic::AtomicI64, secs: i64) {
+            cap.fetch_add(secs * 1_000_000, Ordering::SeqCst);
+        }
+    }
+
+    impl Waiter for CappedWaiter {
+        fn wait(&self, d: Duration, wake: &dyn Fn() -> bool) {
+            if wake() {
+                return;
+            }
+            let step = i64::try_from(d.as_micros()).unwrap_or(i64::MAX);
+            let cap = self.cap.load(Ordering::SeqCst);
+            let _ = self.clock.0.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |t| {
+                Some(t.saturating_add(step).min(cap).max(t))
+            });
+            std::thread::yield_now();
+        }
+    }
 
     impl Waiter for ManualWaiter {
         fn wait(&self, d: Duration, wake: &dyn Fn() -> bool) {
@@ -2568,15 +3171,35 @@ pub(crate) mod tests {
         linked_worker_sharing(dir, fake, net, gate, slots, Arc::new(AtomicUsize::new(1)))
     }
 
-    /// [`linked_worker`] with a machine governor.
+    /// [`linked_worker`] with a machine governor, on a clock that runs only as far as `cap` lets it
+    /// ([`CappedWaiter`]); the clock starts at `cap`'s value less a minute.
     fn governed_worker(
         dir: &std::path::Path,
         fake: &Arc<FakeController>,
         net: &Arc<crate::link::fake::FakeLink>,
         gate: &Gate,
         machine: Arc<crate::governor::Machine>,
+        cap: &Arc<std::sync::atomic::AtomicI64>,
     ) -> (Arc<AtomicBool>, std::thread::JoinHandle<ExitReason>) {
-        linked_worker_with(dir, fake, net, gate, 1, Arc::new(AtomicUsize::new(1)), Some(machine))
+        let clock = ManualClock::at_secs(cap.load(Ordering::SeqCst) / 1_000_000 - 60);
+        let mut d = deps(fake, &clock, Box::new(gate.clone()), false);
+        d.waiter = Arc::new(CappedWaiter {
+            clock: clock.clone(),
+            cap: cap.clone(),
+        });
+        let spool = crate::spool::Spool::open(&dir.join("spool"), 1).unwrap();
+        d.link = Some(LinkDeps {
+            client: LinkClient::new("worker-1", net.clone(), spool),
+            runners: Vec::new(),
+            health: None,
+            replay: None,
+            routes: None,
+            registered_capacity: Arc::new(AtomicUsize::new(1)),
+            machine: Some(machine),
+        });
+        let stop = d.stop.clone();
+        let cfg = config(dir);
+        (stop, std::thread::spawn(move || run(&cfg, d)))
     }
 
     /// [`linked_worker`], sharing `registered` as the worker's registered capacity.
@@ -2729,6 +3352,65 @@ pub(crate) mod tests {
         );
     }
 
+    /// A runner whose agent on `alpha` fails because its login expired.
+    struct ExpiredLogin;
+
+    impl JobRunner for ExpiredLogin {
+        fn execute(&mut self, _job: Job, _ctx: JobCtx) -> JobResult {
+            let mut out = JobResult::failure("Agent failed (authentication): log in again", "authentication");
+            out.extra.insert(
+                "data".into(),
+                json!({"harness": "alpha", "failure": {"category": "authentication", "reason": "authentication"}}),
+            );
+            out
+        }
+    }
+
+    // P5-01 in the run loop: a link v2 job that asked for route attestations and failed for its route's login has
+    // that route, and only that one, attested again on the next beat.
+    #[test]
+    fn over_link_v2_a_job_that_fails_for_its_login_has_its_route_attested_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeController::new();
+        let net = Arc::new(crate::link::fake::FakeLink::new());
+        // An offer that never lapses: every waiting thread moves the manual clock, by days on a loaded machine.
+        net.queue("offer", json!({"offer_id": "offer-0", "ttl_ms": u64::MAX}));
+        let mut job = far_job("j1");
+        job[ATTEST_ROUTES_KEY] = json!(true);
+        fake.answer("/claim", Ok(json!({ "job": job })));
+        let (attester, probed) = counted_attester(Arc::new(Mutex::new(BTreeMap::new())), Vec::new(), BTreeMap::new());
+        let clock = ManualClock::at_secs(1_000_000);
+        let mut d = deps(&fake, &clock, Box::new(ExpiredLogin), false);
+        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1).unwrap();
+        d.link = Some(LinkDeps {
+            client: LinkClient::new("worker-1", net.clone(), spool),
+            runners: Vec::new(),
+            health: None,
+            replay: None,
+            routes: Some(attester.clone()),
+            registered_capacity: Arc::new(AtomicUsize::new(1)),
+            machine: None,
+        });
+        let stop = d.stop.clone();
+        let cfg = config(dir.path());
+        let worker = std::thread::spawn(move || run(&cfg, d));
+        // The finished job's failure is noted for its route; the next check after it probes `alpha` (alone, or with
+        // `beta` when the manual clock reached the idle bound first) and clears it.
+        assert!(
+            wait_until(10, || attester.failures_noted() == 1),
+            "{:?}",
+            probed.lock().unwrap()
+        );
+        assert!(wait_until(10, || attester.state().failures.is_empty() && !attester.state().running));
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
+        assert_eq!(
+            probed.lock().unwrap()[0],
+            "alpha,beta",
+            "every route on enabling, the failure's check perhaps with it"
+        );
+    }
+
     // P5-06: over link v2 a job whose claim asked for token deltas posts them, coalesced and ephemeral (never a
     // spooled frame), while it runs; a job that did not ask posts none.
     #[test]
@@ -2788,7 +3470,9 @@ pub(crate) mod tests {
 
     // P4-10 `Slots`: with the controller's flag on, a governor that closed every batch class (low disk) takes no offer
     // and beats with no free slot and its reasons per class; reopened, it takes the next offer and keeps the machine
-    // awake while the job runs. Before the controller said the flag was on, the governor did nothing.
+    // awake while the job runs. Before the controller said the flag was on, the governor did nothing. The clock runs
+    // only as far as the test allows, a minute at a time (twelve beats), so no offer or lease lapses on a loaded
+    // machine while the test looks elsewhere.
     #[test]
     fn a_closed_governor_takes_no_offer_and_the_machine_stays_awake_only_while_a_job_runs() {
         use crate::governor::{Gauges, Machine};
@@ -2817,7 +3501,9 @@ pub(crate) mod tests {
             ))
         };
         let gate = Gate::default();
-        let (stop, worker) = governed_worker(dir.path(), &fake, &net, &gate, machine.clone());
+        let cap = Arc::new(std::sync::atomic::AtomicI64::new(1_000_060 * 1_000_000));
+        let minute = || CappedWaiter::allow(&cap, 60);
+        let (stop, worker) = governed_worker(dir.path(), &fake, &net, &gate, machine.clone(), &cap);
         assert!(
             wait_until(10, || net.bodies("/beat").len() >= 2),
             "it beats with the flag off"
@@ -2829,6 +3515,7 @@ pub(crate) mod tests {
             "off: no governor in the beats"
         );
         net.slots.store(true, Ordering::SeqCst);
+        minute();
         let closed_beat = || {
             net.bodies("/beat").iter().any(|b| {
                 let g = &b["telemetry"]["governor"];
@@ -2847,6 +3534,7 @@ pub(crate) mod tests {
         net.queue("offer", json!({"offer_id": "offer-0", "ttl_ms": 1_000_000_000u64}));
         fake.answer("/claim", Ok(json!({ "job": far_job("j1") })));
         let beats = net.bodies("/beat").len();
+        minute();
         assert!(
             wait_until(10, || net.bodies("/beat").len() >= beats + 2),
             "the worker went on beating past the offer"
@@ -2857,13 +3545,19 @@ pub(crate) mod tests {
         );
         assert!(net.bodies("/accept").is_empty(), "the offer was not accepted");
         assert_eq!(awake.load(Ordering::SeqCst), 0, "no job held: the machine may sleep");
+        // Reopened means a beat sent after the gauges calmed whose governor report closes nothing: a beat from before
+        // the flag was on carries no governor at all and must not count, or the next offer could come down while the
+        // governor is still closed and be dropped.
+        let since = net.bodies("/beat").len();
         *gauges.lock().unwrap() = Gauges::calm();
-        let open_beat =
-            |n: usize| move |b: &Value| b["telemetry"]["governor"]["closed"].is_null() && b["free_slots"] == n;
-        assert!(
-            wait_until(10, || net.bodies("/beat").iter().any(open_beat(1))),
-            "reopened"
-        );
+        minute();
+        let reopened = || {
+            net.bodies("/beat")[since..].iter().any(|b| {
+                let g = &b["telemetry"]["governor"];
+                g.is_object() && g["closed"].is_null() && b["free_slots"] == 1
+            })
+        };
+        assert!(wait_until(10, reopened), "reopened");
         net.queue("offer", json!({"offer_id": "offer-1", "ttl_ms": 1_000_000_000u64}));
         assert!(
             wait_until(10, || gate.running.load(Ordering::SeqCst) == 1),
