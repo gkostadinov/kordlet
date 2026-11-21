@@ -215,6 +215,12 @@ fn model_call_attestation(telemetry: &Value, now: TsUs) -> Option<Value> {
 pub const MAX_ROUTES: usize = 16;
 /// See [`MAX_ROUTES`].
 pub const MAX_REASONS: usize = 8;
+/// The most projects a route's attestation may name as lacking tools (`project_missing_tools`,
+/// `kordlet_exec::attest::MAX_PROJECTS_MISSING`), and the most tools kept per project. An attestation that names more
+/// projects is refused for every project.
+pub const MAX_PROJECTS_MISSING: usize = 8;
+/// See [`MAX_PROJECTS_MISSING`].
+pub const MAX_TOOLS_MISSING: usize = 16;
 /// How long a route's attestation holds before it is journaled again (`kordlet_exec::attest::IDLE_REATTEST_S`, the
 /// same six hours: the worker attests again then), in seconds.
 pub const ATTESTATION_FRESH_S: i64 = 6 * 3600;
@@ -267,6 +273,30 @@ fn route_attestation(worker_id: &str, item: &Value, now: TsUs) -> Option<(String
         .take(32)
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    // The projects whose profile needs a tool the node lacks: the route is refused for those alone
+    // (`sched::quota::route_refusal`). A malformed entry is dropped with nothing let through: more projects than the
+    // cap, or a project whose name cannot be kept, refuse the whole route instead.
+    let mut reasons = reasons;
+    let mut project_missing = Map::new();
+    if let Some(listed) = item.get("project_missing_tools").and_then(Value::as_object) {
+        let kept = listed.iter().filter_map(|(project, tools)| {
+            let project = bounded(Some(&Value::String(project.clone())), 120)?;
+            let tools: Vec<Value> = tools
+                .as_array()?
+                .iter()
+                .filter_map(|t| bounded(Some(t), 64))
+                .take(MAX_TOOLS_MISSING)
+                .map(Value::String)
+                .collect();
+            Some((project, Value::Array(tools)))
+        });
+        project_missing = kept.take(MAX_PROJECTS_MISSING + 1).collect();
+        if project_missing.len() > MAX_PROJECTS_MISSING || project_missing.len() < listed.len() {
+            project_missing.clear();
+            reasons.truncate(MAX_REASONS - 1);
+            reasons.push("the projects that lack tools on this node could not all be read".into());
+        }
+    }
     let key = format!("{account}|{provider}|{model}|{effort}");
     // The worker's time of the attestation, which the freshness window counts from, kept within the controller's
     // clock: never in the future, never older than an attestation lasts.
@@ -276,7 +306,7 @@ fn route_attestation(worker_id: &str, item: &Value, now: TsUs) -> Option<(String
         .and_then(Value::as_i64)
         .unwrap_or(now_s)
         .clamp(now_s - ATTESTATION_FRESH_S, now_s);
-    let record = json!({
+    let mut record = json!({
         "route": {"node": worker_id, "account": account, "provider": provider, "model": model, "effort": effort},
         "eligible": eligible && reasons.is_empty(),
         "reasons": reasons,
@@ -286,6 +316,10 @@ fn route_attestation(worker_id: &str, item: &Value, now: TsUs) -> Option<(String
         "cli_version": bounded(item.get("cli_version"), 64),
         "at": at,
     });
+    // Kept only when some project lacks a tool, so a record without it reads as it always did.
+    if !project_missing.is_empty() {
+        record["project_missing_tools"] = Value::Object(project_missing);
+    }
     let eligible = record["eligible"].as_bool().unwrap_or(false);
     Some((key, eligible, record))
 }
@@ -313,9 +347,16 @@ pub fn route_attestations(view: &dyn View, worker_id: &str, telemetry: &Value, n
         seen.push(key.clone());
         let prev = node.get("routes").and_then(|r| r.get(&key));
         let same = prev.is_some_and(|p| {
-            ["eligible", "reasons", "layer", "cli_version", "egress_enforced"]
-                .iter()
-                .all(|k| p.get(*k) == record.get(*k))
+            [
+                "eligible",
+                "reasons",
+                "layer",
+                "cli_version",
+                "egress_enforced",
+                "project_missing_tools",
+            ]
+            .iter()
+            .all(|k| p.get(*k) == record.get(*k))
                 && p.get("at")
                     .and_then(Value::as_i64)
                     .is_some_and(|at| now_s - at < ATTESTATION_FRESH_S)
@@ -910,7 +951,7 @@ mod tests {
             "unchanged, not journaled again"
         );
         let now = TsUs(NOW);
-        let why = crate::sched::quota::route_refusal(&view, "w1", "codex", now).expect("refused");
+        let why = crate::sched::quota::route_refusal(&view, "w1", "codex", "demo", now).expect("refused");
         assert!(why.contains("env.tool_missing"), "{why}");
         // The dispatch admission defers an agent step on that route, and a command stage needs no route.
         let config = Config::default();
@@ -934,31 +975,93 @@ mod tests {
             "flag off: v1's dispatch"
         );
         assert!(
-            crate::sched::quota::route_refusal(&view, "w1", "claude", now).is_some(),
+            crate::sched::quota::route_refusal(&view, "w1", "claude", "demo", now).is_some(),
             "not attested"
         );
         assert_eq!(
-            crate::sched::quota::route_refusal(&view, "w9", "codex", now),
+            crate::sched::quota::route_refusal(&view, "w9", "codex", "demo", now),
             None,
             "a node that never attests"
         );
         // A beat without routes: the node no longer attests and is not held to its old record.
         beat_into(&mut view, &on, 3, json!({"free_slots": 1}));
-        assert_eq!(crate::sched::quota::route_refusal(&view, "w1", "codex", now), None);
+        assert_eq!(
+            crate::sched::quota::route_refusal(&view, "w1", "codex", "demo", now),
+            None
+        );
         beat_into(&mut view, &on, 4, failing);
-        assert!(crate::sched::quota::route_refusal(&view, "w1", "codex", now).is_some());
+        assert!(crate::sched::quota::route_refusal(&view, "w1", "codex", "demo", now).is_some());
         let gone = TsUs(NOW + (ATTESTING_FRESH_S + 1) * TsUs::SECOND);
         assert_eq!(
-            crate::sched::quota::route_refusal(&view, "w1", "codex", gone),
+            crate::sched::quota::route_refusal(&view, "w1", "codex", "demo", gone),
             None,
             "a node that stopped beating over link v2"
         );
         let passing = routes(vec![attestation("w1", "codex", true, &[])]);
         let events = beat_into(&mut view, &on, 5, passing);
         assert_eq!(events.len(), 1, "the eligibility changed");
-        assert_eq!(crate::sched::quota::route_refusal(&view, "w1", "codex", now), None);
+        assert_eq!(
+            crate::sched::quota::route_refusal(&view, "w1", "codex", "demo", now),
+            None
+        );
         let at = view.node("w1").unwrap().to_v1()["routes"]["default|codex|default|default"]["at"].clone();
         assert_eq!(at, json!(NOW / 1_000_000), "the worker's time of the attestation");
+    }
+
+    // P5-01: a tool one project's profile needs and the node lacks refuses the route for that project alone; the
+    // node's other projects keep dispatching on it. A list the controller cannot read whole refuses every project.
+    #[test]
+    fn a_missing_tool_holds_back_only_the_steps_of_the_projects_that_need_it() {
+        let mut view = world();
+        view.put(&crate::entities::node::Node::from_v1(&json!({"id": "w1", "machine": "m1"})).unwrap());
+        let on = Flags::from_iter([Flag::LinkV2, Flag::QuotaDispatch]);
+        let mut a = attestation("w1", "codex", true, &[]);
+        a["tools"] = json!({"cargo": true, "make": false});
+        a["project_missing_tools"] = json!({"demo": ["make"]});
+        assert_eq!(beat_into(&mut view, &on, 1, json!({"routes": [a.clone()]})).len(), 1);
+        let now = TsUs(NOW);
+        let why = crate::sched::quota::route_refusal(&view, "w1", "codex", "demo", now).expect("refused for demo");
+        assert!(why.contains("`make`"), "{why}");
+        assert_eq!(
+            crate::sched::quota::route_refusal(&view, "w1", "codex", "other", now),
+            None,
+            "a project that needs no missing tool keeps the route"
+        );
+        let config = Config::default();
+        let worker = view.worker("w1").unwrap();
+        let admit = |project: &str| {
+            let step = crate::entities::step::Step::from_v1(&json!({"id": "q1", "run_id": "run-1",
+                "project": project, "stage": "implement", "status": "queued", "harness": "codex", "attempt": 0}))
+            .unwrap();
+            crate::sched::quota::Ledger::new(&view, &config, &on).admit(&step, &worker, now)
+        };
+        assert!(matches!(
+            admit("demo"),
+            crate::sched::quota::Admission::Defer { until: None, .. }
+        ));
+        assert_eq!(admit("other"), crate::sched::quota::Admission::Admit);
+
+        // The tool arrives: the record changes and the project is admitted again.
+        let mut fixed = a.clone();
+        fixed.as_object_mut().unwrap().remove("project_missing_tools");
+        assert_eq!(beat_into(&mut view, &on, 2, json!({"routes": [fixed]})).len(), 1);
+        assert_eq!(
+            crate::sched::quota::route_refusal(&view, "w1", "codex", "demo", now),
+            None
+        );
+
+        // More projects than the cap, or one that cannot be read, refuse the route for every project.
+        let mut many = a.clone();
+        many["project_missing_tools"] = Value::Object(
+            (0..=MAX_PROJECTS_MISSING)
+                .map(|i| (format!("p{i}"), json!(["make"])))
+                .collect(),
+        );
+        let (_, eligible, record) = route_attestation("w1", &many, now).unwrap();
+        assert!(!eligible && record.get("project_missing_tools").is_none());
+        let mut odd = a;
+        odd["project_missing_tools"] = json!({"demo": ["make"], "x|y": ["make"]});
+        assert!(!route_attestation("w1", &odd, now).unwrap().1);
     }
 
     #[test]

@@ -310,7 +310,8 @@ fn install_archive(
 ///   version it read is the route's CLI version, which the attester reads again every
 ///   [`run_loop::VERSION_CHECK_S`] so a changed CLI is attested again (a login that expired is found by the first job
 ///   that fails with an `auth` code, which has the route attested again);
-/// - the tools of the project profile ([`run_loop::RouteAttester::tools_of`]), present when they resolve on `PATH`;
+/// - the tools of the project profiles ([`run_loop::RouteAttester::tools_of`]), present when they resolve on `PATH`; a
+///   missing one refuses the route only for the projects that need it ([`run_loop::RouteAttester::project_tools_of`]);
 /// - for a native enrollment, Kordlet's sandbox canary (`kordlet_proc::sandbox::canary`: can write the worktree and
 ///   run a toolchain, cannot read a planted secret; a local child only, no connection), run again at every
 ///   attestation, so a canary that failed once is not held against the node for good; the layer is Kordlet's OS
@@ -351,7 +352,6 @@ fn install_routes(
                 .collect()
         })
     };
-    let probed_tools = tools.clone();
     run_loop::RouteAttester::with_checks(
         run_loop::RouteAttester::routes_of(cfg),
         Box::new(move |routes| {
@@ -376,7 +376,7 @@ fn install_routes(
             };
             let egress = replay.as_ref().is_some_and(|r| r.egress_enforced());
             let path = std::env::var_os("PATH");
-            let present: std::collections::BTreeMap<String, bool> = probed_tools
+            let present: std::collections::BTreeMap<String, bool> = tools
                 .iter()
                 .map(|t| {
                     let found = kordlet_targets::worktree::deps::which(t, path.as_deref()).is_some();
@@ -406,7 +406,7 @@ fn install_routes(
                 .collect()
         }),
         Some(versions),
-        tools,
+        run_loop::RouteAttester::project_tools_of(cfg),
     )
 }
 

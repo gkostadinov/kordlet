@@ -97,10 +97,19 @@ pub struct RouteAttestation {
     pub layer: SandboxLayer,
     pub egress_enforced: bool,
     pub tools: BTreeMap<String, bool>,
+    /// The projects whose profile needs a tool this node lacks, each with the tools it lacks, sorted: the route stays
+    /// eligible for every other project ([`attest_projects`]). Left out of the wire when empty, so a reader that
+    /// does not know it sees what it always saw.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_missing_tools: BTreeMap<String, Vec<String>>,
     pub cli_version: Option<String>,
     /// Unix seconds.
     pub at: i64,
 }
+
+/// The most projects an attestation names in [`RouteAttestation::project_missing_tools`]. When more projects lack a
+/// tool, the route is refused for all of them instead ([`attest_projects`]), so no project is let through by a cut.
+pub const MAX_PROJECTS_MISSING: usize = 8;
 
 /// Refuses a key file readable by group or others, naming its mode.
 pub fn key_file_ok(path: &str, mode: u32) -> Result<(), String> {
@@ -156,9 +165,50 @@ pub fn attest(route: &Route, probe: &RouteProbe, required_tools: &[String], now_
         layer: probe.layer,
         egress_enforced: probe.egress_enforced,
         tools: probe.tools.clone(),
+        project_missing_tools: BTreeMap::new(),
         cli_version: probe.cli_version.clone(),
         at: now_s,
     }
+}
+
+/// Decides a route's attestation from what the probe saw, for the tools each project's profile needs
+/// (`project_tools`, by project): a missing tool makes the route ineligible only for the projects that need it, which
+/// [`RouteAttestation::project_missing_tools`] names. Every other check holds for the whole route, as in [`attest`].
+/// When more than [`MAX_PROJECTS_MISSING`] projects lack a tool, the route is ineligible for every project, with
+/// the reason saying so.
+pub fn attest_projects(
+    route: &Route,
+    probe: &RouteProbe,
+    project_tools: &BTreeMap<String, Vec<String>>,
+    now_s: i64,
+) -> RouteAttestation {
+    let mut a = attest(route, probe, &[], now_s);
+    let missing: BTreeMap<String, Vec<String>> = project_tools
+        .iter()
+        .filter_map(|(project, tools)| {
+            let mut lacks: Vec<String> = tools
+                .iter()
+                .filter(|t| probe.tools.get(*t) != Some(&true))
+                .cloned()
+                .collect();
+            lacks.sort();
+            lacks.dedup();
+            (!lacks.is_empty()).then(|| (project.clone(), lacks))
+        })
+        .collect();
+    if missing.len() > MAX_PROJECTS_MISSING {
+        let tools: std::collections::BTreeSet<&String> = missing.values().flatten().collect();
+        let names: Vec<String> = tools.iter().map(|t| format!("`{t}`")).collect();
+        a.reasons.push(format!(
+            "{} projects lack tools ({}) on this node",
+            missing.len(),
+            names.join(", ")
+        ));
+        a.eligible = false;
+    } else {
+        a.project_missing_tools = missing;
+    }
+    a
 }
 
 /// Why a route is attested again.
@@ -247,6 +297,44 @@ mod tests {
         leaky.canary.can_read_secret_store = true;
         leaky.tools.insert("npm".into(), false);
         assert_eq!(attest(&route(), &leaky, &["npm".into()], 0).reasons.len(), 2);
+    }
+
+    // A tool one project needs makes the route ineligible for that project alone; past the cap, for every project.
+    #[test]
+    fn a_missing_tool_refuses_the_route_only_for_the_projects_that_need_it() {
+        let mut probe = passing();
+        probe.tools.insert("make".into(), false);
+        let needs = BTreeMap::from([
+            ("alpha".to_string(), vec!["make".to_string(), "npm".to_string()]),
+            ("beta".to_string(), vec!["npm".to_string()]),
+            ("gamma".to_string(), Vec::new()),
+        ]);
+        let a = attest_projects(&route(), &probe, &needs, 1000);
+        assert!(a.eligible, "{:?}", a.reasons);
+        assert_eq!(
+            a.project_missing_tools,
+            BTreeMap::from([("alpha".to_string(), vec!["make".to_string()])])
+        );
+        let wire = serde_json::to_value(&a).unwrap();
+        assert_eq!(wire["project_missing_tools"], serde_json::json!({"alpha": ["make"]}));
+        probe.tools.insert("make".into(), true);
+        let clean = attest_projects(&route(), &probe, &needs, 1000);
+        probe.tools.insert("make".into(), false);
+        assert!(
+            serde_json::to_value(&clean)
+                .unwrap()
+                .get("project_missing_tools")
+                .is_none(),
+            "left out of the wire when every project has its tools"
+        );
+
+        let many: BTreeMap<String, Vec<String>> = (0..=MAX_PROJECTS_MISSING)
+            .map(|i| (format!("p{i}"), vec!["make".to_string()]))
+            .collect();
+        let a = attest_projects(&route(), &probe, &many, 1000);
+        assert!(!a.eligible, "past the cap the whole route is refused");
+        assert!(a.project_missing_tools.is_empty());
+        assert!(a.reasons[0].contains("`make`"), "{:?}", a.reasons);
     }
 
     #[test]
