@@ -10,6 +10,15 @@ use crate::event::{DecodeError, EventFamily};
 /// The version of every `effect` payload.
 pub const EFFECT_VER: u32 = 1;
 
+/// The capability a worker registers when its deploy stage has a health-only check ([`HEALTH_CHECK_KEY`]): it runs
+/// only the environment's enrolled health check and never the deploy commands. A Rust worker registers it; a Python
+/// worker does not (its deploy stage always runs the deploy commands), so the controller never sends it a health check.
+pub const HEALTH_CHECK_CAPABILITY: &str = "deploy-health-check-v1";
+/// The field of a deploy step, and of the job a claim hands out for it, that makes the attempt a health-only check:
+/// `{effect_id, read, last}`, the uncertain deploy effect it reads back and its place in the read-back schedule. The
+/// worker reads only that the field is an object.
+pub const HEALTH_CHECK_KEY: &str = "health_check";
+
 /// An effect was written down before anything was sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectIntended {

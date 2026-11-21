@@ -11,10 +11,22 @@
 //! (`failed`: nothing merged in that attempt), and anything else leaves it `unknown` for the probe service to read
 //! back. A blocked finish that would ask the owner about that step parks the run on a read-back wait instead
 //! ([`reads_back`], with `WaitsStops`), and the verdict moves the run ([`settle`]). A merge with owner-configured
-//! commands, and every deploy, records no effect and stays v1's.
+//! commands records no effect and stays v1's.
+//!
+//! **Deploys.** With `WaitsStops` too, a claim of a run's own deploy step records the attempt's effect (key
+//! `deploy:<step>:<attempt>`, expecting the project's health address to report the deployed head) when the node its
+//! health is checked from runs the deploy stage's health-only check (`HEALTH_CHECK_CAPABILITY`: a Rust worker; a
+//! Python worker's deploy stage would run the deploy commands again, so a deploy on one records nothing and stays
+//! v1's). The answer settles it as a merge's does; an uncertain deploy parks the run on the read-back wait, and each
+//! read of the schedule ([`Cmd::CheckHealth`]) queues the deploy step once more as a health-only check pinned to that
+//! node ([`check_health`]). The check's answer is the observation ([`health_check_ended`]) and, when healthy, the
+//! receipt the run's deploy completes with through the usual deploy completion; anything the schedule cannot prove
+//! goes to the owner. Nothing is deployed again by a read-back, and an environment deploy of a finished run, which
+//! blocks nothing, records no effect.
 
 use kordlet_types::events::effect::{
-    EffectEvent, EffectIntended, EffectObserved, EffectStateChanged, Expect, Observation,
+    EffectEvent, EffectIntended, EffectObserved, EffectStateChanged, Expect, HEALTH_CHECK_CAPABILITY, HEALTH_CHECK_KEY,
+    Observation,
 };
 use kordlet_types::{EntityDoc, Envelope, Event, Flag, Flags, IndexArg, NewEvent, TsUs, new_id};
 use serde_json::{Map, Value, json};
@@ -48,6 +60,14 @@ pub enum Cmd {
     /// family's reaction to `effect.observed`; a verdict that no longer matches the run changes nothing.
     Settle {
         effect_id: String,
+    },
+    /// A read of an uncertain deploy is due (`read`, from 0, of the read-back schedule; `last` for its last read):
+    /// queue the deploy step as a health-only check on the node its health is checked from (see [`check_health`]).
+    /// Submitted by the probe service, which keeps the schedule.
+    CheckHealth {
+        effect_id: String,
+        read: usize,
+        last: bool,
     },
 }
 
@@ -164,6 +184,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             Ok(d)
         }
         Cmd::Settle { effect_id } => settle(ctx, &effect_id),
+        Cmd::CheckHealth { effect_id, read, last } => check_health(ctx, &effect_id, read, last),
         Cmd::Mark { effect_id, to, reason } => {
             let (_, from) = current(ctx.view, &effect_id)?;
             if !from.may_become(to) {
@@ -307,6 +328,10 @@ pub(crate) fn react(
                 if let Some((effect_id, to, reason)) = attempt_ended(view, config, &step) {
                     push(Cmd::Mark { effect_id, to, reason });
                 }
+                // A deploy's health-only check answered: its observation, when the read is taken.
+                if let Some(observe) = health_check_ended(view, &step) {
+                    push(observe);
+                }
             }
             // A read-back verdict moves the run the effect holds.
             "effect.observed" => {
@@ -414,7 +439,8 @@ pub fn record_claim(
     head: &str,
     worker_id: &str,
 ) -> Vec<NewEvent> {
-    if !ctx.flags.on(Flag::EffectReconcile) || step.get("stage").and_then(Value::as_str) != Some("merge") {
+    let stage = step.get("stage").and_then(Value::as_str).unwrap_or_default();
+    if !ctx.flags.on(Flag::EffectReconcile) || !matches!(stage, "merge" | "deploy") {
         return Vec::new();
     }
     let Some(step_id) = step.get("id").and_then(Value::as_str).map(str::to_string) else {
@@ -423,10 +449,30 @@ pub fn record_claim(
     let Ok(project) = crate::config::effective_project(ctx.view, ctx.config, run.project()) else {
         return Vec::new();
     };
-    let Some((target, expect)) = merge_expectation(&project.to_v1(), run, step, head) else {
+    let project = project.to_v1();
+    let (kind, permitted, found, idem_key) = if stage == "deploy" {
+        // A deploy is read back with a health-only check on the node its health is checked from, so it records an
+        // effect only when that node can run one, and only with waits and stops (the read-back holds the run parked).
+        let readable = ctx.flags.on(Flag::WaitsStops)
+            && !step.get(HEALTH_CHECK_KEY).is_some_and(Value::is_object)
+            && health_check_node(ctx.view, &project, worker_id).is_some();
+        (
+            "deploy",
+            "the claim checked the enrollment and the card's deploy permission",
+            deploy_expectation(&project, step, head).filter(|_| readable),
+            deploy_key(&step_id, attempt),
+        )
+    } else {
+        (
+            "merge",
+            "the claim checked the enrollment and the publication authority",
+            merge_expectation(&project, run, step, head),
+            merge_key(&step_id, attempt),
+        )
+    };
+    let Some((target, expect)) = found else {
         return Vec::new();
     };
-    let idem_key = merge_key(&step_id, attempt);
     let earlier: Vec<EffectState> = ctx
         .view
         .query(KEY_INDEX, &[IndexArg::from(idem_key.as_str())])
@@ -453,7 +499,7 @@ pub fn record_claim(
             &effect_id,
             EffectEvent::Intended(Box::new(EffectIntended {
                 effect_id: effect_id.clone(),
-                kind: "merge".into(),
+                kind: kind.into(),
                 target,
                 payload_sha256: kordlet_types::hash::sha256_hex(&payload),
                 idem_key,
@@ -463,19 +509,412 @@ pub fn record_claim(
                 attempt: Some(attempt),
             })),
         ),
-        changed(
-            EffectState::Permitted,
-            "the claim checked the enrollment and the publication authority".into(),
-        ),
+        changed(EffectState::Permitted, permitted.into()),
         changed(EffectState::Executing, format!("leased to {worker_id}")),
     ]
 }
 
-/// The effect of a merge step's attempt, if one was recorded.
+/// The effect of a merge or deploy step's attempt, if one was recorded.
 pub fn effect_of_attempt(view: &dyn View, step_id: &str, attempt: i64) -> Option<EntityDoc> {
-    view.query(KEY_INDEX, &[IndexArg::from(merge_key(step_id, attempt).as_str())])
+    [merge_key(step_id, attempt), deploy_key(step_id, attempt)]
+        .iter()
+        .find_map(|key| {
+            view.query(KEY_INDEX, &[IndexArg::from(key.as_str())])
+                .into_iter()
+                .next()
+        })
+}
+
+// ------------------------------------------------------------------------- deploy read-back (DIGEST-DEPLOY-01)
+
+/// The idempotency key of one attempt of a deploy step. A health-only check of it is not an effect and has no key.
+pub fn deploy_key(step_id: &str, attempt: i64) -> String {
+    format!("deploy:{step_id}:{attempt}")
+}
+
+/// Whether worker `worker_id` registered the deploy stage's health-only check ([`HEALTH_CHECK_CAPABILITY`]): a Rust
+/// worker does, a Python worker does not (its deploy stage always runs the deploy commands).
+pub fn runs_health_checks(view: &dyn View, worker_id: &str) -> bool {
+    view.worker(worker_id).is_some_and(|w| {
+        w.to_v1()
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|c| c.iter().any(|x| x.as_str() == Some(HEALTH_CHECK_CAPABILITY)))
+    })
+}
+
+/// The node a deploy of `project` by `deploy_worker` is read back on, with a health-only check: where the project's
+/// `health_from` says its health is checked from (the deploying worker for `worker`, v1's default, or `node:<id>`),
+/// and only when that node runs health-only checks ([`runs_health_checks`]). `None` for a health checked from the
+/// controller, an invalid origin, or a node that would run the deploy commands again: such a deploy records no
+/// effect and stays v1's.
+pub fn health_check_node(view: &dyn View, project: &Value, deploy_worker: &str) -> Option<String> {
+    let from = project.get("health_from").and_then(Value::as_str).unwrap_or("worker");
+    let node = match from {
+        "worker" => deploy_worker,
+        _ => from.strip_prefix("node:")?,
+    };
+    (!node.is_empty() && runs_health_checks(view, node)).then(|| node.to_string())
+}
+
+/// What a deploy attempt will look like when read back: the project's enrolled health address reporting the head it
+/// deploys. Only the run's own deploy (its completion action, which holds the run until it is proven) is recorded; an
+/// environment deploy of a finished run blocks nothing and stays v1's, and so does a deploy with no health address.
+/// The revision that served before is not known, so a read-back never proves the deploy absent and never deploys again.
+pub fn deploy_expectation(project: &Value, step: &Map<String, Value>, head: &str) -> Option<(String, Expect)> {
+    if step.get("environment").is_some_and(|e| !e.is_null() && e != "") || !sha40(head) {
+        return None;
+    }
+    let url = project
+        .get("health_url")
+        .and_then(Value::as_str)
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))?;
+    Some((
+        url.to_string(),
+        Expect::Health {
+            url: url.to_string(),
+            revision: head.to_string(),
+            previous: None,
+        },
+    ))
+}
+
+/// The deploy step's newest attempt whose effect is still uncertain (executing, unknown or reconciling): the deploy a
+/// health-only check reads back. A health-only check's own attempt has no effect, so this looks past it.
+pub fn uncertain_deploy(view: &dyn View, step: &Step) -> Option<EntityDoc> {
+    (1..=step.attempt()).rev().find_map(|attempt| {
+        view.query(KEY_INDEX, &[IndexArg::from(deploy_key(step.id(), attempt).as_str())])
+            .into_iter()
+            .find(|d| {
+                matches!(
+                    state_in(d),
+                    Some(EffectState::Executing | EffectState::Unknown | EffectState::Reconciling)
+                )
+            })
+    })
+}
+
+/// The effect a deploy attempt that is no longer running settles, and to what: confirmed by a receipt that reports
+/// exactly the expected revision at the expected address, `failed` when the attempt was refused before any deploy
+/// command ran (its result names no command), and `unknown` otherwise (the commands failed, the health check did not
+/// confirm, the lease was lost). A health-only check settles nothing here ([`health_check_ended`]).
+fn deploy_attempt_ended(view: &dyn View, step: &Step) -> Option<(String, EffectState, String)> {
+    let job = step.to_v1();
+    if job.get(HEALTH_CHECK_KEY).is_some_and(Value::is_object) {
+        return None;
+    }
+    let doc = view
+        .query(
+            KEY_INDEX,
+            &[IndexArg::from(deploy_key(step.id(), step.attempt()).as_str())],
+        )
         .into_iter()
-        .next()
+        .next()?;
+    if state_in(&doc) != Some(EffectState::Executing) {
+        return None;
+    }
+    let status = job.get("status").and_then(Value::as_str).unwrap_or_default();
+    let result = job.get("result").cloned().unwrap_or(Value::Null);
+    let (to, reason) = match status {
+        "running" | "queued" => return None,
+        _ if job.get("lease_fenced") == Some(&Value::Bool(true)) => (EffectState::Unknown, LEASE_LOST.to_string()),
+        "succeeded" if healthy_receipt(&doc.doc, &result) => (
+            EffectState::Confirmed,
+            "the worker's deploy receipt reports the deployed revision at the enrolled health address".to_string(),
+        ),
+        "failed" | "blocked" if !result.pointer("/data/commands").is_some_and(Value::is_array) => (
+            EffectState::Failed,
+            "the deploy was refused before any deploy command ran".to_string(),
+        ),
+        _ => (EffectState::Unknown, WORKER_REPORTED.to_string()),
+    };
+    Some((doc.id, to, reason))
+}
+
+/// Whether a step result's `data.health` reports exactly what the effect `doc` expects: ok, the address, the revision.
+fn healthy_receipt(doc: &Value, result: &Value) -> bool {
+    let Some(Expect::Health { url, revision, .. }) =
+        doc.get("expect").cloned().and_then(|v| serde_json::from_value(v).ok())
+    else {
+        return false;
+    };
+    let health = result.pointer("/data/health").cloned().unwrap_or(Value::Null);
+    health.get("ok") == Some(&Value::Bool(true))
+        && health.get("url").and_then(Value::as_str) == Some(url.as_str())
+        && health.get("revision").and_then(Value::as_str) == Some(revision.as_str())
+}
+
+/// What a health-only check that is no longer running observed, for the deploy effect it read back: the address's
+/// status and revision as its receipt reports them, an address that could not be asked (`unreachable`, a refused
+/// connection or a timeout, which the domain reads as not allowlisted, never as the old revision), or nothing learned
+/// (the check was refused or its lease lost: the node). `None` for a step that is not an ended health check, or whose
+/// effect is no longer uncertain; also `None` for a read that is not taken yet ([`deploy_read_taken`]): the schedule
+/// goes on.
+pub fn health_check_ended(view: &dyn View, step: &Step) -> Option<Cmd> {
+    let job = step.to_v1();
+    let check = job.get(HEALTH_CHECK_KEY).filter(|c| c.is_object())?;
+    if step.stage() != "deploy"
+        || matches!(
+            job.get("status").and_then(Value::as_str),
+            Some("queued" | "running") | None
+        )
+    {
+        return None;
+    }
+    let effect_id = check.get("effect_id").and_then(Value::as_str)?.to_string();
+    let doc = view.entity(KIND, &effect_id)?;
+    let expect: Expect = doc
+        .get("expect")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())?;
+    if !matches!(
+        doc.get("state").and_then(Value::as_str).and_then(parse_state),
+        Some(EffectState::Unknown | EffectState::Reconciling)
+    ) {
+        return None;
+    }
+    let read = check.get("read").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let last = check.get("last") == Some(&Value::Bool(true));
+    let node = job
+        .get("worker_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let health = job.pointer("/result/data/health").filter(|h| h.is_object());
+    let observation = match health {
+        _ if job.get("lease_fenced") == Some(&Value::Bool(true)) => Observation::NodeUnreachable {
+            detail: format!("node:{node} lost the lease of its health check"),
+            node,
+        },
+        Some(h) => match h.get("status").and_then(Value::as_u64) {
+            Some(status) => Observation::Health {
+                status: u16::try_from(status).unwrap_or(0),
+                revision: h.get("revision").and_then(Value::as_str).map(str::to_string),
+            },
+            None => Observation::Unreachable {
+                detail: h
+                    .get("probable_cause")
+                    .or_else(|| h.get("error"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("health_request_failed")
+                    .to_string(),
+            },
+        },
+        None => Observation::NodeRefused {
+            detail: format!("node:{node} refused the health check"),
+            node,
+        },
+    };
+    deploy_read_taken(&expect, &observation, read, last).then_some(Cmd::Observe { effect_id, observation })
+}
+
+/// Whether a deploy's read is taken now or the schedule goes on (the last read is always taken): a confirmation is
+/// taken at once, and so is an address that refuses the node (it will not change by itself); the old or another
+/// revision, an error status, a node that could not be asked, and an absence before
+/// [`crate::effect::ABSENT_FROM_READ`] are read again, since a deploy can take minutes to serve.
+pub fn deploy_read_taken(expect: &Expect, observation: &Observation, read: usize, last: bool) -> bool {
+    if last {
+        return true;
+    }
+    if matches!(
+        observation,
+        Observation::NodeUnreachable { .. } | Observation::NodeRefused { .. }
+    ) {
+        return false;
+    }
+    match reconcile(expect, observation) {
+        Verdict::Confirmed => true,
+        Verdict::Absent => read >= crate::effect::ABSENT_FROM_READ,
+        Verdict::Unverifiable { cause } => !matches!(cause.as_str(), "unexpected_revision" | "health_error"),
+    }
+}
+
+/// Whether run `run` still waits on the deploy read-back of `step`: parked, the deploy step failed, blocked or lost
+/// in the run's cycle, nothing else queued or running, and a read-back wait open with no other wait than the
+/// publication's own (the owner may have acted first). Answers the open read-back waits.
+fn deploy_held(view: &dyn View, run: &Run, step: &Step) -> Option<Vec<EntityDoc>> {
+    let job = step.to_v1();
+    let cycle = |v: &Value| v.get("cycle").and_then(Value::as_i64).unwrap_or(0);
+    let others_active = view.steps_of_run(run.id()).iter().any(|s| {
+        s.id() != step.id()
+            && matches!(
+                s.to_v1().get("status").and_then(Value::as_str),
+                Some("queued" | "running")
+            )
+    });
+    let waits: Vec<EntityDoc> = view
+        .query(crate::entities::wait::RUN_INDEX, &[IndexArg::from(run.id())])
+        .into_iter()
+        .filter(|w| w.doc.get("status").and_then(Value::as_str) == Some("open"))
+        .collect();
+    let ours = |w: &EntityDoc| {
+        w.doc
+            .get("cause")
+            .and_then(Value::as_str)
+            .is_some_and(|c| PUBLICATION_WAITS.contains(&c))
+            && w.doc
+                .get("step_id")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s == step.id())
+    };
+    let reading_back: Vec<EntityDoc> = waits
+        .iter()
+        .filter(|w| w.doc.get("cause").and_then(Value::as_str) == Some(crate::wait::READ_BACK))
+        .cloned()
+        .collect();
+    let held = matches!(run.status(), Some(RunStatus::Parked))
+        && step.stage() == "deploy"
+        && matches!(
+            job.get("status").and_then(Value::as_str),
+            Some("failed" | "blocked" | "lost")
+        )
+        && cycle(&job) == cycle(&run.to_v1())
+        && !others_active
+        && waits.iter().all(ours)
+        && !reading_back.is_empty();
+    held.then_some(reading_back)
+}
+
+/// One read of an uncertain deploy (`Cmd::CheckHealth`, the probe service's schedule): the run's read-back wait is
+/// cleared, the run goes back to the status it parked from, and the deploy step is queued once more as a health-only
+/// check ([`HEALTH_CHECK_KEY`]) pinned to the node its health is checked from, which must run health-only checks
+/// ([`HEALTH_CHECK_CAPABILITY`]): the deploy commands never run again. Its answer is the observation
+/// ([`health_check_ended`]) and, when healthy, the receipt the run's deploy completes with, as a deploy's own does.
+///
+/// A read whose node cannot be asked now (no such node, or it is not fresh) is skipped; on the schedule's last read
+/// it is observed as such, which makes the effect `unverifiable` and the read-back wait the owner stop. Nothing
+/// happens unless the run still waits on this read-back ([`deploy_held`]).
+fn check_health(ctx: &mut Ctx<'_>, effect_id: &str, read: usize, last: bool) -> Result<Decision, Rejection> {
+    let quiet = || Ok(Decision::empty());
+    if !ctx.flags.on(Flag::EffectReconcile) || !ctx.flags.on(Flag::WaitsStops) {
+        return quiet();
+    }
+    let (doc, state) = current(ctx.view, effect_id)?;
+    let text = |k: &str| doc.get(k).and_then(Value::as_str).map(str::to_string);
+    if text("kind").as_deref() != Some("deploy") || !matches!(state, EffectState::Unknown | EffectState::Reconciling) {
+        return quiet();
+    }
+    let (Some(run), Some(step)) = (
+        text("run_id").and_then(|r| ctx.view.run(&r)),
+        text("step_id").and_then(|s| ctx.view.step(&s)),
+    ) else {
+        return quiet();
+    };
+    let Some(reading_back) = deploy_held(ctx.view, &run, &step) else {
+        return quiet();
+    };
+    let job = step.to_v1();
+    let deployed_by = job.get("worker_id").and_then(Value::as_str).unwrap_or_default();
+    let project = crate::config::effective_project(ctx.view, ctx.config, run.project())
+        .map(|p| p.to_v1())
+        .unwrap_or(Value::Null);
+    let node = health_check_node(ctx.view, &project, deployed_by);
+    let skipped = match &node {
+        None => Some(Observation::OriginUnresolved {
+            detail: "no node that runs health-only checks may check this environment's health".into(),
+        }),
+        Some(node) if !crate::projects::is_fresh(ctx.view, ctx.config, ctx.now, node) => {
+            Some(Observation::NodeUnreachable {
+                node: node.clone(),
+                detail: format!("node:{node} was not online for any read; only it may check this address"),
+            })
+        }
+        Some(_) => None,
+    };
+    if let Some(observation) = skipped {
+        return if last {
+            handle(
+                ctx,
+                Cmd::Observe {
+                    effect_id: effect_id.to_string(),
+                    observation,
+                },
+            )
+        } else {
+            quiet()
+        };
+    }
+    let node = node.unwrap_or_default();
+    let resume = reading_back[0]
+        .doc
+        .get("resume_status")
+        .and_then(Value::as_str)
+        .unwrap_or(RunStatus::Deploying.as_str())
+        .to_string();
+    let mut out = crate::wait::clear_run(ctx.view, run.id(), "read_back");
+    let mut run_row = crate::pipeline::Row::of_run(&run);
+    run_row.set("status", json!(resume));
+    run_row.set(
+        "summary",
+        json!(format!("Reading the deploy back: checking its health from node:{node}")),
+    );
+    run_row.put(&mut out);
+    let mut job_row = crate::pipeline::Row::of_step(&step);
+    // The check is pinned to its node and to a worker that never runs the deploy commands for it; the step's own
+    // requirements come back when it is next retried (`operator::retry_rows`).
+    // A later read keeps what the first saved: the requirements then are already the check's pin.
+    let before = match job_row.get(HEALTH_CHECK_KEY) {
+        Value::Object(check) => check.get("requirements_before").cloned().unwrap_or(Value::Null),
+        _ => job_row.get("requirements").clone(),
+    };
+    job_row.set(
+        HEALTH_CHECK_KEY,
+        json!({"effect_id": effect_id, "read": read, "last": last, "requirements_before": before}),
+    );
+    job_row.set(
+        "requirements",
+        json!({"worker_id": node, "capabilities": [HEALTH_CHECK_CAPABILITY]}),
+    );
+    let failed: Vec<Value> = job_row
+        .get("failed_workers")
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|w| w.as_str() != Some(node.as_str()))
+        .collect();
+    job_row.set("failed_workers", Value::Array(failed));
+    crate::operator::requeue(&mut job_row);
+    for key in [
+        "started_at",
+        "completed_at",
+        "dispatch_blocked",
+        "dispatch_reason",
+        "routing_pending",
+    ] {
+        job_row.pop(key);
+    }
+    job_row.put(&mut out);
+    Ok(Decision::events(out))
+}
+
+/// What the read-back's verdict does to the run of a deploy effect (`Cmd::Settle`). A confirmed deploy finishes
+/// through its health-only check's receipt as a deploy does, so a run still held here only goes to the owner:
+/// unverifiable, absent (which a deploy's read-back cannot prove, since the revision before is not known), or
+/// confirmed without a receipt that finished it. Nothing is deployed again.
+fn settle_deploy(ctx: &mut Ctx<'_>, doc: &Value) -> Result<Decision, Rejection> {
+    let text = |k: &str| doc.get(k).and_then(Value::as_str).map(str::to_string);
+    let (Some(run), Some(step)) = (
+        text("run_id").and_then(|r| ctx.view.run(&r)),
+        text("step_id").and_then(|s| ctx.view.step(&s)),
+    ) else {
+        return Ok(Decision::empty());
+    };
+    let Some(reading_back) = deploy_held(ctx.view, &run, &step) else {
+        return Ok(Decision::empty());
+    };
+    let state = doc.get("state").and_then(Value::as_str).and_then(parse_state);
+    let why = match (state, doc.get("cause").and_then(Value::as_str)) {
+        (Some(EffectState::Confirmed), _) => {
+            "the read-back found the deploy healthy, which needs the owner to finish".into()
+        }
+        (_, Some(cause)) => format!("the read-back could not prove the outcome ({cause})"),
+        _ => "the read-back could not prove the outcome".to_string(),
+    };
+    let refs: Vec<&EntityDoc> = reading_back.iter().collect();
+    let mut d = Decision::empty();
+    d.events = to_owner(ctx, run.id(), &refs, "deploy", &why);
+    Ok(d)
 }
 
 fn state_in(doc: &EntityDoc) -> Option<EffectState> {
@@ -486,6 +925,9 @@ fn state_in(doc: &EntityDoc) -> Option<EffectState> {
 /// merge proof the controller verified, `failed` when the step waits for the checks of a known pull request (that
 /// attempt merged nothing; the next poll is an effect of its own), and `unknown` otherwise.
 fn attempt_ended(view: &dyn View, config: &Config, step: &Step) -> Option<(String, EffectState, String)> {
+    if step.stage() == "deploy" {
+        return deploy_attempt_ended(view, step);
+    }
     if step.stage() != "merge" {
         return None;
     }
@@ -552,6 +994,11 @@ pub fn reads_back(ctx: &Ctx<'_>, run_id: &str, cause: BlockCause) -> Option<Stri
     }
     let step_id = crate::wait::blocking_step(ctx.view, run_id)?;
     let step = ctx.view.step(&step_id)?;
+    // A deploy (with waits and stops) is read back while its newest recorded attempt is uncertain, also across the
+    // health-only checks that read it, which record no effect of their own.
+    if step.stage() == "deploy" {
+        return (ctx.flags.on(Flag::WaitsStops) && uncertain_deploy(ctx.view, &step).is_some()).then_some(step_id);
+    }
     if step.stage() != "merge" {
         return None;
     }
@@ -602,6 +1049,14 @@ pub fn settle_with(
     let doc = ctx.view.entity(KIND, effect_id).ok_or(Rejection::NotFound)?;
     let text = |k: &str| doc.get(k).and_then(Value::as_str).map(str::to_string);
     let state = doc.get("state").and_then(Value::as_str).and_then(parse_state);
+    if text("kind").as_deref() == Some("deploy")
+        && matches!(
+            state,
+            Some(EffectState::Confirmed | EffectState::Absent | EffectState::Unverifiable)
+        )
+    {
+        return settle_deploy(ctx, &doc);
+    }
     if text("kind").as_deref() != Some("merge")
         || !matches!(
             state,
@@ -717,6 +1172,7 @@ pub fn settle_with(
                         ctx,
                         &run_id,
                         &reading_back,
+                        "merge",
                         "the merged pull request could not be verified",
                     );
                     Ok(d)
@@ -753,7 +1209,7 @@ pub fn settle_with(
             } else {
                 "the read-back found no merge, but the worker's lease was lost, so it may still be acting"
             };
-            d.events = to_owner(ctx, &run_id, &reading_back, why);
+            d.events = to_owner(ctx, &run_id, &reading_back, "merge", why);
             Ok(d)
         }
         _ => {
@@ -764,15 +1220,16 @@ pub fn settle_with(
                 (_, Some(cause)) => format!("the read-back could not prove the outcome ({cause})"),
                 _ => "the read-back could not prove the outcome".to_string(),
             };
-            d.events = to_owner(ctx, &run_id, &reading_back, &why);
+            d.events = to_owner(ctx, &run_id, &reading_back, "merge", &why);
             Ok(d)
         }
     }
 }
 
-/// The owner decides: a read-back wait becomes the owner stop `outcome_unconfirmed`, with why. A run already held
+/// The owner decides: a read-back wait becomes the owner stop `outcome_unconfirmed`, with why (`what`: the merge or
+/// the deploy). A run already held
 /// by an owner stop, or v1's `blocked` run (no `WaitsStops`), stays as it is.
-fn to_owner(ctx: &mut Ctx<'_>, run_id: &str, reading_back: &[&EntityDoc], why: &str) -> Vec<NewEvent> {
+fn to_owner(ctx: &mut Ctx<'_>, run_id: &str, reading_back: &[&EntityDoc], what: &str, why: &str) -> Vec<NewEvent> {
     let Some(wait) = reading_back.first() else {
         return Vec::new();
     };
@@ -780,10 +1237,10 @@ fn to_owner(ctx: &mut Ctx<'_>, run_id: &str, reading_back: &[&EntityDoc], why: &
         .doc
         .get("resume_status")
         .and_then(Value::as_str)
-        .unwrap_or("merging")
+        .unwrap_or(if what == "deploy" { "deploying" } else { "merging" })
         .to_string();
     let mut out = crate::wait::clear_run(ctx.view, run_id, "read_back");
-    let summary = format!("The merge did not confirm: {why}. It was not repeated.");
+    let summary = format!("The {what} did not confirm: {why}. It was not repeated.");
     let stop = crate::engine::on_top(ctx, &out, |c| {
         crate::wait::open(c, run_id, BlockCause::OutcomeUnconfirmed, &summary, &resume)
     });
@@ -1233,5 +1690,427 @@ mod tests {
         let d = world.decide(Command::Effect(Cmd::Settle { effect_id: id })).unwrap();
         assert!(d.events.is_empty());
         assert_eq!(world.view.run("run-1").unwrap().status(), Some(RunStatus::Blocked));
+    }
+
+    // ------------------------------------------------------------------ DIGEST-DEPLOY-01: deploy read-back
+
+    const NODE: &str = "worker-1";
+    const URL: &str = "http://127.0.0.1:9999/health";
+
+    fn put_node(world: &mut World, id: &str, capable: bool) {
+        let mut capabilities = vec![json!("git-bundle-v1")];
+        if capable {
+            capabilities.push(json!(HEALTH_CHECK_CAPABILITY));
+        }
+        let doc = json!({"id": id, "machine": "host-a", "harnesses": ["codex"], "projects": ["demo"], "capacity": 1,
+            "capabilities": capabilities, "registered_at": "2023-11-14T22:00:00+00:00"});
+        world.view.put(&crate::entities::worker::Worker::from_v1(&doc).unwrap());
+        world.view.seen.insert(id.to_string(), world.now);
+    }
+
+    /// A run deploying its verified head with step `job-d`, running on `worker-1`, which runs health-only checks when
+    /// `capable` (a Rust worker) and not otherwise (a Python worker).
+    fn deploy_world(capable: bool) -> World {
+        let mut world = World::new();
+        world.flags.set(Flag::EffectReconcile, true);
+        world.flags.set(Flag::WaitsStops, true);
+        world.view.put(
+            &Run::from_v1(
+                &json!({"id": "run-1", "project": "demo", "status": "deploying", "cycle": 0,
+                "base_commit": A40, "verified_commit": B40, "completion_action": "deploy"}),
+            )
+            .unwrap(),
+        );
+        world.view.put(
+            &Step::from_v1(
+                &json!({"id": "job-d", "run_id": "run-1", "project": "demo", "stage": "deploy",
+                "status": "running", "cycle": 0, "attempt": 1, "worker_id": NODE,
+                "requirements": {"machines": ["host-a"]}}),
+            )
+            .unwrap(),
+        );
+        put_node(&mut world, NODE, capable);
+        world
+    }
+
+    fn claim_deploy(world: &mut World) -> Vec<NewEvent> {
+        let run = world.view.run("run-1").unwrap();
+        let step = world.view.step("job-d").unwrap().to_v1();
+        let attempt = step["attempt"].as_i64().unwrap();
+        record_claim(&mut world.ctx(), &run, step.as_object().unwrap(), attempt, B40, NODE)
+    }
+
+    fn patch_step(world: &mut World, patch: Value) {
+        let mut step = world.view.step("job-d").unwrap().to_v1();
+        for (k, v) in patch.as_object().unwrap() {
+            step[k] = v.clone();
+        }
+        world.view.put(&Step::from_v1(&step).unwrap());
+    }
+
+    fn served(revision: &str, status: u16) -> Value {
+        json!({"url": URL, "ok": revision == B40 && status == 200, "status": status, "revision": revision})
+    }
+
+    /// The deploy attempt failed after its commands ran (or lost its lease): its effect becomes unknown, and the run
+    /// finishes blocked as the failure routing finishes an unconfirmed deploy.
+    fn deploy_failed(world: &mut World, effect_id: &str) {
+        patch_step(
+            world,
+            json!({"status": "failed", "result": {"ok": false, "summary": "deploy.sh exited 1",
+                "data": {"commands": [{"argv": ["deploy.sh"], "returncode": 1}]}}}),
+        );
+        let (id, to, reason) = attempt_ended(&world.view, &world.config, &world.view.step("job-d").unwrap()).unwrap();
+        assert_eq!(
+            (id.as_str(), to, reason.as_str()),
+            (effect_id, EffectState::Unknown, WORKER_REPORTED)
+        );
+        world
+            .decide(Command::Effect(Cmd::Mark {
+                effect_id: id,
+                to,
+                reason,
+            }))
+            .unwrap();
+        block(world);
+    }
+
+    fn block(world: &mut World) {
+        let run = world.view.run("run-1").unwrap();
+        let events = crate::pipeline::finish_run(
+            &mut world.ctx(),
+            &run,
+            RunStatus::Blocked,
+            "Deploy did not confirm completion",
+            Some(BlockCause::OutcomeUnconfirmed),
+        );
+        world.apply(&events);
+    }
+
+    /// The health-only check the read-back queued answered with `health` (`None`: no health in its result).
+    fn check_answered(world: &mut World, health: Option<Value>) -> Option<Cmd> {
+        let ok = health.as_ref().is_some_and(|h| h["ok"] == true);
+        let mut result = json!({"ok": ok, "summary": "checked", "data": {"commands": [], "health_check_only": true}});
+        if let Some(h) = health {
+            result["data"]["health"] = h;
+        }
+        let attempt = world.view.step("job-d").unwrap().attempt() + 1;
+        patch_step(
+            world,
+            json!({"status": if ok { "succeeded" } else { "failed" }, "attempt": attempt, "worker_id": NODE,
+                "result": result}),
+        );
+        health_check_ended(&world.view, &world.view.step("job-d").unwrap())
+    }
+
+    // DIGEST-DEPLOY-01: a claim of a run's deploy records the attempt's effect only when the node its health is checked
+    // from runs health-only checks (a Rust worker); a Python worker, a controller origin, an environment deploy of a
+    // finished run, a health-only check itself, or the flags off record nothing and stay v1's.
+    #[test]
+    fn a_deploy_claim_records_its_effect_only_where_a_health_only_check_can_read_it_back() {
+        let mut world = deploy_world(true);
+        let events = claim_deploy(&mut world);
+        assert_eq!(
+            kinds(&events),
+            ["effect.intended", "effect.state_changed", "effect.state_changed"]
+        );
+        world.apply(&events);
+        let doc = effect_of_attempt(&world.view, "job-d", 1).unwrap().doc;
+        assert_eq!(doc["kind"], "deploy");
+        assert_eq!(doc["idem_key"], "deploy:job-d:1");
+        assert_eq!(doc["state"], "executing");
+        assert_eq!(
+            doc["expect"],
+            json!({"kind": "health", "url": URL, "revision": B40, "previous": null})
+        );
+        assert!(claim_deploy(&mut world).is_empty(), "one key, one effect");
+
+        assert!(claim_deploy(&mut deploy_world(false)).is_empty(), "a Python worker");
+        let mut off = deploy_world(true);
+        off.flags.set(Flag::WaitsStops, false);
+        assert!(claim_deploy(&mut off).is_empty());
+        let mut off = deploy_world(true);
+        off.flags.set(Flag::EffectReconcile, false);
+        assert!(claim_deploy(&mut off).is_empty());
+        let mut controller = deploy_world(true);
+        controller
+            .project_mut()
+            .insert("health_from".into(), json!("controller"));
+        assert!(claim_deploy(&mut controller).is_empty());
+        // A named node checks the health: it must run health-only checks, whoever deployed.
+        let mut named = deploy_world(false);
+        named.project_mut().insert("health_from".into(), json!("node:worker-2"));
+        assert!(claim_deploy(&mut named).is_empty());
+        put_node(&mut named, "worker-2", true);
+        assert_eq!(claim_deploy(&mut named).len(), 3);
+        let mut environment = deploy_world(true);
+        patch_step(&mut environment, json!({"environment": "staging"}));
+        assert!(claim_deploy(&mut environment).is_empty());
+        let mut check = deploy_world(true);
+        patch_step(
+            &mut check,
+            json!({"health_check": {"effect_id": "effect-x", "read": 0, "last": false}}),
+        );
+        assert!(claim_deploy(&mut check).is_empty(), "a health-only check is no effect");
+    }
+
+    // DIGEST-DEPLOY-01: a deploy attempt's answer settles its effect: a receipt reporting exactly the head at the
+    // enrolled address confirms it; a refusal before any command failed it; anything else is unknown.
+    #[test]
+    fn a_deploy_attempt_settles_its_effect_from_its_receipt() {
+        let ended = |patch: Value| {
+            let mut world = deploy_world(true);
+            let events = claim_deploy(&mut world);
+            world.apply(&events);
+            patch_step(&mut world, patch);
+            attempt_ended(&world.view, &world.config, &world.view.step("job-d").unwrap()).map(|(_, to, r)| (to, r))
+        };
+        assert_eq!(ended(json!({"status": "running"})), None);
+        let receipt = |h: Value| json!({"ok": true, "data": {"commands": [], "health": h}});
+        assert!(matches!(
+            ended(json!({"status": "succeeded", "result": receipt(served(B40, 200))})),
+            Some((EffectState::Confirmed, _))
+        ));
+        assert_eq!(
+            ended(json!({"status": "succeeded", "result": receipt(served(A40, 200))})),
+            Some((EffectState::Unknown, WORKER_REPORTED.into()))
+        );
+        assert!(matches!(
+            ended(json!({"status": "failed", "result": {"ok": false, "summary": "not enrolled"}})),
+            Some((EffectState::Failed, _))
+        ));
+        assert_eq!(
+            ended(json!({"status": "failed", "result": {"ok": false, "data": {"commands": []}}})),
+            Some((EffectState::Unknown, WORKER_REPORTED.into()))
+        );
+        assert_eq!(
+            ended(json!({"status": "blocked", "lease_fenced": true})),
+            Some((EffectState::Unknown, LEASE_LOST.into()))
+        );
+    }
+
+    // DIGEST-DEPLOY-01: an uncertain deploy parks on the read-back wait; a read queues the deploy step once more as a
+    // health-only check pinned to its node (no new effect, the deploy commands never run); a healthy answer confirms
+    // the effect, and its receipt is the deploy's own result.
+    #[test]
+    fn an_uncertain_deploy_is_read_back_with_a_health_only_check_on_its_node() {
+        let mut world = deploy_world(true);
+        let events = claim_deploy(&mut world);
+        world.apply(&events);
+        let effect_id = effect_of_attempt(&world.view, "job-d", 1).unwrap().id;
+        deploy_failed(&mut world, &effect_id);
+        assert_eq!(world.view.run("run-1").unwrap().status(), Some(RunStatus::Parked));
+        let waits = open_waits(&world);
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0]["cause"], crate::wait::READ_BACK, "not an owner stop");
+
+        let d = world
+            .decide(Command::Effect(Cmd::CheckHealth {
+                effect_id: effect_id.clone(),
+                read: 0,
+                last: false,
+            }))
+            .unwrap();
+        assert!(
+            kinds(&d.events).iter().any(|k| k == "wait.cleared"),
+            "{:?}",
+            kinds(&d.events)
+        );
+        assert!(open_waits(&world).is_empty());
+        assert_eq!(world.view.run("run-1").unwrap().status(), Some(RunStatus::Deploying));
+        let step = world.view.step("job-d").unwrap().to_v1();
+        assert_eq!(step["status"], "queued");
+        assert_eq!(step["worker_id"], Value::Null);
+        assert_eq!(
+            step["health_check"],
+            json!({"effect_id": effect_id, "read": 0, "last": false,
+                "requirements_before": {"machines": ["host-a"]}})
+        );
+        assert_eq!(
+            step["requirements"],
+            json!({"worker_id": NODE, "capabilities": [HEALTH_CHECK_CAPABILITY]})
+        );
+        // Claimed by its node: no effect of its own.
+        patch_step(
+            &mut world,
+            json!({"status": "running", "attempt": 2, "worker_id": NODE}),
+        );
+        assert!(claim_deploy(&mut world).is_empty());
+        assert!(
+            health_check_ended(&world.view, &world.view.step("job-d").unwrap()).is_none(),
+            "still running"
+        );
+        // Healthy: the observation confirms the deploy.
+        let observe = check_answered(&mut world, Some(served(B40, 200))).expect("a healthy answer is taken");
+        assert!(matches!(
+            &observe,
+            Cmd::Observe {
+                observation: Observation::Health { status: 200, .. },
+                ..
+            }
+        ));
+        world.decide(Command::Effect(observe)).unwrap();
+        assert_eq!(world.view.entity(KIND, &effect_id).unwrap()["state"], "confirmed");
+        // A health-only check settles no effect of its own as a deploy attempt.
+        assert!(attempt_ended(&world.view, &world.config, &world.view.step("job-d").unwrap()).is_none());
+        // Its verdict, settled, moves nothing more: the run is no longer held by the read-back.
+        let settled = world.decide(Command::Effect(Cmd::Settle { effect_id })).unwrap();
+        assert!(settled.events.is_empty());
+    }
+
+    // DIGEST-DEPLOY-01: an old revision still serving is read again on the schedule (a deploy can take minutes to
+    // serve); on the last read the owner decides, and nothing is deployed again. The owner's retry of the step is a
+    // deploy again: the check's pin goes, the step's own requirements come back, and its node failed nothing.
+    #[test]
+    fn an_unproven_deploy_is_read_again_then_asks_the_owner_and_is_never_deployed_again() {
+        let mut world = deploy_world(true);
+        let events = claim_deploy(&mut world);
+        world.apply(&events);
+        let effect_id = effect_of_attempt(&world.view, "job-d", 1).unwrap().id;
+        deploy_failed(&mut world, &effect_id);
+        let read = |world: &mut World, read: usize, last: bool| {
+            world
+                .decide(Command::Effect(Cmd::CheckHealth {
+                    effect_id: effect_id.clone(),
+                    read,
+                    last,
+                }))
+                .unwrap()
+        };
+        read(&mut world, 0, false);
+        assert!(
+            check_answered(&mut world, Some(served(A40, 200))).is_none(),
+            "read again later"
+        );
+        block(&mut world);
+        assert_eq!(
+            open_waits(&world)[0]["cause"],
+            crate::wait::READ_BACK,
+            "still read back"
+        );
+        // A node that refused the check (no health in its answer) teaches nothing: read again too.
+        read(&mut world, 1, false);
+        assert!(check_answered(&mut world, None).is_none());
+        block(&mut world);
+        read(&mut world, 3, true);
+        assert_eq!(world.view.step("job-d").unwrap().to_v1()["health_check"]["last"], true);
+        let observe = check_answered(&mut world, Some(served(A40, 200))).expect("the last read is taken");
+        block(&mut world);
+        world.decide(Command::Effect(observe)).unwrap();
+        assert_eq!(
+            world.view.entity(KIND, &effect_id).unwrap()["cause"],
+            "unexpected_revision"
+        );
+        let d = world.decide(Command::Effect(Cmd::Settle { effect_id })).unwrap();
+        assert_eq!(kinds(&d.events), ["wait.cleared", "wait.opened"]);
+        let waits = open_waits(&world);
+        assert_eq!(waits[0]["stop"]["code"], "outcome_unconfirmed");
+        assert!(
+            waits[0]["stop"]["because"]
+                .as_str()
+                .unwrap()
+                .starts_with("The deploy did not confirm"),
+            "{}",
+            waits[0]["stop"]["because"]
+        );
+        let step = world.view.step("job-d").unwrap().to_v1();
+        assert_eq!(step["status"], "failed", "not queued: nothing is deployed again");
+
+        // The owner's retry: a deploy again.
+        let run = world.view.run("run-1").unwrap();
+        let mut run_row = crate::pipeline::Row::of_run(&run);
+        let mut job_row = crate::pipeline::Row::of_step(&world.view.step("job-d").unwrap());
+        let mut out = Vec::new();
+        crate::operator::retry_rows(
+            &mut world.ctx(),
+            &mut out,
+            &mut run_row,
+            &mut job_row,
+            "operator_retry",
+            true,
+        )
+        .unwrap();
+        world.apply(&out);
+        let step = world.view.step("job-d").unwrap().to_v1();
+        assert_eq!(step["status"], "queued");
+        assert!(step.get("health_check").is_none_or(Value::is_null), "{step}");
+        assert_eq!(step["requirements"], json!({"machines": ["host-a"]}));
+        assert!(!step["failed_workers"].as_array().unwrap().contains(&json!(NODE)));
+    }
+
+    // DIGEST-DEPLOY-01: a read whose node is offline is skipped; on the last read the effect is unverifiable with the
+    // node's cause and the read-back wait becomes the owner stop. A run the owner acted on first is left alone.
+    #[test]
+    fn an_offline_node_skips_the_read_and_the_last_one_asks_the_owner() {
+        let mut world = deploy_world(true);
+        let events = claim_deploy(&mut world);
+        world.apply(&events);
+        let effect_id = effect_of_attempt(&world.view, "job-d", 1).unwrap().id;
+        deploy_failed(&mut world, &effect_id);
+        world
+            .view
+            .seen
+            .insert(NODE.into(), TsUs(world.now.0 - 3600 * TsUs::SECOND));
+        let check = |last: bool| Cmd::CheckHealth {
+            effect_id: effect_id.clone(),
+            read: 0,
+            last,
+        };
+        assert!(world.decide(Command::Effect(check(false))).unwrap().events.is_empty());
+        assert_eq!(open_waits(&world)[0]["cause"], crate::wait::READ_BACK);
+        world.decide(Command::Effect(check(true))).unwrap();
+        let doc = world.view.entity(KIND, &effect_id).unwrap();
+        assert_eq!(
+            (doc["state"].as_str(), doc["cause"].as_str()),
+            (Some("unverifiable"), Some("node_unreachable"))
+        );
+        world
+            .decide(Command::Effect(Cmd::Settle {
+                effect_id: effect_id.clone(),
+            }))
+            .unwrap();
+        assert_eq!(open_waits(&world)[0]["stop"]["code"], "outcome_unconfirmed");
+        // Held by the owner stop now: a further read changes nothing.
+        let again = world
+            .decide(Command::Effect(Cmd::CheckHealth {
+                effect_id,
+                read: 3,
+                last: true,
+            }))
+            .unwrap();
+        assert!(again.events.is_empty());
+    }
+
+    // DIGEST-DEPLOY-01: what a deploy read takes now: a confirmation and a refusing address at once; the old revision,
+    // an error status and a node that could not ask are read again until the last read.
+    #[test]
+    fn a_deploy_read_is_taken_when_it_can_no_longer_change() {
+        let expect = Expect::Health {
+            url: URL.into(),
+            revision: B40.into(),
+            previous: None,
+        };
+        let seen = |status: u16, revision: &str| Observation::Health {
+            status,
+            revision: Some(revision.into()),
+        };
+        let node = Observation::NodeRefused {
+            node: NODE.into(),
+            detail: String::new(),
+        };
+        assert!(deploy_read_taken(&expect, &seen(200, B40), 0, false));
+        assert!(deploy_read_taken(&expect, &seen(403, ""), 0, false));
+        assert!(deploy_read_taken(
+            &expect,
+            &Observation::Unreachable {
+                detail: "refused".into()
+            },
+            0,
+            false
+        ));
+        for o in [seen(200, A40), seen(502, ""), node.clone()] {
+            assert!(!deploy_read_taken(&expect, &o, 1, false), "{o:?}");
+            assert!(deploy_read_taken(&expect, &o, 3, true), "{o:?}: the last read is taken");
+        }
     }
 }

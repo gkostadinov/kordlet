@@ -1,0 +1,8 @@
+# Rust tests added by work package DIGEST-DEPLOY-01 (the daily digest of the owner stops past their pushed reminders, pushed once a day with a count and served to the inbox; and the deploy read-back: a run's deploy records its effect when its node runs the Rust worker's health-only check, and an uncertain deploy is read back with that check, never by deploying again), per crate. See docs/v2/README.md.
+package = "DIGEST-DEPLOY-01"
+
+[added]
+kordlet-controller = 4
+kordlet-api = 2
+kordlet-domain = 6
+kordlet-worker = 1

@@ -20,6 +20,11 @@
 //!   which would replay the effect), so a v1 node is never sent a job for it;
 //! - `worker` (v1's, kept for imported environments): the node of the worker that ran the run's deploy step.
 //!
+//! A run's deploy step whose claim recorded an effect (its node runs the deploy stage's health-only check, as a Rust
+//! worker does) is not probed here: each due read is handed to the domain (`effect::Cmd::CheckHealth`), which queues
+//! the deploy step once more as a health-only check on that node. Its answer is the observation and, when healthy, the
+//! receipt the deploy finishes with; the deploy commands never run again ([`read_by_check`]).
+//!
 //! A read the node cannot take (it is not on the link now, a link blip, a restart before its first beat), does not
 //! answer within [`ANSWER_WAIT`], or refuses (it enrolls no such address, or has no health probe: its configuration
 //! may be fixed before the next read) is skipped, and the schedule goes on; so is a read whose origin cannot be
@@ -428,6 +433,18 @@ pub async fn sweep(
         let Some((_, doc, expect)) = found.iter().find(|(e, _, _)| *e == id) else {
             continue;
         };
+        // A deploy step's effect is read back by the domain with a health-only check on its node ([`read_by_check`]).
+        if read_by_check(doc) {
+            let check = Cmd::CheckHealth {
+                effect_id: id,
+                read: read.n,
+                last: read.last,
+            };
+            let _ = handle
+                .submit(Submission::new(Command::Effect(check), Actor::new("system")))
+                .await;
+            continue;
+        }
         let (origin, field) = {
             let live = handle.live();
             probe_target(&*live, &config.domain, doc, expect)
@@ -479,6 +496,12 @@ pub async fn sweep(
         }
         let _ = observe(handle, id, observation, "system").await;
     }
+}
+
+/// Whether an effect is read back by the domain's health-only check (`effect::Cmd::CheckHealth`) instead of a probe
+/// here: a deploy step's effect, which the claim records only when its node runs health-only checks.
+pub fn read_by_check(doc: &Value) -> bool {
+    doc.get("kind").and_then(Value::as_str) == Some("deploy") && doc.get("step_id").is_some_and(Value::is_string)
 }
 
 /// Whether a read is submitted now or skipped for a later one of the schedule: an `absent` before
@@ -899,5 +922,14 @@ mod tests {
             .is_none()
         );
         assert!(primary_action(&json!({"state": "reconciling"}), &Origin::Controller).is_none());
+    }
+
+    // DIGEST-DEPLOY-01: a deploy step's effect is read back by the domain's health-only check, never probed here; a
+    // health effect without a step (an owner's, a test's) and every merge are probed as before.
+    #[test]
+    fn a_deploy_steps_effect_is_read_by_its_health_only_check() {
+        assert!(read_by_check(&json!({"kind": "deploy", "step_id": "job-d"})));
+        assert!(!read_by_check(&json!({"kind": "deploy", "run_id": "run-1"})));
+        assert!(!read_by_check(&json!({"kind": "merge", "step_id": "job-m"})));
     }
 }
