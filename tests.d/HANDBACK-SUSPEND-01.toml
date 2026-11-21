@@ -1,0 +1,5 @@
+# Rust tests added by work package HANDBACK-SUSPEND-01 (the handback derives each running step's attempt state as the expiry does and refuses while one is disconnected or suspended; the machines page shows the slots the beats report under Slots; the worker attests its routes when the CLI version changes or a run fails for auth, model or environment, and checks the tools the project profile names; the closed-governor run-loop test no longer races), per crate. See docs/v2/README.md.
+package = "HANDBACK-SUSPEND-01"
+
+[added]
+kordlet-compat-v1 = 4

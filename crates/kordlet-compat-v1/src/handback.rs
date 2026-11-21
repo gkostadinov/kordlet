@@ -6,7 +6,10 @@
 //! 1. refuses while a flag of class degrade or park is on and no [`crate::mirror::MirrorMap`] translates it (an exact
 //!    flag needs none), while any attempt is `disconnected` or `suspended`, states v1 cannot represent, and while a
 //!    landing entry is in its critical section (push, pull request, checks, merge, proof: the handback waits for it
-//!    to end);
+//!    to end). An attempt's state is derived as the expiry derives it ([`kordlet_domain::lease::attempt_state`] at
+//!    the handback's time): a running step past its lease deadline but inside its partition grace (`PartitionGrace`)
+//!    or its suspension (`Slots`) is still live on its worker, and v1, which knows only its own lease, would expire it
+//!    and dispatch the step again while the worker still runs it;
 //! 2. in one transaction: runs the [`crate::mirror::MirrorMap::at_handback`] of every mapping whose flag is on, in the
 //!    order of [`crate::mirror::maps`], against the journal's state as that transaction reads it (a domain `Ctx` over
 //!    a `TxView`, which also reads the volatile values such as the link v2 beats), journals the events they return and
@@ -27,10 +30,13 @@
 
 use std::path::{Path, PathBuf};
 
+use kordlet_controller::live_state::{self, LiveState};
 use kordlet_controller::tx_view::{Catalog, TxView};
 use kordlet_controller::writer_loop::fold_envelopes;
 use kordlet_domain::config::Config;
 use kordlet_domain::engine::Ctx;
+use kordlet_domain::lease;
+use kordlet_domain::view::View;
 use kordlet_journal::{Journal, Tx};
 use kordlet_secrets::sign::OsEntropy;
 use kordlet_types::events::system::{AuthorityReleased, SystemEvent};
@@ -105,7 +111,7 @@ pub struct HandbackReport {
 /// Hands authority back: checks, releases, and builds and checks the mirror.
 pub fn handback(journal: &Journal, opts: &HandbackOpts) -> Result<HandbackReport, HandbackError> {
     refuse_unmapped(&opts.flags)?;
-    refuse_open_attempts(journal)?;
+    refuse_open_attempts(journal, opts.now)?;
     refuse_landing_in_flight(journal)?;
     let (released_epoch, mapped_events) = match release(journal, opts)? {
         Some((epoch, mapped)) => (Some(epoch), mapped),
@@ -161,8 +167,8 @@ fn refuse_unmapped(flags: &Flags) -> Result<(), HandbackError> {
     }
 }
 
-fn refuse_open_attempts(journal: &Journal) -> Result<(), HandbackError> {
-    let open: Vec<String> = journal
+fn refuse_open_attempts(journal: &Journal, now: TsUs) -> Result<(), HandbackError> {
+    let mut open: Vec<String> = journal
         .readers()
         .entities_of(ATTEMPT)?
         .into_iter()
@@ -175,11 +181,31 @@ fn refuse_open_attempts(journal: &Journal) -> Result<(), HandbackError> {
         })
         .map(|doc| doc.id)
         .collect();
+    open.extend(held_past_deadline(journal, now)?);
     if open.is_empty() {
         Ok(())
     } else {
         Err(HandbackError::OpenAttempts(open.join(", ")))
     }
+}
+
+/// The running steps whose attempt is `disconnected` or `suspended` at `now`, as the expiry derives it from the
+/// journal's documents, lease rows and the workers' beats: each as `<step> (<state> until <time>)`, the time at which
+/// the hold ends and v1 may expire it.
+fn held_past_deadline(journal: &Journal, now: TsUs) -> Result<Vec<String>, HandbackError> {
+    let readers = journal.readers();
+    let view = LiveState::rebuild(&readers, live_state::declared_indexes())?;
+    Ok(view
+        .running_steps()
+        .iter()
+        .filter_map(|step| {
+            let state = lease::attempt_state(&view, step, now);
+            BLOCKING_ATTEMPT_STATES.contains(&state).then(|| {
+                let until = lease::deadline_us(&view, step).saturating_add(lease::hold_us(&view, step));
+                format!("{} ({state} until {})", step.id(), lease::v1_now(TsUs(until)))
+            })
+        })
+        .collect())
 }
 
 fn refuse_landing_in_flight(journal: &Journal) -> Result<(), HandbackError> {
