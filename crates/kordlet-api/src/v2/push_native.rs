@@ -241,6 +241,8 @@ mod tests {
             "approval.opened",
             "approval:ap-1",
             &json!({"id": "ap-1", "preview": "SECRET-PREVIEW"}),
+            kordlet_types::TsUs(0),
+            &|_| None,
         )
         .unwrap();
         let m = expo_message("ExponentPushToken[t]", &approval);
