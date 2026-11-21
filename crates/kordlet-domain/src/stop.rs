@@ -114,6 +114,7 @@ mod tests {
             }],
             blocks: "This card".into(),
             does_not_block: "Other cards and projects".into(),
+            default: None,
         }
     }
 

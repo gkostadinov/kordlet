@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::board::card::{
     Doc, LANES, Work, clip, doc_of, event, json_put, now_text, public_pure_on, py_dumps, text, truthy_at,
 };
-use crate::board::completion::{self, Live, MERGE_PROMPT, REVIEW_PROMPT, Seams, TEST_PROMPT};
+use crate::board::completion::{self, Live, MERGE_PROMPT, Seams, TEST_PROMPT};
 use crate::board::{card as board_card, deps, trash};
 use crate::engine::{Ctx, Decision, Rejection, VolatileOp};
 use crate::entities::run::{BlockCause, Run, RunStatus, truthy};
@@ -257,17 +257,22 @@ fn review(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) 
         _ => harness_of(card),
     };
     let run = work.run(run_id).ok_or(Rejection::NotFound)?;
-    let brief = completion::review_brief(&run, &work.steps_of_run(run_id));
-    let prompt = format!(
-        "{REVIEW_PROMPT}{brief}\nTask:\n{}",
-        text(&run, "idea").unwrap_or_default()
-    );
+    // The lane review is rendered from the card's kit (`PromptKey::LaneReview`), so a kit variant reaches it and its
+    // claim records the kit; the builtin kit renders v1's text byte for byte.
+    let steps = work.steps_of_run(run_id);
+    let (prompt, kit_executor) = work.seam(|c| {
+        let vars = completion::lane_review_vars(c, &run, &steps, &harness);
+        let (rendered, marker) =
+            crate::prompts::render_step_marked(c, &run, &harness, &crate::prompts::PromptVars::LaneReview(vars));
+        (rendered.text, marker)
+    });
     let tested = text(&run, "tested_job_id").unwrap_or_default().to_string();
     let typed = Run::from_v1(&Value::Object(run.clone())).map_err(|_| Rejection::NotFound)?;
     let approved = seams.carried_review(&work.view(), work.ctx.config, &typed);
     let opts = StepOptions {
         harness: Some(harness),
         depends_on: vec![tested],
+        kit_executor,
         ..StepOptions::default()
     };
     if let Some(approved) = approved {
@@ -1465,6 +1470,61 @@ mod tests {
         let prompt = review["prompt"].as_str().unwrap();
         assert!(prompt.starts_with("Independently review the exact tested card snapshot"));
         assert!(prompt.ends_with("\nTask:\nReview elsewhere"));
+        assert!(
+            review.get(crate::prompts::KIT_EXECUTOR).is_none(),
+            "the builtin kit records no kit"
+        );
+    }
+
+    // G3: a lane review is rendered from the card's kit, so a card on a promoted kit variant gets its review from that
+    // kit and the step records it (its claim then grants and records that kit), as the pipeline's review does.
+    #[test]
+    fn a_lane_review_is_rendered_from_the_cards_kit() {
+        use kordlet_types::events::kit::{ChampionSet, KitEvent};
+        let mut w = World::new();
+        let variant = "v".repeat(64);
+        w.view.apply_events(&[kordlet_types::NewEvent {
+            stream: "kit:project:demo".into(),
+            event: kordlet_types::Event::Kit(KitEvent::ChampionSet(ChampionSet {
+                scope: "project:demo".into(),
+                variant: Some(variant),
+                previous: None,
+                reason: "promoted".into(),
+                at_us: w.now.0 - 3_600 * TsUs::SECOND,
+                cause: None,
+            })),
+            actor: "eval".into(),
+            cause: None,
+            corr: None,
+        }]);
+        let card = w
+            .create(
+                json!({"description": "Review on the kit", "autopilot": false, "lane": "plan",
+                "assignee": {"harness": "codex"}}),
+            )
+            .unwrap();
+        let id = id_of(&card);
+        w.plan("codex");
+        w.mv(&id, "implement").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "Finished", json!({}));
+        w.mv(&id, "test").unwrap();
+        let tests = w.claim().unwrap();
+        w.finish(&tests, true, "Finished", json!({}));
+        w.mv(&id, "review").unwrap();
+        let run = run_of(&w, &id);
+        let review = w.steps(&run).into_iter().find(|s| s["stage"] == "review").unwrap();
+        assert_eq!(
+            review.get(crate::prompts::KIT_EXECUTOR),
+            Some(&json!("claude")),
+            "the review's kit is the card's, rendered for its reviewer"
+        );
+        assert!(
+            review["prompt"]
+                .as_str()
+                .unwrap()
+                .ends_with("\nTask:\nReview on the kit")
+        );
     }
 
     /// An Auto card from its planner to its review, with `flags`: the stage, harness and routing record of each step.

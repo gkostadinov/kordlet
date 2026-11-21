@@ -2,6 +2,9 @@
 //!
 //! Each sweep, on the live state:
 //!
+//! - with `recovery_ladders` on, a stop that names a default (a recovery ladder that ends in an owner decision) and
+//!   went unanswered until the default's time takes it (`wait::Cmd::TakeDefault`): the stopped failure is recovered
+//!   with the default, once, and the run's conversation says so;
 //! - a wait whose look-again time came is cleared by its timer (the run is reopened and its blocking step retried), and
 //!   an owner stop that went unanswered is escalated (the next reminder: 15 minutes, 2 hours, then daily);
 //! - a non-terminal run that holds none of L1 to L4 (`kordlet_domain::liveness`), once per run per hour, is repaired
@@ -128,6 +131,19 @@ pub struct Sweep {
 /// One sweep: due waits cleared or escalated, then each fresh liveness violation repaired, recorded and filed as a
 /// defect card on `project` (bounded, [`defects_filed_today`]).
 pub async fn sweep_once(handle: &crate::Handle, state: &mut Sweep, project: Option<&str>, now: TsUs) {
+    // `RecoveryLadders`: a stop that names a default nobody answered by its time takes it (and says so). With the flag
+    // off a stop waits for the owner, as v1's blocked run does.
+    if handle.config().flags.on(Flag::RecoveryLadders) {
+        let live = handle.live();
+        for wait_id in kordlet_domain::wait::defaults_due(&*live, now) {
+            let _ = handle
+                .submit(Submission::new(
+                    Command::Wait(kordlet_domain::wait::Cmd::TakeDefault { wait_id }),
+                    Actor::new("system"),
+                ))
+                .await;
+        }
+    }
     let live = handle.live();
     for (wait_id, owner) in kordlet_domain::wait::due(&*live, now) {
         let cmd = if owner {

@@ -142,6 +142,18 @@ prompt_vars! {
         /// What moved and what to keep.
         details,
     }
+    /// A board card's lane review (`board.py:616-640`): the lane's own wording, the review brief (`_review_brief`,
+    /// `controller.py:1551-1571`) and the card's task.
+    LaneReview => "lane-review", LaneReviewVars {
+        /// The blocking standard (the kit's `review/rubric.md`).
+        standard,
+        /// The destination-update addition, or empty.
+        destination_update,
+        /// The earlier rounds' section, or empty.
+        repair_rounds,
+        /// The card's task (the run's idea).
+        idea,
+    }
     /// Repair a failed CI run of a published change (`swarmhub/ci_recovery.py:155-288`).
     CiRepair => "ci-repair", CiRepairVars {
         /// The human request.
@@ -346,7 +358,7 @@ mod tests {
 
     #[test]
     fn every_key_has_a_name_fields_and_a_vars_struct() {
-        assert_eq!(PromptKey::ALL.len(), 9);
+        assert_eq!(PromptKey::ALL.len(), 10);
         let vars = PromptVars::ReviewBrief(ReviewBriefVars {
             idea: "Add a page".into(),
             ..Default::default()
@@ -359,7 +371,7 @@ mod tests {
         let mut stems: Vec<_> = PromptKey::ALL.iter().map(|k| k.name()).collect();
         stems.sort_unstable();
         stems.dedup();
-        assert_eq!(stems.len(), 9);
+        assert_eq!(stems.len(), 10);
         assert!(PromptKey::ALL.iter().all(|k| !k.fields().is_empty()));
     }
 }

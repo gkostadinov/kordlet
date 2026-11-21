@@ -517,6 +517,18 @@ impl WorkerHost {
         }
     }
 
+    /// Releases at startup the hub locks this worker recorded and no job of it holds (v1 `_release_stale_hub_locks`
+    /// after `register`, `W:2395-2396`); before each lock request [`crate::reservation::acquire`] does it again.
+    /// Call it before the first job runs. Returns the resources released.
+    pub fn release_stale_hub_locks(&self) -> Vec<String> {
+        let Some(hub) = self.hub.as_ref() else {
+            return Vec::new();
+        };
+        let mut link = hub.lock().unwrap_or_else(|p| p.into_inner());
+        let nonce = format!("{:x}", kordlet_proc::continuous_us());
+        link.release_stale(&self.hub_locks, kordlet_proc::continuous_us(), &nonce)
+    }
+
     /// Merges account readings and answers what the heartbeat reports; a reading expires after fifteen minutes or
     /// at its reset (v1 `_merge_accounts`).
     pub fn merge_accounts(&self, incoming: &[Value]) -> Vec<Value> {

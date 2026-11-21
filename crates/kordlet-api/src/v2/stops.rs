@@ -143,7 +143,9 @@ pub fn build(view: &dyn View, classify: V1Classify, now: TsUs) -> Value {
 }
 
 /// The open owner stops of parked runs (flag `WaitsStops`), then the learning loop's paused scopes
-/// ([`audit_stops`]): each with its one primary action, answered at `POST /api/v2/stops/<id>/act`.
+/// ([`audit_stops`]): each with its one primary action, answered at `POST /api/v2/stops/<id>/act`, in the shape of
+/// `kordlet_types::api::stops::OwnerStop`. A stop that names a default (`recovery_ladders`) carries it: what Kordlet
+/// does by itself, and when, if nobody answers.
 pub fn owner_stops(view: &dyn View) -> Vec<Value> {
     let mut out: Vec<Value> = view
         .query(kordlet_domain::entities::wait::OPEN_INDEX, &[IndexArg::from("open")])
@@ -151,10 +153,14 @@ pub fn owner_stops(view: &dyn View) -> Vec<Value> {
         .filter(|w| w.doc.get("stop").is_some_and(|s| !s.is_null()))
         .map(|w| {
             let stop = w.doc.get("stop").cloned().unwrap_or(Value::Null);
-            json!({"id": w.id, "run_id": w.doc.get("run_id"), "class": stop.get("class"), "code": stop.get("code"),
-                "headline": stop.get("headline"), "because": stop.get("because"), "kept": stop.get("kept"),
-                "primary": stop.get("primary"), "secondary": stop.get("secondary"), "blocks": stop.get("blocks"),
-                "escalations": w.doc.get("escalations")})
+            let mut item = json!({"id": w.id, "run_id": w.doc.get("run_id"), "class": stop.get("class"),
+                "code": stop.get("code"), "headline": stop.get("headline"), "because": stop.get("because"),
+                "kept": stop.get("kept"), "primary": stop.get("primary"), "secondary": stop.get("secondary"),
+                "blocks": stop.get("blocks"), "escalations": w.doc.get("escalations")});
+            if let (Some(default), Some(map)) = (stop.get("default").filter(|d| !d.is_null()), item.as_object_mut()) {
+                map.insert("default".into(), default.clone());
+            }
+            item
         })
         .collect();
     out.extend(audit_stops(view));
@@ -186,10 +192,7 @@ pub fn audit_stops(view: &dyn View) -> Vec<Value> {
         .collect()
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct ActBody {
-    action: String,
-}
+use kordlet_types::api::stops::ActBody;
 
 /// `POST /api/v2/stops/<id>/act` with `{"action": "<id>"}`: one of the stop's buttons.
 async fn post_act(
@@ -321,6 +324,33 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["id"], "wait-1");
         assert_eq!(listed[0]["primary"]["id"], "check_again");
+        assert!(listed[0].get("default").is_none());
+        let typed: kordlet_types::api::stops::OwnerStop = serde_json::from_value(listed[0].clone()).unwrap();
+        assert_eq!(typed.run_id.as_deref(), Some("run-1"));
+    }
+
+    // A recovery stop that names a default (`recovery_ladders`) lists it, so the owner sees what Kordlet does by itself
+    // and when; the default is the stop's primary action.
+    #[test]
+    fn a_stop_with_a_default_lists_what_happens_if_nobody_answers() {
+        let mut view = MemView::new();
+        view.put_doc(kordlet_types::EntityDoc {
+            kind: kordlet_domain::entities::wait::KIND,
+            id: "wait-1".into(),
+            rev: 1,
+            status: Some("open".into()),
+            doc: json!({"id": "wait-1", "run_id": "run-1", "status": "open", "kind": "owner", "clears_by": "owner",
+                "escalations": 1, "stop": {"class": "owner.decision", "code": "recovery_stopped",
+                "headline": "Automatic recovery stopped", "because": "x", "kept": "y",
+                "primary": {"id": "default", "label": "Try another provider now", "tier": 0},
+                "secondary": [{"id": "retry", "label": "Retry the step", "tier": 0}], "blocks": "This card",
+                "default": {"remedy": "other_provider", "label": "Try another provider", "at_us": 5}}}),
+        });
+        let listed = owner_stops(&view);
+        let typed: kordlet_types::api::stops::OwnerStop = serde_json::from_value(listed[0].clone()).unwrap();
+        let default = typed.default.expect("listed");
+        assert_eq!((default.remedy.as_str(), default.at_us), ("other_provider", 5));
+        assert_eq!(typed.primary.id, "default");
     }
 
     #[test]
