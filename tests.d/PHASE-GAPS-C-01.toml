@@ -1,0 +1,8 @@
+# Rust tests added by work package PHASE-GAPS-C-01 (acceptance gaps of phases 9 to 11: `kordlet hub --shim` renders
+# the shared entry-point shim for the owner's H2 step, and the POSIX installer runs under local CI), per crate. See
+# docs/v2/README.md.
+package = "PHASE-GAPS-C-01"
+
+[added]
+kordlet-cli = 3
+xtask = 2
