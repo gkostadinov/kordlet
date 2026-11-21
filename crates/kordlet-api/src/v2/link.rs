@@ -1,5 +1,7 @@
 //! The worker link v2 routes (`ARCHITECTURE.md` 2.2, 4.9). Flag `LinkV2`: with it off every route answers 404, which
-//! tells a Rust worker to keep the v1 protocol.
+//! tells a Rust worker to keep the v1 protocol. A controller started on a journal that was handed back
+//! (`kordlet_controller::link_svc::handed_back`) says so explicitly: the link route answers one `use_v1` frame (and
+//! an event stream ends after it), and every other link route refuses with 404 and the reason.
 //!
 //! * `GET /api/v2/workers/<id>/link`: the frames down to the worker (`offer`, `steer`, `cancel`, `permit`,
 //!   `key_lease`, `probe`, `use_v1`). With `Accept: text/event-stream` it is an SSE stream that resumes after
@@ -79,12 +81,23 @@ pub const MAX_TURN_BYTES: usize = 4 * 1024 * 1024 + 64 * 1024;
 /// The stage of a candidate replay step: only its sessions' model turns are relayed.
 pub use kordlet_domain::entities::step::REPLAY_STAGE;
 
-fn hub(state: &AppState) -> Result<Arc<LinkHub>, ApiError> {
+/// The link hub of a controller that serves link v2.
+fn served_hub(state: &AppState) -> Result<Arc<LinkHub>, ApiError> {
     state
         .controller
         .service_state("link")
         .and_then(|s| s.downcast::<LinkHub>().ok())
         .ok_or(ApiError::NotFound)
+}
+
+/// The link hub, for a route that does link v2 work: one that tells workers to use v1 refuses with 404 and why,
+/// which a worker reads as `use_v1`.
+fn hub(state: &AppState) -> Result<Arc<LinkHub>, ApiError> {
+    let hub = served_hub(state)?;
+    match hub.use_v1() {
+        Some(reason) => Err(ApiError::NotFoundText(format!("Use the v1 protocol: {reason}"))),
+        None => Ok(hub),
+    }
 }
 
 fn probes(state: &AppState) -> Option<Arc<kordlet_controller::probe_svc::Probes>> {
@@ -126,15 +139,38 @@ async fn get_link(
     Query(query): Query<LinkQuery>,
 ) -> Result<Response, ApiError> {
     require_worker(&caller, &id)?;
-    let hub = hub(&state)?;
+    let hub = served_hub(&state)?;
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let after = header("last-event-id").parse::<u64>().ok().or(query.after).unwrap_or(0);
+    if let Some(reason) = hub.use_v1() {
+        // Handed back: the one frame down is `use_v1`, on either path.
+        let frame = kordlet_controller::link_svc::Down {
+            id: after + 1,
+            kind: "use_v1".into(),
+            data: json!({"reason": reason}),
+        };
+        if header("accept").contains("text/event-stream") {
+            return Ok(sse_once(&frame));
+        }
+        return Ok(json_reply(StatusCode::OK, &json!({"frames": frames_json(&[frame])})));
+    }
     if header("accept").contains("text/event-stream") {
-        let after = header("last-event-id").parse::<u64>().ok().or(query.after).unwrap_or(0);
         return Ok(sse(hub, id, after));
     }
     let wait = Duration::from_secs(query.wait.unwrap_or(LONG_POLL.as_secs())).min(LONG_POLL);
     let frames = hub.wait_after(&id, query.after.unwrap_or(0), wait).await;
     Ok(json_reply(StatusCode::OK, &json!({"frames": frames_json(&frames)})))
+}
+
+/// An SSE answer of one frame that then ends.
+fn sse_once(d: &kordlet_controller::link_svc::Down) -> Response {
+    let data = json!({"kind": d.kind, "data": d.data}).to_string();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-store")
+        .body(Body::from(format!("id: {}\nevent: {}\ndata: {data}\n\n", d.id, d.kind)))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
 /// An SSE stream of the worker's frames after `after`, with a keep-alive comment every 15 s.
