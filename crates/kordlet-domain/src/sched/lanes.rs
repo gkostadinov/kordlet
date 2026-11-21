@@ -380,9 +380,8 @@ pub fn schedule(
         })
         .filter(|(_, doc)| ready(view, doc, now))
         .collect();
-    ready_steps.sort_by(|(_, a), (_, b)| {
-        (lane_of(a), ready_at(a), text(a, "id")).cmp(&(lane_of(b), ready_at(b), text(b, "id")))
-    });
+    // A stable sort: ties keep the queue's own order (v1's scan order), never the random step id.
+    ready_steps.sort_by(|(_, a), (_, b)| (lane_of(a), ready_at(a)).cmp(&(lane_of(b), ready_at(b))));
     // Free slots and load per node, from what runs now.
     let running = view.running_steps();
     let mut free: BTreeMap<String, BTreeMap<SlotClass, u32>> = BTreeMap::new();
@@ -704,6 +703,19 @@ mod tests {
             "{}",
             explained[0].detail
         );
+    }
+
+    #[test]
+    fn steps_ready_at_the_same_moment_keep_the_queues_order_not_their_ids() {
+        let mut w = worker("w1", &["codex"]);
+        w["slots"] = json!({"agent": 1});
+        let jobs = vec![
+            queued("z-queued-first", "implement", Some("codex"), NOW),
+            queued("a-queued-second", "implement", Some("codex"), NOW),
+        ];
+        let (assigned, explained) = pass(jobs, vec![w]);
+        assert_eq!(assigned[0].step_id, "z-queued-first");
+        assert_eq!(explained[0].step_id, "a-queued-second");
     }
 
     #[test]

@@ -2,6 +2,6 @@
 package = "AUTONOMY-DEPTH-01"
 
 [added]
-kordlet-domain = 11
+kordlet-domain = 12
 kordlet-api = 1
 kordlet-worker = 3

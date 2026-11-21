@@ -273,17 +273,20 @@ fn scan(
         let (assigned, order) = work.with(|c| {
             use crate::sched::lanes::{Policy, lane_of, ready_at, schedule};
             let (assigned, _) = schedule(c.view, c.now, c.config, c.flags, &Policy::default());
-            let mut order: Vec<(crate::sched::lanes::Lane, i64, String)> = c
+            // Ties keep the queue's own order (v1's scan order), never the random step id: a test and a review
+            // queued at the same moment are offered in the order v1 offers them.
+            let mut order: Vec<(crate::sched::lanes::Lane, i64, usize, String)> = c
                 .view
                 .queued_steps()
                 .iter()
-                .map(|s| {
+                .enumerate()
+                .map(|(position, s)| {
                     let doc = s.to_v1();
-                    (lane_of(&doc), ready_at(&doc), s.id().to_string())
+                    (lane_of(&doc), ready_at(&doc), position, s.id().to_string())
                 })
                 .collect();
             order.sort();
-            (assigned, order.into_iter().map(|(_, _, id)| id).collect::<Vec<_>>())
+            (assigned, order.into_iter().map(|(_, _, _, id)| id).collect::<Vec<_>>())
         });
         ids = order;
         assigned
