@@ -2158,7 +2158,9 @@ pub fn environment_settings(project: &Value, name: &str) -> Result<Map<String, V
 
 /// v1 `_check_evidence` (`controller.py:1061-1107`): a successful test, deploy or merge must carry exit-code
 /// evidence for exactly the enrolled commands, and its receipts. The error is v1's text, which the completion
-/// records as `Invalid worker evidence: <text>`.
+/// records as `Invalid worker evidence: <text>`. A deploy step carrying `health_check` (the health-only read-back of an
+/// uncertain deploy, `effect_reconcile`) must instead show no command and `data.health_check_only`; its health address
+/// and revision are checked as any deploy's.
 ///
 /// `now` is the clock v1's `_publication_authority(..., require_available=True)` reads for publisher freshness
 /// (R7: time arrives as an argument); it is passed to `publication::authority::authority_at`.
@@ -2206,16 +2208,24 @@ pub fn check_evidence(
         return Err("Trusted project commands are not configured".into());
     }
     let expected_list = expected.as_array().cloned().unwrap_or_default();
-    let matches = match &evidence {
-        Value::Array(items) => {
-            items.len() == expected_list.len()
-                && items.iter().zip(&expected_list).all(|(item, argv)| {
-                    // `item.get("returncode") != 0`: Python's equality, so `0.0` and `False` count as 0.
-                    item.is_object() && gv(item, "argv") == argv && py_eq(gv(item, "returncode"), &json!(0))
-                })
-        }
-        _ => false,
-    };
+    // A health-only check of an uncertain deploy (`effect_reconcile`, the step carries `health_check`) runs no deploy
+    // command: its evidence is exactly no command and the worker's word that it only checked health. The health
+    // address and revision below are checked as for any deploy.
+    let health_only = stage == "deploy" && g(&job, kordlet_types::events::effect::HEALTH_CHECK_KEY).is_object();
+    if health_only && (evidence != json!([]) || data.get("health_check_only") != Some(&Value::Bool(true))) {
+        return Err("A health-only check must report no deploy command".into());
+    }
+    let matches = health_only
+        || match &evidence {
+            Value::Array(items) => {
+                items.len() == expected_list.len()
+                    && items.iter().zip(&expected_list).all(|(item, argv)| {
+                        // `item.get("returncode") != 0`: Python's equality, so `0.0` and `False` count as 0.
+                        item.is_object() && gv(item, "argv") == argv && py_eq(gv(item, "returncode"), &json!(0))
+                    })
+            }
+            _ => false,
+        };
     if !matches {
         return Err("Successful commands require matching exit-code evidence".into());
     }
@@ -3447,8 +3457,41 @@ mod tests {
         let mut revision = healthy;
         revision["data"]["health"]["revision"] = json!(B40);
         assert_eq!(
-            check_evidence(&world.view, &world.config, &deploy, &ok(revision), world.now),
+            check_evidence(&world.view, &world.config, &deploy, &ok(revision.clone()), world.now),
             Ok(())
+        );
+        // A health-only check (`health_check`) shows no command and its marker, and its health is checked the same.
+        let check = Step::from_v1(
+            &json!({"id": "job-3", "run_id": "run-1", "project": "demo", "stage": "deploy",
+            "health_check": {"effect_id": "effect-1", "read": 0, "last": false}}),
+        )
+        .unwrap();
+        let mut only = revision.clone();
+        only["data"]["commands"] = json!([]);
+        only["data"]["health_check_only"] = json!(true);
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &check, &ok(only.clone()), world.now),
+            Ok(())
+        );
+        let mut stale = only.clone();
+        stale["data"]["health"]["revision"] = json!(A40);
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &check, &ok(stale), world.now),
+            Err("Deployed revision does not match tested source".into())
+        );
+        let mut elsewhere = only.clone();
+        elsewhere["data"]["health"]["url"] = json!("http://example.com/");
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &check, &ok(elsewhere), world.now),
+            Err("Deployment requires configured health-check evidence".into())
+        );
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &check, &ok(revision), world.now),
+            Err("A health-only check must report no deploy command".into())
+        );
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &deploy, &ok(only), world.now),
+            Err("Successful commands require matching exit-code evidence".into())
         );
         world.project_mut().remove("test_commands");
         assert_eq!(
