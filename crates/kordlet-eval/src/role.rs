@@ -27,7 +27,10 @@
 //! With that hourly pass it also replays the routing table (`crate::decision::ope`): the routed steps of each
 //! finished card are kept per scope (`loop:routing_log:<scope>`), and the builtin table's off-policy value on them,
 //! with its interval and effective sample size or an inconclusive answer, is the loop fact
-//! `loop:routing_replay:<scope>`. Observe level only: nothing is promoted and no kit command is sent.
+//! `loop:routing_replay:<scope>`. Observe level only: nothing is promoted and no kit command is sent. In the same
+//! way the recovery choices and routed reviews of each finished card are kept per scope (`loop:decision_log:<scope>`)
+//! and the decision-case evaluators' answers (`crate::decision::{recovery, review}`) are the loop fact
+//! `loop:decision_replay:<scope>` ([`decision_fact`]).
 //!
 //! Every scope is observed here. The role never writes to the journal itself: with the
 //! controller's run directory (`controller_run_dir`) it sends the loop's kit commands to the controller's eval
@@ -795,6 +798,30 @@ impl Folded {
             .collect()
     }
 
+    /// The recovery choices and routed reviews of a folded, finished run, for the decision log
+    /// (`crate::decision::{recovery, review}`).
+    fn decision_entries(
+        &self,
+        run: &str,
+        card: &CardRecord,
+    ) -> (
+        Vec<crate::decision::recovery::RecoveryEntry>,
+        Vec<crate::decision::review::ReviewEntry>,
+    ) {
+        let steps: Vec<(String, Map<String, Value>)> = self
+            .steps_of
+            .get(run)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| Some((id.clone(), self.steps.get(id)?.clone())))
+            .collect();
+        let touches = u32::try_from(card.owner_touches.len()).unwrap_or(u32::MAX);
+        (
+            crate::decision::recovery::entries_of(&steps, card.status == "completed", touches, card.closed_us),
+            crate::decision::review::entries_of(&steps, &card.status, card.closed_us),
+        )
+    }
+
     fn record(&self, run: &str) -> Option<CardRecord> {
         let doc = self.runs.get(run)?;
         if !doc.get("status").and_then(Value::as_str).is_some_and(is_terminal) {
@@ -1332,6 +1359,78 @@ pub const ROUTING_REPLAY_FACT: &str = "loop:routing_replay:";
 /// A stored replay log; an unreadable one is empty (it is rebuilt from the cards the role still sees).
 fn routing_log(text: Option<&str>) -> BTreeMap<String, crate::decision::ope::RoutedEntry> {
     text.and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default()
+}
+
+/// The recovery choices and routed reviews one pass found for a scope.
+type DecisionEntries = (
+    Vec<crate::decision::recovery::RecoveryEntry>,
+    Vec<crate::decision::review::ReviewEntry>,
+);
+
+/// A scope's recorded recovery and review decisions, by step (`crate::decision::{recovery, review}`).
+pub const DECISION_LOG_FACT: &str = "loop:decision_log:";
+/// A scope's last decision-case evaluation ([`decision_fact`]), where the Learning API reads it.
+pub const DECISION_REPLAY_FACT: &str = "loop:decision_replay:";
+
+/// A scope's decision log: the recovery choices and routed reviews of its finished cards, each kept by step, the
+/// newest `crate::decision::ope::LOG_LIMIT` of each.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionLog {
+    #[serde(default)]
+    pub recovery: BTreeMap<String, crate::decision::recovery::RecoveryEntry>,
+    #[serde(default)]
+    pub review: BTreeMap<String, crate::decision::review::ReviewEntry>,
+}
+
+fn cap_by_time<T>(map: &mut BTreeMap<String, T>, at: impl Fn(&T) -> i64) {
+    let limit = crate::decision::ope::LOG_LIMIT;
+    if map.len() > limit {
+        let mut by_time: Vec<(i64, String)> = map.iter().map(|(k, v)| (at(v), k.clone())).collect();
+        by_time.sort();
+        for (_, k) in by_time.into_iter().take(map.len() - limit) {
+            map.remove(&k);
+        }
+    }
+}
+
+impl DecisionLog {
+    /// A stored log; an unreadable one is empty (it is rebuilt from the cards the role still sees).
+    pub fn parse(text: Option<&str>) -> DecisionLog {
+        text.and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default()
+    }
+
+    /// Merges a card's entries; answers whether the log changed.
+    pub fn merge(
+        &mut self,
+        recovery: Vec<crate::decision::recovery::RecoveryEntry>,
+        review: Vec<crate::decision::review::ReviewEntry>,
+    ) -> bool {
+        let before = self.clone();
+        for e in recovery {
+            self.recovery.insert(e.step.clone(), e);
+        }
+        for e in review {
+            self.review.insert(e.decision.step.clone(), e);
+        }
+        cap_by_time(&mut self.recovery, |e| e.at_us);
+        cap_by_time(&mut self.review, |e| e.decision.at_us);
+        *self != before
+    }
+}
+
+/// What the loop fact `loop:decision_replay:<scope>` records (P7-06, observe level): the recovery log's on-policy
+/// baseline (`crate::decision::recovery::baseline`) and the builtin routing table's review hindsight
+/// (`crate::decision::review::builtin_effect`), each with its counts of used, excluded (no logged propensities) and
+/// unscored decisions. Needed-fact recall (`crate::decision::retrieval`) is not evaluated here: the facts a session
+/// was shown live in the memory store, which this role does not read, and no retrieval setting logs propensities.
+pub fn decision_fact(log: &DecisionLog, at_us: i64) -> Value {
+    let recovery: Vec<_> = log.recovery.values().cloned().collect();
+    let review: Vec<_> = log.review.values().cloned().collect();
+    json!({
+        "at_us": at_us,
+        "recovery": crate::decision::recovery::baseline(&recovery),
+        "review": crate::decision::review::builtin_effect(&review),
+    })
 }
 
 impl Observer {
@@ -2018,6 +2117,7 @@ impl Observer {
         let mut work: BTreeSet<String> = dirty;
         work.extend(retry);
         let mut routes: BTreeMap<String, Vec<crate::decision::ope::RoutedEntry>> = BTreeMap::new();
+        let mut decisions: BTreeMap<String, DecisionEntries> = BTreeMap::new();
         for run in work {
             let Some(mut card) = self.folded.record(&run) else {
                 continue;
@@ -2058,10 +2158,15 @@ impl Observer {
                 .entry(scope.clone())
                 .or_default()
                 .extend(self.folded.routed_entries(&run, card.closed_us));
+            let (recovery, review) = self.folded.decision_entries(&run, &card);
+            let entry = decisions.entry(scope.clone()).or_default();
+            entry.0.extend(recovery);
+            entry.1.extend(review);
             touched_scopes.insert(scope);
             self.cards.insert(run, (card, split));
         }
         self.log_routes(routes)?;
+        self.log_decisions(decisions)?;
         // Splits move forward in time: a gate card ages into dev, and its cases (and oracle) move with it.
         let aged: Vec<String> = self
             .cards
@@ -2182,6 +2287,7 @@ impl Observer {
         }
         if all_due {
             self.replay_routes(now_us)?;
+            self.replay_decisions(now_us)?;
         }
         self.report_power(now_us);
         // A gate pass that fails is recorded per scope (`GATE_RUN_FACT`, with how many passes in a row failed) and
@@ -2222,6 +2328,48 @@ impl Observer {
                 let text = serde_json::to_string(&log).map_err(|e| e.to_string())?;
                 self.store.record_fact(&key, &text).map_err(|e| e.to_string())?;
             }
+        }
+        Ok(())
+    }
+
+    /// Keeps the recovery choices and routed reviews of the cards recorded this pass in their scope's decision log
+    /// (`loop:decision_log:<scope>`). Written only when it changed.
+    fn log_decisions(&self, decisions: BTreeMap<String, DecisionEntries>) -> Result<(), String> {
+        for (scope, (recovery, review)) in decisions {
+            if recovery.is_empty() && review.is_empty() {
+                continue;
+            }
+            let key = format!("{DECISION_LOG_FACT}{scope}");
+            let mut log = DecisionLog::parse(self.store.meta(&key).as_deref());
+            if log.merge(recovery, review) {
+                let text = serde_json::to_string(&log).map_err(|e| e.to_string())?;
+                self.store.record_fact(&key, &text).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The decision-case evaluators at observe level ([`decision_fact`]): for each scope with a decision log, the
+    /// loop fact `loop:decision_replay:<scope>`, at most once an hour per scope. It promotes nothing and sends no kit
+    /// command.
+    fn replay_decisions(&self, now_us: i64) -> Result<(), String> {
+        for (key, text) in self.store.facts(DECISION_LOG_FACT) {
+            let Some(scope) = key.strip_prefix(DECISION_LOG_FACT) else {
+                continue;
+            };
+            let fact = format!("{DECISION_REPLAY_FACT}{scope}");
+            let last = self
+                .store
+                .meta(&fact)
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v.get("at_us").and_then(Value::as_i64));
+            if last.is_some_and(|t| now_us.saturating_sub(t) < OBSERVE_ALL_US) {
+                continue;
+            }
+            let answer = decision_fact(&DecisionLog::parse(Some(&text)), now_us);
+            self.store
+                .record_fact(&fact, &answer.to_string())
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -5633,6 +5781,77 @@ mod tests {
         o.pass(&mut rows, now + OBSERVE_ALL_US + 120_000_000).unwrap();
         assert_eq!(fact(&o)["at_us"], now + OBSERVE_ALL_US + 120_000_000);
         assert!(o.store().facts("loop:kits:").is_empty(), "no kit command, no canary");
+    }
+
+    // The role keeps a finished card's recovery choices and routed reviews per scope and records the decision-case
+    // evaluators' answers as a loop fact, at most hourly: the unlogged recovery choice is excluded and counted, the
+    // review is estimated with its logged propensities.
+    #[test]
+    fn the_role_records_the_decision_cases_per_scope_at_most_hourly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = EvalStore::open(tmp.path(), Custody::SharedUser, IsolationLevel::SandboxOnly).unwrap();
+        let mut o = Observer::new(store, Custody::SharedUser);
+        let cand = |id: &str, provider: &str| {
+            serde_json::json!({"id": id, "executor": id, "provider": provider, "model": "unknown",
+                "account": "unknown", "node": "unknown"})
+        };
+        let route = serde_json::json!({"role": "reviewer", "pinned": false, "explored": false,
+            "decision": {"candidates": [cand("codex", "codex"), cand("claude", "claude-code")],
+                "propensities": [0.975, 0.025], "chosen": 0, "policy_version": "builtin-1"},
+            "outcomes": [{"attempt": 1, "outcome": "succeeded", "route": "codex"}]});
+        let mut rows = Rows(vec![
+            fields(
+                1,
+                "run",
+                "r1",
+                serde_json::json!({"project": "demo", "idea": "x", "status": "completed",
+                    "updated_at": 1_700_000_000}),
+                None,
+            ),
+            fields(
+                2,
+                "step",
+                "s-test",
+                serde_json::json!({"run_id": "r1", "stage": "test", "status": "succeeded",
+                    "recovery_action": "retry", "recovery_failure_id": "tests_failed",
+                    "started_at": 1_699_999_000}),
+                None,
+            ),
+            fields(
+                3,
+                "step",
+                "s-review",
+                serde_json::json!({"run_id": "r1", "stage": "review", "status": "succeeded",
+                    "result": {"ok": true, "approved": true}, "role_route": route,
+                    "started_at": 1_699_999_500}),
+                None,
+            ),
+        ]);
+        let now = 1_800_000_000_000_000;
+        o.pass(&mut rows, now).unwrap();
+        let fact = |o: &Observer| -> Value {
+            serde_json::from_str(&o.store().meta("loop:decision_replay:project:demo").unwrap()).unwrap()
+        };
+        let first = fact(&o);
+        assert_eq!(first["at_us"], now);
+        assert_eq!(
+            (
+                first["recovery"]["used"].as_u64(),
+                first["recovery"]["excluded"].as_u64()
+            ),
+            (Some(0), Some(1)),
+            "the deterministic ladder logged no propensities"
+        );
+        assert_eq!(first["review"]["used"], 1);
+        assert_eq!(first["review"]["logged_value"], 1.0, "approved, nothing escaped");
+        o.pass(&mut rows, now + 60_000_000).unwrap();
+        assert_eq!(fact(&o)["at_us"], now, "not repeated within the hour");
+        let log = DecisionLog::parse(o.store().meta("loop:decision_log:project:demo").as_deref());
+        assert_eq!((log.recovery.len(), log.review.len()), (1, 1));
+        assert!(
+            o.store().facts("loop:kits:").is_empty(),
+            "observe level: no kit command"
+        );
     }
 
     #[test]

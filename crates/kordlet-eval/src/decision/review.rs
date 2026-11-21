@@ -7,10 +7,13 @@
 //! that was later accepted unchanged (a false rejection earns 0). A review recorded without propensities is excluded
 //! and counted, never assumed uniform.
 
-use crate::decision::ope::{Logged, PolicyEffect, policy_effect};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::decision::ope::{Logged, PolicyEffect, RoutedDecision, policy_effect};
 
 /// A recorded review and what came after it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewCase {
     pub approved: bool,
     /// Files the reviewer flagged.
@@ -67,6 +70,81 @@ pub fn review_hindsight(reviews: &[ReviewDecision], policy: &dyn Fn(&ReviewDecis
         })
         .collect();
     policy_effect(&decisions, 0)
+}
+
+/// One routed review of a finished card as the eval role's decision log keeps it: its routing decision (the
+/// reviewer routes, their logged propensities, the chosen one) and its hindsight.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewEntry {
+    pub decision: RoutedDecision,
+    pub case: ReviewCase,
+}
+
+/// The routed reviews of a finished card (`status`, its run's terminal status), each with its hindsight read from
+/// the card's later steps: what escaped is every later step that failed (by stage), and the change was accepted
+/// unchanged when the card completed with no implementation after the review. The locations a reviewer flagged are
+/// not journaled yet, so a review that let anything escape earns nothing. A review without a logged routing decision
+/// (pinned, unlogged, unfinished) is not a decision here.
+pub fn entries_of(steps: &[(String, Map<String, Value>)], status: &str, fallback_us: i64) -> Vec<ReviewEntry> {
+    let records: Vec<_> = steps
+        .iter()
+        .map(|(id, doc)| crate::corpus::v1::step_record(id, doc))
+        .collect();
+    let after = |a: &crate::corpus::oracle::StepRecord, b: &crate::corpus::oracle::StepRecord| match (
+        a.started_us,
+        b.started_us,
+    ) {
+        (Some(x), Some(y)) => x > y,
+        _ => a.cycle > b.cycle,
+    };
+    steps
+        .iter()
+        .zip(&records)
+        .filter(|(_, r)| r.stage == "review")
+        .filter_map(|((id, doc), review)| {
+            let decision = crate::decision::ope::routed_entry(id, doc, 0, fallback_us)?.decision?;
+            let later: Vec<_> = records.iter().filter(|r| after(r, review)).collect();
+            let escaped: Vec<String> = later
+                .iter()
+                .filter(|r| r.stage != "review" && r.status == "failed")
+                .map(|r| format!("{}:{}", r.stage, r.id))
+                .collect();
+            let case = ReviewCase {
+                approved: review.approved,
+                flagged: Vec::new(),
+                escaped,
+                accepted_unchanged: status == "completed" && !later.iter().any(|r| r.stage == "implement"),
+            };
+            Some(ReviewEntry { decision, case })
+        })
+        .collect()
+}
+
+/// The builtin routing table's effect on a scope's reviews, rewarded in hindsight: the loop fact the eval role
+/// records hourly. The candidate's probability of each reviewer route is the table's, as the routing replay computes
+/// it (`crate::decision::ope`).
+pub fn builtin_effect(entries: &[ReviewEntry]) -> PolicyEffect {
+    let policy = kordlet_domain::routing_policy::builtin();
+    let pis: std::collections::BTreeMap<&str, Vec<f64>> = entries
+        .iter()
+        .map(|e| {
+            (
+                e.decision.step.as_str(),
+                crate::decision::ope::target(&e.decision, policy),
+            )
+        })
+        .collect();
+    let reviews: Vec<ReviewDecision> = entries
+        .iter()
+        .map(|e| ReviewDecision {
+            step: e.decision.step.clone(),
+            actions: e.decision.ids.clone(),
+            propensities: e.decision.propensities.clone(),
+            chosen: e.decision.chosen,
+            case: e.case.clone(),
+        })
+        .collect();
+    review_hindsight(&reviews, &|d| pis.get(d.step.as_str()).cloned().unwrap_or_default())
 }
 
 /// Registration point: the projections this module contributes.
@@ -135,6 +213,52 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    fn routed_review(started: f64, approved: bool) -> Map<String, Value> {
+        let cand = |id: &str, provider: &str| {
+            serde_json::json!({"id": id, "executor": id, "provider": provider, "model": "unknown",
+                "account": "unknown", "node": "unknown"})
+        };
+        serde_json::json!({"run_id": "r1", "stage": "review", "status": "succeeded", "created_at": started,
+            "started_at": started, "completed_at": started + 600.0, "result": {"ok": true, "approved": approved},
+            "role_route": {"role": "reviewer", "pinned": false, "explored": false,
+                "decision": {"candidates": [cand("codex", "codex"), cand("claude", "claude-code")],
+                    "propensities": [0.975, 0.025], "chosen": 0, "policy_version": "builtin-1"},
+                "outcomes": [{"attempt": 1, "outcome": "succeeded", "route": "codex"}]}})
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    fn plain(stage: &str, status: &str, started: f64) -> Map<String, Value> {
+        serde_json::json!({"run_id": "r1", "stage": stage, "status": status, "started_at": started})
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+
+    // The log reads a card's routed reviews with their hindsight from the later steps, and the builtin table is
+    // estimated on them with the logged propensities.
+    #[test]
+    fn a_cards_routed_reviews_become_hindsight_decisions() {
+        let t = 1_700_000_000.0;
+        let steps = vec![
+            ("impl-1".to_string(), plain("implement", "succeeded", t)),
+            ("rev-1".to_string(), routed_review(t + 100.0, true)),
+            ("test-1".to_string(), plain("test", "failed", t + 200.0)),
+            ("impl-2".to_string(), plain("implement", "succeeded", t + 300.0)),
+            ("rev-2".to_string(), routed_review(t + 400.0, true)),
+            ("unrouted".to_string(), plain("review", "succeeded", t + 500.0)),
+        ];
+        let entries = entries_of(&steps, "completed", 0);
+        assert_eq!(entries.len(), 2, "an unrouted review is no decision");
+        assert_eq!(entries[0].case.escaped, ["test:test-1"]);
+        assert!(!entries[0].case.accepted_unchanged, "an implementation followed it");
+        assert!(entries[1].case.escaped.is_empty() && entries[1].case.accepted_unchanged);
+        let e = builtin_effect(&entries);
+        assert_eq!((e.used, e.excluded), (2, 0));
+        assert_eq!(e.logged_value, Some(0.5), "one escape, one clean");
     }
 
     fn always_strict(d: &ReviewDecision) -> Vec<f64> {
