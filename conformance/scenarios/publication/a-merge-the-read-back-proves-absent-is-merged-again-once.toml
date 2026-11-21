@@ -160,9 +160,29 @@ path = "/api/v1/runs/${run}"
 method = "GET"
 expect = [{ pointer = "/status", equals = "parked" }, { pointer = "/jobs/[id=${mjob}]/0/status", one_of = ["failed", "blocked"] }]
 
-# An absence is proof only from the two-minute read on; then the merge is queued again as its second attempt.
+# An absence is proof only from the two-minute read on; then the merge is queued again as its second attempt. The
+# read-back keeps its schedule on the controller's clock and sweeps once ten seconds have passed on it: each move
+# below is followed by a sweep (one read each: the first, then the 30-second and the two-minute reads).
 [[step]]
-wait = { get = "/api/v1/runs/${run}", timeout = "200s", until = [{ pointer = "/jobs/[id=${mjob}]/0/status", equals = "queued" }] }
+advance_clock = "10s"
+keep_fresh = ["worker-1"]
+
+[[step]]
+tick = true
+
+[[step]]
+advance_clock = "90s"
+keep_fresh = ["worker-1"]
+
+[[step]]
+tick = true
+
+[[step]]
+advance_clock = "90s"
+keep_fresh = ["worker-1"]
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "60s", until = [{ pointer = "/jobs/[id=${mjob}]/0/status", equals = "queued" }] }
 
 [[step]]
 path = "/api/v1/runs/${run}"

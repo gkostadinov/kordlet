@@ -141,6 +141,23 @@ fn conformance() {
         }
         None => true,
     });
+    // A drill runs part of every scenario on v1's controller (the start of a flip, the rest after a handback), which
+    // has none of the behaviours a flag-only scenario shows, so a drill skips them all.
+    let drill = std::env::var(kordlet_testkit::rust_controller_sut::DRILL_ENV)
+        .ok()
+        .filter(|d| !d.trim().is_empty());
+    if let Some(drill) = drill {
+        scenarios.retain(|s| match matrix.flag_only.iter().find(|f| f.scenario == s.name) {
+            Some(f) => {
+                eprintln!(
+                    "skip {} (flag-only: the {drill} drill runs part of it on v1's controller): {}",
+                    s.name, f.reason
+                );
+                false
+            }
+            None => true,
+        });
+    }
     let gaps = matrix.gaps_for(&sut_name);
     scenarios.retain(|s| match gaps.iter().find(|g| g.scenario == s.name) {
         Some(g) => {

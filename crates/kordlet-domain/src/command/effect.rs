@@ -921,6 +921,15 @@ fn state_in(doc: &EntityDoc) -> Option<EffectState> {
     doc.doc.get("state").and_then(Value::as_str).and_then(parse_state)
 }
 
+/// Whether this attempt of a step lost its lease: the expiry fenced it and wrote the lease failure as its result.
+/// `lease_fenced` alone does not say it: v1 never clears the fence, so a step queued again after a lost lease (to
+/// verify a merged pull request, or by the owner) carries it on every later attempt, whose own answer replaces the
+/// result.
+fn lease_lost(job: &Value) -> bool {
+    job.get("lease_fenced") == Some(&Value::Bool(true))
+        && job.pointer("/result/data/failure/category").and_then(Value::as_str) == Some("lease")
+}
+
 /// The effect a merge step's attempt that is no longer running settles, and to what: confirmed by a receipt whose
 /// merge proof the controller verified, `failed` when the step waits for the checks of a known pull request (that
 /// attempt merged nothing; the next poll is an effect of its own), and `unknown` otherwise.
@@ -961,7 +970,7 @@ fn attempt_ended(view: &dyn View, config: &Config, step: &Step) -> Option<(Strin
             EffectState::Failed,
             "the pull request waits for its checks; the next poll is an effect of its own".to_string(),
         ),
-        _ if job.get("lease_fenced") == Some(&Value::Bool(true)) => (EffectState::Unknown, LEASE_LOST.to_string()),
+        _ if lease_lost(&job) => (EffectState::Unknown, LEASE_LOST.to_string()),
         // The worker found the destination moved, or the pull request's required checks failed, and merged nothing:
         // the controller validated that answer before it routed it (to the destination update or the CI repair).
         "failed"
@@ -1429,7 +1438,9 @@ mod tests {
         step["status"] = json!(if lease_lost { "blocked" } else { "failed" });
         step["result"] = json!({"ok": false, "summary": "merge helper failed"});
         if lease_lost {
+            // What the lease expiry writes (`expiry::expire`).
             step["lease_fenced"] = json!(true);
+            step["result"] = lease_expired();
         }
         world.view.put(&Step::from_v1(&step).unwrap());
         let (id, to, reason) = attempt_ended(&world.view, &world.config, &world.view.step("job-m").unwrap()).unwrap();
@@ -1451,6 +1462,11 @@ mod tests {
             Some(BlockCause::OutcomeUnconfirmed),
         );
         world.apply(&events);
+    }
+
+    fn lease_expired() -> Value {
+        json!({"ok": false, "summary": "Worker lease expired. Outcome is uncertain; inspect worker before resuming.",
+            "data": {"failure": {"category": "lease", "reason": "lease_expired"}}})
     }
 
     fn observe(world: &mut World, effect_id: &str, observation: Observation) {
@@ -1539,8 +1555,19 @@ mod tests {
             Some((EffectState::Unknown, WORKER_REPORTED.into()))
         );
         assert_eq!(
-            ended(&mut world, json!({"status": "blocked", "lease_fenced": true})),
+            ended(
+                &mut world,
+                json!({"status": "blocked", "lease_fenced": true, "result": lease_expired()})
+            ),
             Some((EffectState::Unknown, LEASE_LOST.into()))
+        );
+        // A fence left by an earlier attempt: this attempt's worker answered.
+        assert_eq!(
+            ended(
+                &mut world,
+                json!({"status": "failed", "lease_fenced": true, "result": {"ok": false, "summary": "merge failed"}})
+            ),
+            Some((EffectState::Unknown, WORKER_REPORTED.into()))
         );
         assert!(matches!(
             ended(
@@ -1661,6 +1688,45 @@ mod tests {
             assert_eq!(waits[0]["stop"]["code"], "outcome_unconfirmed");
             assert_ne!(world.view.step("job-m").unwrap().to_v1()["status"], "queued");
         }
+    }
+
+    // A step keeps v1's `lease_fenced` after it is queued again, so the attempt after a lost lease must not inherit
+    // the loss. The read-back finds the lost attempt's pull request merged and queues the step once more to verify it
+    // (`p1_07_publication` settles that with the forge seams; here the step is left as that verification leaves it);
+    // the verifying attempt fails by the worker's own answer, so its effect is `worker_reported` and a proven absence
+    // merges again once instead of asking the owner.
+    #[test]
+    fn the_attempt_after_a_lost_lease_is_settled_by_its_own_answer() {
+        let mut world = merge_world(true);
+        let first = claim(&mut world, 1);
+        fail(&mut world, &first, true);
+        let cleared = crate::wait::clear_run(&world.view, "run-1", "read_back");
+        world.apply(&cleared);
+        let mut step = world.view.step("job-m").unwrap().to_v1();
+        step["status"] = json!("queued");
+        step["result"] = json!({"ok": false, "error": "publication_pending",
+            "data": {"publication_pending": {"pending": true, "pr_number": 7, "phase": "reconciling"}}});
+        world.view.put(&Step::from_v1(&step).unwrap());
+        let mut run = world.view.run("run-1").unwrap().to_v1();
+        run["status"] = json!("merging");
+        world.view.put(&Run::from_v1(&run).unwrap());
+        assert_eq!(
+            world.view.step("job-m").unwrap().to_v1()["lease_fenced"],
+            true,
+            "v1 never clears the fence"
+        );
+
+        let second = claim(&mut world, 2);
+        fail(&mut world, &second, false);
+        let doc = world.view.entity(KIND, &second).unwrap();
+        assert_eq!(doc["unknown_reason"], WORKER_REPORTED);
+        observe(&mut world, &second, absent());
+        world
+            .decide(Command::Effect(Cmd::Settle { effect_id: second }))
+            .unwrap();
+        assert!(open_waits(&world).is_empty(), "no owner stop");
+        assert_eq!(world.view.step("job-m").unwrap().to_v1()["status"], "queued");
+        assert_eq!(world.view.run("run-1").unwrap().status(), Some(RunStatus::Merging));
     }
 
     // Without waits and stops the run is v1's `blocked` while it is read back; a proven absence still merges again,

@@ -1,8 +1,10 @@
 //! The probe service: reads the world back for effects whose outcome is unknown (`ARCHITECTURE.md` 4.8). Flag
 //! `EffectReconcile`.
 //!
-//! Every [`SWEEP`] it looks at the effects in `unknown` or `reconciling`. Each is read back on the schedule
-//! `kordlet_domain::effect::SCHEDULE_S` (immediately, 30 s, 2 min, 10 min after it was first seen uncertain) with the
+//! Every [`SWEEP`] of the controller's clock it looks at the effects in `unknown` or `reconciling`. Each is read back on
+//! the schedule `kordlet_domain::effect::SCHEDULE_S` (immediately, 30 s, 2 min, 10 min after it was first seen
+//! uncertain), measured on the controller's clock (the one its deciders see, which a test or a conformance run moves),
+//! with the
 //! probe its expectation calls for (`kordlet_targets::probe`), and the observation is submitted as `effect.observe`,
 //! which applies the verdict. Once the schedule is spent an effect that is still not provable stays `unverifiable`:
 //! the owner's "check again" restarts it.
@@ -47,19 +49,23 @@ use kordlet_domain::command::effect::Cmd;
 use kordlet_domain::{Actor, Command, Submission, View};
 use kordlet_targets::deploy::HealthFrom;
 use kordlet_types::events::effect::{Expect, Observation};
-use kordlet_types::{Entropy, Flag, IndexArg};
+use kordlet_types::{Entropy, Flag, IndexArg, TsUs};
 use serde_json::{Value, json};
 
 use crate::link_svc::LinkHub;
 
-/// How often the service looks.
+/// How often the service looks, on the controller's clock.
 pub const SWEEP: Duration = Duration::from_secs(10);
+/// How often, in real time, the service reads the controller's clock to see whether a [`SWEEP`] has passed on it: a
+/// clock that a test moves forward is followed within this, not only after ten seconds of real time.
+pub const CLOCK_POLL: Duration = Duration::from_millis(500);
 /// How long a node has to answer a probe before the read counts as skipped.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(120);
 
-/// Which read of an effect is due: the schedule position and when the effect was first seen uncertain.
+/// Which read of an effect is due: the schedule position and when the effect was first seen uncertain, on the
+/// controller's clock.
 #[derive(Debug, Default)]
-pub struct Due(HashMap<String, (Instant, usize)>);
+pub struct Due(HashMap<String, (TsUs, usize)>);
 
 /// A read that is due now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,13 +79,13 @@ pub struct Read {
 
 impl Due {
     /// The effects whose next read is due now, from the uncertain ones seen this sweep.
-    pub fn due(&mut self, uncertain: &[String], now: Instant) -> Vec<Read> {
+    pub fn due(&mut self, uncertain: &[String], now: TsUs) -> Vec<Read> {
         self.0.retain(|id, _| uncertain.contains(id));
         let mut out = Vec::new();
         for id in uncertain {
             let (first, reads) = *self.0.entry(id.clone()).or_insert((now, 0));
             if let Some(at) = kordlet_domain::effect::read_back_at(reads)
-                && now.duration_since(first) >= Duration::from_secs(at as u64)
+                && now.0.saturating_sub(first.0) >= at.saturating_mul(1_000_000)
             {
                 self.0.insert(id.clone(), (first, reads + 1));
                 out.push(Read {
@@ -407,6 +413,9 @@ pub async fn answer(handle: &crate::Handle, probes: &Probes, worker: &str, body:
 /// One sweep. A probe a node did not answer in time is a skipped read (or, on the last read, `node_unreachable`);
 /// then every due read runs where its origin says. A read a node cannot take now, or whose origin cannot be resolved,
 /// is skipped the same way (on the last read, `node_unreachable` or `origin_unresolved`).
+///
+/// `now` is real time, which the worker link's beats and a probe's answer wait are kept in; `at` is the controller's
+/// clock, which the schedule is kept in.
 pub async fn sweep(
     handle: &crate::Handle,
     grant: &kordlet_net::LiveGrant,
@@ -414,6 +423,7 @@ pub async fn sweep(
     probes: &Probes,
     hub: Option<&LinkHub>,
     now: Instant,
+    at: TsUs,
 ) {
     for (effect_id, node, last) in probes.lapsed(now) {
         if last {
@@ -428,7 +438,7 @@ pub async fn sweep(
     };
     let ids: Vec<String> = found.iter().map(|(id, _, _)| id.clone()).collect();
     let config = handle.config();
-    for read in due.due(&ids, now) {
+    for read in due.due(&ids, at) {
         let id = read.effect_id.clone();
         let Some((_, doc, expect)) = found.iter().find(|(e, _, _)| *e == id) else {
             continue;
@@ -582,6 +592,13 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
 }
 
+/// Whether a sweep is due at `at` on the controller's clock after the last one at `last`: once a [`SWEEP`] has passed
+/// on it, or at once when it went back (a corrected wall clock), so the schedule never stalls.
+pub fn sweep_due(last: TsUs, at: TsUs) -> bool {
+    let elapsed = at.0.saturating_sub(last.0);
+    elapsed < 0 || elapsed >= i64::try_from(SWEEP.as_micros()).unwrap_or(i64::MAX)
+}
+
 /// Registration point: starts the read-back loop when `EffectReconcile` is on. Its state is the [`Probes`] the link
 /// route answers into.
 pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
@@ -594,10 +611,16 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
     let state = probes.clone();
     let task = tokio::spawn(async move {
         let mut due = Due::default();
+        let mut last = handle.now();
         loop {
-            tokio::time::sleep(SWEEP).await;
+            tokio::time::sleep(CLOCK_POLL).await;
+            let at = handle.now();
+            if !sweep_due(last, at) {
+                continue;
+            }
+            last = at;
             let hub = handle.service_state("link").and_then(|s| s.downcast::<LinkHub>().ok());
-            sweep(&handle, &grant, &mut due, &probes, hub.as_deref(), Instant::now()).await;
+            sweep(&handle, &grant, &mut due, &probes, hub.as_deref(), Instant::now(), at).await;
         }
     });
     Some(crate::ServiceHandle {
@@ -614,7 +637,7 @@ mod tests {
     #[test]
     fn reads_follow_the_schedule_and_stop_when_it_is_spent() {
         let mut due = Due::default();
-        let t0 = Instant::now();
+        let t0 = TsUs(1_700_000_000_000_000);
         let ids = vec!["effect-1".to_string()];
         let read = |n, last| {
             vec![Read {
@@ -624,21 +647,32 @@ mod tests {
             }]
         };
         assert_eq!(due.due(&ids, t0), read(0, false), "the first read is immediate");
-        assert!(due.due(&ids, t0 + Duration::from_secs(10)).is_empty());
-        assert_eq!(due.due(&ids, t0 + Duration::from_secs(30)), read(1, false));
-        assert_eq!(due.due(&ids, t0 + Duration::from_secs(120)), read(2, false));
-        assert_eq!(
-            due.due(&ids, t0 + Duration::from_secs(600)),
-            read(3, true),
-            "the last read"
-        );
+        assert!(due.due(&ids, TsUs(t0.0 + 10_000_000)).is_empty());
+        assert_eq!(due.due(&ids, TsUs(t0.0 + 30_000_000)), read(1, false));
+        assert_eq!(due.due(&ids, TsUs(t0.0 + 120_000_000)), read(2, false));
+        assert_eq!(due.due(&ids, TsUs(t0.0 + 600_000_000)), read(3, true), "the last read");
         assert!(
-            due.due(&ids, t0 + Duration::from_secs(6000)).is_empty(),
+            due.due(&ids, TsUs(t0.0 + 6_000_000_000)).is_empty(),
             "the schedule is spent"
         );
         // An effect no longer uncertain is forgotten; seen again later, it starts afresh.
-        assert!(due.due(&[], t0 + Duration::from_secs(7000)).is_empty());
-        assert_eq!(due.due(&ids, t0 + Duration::from_secs(7001)), read(0, false));
+        assert!(due.due(&[], TsUs(t0.0 + 7_000_000_000)).is_empty());
+        assert_eq!(due.due(&ids, TsUs(t0.0 + 7_001_000_000)), read(0, false));
+    }
+
+    // The service sweeps once a sweep interval has passed on the controller's clock, so a clock moved forward (a test,
+    // a conformance run) is followed within a poll instead of after ten seconds of real time.
+    #[test]
+    fn a_sweep_follows_the_controllers_clock() {
+        let t0 = TsUs(1_700_000_000_000_000);
+        assert!(!sweep_due(t0, t0));
+        assert!(!sweep_due(t0, TsUs(t0.0 + 9_999_999)));
+        assert!(sweep_due(t0, TsUs(t0.0 + 10_000_000)));
+        assert!(sweep_due(t0, TsUs(t0.0 + 600_000_000)), "a clock moved forward");
+        assert!(
+            sweep_due(t0, TsUs(t0.0 - 1)),
+            "a clock that went back never stalls the sweeps"
+        );
     }
 
     fn pr_expect() -> Expect {

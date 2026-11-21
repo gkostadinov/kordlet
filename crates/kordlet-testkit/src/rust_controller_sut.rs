@@ -696,7 +696,9 @@ fn boundary_text(index: usize, steps: usize) -> String {
 ///   while the runner waits); the move happens at the next boundary without one.
 /// - **handback**: the Rust controller and its Python workers start; at the boundary the controller is paused and
 ///   stopped, `kordlet admin handback --install-to` releases authority and installs the checked mirror into v1's data
-///   directory, and v1's controller starts there on the Rust controller's port.
+///   directory, and v1's controller starts there on the Rust controller's port. A boundary where a merge or deploy
+///   step runs is passed over for the same reason as in the flip: the handback refuses it
+///   (`kordlet_compat_v1::handback::critical_running_in`).
 ///
 /// Both procedures pause the controller; the drill resumes it afterwards unless the scenario had paused it itself.
 /// The two systems keep one clock: every clock move goes to both control files.
@@ -1110,6 +1112,31 @@ impl Drill {
         let paused = self.paused()?;
         if !paused {
             self.set_paused(true)?;
+        }
+        // As in the flip: a merge or deploy step that runs is a critical section the handback always waits for, and a
+        // scripted worker cannot finish it while the runner waits here, so the move goes to the next boundary. Read
+        // while paused, so no such step can start between the read and the stop.
+        let critical = kordlet_compat_v1::handback::critical_running_in(
+            &self.rust.data_dir,
+            &kordlet_journal::db::Pragmas::default(),
+        )
+        .map_err(SutError::Protocol)?;
+        if !critical.is_empty() {
+            if !paused {
+                self.set_paused(false)?;
+            }
+            if index < self.steps {
+                self.notes.push(format!(
+                    "{}: passed over, in a critical section: {}",
+                    boundary_text(index, self.steps),
+                    critical.join(", ")
+                ));
+                return Ok(());
+            }
+            return Err(SutError::Protocol(format!(
+                "still in a critical section after the last step: {}",
+                critical.join(", ")
+            )));
         }
         self.rust.stop_controller();
         let port = self.rust.port;

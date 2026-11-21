@@ -6,7 +6,9 @@
 //! 1. refuses while a flag of class degrade or park is on and no [`crate::mirror::MirrorMap`] translates it (an exact
 //!    flag needs none), while any attempt is `disconnected` or `suspended`, states v1 cannot represent, and while a
 //!    landing entry is in its critical section (push, pull request, checks, merge, proof: the handback waits for it
-//!    to end; an entry holding a v1 merge step only while that step runs, [`crate::mirror_map::landing::in_flight`]). An attempt's state is derived as the expiry derives it ([`kordlet_domain::lease::attempt_state`] at
+//!    to end; an entry holding a v1 merge step only while that step runs, [`crate::mirror_map::landing::in_flight`]),
+//!    and while any merge or deploy step runs, under any policy and with no flag on (a publication or deploy critical
+//!    section; a queued one is carried, [`critical_running_in`]). An attempt's state is derived as the expiry derives it ([`kordlet_domain::lease::attempt_state`] at
 //!    the handback's time): a running step past its lease deadline but inside its partition grace (`PartitionGrace`)
 //!    or its suspension (`Slots`) is still live on its worker, and v1, which knows only its own lease, would expire it
 //!    and dispatch the step again while the worker still runs it;
@@ -77,6 +79,8 @@ pub enum HandbackError {
     OpenAttempts(String),
     #[error("landing entries are in their critical section: {0}; let them land or park first")]
     LandingInFlight(String),
+    #[error("publication or deploy steps are running: {0}; let them finish first")]
+    CriticalRunning(String),
     #[error("the mirror: {0}")]
     Mirror(#[from] MirrorError),
     #[error("the journal: {0}")]
@@ -127,6 +131,7 @@ pub fn handback(journal: &Journal, opts: &HandbackOpts) -> Result<HandbackReport
     refuse_unmapped(&opts.flags)?;
     refuse_open_attempts(journal, opts.now)?;
     refuse_landing_in_flight(journal)?;
+    refuse_critical_running(journal)?;
     let (released_epoch, mapped_events, held_leases) = match release(journal, opts)? {
         Some((epoch, mapped, held)) => (Some(epoch), mapped, held),
         None => (None, 0, 0),
@@ -245,6 +250,68 @@ fn refuse_landing_in_flight(journal: &Journal) -> Result<(), HandbackError> {
     } else {
         Err(HandbackError::LandingInFlight(open.join(", ")))
     }
+}
+
+/// A merge or deploy step that runs is in its publication or deploy critical section, which the handback always waits
+/// for whatever the merge policy (P3-01); a queued one is carried, since v1 claims and runs it.
+fn refuse_critical_running(journal: &Journal) -> Result<(), HandbackError> {
+    let steps = journal.readers().entities_of(kordlet_domain::entities::step::KIND)?;
+    let open = critical_running(steps.iter().map(|d| (d.id.as_str(), d.status.as_deref(), &d.doc)));
+    if open.is_empty() {
+        Ok(())
+    } else {
+        Err(HandbackError::CriticalRunning(open.join(", ")))
+    }
+}
+
+/// `<step> (<stage>)` for each step of `(id, status column, document)` that runs a stage of
+/// [`crate::flip::CRITICAL_STAGES`].
+fn critical_running<'a>(steps: impl Iterator<Item = (&'a str, Option<&'a str>, &'a serde_json::Value)>) -> Vec<String> {
+    let text = |doc: &'a serde_json::Value, key: &str| doc.get(key).and_then(serde_json::Value::as_str);
+    let mut open: Vec<String> = steps
+        .filter(|(_, status, doc)| status.or_else(|| text(doc, "status")) == Some("running"))
+        .filter_map(|(id, _, doc)| {
+            let stage = text(doc, "stage")?;
+            crate::flip::CRITICAL_STAGES
+                .contains(&stage)
+                .then(|| format!("{id} ({stage})"))
+        })
+        .collect();
+    open.sort();
+    open
+}
+
+/// The steps [`handback`] would wait for ([`refuse_critical_running`]), read from the journal of `data_dir` through a
+/// read-only connection, so it can be asked while a controller holds the journal: a drill pauses the controller and
+/// passes over a step boundary where one runs, as the flip drill does.
+pub fn critical_running_in(data_dir: &Path, pragmas: &kordlet_journal::db::Pragmas) -> Result<Vec<String>, String> {
+    let path = data_dir.join(kordlet_journal::db::JOURNAL_FILE);
+    let conn = kordlet_journal::db::open(&path, kordlet_journal::db::Mode::ReadOnly, pragmas.clone())
+        .map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT id, status, doc FROM entities WHERE kind = ?1")
+        .map_err(|e| e.to_string())?;
+    let rows: Vec<(String, Option<String>, String)> = stmt
+        .query_map([kordlet_domain::entities::step::KIND.as_str()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let docs: Vec<(String, Option<String>, serde_json::Value)> = rows
+        .into_iter()
+        .map(|(id, status, doc)| {
+            (
+                id,
+                status,
+                serde_json::from_str(&doc).unwrap_or(serde_json::Value::Null),
+            )
+        })
+        .collect();
+    Ok(critical_running(
+        docs.iter()
+            .map(|(id, status, doc)| (id.as_str(), status.as_deref(), doc)),
+    ))
 }
 
 /// Journals the active mappings' handback events, then closes the open authority epoch and journals the release, all
