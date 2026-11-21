@@ -129,6 +129,8 @@ async fn a_health_read_back_runs_on_the_named_node_and_only_the_old_revision_is_
     let mut due = Due::default();
     let t0 = Instant::now();
     let at = |s: u64| t0 + Duration::from_secs(s);
+    // The controller's clock the schedule is kept in, moving with real time here.
+    let ts = |s: u64| kordlet_types::TsUs(1_700_000_000_000_000 + i64::try_from(s).unwrap() * 1_000_000);
     hub.beat("edge-1", 1, t0);
 
     let forbidden = unknown_effect(&h, "k-403", EDGE, None).await;
@@ -152,7 +154,7 @@ async fn a_health_read_back_runs_on_the_named_node_and_only_the_old_revision_is_
 
     // The first read: one probe per effect down edge-1's link, with the enrolled revision field; edge-2 is not on
     // the link, so its read is skipped and the effect stays uncertain.
-    sweep(&h, &grant, &mut due, &probes, Some(&hub), at(0)).await;
+    sweep(&h, &grant, &mut due, &probes, Some(&hub), at(0), ts(0)).await;
     for id in [&forbidden, &refused, &old, &declined, &silent] {
         let probe = probe_for(&hub, "edge-1", id).expect("a probe down edge-1's link");
         assert_eq!(probe["from"], "node:edge-1");
@@ -254,7 +256,16 @@ async fn a_health_read_back_runs_on_the_named_node_and_only_the_old_revision_is_
     // lapsed one is refused. edge-2 is still off the link.
     let lapsed = probe_for(&hub, "edge-1", &silent).unwrap();
     hub.beat("edge-1", 1, at(ANSWER_WAIT.as_secs()));
-    sweep(&h, &grant, &mut due, &probes, Some(&hub), at(ANSWER_WAIT.as_secs())).await;
+    sweep(
+        &h,
+        &grant,
+        &mut due,
+        &probes,
+        Some(&hub),
+        at(ANSWER_WAIT.as_secs()),
+        ts(ANSWER_WAIT.as_secs()),
+    )
+    .await;
     assert_eq!(state_and_cause(&h, &silent).0, "unknown", "a link blip ends nothing");
     assert_eq!(state_and_cause(&h, &legacy).0, "unknown");
     let renewed = probe_for(&hub, "edge-1", &silent).unwrap();
@@ -281,7 +292,7 @@ async fn a_health_read_back_runs_on_the_named_node_and_only_the_old_revision_is_
     // read each ends with the cause that says what to fix.
     for s in (ANSWER_WAIT.as_secs() + 10..=600 + 2 * ANSWER_WAIT.as_secs()).step_by(10) {
         hub.beat("edge-1", 1, at(s));
-        sweep(&h, &grant, &mut due, &probes, Some(&hub), at(s)).await;
+        sweep(&h, &grant, &mut due, &probes, Some(&hub), at(s), ts(s)).await;
         let probe = probe_for(&hub, "edge-1", &declined).unwrap();
         if probe["probe_id"] != refused_id {
             answer(&h, &probes, "edge-1", &refuse(&probe)).await.unwrap();

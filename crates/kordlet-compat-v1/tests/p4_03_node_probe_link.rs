@@ -117,6 +117,7 @@ async fn a_node_probe_goes_down_the_named_nodes_link_and_its_403_comes_back_as_u
         &probes,
         Some(&hub),
         Instant::now(),
+        server.handle.now(),
     )
     .await;
     let polled = server
