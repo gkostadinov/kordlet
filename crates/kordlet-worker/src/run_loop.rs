@@ -2696,10 +2696,66 @@ pub(crate) mod tests {
             }
             let step = i64::try_from(d.as_micros()).unwrap_or(i64::MAX);
             let cap = self.cap.load(Ordering::SeqCst);
-            let _ = self.clock.0.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |t| {
-                Some(t.saturating_add(step).min(cap).max(t))
-            });
-            std::thread::yield_now();
+            let before = self
+                .clock
+                .0
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |t| {
+                    Some(t.saturating_add(step).min(cap).max(t))
+                })
+                .unwrap_or(cap);
+            if before.saturating_add(step) > cap {
+                // Held at the cap: park briefly instead of spinning, so the threads waiting for the test to let time
+                // run on do not take the processor from the threads that have work to do.
+                std::thread::park_timeout(Duration::from_millis(5));
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// The time of a test whose worker runs on its own threads while the test watches it from outside: a manual clock
+    /// that the worker's waits move only up to a cap ([`CappedWaiter`]), and that runs on a second at a time only while
+    /// the test waits for something ([`Paced::wait_until`]) and only once the worker's waits have caught up with the
+    /// cap. With a plain [`ManualWaiter`] every waiting thread moves the clock as fast as it is scheduled, so on a loaded
+    /// machine the clock ran days ahead between two looks of the test and offers and leases lapsed on their own; here
+    /// it moves at most a second per millisecond of the test's waiting, and never further than the worker waited.
+    #[derive(Clone)]
+    pub struct Paced {
+        pub clock: Arc<ManualClock>,
+        pub cap: Arc<std::sync::atomic::AtomicI64>,
+    }
+
+    impl Paced {
+        /// A clock at `secs`, held there until the test waits.
+        pub fn at_secs(secs: i64) -> Paced {
+            Paced {
+                clock: ManualClock::at_secs(secs),
+                cap: Arc::new(std::sync::atomic::AtomicI64::new(secs * 1_000_000)),
+            }
+        }
+
+        /// The waiter the worker under test runs with.
+        pub fn waiter(&self) -> Arc<CappedWaiter> {
+            Arc::new(CappedWaiter {
+                clock: self.clock.clone(),
+                cap: self.cap.clone(),
+            })
+        }
+
+        /// Waits up to `secs` of real time for `cond`; answers whether it held. While it waits, each time the worker's
+        /// waits have brought the clock to the cap, the cap moves a second on.
+        pub fn wait_until(&self, secs: u64, cond: impl Fn() -> bool) -> bool {
+            let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+            while !cond() {
+                if std::time::Instant::now() > deadline {
+                    return false;
+                }
+                if self.clock.0.load(Ordering::SeqCst) >= self.cap.load(Ordering::SeqCst) {
+                    CappedWaiter::allow(&self.cap, 1);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            true
         }
     }
 
@@ -3160,15 +3216,22 @@ pub(crate) mod tests {
         json!({"id": id, "stage": "implement", "lease_token": format!("tok-{id}"), "lease_until": 9.0e9})
     }
 
-    /// A worker with link v2 and `slots` runners against `net` (link v2) and `fake` (v1), running on its own thread.
+    /// The time of a linked worker's test: the clock starts at 1,000,000 s and runs only while the test waits.
+    fn linked_time() -> Paced {
+        Paced::at_secs(1_000_000)
+    }
+
+    /// A worker with link v2 and `slots` runners against `net` (link v2) and `fake` (v1), running on its own thread
+    /// on `time`.
     fn linked_worker(
         dir: &std::path::Path,
         fake: &Arc<FakeController>,
         net: &Arc<crate::link::fake::FakeLink>,
         gate: &Gate,
         slots: usize,
+        time: &Paced,
     ) -> (Arc<AtomicBool>, std::thread::JoinHandle<ExitReason>) {
-        linked_worker_sharing(dir, fake, net, gate, slots, Arc::new(AtomicUsize::new(1)))
+        linked_worker_sharing(dir, fake, net, gate, slots, Arc::new(AtomicUsize::new(1)), time)
     }
 
     /// [`linked_worker`] with a machine governor, on a clock that runs only as far as `cap` lets it
@@ -3187,7 +3250,7 @@ pub(crate) mod tests {
             clock: clock.clone(),
             cap: cap.clone(),
         });
-        let spool = crate::spool::Spool::open(&dir.join("spool"), 1).unwrap();
+        let spool = crate::spool::Spool::open(&dir.join("spool"), 1).unwrap().in_memory();
         d.link = Some(LinkDeps {
             client: LinkClient::new("worker-1", net.clone(), spool),
             runners: Vec::new(),
@@ -3210,22 +3273,11 @@ pub(crate) mod tests {
         gate: &Gate,
         slots: usize,
         registered: Arc<AtomicUsize>,
+        time: &Paced,
     ) -> (Arc<AtomicBool>, std::thread::JoinHandle<ExitReason>) {
-        linked_worker_with(dir, fake, net, gate, slots, registered, None)
-    }
-
-    fn linked_worker_with(
-        dir: &std::path::Path,
-        fake: &Arc<FakeController>,
-        net: &Arc<crate::link::fake::FakeLink>,
-        gate: &Gate,
-        slots: usize,
-        registered: Arc<AtomicUsize>,
-        machine: Option<Arc<crate::governor::Machine>>,
-    ) -> (Arc<AtomicBool>, std::thread::JoinHandle<ExitReason>) {
-        let clock = ManualClock::at_secs(1_000_000);
-        let mut d = deps(fake, &clock, Box::new(gate.clone()), false);
-        let spool = crate::spool::Spool::open(&dir.join("spool"), 1).unwrap();
+        let mut d = deps(fake, &time.clock, Box::new(gate.clone()), false);
+        d.waiter = time.waiter();
+        let spool = crate::spool::Spool::open(&dir.join("spool"), 1).unwrap().in_memory();
         d.link = Some(LinkDeps {
             client: LinkClient::new("worker-1", net.clone(), spool),
             runners: (1..slots)
@@ -3235,7 +3287,7 @@ pub(crate) mod tests {
             replay: None,
             routes: None,
             registered_capacity: registered,
-            machine,
+            machine: None,
         });
         let stop = d.stop.clone();
         let cfg = config(dir);
@@ -3297,10 +3349,13 @@ pub(crate) mod tests {
         net.queue("probe", probe("p3", stranger, "node:worker-1"));
         net.queue("probe", probe("p4", edge, "node:worker-2"));
         net.queue("probe", probe("p5", ctl, "node:worker-1"));
-        let clock = ManualClock::at_secs(1_000_000);
+        let time = linked_time();
         let gate = Gate::default();
-        let mut d = deps(&fake, &clock, Box::new(gate.clone()), false);
-        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1).unwrap();
+        let mut d = deps(&fake, &time.clock, Box::new(gate.clone()), false);
+        d.waiter = time.waiter();
+        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1)
+            .unwrap()
+            .in_memory();
         d.link = Some(LinkDeps {
             client: LinkClient::new("worker-1", net.clone(), spool),
             runners: Vec::new(),
@@ -3327,7 +3382,7 @@ pub(crate) mod tests {
                 .map(|f| f["body"].clone())
                 .collect()
         };
-        assert!(wait_until(10, || results().len() == 5), "{:?}", results());
+        assert!(time.wait_until(10, || results().len() == 5), "{:?}", results());
         stop.store(true, Ordering::SeqCst);
         assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
         let by = |id: &str| results().into_iter().find(|r| r["probe_id"] == id).unwrap();
@@ -3373,15 +3428,17 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeController::new();
         let net = Arc::new(crate::link::fake::FakeLink::new());
-        // An offer that never lapses: every waiting thread moves the manual clock, by days on a loaded machine.
         net.queue("offer", json!({"offer_id": "offer-0", "ttl_ms": u64::MAX}));
         let mut job = far_job("j1");
         job[ATTEST_ROUTES_KEY] = json!(true);
         fake.answer("/claim", Ok(json!({ "job": job })));
         let (attester, probed) = counted_attester(Arc::new(Mutex::new(BTreeMap::new())), Vec::new(), BTreeMap::new());
-        let clock = ManualClock::at_secs(1_000_000);
-        let mut d = deps(&fake, &clock, Box::new(ExpiredLogin), false);
-        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1).unwrap();
+        let time = linked_time();
+        let mut d = deps(&fake, &time.clock, Box::new(ExpiredLogin), false);
+        d.waiter = time.waiter();
+        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1)
+            .unwrap()
+            .in_memory();
         d.link = Some(LinkDeps {
             client: LinkClient::new("worker-1", net.clone(), spool),
             runners: Vec::new(),
@@ -3397,11 +3454,11 @@ pub(crate) mod tests {
         // The finished job's failure is noted for its route; the next check after it probes `alpha` (alone, or with
         // `beta` when the manual clock reached the idle bound first) and clears it.
         assert!(
-            wait_until(10, || attester.failures_noted() == 1),
+            time.wait_until(10, || attester.failures_noted() == 1),
             "{:?}",
             probed.lock().unwrap()
         );
-        assert!(wait_until(10, || attester.state().failures.is_empty() && !attester.state().running));
+        assert!(time.wait_until(10, || attester.state().failures.is_empty() && !attester.state().running));
         stop.store(true, Ordering::SeqCst);
         assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
         assert_eq!(
@@ -3428,10 +3485,11 @@ pub(crate) mod tests {
             fake.answer("/claim", Ok(json!({ "job": job })));
         }
         let gate = Gate::default();
-        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 2);
-        assert!(wait_until(10, || gate.running.load(Ordering::SeqCst) == 2));
+        let time = linked_time();
+        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 2, &time);
+        assert!(time.wait_until(10, || gate.running.load(Ordering::SeqCst) == 2));
         assert!(
-            wait_until(10, || !net.bodies("/deltas").is_empty()),
+            time.wait_until(10, || !net.bodies("/deltas").is_empty()),
             "the deltas leave while the job runs"
         );
         gate.open.store(true, Ordering::SeqCst);
@@ -3443,7 +3501,7 @@ pub(crate) mod tests {
                 .count()
                 >= 2
         };
-        assert!(wait_until(10, completes));
+        assert!(time.wait_until(10, completes));
         stop.store(true, Ordering::SeqCst);
         assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
         let deltas: Vec<Value> = net
@@ -3583,27 +3641,34 @@ pub(crate) mod tests {
     fn deltas_leave_within_the_coalescing_window_and_a_refusal_stops_them() {
         let dir = tempfile::tempdir().unwrap();
         let net = Arc::new(crate::link::fake::FakeLink::new());
-        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1).unwrap();
+        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1)
+            .unwrap()
+            .in_memory();
         let client = LinkClient::new("worker-1", net.clone(), spool);
         let feed = DeltaFeed::new("job-1", 1, "lease-token-0123456789");
         let closing = AtomicBool::new(false);
-        std::thread::scope(|scope| {
+        // Nothing inside a scope may fail before `closing` is set: the delivery thread ends only on it, and a panic
+        // there would leave the scope waiting for it for good. The checks run after the scope.
+        let (arrived, latency, first) = std::thread::scope(|scope| {
             scope.spawn(|| deliver_deltas(&feed, &client, &closing));
             let began = std::time::Instant::now();
             feed.push("m:0", "Hel");
             feed.push("m:0", "lo ");
-            assert!(wait_until(5, || !net.bodies("/deltas").is_empty()));
+            let arrived = wait_until(5, || !net.bodies("/deltas").is_empty());
             let latency = began.elapsed();
-            assert!(latency < Duration::from_millis(100), "{latency:?}");
-            assert_eq!(
-                net.bodies("/deltas")[0],
-                json!({"attempt": 1, "lease_token": "lease-token-0123456789",
-                    "deltas": [{"step_id": "job-1", "item_id": "m:0", "text": "Hello "}]})
-            );
+            let first = net.bodies("/deltas").first().cloned();
             feed.push("m:0", "world ");
             closing.store(true, Ordering::SeqCst);
             feed.wake();
+            (arrived, latency, first)
         });
+        assert!(arrived);
+        assert!(latency < Duration::from_millis(100), "{latency:?}");
+        assert_eq!(
+            first,
+            Some(json!({"attempt": 1, "lease_token": "lease-token-0123456789",
+                "deltas": [{"step_id": "job-1", "item_id": "m:0", "text": "Hello "}]}))
+        );
         let last = net.bodies("/deltas").pop().unwrap();
         assert_eq!(last["deltas"][0]["text"], "world ", "what was left went at the end");
 
@@ -3620,16 +3685,18 @@ pub(crate) mod tests {
         let idle = DeltaFeed::new("job-3", 1, "lease-token-0123456789");
         let closing = AtomicBool::new(false);
         let before = net.log.lock().unwrap().len();
-        std::thread::scope(|scope| {
+        let (posted_idle, woken_in) = std::thread::scope(|scope| {
             let worker = scope.spawn(|| deliver_deltas(&idle, &client, &closing));
             std::thread::sleep(Duration::from_millis(200));
-            assert_eq!(net.log.lock().unwrap().len(), before, "nothing posted while idle");
+            let posted_idle = net.log.lock().unwrap().len();
             let began = std::time::Instant::now();
             closing.store(true, Ordering::SeqCst);
             idle.wake();
             worker.join().unwrap();
-            assert!(began.elapsed() < DELTA_PARK, "woken, not timed out");
+            (posted_idle, began.elapsed())
         });
+        assert_eq!(posted_idle, before, "nothing posted while idle");
+        assert!(woken_in < DELTA_PARK, "woken, not timed out");
     }
 
     fn held_in_beats(net: &crate::link::fake::FakeLink) -> usize {
@@ -3653,13 +3720,14 @@ pub(crate) mod tests {
             fake.answer("/claim", Ok(json!({"job": far_job(id)})));
         }
         let gate = Gate::default();
-        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 2);
+        let time = linked_time();
+        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 2, &time);
         assert!(
-            wait_until(10, || gate.running.load(Ordering::SeqCst) == 2),
+            time.wait_until(10, || gate.running.load(Ordering::SeqCst) == 2),
             "both offers run at once"
         );
         assert!(
-            wait_until(10, || held_in_beats(&net) == 2),
+            time.wait_until(10, || held_in_beats(&net) == 2),
             "one beat names both leases"
         );
         gate.open.store(true, Ordering::SeqCst);
@@ -3672,10 +3740,10 @@ pub(crate) mod tests {
                 >= 2
         };
         assert!(
-            wait_until(10, completes),
+            time.wait_until(10, completes),
             "events, transcripts and completions arrive as frames"
         );
-        assert!(wait_until(10, || held_in_beats_after_completion(&net)));
+        assert!(time.wait_until(10, || held_in_beats_after_completion(&net)));
         stop.store(true, Ordering::SeqCst);
         assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
         assert_eq!(
@@ -3707,13 +3775,10 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(gate.cancelled.load(Ordering::SeqCst), 0);
+        // Every frame that left was acknowledged exactly once (the spool keeps a frame until then: its own tests).
         assert!(
-            !dir.path().join("spool").read_dir().unwrap().any(|e| e
-                .unwrap()
-                .path()
-                .extension()
-                .is_some_and(|x| x == "json")),
-            "the spool is empty"
+            net.applied.lock().unwrap().values().all(|(_, n)| *n == 1),
+            "no frame applied twice"
         );
     }
 
@@ -3733,14 +3798,15 @@ pub(crate) mod tests {
         fake.answer("/claim", Err(ControllerError::transport()));
         fake.answer("/claim", Ok(json!({"job": far_job("j3")})));
         let gate = Gate::default();
-        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 3);
+        let time = linked_time();
+        let (stop, worker) = linked_worker(dir.path(), &fake, &net, &gate, 3, &time);
         assert!(
-            wait_until(10, || gate.running.load(Ordering::SeqCst) == 1),
+            time.wait_until(10, || gate.running.load(Ordering::SeqCst) == 1),
             "j1, claimed before the failure, runs"
         );
         net.queue("offer", json!({"offer_id": "offer-again", "ttl_ms": 1_000_000_000u64}));
         assert!(
-            wait_until(10, || gate.running.load(Ordering::SeqCst) == 2),
+            time.wait_until(10, || gate.running.load(Ordering::SeqCst) == 2),
             "the offer the controller made again is claimed"
         );
         gate.open.store(true, Ordering::SeqCst);
@@ -3773,12 +3839,13 @@ pub(crate) mod tests {
         }
         let gate = Gate::default();
         let shared = Arc::new(AtomicUsize::new(1));
-        let (stop, worker) = linked_worker_sharing(dir.path(), &fake, &net, &gate, 3, shared.clone());
+        let time = linked_time();
+        let (stop, worker) = linked_worker_sharing(dir.path(), &fake, &net, &gate, 3, shared.clone(), &time);
         assert!(
-            wait_until(10, || gate.running.load(Ordering::SeqCst) == 3),
+            time.wait_until(10, || gate.running.load(Ordering::SeqCst) == 3),
             "three attempts held at once"
         );
-        assert!(wait_until(10, || held_in_beats(&net) == 3));
+        assert!(time.wait_until(10, || held_in_beats(&net) == 3));
         assert_eq!(
             shared.load(Ordering::SeqCst),
             3,
@@ -3788,19 +3855,19 @@ pub(crate) mod tests {
         net.gone.store(true, Ordering::SeqCst);
         let beaten = |job: &str| fake.bodies("/heartbeat").iter().any(|b| b["job_id"] == job);
         assert!(
-            wait_until(10, || ["j1", "j2", "j3"].iter().all(|j| beaten(j))),
+            time.wait_until(10, || ["j1", "j2", "j3"].iter().all(|j| beaten(j))),
             "each held lease is renewed with its own v1 heartbeat"
         );
-        assert!(wait_until(10, || fake.bodies("/register").len() == 2));
+        assert!(time.wait_until(10, || fake.bodies("/register").len() == 2));
         let claims_before = fake.paths().iter().filter(|p| p.ends_with("/claim")).count();
         gate.open.store(true, Ordering::SeqCst);
         assert!(
-            wait_until(10, || fake.bodies("/complete").len() == 3),
+            time.wait_until(10, || fake.bodies("/complete").len() == 3),
             "every attempt completes over v1"
         );
         let claimed_again = || fake.paths().iter().filter(|p| p.ends_with("/claim")).count() > claims_before;
         assert!(
-            wait_until(10, claimed_again),
+            time.wait_until(10, claimed_again),
             "with nothing held it claims again, as a v1 worker"
         );
         stop.store(true, Ordering::SeqCst);

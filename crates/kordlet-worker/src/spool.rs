@@ -6,8 +6,10 @@
 //! the pending frames are sent again in order; the controller applies each (worker, boot, sequence) once, so nothing
 //! is lost and nothing is applied twice.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
@@ -52,6 +54,9 @@ pub struct Spool {
     dir: PathBuf,
     boot: u64,
     next: u64,
+    /// `None` in every real spool: frames are files, synced to storage before they count as written. The tests of the
+    /// modules around the spool keep them here instead ([`Spool::in_memory`]).
+    memory: Option<Mutex<BTreeMap<(u64, u64), SpoolFrame>>>,
 }
 
 fn file_name(boot: u64, sequence: u64) -> String {
@@ -75,6 +80,7 @@ impl Spool {
             dir: dir.to_path_buf(),
             boot: 0,
             next: 1,
+            memory: None,
         }
         .pending()?
         .iter()
@@ -93,6 +99,7 @@ impl Spool {
             dir: dir.to_path_buf(),
             boot,
             next: 1,
+            memory: None,
         };
         spool.next = spool
             .pending()?
@@ -109,6 +116,17 @@ impl Spool {
         self.boot
     }
 
+    /// For the tests of the modules around the spool (the run loop's): the same numbering and the same order, with the
+    /// pending frames held in memory instead of synced files. With several test suites running at once, file
+    /// operations on macOS wait behind the other processes' full cache flushes, and a frame took seconds to write, so
+    /// a run-loop test waited longer on its spool than on anything it tests. The spool's own tests and the link's keep
+    /// the files.
+    #[cfg(test)]
+    pub(crate) fn in_memory(mut self) -> Spool {
+        self.memory = Some(Mutex::new(BTreeMap::new()));
+        self
+    }
+
     /// Writes a frame durably and answers it.
     pub fn append(&mut self, kind: &str, body: Value) -> io::Result<SpoolFrame> {
         let frame = SpoolFrame {
@@ -118,14 +136,29 @@ impl Spool {
             kind: kind.to_string(),
             body,
         };
-        let bytes = serde_json::to_vec(&frame.to_json()).map_err(io::Error::other)?;
-        kordlet_proc::fs::atomic_write(&self.dir.join(file_name(frame.boot, frame.sequence)), &bytes, true)?;
+        if let Some(memory) = &self.memory {
+            memory
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert((frame.boot, frame.sequence), frame.clone());
+        } else {
+            let bytes = serde_json::to_vec(&frame.to_json()).map_err(io::Error::other)?;
+            kordlet_proc::fs::atomic_write(&self.dir.join(file_name(frame.boot, frame.sequence)), &bytes, true)?;
+        }
         self.next += 1;
         Ok(frame)
     }
 
     /// The frames not yet acknowledged, in (boot, sequence) order. A file that does not read is skipped.
     pub fn pending(&self) -> io::Result<Vec<SpoolFrame>> {
+        if let Some(memory) = &self.memory {
+            return Ok(memory
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+                .cloned()
+                .collect());
+        }
         let mut out = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
             let path = entry?.path();
@@ -147,6 +180,13 @@ impl Spool {
 
     /// Drops an acknowledged frame.
     pub fn ack(&self, boot: u64, sequence: u64) -> io::Result<()> {
+        if let Some(memory) = &self.memory {
+            memory
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&(boot, sequence));
+            return Ok(());
+        }
         match std::fs::remove_file(self.dir.join(file_name(boot, sequence))) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
