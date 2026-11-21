@@ -84,6 +84,11 @@ struct Shared {
     deadline_us: AtomicI64,
     /// `PartitionGrace`: how long a workspace-confined job keeps working past its deadline when beats are lost.
     grace_us: AtomicI64,
+    /// `Slots`: the most time asleep (or a forward wall-clock jump) that does not count against the deadline: the
+    /// attempt's suspension limit. Zero: every second counts, as in v1.
+    suspend_us: AtomicI64,
+    /// The wall clock and the awake-only clock when the deadline was last set.
+    anchor: Mutex<(i64, u64)>,
     stop: Arc<AtomicBool>,
     wake: Condvar,
 }
@@ -115,11 +120,36 @@ impl CancelSignal {
                 cancelled: AtomicBool::new(false),
                 deadline_us: AtomicI64::new(secs_to_us(lease_until).unwrap_or(0)),
                 grace_us: AtomicI64::new(0),
+                suspend_us: AtomicI64::new(0),
+                anchor: Mutex::new((clock.now().0, clock.monotonic_us())),
                 stop,
                 wake: Condvar::new(),
             }),
             clock,
         }
+    }
+
+    /// `Slots`: time the machine spends asleep, or a forward jump of its wall clock, since the deadline was last set
+    /// does not count against the deadline, up to `limit` (the attempt's suspension limit; the controller holds the
+    /// attempt suspended for the limit plus 120 s, so the worker always stops first). Only time awake counts, measured
+    /// as the wall clock's advance less the awake-only clock's: a machine that slept 20 minutes past its deadline keeps
+    /// the job when it wakes, and its first beat resumes the lease. Time awake past the deadline still stops it.
+    pub fn with_suspension(self, limit: Duration) -> Self {
+        self.shared
+            .suspend_us
+            .store(i64::try_from(limit.as_micros()).unwrap_or(i64::MAX), Ordering::SeqCst);
+        self
+    }
+
+    /// The time asleep (or jumped) since the deadline was set that does not count against it, at wall time `now`.
+    fn asleep_allowance(&self, now: i64) -> i64 {
+        let limit = self.shared.suspend_us.load(Ordering::SeqCst);
+        if limit <= 0 {
+            return 0;
+        }
+        let (wall0, awake0) = *self.shared.anchor.lock().unwrap_or_else(|e| e.into_inner());
+        let awake = i64::try_from(self.clock.monotonic_us().saturating_sub(awake0)).unwrap_or(i64::MAX);
+        now.saturating_sub(wall0).saturating_sub(awake).clamp(0, limit)
     }
 
     /// Cancels the job; the first cause is kept.
@@ -148,14 +178,20 @@ impl CancelSignal {
     }
 
     fn set_deadline_us(&self, us: i64) {
+        *self.shared.anchor.lock().unwrap_or_else(|e| e.into_inner()) = (self.clock.now().0, self.clock.monotonic_us());
         self.shared.deadline_us.store(us, Ordering::SeqCst);
     }
 
-    /// True once the clock reached the deadline minus the margin.
+    /// True once the clock reached the deadline minus the margin (less the time asleep a suspension allows).
     pub fn past_margin(&self) -> bool {
         let margin = SELF_CANCEL_MARGIN.as_micros() as i64;
         let grace = self.shared.grace_us.load(Ordering::SeqCst);
-        self.clock.now().0 >= self.deadline().0.saturating_add(grace).saturating_sub(margin)
+        let now = self.clock.now().0;
+        // Past the deadline the job works at most the longer of the grace and the suspension limit, which the
+        // controller holds for that plus 120 s: a grace and a sleep never add up past it.
+        let limit = self.shared.suspend_us.load(Ordering::SeqCst);
+        let extension = grace.saturating_add(self.asleep_allowance(now)).min(grace.max(limit));
+        now >= self.deadline().0.saturating_add(extension).saturating_sub(margin)
     }
 
     /// Whether the job must stop now. Reaching the deadline margin records the cancellation.
@@ -391,6 +427,86 @@ pub(crate) mod tests {
             lease.with(json!({"kind": "x"})),
             json!({"job_id": "j1", "lease_token": "t", "kind": "x"})
         );
+    }
+
+    /// A clock whose awake-only reading stops while the "machine" sleeps.
+    #[derive(Debug, Default)]
+    struct SleepyClock {
+        wall: AtomicI64,
+        awake: AtomicI64,
+    }
+
+    impl SleepyClock {
+        fn at_secs(secs: i64) -> Arc<Self> {
+            let c = SleepyClock::default();
+            c.wall.store(secs * 1_000_000, Ordering::SeqCst);
+            c.awake.store(secs * 1_000_000, Ordering::SeqCst);
+            Arc::new(c)
+        }
+        fn awake_for(&self, d: Duration) {
+            self.wall.fetch_add(d.as_micros() as i64, Ordering::SeqCst);
+            self.awake.fetch_add(d.as_micros() as i64, Ordering::SeqCst);
+        }
+        fn asleep_for(&self, d: Duration) {
+            self.wall.fetch_add(d.as_micros() as i64, Ordering::SeqCst);
+        }
+    }
+
+    impl Clock for SleepyClock {
+        fn now(&self) -> TsUs {
+            TsUs(self.wall.load(Ordering::SeqCst))
+        }
+        fn monotonic_us(&self) -> u64 {
+            self.awake.load(Ordering::SeqCst) as u64
+        }
+        fn continuous_us(&self) -> u64 {
+            self.wall.load(Ordering::SeqCst) as u64
+        }
+    }
+
+    // P4-10 `Slots`: time asleep past the deadline does not count, up to the suspension limit, so a machine that slept
+    // keeps its job when it wakes and its first beat resumes the lease; time awake still counts, and a sleep longer than
+    // the limit stops it. With a partition grace too, the job never works past the longer of the two. Without a limit
+    // (v1, or `Slots` off) a sleep past the deadline stops the job at once.
+    #[test]
+    fn a_suspension_lets_a_job_survive_its_machines_sleep_up_to_the_limit() {
+        let signal = |clock: &Arc<SleepyClock>, limit: u64| {
+            CancelSignal::new(clock.clone(), 1090.0, Arc::new(AtomicBool::new(false)))
+                .with_suspension(Duration::from_secs(limit))
+        };
+        let clock = SleepyClock::at_secs(1000);
+        let s = signal(&clock, 1800);
+        clock.awake_for(Duration::from_secs(60));
+        clock.asleep_for(Duration::from_secs(1200));
+        assert!(!s.is_cancelled(), "20 minutes asleep past the deadline: still held");
+        // The first beat after waking renews the lease: the deadline and the anchor move.
+        assert_eq!(
+            absorb_heartbeat(&s, &Ok(json!({"lease_until": 2350.0}))),
+            Verdict::Continue
+        );
+        clock.awake_for(Duration::from_secs(60));
+        assert!(!s.is_cancelled());
+        // Awake past the renewed deadline (less the margin): it stops.
+        clock.awake_for(Duration::from_secs(30));
+        assert!(s.is_cancelled());
+        // Asleep longer than the limit: it stops as soon as it looks.
+        let clock = SleepyClock::at_secs(1000);
+        let s = signal(&clock, 1800);
+        clock.asleep_for(Duration::from_secs(1900));
+        assert!(s.is_cancelled());
+        // No limit: v1's deadline.
+        let clock = SleepyClock::at_secs(1000);
+        let s = signal(&clock, 0);
+        clock.asleep_for(Duration::from_secs(100));
+        assert!(s.is_cancelled());
+        // A grace of 1200 s and a limit of 1800 s: never past 1800 s after the deadline, however long it slept.
+        let clock = SleepyClock::at_secs(1000);
+        let s = signal(&clock, 1800).with_partition_grace(Duration::from_secs(1200));
+        clock.asleep_for(Duration::from_secs(1500));
+        clock.awake_for(Duration::from_secs(300));
+        assert!(!s.is_cancelled(), "1090 + 1800 - 10 = 2880 not reached at 2800");
+        clock.awake_for(Duration::from_secs(80));
+        assert!(s.is_cancelled(), "the grace and the sleep do not add up to 2700 s");
     }
 
     #[test]

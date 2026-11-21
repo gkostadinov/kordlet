@@ -185,12 +185,52 @@ async fn post_replay_owner(
     }
 }
 
+/// `GET /api/v2/machines/queue` (`Slots`, P4-10): the lane scheduler's pass over the live state, so the owner sees
+/// why each ready step waits. `{"slots": true, "assignments": [{step_id, worker_id, slot, lane}], "waiting":
+/// [{step_id, code, detail, lifts}]}`: where each step would go now, and for every ready step left unassigned the
+/// binding constraint and what would lift it. With `Slots` off the scheduler does not dispatch, so the answer is
+/// `{"slots": false, "assignments": [], "waiting": []}`. Owner only.
+pub fn queue_json(
+    view: &dyn View,
+    config: &kordlet_domain::config::Config,
+    flags: &kordlet_types::Flags,
+    now: kordlet_types::TsUs,
+) -> Value {
+    use kordlet_domain::sched::lanes::{Policy, schedule};
+    if !flags.on(kordlet_types::Flag::Slots) {
+        return json!({"slots": false, "assignments": [], "waiting": []});
+    }
+    let (assigned, explains) = schedule(view, now, config, flags, &Policy::default());
+    let assignments: Vec<Value> = assigned
+        .iter()
+        .map(|a| {
+            json!({"step_id": a.step_id, "worker_id": a.worker_id, "slot": a.slot.as_str(),
+            "lane": format!("{:?}", a.lane).to_lowercase()})
+        })
+        .collect();
+    let waiting: Vec<Value> = explains.iter().map(|e| e.to_json()).collect();
+    json!({"slots": true, "assignments": assignments, "waiting": waiting})
+}
+
+async fn get_queue(State(state): State<AppState>, caller: Identity) -> Result<Response, ApiError> {
+    require_owner(&caller)?;
+    let (live, config) = (state.controller.live(), state.controller.config());
+    let now = state.auth.now();
+    let answer = tokio::task::spawn_blocking(move || queue_json(&*live, &config.domain, &config.flags, now))
+        .await
+        .map_err(|_| ApiError::Internal)?;
+    Ok(json_reply(StatusCode::OK, &answer))
+}
+
 /// Registration point: the routes this module serves.
 pub fn routes() -> axum::Router<crate::state::AppState> {
-    Router::new().route("/api/v2/machines", get(get_machines)).route(
-        "/api/v2/machines/{id}/replay-owner",
-        axum::routing::post(post_replay_owner),
-    )
+    Router::new()
+        .route("/api/v2/machines", get(get_machines))
+        .route("/api/v2/machines/queue", get(get_queue))
+        .route(
+            "/api/v2/machines/{id}/replay-owner",
+            axum::routing::post(post_replay_owner),
+        )
 }
 
 #[cfg(test)]
@@ -257,5 +297,36 @@ mod tests {
         let m = machine_json(&view, &config, at, &doc);
         assert_eq!(m["permission_modes"], json!({"omp": "read_only", "paseo": "read_only"}));
         assert_eq!(m["bypass"], false);
+    }
+
+    // P4-10: the queue answer shows where each ready step would go and, for every ready step left waiting, why and what
+    // would lift it; with `Slots` off it is empty, since the scheduler does not dispatch then.
+    #[test]
+    fn the_queue_shows_why_each_ready_step_waits_only_with_slots_on() {
+        let mut view = MemView::default();
+        let config = kordlet_domain::config::Config::from_v1(
+            &json!({"projects": {"demo": {"allowed_harnesses": ["codex", "claude"]}}}),
+        );
+        view.put(
+            &kordlet_domain::entities::run::Run::from_v1(&json!({"id": "run-1", "project": "demo",
+                "status": "implementing", "created_at": "2026-01-01T00:00:00+00:00"}))
+            .unwrap(),
+        );
+        view.put(
+            &kordlet_domain::entities::step::Step::from_v1(&json!({"id": "s1", "run_id": "run-1",
+                "project": "demo", "stage": "implement", "status": "queued", "harness": "claude",
+                "depends_on": [], "requirements": {}, "attempt": 0, "cycle": 0, "result": {}}))
+            .unwrap(),
+        );
+        let now = kordlet_types::TsUs::from_secs(1_800_000_000);
+        let off = queue_json(&view, &config, &kordlet_types::Flags::none(), now);
+        assert_eq!(off, json!({"slots": false, "assignments": [], "waiting": []}));
+        let on = kordlet_types::Flags::from_iter([kordlet_types::Flag::Slots]);
+        let answer = queue_json(&view, &config, &on, now);
+        assert_eq!(answer["slots"], true);
+        assert_eq!(answer["assignments"], json!([]));
+        assert_eq!(answer["waiting"][0]["step_id"], "s1");
+        assert_eq!(answer["waiting"][0]["code"], "queued.provider_unavailable");
+        assert!(answer["waiting"][0]["lifts"].as_str().is_some_and(|l| !l.is_empty()));
     }
 }

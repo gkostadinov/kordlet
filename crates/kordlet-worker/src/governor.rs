@@ -120,10 +120,15 @@ impl Governor {
 /// The controller says in every beat answer whether `Slots` is on (`"slots": true`); until it does, and whenever it
 /// stops saying so, nothing here acts and the worker is v1's. While it is on:
 ///
-/// * every beat reads the gauges ([`Machine::sample`]); when the governor closes batch work (the agent class, the
-///   strictest, since an offer names no stage before its claim) the worker accepts no offer and beats with no free
-///   slot, so the controller offers the work elsewhere or keeps it queued. It never stops a running job. The reason
-///   ([`Machine::closed`]) goes in the beat's telemetry as `{"governor": {"closed": <reason or null>}}`.
+/// * every beat reads the gauges ([`Machine::sample`]) and reports per class what the governor closed and why, with
+///   the machine's slot counts per class ([`Machine::report`]: `{"governor": {"closed": <the agent class's reason or
+///   null>, "classes": {...}, "slots": {...}, "sleep_watch": true}}`); the controller's scheduler then gives this
+///   worker only steps of the classes still open. While every batch class is closed (low disk) the worker accepts no
+///   offer and beats with no free slot, so the controller offers the work elsewhere or keeps it queued. It never stops
+///   a running job.
+/// * every beat measures the machine's sleep ([`Machine::observe_sleep`]) and reports what it slept, or how far the
+///   wall clock jumped, since the last beat that got through (`{"slept": {"slept_us", "wall_jump_us"}}`), so the
+///   controller records the attempts it held suspended meanwhile.
 /// * the machine is kept from idle sleep while the worker holds a job ([`Machine::keep_awake`]), so a laptop does not
 ///   doze off in the middle of a session.
 pub struct Machine {
@@ -134,7 +139,22 @@ pub struct Machine {
     /// The assertion held, and whether it was asked for since the worker last held no job: a host that refuses it
     /// is asked again only when the next job is held, not on every pass.
     awake: Mutex<(Option<Box<dyn Send>>, bool)>,
+    /// The machine's cores, for its default slot counts.
+    cores: u32,
+    /// The sleep watch and what it measured since the last beat that got through.
+    sleep: Mutex<SleepState>,
 }
+
+/// What [`Machine::observe_sleep`] keeps between beats.
+#[derive(Debug, Default)]
+struct SleepState {
+    watch: Option<kordlet_proc::sleep::SleepWatch>,
+    slept_us: u64,
+    wall_jump_us: i64,
+}
+
+/// The least measured sleep a beat reports: shorter gaps are a busy scheduler, not a sleeping machine.
+pub const SLEEP_REPORT_MIN_US: u64 = 1_000_000;
 
 impl std::fmt::Debug for Machine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -169,7 +189,15 @@ impl Machine {
             gauges,
             hold_awake,
             awake: Mutex::new((None, false)),
+            cores: std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1)),
+            sleep: Mutex::new(SleepState::default()),
         }
+    }
+
+    /// The same machine with `cores` cores (for its default slot counts).
+    pub fn with_cores(mut self, cores: u32) -> Machine {
+        self.cores = cores.max(1);
+        self
     }
 
     /// This machine: the OS memory-pressure level, the one-minute load per core, and the free space of `disk`
@@ -209,6 +237,7 @@ impl Machine {
         if was && !on {
             self.governor.observe(&Gauges::calm());
             self.keep_awake(false);
+            *self.sleep.lock().unwrap_or_else(|p| p.into_inner()) = SleepState::default();
         }
         if was != on {
             tracing::info!(on, "the machine governor follows the controller's slots flag");
@@ -237,6 +266,100 @@ impl Machine {
             return None;
         }
         self.governor.reason(SlotClass::Agent)
+    }
+
+    /// The slot classes the governor has closed, each with why; none while `Slots` is off.
+    pub fn closed_classes(&self) -> std::collections::BTreeMap<SlotClass, &'static str> {
+        if !self.on() {
+            return std::collections::BTreeMap::new();
+        }
+        SlotClass::ALL
+            .into_iter()
+            .filter_map(|c| self.governor.reason(c).map(|r| (c, r)))
+            .collect()
+    }
+
+    /// Whether some batch class (any but interactive) may start new work: while one is open the worker takes offers,
+    /// and the controller's scheduler gives it only steps of the open classes. Always while `Slots` is off.
+    pub fn admits_batch(&self) -> bool {
+        !self.on()
+            || SlotClass::ALL
+                .into_iter()
+                .any(|c| c != SlotClass::Interactive && self.governor.admits(c))
+    }
+
+    /// The machine's slot counts per class: the defaults for its cores, each class but interactive capped by the
+    /// worker's `capacity` (its link slots), so the classes never promise more than the worker runs.
+    pub fn slot_counts(&self, capacity: usize) -> std::collections::BTreeMap<SlotClass, u32> {
+        let cap = u32::try_from(capacity.max(1)).unwrap_or(u32::MAX);
+        let mut counts = crate::slots::default_counts(self.cores);
+        for (class, n) in counts.iter_mut() {
+            if *class != SlotClass::Interactive {
+                *n = (*n).min(cap);
+            }
+        }
+        counts
+    }
+
+    /// The beat's `governor` telemetry while `Slots` is on: the agent class's reason as before (`closed`), every closed
+    /// class with its reason, the slot counts per class, and that this worker measures its sleep.
+    pub fn report(&self, capacity: usize) -> serde_json::Value {
+        let classes: serde_json::Map<String, serde_json::Value> = self
+            .closed_classes()
+            .into_iter()
+            .map(|(c, r)| (c.as_str().to_string(), serde_json::json!(r)))
+            .collect();
+        let slots: serde_json::Map<String, serde_json::Value> = self
+            .slot_counts(capacity)
+            .into_iter()
+            .map(|(c, n)| (c.as_str().to_string(), serde_json::json!(n)))
+            .collect();
+        serde_json::json!({"closed": self.closed(), "classes": classes, "slots": slots, "sleep_watch": true})
+    }
+
+    /// Reads the clock that counts time asleep, the one that does not, and the wall clock, while `Slots` is on, and
+    /// adds what the machine slept (the growth of the gap between the first two, on every OS) and any wall-clock jump
+    /// since the last reading to what the next beat reports ([`Machine::slept_report`]).
+    pub fn observe_sleep(&self, clock: &dyn kordlet_types::Clock) {
+        if !self.on() {
+            return;
+        }
+        let now = kordlet_proc::sleep::Readings {
+            continuous_us: clock.continuous_us(),
+            awake_us: clock.monotonic_us(),
+            wall: clock.now(),
+        };
+        let mut s = self.sleep.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(watch) = s.watch.as_mut() else {
+            s.watch = Some(kordlet_proc::sleep::SleepWatch::new(now));
+            return;
+        };
+        let interval = watch.observe(now);
+        if interval.slept() || interval.wall_jump_us != 0 {
+            tracing::info!(
+                slept_us = interval.slept_us,
+                wall_jump_us = interval.wall_jump_us,
+                "the machine slept or its clock jumped"
+            );
+        }
+        s.slept_us = s.slept_us.saturating_add(interval.slept_us);
+        s.wall_jump_us = s.wall_jump_us.saturating_add(interval.wall_jump_us);
+    }
+
+    /// What the machine slept since the last beat that got through, for that beat's `slept` telemetry:
+    /// `{"slept_us", "wall_jump_us"}`, or `None` when it slept under [`SLEEP_REPORT_MIN_US`] and the wall clock did
+    /// not jump.
+    pub fn slept_report(&self) -> Option<serde_json::Value> {
+        let s = self.sleep.lock().unwrap_or_else(|p| p.into_inner());
+        (s.slept_us >= SLEEP_REPORT_MIN_US || s.wall_jump_us != 0)
+            .then(|| serde_json::json!({"slept_us": s.slept_us, "wall_jump_us": s.wall_jump_us}))
+    }
+
+    /// A beat got through: what it reported is said.
+    pub fn beat_answered(&self) {
+        let mut s = self.sleep.lock().unwrap_or_else(|p| p.into_inner());
+        s.slept_us = 0;
+        s.wall_jump_us = 0;
     }
 
     /// Holds the machine awake while `busy` (the worker holds a job) and `Slots` is on; lets it sleep otherwise.
@@ -386,5 +509,99 @@ mod tests {
         assert!(g.admits(SlotClass::Landing), "load does not close landing");
         g.observe(&Gauges::calm());
         assert!(SlotClass::ALL.iter().all(|c| g.admits(*c)));
+    }
+
+    // The beat's report names every class the governor closed with why, and the machine's slot counts per class (the
+    // defaults for its cores, capped by the worker's slots, interactive always 1). Memory pressure leaves the landing
+    // class open, so the worker still takes offers; low disk closes every batch class.
+    #[test]
+    fn the_report_names_each_closed_class_and_the_slot_counts() {
+        let gauges = Arc::new(Mutex::new(Gauges {
+            memory_pressure_pct: 95.0,
+            ..Gauges::calm()
+        }));
+        let m = {
+            let gauges = gauges.clone();
+            Machine::new(Box::new(move || *gauges.lock().unwrap()), Box::new(|| None)).with_cores(8)
+        };
+        m.sample();
+        assert!(m.closed_classes().is_empty() && m.admits_batch(), "off: nothing closes");
+        m.set_on(true);
+        m.sample();
+        let closed: Vec<(&str, &str)> = m.closed_classes().into_iter().map(|(c, r)| (c.as_str(), r)).collect();
+        assert_eq!(
+            closed,
+            [
+                ("agent", "capacity.memory_pressure"),
+                ("command", "capacity.memory_pressure"),
+                ("heavy", "capacity.memory_pressure")
+            ]
+        );
+        assert!(m.admits_batch(), "landing stays open under memory pressure");
+        let report = m.report(3);
+        assert_eq!(report["closed"], "capacity.memory_pressure");
+        assert_eq!(
+            report["slots"],
+            serde_json::json!({"interactive": 1, "agent": 3, "command": 2, "heavy": 1, "landing": 1})
+        );
+        assert_eq!(report["classes"]["heavy"], "capacity.memory_pressure");
+        assert_eq!(report["sleep_watch"], true);
+        *gauges.lock().unwrap() = Gauges {
+            free_disk_mib: 1_000,
+            ..Gauges::calm()
+        };
+        m.sample();
+        assert!(!m.admits_batch(), "low disk closes every batch class");
+    }
+
+    /// A clock whose awake-only reading stops while the machine sleeps.
+    #[derive(Default)]
+    struct Sleepy {
+        wall: std::sync::atomic::AtomicI64,
+        awake: std::sync::atomic::AtomicU64,
+    }
+
+    impl kordlet_types::Clock for Sleepy {
+        fn now(&self) -> kordlet_types::TsUs {
+            kordlet_types::TsUs(self.wall.load(Ordering::SeqCst))
+        }
+        fn monotonic_us(&self) -> u64 {
+            self.awake.load(Ordering::SeqCst)
+        }
+        fn continuous_us(&self) -> u64 {
+            self.wall.load(Ordering::SeqCst) as u64
+        }
+    }
+
+    // The machine's sleep is the growth of the gap between the clock that counts it and the one that does not; what it
+    // slept is reported with every beat until one gets through. Off, nothing is measured.
+    #[test]
+    fn a_measured_sleep_is_reported_until_a_beat_gets_through() {
+        let clock = Sleepy::default();
+        clock.wall.store(1_800_000_000_000_000, Ordering::SeqCst);
+        let m = Machine::new(Box::new(Gauges::calm), Box::new(|| None));
+        m.observe_sleep(&clock);
+        clock.wall.fetch_add(600_000_000, Ordering::SeqCst);
+        m.observe_sleep(&clock);
+        assert_eq!(m.slept_report(), None, "off: not measured");
+        m.set_on(true);
+        m.observe_sleep(&clock);
+        // Ten minutes asleep, then five seconds awake.
+        clock.wall.fetch_add(600_000_000, Ordering::SeqCst);
+        clock.wall.fetch_add(5_000_000, Ordering::SeqCst);
+        clock.awake.fetch_add(5_000_000, Ordering::SeqCst);
+        m.observe_sleep(&clock);
+        assert_eq!(
+            m.slept_report(),
+            Some(serde_json::json!({"slept_us": 600_000_000, "wall_jump_us": 0}))
+        );
+        // The beat did not get through: the next one says it again.
+        clock.wall.fetch_add(5_000_000, Ordering::SeqCst);
+        clock.awake.fetch_add(5_000_000, Ordering::SeqCst);
+        m.observe_sleep(&clock);
+        assert_eq!(m.slept_report().unwrap()["slept_us"], 600_000_000);
+        m.beat_answered();
+        assert_eq!(m.slept_report(), None);
+        m.observe_sleep(&clock);
     }
 }

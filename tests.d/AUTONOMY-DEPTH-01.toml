@@ -1,0 +1,7 @@
+# Rust tests added by work package AUTONOMY-DEPTH-01 (the unbuilt depth of P4-10 and P4-12: per-class slots and governor reported by the worker, measured-sleep suspension, the lane scheduler driving the claim under Slots, explain records kept and shown, and the plan in the handoff brief), per crate. See docs/v2/README.md.
+package = "AUTONOMY-DEPTH-01"
+
+[added]
+kordlet-domain = 11
+kordlet-api = 1
+kordlet-worker = 3

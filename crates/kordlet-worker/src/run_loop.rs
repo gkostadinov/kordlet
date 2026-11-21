@@ -558,6 +558,9 @@ pub type RouteProbeFn =
 /// The claim key that asks the worker to attest its routes (`kordlet_domain::claim::ATTEST_ROUTES_KEY`, the same
 /// literal).
 pub const ATTEST_ROUTES_KEY: &str = "attest_routes";
+/// The claim key of an attempt's suspension limit in seconds (`Slots`; `kordlet_domain::lease::SUSPEND_LIMIT_FIELD`
+/// holds the same literal): time the machine sleeps up to it does not count against the lease.
+pub const SUSPEND_LIMIT_KEY: &str = "suspend_limit_s";
 /// The most bytes the beat's `routes` take, so the beat's telemetry stays within the controller's cap
 /// (`kordlet_domain::command::link::MAX_TELEMETRY`, 4096).
 pub const ROUTES_BUDGET: usize = 2048;
@@ -1099,9 +1102,14 @@ impl<'a> JobState<'a> {
         JobState {
             sup,
             lease: job.lease(),
-            cancel: CancelSignal::new(sup.clock.clone(), job.lease_until(), sup.stop.clone()).with_partition_grace(
-                Duration::from_secs(job.spec.get("partition_grace_s").and_then(Value::as_u64).unwrap_or(0)),
-            ),
+            cancel: CancelSignal::new(sup.clock.clone(), job.lease_until(), sup.stop.clone())
+                .with_partition_grace(Duration::from_secs(
+                    job.spec.get("partition_grace_s").and_then(Value::as_u64).unwrap_or(0),
+                ))
+                // `Slots`: the suspension limit the controller granted this attempt (none from a v1 controller).
+                .with_suspension(Duration::from_secs(
+                    job.spec.get(SUSPEND_LIMIT_KEY).and_then(Value::as_u64).unwrap_or(0),
+                )),
             transcript: Arc::new(TranscriptBuffer::default()),
             inbox: Arc::new(SteerInbox::new()),
             posting_enabled: Arc::new(AtomicBool::new(true)),
@@ -1702,10 +1710,11 @@ fn take_offers(
             continue;
         };
         let held = linked.held_count().max(busy) + jobs.len();
-        // `Slots`: while the governor has closed batch work on this machine, no offer is taken (the controller offers
-        // it elsewhere, or again later); running jobs go on.
+        // `Slots`: while the governor has closed every batch class on this machine, no offer is taken (the controller
+        // offers it elsewhere, or again later); running jobs go on. While some class is open the claim gives only
+        // steps of the open classes.
         if held >= linked.capacity
-            || linked.machine.as_ref().is_some_and(|m| m.closed().is_some())
+            || linked.machine.as_ref().is_some_and(|m| !m.admits_batch())
             || !offer_standing(received_us, sup.clock.continuous_us(), &frame.data)
             || !*disk.get_or_insert_with(|| disk_ok())
         {
@@ -1802,19 +1811,22 @@ fn renew(sup: &Supervisor, linked: &Linked) {
         .iter()
         .map(|(l, _, _)| (l.job_id.clone(), l.lease_token.clone()))
         .collect();
-    let closed = linked.machine.as_ref().and_then(|m| {
+    if let Some(m) = &linked.machine {
         m.sample();
-        m.closed()
-    });
-    // `Slots`: a closed governor offers no free slot, so the controller sends no offer this way.
-    let free = if closed.is_some() {
+        m.observe_sleep(&*sup.clock);
+    }
+    // `Slots`: a governor that closed every batch class offers no free slot, so the controller sends no offer this way.
+    let free = if linked.machine.as_ref().is_some_and(|m| !m.admits_batch()) {
         0
     } else {
         u32::try_from(linked.capacity.saturating_sub(held.len())).unwrap_or(0)
     };
     let mut telemetry = json!({"capacity": linked.capacity, "held": held.len(), "stream": linked.client.streaming()});
-    if linked.machine.as_ref().is_some_and(|m| m.on()) {
-        telemetry["governor"] = json!({"closed": closed});
+    if let Some(m) = linked.machine.as_ref().filter(|m| m.on()) {
+        telemetry["governor"] = m.report(linked.capacity);
+        if let Some(slept) = m.slept_report() {
+            telemetry["slept"] = slept;
+        }
     }
     if let Some(attester) = &linked.replay {
         attester.refresh_if_due(sup.clock.now().0);
@@ -1832,6 +1844,7 @@ fn renew(sup: &Supervisor, linked: &Linked) {
     match linked.client.beat(free, telemetry, &tokens) {
         Ok(reply) => {
             if let Some(machine) = &linked.machine {
+                machine.beat_answered();
                 machine.set_on(reply.slots);
             }
             for (lease, cancel, _) in &held {
@@ -2773,9 +2786,9 @@ pub(crate) mod tests {
         assert!(frames.iter().all(|f| f["kind"] != "delta"), "never a spooled frame");
     }
 
-    // P4-10 `Slots`: with the controller's flag on, a governor closed by memory pressure takes no offer and beats with
-    // no free slot and its reason; reopened, it takes the next offer and keeps the machine awake while the job runs.
-    // Before the controller said the flag was on, the governor did nothing.
+    // P4-10 `Slots`: with the controller's flag on, a governor that closed every batch class (low disk) takes no offer
+    // and beats with no free slot and its reasons per class; reopened, it takes the next offer and keeps the machine
+    // awake while the job runs. Before the controller said the flag was on, the governor did nothing.
     #[test]
     fn a_closed_governor_takes_no_offer_and_the_machine_stays_awake_only_while_a_job_runs() {
         use crate::governor::{Gauges, Machine};
@@ -2783,7 +2796,7 @@ pub(crate) mod tests {
         let fake = FakeController::new();
         let net = Arc::new(crate::link::fake::FakeLink::new());
         let gauges = Arc::new(Mutex::new(Gauges {
-            memory_pressure_pct: 95.0,
+            free_disk_mib: 1_000,
             ..Gauges::calm()
         }));
         let awake = Arc::new(AtomicUsize::new(0));
@@ -2817,9 +2830,15 @@ pub(crate) mod tests {
         );
         net.slots.store(true, Ordering::SeqCst);
         let closed_beat = || {
-            net.bodies("/beat")
-                .iter()
-                .any(|b| b["telemetry"]["governor"]["closed"] == "capacity.memory_pressure" && b["free_slots"] == 0)
+            net.bodies("/beat").iter().any(|b| {
+                let g = &b["telemetry"]["governor"];
+                g["closed"] == "capacity.disk_low"
+                    && g["classes"]["landing"] == "capacity.disk_low"
+                    && g["classes"].get("interactive").is_none()
+                    && g["slots"]["interactive"] == 1
+                    && g["sleep_watch"] == true
+                    && b["free_slots"] == 0
+            })
         };
         assert!(
             wait_until(10, closed_beat),
