@@ -520,6 +520,19 @@ fn attempt_ended(view: &dyn View, config: &Config, step: &Step) -> Option<(Strin
             "the pull request waits for its checks; the next poll is an effect of its own".to_string(),
         ),
         _ if job.get("lease_fenced") == Some(&Value::Bool(true)) => (EffectState::Unknown, LEASE_LOST.to_string()),
+        // The worker found the destination moved, or the pull request's required checks failed, and merged nothing:
+        // the controller validated that answer before it routed it (to the destination update or the CI repair).
+        "failed"
+            if matches!(
+                result.get("error").and_then(Value::as_str),
+                Some("destination_changed" | "ci_failed")
+            ) =>
+        {
+            (
+                EffectState::Failed,
+                "the worker found the destination moved or the checks failed, and merged nothing".to_string(),
+            )
+        }
         _ => (EffectState::Unknown, WORKER_REPORTED.to_string()),
     };
     Some((doc.id, to, reason))
@@ -1080,6 +1093,18 @@ mod tests {
             ),
             Some((EffectState::Failed, _))
         ));
+        for error in ["destination_changed", "ci_failed"] {
+            assert!(
+                matches!(
+                    ended(
+                        &mut world,
+                        json!({"status": "failed", "result": {"ok": false, "error": error}})
+                    ),
+                    Some((EffectState::Failed, _))
+                ),
+                "{error}: a validated answer that merged nothing"
+            );
+        }
         assert!(matches!(
             ended(
                 &mut world,
