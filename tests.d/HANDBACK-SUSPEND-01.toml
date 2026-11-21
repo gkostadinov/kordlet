@@ -4,3 +4,5 @@ package = "HANDBACK-SUSPEND-01"
 [added]
 kordlet-compat-v1 = 4
 kordlet-api = 1
+kordlet-exec = 1
+kordlet-worker = 5

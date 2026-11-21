@@ -3728,7 +3728,7 @@ pub(crate) mod tests {
             _g: &'a LiveGrant,
             _p: AttestProbe,
         ) -> BoxFut<'a, Result<Attestation, FailureCode>> {
-            Box::pin(async { Ok(Attestation) })
+            Box::pin(async { Ok(Attestation::default()) })
         }
         fn start<'a>(
             &'a mut self,

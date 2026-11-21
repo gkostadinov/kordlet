@@ -1413,7 +1413,9 @@ impl Executor for ClaudeCli {
             self.opts
                 .probes
                 .output(&binary, &["--version"])
-                .map(|_| Attestation)
+                .map(|out| Attestation {
+                    cli_version: crate::attest::version_line(&out),
+                })
                 .ok_or_else(|| code(FailureClass::Env, "process_start_failed"))
         })
     }
