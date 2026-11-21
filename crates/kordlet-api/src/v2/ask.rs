@@ -14,6 +14,7 @@ use axum::extract::{Query, State};
 use axum::response::Response;
 use axum::routing::get;
 use http::StatusCode;
+use kordlet_controller::concierge;
 use kordlet_domain::View;
 use kordlet_domain::config::FRESH_SECONDS;
 use kordlet_types::{IndexArg, TsUs, parse_rfc3339, rfc3339};
@@ -297,15 +298,24 @@ pub fn answer(view: &dyn View, input: &Inputs<'_>) -> Value {
         (headline(&run, card.as_ref(), 80), run)
     };
 
+    // The concierge's duration model, fitted on live state alone (no key, no model): each running step's estimate.
+    let model = if running.is_empty() {
+        concierge::DurationModel::default()
+    } else {
+        concierge::DurationModel::fit(&concierge::samples(view))
+    };
     let running_rows: Vec<Value> = running
         .iter()
         .filter(|s| in_project(s))
         .map(|s| {
             let (task, run) = titled(text(s, "run_id"));
+            let elapsed = seconds_since(now, when(s, "started_at"));
+            let kind = concierge::work_type(Some(&run).filter(|r| !r.is_null()));
+            let estimate = concierge::step_estimate(&model, s, &kind, elapsed).unwrap_or(Value::Null);
             json!({"run_id": text(s, "run_id"), "card_id": text(&run, "card_id"), "task": task, "project": text(s, "project"),
                 "stage": text(s, "stage"), "job_id": text(s, "id"), "title": text(s, "title"),
                 "harness": text(s, "harness"), "machine": text(s, "machine"),
-                "elapsed_s": seconds_since(now, when(s, "started_at"))})
+                "elapsed_s": elapsed, "estimate": estimate})
         })
         .collect();
 
@@ -419,7 +429,15 @@ pub fn render(card: &Value, intent: Intent) -> String {
                 } else {
                     text(&r, "harness")
                 };
-                let elapsed = r["elapsed_s"].as_i64().map(duration).unwrap_or_default();
+                let mut elapsed = r["elapsed_s"].as_i64().map(duration).unwrap_or_default();
+                if let Some(left) = r["estimate"]["remaining_s"].as_f64() {
+                    elapsed.push_str(&format!(
+                        ", about {} left ({} typical, {} for the slowest tenth)",
+                        duration(left.round() as i64),
+                        duration(whole(&r["estimate"]["median_s"])),
+                        duration(whole(&r["estimate"]["p90_s"]))
+                    ));
+                }
                 out.push(format!(
                     "- **{}** · {} on {}, {}",
                     text(&r, "task"),
@@ -793,6 +811,28 @@ mod tests {
         );
         assert_eq!(card["estimates"]["implement"]["median_s"], 600.0);
         assert!(card["text"].as_str().unwrap().contains("implement: 10m median"));
+    }
+
+    #[test]
+    fn a_running_step_gets_the_concierge_estimate_from_finished_steps() {
+        let mut v = view();
+        assert!(
+            card("how long?", &v)["running"][0]["estimate"].is_null(),
+            "no samples yet"
+        );
+        for n in 0..5 {
+            v.put(
+                &Step::from_v1(&json!({"id": format!("done-{n}"), "run_id": "run-3", "project": "demo",
+                    "stage": "implement", "harness": "claude", "status": "succeeded", "created_at": at(9000),
+                    "started_at": at(8000), "updated_at": at(8000 - 600)}))
+                .unwrap(),
+            );
+        }
+        let card = card("how long will it take?", &v);
+        let estimate = &card["running"][0]["estimate"];
+        assert_eq!(estimate["median_s"], 600.0);
+        assert_eq!(estimate["remaining_s"], 475.0, "job-1 started 125 s ago");
+        assert!(card["text"].as_str().unwrap().contains("about 7m left"));
     }
 
     #[test]

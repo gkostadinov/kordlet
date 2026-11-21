@@ -1,0 +1,10 @@
+# Rust tests added by work package PHASE-GAPS-E-01 (open gaps of phases 5 to 8: human-action timeouts and the resources sweep that never touches a hub lock, the campaign CLI, owner grants, the concierge's duration estimates, the recovery and review evaluators in the eval role, re-verification of stale facts, retractions and the campaign checkpoint), per crate. See docs/v2/README.md.
+package = "PHASE-GAPS-E-01"
+
+[added]
+kordlet-domain = 1
+kordlet-controller = 5
+kordlet-cli = 1
+kordlet-api = 4
+kordlet-eval = 3
+kordlet-memory = 2

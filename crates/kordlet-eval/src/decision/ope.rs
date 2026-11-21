@@ -458,7 +458,7 @@ pub struct Replay {
 /// The candidate's probability of each logged route of `d`, in the logged order: the table routes the decision's
 /// candidates as the router would for an unpinned card (`kordlet_domain::routing_policy::route`), exploration share
 /// included.
-fn target(d: &RoutedDecision, policy: &RoutingPolicy) -> Vec<f64> {
+pub(crate) fn target(d: &RoutedDecision, policy: &RoutingPolicy) -> Vec<f64> {
     let mut pi = vec![0.0; d.ids.len()];
     let card = Value::Object(Map::new());
     if let Some(r) = kordlet_domain::routing_policy::route(&d.role, &card, &d.candidates(), policy, 1.0) {

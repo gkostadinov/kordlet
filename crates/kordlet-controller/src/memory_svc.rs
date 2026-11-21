@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use kordlet_domain::View;
 use kordlet_memory::acl::Principal;
 use kordlet_memory::asof::AsOf;
-use kordlet_memory::compile::{Settings, compile};
+use kordlet_memory::compile::{Settings, compile_with};
 use kordlet_memory::credit;
 use kordlet_memory::facts::Memory;
 use kordlet_types::{Clock, Flag};
@@ -51,7 +51,12 @@ pub struct Briefs {
     clock: Arc<dyn Clock>,
     /// The engine's prompts, for the memory settings of a job on a kit above the builtin ([`Briefs::settings_for`]).
     prompts: Option<Arc<dyn kordlet_domain::Prompts + Send + Sync>>,
+    /// The tier 0 probe a fact past its time to live is re-verified through (`kordlet_memory::compile::compile_with`).
+    probe: Option<Probe>,
 }
+
+/// Reads what an evidence locator points at now.
+pub type Probe = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
 
 /// The layers above L0 a claimed job's attempt records (`kit_layers`: `L0`, then `L<n>:<variant>`), or `None` when
 /// it records none (the builtin kit alone) or anything malformed.
@@ -123,7 +128,15 @@ impl Briefs {
             settings,
             clock,
             prompts: None,
+            probe: None,
         }
+    }
+
+    /// Re-verifies a fact past its time to live through `probe` before it is rendered: the service's probe reads the
+    /// journal's messages, the evidence the consolidator records (`crate::consolidator::LiveSource`).
+    pub fn with_probe(mut self, probe: Probe) -> Briefs {
+        self.probe = Some(probe);
+        self
     }
 
     /// Reads a job's memory settings from the kit its attempt runs on through `prompts` (P7-01, P7-07).
@@ -173,13 +186,15 @@ impl Briefs {
         let step = text(map, "id").to_string();
         let attempt = map.get("attempt").and_then(Value::as_i64).unwrap_or(0);
         let settings = self.settings_for(map);
-        let compiled = compile(
+        let probe = self.probe.as_deref().map(|p| p as &dyn Fn(&str) -> Option<Vec<u8>>);
+        let compiled = compile_with(
             &self.memory(),
             &principal,
             &settings,
             &query_of(map),
             AsOf::now(self.clock.now().0),
             &credit::session_key(&step, attempt),
+            probe,
         );
         map.insert(
             "memory".into(),
@@ -589,7 +604,13 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
         tracing::warn!(target: "kordlet::memory", error = %e, "the kit's memory settings do not parse; using defaults");
         Settings::builtin()
     });
-    let briefs = Arc::new(Briefs::new(memory, settings, deps.clock.clone()).with_prompts(deps.prompts.clone()));
+    let source = crate::consolidator::LiveSource(deps.handle.live());
+    let probe: Probe = Arc::new(move |locator: &str| crate::consolidator::CardSource::resolve(&source, locator));
+    let briefs = Arc::new(
+        Briefs::new(memory, settings, deps.clock.clone())
+            .with_prompts(deps.prompts.clone())
+            .with_probe(probe),
+    );
     let handle = deps.handle.clone();
     let state = briefs.clone();
     let cards = consolidation(deps, &path);
@@ -725,6 +746,39 @@ mod tests {
             .query_row("SELECT sum(helpful) FROM facts", [], |r| r.get(0))
             .unwrap();
         assert!(helpful > 0.0);
+    }
+
+    // P6-02: a fact past its time to live is re-verified through the service's probe before it is rendered; without
+    // a probe, or when the evidence changed, it is marked unverified.
+    #[test]
+    fn a_stale_fact_is_reverified_through_the_probe_before_the_brief() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = |b: &Briefs| {
+            b.memory()
+                .conn()
+                .execute("UPDATE facts SET verified_us = 1, ttl_s = 60", [])
+                .unwrap();
+        };
+        let text = |b: &Briefs| {
+            let mut j = job("implement");
+            b.attach(&mut j, Some("card-1"));
+            j["memory"]["text"].as_str().unwrap().to_string()
+        };
+        let b = briefs(dir.path());
+        stale(&b);
+        assert!(text(&b).contains("unverified since"), "no probe: marked");
+        let changed: Probe = Arc::new(|_: &str| Some(b"changed".to_vec()));
+        let b = briefs(tempfile::tempdir().unwrap().path()).with_probe(changed);
+        stale(&b);
+        assert!(
+            text(&b).contains("unverified since"),
+            "the evidence changed: still marked"
+        );
+        let holds: Probe = Arc::new(|_: &str| Some(b"x".to_vec()));
+        let b = briefs(tempfile::tempdir().unwrap().path()).with_probe(holds);
+        stale(&b);
+        let t = text(&b);
+        assert!(!t.contains("unverified") && t.contains("verified 2026-01-01"), "{t}");
     }
 
     // P7-01, P7-07: a job on a kit above the builtin compiles its brief with that kit's memory settings, read through

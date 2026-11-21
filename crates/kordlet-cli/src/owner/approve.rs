@@ -1,7 +1,9 @@
 //! `kordlet approve <id> accept|decline`: decides a pending approval from the command line (`ARCHITECTURE.md` 8.5).
 //!
 //! The CLI decides up to T2 and declines at any tier. A T3 acceptance needs a passkey, so it is made on web or mobile;
-//! the command says so instead of trying.
+//! the command says so instead of trying. `--always` with `accept` then asks for "always allow this on this target":
+//! a standing tier 2 grant for the approval's effect type on its targets, which the controller offers only from the
+//! second identical tier 2 acceptance (`POST /api/v2/approvals/<id>/always`).
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -24,6 +26,12 @@ pub fn command() -> Command {
                     .value_parser(["accept", "decline"])
                     .help("accept or decline")
                     .required(true),
+            )
+            .arg(
+                Arg::new("always")
+                    .long("always")
+                    .action(ArgAction::SetTrue)
+                    .help("With accept: always allow this effect on this target (a standing tier 2 grant)"),
             )
             .arg(
                 Arg::new("json")
@@ -71,6 +79,11 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
     let env = |key: &str| std::env::var(key).ok();
     let id = matches.get_one::<String>("id").cloned().unwrap_or_default();
     let decision = matches.get_one::<String>("decision").cloned().unwrap_or_default();
+    let always = matches.get_flag("always");
+    if always && decision != "accept" {
+        eprintln!("kordlet approve: --always goes with accept");
+        return ExitCode::from(2);
+    }
     let ep = match endpoint(matches, &env) {
         Ok(ep) => ep,
         Err(e) => {
@@ -83,6 +96,31 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
         &format!("/api/v2/approvals/{}/decide", quote(&id)),
         &body(&decision),
     ) {
+        Ok((200, reply)) if always => {
+            let path = format!("/api/v2/approvals/{}/always", quote(&id));
+            match post(&ep, &path, &json!({"channel": "cli"})) {
+                Ok((200, grant)) => {
+                    if matches.get_flag("json") {
+                        let both = json!({"decision": reply, "grant": grant});
+                        println!("{}", serde_json::to_string_pretty(&both).unwrap_or_default());
+                    } else {
+                        println!(
+                            "{id} is accepted; always allowed by grant {}",
+                            grant.get("id").and_then(Value::as_str).unwrap_or("-")
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok((status, body)) => {
+                    eprintln!("kordlet approve: accepted, but no grant: {}", failure(status, &body));
+                    ExitCode::FAILURE
+                }
+                Err(e) => {
+                    eprintln!("kordlet approve: accepted, but no grant: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Ok((200, reply)) => {
             if matches.get_flag("json") {
                 println!("{}", serde_json::to_string_pretty(&reply).unwrap_or_default());
@@ -117,6 +155,10 @@ mod tests {
         let ok = command().try_get_matches_from(["approve", "ap-1", "accept"]);
         assert!(ok.is_ok());
         assert!(command().try_get_matches_from(["approve", "ap-1", "maybe"]).is_err());
+        let always = command()
+            .try_get_matches_from(["approve", "ap-1", "accept", "--always"])
+            .unwrap();
+        assert!(always.get_flag("always"));
         assert_eq!(quote("ap-1"), "ap-1");
     }
 }

@@ -9,6 +9,8 @@
 //! range is `kordlet_sim::replay::replay`, which needs no propensities.
 
 use kordlet_domain::recovery::decide::RecoveryAction;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::decision::ope::{FRICTION_CAP, Logged, PolicyEffect, TOUCH_COST, policy_effect};
 
@@ -56,6 +58,108 @@ pub fn replay_recovery(choices: &[RecoveryChoice], policy: &dyn Fn(&RecoveryChoi
         })
         .collect();
     policy_effect(&decisions, 0)
+}
+
+/// The remedies a recovery ladder chooses among, in the order a recorded choice lists them.
+pub const REMEDIES: [RecoveryAction; 5] = [
+    RecoveryAction::Retry,
+    RecoveryAction::Failover,
+    RecoveryAction::Repair,
+    RecoveryAction::Replan,
+    RecoveryAction::Stop,
+];
+
+/// One recovery choice of a finished card as the eval role's decision log keeps it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryEntry {
+    pub step: String,
+    pub at_us: i64,
+    /// The failure the ladder answered (`recovery_failure_id`), or `unknown`.
+    pub failure: String,
+    /// The remedy it chose (`recovery_action`).
+    pub chosen: String,
+    /// The logging policy's propensity per remedy of [`REMEDIES`]; empty when none was logged (the deterministic
+    /// ladders log none).
+    pub propensities: Vec<f64>,
+    pub recovered: bool,
+    pub owner_touches: u32,
+}
+
+impl RecoveryEntry {
+    /// The choice as the evaluator takes it; `None` for a remedy outside [`REMEDIES`].
+    pub fn choice(&self) -> Option<RecoveryChoice> {
+        let action = RecoveryAction::parse(&self.chosen)?;
+        let chosen = REMEDIES.iter().position(|a| *a == action)?;
+        Some(RecoveryChoice {
+            step: self.step.clone(),
+            failure: self.failure.clone(),
+            actions: REMEDIES.to_vec(),
+            propensities: self.propensities.clone(),
+            chosen,
+            recovered: self.recovered,
+            owner_touches: self.owner_touches,
+        })
+    }
+}
+
+/// The recovery choices a finished card's steps record: one per step a ladder queued (its `recovery_action`, one of
+/// [`REMEDIES`]), rewarded by the card's outcome (`recovered`: the run completed) and its owner touches. A step's
+/// logged propensities (`recovery_propensities`, one per remedy) are kept when it records them; none does today.
+pub fn entries_of(
+    steps: &[(String, Map<String, Value>)],
+    recovered: bool,
+    owner_touches: u32,
+    fallback_us: i64,
+) -> Vec<RecoveryEntry> {
+    steps
+        .iter()
+        .filter_map(|(id, doc)| {
+            let chosen = doc.get("recovery_action").and_then(Value::as_str)?;
+            let action = RecoveryAction::parse(chosen)?;
+            if !REMEDIES.contains(&action) {
+                return None;
+            }
+            let propensities: Vec<f64> = doc
+                .get("recovery_propensities")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_f64).collect())
+                .filter(|p: &Vec<f64>| p.len() == REMEDIES.len())
+                .unwrap_or_default();
+            Some(RecoveryEntry {
+                step: id.clone(),
+                at_us: crate::corpus::v1::time_us(doc.get("created_at")).unwrap_or(fallback_us),
+                failure: doc
+                    .get("recovery_failure_id")
+                    .and_then(Value::as_str)
+                    .filter(|f| !f.is_empty())
+                    .unwrap_or("unknown")
+                    .to_string(),
+                chosen: chosen.to_string(),
+                propensities,
+                recovered,
+                owner_touches,
+            })
+        })
+        .collect()
+}
+
+/// The on-policy baseline of a scope's recovery log, the loop fact the eval role records hourly: the candidate is
+/// the logging policy itself, so the answer is the value the recorded recoveries earned and the counts (used, and
+/// excluded for want of logged propensities). A kit variant's recovery policy is compared with this baseline on
+/// the same log.
+pub fn baseline(entries: &[RecoveryEntry]) -> PolicyEffect {
+    let choices: Vec<RecoveryChoice> = entries.iter().filter_map(RecoveryEntry::choice).collect();
+    // A choice with no logged propensities gets the remedy it took: a distribution, so the estimator excludes and
+    // counts it rather than refusing the candidate.
+    replay_recovery(&choices, &|c| {
+        if c.propensities.len() == c.actions.len() {
+            c.propensities.clone()
+        } else {
+            let mut one = vec![0.0; c.actions.len()];
+            one[c.chosen] = 1.0;
+            one
+        }
+    })
 }
 
 /// Registration point: the projections this module contributes.
@@ -137,6 +241,48 @@ mod tests {
         );
         let none = replay_recovery(&mixed[500..], &always_repair);
         assert_eq!((none.used, none.excluded, none.value, none.effect), (0, 40, None, None));
+    }
+
+    // The log reads one choice per step a ladder queued; the deterministic ladders log no propensities, so the
+    // baseline counts every choice as excluded until one does.
+    #[test]
+    fn a_cards_recovery_steps_become_logged_choices() {
+        let step = |v: serde_json::Value| v.as_object().cloned().unwrap();
+        let steps = vec![
+            (
+                "job-1".to_string(),
+                step(serde_json::json!({"stage": "test", "status": "failed"})),
+            ),
+            (
+                "job-2".to_string(),
+                step(serde_json::json!({"stage": "test", "recovery_action": "retry",
+                    "recovery_failure_id": "tests_failed", "created_at": "2026-01-01T00:00:00+00:00"})),
+            ),
+            (
+                "job-3".to_string(),
+                step(serde_json::json!({"stage": "implement", "recovery_action": "repair",
+                    "recovery_propensities": [0.2, 0.1, 0.5, 0.1, 0.1]})),
+            ),
+            (
+                "job-4".to_string(),
+                step(serde_json::json!({"recovery_action": "wait"})),
+            ),
+        ];
+        let entries = entries_of(&steps, true, 1, 42);
+        assert_eq!(entries.len(), 2, "a step no ladder queued, and a wait, are not choices");
+        assert_eq!(
+            (entries[0].failure.as_str(), entries[0].chosen.as_str()),
+            ("tests_failed", "retry")
+        );
+        assert!(entries[0].at_us > 42 && entries[1].at_us == 42);
+        let choice = entries[1].choice().unwrap();
+        assert_eq!(choice.actions[choice.chosen], RecoveryAction::Repair);
+        let b = baseline(&entries);
+        assert_eq!((b.used, b.excluded), (1, 1));
+        assert!(
+            (b.logged_value.unwrap() - 0.85).abs() < 1e-9,
+            "recovered, one owner touch"
+        );
     }
 
     // Owner touches cost a recovery, and an unrecovered failure earns nothing.

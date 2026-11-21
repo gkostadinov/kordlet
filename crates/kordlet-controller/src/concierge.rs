@@ -9,7 +9,8 @@
 //! isolation.
 //!
 //! The duration model gives quantile estimates per (project, work type, phase, provider), falling back to coarser
-//! keys when a fine one has too few samples.
+//! keys when a fine one has too few samples. It needs no key: [`samples`] reads the succeeded steps of live state,
+//! and `GET /api/v2/ask` (the T0 card, and so the T2 path) gives each running step its [`step_estimate`].
 
 use std::collections::BTreeMap;
 
@@ -145,6 +146,74 @@ impl DurationModel {
     }
 }
 
+/// The most recent finished steps the duration model is fitted on.
+pub const MAX_SAMPLES: usize = 2000;
+
+/// A timestamp field: ISO text, or epoch seconds as v1 writes a few.
+fn at_us(doc: &Value, key: &str) -> Option<i64> {
+    match doc.get(key)? {
+        Value::String(s) => kordlet_types::parse_rfc3339(s).map(|t| t.0),
+        Value::Number(n) => n.as_f64().map(|s| (s * 1_000_000.0).round() as i64),
+        _ => None,
+    }
+}
+
+fn text<'v>(doc: &'v Value, key: &str) -> &'v str {
+    doc.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// A run's work type for the duration model: its `kind`, or `code` for an ordinary card's run.
+pub fn work_type(run: Option<&Value>) -> String {
+    run.map(|r| text(r, "kind"))
+        .filter(|k| !k.is_empty())
+        .unwrap_or("code")
+        .to_string()
+}
+
+/// The duration samples of the steps the view holds that succeeded: from `started_at` to `updated_at`, keyed by the
+/// step's project, its run's work type, its stage and its harness (the provider); the newest [`MAX_SAMPLES`] by end.
+/// Read from live state only, so it needs no key and no model: the T2 path's estimates.
+pub fn samples(view: &dyn kordlet_domain::View) -> Vec<Sample> {
+    let mut found: Vec<(i64, Sample)> = view
+        .query("step_status", &[kordlet_types::IndexArg::from("succeeded")])
+        .into_iter()
+        .filter_map(|d| {
+            let s = &d.doc;
+            let (begin, end) = (at_us(s, "started_at")?, at_us(s, "updated_at")?);
+            if end < begin || text(s, "stage").is_empty() {
+                return None;
+            }
+            let run = view.run(text(s, "run_id")).map(|r| r.to_v1());
+            Some((
+                end,
+                Sample {
+                    project: text(s, "project").to_string(),
+                    work_type: work_type(run.as_ref()),
+                    phase: text(s, "stage").to_string(),
+                    provider: text(s, "harness").to_string(),
+                    seconds: (end - begin) as f64 / 1_000_000.0,
+                },
+            ))
+        })
+        .collect();
+    found.sort_by_key(|(end, _)| std::cmp::Reverse(*end));
+    found.truncate(MAX_SAMPLES);
+    found.into_iter().map(|(_, s)| s).collect()
+}
+
+/// A running step's estimate from the model: the median and 90th percentile of its key (or a coarser one), and the
+/// median time left after `elapsed_s` (zero once past it). `None` while no key has enough samples.
+pub fn step_estimate(model: &DurationModel, step: &Value, work_type: &str, elapsed_s: Option<i64>) -> Option<Value> {
+    let (median, p90) = model.estimate(
+        text(step, "project"),
+        work_type,
+        text(step, "stage"),
+        text(step, "harness"),
+    )?;
+    let left = elapsed_s.map(|e| (median - e as f64).max(0.0).round());
+    Some(serde_json::json!({"median_s": median.round(), "p90_s": p90.round(), "remaining_s": left}))
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -231,5 +300,59 @@ mod tests {
             "falls back to the phase"
         );
         assert!(m.estimate("x", "y", "deploy", "z").is_none());
+    }
+
+    fn put(view: &mut kordlet_domain::view::MemView, kind: kordlet_types::EntityKind, id: &str, doc: Value) {
+        view.put_doc(kordlet_types::EntityDoc {
+            kind,
+            id: id.into(),
+            rev: 1,
+            status: doc.get("status").and_then(Value::as_str).map(str::to_string),
+            doc,
+        });
+    }
+
+    #[test]
+    fn samples_come_from_succeeded_steps_and_give_a_running_step_its_time_left() {
+        let mut view = kordlet_domain::view::MemView::new();
+        let step = kordlet_domain::entities::step::KIND;
+        for n in 0..6 {
+            let begin = format!("2026-01-01T00:{:02}:00+00:00", n);
+            let end = format!("2026-01-01T00:{:02}:00+00:00", n + 10);
+            put(
+                &mut view,
+                step.clone(),
+                &format!("s{n}"),
+                json!({"id": format!("s{n}"), "run_id": "run-1", "project": "demo", "stage": "implement",
+                    "harness": "codex", "status": "succeeded", "started_at": begin, "updated_at": end}),
+            );
+        }
+        // A failed step and a step with no start are not samples.
+        put(
+            &mut view,
+            step.clone(),
+            "f1",
+            json!({"id": "f1", "run_id": "run-1", "project": "demo", "stage": "implement", "harness": "codex",
+                "status": "failed", "started_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T09:00:00+00:00"}),
+        );
+        put(
+            &mut view,
+            step,
+            "n1",
+            json!({"id": "n1", "run_id": "run-1", "project": "demo", "stage": "implement", "harness": "codex",
+                "status": "succeeded", "updated_at": "2026-01-01T09:00:00+00:00"}),
+        );
+        let found = samples(&view);
+        assert_eq!(found.len(), 6);
+        assert!(found.iter().all(|s| s.seconds == 600.0 && s.work_type == "code"));
+        let model = DurationModel::fit(&found);
+        let running = json!({"project": "demo", "stage": "implement", "harness": "codex"});
+        let e = step_estimate(&model, &running, "code", Some(240)).unwrap();
+        assert_eq!(e, json!({"median_s": 600.0, "p90_s": 600.0, "remaining_s": 360.0}));
+        assert_eq!(
+            step_estimate(&model, &running, "code", Some(900)).unwrap()["remaining_s"],
+            0.0
+        );
+        assert!(step_estimate(&model, &json!({"stage": "deploy"}), "code", None).is_none());
     }
 }

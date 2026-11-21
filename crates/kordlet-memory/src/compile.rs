@@ -10,7 +10,10 @@
 //! another project's fact never reaches a prompt without a grant. Every compilation writes a `retrievals` row
 //! listing exactly what was rendered, and its id goes into the session's start record.
 //!
-//! Re-verifying a stale fact through its tier 0 probe is not done here: a stale fact is marked or dropped.
+//! A fact past its time to live is first re-verified through its tier 0 probe when the caller gives one
+//! ([`compile_with`], a [`Resolve`] that reads what an evidence locator points at now, never acting on anything):
+//! when every evidence link still resolves and hashes to its recorded value, the fact's `verified_us` moves to the
+//! compilation time and it renders as verified; otherwise the stale policy applies. [`compile`] has no probe.
 
 use rusqlite::params;
 use serde::Deserialize;
@@ -208,6 +211,43 @@ fn verified_us(mem: &Memory, id: &str) -> (Option<i64>, Option<i64>) {
         .unwrap_or((None, None))
 }
 
+/// Reads what an evidence locator points at now: a tier 0 probe (a read, never an action); `None` when it no longer
+/// exists or this reader cannot reach it.
+pub type Resolve<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+
+fn expired(mem: &Memory, fact: &Fact, now_us: i64) -> bool {
+    let (verified, ttl) = verified_us(mem, &fact.id);
+    let since = verified.unwrap_or(fact.system.0);
+    ttl.is_some_and(|t| since.saturating_add(t.saturating_mul(1_000_000)) < now_us)
+}
+
+/// Re-verifies a fact through its tier 0 probe: every evidence link resolves and hashes to its recorded value
+/// (`crate::evidence::verify`). On success the fact's `verified_us` moves to `now_us`; answers whether it did.
+pub fn reverify(mem: &Memory, fact_id: &str, now_us: i64, resolve: Resolve<'_>) -> bool {
+    let links: Vec<crate::evidence::EvidenceLink> = mem
+        .conn()
+        .prepare("SELECT locator, sha256 FROM fact_evidence WHERE fact_id = ?1 ORDER BY locator")
+        .and_then(|mut s| {
+            s.query_map([fact_id], |r| {
+                Ok(crate::evidence::EvidenceLink {
+                    locator: r.get(0)?,
+                    sha256: r.get(1)?,
+                })
+            })?
+            .collect()
+        })
+        .unwrap_or_default();
+    if crate::evidence::verify(&links, resolve).is_err() {
+        return false;
+    }
+    mem.conn()
+        .execute(
+            "UPDATE facts SET verified_us = ?1 WHERE id = ?2",
+            params![now_us, fact_id],
+        )
+        .is_ok_and(|n| n == 1)
+}
+
 /// One item as labelled data under `stale`, or `None` when the fact is past its time to live and `stale` drops it.
 pub fn render_with(mem: &Memory, fact: &Fact, now_us: i64, stale: Stale) -> Option<String> {
     let (verified, ttl) = verified_us(mem, &fact.id);
@@ -255,7 +295,28 @@ pub fn compile(
     as_of: AsOf,
     session: &str,
 ) -> Compiled {
+    compile_with(mem, principal, settings, task, as_of, session, None)
+}
+
+/// [`compile`], re-verifying each fact past its time to live through `probe` first (see the module documentation).
+pub fn compile_with(
+    mem: &Memory,
+    principal: &Principal,
+    settings: &Settings,
+    task: &str,
+    as_of: AsOf,
+    session: &str,
+    probe: Option<Resolve<'_>>,
+) -> Compiled {
     let now = as_of.system;
+    let render_with = |mem: &Memory, f: &Fact, now: i64, stale: Stale| {
+        if let Some(resolve) = probe
+            && expired(mem, f, now)
+        {
+            reverify(mem, &f.id, now, resolve);
+        }
+        render_with(mem, f, now, stale)
+    };
     let mut core_facts: Vec<Fact> = Vec::new();
     for sel in &settings.selectors {
         let Some(scope) = sel.scope.resolve(principal) else {
@@ -601,6 +662,39 @@ mod tests {
             "s",
         );
         assert!(mark.core.contains("unverified since") && mark.brief.contains("unverified since"));
+    }
+
+    #[test]
+    fn a_stale_fact_is_reverified_through_its_probe_or_stays_stale() {
+        let (_d, mem) = store();
+        mem.conn()
+            .execute("UPDATE facts SET verified_us = 10, ttl_s = 1", [])
+            .unwrap();
+        let at = AsOf::now(10_000_000);
+        // The evidence changed: the probe does not confirm it, so the fact stays stale and is marked.
+        let changed = |_: &str| Some(b"y".to_vec());
+        let c = compile_with(&mem, &session(), &settings(), "CSV exporter", at, "s1", Some(&changed));
+        assert!(c.brief.contains("unverified since") && !c.brief.contains("· verified"));
+        // The evidence still holds: every rendered fact is verified now, and stays so for its time to live.
+        let same = |_: &str| Some(b"x".to_vec());
+        let c = compile_with(&mem, &session(), &settings(), "CSV exporter", at, "s2", Some(&same));
+        assert!(!c.items.is_empty());
+        assert!(!format!("{}{}", c.core, c.brief).contains("unverified"), "{}", c.brief);
+        let later = compile(
+            &mem,
+            &session(),
+            &settings(),
+            "CSV exporter",
+            AsOf::now(10_500_000),
+            "s3",
+        );
+        assert!(
+            !later.brief.contains("unverified"),
+            "re-verified at 10 s, live for 1 s more"
+        );
+        // A fact whose evidence is gone cannot be re-verified.
+        let gone = |_: &str| None;
+        assert!(!reverify(&mem, &c.items[0], 30_000_000, &gone));
     }
 
     #[test]

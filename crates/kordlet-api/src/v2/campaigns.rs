@@ -1,7 +1,9 @@
 //! `GET /api/v2/campaigns`: every campaign with its objective and status, open ones first (BUILD_PLAN P10-04).
 //! `GET /api/v2/campaigns/<id>/brief`: what a session of a campaign is told at its start (`ARCHITECTURE.md` 13,
 //! BUILD_PLAN P8-07): the objective, the status, the pointers, every trial not concluded, the open human actions and
-//! the invariants. Computed from live state, never written. Owner only.
+//! the invariants, and the campaign's checkpoint (`kordlet_memory::continuity::checkpoint`: every passed trial receipt
+//! and closed human action as a pointer, every open trial and human action as an open item). Computed from live
+//! state, never written. Owner only.
 //! `POST /api/v2/campaigns` (a new campaign: id, objective, predicate, invariants), `POST
 //! /api/v2/campaigns/<id>/human-actions` (an item only a person can do, with its timeout and the leases it holds) and
 //! `POST /api/v2/human-actions/<id>/close` (the owner's evidence): the owner's campaign commands (P8-07), with the
@@ -37,6 +39,34 @@ pub fn brief_json(b: &kordlet_domain::campaign::CampaignBrief) -> Value {
     })
 }
 
+/// The receipts a campaign's checkpoint folds (`{kind, id, status}`): each passed trial receipt (`<trial>/<state>`)
+/// and each closed human action is done; each trial not concluded and each open human action is open.
+pub fn checkpoint_receipts(view: &dyn kordlet_domain::View, campaign: &str) -> Vec<Value> {
+    use kordlet_domain::campaign::{ACTION_INDEX, TRIAL_INDEX};
+    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let key = [kordlet_types::IndexArg::from(campaign)];
+    let mut out = Vec::new();
+    let mut trials = view.query(TRIAL_INDEX, &key);
+    trials.sort_by_key(|t| (t.doc.get("seq").and_then(Value::as_u64).unwrap_or(0), t.id.clone()));
+    for t in &trials {
+        for r in t.doc.get("receipts").and_then(Value::as_array).into_iter().flatten() {
+            if s(r, "status") == "passed" {
+                out.push(json!({"kind": format!("{}/{}", t.id, s(r, "state")), "id": s(r, "id"), "status": "done"}));
+            }
+        }
+        if !matches!(s(&t.doc, "state").as_str(), "concluded" | "restored") {
+            out.push(json!({"kind": "trial", "id": t.id, "status": "open"}));
+        }
+    }
+    let mut actions = view.query(ACTION_INDEX, &key);
+    actions.sort_by(|a, b| a.id.cmp(&b.id));
+    for a in &actions {
+        let status = if s(&a.doc, "status") == "open" { "open" } else { "done" };
+        out.push(json!({"kind": "human_action", "id": a.id, "status": status}));
+    }
+    out
+}
+
 async fn get_brief(
     State(state): State<AppState>,
     caller: Identity,
@@ -45,7 +75,10 @@ async fn get_brief(
     require_owner(&caller)?;
     let live = state.controller.live();
     let brief = kordlet_domain::campaign::brief(&*live, &id).ok_or(ApiError::NotFound)?;
-    Ok(json_reply(StatusCode::OK, &brief_json(&brief)))
+    let checkpoint = kordlet_memory::continuity::checkpoint(&checkpoint_receipts(&*live, &id));
+    let mut body = brief_json(&brief);
+    body["checkpoint"] = json!({"pointers": checkpoint.pointers, "open_items": checkpoint.open_items});
+    Ok(json_reply(StatusCode::OK, &body))
 }
 
 /// The campaigns as the list answers them: open first, then by id.
@@ -239,6 +272,65 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // P6-03: the brief's checkpoint folds the campaign's receipts: passed receipts and closed actions are pointers,
+    // open trials and open actions are open items; a failed receipt is no pointer.
+    #[test]
+    fn the_checkpoint_folds_passed_receipts_into_pointers_and_open_work_into_items() {
+        let mut view = kordlet_domain::view::MemView::new();
+        let put = |view: &mut kordlet_domain::view::MemView, kind, id: &str, doc: Value| {
+            view.put_doc(kordlet_types::EntityDoc {
+                kind,
+                id: id.into(),
+                rev: 1,
+                status: None,
+                doc,
+            })
+        };
+        let r = |n: &str, state: &str, status: &str| json!({"id": n.repeat(64), "state": state, "status": status});
+        put(
+            &mut view,
+            kordlet_domain::campaign::TRIAL,
+            "t1",
+            json!({"campaign": "c1", "seq": 1, "state": "built",
+                "receipts": [r("a", "planned", "passed"), r("b", "built", "failed"), r("c", "built", "passed")]}),
+        );
+        put(
+            &mut view,
+            kordlet_domain::campaign::TRIAL,
+            "t2",
+            json!({"campaign": "c1", "seq": 2, "state": "concluded", "receipts": [r("d", "concluded", "passed")]}),
+        );
+        put(
+            &mut view,
+            kordlet_domain::campaign::HUMAN_ACTION,
+            "act-1",
+            json!({"campaign": "c1", "status": "open"}),
+        );
+        put(
+            &mut view,
+            kordlet_domain::campaign::HUMAN_ACTION,
+            "act-0",
+            json!({"campaign": "c1", "status": "done"}),
+        );
+        put(
+            &mut view,
+            kordlet_domain::campaign::TRIAL,
+            "other",
+            json!({"campaign": "c2", "state": "built"}),
+        );
+        let c = kordlet_memory::continuity::checkpoint(&checkpoint_receipts(&view, "c1"));
+        assert_eq!(
+            c.pointers,
+            [
+                format!("t1/planned:{}", "a".repeat(64)),
+                format!("t1/built:{}", "c".repeat(64)),
+                format!("t2/concluded:{}", "d".repeat(64)),
+                "human_action:act-0".to_string()
+            ]
+        );
+        assert_eq!(c.open_items, ["trial:t1", "human_action:act-1"]);
+    }
 
     fn doc(id: &str, status: &str) -> kordlet_types::EntityDoc {
         kordlet_types::EntityDoc {
