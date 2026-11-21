@@ -486,6 +486,9 @@ pub fn route_step(
         "draw": draw,
         "v1_harness": v1_harness,
         "harness": harness,
+        // The model each subagent role of the card's session takes ([`SUBAGENTS_KEY`]): the worker installs one
+        // definition per role for the session ([`subagent_files`]).
+        SUBAGENTS_KEY: policy.models,
     });
     Some(Routed {
         harness,
@@ -637,7 +640,12 @@ fn recorded_in(events: &[kordlet_types::NewEvent], id: &str) -> bool {
     })
 }
 
-/// The subagent definitions a session installs: one per role, with the model the table assigns.
+/// The key of a routed step's record ([`STEP_KEY`]) that carries the table's model per subagent role, which the worker
+/// installs for the step's sessions (`kordlet_worker::kit_surface::SUBAGENTS_KEY` holds the same literal).
+pub const SUBAGENTS_KEY: &str = "subagents";
+
+/// The subagent definitions a session installs: one per role, with the model the table assigns
+/// (`kordlet_worker::kit_surface::role_subagent` writes the same text from the record's [`SUBAGENTS_KEY`]).
 pub fn subagent_files(policy: &RoutingPolicy) -> BTreeMap<String, String> {
     policy
         .models
@@ -645,7 +653,9 @@ pub fn subagent_files(policy: &RoutingPolicy) -> BTreeMap<String, String> {
         .map(|(role, model)| {
             (
                 format!("{role}.md"),
-                format!("---\nname: {role}\nmodel: {model}\n---\nThe {role} role of this card.\n"),
+                format!(
+                    "---\nname: {role}\ndescription: The {role} role of this card.\nmodel: {model}\n---\nThe {role} role of this card.\n"
+                ),
             )
         })
         .collect()
@@ -1085,6 +1095,20 @@ mod tests {
             Some(json!(0.5)),
             "the card's first draw is stored on the card"
         );
+        // The worker installs the table's subagent models from the record; their files are those of the table.
+        assert_eq!(
+            record[SUBAGENTS_KEY],
+            json!({"architect": "fable", "implementer": "sonnet", "reader": "haiku", "reviewer": "sonnet",
+                "senior": "opus"})
+        );
+        let roles: Vec<String> = subagent_files(builtin()).keys().cloned().collect();
+        let recorded: Vec<String> = record[SUBAGENTS_KEY]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|r| format!("{r}.md"))
+            .collect();
+        assert_eq!(roles, recorded);
         let routed = case.routed("plan", Some("codex"));
         assert_eq!(
             (routed.harness.as_str(), &routed.record["role"]),

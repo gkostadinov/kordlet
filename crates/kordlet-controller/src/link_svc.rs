@@ -316,6 +316,13 @@ pub fn worker_kit(
     if resolved.hash != hash {
         return Err(unavailable("the card's kit changed since the attempt was claimed"));
     }
+    // P7-01: a kit that widens the frozen policy is never handed to a session (the worker checks again before it
+    // installs one).
+    if let Err(w) = kordlet_kit::policy_check::is_narrowing(&kordlet_kit::policy_check::Policy::frozen(), &resolved) {
+        return Err(KitRefusal::Unavailable(format!(
+            "the kit widens the frozen policy: {w}"
+        )));
+    }
     let mut size = 0usize;
     let mut out = Vec::new();
     for (layer, variant) in &variants {

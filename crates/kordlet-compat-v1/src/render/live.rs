@@ -726,6 +726,28 @@ pub fn steer_block_reason(job: &Value, has_transcript: impl FnOnce() -> bool) ->
     None
 }
 
+/// [`steer_block_reason`] with the steering cap in force (`kordlet_domain::config::steer_limit`): v1's 10, and its
+/// answers, unless `SteerLimit` lets the configuration set the cap.
+pub fn steer_block_reason_limited(job: &Value, limit: usize, has_transcript: impl FnOnce() -> bool) -> Option<String> {
+    if limit == MAX_STEERS {
+        return steer_block_reason(job, has_transcript).map(str::to_string);
+    }
+    // Every check but the cap's, in v1's order: the cap is asked with a transcript that never refuses, so a job at
+    // v1's cap is not refused for it here, and the transcript is asked at its own place afterwards.
+    let capped = steers(job, &["pending", "applied"]).len() >= limit;
+    let mut unbounded = job.clone();
+    if let Some(map) = unbounded.as_object_mut() {
+        map.remove("steering");
+    }
+    if let Some(reason) = steer_block_reason(&unbounded, || true) {
+        return Some(reason.to_string());
+    }
+    if capped {
+        return Some(kordlet_domain::config::steer_limit_reason(limit));
+    }
+    (!has_transcript()).then(|| "This worker has not reported a live session yet".to_string())
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Job views and the live payload
 // ---------------------------------------------------------------------------------------------------------------
@@ -2086,6 +2108,44 @@ mod tests {
                 "{stage}"
             );
         }
+    }
+
+    // `SteerLimit`: at v1's cap the route answers exactly as v1; with a configured cap the eleventh steer passes, the
+    // cap's own count is refused with its number, and every other reason keeps v1's order.
+    #[test]
+    fn a_configured_steer_cap_moves_only_the_caps_refusal() {
+        let running = |n: usize| {
+            json!({"status": "running", "stage": "implement", "harness": "codex",
+                "steering": (0..n).map(|_| json!({"status": "applied"})).collect::<Vec<_>>()})
+        };
+        for job in [running(9), running(10), json!({"status": "queued"}), running(0)] {
+            for transcript in [true, false] {
+                assert_eq!(
+                    steer_block_reason_limited(&job, MAX_STEERS, || transcript).as_deref(),
+                    steer_block_reason(&job, || transcript),
+                    "{job}"
+                );
+            }
+        }
+        assert_eq!(steer_block_reason_limited(&running(10), 12, || true), None);
+        assert_eq!(
+            steer_block_reason_limited(&running(12), 12, || true).as_deref(),
+            Some("This agent already received the maximum of 12 steering messages")
+        );
+        assert_eq!(
+            steer_block_reason_limited(&running(10), 12, || false).as_deref(),
+            Some("This worker has not reported a live session yet")
+        );
+        let mut finished = running(12);
+        finished["status"] = json!("done");
+        assert_eq!(
+            steer_block_reason_limited(&finished, 12, || panic!("asked too early")).as_deref(),
+            Some("The agent is not running")
+        );
+        assert_eq!(
+            steer_block_reason_limited(&running(3), 2, || true).as_deref(),
+            Some("This agent already received the maximum of 2 steering messages")
+        );
     }
 
     #[test]

@@ -130,6 +130,34 @@ impl Config {
     }
 }
 
+/// v1's steering cap per job (`swarmhub/live.py` `MAX_STEERS`).
+pub const V1_STEER_LIMIT: usize = 10;
+/// The largest steering cap the configuration may set under `SteerLimit`.
+pub const MAX_STEER_LIMIT: usize = 100;
+/// The configuration key of the steering cap (`SteerLimit`), beside v1's `controller.json` keys.
+pub const STEER_LIMIT_KEY: &str = "steer_limit";
+
+/// The most steering messages one job takes (pending and applied ones count).
+///
+/// In parity mode this is v1's 10. With `SteerLimit` it is a configurable safety limit: the configuration's
+/// `steer_limit`, an integer clamped to 1 to [`MAX_STEER_LIMIT`]; a missing or malformed value keeps v1's 10.
+pub fn steer_limit(flags: &kordlet_types::Flags, config: &Config) -> usize {
+    if !flags.on(kordlet_types::Flag::SteerLimit) {
+        return V1_STEER_LIMIT;
+    }
+    config
+        .get(STEER_LIMIT_KEY)
+        .and_then(Value::as_u64)
+        .map_or(V1_STEER_LIMIT, |n| {
+            usize::try_from(n).unwrap_or(MAX_STEER_LIMIT).clamp(1, MAX_STEER_LIMIT)
+        })
+}
+
+/// v1's refusal of a steer past the cap, with the cap in force ([`steer_limit`]); at v1's cap it is v1's text.
+pub fn steer_limit_reason(limit: usize) -> String {
+    format!("This agent already received the maximum of {limit} steering messages")
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -146,6 +174,26 @@ mod tests {
         assert_eq!(config.lease_seconds, 90);
         assert_eq!(config.fresh_seconds, 45);
         assert_eq!(Config::from_v1(&json!(null)), Config::default());
+    }
+
+    // `SteerLimit` off keeps v1's 10 whatever the configuration says; on, the configured cap applies, clamped, and a
+    // missing or malformed value keeps 10. v1's refusal text is unchanged at 10.
+    #[test]
+    fn the_steer_limit_is_v1s_ten_unless_the_flag_lets_the_configuration_set_it() {
+        let off = kordlet_types::Flags::default();
+        let on = kordlet_types::Flags::from_iter([kordlet_types::Flag::SteerLimit]);
+        let set = |v: Value| Config::from_v1(&json!({ STEER_LIMIT_KEY: v }));
+        assert_eq!(steer_limit(&off, &set(json!(25))), 10);
+        assert_eq!(steer_limit(&on, &Config::default()), 10);
+        assert_eq!(steer_limit(&on, &set(json!(25))), 25);
+        assert_eq!(steer_limit(&on, &set(json!(0))), 1);
+        assert_eq!(steer_limit(&on, &set(json!(100_000))), MAX_STEER_LIMIT);
+        assert_eq!(steer_limit(&on, &set(json!("25"))), 10);
+        assert_eq!(steer_limit(&on, &set(json!(-3))), 10);
+        assert_eq!(
+            steer_limit_reason(V1_STEER_LIMIT),
+            "This agent already received the maximum of 10 steering messages"
+        );
     }
 
     #[test]

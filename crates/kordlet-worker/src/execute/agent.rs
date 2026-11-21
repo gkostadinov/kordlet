@@ -1215,6 +1215,11 @@ impl WorkerHost {
             self.node,
         )
         .map_err(|e| StageError::new(&e, "sandbox", "sandbox"))?;
+        // `EnvAllowlist`: a new enrollment's session starts from the base set and its declared names; off, or for an
+        // imported enrollment, the stripped environment stays.
+        if call.env_allowlist {
+            sandbox.env = modes::allowlisted_env(call.local, self.imported, self.node, sandbox.env.clone());
+        }
         // A model call's workspace reads only what its OS profile leaves it: never without Kordlet's layer.
         if call.stage == kordlet_types::model_call::STAGE && sandbox.layer != SandboxLayer::KordletOs {
             return Err(StageError::new(
@@ -1294,6 +1299,10 @@ impl WorkerHost {
             .collect();
         spec.deadline = Some(call.timeout);
         spec.resume = call.resume.clone();
+        // `SteerLimit`: the cap the controller's steer command checks; without it, v1's 10.
+        if let Some(cap) = call.steer_cap {
+            spec.steer_cap = cap;
+        }
         spec.start = session_start(call.harness, &config, call.stage, &sandbox.label);
         if !exec.manifest().confined_by_kordlet() {
             // A daemon outside Kordlet runs the agent (Paseo): whatever layer the session's own process got, nothing
@@ -1366,9 +1375,11 @@ impl WorkerHost {
         call: &SessionCall<'_>,
         stage_settings: Option<&Value>,
     ) -> Result<Option<crate::kit_surface::Installed>, StageError> {
-        let Some(kit) = &call.kit else {
+        // P5-07: the routing table's subagent models of the step's role record are installed for the session too; a
+        // job on the builtin kit with none installs nothing, as before.
+        if call.kit.is_none() && call.subagents.is_empty() {
             return Ok(None);
-        };
+        }
         let refused = |why: &str| StageError::new(&format!("The session's kit: {why}"), "kit_unavailable", "kit");
         let attempt = call
             .cwd
@@ -1381,13 +1392,18 @@ impl WorkerHost {
         let _ = std::fs::remove_dir_all(&session_dir);
         kordlet_proc::private_dir(&session_dir).map_err(|e| refused(&e.to_string()))?;
         let get = |path: &str| (self.kit_get)(path);
-        let installed = crate::kit_surface::for_job(
-            &json!({"kit_hash": kit.hash}),
+        let job = match &call.kit {
+            Some(kit) => json!({"kit_hash": kit.hash}),
+            None => json!({}),
+        };
+        let installed = crate::kit_surface::for_job_with(
+            &job,
             call.harness,
             call.cwd,
             &session_dir,
             &self.worker_id,
             &get,
+            &call.subagents,
         )
         .map_err(|e| refused(&e))?;
         if let Some(installed) = &installed {
@@ -1651,6 +1667,9 @@ impl WorkerHost {
             job_id: job.id.clone(),
             confine: None,
             resume: None,
+            env_allowlist: job_env_allowlist(spec),
+            steer_cap: job_steer_limit(spec),
+            subagents: crate::kit_surface::job_subagent_models(spec),
         };
         let (run, receipt) = match (&lead, resume) {
             (Some(turn), Some(session_id)) => {
@@ -1772,6 +1791,14 @@ pub(crate) struct SessionCall<'a> {
     /// `LeadSession`: the provider session this one resumes (a turn of the run's lead session, run in the directory the
     /// session lives in); `None` starts a new one, as v1 always does.
     pub resume: Option<String>,
+    /// `EnvAllowlist`: the claim asked for an allowlisted environment ([`job_env_allowlist`]); `false` keeps the
+    /// stripped one.
+    pub env_allowlist: bool,
+    /// `SteerLimit`: the steering cap the claim set ([`job_steer_limit`]); `None` keeps v1's 10.
+    pub steer_cap: Option<u32>,
+    /// P5-07: the routing table's model per subagent role of the step's role record
+    /// ([`crate::kit_surface::job_subagent_models`]), installed for the session; empty installs none.
+    pub subagents: BTreeMap<String, String>,
 }
 
 /// Paths a session's OS profile denies besides its standard ones, and denied ones it may read after all (the
@@ -2011,6 +2038,29 @@ pub const TOKEN_DELTAS_KEY: &str = "token_deltas";
 /// `kordlet_domain::claim::STALL_WATCHDOG_KEY`): `true`, or an object of `stall_probe_s`, `stall_interrupt_s` and
 /// `stall_kill_s` ([`crate::stall::Thresholds::from_config`]).
 pub const STALL_WATCHDOG_KEY: &str = "stall_watchdog";
+/// The claim reply key that builds the job's agent environments from an allowlist (`EnvAllowlist`,
+/// `kordlet_domain::claim::ENV_ALLOWLIST_KEY`).
+pub const ENV_ALLOWLIST_KEY: &str = "env_allowlist";
+/// The claim reply key that carries the steering cap of the job's sessions (`SteerLimit`,
+/// `kordlet_domain::claim::STEER_LIMIT_KEY`).
+pub const STEER_LIMIT_KEY: &str = "steer_limit";
+/// The largest steering cap a claim may set (`kordlet_domain::config::MAX_STEER_LIMIT`).
+const MAX_STEER_LIMIT: u64 = 100;
+
+/// `EnvAllowlist`: whether the claim asked for allowlisted agent environments ([`ENV_ALLOWLIST_KEY`]); `false` keeps
+/// today's stripped environment.
+pub fn job_env_allowlist(spec: &Value) -> bool {
+    spec.get(ENV_ALLOWLIST_KEY) == Some(&Value::Bool(true))
+}
+
+/// `SteerLimit`: the steering cap the claim set for the job's sessions ([`STEER_LIMIT_KEY`]), 1 to 100; `None` (no key,
+/// or a value out of range) keeps v1's 10.
+pub fn job_steer_limit(spec: &Value) -> Option<u32> {
+    spec.get(STEER_LIMIT_KEY)
+        .and_then(Value::as_u64)
+        .filter(|n| (1..=MAX_STEER_LIMIT).contains(n))
+        .and_then(|n| u32::try_from(n).ok())
+}
 
 /// The stall watchdog's thresholds a claim asks for ([`STALL_WATCHDOG_KEY`]); `None` without it: v1's sessions,
 /// never probed, interrupted or killed for silence.
@@ -4980,6 +5030,93 @@ pub(crate) mod tests {
         assert_eq!(plain["ok"], true, "{plain}");
         assert_eq!(*rig.drivers.token_deltas.lock().unwrap(), [true, false]);
         rig.scan(TOKEN);
+    }
+
+    // `EnvAllowlist` and `SteerLimit` from the claim: a new enrollment's session gets the allowlisted environment (the
+    // base set and its declared names, with the job's variables last) and the claim's steering cap. A claim without
+    // either key, or with an out-of-range cap, gets exactly today's session: the stripped environment and v1's 10. An
+    // imported enrollment keeps the stripped environment under the allowlist too.
+    #[test]
+    fn the_claim_turns_on_the_allowlisted_environment_and_the_steering_cap() {
+        let native = |h: &mut WorkerHost| {
+            h.imported = false;
+            let mut projects = h.projects();
+            let demo = projects.get_mut("demo").unwrap();
+            demo["sandbox"] = json!("bypass");
+            demo["allow_env"] = json!(["DEMO_REGION"]);
+            h.set_projects(projects);
+        };
+        let ok = Script {
+            write: vec![("feature.txt".into(), "done\n".into())],
+            text: "Implemented".into(),
+            ..Script::default()
+        };
+        let rig = rig(ok.clone(), native);
+        let on = rig.run(rig.job("implement", json!({ENV_ALLOWLIST_KEY: true, STEER_LIMIT_KEY: 25})));
+        assert_eq!(on["ok"], true, "{on}");
+        let off = rig.run(rig.job("implement", json!({"id": "job-2", STEER_LIMIT_KEY: 0})));
+        assert_eq!(off["ok"], true, "{off}");
+        let base = |env: &kordlet_proc::EnvSpec| match env {
+            kordlet_proc::EnvSpec::WithJob { base, .. } => (**base).clone(),
+            other => other.clone(),
+        };
+        let envs = rig.drivers.envs.lock().unwrap().clone();
+        assert_eq!(
+            base(&envs[0]),
+            kordlet_proc::EnvSpec::Allowlist(vec!["DEMO_REGION".into()])
+        );
+        assert_eq!(base(&envs[1]), kordlet_proc::EnvSpec::InheritStripped);
+        let caps: Vec<u32> = rig.drivers.seen.lock().unwrap().iter().map(|s| s.steer_cap).collect();
+        assert_eq!(caps, [25, kordlet_exec::steer::MAX_STEERING_TURNS]);
+
+        let imported = rig_with_default_host(ok);
+        let kept = imported.run(imported.job("implement", json!({ENV_ALLOWLIST_KEY: true})));
+        assert_eq!(kept["ok"], true, "{kept}");
+        let envs = imported.drivers.envs.lock().unwrap().clone();
+        assert_eq!(base(&envs[0]), kordlet_proc::EnvSpec::InheritStripped);
+        assert_eq!(job_steer_limit(&json!({STEER_LIMIT_KEY: 101})), None);
+        assert_eq!(job_steer_limit(&json!({STEER_LIMIT_KEY: "25"})), None);
+        assert!(!job_env_allowlist(&json!({ENV_ALLOWLIST_KEY: "yes"})));
+    }
+
+    fn rig_with_default_host(script: Script) -> Rig {
+        rig(script, |_| {})
+    }
+
+    // P5-07: a routed step's record names the table's subagent models; the session on the builtin kit then gets them
+    // installed (the kit surface's arguments, its settings in place while it ran, nothing fetched from the controller),
+    // and a step without a record runs exactly as before, with no kit arguments.
+    #[test]
+    fn a_routed_steps_subagent_models_are_installed_for_its_session() {
+        let script = Script {
+            write: vec![("feature.txt".into(), "done\n".into())],
+            text: "Implemented".into(),
+            ..Script::default()
+        };
+        let rig = rig(script, |h| {
+            h.kit_get = Arc::new(|path| panic!("nothing is fetched: {path}"));
+        });
+        let record = json!({"role": "lead", "harness": "claude",
+            crate::kit_surface::SUBAGENTS_KEY: {"implementer": "sonnet", "reader": "haiku"}});
+        let routed = rig.run(rig.job("implement", json!({"role_route": record})));
+        assert_eq!(routed["ok"], true, "{routed}");
+        let plain = rig.run(rig.job("implement", json!({"id": "job-2"})));
+        assert_eq!(plain["ok"], true, "{plain}");
+        let kit_args = rig.drivers.kit_args.lock().unwrap().clone();
+        let (args, present) = &kit_args[0];
+        assert!(
+            *present,
+            "the subagents' settings were in place while the session ran: {args:?}"
+        );
+        assert!(args.iter().any(|a| a == "--add-dir"), "{args:?}");
+        assert_eq!(kit_args[1], (Vec::new(), false));
+        assert!(
+            std::fs::read_dir(rig.host.state.join("kit-sessions"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "no session directory is left"
+        );
     }
 
     /// An L3 kit variant of `files` above the builtin kit: the controller's answer for it and the kit's hash.

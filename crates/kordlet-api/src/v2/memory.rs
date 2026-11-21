@@ -3,7 +3,8 @@
 //! from a directory), `POST /api/v2/memory/import/history` (v1 session-history rows the owner's machine read from v1's
 //! state, which become episodes of their projects) and `GET /api/v2/memory/export/knowledge` (the notes memory
 //! generates), and the owner's
-//! preferences (P6-03: `GET /api/v2/memory/preferences`, `POST /api/v2/memory/preferences/<id>/confirm`), over the
+//! preferences (P6-03: `GET /api/v2/memory/preferences`, `POST /api/v2/memory/preferences/<id>/confirm`), and the
+//! owner's corrections (P6-01: `POST /api/v2/memory/facts/<id>/invalidate` with a reason, `.../purge`), over the
 //! controller's `memory.db`. Owner only; a session reads memory
 //! through the MCP tools of its participant token, under its own scope (`crate::mcp::tools_v2`).
 //!
@@ -342,6 +343,75 @@ async fn post_confirm_preference(
     }
 }
 
+/// A fact id as memory writes them (`F-` and twelve hex digits); anything else is not found.
+fn fact_id_ok(id: &str) -> bool {
+    id.len() <= 64 && id.starts_with("F-") && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// The owner's correction of one fact (P6-01): it stops holding from `now` on (its world time ends), with the reason
+/// in words, 1 to 500 characters. History keeps it: an as-of read before `now` still sees it.
+pub fn invalidate_fact(m: &Memory, id: &str, reason: &str, now_us: i64) -> Result<Value, ApiError> {
+    let reason = reason.trim();
+    if !(1..=500).contains(&reason.chars().count()) {
+        return Err(ApiError::BadRequest("reason must contain 1–500 characters".into()));
+    }
+    if !fact_id_ok(id) {
+        return Err(ApiError::NotFound);
+    }
+    match m.invalidate(id, reason, now_us) {
+        Ok(()) => Ok(json!({"status": "invalidated", "fact_id": id})),
+        Err(kordlet_memory::facts::Rejected::Unknown) => Err(ApiError::NotFound),
+        Err(_) => Err(ApiError::Internal),
+    }
+}
+
+/// The owner's purge of one fact and every older wording it superseded (P6-01): their text and evidence are removed
+/// and only a tombstone hash is left.
+pub fn purge_fact(m: &Memory, id: &str) -> Result<Value, ApiError> {
+    if !fact_id_ok(id) {
+        return Err(ApiError::NotFound);
+    }
+    match m.purge(&Principal::Owner, id) {
+        Ok(tombstone) => Ok(json!({"status": "purged", "fact_id": id, "tombstone": tombstone})),
+        Err(kordlet_memory::facts::Rejected::Unknown) => Err(ApiError::NotFound),
+        Err(_) => Err(ApiError::Internal),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvalidateBody {
+    reason: String,
+}
+
+async fn post_invalidate_fact(
+    State(state): State<AppState>,
+    caller: Identity,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    axum::Json(body): axum::Json<InvalidateBody>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    let now = state.auth.now().0;
+    let answer = store(&state)?
+        .with(move |m| invalidate_fact(m, &id, &body.reason, now))
+        .await??;
+    Ok(json_reply(StatusCode::OK, &answer))
+}
+
+async fn post_purge_fact(
+    State(state): State<AppState>,
+    caller: Identity,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    let answer = store(&state)?.with(move |m| purge_fact(m, &id)).await??;
+    Ok(json_reply(StatusCode::OK, &answer))
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -364,6 +434,8 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .route("/api/v2/memory/export/knowledge", get(get_export_knowledge))
         .route("/api/v2/memory/preferences", get(get_preferences))
         .route("/api/v2/memory/preferences/{id}/confirm", post(post_confirm_preference))
+        .route("/api/v2/memory/facts/{id}/invalidate", post(post_invalidate_fact))
+        .route("/api/v2/memory/facts/{id}/purge", post(post_purge_fact))
 }
 
 #[cfg(test)]
@@ -375,6 +447,55 @@ mod tests {
             "machine": "studio", "source_session_id": format!("thread-{n}"), "project_path": "/Users/example/demo",
             "title": "Fix the login", "message_count": 3, "last_message_at": "2026-10-05T08:00:00Z",
             "updated_at": "2026-10-05T08:00:00Z"})
+    }
+
+    // P6-01: the owner corrects memory. An invalidated fact stops holding from then on (an as-of read before still
+    // sees it); a purged one keeps only its tombstone. A malformed id is not found, an empty reason is refused.
+    #[test]
+    fn the_owner_invalidates_or_purges_a_fact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Memory::new(kordlet_memory::schema::open(&dir.path().join("memory.db")).unwrap());
+        let notes = [NoteFile {
+            name: "build.md".into(),
+            bytes: b"- The build uses cargo\n- The tests run with nextest\n".to_vec(),
+            modified_us: 1_000,
+        }];
+        let scope = Scope::Global;
+        kordlet_memory::import::knowledge::import_notes(&mem, "notes", &notes, &scope, 2_000).unwrap();
+        let read = |at: i64| {
+            mem.query(&Principal::Owner, &scope, None, AsOf { system: at, world: at })
+                .unwrap()
+                .into_iter()
+                .map(|f| (f.id, f.statement))
+                .collect::<Vec<_>>()
+        };
+        let facts = read(3_000);
+        assert_eq!(facts.len(), 2, "{facts:?}");
+        let (first, second) = (facts[0].0.clone(), facts[1].0.clone());
+        assert!(matches!(
+            invalidate_fact(&mem, &first, " ", 4_000),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            invalidate_fact(&mem, "F-nope; drop", "wrong", 4_000),
+            Err(ApiError::NotFound)
+        ));
+        assert!(matches!(
+            invalidate_fact(&mem, "F-000000000000", "wrong", 4_000),
+            Err(ApiError::NotFound)
+        ));
+        assert_eq!(
+            invalidate_fact(&mem, &first, "the build moved to another tool", 4_000).unwrap(),
+            json!({"status": "invalidated", "fact_id": first})
+        );
+        assert_eq!(read(5_000).len(), 1, "it no longer holds");
+        assert_eq!(read(3_500).len(), 2, "history keeps it");
+        let purged = purge_fact(&mem, &second).unwrap();
+        assert_eq!(purged["status"], "purged");
+        assert_eq!(purged["tombstone"].as_str().map(str::len), Some(64));
+        assert!(read(5_000).is_empty());
+        assert!(mem.get(&second).is_none_or(|f| f.statement.is_empty()));
+        assert!(matches!(purge_fact(&mem, "../F-1"), Err(ApiError::NotFound)));
     }
 
     #[test]

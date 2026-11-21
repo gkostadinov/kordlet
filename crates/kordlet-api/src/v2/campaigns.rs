@@ -2,12 +2,19 @@
 //! `GET /api/v2/campaigns/<id>/brief`: what a session of a campaign is told at its start (`ARCHITECTURE.md` 13,
 //! BUILD_PLAN P8-07): the objective, the status, the pointers, every trial not concluded, the open human actions and
 //! the invariants. Computed from live state, never written. Owner only.
+//! `POST /api/v2/campaigns` (a new campaign: id, objective, predicate, invariants), `POST
+//! /api/v2/campaigns/<id>/human-actions` (an item only a person can do, with its timeout and the leases it holds) and
+//! `POST /api/v2/human-actions/<id>/close` (the owner's evidence): the owner's campaign commands (P8-07), with the
+//! mutation headers.
 
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use axum::routing::get;
-use http::StatusCode;
+use axum::routing::{get, post};
+use http::{HeaderMap, StatusCode};
+use kordlet_domain::campaign::{Cmd, HumanActionArgs, Reply as CampaignReply};
+use kordlet_domain::{Actor, Command, Reply, Submission};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ask::require_owner;
@@ -69,6 +76,147 @@ async fn get_list(State(state): State<AppState>, caller: Identity) -> Result<Res
     Ok(json_reply(StatusCode::OK, &list_json(&docs)))
 }
 
+/// The body of `POST /api/v2/campaigns`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateBody {
+    pub id: String,
+    pub objective: String,
+    #[serde(default)]
+    pub predicate: String,
+    #[serde(default)]
+    pub invariants: Vec<String>,
+}
+
+/// The body of `POST /api/v2/campaigns/<id>/human-actions`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HumanActionBody {
+    pub id: String,
+    pub instruction: String,
+    pub evidence_expected: String,
+    pub timeout_s: i64,
+    /// `{resource, lease_id}` of each Kordlet lease the action holds while open.
+    #[serde(default)]
+    pub leases: Vec<Value>,
+    #[serde(default)]
+    pub safe_release: Vec<String>,
+}
+
+/// The body of `POST /api/v2/human-actions/<id>/close`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseBody {
+    pub evidence: String,
+}
+
+fn bounded(field: &str, text: &str, max: usize) -> Result<(), ApiError> {
+    if text.chars().count() > max || text.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(ApiError::BadRequest(format!(
+            "{field} is at most {max} characters of text"
+        )));
+    }
+    Ok(())
+}
+
+/// The owner's new campaign (P8-07), bounded; the domain checks the id and the objective.
+pub fn create_cmd(body: CreateBody) -> Result<Cmd, ApiError> {
+    bounded("objective", &body.objective, 2000)?;
+    bounded("predicate", &body.predicate, 2000)?;
+    if body.invariants.len() > 50 {
+        return Err(ApiError::BadRequest("a campaign has at most 50 invariants".into()));
+    }
+    for i in &body.invariants {
+        bounded("an invariant", i, 500)?;
+    }
+    Ok(Cmd::Create {
+        id: body.id,
+        objective: body.objective,
+        predicate: body.predicate,
+        invariants: body.invariants,
+    })
+}
+
+/// The owner's human action on a campaign (P8-07), bounded; the domain checks the timeout and every lease it holds.
+pub fn human_action_cmd(campaign: String, body: HumanActionBody) -> Result<Cmd, ApiError> {
+    bounded("instruction", &body.instruction, 4000)?;
+    bounded("evidence_expected", &body.evidence_expected, 2000)?;
+    if body.leases.len() > 20 || body.safe_release.len() > 20 {
+        return Err(ApiError::BadRequest(
+            "a human action holds at most 20 leases and 20 safe-release steps".into(),
+        ));
+    }
+    for step in &body.safe_release {
+        bounded("a safe-release step", step, 200)?;
+    }
+    Ok(Cmd::OpenHumanAction(Box::new(HumanActionArgs {
+        id: body.id,
+        campaign,
+        instruction: body.instruction,
+        evidence_expected: body.evidence_expected,
+        timeout_s: body.timeout_s,
+        leases: body.leases,
+        safe_release: body.safe_release,
+    })))
+}
+
+/// The owner closes a human action with what they observed (`by` is always the owner: only the owner's routes reach it).
+pub fn close_cmd(id: String, body: CloseBody) -> Result<Cmd, ApiError> {
+    bounded("evidence", &body.evidence, 4000)?;
+    Ok(Cmd::CloseHumanAction {
+        id,
+        evidence: body.evidence,
+        by: "owner".into(),
+    })
+}
+
+async fn submit(state: &AppState, cmd: Cmd) -> Result<Response, V2Error> {
+    let reply = state
+        .controller
+        .submit(Submission::new(Command::Campaign(cmd), Actor::new("owner")))
+        .await
+        .map_err(ApiError::from)?;
+    match reply {
+        Reply::Campaign(CampaignReply::Done { id }) => Ok(json_reply(StatusCode::OK, &json!({"id": id}))),
+        _ => Err(ApiError::Internal.into()),
+    }
+}
+
+async fn post_create(
+    State(state): State<AppState>,
+    caller: Identity,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<CreateBody>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    submit(&state, create_cmd(body)?).await
+}
+
+async fn post_human_action(
+    State(state): State<AppState>,
+    caller: Identity,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    axum::Json(body): axum::Json<HumanActionBody>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    submit(&state, human_action_cmd(id, body)?).await
+}
+
+async fn post_close_human_action(
+    State(state): State<AppState>,
+    caller: Identity,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    axum::Json(body): axum::Json<CloseBody>,
+) -> Result<Response, V2Error> {
+    require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    submit(&state, close_cmd(id, body)?).await
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -82,8 +230,10 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 /// Registration point: the routes this module serves.
 pub fn routes() -> axum::Router<crate::state::AppState> {
     Router::new()
-        .route("/api/v2/campaigns", get(get_list))
+        .route("/api/v2/campaigns", get(get_list).post(post_create))
         .route("/api/v2/campaigns/{id}/brief", get(get_brief))
+        .route("/api/v2/campaigns/{id}/human-actions", post(post_human_action))
+        .route("/api/v2/human-actions/{id}/close", post(post_close_human_action))
 }
 
 #[cfg(test)]
@@ -98,6 +248,60 @@ mod tests {
             status: None,
             doc: json!({"id": id, "objective": format!("goal {id}"), "status": status}),
         }
+    }
+
+    // P8-07: the owner's campaign commands. A body becomes its domain command as sent, within bounds; a closing is
+    // always the owner's; an unknown field is refused by the body's type.
+    #[test]
+    fn the_owners_campaign_bodies_become_their_commands_within_bounds() {
+        let create: CreateBody = serde_json::from_value(json!({"id": "board-1", "objective": "boot the board",
+            "predicate": "booted", "invariants": ["router reachable"]}))
+        .unwrap();
+        assert_eq!(
+            create_cmd(create).unwrap(),
+            Cmd::Create {
+                id: "board-1".into(),
+                objective: "boot the board".into(),
+                predicate: "booted".into(),
+                invariants: vec!["router reachable".into()],
+            }
+        );
+        assert!(serde_json::from_value::<CreateBody>(json!({"id": "x", "objective": "y", "owner": "z"})).is_err());
+        let long: CreateBody = serde_json::from_value(json!({"id": "x", "objective": "o".repeat(2001)})).unwrap();
+        assert!(matches!(create_cmd(long), Err(ApiError::BadRequest(_))));
+        let action: HumanActionBody =
+            serde_json::from_value(json!({"id": "plug-in", "instruction": "Plug the cable in",
+            "evidence_expected": "a photo of the port", "timeout_s": 3600,
+            "leases": [{"resource": "device:lab:board:sn-1", "lease_id": "lease-1"}], "safe_release": ["power_off"]}))
+            .unwrap();
+        let Cmd::OpenHumanAction(args) = human_action_cmd("board-1".into(), action).unwrap() else {
+            panic!("a human action")
+        };
+        assert_eq!(
+            (
+                args.id.as_str(),
+                args.campaign.as_str(),
+                args.timeout_s,
+                args.leases.len()
+            ),
+            ("plug-in", "board-1", 3600, 1)
+        );
+        let crowded: HumanActionBody = serde_json::from_value(json!({"id": "a", "instruction": "i",
+            "evidence_expected": "e", "timeout_s": 60, "safe_release": vec!["s"; 21]}))
+        .unwrap();
+        assert!(matches!(
+            human_action_cmd("board-1".into(), crowded),
+            Err(ApiError::BadRequest(_))
+        ));
+        let close: CloseBody = serde_json::from_value(json!({"evidence": "port lit"})).unwrap();
+        assert_eq!(
+            close_cmd("plug-in".into(), close).unwrap(),
+            Cmd::CloseHumanAction {
+                id: "plug-in".into(),
+                evidence: "port lit".into(),
+                by: "owner".into()
+            }
+        );
     }
 
     #[test]

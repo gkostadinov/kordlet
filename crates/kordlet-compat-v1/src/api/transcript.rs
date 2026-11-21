@@ -303,10 +303,17 @@ async fn steer(
     }
     let probe = snapshot.clone();
     let id = job_id.to_string();
-    let reason =
-        live::blocking(move || Ok(render::steer_block_reason(&job, || !probe.tail(&id, 1).is_empty()))).await?;
+    // The steering cap in force: v1's 10 unless `SteerLimit` lets the configuration set it (the writer checks it again).
+    let config = state.controller.config();
+    let limit = kordlet_domain::config::steer_limit(&config.flags, &config.domain);
+    let reason = live::blocking(move || {
+        Ok(render::steer_block_reason_limited(&job, limit, || {
+            !probe.tail(&id, 1).is_empty()
+        }))
+    })
+    .await?;
     if let Some(reason) = reason {
-        return Err(ApiError::Conflict(reason.to_string()));
+        return Err(ApiError::Conflict(reason));
     }
     let reply = state
         .controller

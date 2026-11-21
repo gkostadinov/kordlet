@@ -1,6 +1,8 @@
 //! `kordlet memory`, `import` and `export`: memory and knowledge (BUILD_PLAN P6-05), through the owner's memory API.
 //!
 //! - `kordlet memory search <question>`, `show <fact>`, `disputes`, `notes`: read memory.
+//! - `kordlet memory confirm <preference>`, `invalidate <fact> --reason <text>`, `purge <fact>`: the owner's
+//!   corrections (P6-03, P6-01).
 //! - `kordlet import knowledge <dir>`: reads the `*.md` notes of a directory on this machine and sends them to the
 //!   controller, which records each line as an owner-stated fact (stale until re-verified); a line of an exported
 //!   note that was edited by hand comes back as a candidate, never a fact.
@@ -78,6 +80,57 @@ pub fn command() -> Command {
                 )
                 .arg(json_flag()),
         ))
+        .subcommand(with_endpoint_args(
+            Command::new("confirm")
+                .about("Confirm a preference memory heard you state (it becomes an owner-stated fact)")
+                .arg(Arg::new("preference").value_name("PREFERENCE").required(true))
+                .arg(json_flag()),
+        ))
+        .subcommand(with_endpoint_args(
+            Command::new("invalidate")
+                .about("Mark a fact as no longer holding from now on (history keeps it)")
+                .arg(Arg::new("fact").value_name("FACT").required(true))
+                .arg(
+                    Arg::new("reason")
+                        .long("reason")
+                        .value_name("TEXT")
+                        .required(true)
+                        .help("Why it no longer holds (1–500 characters)"),
+                )
+                .arg(json_flag()),
+        ))
+        .subcommand(with_endpoint_args(
+            Command::new("purge")
+                .about("Remove a fact and its older wordings for good, leaving only a tombstone")
+                .arg(Arg::new("fact").value_name("FACT").required(true))
+                .arg(json_flag()),
+        ))
+}
+
+/// The answer of a confirm, an invalidation or a purge, in one line.
+pub fn render_correction(body: &Value) -> String {
+    let s = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or_default();
+    match s("status") {
+        "purged" => format!("purged {} (tombstone {})", s("fact_id"), s("tombstone")),
+        status => format!("{status} {}", s("fact_id")),
+    }
+}
+
+/// The path and body of a confirm, an invalidation or a purge.
+pub fn correction(name: &str, m: &ArgMatches) -> Option<(String, Value)> {
+    let arg = |k: &str| m.get_one::<String>(k).map(String::as_str).unwrap_or_default();
+    match name {
+        "confirm" => Some((
+            format!("/api/v2/memory/preferences/{}/confirm", encode(arg("preference"))),
+            json!({}),
+        )),
+        "invalidate" => Some((
+            format!("/api/v2/memory/facts/{}/invalidate", encode(arg("fact"))),
+            json!({"reason": arg("reason")}),
+        )),
+        "purge" => Some((format!("/api/v2/memory/facts/{}/purge", encode(arg("fact"))), json!({}))),
+        _ => None,
+    }
 }
 
 /// One fact on one line: its statement, subject, trust and id.
@@ -187,7 +240,10 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
             };
             print(fetch(&ep, &path), &[200], as_json, render_notes)
         }
-        _ => ExitCode::from(2),
+        other => match correction(other, m) {
+            Some((path, body)) => print(send(&ep, &path, &body, &new_key()), &[200], as_json, render_correction),
+            None => ExitCode::from(2),
+        },
     }
 }
 
@@ -513,6 +569,52 @@ pub fn export_run(matches: &ArgMatches) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // `kordlet memory confirm|invalidate|purge` post to the owner's memory routes, each id encoded into the path, and
+    // read the answer as one line; an invalidation needs its reason.
+    #[test]
+    fn memory_corrections_post_to_their_routes_and_read_as_one_line() {
+        let parse = |args: &[&str]| {
+            let m = command().try_get_matches_from(args).unwrap();
+            let (name, sub) = m.subcommand().unwrap();
+            correction(name, sub).unwrap()
+        };
+        assert_eq!(
+            parse(&["memory", "confirm", "PR-1a2b"]),
+            ("/api/v2/memory/preferences/PR-1a2b/confirm".to_string(), json!({}))
+        );
+        assert_eq!(
+            parse(&[
+                "memory",
+                "invalidate",
+                "F-0a1b2c3d4e5f",
+                "--reason",
+                "moved to another tool"
+            ]),
+            (
+                "/api/v2/memory/facts/F-0a1b2c3d4e5f/invalidate".to_string(),
+                json!({"reason": "moved to another tool"})
+            )
+        );
+        assert_eq!(
+            parse(&["memory", "purge", "F-0a1b/../x"]).0,
+            format!("/api/v2/memory/facts/{}/purge", encode("F-0a1b/../x"))
+        );
+        assert!(!parse(&["memory", "purge", "F-0a1b/../x"]).0.contains("/../"));
+        assert!(command().try_get_matches_from(["memory", "invalidate", "F-1"]).is_err());
+        assert_eq!(
+            render_correction(&json!({"status": "invalidated", "fact_id": "F-1"})),
+            "invalidated F-1"
+        );
+        assert_eq!(
+            render_correction(&json!({"status": "purged", "fact_id": "F-1", "tombstone": "ab"})),
+            "purged F-1 (tombstone ab)"
+        );
+        assert_eq!(
+            render_correction(&json!({"status": "confirmed", "fact_id": "F-2"})),
+            "confirmed F-2"
+        );
+    }
 
     #[test]
     fn import_archive_sends_only_the_options_given_and_renders_what_was_queued() {

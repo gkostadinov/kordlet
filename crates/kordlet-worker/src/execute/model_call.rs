@@ -444,8 +444,10 @@ fn run_in(
             permission: None,
             retrieval_id: None,
             kit: None,
-            route: None,
-            account: None,
+            // The claim's routing decision and reserved account, for the session's start record (rule R9), as an
+            // agent stage's and an evidence answer's carry them; `None` when the claim recorded none.
+            route: super::agent::job_route(spec),
+            account: super::agent::job_account(spec),
             job: kordlet_proc::env::JobVars::default(),
             app_root: None,
             token_deltas: false,
@@ -454,6 +456,9 @@ fn run_in(
             job_id: job.id.clone(),
             confine: (payload.mode == Mode::Workspace).then(|| confinement(host, settings, dir)),
             resume: None,
+            env_allowlist: super::agent::job_env_allowlist(spec),
+            steer_cap: None,
+            subagents: Default::default(),
         },
         ctx,
     );
@@ -731,6 +736,10 @@ fn run_login(host: &WorkerHost, call: &LoginReplay, ctx: &JobCtx) -> LoginOutcom
             job_id: call.title.clone(),
             confine: Some(confine),
             resume: None,
+            // A replay's environment is the stripped one its sandbox chose, as before.
+            env_allowlist: false,
+            steer_cap: None,
+            subagents: Default::default(),
         },
         ctx,
     );
@@ -1063,6 +1072,29 @@ mod tests {
             (out["ok"].as_bool(), out["error"].as_str()),
             (Some(false), Some("model_call_invalid_output"))
         );
+    }
+
+    // A model call's session start records the claim's routing decision and reserved account (rule R9), as an agent
+    // stage's does; a claim that recorded neither leaves both unknown.
+    #[test]
+    fn a_model_calls_start_record_carries_the_claims_route_and_account() {
+        use kordlet_types::session::Known;
+        let rig = rig_with("{\"facts\": []}");
+        let routed = json!({"id": "call-2", "account_id": "acct-1",
+            "routing": {"candidates": ["worker-1"], "route": {"worker_id": "worker-1", "source": "policy",
+                "reason": "single"}}});
+        let out = rig.run(lease(&answer(None), routed));
+        assert_eq!(out["ok"], true, "{out}");
+        let out = rig.run(lease(&answer(None), json!({"id": "call-3"})));
+        assert_eq!(out["ok"], true, "{out}");
+        let seen = rig.drivers.seen.lock().unwrap();
+        let Known::Value(route) = &seen[0].start.route else {
+            panic!("the route is recorded: {:?}", seen[0].start.route)
+        };
+        assert_eq!((route.chosen, route.propensities.as_slice()), (0, &[1.0][..]));
+        assert_eq!(seen[0].start.account, Known::Value("acct-1".into()));
+        assert_eq!(seen[1].start.route, Known::Unknown);
+        assert_eq!(seen[1].start.account, Known::Unknown);
     }
 
     fn rig_with(text: &str) -> super::super::agent::tests::Rig {
