@@ -13,6 +13,9 @@
 //! sealed audit paused (`eval.audit_failed`, journaled as `kit.promotions_set`), with the audit's own plain words and
 //! one action, `resume_promotions`, answered at `POST /api/v2/stops/audit:<scope>/act`; the item clears once the
 //! owner resumed.
+//!
+//! `GET /api/v2/stops/digest` is the daily digest the phone's inbox opens on (`waits_stops`): the owner stops past
+//! their pushed reminders, the last digest sent and when the next may go ([`digest_answer`]).
 
 use axum::Router;
 use axum::extract::State;
@@ -276,6 +279,38 @@ async fn get_stops(State(state): State<AppState>, caller: Identity) -> Result<Re
     Ok(json_reply(StatusCode::OK, &body))
 }
 
+/// The daily digest as the owner's inbox reads it (`GET /api/v2/stops/digest`): the stops that belong in it now, each
+/// with its headline, what it blocks, its button and how long it has been open (`kordlet_controller::push::
+/// digest_stops`); the last digest sent (`last`, its id, day, time and the stops it listed); and when the next one may
+/// go. Pure: the same documents give the same answer.
+pub fn digest_answer(
+    view: &dyn View,
+    last: Option<Value>,
+    schedule: &kordlet_controller::push::DigestSchedule,
+    now: TsUs,
+) -> Value {
+    let waits = view.query(kordlet_domain::entities::wait::OPEN_INDEX, &[IndexArg::from("open")]);
+    let stops = kordlet_controller::push::digest_stops(&waits, now);
+    let last_day = last.as_ref().and_then(|l| l.get("day")).and_then(Value::as_i64);
+    json!({"generated_at": rfc3339(now), "count": stops.len(), "stops": stops, "last": last,
+        "schedule": {"hour": schedule.hour, "utc_offset_minutes": schedule.utc_offset_minutes},
+        "next_at": rfc3339(schedule.next_at(now, last_day))})
+}
+
+async fn get_digest(State(state): State<AppState>, caller: Identity) -> Result<Response, ApiError> {
+    require_owner(&caller)?;
+    let now = state.auth.now();
+    let live = state.controller.live();
+    let schedule = kordlet_controller::push::DigestSchedule::from_config(&state.controller.config().domain);
+    let journal = state.journal.clone();
+    let body = tokio::task::spawn_blocking(move || {
+        digest_answer(&*live, kordlet_controller::push::last_digest(&journal), &schedule, now)
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    Ok(json_reply(StatusCode::OK, &body))
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -290,6 +325,7 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v2/stops", get(get_stops))
+        .route("/api/v2/stops/digest", get(get_digest))
         .route("/api/v2/stops/{id}/act", axum::routing::post(post_act))
 }
 
@@ -301,6 +337,42 @@ mod tests {
     use kordlet_types::FailureClass;
 
     use super::*;
+
+    // DIGEST-DEPLOY-01: the digest the inbox reads lists an open stop past its pushed reminders, with its headline and
+    // button, beside the last digest sent and when the next may go; a stop still in its pushed reminders is not in it.
+    #[test]
+    fn the_digest_lists_the_stops_past_their_reminders_with_the_last_one_sent() {
+        let now = TsUs(1_767_225_600 * TsUs::SECOND + 9 * 3600 * TsUs::SECOND);
+        let mut view = MemView::new();
+        let wait = |id: &str, escalations: u64| kordlet_types::EntityDoc {
+            kind: kordlet_domain::entities::wait::KIND,
+            id: id.into(),
+            rev: 1,
+            status: Some("open".into()),
+            doc: json!({"id": id, "run_id": "run-1", "status": "open", "kind": "owner", "clears_by": "owner",
+                "stop": {"class": "owner.decision", "code": "recovery_stopped", "headline": "Recovery stopped",
+                    "because": "x", "kept": "y", "primary": {"id": "retry", "label": "Retry the step", "tier": 0},
+                    "secondary": [], "blocks": "This card"},
+                "escalations": escalations, "deadline_us": now.0 + 3600 * TsUs::SECOND,
+                "opened_us": now.0 - 3 * 86_400 * TsUs::SECOND}),
+        };
+        view.put_doc(wait("wait-old", 4));
+        view.put_doc(wait("wait-new", 1));
+        let schedule = kordlet_controller::push::DigestSchedule::default();
+        let last = json!({"id": "digest-2025-12-31", "day": 20_453, "stops": ["wait-old"]});
+        let answer = digest_answer(&view, Some(last.clone()), &schedule, now);
+        assert_eq!(answer["count"], 1);
+        assert_eq!(answer["stops"][0]["wait_id"], "wait-old");
+        assert_eq!(answer["stops"][0]["headline"], "Recovery stopped");
+        assert_eq!(answer["stops"][0]["primary"]["id"], "retry");
+        assert_eq!(answer["stops"][0]["open_for_s"], 3 * 86_400);
+        assert_eq!(answer["last"], last);
+        assert_eq!(
+            answer["next_at"],
+            json!(rfc3339(now)),
+            "today's has not gone yet: due now"
+        );
+    }
 
     #[test]
     fn an_open_owner_stop_is_listed_with_its_primary_action_and_a_timer_wait_is_not() {
