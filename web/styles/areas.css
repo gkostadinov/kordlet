@@ -33,6 +33,9 @@
 .machine header { display: flex; gap: var(--space-2); align-items: baseline; flex-wrap: wrap; }
 .machine h3 { margin: 0; }
 .machine p, .machine-harnesses { margin: var(--space-1) 0; }
+.hub h3 { margin: var(--space-3) 0 var(--space-1); }
+.hub-list { list-style: none; padding: 0; display: grid; gap: var(--space-1); }
+.hub-list .pill { margin: 0 var(--space-1); }
 .pill { padding: 0 var(--space-2); border-radius: var(--radius-pill); background: var(--queued-bg); font-size: var(--font-size-sm); }
 .pill.ok { background: var(--success-bg); color: var(--success); }
 .pill.warn { background: var(--attention-bg); color: var(--attention); }
