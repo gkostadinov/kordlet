@@ -788,6 +788,10 @@ pub fn serve_control(
 mod tests {
     use super::*;
 
+    /// How long a test waits for fx to answer: an `open` writes the spent-lease store durably, and with many suites on
+    /// the machine one such write waited behind the others' disk flushes for 30 s. Only a hung fx waits this long.
+    const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
     #[test]
     fn the_custody_configuration_is_strict() {
         let key = kordlet_secrets::sign::Signer::from_seed(&[3; 32]).public_key().to_hex();
@@ -849,12 +853,22 @@ mod tests {
         let served = control.clone();
         std::thread::spawn(move || serve_control(listener, served));
         let frame = sealed(&lease("sess-a"), &seal_key, 1);
-        let opened = kordlet_net::ipc::call(&endpoint, &serde_json::json!({"op": "open", "lease": frame})).unwrap();
+        let opened = kordlet_net::ipc::call_within(
+            &endpoint,
+            &serde_json::json!({"op": "open", "lease": frame}),
+            ANSWER_WAIT,
+        )
+        .unwrap();
         assert_eq!(opened["ok"], true, "{opened}");
         let turn = serde_json::json!({"op": "turn", "session": "sess-a", "attempt": attempt(1), "body": body()});
-        let answered = kordlet_net::ipc::call_within(&endpoint, &turn, std::time::Duration::from_secs(30)).unwrap();
+        let answered = kordlet_net::ipc::call_within(&endpoint, &turn, ANSWER_WAIT).unwrap();
         assert_eq!(answered["ok"], true, "{answered}");
-        let ended = kordlet_net::ipc::call(&endpoint, &serde_json::json!({"op": "end", "session": "sess-a"})).unwrap();
+        let ended = kordlet_net::ipc::call_within(
+            &endpoint,
+            &serde_json::json!({"op": "end", "session": "sess-a"}),
+            ANSWER_WAIT,
+        )
+        .unwrap();
         assert_eq!(ended["usage"]["requests"], 1);
         assert_eq!(server.requests().len(), 1);
         stopper.stop();
@@ -1085,7 +1099,7 @@ except OSError as e:
 
     impl Control {
         fn call(&self, req: &serde_json::Value) -> serde_json::Value {
-            kordlet_net::ipc::call_within(&self.endpoint, req, std::time::Duration::from_secs(30)).unwrap()
+            kordlet_net::ipc::call_within(&self.endpoint, req, ANSWER_WAIT).unwrap()
         }
 
         fn open(&self, lease: serde_json::Value) -> serde_json::Value {
@@ -1539,7 +1553,7 @@ except OSError as e:
                 session: "sess-a".into(),
                 attempt: attempt(n),
             }),
-            timeout: std::time::Duration::from_secs(20),
+            timeout: ANSWER_WAIT,
         };
         let messages = [kordlet_exec::apiloop::engine::Message::User("change it".into())];
         let tools = kordlet_exec::apiloop::transport::Tools::Loop(&[]);

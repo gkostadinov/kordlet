@@ -3268,22 +3268,17 @@ pub(crate) mod tests {
         linked_worker_sharing(dir, fake, net, gate, slots, Arc::new(AtomicUsize::new(1)), time)
     }
 
-    /// [`linked_worker`] with a machine governor, on a clock that runs only as far as `cap` lets it
-    /// ([`CappedWaiter`]); the clock starts at `cap`'s value less a minute.
+    /// [`linked_worker`] with a machine governor, on the paced clock `time`.
     fn governed_worker(
         dir: &std::path::Path,
         fake: &Arc<FakeController>,
         net: &Arc<crate::link::fake::FakeLink>,
         gate: &Gate,
         machine: Arc<crate::governor::Machine>,
-        cap: &Arc<std::sync::atomic::AtomicI64>,
+        time: &Paced,
     ) -> (Arc<AtomicBool>, std::thread::JoinHandle<ExitReason>) {
-        let clock = ManualClock::at_secs(cap.load(Ordering::SeqCst) / 1_000_000 - 60);
-        let mut d = deps(fake, &clock, Box::new(gate.clone()), false);
-        d.waiter = Arc::new(CappedWaiter {
-            clock: clock.clone(),
-            cap: cap.clone(),
-        });
+        let mut d = deps(fake, &time.clock, Box::new(gate.clone()), false);
+        d.waiter = time.waiter();
         let spool = crate::spool::Spool::open(&dir.join("spool"), 1).unwrap().in_memory();
         d.link = Some(LinkDeps {
             client: LinkClient::new("worker-1", net.clone(), spool),
@@ -3593,11 +3588,13 @@ pub(crate) mod tests {
             ))
         };
         let gate = Gate::default();
-        let cap = Arc::new(std::sync::atomic::AtomicI64::new(1_000_060 * 1_000_000));
-        let minute = || CappedWaiter::allow(&cap, 60);
-        let (stop, worker) = governed_worker(dir.path(), &fake, &net, &gate, machine.clone(), &cap);
+        // The clock moves only while the test waits and the worker's waits caught up with it ([`Paced`]): on a
+        // loaded machine a minute let run at once could be used up by the worker's other waits before it beat twice.
+        let time = Paced::at_secs(1_000_000);
+        let wait_until = |secs: u64, cond: &dyn Fn() -> bool| time.wait_until(secs, cond);
+        let (stop, worker) = governed_worker(dir.path(), &fake, &net, &gate, machine.clone(), &time);
         assert!(
-            wait_until(10, || net.bodies("/beat").len() >= 2),
+            wait_until(10, &|| net.bodies("/beat").len() >= 2),
             "it beats with the flag off"
         );
         assert!(
@@ -3607,7 +3604,6 @@ pub(crate) mod tests {
             "off: no governor in the beats"
         );
         net.slots.store(true, Ordering::SeqCst);
-        minute();
         let closed_beat = || {
             net.bodies("/beat").iter().any(|b| {
                 let g = &b["telemetry"]["governor"];
@@ -3620,19 +3616,18 @@ pub(crate) mod tests {
             })
         };
         assert!(
-            wait_until(10, closed_beat),
+            wait_until(10, &closed_beat),
             "on: the closed governor offers no free slot"
         );
         net.queue("offer", json!({"offer_id": "offer-0", "ttl_ms": 1_000_000_000u64}));
         fake.answer("/claim", Ok(json!({ "job": far_job("j1") })));
         let beats = net.bodies("/beat").len();
-        minute();
         assert!(
-            wait_until(10, || net.bodies("/beat").len() >= beats + 2),
+            wait_until(10, &|| net.bodies("/beat").len() >= beats + 2),
             "the worker went on beating past the offer"
         );
         assert!(
-            !wait_until(1, || gate.running.load(Ordering::SeqCst) > 0),
+            !wait_until(1, &|| gate.running.load(Ordering::SeqCst) > 0),
             "no offer is taken while the governor is closed"
         );
         assert!(net.bodies("/accept").is_empty(), "the offer was not accepted");
@@ -3642,26 +3637,25 @@ pub(crate) mod tests {
         // governor is still closed and be dropped.
         let since = net.bodies("/beat").len();
         *gauges.lock().unwrap() = Gauges::calm();
-        minute();
         let reopened = || {
             net.bodies("/beat")[since..].iter().any(|b| {
                 let g = &b["telemetry"]["governor"];
                 g.is_object() && g["closed"].is_null() && b["free_slots"] == 1
             })
         };
-        assert!(wait_until(10, reopened), "reopened");
+        assert!(wait_until(10, &reopened), "reopened");
         net.queue("offer", json!({"offer_id": "offer-1", "ttl_ms": 1_000_000_000u64}));
         assert!(
-            wait_until(10, || gate.running.load(Ordering::SeqCst) == 1),
+            wait_until(10, &|| gate.running.load(Ordering::SeqCst) == 1),
             "the next offer is taken"
         );
         assert!(
-            wait_until(10, || awake.load(Ordering::SeqCst) == 1),
+            wait_until(10, &|| awake.load(Ordering::SeqCst) == 1),
             "held awake while the job runs"
         );
         gate.open.store(true, Ordering::SeqCst);
         assert!(
-            wait_until(10, || awake.load(Ordering::SeqCst) == 0),
+            wait_until(10, &|| awake.load(Ordering::SeqCst) == 0),
             "released after it"
         );
         assert!(machine.on());

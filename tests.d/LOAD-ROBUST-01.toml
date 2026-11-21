@@ -3,3 +3,4 @@ package = "LOAD-ROBUST-01"
 
 [added]
 kordlet-compat-v1 = 2
+kordlet-worker = 1

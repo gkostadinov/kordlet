@@ -884,12 +884,35 @@ esac
         drop(dir);
     }
 
+    /// The system runner, keeping the bridge's deadline for the one command named and giving every other command at
+    /// least a minute: those are real processes too, and on a machine running many suites a `sh` reading its
+    /// launcher took longer than the 1 s the timed command is given.
+    struct OnlyTimed(&'static str);
+
+    impl Runner for OnlyTimed {
+        fn run(
+            &self,
+            cmd: &BoundedCommand,
+            sink: &mut dyn kordlet_proc::run::OutputSink,
+            cancel: &CancelToken,
+        ) -> Result<kordlet_proc::run::RunResult, RunError> {
+            let mut cmd = cmd.clone();
+            if cmd.argv.get(2).is_none_or(|a| a != self.0) {
+                cmd.deadline = cmd.deadline.max(Duration::from_secs(60));
+            }
+            SystemRunner.run(&cmd, sink, cancel)
+        }
+    }
+
     #[test]
     fn a_timeout_leaves_an_intent_receipt_and_is_never_retried() {
         let (dir, path) = launcher();
         std::fs::write(dir.path().join("mode"), "slow").unwrap();
         let receipt = dir.path().join("state/hub-registration.json");
-        let mut hub = bridge(&path, None).with_timeout(Duration::from_secs(1));
+        // The registration is what runs out of time (it sleeps 10 s, given 1 s); the discovery before it finishes.
+        let mut hub = bridge(&path, None)
+            .with_timeout(Duration::from_secs(1))
+            .with_runner(Arc::new(OnlyTimed("register")));
         let error = hub.register_persistent("SwarmHub", "worker-w-1", &receipt).unwrap_err();
         assert_eq!(error.0, UNAVAILABLE);
         let record: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();

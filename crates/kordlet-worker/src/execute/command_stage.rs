@@ -591,8 +591,10 @@ pub const MAX_ATLAS_CHARS: usize = 32_000;
 /// `MAX_ENTRIES`).
 const ATLAS_SUBTREES: usize = 200;
 const ATLAS_ENTRIES: usize = 50;
-/// The longest any one Git read of the structure may take.
-const ATLAS_GIT_DEADLINE: Duration = Duration::from_secs(30);
+/// The longest any one Git read of the structure may take. A test build waits longer: its Git is a real process
+/// that, with many suites on the machine, waited behind their disk flushes for more than 30 s, and the atlas was
+/// missing (`crate::execute::agent::tests::PatientRunner`).
+const ATLAS_GIT_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 600 } else { 30 });
 
 /// The length of `value` as Python's `json.dumps(value)` writes it (ASCII only: every non-ASCII character escaped,
 /// one astral character as two escapes).
@@ -961,7 +963,10 @@ mod tests {
         job: &Value,
         exec: &FakeExec,
     ) -> (JobResult, Vec<(String, Value)>) {
-        let git = Git::new(&dir.join("state"));
+        let git = Git::with_runner(
+            &dir.join("state"),
+            Arc::new(crate::execute::agent::tests::PatientRunner),
+        );
         let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
         let sink = events.clone();
         let input = StageInput {

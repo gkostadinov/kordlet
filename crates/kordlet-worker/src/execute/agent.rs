@@ -3918,6 +3918,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// The system runner with a generous deadline: at least [`PatientRunner::FLOOR`] for every command, never less
+    /// than the caller asked for. A test's Git is a real process; on a machine running many suites at once, each with
+    /// its own repositories, one `git worktree add` or `git commit` waited behind the others' full disk flushes for
+    /// longer than `GIT_TIMEOUT` (45 s), and a job failed as `Git command interrupted: timeout` before its session
+    /// started. No test here is about a Git deadline; a command that really hangs still ends at the floor.
+    pub struct PatientRunner;
+
+    impl PatientRunner {
+        pub const FLOOR: Duration = Duration::from_secs(600);
+    }
+
+    impl kordlet_proc::run::Runner for PatientRunner {
+        fn run(
+            &self,
+            cmd: &kordlet_proc::run::BoundedCommand,
+            sink: &mut dyn kordlet_proc::run::OutputSink,
+            cancel: &kordlet_proc::CancelToken,
+        ) -> Result<kordlet_proc::run::RunResult, kordlet_proc::run::RunError> {
+            let mut patient = cmd.clone();
+            patient.deadline = cmd.deadline.max(Self::FLOOR);
+            kordlet_proc::run::SystemRunner.run(&patient, sink, cancel)
+        }
+    }
+
     pub fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -3975,6 +3999,9 @@ pub(crate) mod tests {
             health: Arc::new(NoHealth),
         });
         host.secrets = vec![TOKEN.into(), CANARY.into()];
+        let cfg = host.workspace.config().clone();
+        let patient = kordlet_targets::worktree::checkout::Git::with_runner(&cfg.state, Arc::new(PatientRunner));
+        host.workspace = Workspace::with_git(cfg, patient);
         std::fs::create_dir_all(&host.state).unwrap();
         tune(&mut host);
         Rig {
@@ -5326,6 +5353,8 @@ pub(crate) mod tests {
         first: Mutex<Option<u64>>,
         result_after: Option<(Duration, Arc<Mutex<Option<ExecEventSender>>>)>,
         sent: AtomicBool,
+        /// The CPU time of this process at the last tick of [`working_ticks`].
+        cpu_at_tick: std::sync::atomic::AtomicU64,
     }
 
     impl Clock for LidClock {
@@ -5388,6 +5417,26 @@ pub(crate) mod tests {
 
     fn awake_ticks(clock: &LidClock) {
         clock.awake.fetch_add(500_000, Ordering::SeqCst);
+    }
+
+    /// [`awake_ticks`] only as fast as this process works: a tick waits until the process used at least the CPU time
+    /// that keeps the watchdog's watermark moving over one sample's worth of ticks ([`crate::stall::CPU_MIN_US`] per
+    /// [`crate::stall::CPU_SAMPLE`] of awake time). With plain ticks a starved process (many suites on the machine)
+    /// can use too little CPU between two samples, and its session would be probed and killed as silent while it
+    /// worked.
+    fn working_ticks(clock: &LidClock) {
+        const TICK_US: u64 = 500_000;
+        let per_tick = crate::stall::CPU_MIN_US.div_ceil(crate::stall::CPU_SAMPLE.as_micros() as u64 / TICK_US);
+        let Some(cpu) = kordlet_proc::tree::cpu_time_us(std::process::id()) else {
+            return awake_ticks(clock);
+        };
+        let last = clock.cpu_at_tick.load(Ordering::SeqCst);
+        if last == 0 {
+            clock.cpu_at_tick.store(cpu, Ordering::SeqCst);
+        } else if cpu.saturating_sub(last) >= per_tick {
+            clock.cpu_at_tick.store(cpu, Ordering::SeqCst);
+            clock.awake.fetch_add(TICK_US, Ordering::SeqCst);
+        }
     }
 
     fn asleep_ticks(clock: &LidClock) {
@@ -5595,7 +5644,7 @@ pub(crate) mod tests {
             },
             json!({STALL_WATCHDOG_KEY: true}),
             clock.clone(),
-            awake_ticks,
+            working_ticks,
         );
         stop.store(true, Ordering::SeqCst);
         burner.join().unwrap();
