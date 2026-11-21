@@ -640,6 +640,8 @@ mod tests {
                     entry: serde_json::to_value(&entry).expect("serialises"),
                     queued_at: TsUs(1),
                     delta_ref: None,
+                    merge_step_id: None,
+                    run_id: None,
                 })),
                 actor: "system".into(),
                 cause: None,

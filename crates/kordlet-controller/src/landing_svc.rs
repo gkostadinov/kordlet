@@ -21,8 +21,13 @@
 //! push parks its entry (one owner action) and an entry in conflict waits for the lead session's `landing.resolved`
 //! outside the queue head.
 //!
-//! Not built here: the pull-request path through `forge` and the Python-worker path (their merge and destination
-//! update steps), which the mirror map serves at handback.
+//! The train's production form is the controller-side one (`kordlet_domain::command::landing::board_enqueue`): a card
+//! that reaches its merge step joins its target's train, and its v1 merge step (a pull request through the forge,
+//! or a direct push, on whichever worker v1 picks, Python or Rust) is claimed only once the train lets it into the
+//! target's critical section; the domain follows the step and lets the next entry in. Those entries carry
+//! `merge_step_id` and are not driven here ([`controller_side`]). The service drives only entries it integrates and
+//! pushes itself on a `landing_targets` remote; production puts no card on that path yet (a card landed there has no
+//! merge step and no merge receipt for its run to complete on).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -187,6 +192,13 @@ pub fn delta_of(doc: &Value) -> Delta {
     }
 }
 
+/// Whether an entry is the train's controller-side form (it holds a v1 merge step, `command::landing::board_enqueue`),
+/// which the domain moves as its merge step moves; the service drives only the entries it integrates itself.
+pub fn controller_side(doc: &Value) -> bool {
+    doc.get(kordlet_domain::command::landing::MERGE_STEP)
+        .is_some_and(|s| s.as_str().is_some_and(|s| !s.is_empty()))
+}
+
 /// The actions the entry's last decision named; `observe` when it has none.
 pub fn pending(doc: &Value) -> Vec<LandingAction> {
     doc.get("last_actions")
@@ -264,6 +276,8 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
                 .docs_of(&kordlet_domain::entities::landing::KIND)
                 .into_iter()
                 .map(|d| d.doc)
+                // The controller-side form follows its v1 merge steps in the domain; it has nothing to drive here.
+                .filter(|d| !controller_side(d))
                 .collect();
             docs.sort_by_key(|d| d.get("queued_at").and_then(Value::as_i64).unwrap_or(0));
             for doc in docs {

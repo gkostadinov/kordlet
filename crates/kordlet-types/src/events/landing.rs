@@ -24,6 +24,14 @@ pub struct LandingEnqueued {
     /// The ref on the target's remote that holds the verified delta (the card's branch), when it is not the target.
     #[serde(default)]
     pub delta_ref: Option<String>,
+    /// The controller-side form of the train (P4-05): the v1 merge step the entry holds until it may enter its
+    /// target's critical section. Absent for an entry the landing service integrates and pushes itself, and left out
+    /// of the payload then, so such an entry's payload is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_step_id: Option<String>,
+    /// The run of that merge step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// An entry advanced by one observation.
@@ -97,6 +105,15 @@ mod tests {
                 entry: json!({"id": "land-1", "state": "queued"}),
                 queued_at: TsUs(5),
                 delta_ref: Some("refs/heads/kordlet/card-1".into()),
+                merge_step_id: None,
+                run_id: None,
+            }),
+            LandingEvent::Enqueued(LandingEnqueued {
+                entry: json!({"id": "land-2", "state": "queued"}),
+                queued_at: TsUs(6),
+                delta_ref: None,
+                merge_step_id: Some("job-merge".into()),
+                run_id: Some("run-1".into()),
             }),
             LandingEvent::Advanced(LandingAdvanced {
                 entry_id: "land-1".into(),

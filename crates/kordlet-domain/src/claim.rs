@@ -309,6 +309,10 @@ fn scan(
         if run.is_terminal() && !after_completion(&job) {
             continue;
         }
+        // `LandingTrain`: a merge step waits until its card's entry may enter the target's critical section.
+        if work.with(|c| crate::command::landing::holds(c.view, c.flags, &step)) {
+            continue;
+        }
         if number(&job, "recovery_not_before", 0.0).max(number(&job, "publication_not_before", 0.0)) > now {
             continue;
         }
@@ -498,6 +502,9 @@ fn grant(
     };
     let mut job = dict(&step);
     if status_of(&step) != "queued" || paused(work) || (run.is_terminal() && !after_completion(&job)) {
+        return Ok(no_job(std::mem::take(&mut work.events)));
+    }
+    if work.with(|c| crate::command::landing::holds(c.view, c.flags, &step)) {
         return Ok(no_job(std::mem::take(&mut work.events)));
     }
     let pending_id = object(&job, "routing_pending").get("id").cloned();
