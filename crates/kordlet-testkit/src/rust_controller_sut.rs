@@ -1808,8 +1808,10 @@ mod tests {
         assert_eq!(take_authority(dir.path(), &config).expect("authority is taken"), 1);
 
         let clock: std::sync::Arc<dyn kordlet_types::Clock> = std::sync::Arc::new(kordlet_proc::clock::SystemClock);
-        let journal = kordlet_journal::Journal::open(dir.path(), kordlet_journal::OpenOpts::new(clock.clone()))
-            .expect("the journal opens again");
+        // Opened with the domain's indexes, as `kordlet admin handback` opens it: the handback reads running steps.
+        let mut opened = kordlet_journal::OpenOpts::new(clock.clone());
+        opened.indexes = kordlet_domain::indexes();
+        let journal = kordlet_journal::Journal::open(dir.path(), opened).expect("the journal opens again");
         assert_eq!(journal.readers().epoch().expect("epoch"), 1);
         let first = journal.readers().event(1).expect("read").expect("an event");
         assert_eq!(first.actor, "admin:flip");
