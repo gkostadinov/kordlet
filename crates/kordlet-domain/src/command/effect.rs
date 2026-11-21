@@ -710,7 +710,7 @@ pub fn settle_with(
                             .unwrap_or_default(),
                         Some(&run_id),
                     ));
-                    return Ok(d);
+                    Ok(d)
                 }
                 _ => {
                     d.events = to_owner(
@@ -719,7 +719,7 @@ pub fn settle_with(
                         &reading_back,
                         "the merged pull request could not be verified",
                     );
-                    return Ok(d);
+                    Ok(d)
                 }
             }
         }
