@@ -258,8 +258,10 @@ fn recover_step(work: &mut Work<'_, '_>, seams: &dyn Seams, id: &str) {
         }
     }
     // `PartitionGrace`: a workspace-confined attempt is held disconnected for its grace before it expires and the
-    // fence rises.
-    if status == "running" && deadline_us(work.ctx.view, &step).saturating_add(crate::lease::grace_us(&step)) < now.0 {
+    // fence rises; `Slots`: one whose worker measures its sleep is held suspended for its phase's limit, while the
+    // worker is silent or still holds it.
+    let hold = crate::lease::hold_us(work.ctx.view, &step);
+    if status == "running" && deadline_us(work.ctx.view, &step).saturating_add(hold) < now.0 {
         expire(work, seams, &step, job);
     }
 }
@@ -485,6 +487,81 @@ mod tests {
             step.result.get().and_then(|r| r.get("data")).cloned(),
             Some(json!({"failure": {"category": "lease", "reason": "lease_expired"}}))
         );
+    }
+
+    // `Slots`: an attempt granted to a worker that measures its sleep carries its phase's suspension limit; while the
+    // worker is silent (asleep) the expiry holds it suspended instead of fencing it, up to the limit plus 120 s. A
+    // worker that beats again without the job (it restarted) lets it expire at once.
+    #[test]
+    fn a_suspended_attempt_is_held_up_to_its_limit_and_released_by_a_beat_without_it() {
+        let link = crate::command::link::LINK;
+        let suspended = || {
+            let mut w = world();
+            let mut step = w.view.step("job-1").unwrap();
+            step.ext.insert(
+                crate::lease::SUSPEND_LIMIT_FIELD.into(),
+                json!(crate::lease::suspend_limit_s("implement")),
+            );
+            w.view.put(&step);
+            w
+        };
+        let mut w = suspended();
+        // Asleep 25 minutes: past the 90 s lease, within the 30 minute limit.
+        w.advance(1_500.0);
+        assert!(pass(&mut w, &Fake::default()).is_empty(), "held suspended");
+        let step = w.view.step("job-1").unwrap();
+        assert_eq!(crate::lease::attempt_state(&w.view, &step, w.now), "suspended");
+        // Past the limit plus its margin it expires as v1 would have.
+        w.advance(90.0 + 1_800.0 + 120.0 - 1_500.0 + 1.0);
+        let events = pass(&mut w, &Fake::default());
+        assert!(
+            names(&events).contains(&"job.lease_expired".to_string()),
+            "{:?}",
+            names(&events)
+        );
+        // A beat after the deadline that does not hold the job ends the suspension.
+        let mut w = suspended();
+        w.advance(200.0);
+        let at = w.now.0;
+        w.view.volatile.insert(
+            (link.as_str().into(), "worker-1".into(), "beat".into()),
+            json!({"at": at}),
+        );
+        w.view.volatile.insert(
+            (
+                link.as_str().into(),
+                "worker-1".into(),
+                crate::command::link::HELD.into(),
+            ),
+            json!({"jobs": [], "at": at}),
+        );
+        let events = pass(&mut w, &Fake::default());
+        assert!(
+            names(&events).contains(&"job.lease_expired".to_string()),
+            "{:?}",
+            names(&events)
+        );
+        // One that still holds it keeps it suspended.
+        let mut w = suspended();
+        w.advance(200.0);
+        let at = w.now.0;
+        w.view.volatile.insert(
+            (link.as_str().into(), "worker-1".into(), "beat".into()),
+            json!({"at": at}),
+        );
+        w.view.volatile.insert(
+            (
+                link.as_str().into(),
+                "worker-1".into(),
+                crate::command::link::HELD.into(),
+            ),
+            json!({"jobs": ["job-1"], "at": at}),
+        );
+        assert!(pass(&mut w, &Fake::default()).is_empty());
+        // Without the limit (a v1 grant, or `Slots` off) the attempt expires at its deadline, as before.
+        let mut w = world();
+        w.advance(91.0);
+        assert!(!pass(&mut w, &Fake::default()).is_empty());
     }
 
     #[test]

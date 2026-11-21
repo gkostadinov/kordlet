@@ -134,6 +134,56 @@ pub const MAX_TELEMETRY: usize = 4096;
 /// The volatile key of a worker's last replay attestation (`link`/`<worker id>`).
 pub const REPLAY_ATTESTED: &str = "replay_attested";
 
+/// `Slots`: the volatile key of what a worker's last beat said about its machine (`link`/`<worker id>`):
+/// `{"classes": {"<slot class>": "<reason>"}, "slots": {"<slot class>": n}, "sleep_watch": bool, "at": us}`, the
+/// slot classes its governor has closed with why, its slot counts per class, and whether it measures its sleep. The
+/// scheduler reads it (`sched::lanes`); a beat without it clears it.
+pub const MACHINE: &str = "machine";
+/// `Slots`: the volatile key of the jobs a worker's last beat held, `{"jobs": [ids], "at": us}`. The scheduler reads it
+/// to tell whether an expired attempt's worktree is still in use there, and the expiry whether a suspension holds.
+pub const HELD: &str = "held";
+/// The step field a beat writes when it renews an attempt its worker's sleep had suspended: `{"since_us", "resumed_us",
+/// "slept_us"}` of the last suspension (`slept_us` is what the worker measured, or null).
+pub const SUSPENDED_FIELD: &str = "suspended";
+
+/// The slot classes a machine report may name.
+const SLOT_CLASSES: [&str; 5] = ["interactive", "agent", "command", "heavy", "landing"];
+
+/// What a beat's `telemetry.governor` says about the machine, checked and bounded: closed classes with a short reason
+/// each, slot counts of at most 64 per class, and whether the worker measures its sleep. `None` without one.
+fn machine_report(telemetry: &Value, now: TsUs) -> Option<Value> {
+    let g = telemetry.get("governor")?.as_object()?;
+    let short = |s: &str| {
+        !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'))
+    };
+    let mut classes = Map::new();
+    let mut slots = Map::new();
+    for class in SLOT_CLASSES {
+        if let Some(reason) = g
+            .get("classes")
+            .and_then(|c| c.get(class))
+            .and_then(Value::as_str)
+            .filter(|r| short(r))
+        {
+            classes.insert(class.into(), json!(reason));
+        }
+        if let Some(n) = g.get("slots").and_then(|s| s.get(class)).and_then(Value::as_u64) {
+            slots.insert(class.into(), json!(n.min(64)));
+        }
+    }
+    Some(json!({"classes": classes, "slots": slots,
+        "sleep_watch": g.get("sleep_watch").and_then(Value::as_bool).unwrap_or(false), "at": now.0}))
+}
+
+/// The sleep a beat's `telemetry.slept.slept_us` reports, in microseconds, when it is a sane number.
+fn slept_report(telemetry: &Value) -> Option<u64> {
+    telemetry
+        .get("slept")
+        .and_then(|s| s.get("slept_us"))
+        .and_then(Value::as_u64)
+        .filter(|s| *s > 0 && *s < 30 * 86_400 * 1_000_000)
+}
+
 /// What a beat's telemetry attests for candidate replays, `{"replay": {"os", "egress_enforced", "canary_at_us",
 /// "dedicated_user", "uid"}}`, as kept with the time of the beat; `None` when the beat attests nothing well-formed.
 fn replay_attestation(telemetry: &Value, now: TsUs) -> Option<Value> {
@@ -320,8 +370,9 @@ fn beat(
             continue;
         }
         // Only a live lease is renewed, or a disconnected one within its partition grace (the same attempt
-        // reconnecting); an expired one is the expiry decider's, and a beat never revives it.
-        let grace = u64::try_from(crate::lease::grace_us(&step)).unwrap_or(0);
+        // reconnecting), or a suspended one within its suspension (`Slots`: the worker woke and still holds it); an
+        // expired one is the expiry decider's, and a beat never revives it.
+        let grace = u64::try_from(crate::lease::grace_us(&step).max(crate::lease::suspend_us(&step))).unwrap_or(0);
         let Some(lease) = ctx
             .view
             .lease(job_id)
@@ -329,6 +380,25 @@ fn beat(
         else {
             continue;
         };
+        // A measured sleep moved the attempt to `suspended` past its deadline: the renewal resumes it, and the step
+        // keeps the record of the suspension.
+        if ctx.flags.on(Flag::Slots)
+            && lease.lease_until_us <= now_us
+            && crate::lease::suspend_us(&step) > 0
+            && let Some(slept) = slept_report(&telemetry)
+        {
+            let mut set = Map::new();
+            set.insert(
+                SUSPENDED_FIELD.into(),
+                json!({"since_us": lease.lease_until_us, "resumed_us": now_us, "slept_us": slept}),
+            );
+            d.events.push(crate::view::fields_set(
+                crate::entities::step::KIND,
+                job_id,
+                set,
+                Vec::new(),
+            ));
+        }
         d.leases.push(LeaseOp::Renew {
             step: job_id.clone(),
             attempt: lease.attempt,
@@ -368,6 +438,23 @@ fn beat(
             id: worker_id.to_string(),
             key: ROUTES_ATTESTING.into(),
             value: attesting.then(|| json!({"at": ctx.now.0})),
+        });
+    }
+    // `Slots`: the machine's closed classes, slot counts and sleep measurement, and the jobs it holds, for the
+    // scheduler and the expiry.
+    if ctx.flags.on(Flag::Slots) {
+        d.volatile.push(VolatileOp {
+            kind: LINK,
+            id: worker_id.to_string(),
+            key: MACHINE.into(),
+            value: machine_report(&telemetry, ctx.now),
+        });
+        let jobs: Vec<&str> = held.iter().take(64).map(|(j, _)| j.as_str()).collect();
+        d.volatile.push(VolatileOp {
+            kind: LINK,
+            id: worker_id.to_string(),
+            key: HELD.into(),
+            value: Some(json!({"jobs": jobs, "at": ctx.now.0})),
         });
     }
     let mut telemetry = telemetry.to_string();
@@ -887,6 +974,62 @@ mod tests {
             record["at"],
             json!(NOW / 1_000_000 - ATTESTATION_FRESH_S),
             "never older than it lasts"
+        );
+    }
+
+    // P4-10 `Slots`: a beat keeps what the worker says about its machine (the classes its governor closed, checked
+    // and bounded; its slot counts; whether it measures its sleep) and the jobs it holds. A lease that lapsed while the
+    // machine slept is renewed within the attempt's suspension, and the step keeps the record of the suspension. Off,
+    // nothing is kept.
+    #[test]
+    fn a_slots_beat_keeps_the_machine_and_resumes_an_attempt_its_sleep_suspended() {
+        let mut view = world();
+        let mut s2 = view.step("s2").unwrap();
+        s2.ext.insert(crate::lease::SUSPEND_LIMIT_FIELD.into(), json!(1800));
+        view.put(&s2);
+        let telemetry = json!({"governor": {"closed": "capacity.memory_pressure",
+            "classes": {"agent": "capacity.memory_pressure", "command": "not a reason!", "bogus": "x"},
+            "slots": {"agent": 99, "command": 2}, "sleep_watch": true}, "slept": {"slept_us": 600_000_000}});
+        let cmd = |telemetry: Value| Cmd::Beat {
+            worker_id: "w1".into(),
+            boot: 1,
+            sequence: 1,
+            telemetry,
+            held: vec![("s1".into(), "tok-s1".into()), ("s2".into(), "tok-s2".into())],
+        };
+        let on = Flags::from_iter([Flag::LinkV2, Flag::Slots]);
+        let d = decide(&view, &on, cmd(telemetry.clone())).expect("a beat");
+        let crate::Reply::Link(Reply::Beat { renewed, .. }) = &d.reply else {
+            panic!("{:?}", d.reply)
+        };
+        assert_eq!(
+            renewed,
+            &["s1".to_string(), "s2".to_string()],
+            "the suspended s2 resumes"
+        );
+        let volatile = |key: &str| d.volatile.iter().find(|v| v.key == key).and_then(|v| v.value.clone());
+        assert_eq!(
+            volatile(MACHINE).unwrap(),
+            json!({"classes": {"agent": "capacity.memory_pressure"}, "slots": {"agent": 64, "command": 2},
+                "sleep_watch": true, "at": NOW})
+        );
+        assert_eq!(volatile(HELD).unwrap(), json!({"jobs": ["s1", "s2"], "at": NOW}));
+        let mut folded = view.clone();
+        folded.apply_events(&d.events);
+        let record = folded.step("s2").unwrap().ext.get(SUSPENDED_FIELD).cloned();
+        assert_eq!(
+            record,
+            Some(json!({"since_us": NOW - 1, "resumed_us": NOW, "slept_us": 600_000_000}))
+        );
+        // Off: the lease still resumes (the grant's limit is the attempt's), but nothing about the machine is kept
+        // and no suspension is recorded.
+        let off = Flags::from_iter([Flag::LinkV2]);
+        let d = decide(&view, &off, cmd(telemetry)).expect("a beat");
+        assert!(d.volatile.iter().all(|v| v.key != MACHINE && v.key != HELD));
+        assert!(
+            d.events
+                .iter()
+                .all(|e| !e.event.payload().to_string().contains(SUSPENDED_FIELD))
         );
     }
 }
