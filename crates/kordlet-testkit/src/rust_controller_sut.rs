@@ -1400,6 +1400,24 @@ pub struct FlagDifference {
     pub reason: String,
 }
 
+/// A scenario of a behaviour that exists only behind flags (`[[flag-only]]` in `conformance/matrix.toml`): it runs
+/// only against a system whose controller takes flags (the Rust controller), and only in a run with every one of its
+/// flags on (`cargo xtask conformance --flags a,b` or `--flags all`). Everywhere else it is skipped and reported, so v1
+/// and a run without the flags never see it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlagOnly {
+    pub scenario: String,
+    /// The flags the scenario needs, all of them.
+    pub flags: Vec<String>,
+    /// The systems that may run it: those with the Rust controller unless the entry names them.
+    pub systems: Vec<String>,
+    /// What the flags do that the scenario shows.
+    pub reason: String,
+}
+
+/// The systems whose controller takes flags: the default of a `[[flag-only]]` entry.
+pub const FLAG_SYSTEMS: [&str; 2] = ["rust-controller", "rust"];
+
 /// The parsed `conformance/matrix.toml`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Matrix {
@@ -1408,6 +1426,7 @@ pub struct Matrix {
     pub flagged: Vec<FlaggedDifference>,
     pub gaps: Vec<OpenGap>,
     pub flag_differences: Vec<FlagDifference>,
+    pub flag_only: Vec<FlagOnly>,
 }
 
 impl Matrix {
@@ -1462,6 +1481,25 @@ impl Matrix {
             });
         }
         for item in doc
+            .get("flag-only")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let text = |key: &str| item.get(key).and_then(toml::Value::as_str).map(str::to_string);
+            let systems = strings(item.get("systems"));
+            matrix.flag_only.push(FlagOnly {
+                scenario: text("scenario").ok_or("a flag-only entry needs a scenario")?,
+                flags: strings(item.get("flags")),
+                systems: if systems.is_empty() {
+                    FLAG_SYSTEMS.iter().map(|s| s.to_string()).collect()
+                } else {
+                    systems
+                },
+                reason: text("reason").unwrap_or_default(),
+            });
+        }
+        for item in doc
             .get("open-gap")
             .and_then(toml::Value::as_array)
             .into_iter()
@@ -1491,6 +1529,16 @@ impl Matrix {
         self.flag_differences
             .iter()
             .filter(|d| all || flags.contains(&d.flag))
+            .collect()
+    }
+
+    /// The flag-only scenarios that `sut` does not run with `flags` on: every one on a system that takes no flags,
+    /// and on the others each one that needs a flag the run leaves off (`all` turns every flag on).
+    pub fn flag_only_skipped(&self, sut: &str, flags: &[String]) -> Vec<&FlagOnly> {
+        let all = flags.iter().any(|f| f == "all");
+        self.flag_only
+            .iter()
+            .filter(|f| !f.systems.iter().any(|s| s == sut) || !(all || f.flags.iter().all(|n| flags.contains(n))))
             .collect()
     }
 
@@ -1540,6 +1588,28 @@ mod tests {
                 gap.scenario
             );
         }
+        for only in &matrix.flag_only {
+            let found = known.iter().any(|area| {
+                dir.join("scenarios")
+                    .join(area)
+                    .join(format!("{}.toml", only.scenario))
+                    .is_file()
+            });
+            assert!(found, "the flag-only scenario `{}` does not exist", only.scenario);
+            assert!(!only.flags.is_empty(), "`{}` names no flag", only.scenario);
+            assert!(
+                !only.reason.is_empty(),
+                "`{}` says nothing about the flags",
+                only.scenario
+            );
+            for flag in &only.flags {
+                assert!(
+                    flag.parse::<kordlet_types::Flag>().is_ok(),
+                    "`{}` names the unknown flag `{flag}`",
+                    only.scenario
+                );
+            }
+        }
         for flagged in &matrix.flagged {
             let found = known.iter().any(|area| {
                 dir.join("scenarios")
@@ -1563,6 +1633,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    // A flag-only scenario runs on a Rust controller with all of its flags on, and nowhere else.
+    #[test]
+    fn a_flag_only_scenario_runs_only_on_a_flagged_rust_controller() {
+        let matrix = Matrix::parse(
+            "schema = 1\n[[flag-only]]\nscenario = \"x\"\nflags = [\"effect_reconcile\", \"waits_stops\"]\nreason = \"r\"\n\
+             [[flag-only]]\nscenario = \"y\"\nflags = [\"landing_train\"]\nsystems = [\"rust\"]\nreason = \"r\"\n",
+        )
+        .expect("parses");
+        let flags = |list: &[&str]| list.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        let skipped = |sut: &str, on: &[&str]| -> Vec<String> {
+            matrix
+                .flag_only_skipped(sut, &flags(on))
+                .iter()
+                .map(|f| f.scenario.clone())
+                .collect()
+        };
+        assert_eq!(matrix.flag_only[0].systems, ["rust-controller", "rust"]);
+        assert_eq!(skipped("python", &["all"]), ["x", "y"], "v1 takes no flags");
+        assert_eq!(skipped("rust-controller", &[]), ["x", "y"]);
+        assert_eq!(
+            skipped("rust-controller", &["effect_reconcile"]),
+            ["x", "y"],
+            "every flag is needed"
+        );
+        assert_eq!(
+            skipped("rust-controller", &["effect_reconcile", "waits_stops", "landing_train"]),
+            ["y"]
+        );
+        assert!(skipped("rust", &["all"]).is_empty());
     }
 
     #[test]

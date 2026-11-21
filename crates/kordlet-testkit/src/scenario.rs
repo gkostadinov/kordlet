@@ -220,10 +220,18 @@ pub struct ProviderScript {
     /// Variables whose presence and value the run records in the fake's log (D-4).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub report_env: Vec<String>,
+    /// `${name}` in `lines` takes the scenario variable's value as it is when the CLI runs (one saved by an earlier
+    /// step, such as a run id the answer must name). A name not known yet stays as written.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vars: bool,
 }
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Values the runner fills in before the system under test starts.
@@ -947,6 +955,35 @@ pub fn substitute_text(s: &str, vars: &BTreeMap<String, Value>) -> Result<String
     Ok(out)
 }
 
+/// Replaces `${name}` in a text for every variable that is known, and leaves any other `${...}` (a fake CLI's own
+/// `${session_id}`, a variable not saved yet) as written.
+pub fn fill_known(s: &str, vars: &BTreeMap<String, Value>) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let found = after
+            .find('}')
+            .and_then(|end| vars.get(&after[..end]).map(|v| (end, v)));
+        match found {
+            Some((end, value)) => {
+                match value {
+                    Value::String(text) => out.push_str(text),
+                    other => out.push_str(&other.to_string()),
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str("${");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 // ------------------------------------------------------------------------------------------------- running
 
 /// Where the runner finds what it needs.
@@ -1231,7 +1268,7 @@ impl Runner<'_> {
             self.sut
                 .at_boundary(i, steps)
                 .map_err(|e| vec![format!("before step {}: {e}", i + 1)])?;
-            if let Err(e) = self.step(step) {
+            if let Err(e) = self.step(step).and_then(|()| self.fill_scripts()) {
                 let label = step
                     .id
                     .clone()
@@ -1317,6 +1354,31 @@ impl Runner<'_> {
             }
             _ => {}
         }
+    }
+
+    /// Writes the provider turns that take variables (`vars = true`) again with the variables known now, so the next
+    /// run of a fake CLI answers with them.
+    fn fill_scripts(&self) -> Result<(), String> {
+        if !self.scenario.provider_script.iter().any(|p| p.vars) {
+            return Ok(());
+        }
+        for (cli, exe) in &self.fake_clis {
+            let turns: Vec<ProviderScript> = self
+                .scenario
+                .provider_script
+                .iter()
+                .filter(|p| &p.cli == cli)
+                .map(|p| {
+                    let mut turn = p.clone();
+                    if turn.vars {
+                        turn.lines = turn.lines.iter().map(|l| fill_known(l, &self.vars)).collect();
+                    }
+                    turn
+                })
+                .collect();
+            crate::fake_cli::claude::rewrite_turns(exe, turns).map_err(|e| format!("fake {cli}: {e}"))?;
+        }
+        Ok(())
     }
 
     fn step(&mut self, step: &Step) -> Result<(), String> {
@@ -1940,6 +2002,22 @@ mod tests {
             json!({"id": "run-1", "path": "/runs/run-1/x", "n": 3, "lit": "${run}"})
         );
         assert!(substitute(&json!("${missing}"), &vars).is_err());
+    }
+
+    // A provider turn that takes variables fills the known ones and leaves the fake's own and unknown ones alone.
+    #[test]
+    fn provider_lines_fill_only_known_variables() {
+        let mut vars = BTreeMap::new();
+        vars.insert("run".to_string(), json!("run-1"));
+        vars.insert("n".to_string(), json!(3));
+        assert_eq!(
+            fill_known(
+                r#"{"ref":"codex/kordlet/${run}","n":${n},"s":"${session_id}","x":"${later}"}"#,
+                &vars
+            ),
+            r#"{"ref":"codex/kordlet/run-1","n":3,"s":"${session_id}","x":"${later}"}"#
+        );
+        assert_eq!(fill_known("${run", &vars), "${run", "an unclosed name stays");
     }
 
     #[test]

@@ -92,6 +92,7 @@ A `[[provider_script]]` entry is one recorded provider turn that the fake CLI of
 | `stderr`, `exit_code`, `delay_ms` (a wait before the last line), `times` (uses, 0 for unlimited) | |
 | `pad_bytes` | Filler characters inserted after the first `"text":"` of the last line, for a line too long to write inline |
 | `report_env` | Variable names; the run records in the fake's log which of them were set, with their values |
+| `vars` | `true`: `${name}` in `lines` takes the scenario variable's value as it is when the CLI runs (after each step the turn is written again with the variables known then), for an answer that must name something the run created, such as a forge read that names the run's source branch. Names not known yet, and the fake's own `${session_id}` and `${cwd}`, stay as written |
 | `on_request` | `[[provider_script.on_request]]` entries of a stateful session: `method` (a Codex app-server method such as `turn/interrupt`, `turn/steer`, `thread/start` or a rate-limit read; or a Claude control request subtype such as `interrupt` or `remote_control`), `result` or `error`, and `notify` lines written after the answer. A run whose arguments match the turn's `when_argv` takes them, each once, in order, before the default answer |
 
 The fake Claude CLI's `--help` lacks the stream-json input flags, and process workers enroll their harnesses with
@@ -197,6 +198,12 @@ functions that need a controller (`controller.eligible`, `ci_recovery.validate_d
 | `rust` | Rust | Rust |
 
 The Python system under test needs `python3` (or `KORDLET_PYTHON`) and `git` on the path.
+
+`conformance/matrix.toml` says which areas each system runs and which scenarios it skips: a `[[flagged-difference]]`
+(v1's behaviour is the defect), an `[[open-gap]]` (a known parity defect), a `[[flag-difference]]` (skipped while the
+named flag is on) and a `[[flag-only]]` (a behaviour that exists only behind flags: it runs only against a system with
+the Rust controller, or the `systems` it names, and only with every one of its `flags` on, as in
+`cargo xtask conformance --sut rust-controller --area publication --flags effect_reconcile,waits_stops`).
 
 ## Drills
 

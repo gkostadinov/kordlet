@@ -1,0 +1,197 @@
+name = "a-merge-the-read-back-proves-absent-is-merged-again-once"
+area = "publication"
+description = """
+Flags effect_reconcile and waits_stops. A merge step's worker answers that its merge failed without saying what it
+left behind, so the merge's outcome is uncertain. Instead of stopping for the owner, the run is parked on a read-back:
+the controller reads the pull requests from the run's own source branch back through the project's forge access, and
+from the two-minute read on takes "none, in a readable repository that is no fork" as proof that nothing was merged.
+Because the worker itself answered (it is no longer acting), the same merge step is merged again once, as a new
+attempt with an effect of its own, and that merge completes the card."""
+guarantees = [3, 4]
+covers = [
+  "swarmhub/publication.py::reconcile",
+]
+
+[fixture.projects.demo]
+authorization = "Local publication fixture only"
+allowed_harnesses = ["codex", "claude"]
+test_commands = [["test-fixture"]]
+merge_commands = [["@adapter:github-merge"]]
+merge_enabled = true
+merge_branches = ["main"]
+max_attempts = 1
+max_repairs = 0
+completion_action = "merge"
+github_repo = "acme/demo"
+github_cli = "${workdir}/bin/codex"
+merge_policy = "pull_request"
+merge_worker = "worker-1"
+
+[fixture.projects.idle]
+authorization = "Idle project for the worker that hosts the scripted forge reader"
+allowed_harnesses = ["codex"]
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "idle"
+files = { "check.py" = "print('ok')\n" }
+
+[[fixture.workers]]
+id = "worker-1"
+projects = ["demo"]
+extra = { capabilities = ["github-pr-merge-v1"], publication_scopes = [{ repo = "acme/demo", branches = ["main"], policy = "pull_request" }] }
+
+[[fixture.workers]]
+id = "idle"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex"]
+projects = ["idle"]
+
+# The read-back: no pull request from the run's own source branch into main.
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/acme/demo/pulls?state=all"]
+forbid_argv = ["--method", "--input"]
+times = 0
+lines = ["[]"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/acme/demo/branches"]
+forbid_argv = ["--method", "--input"]
+times = 0
+lines = ["[{\"name\":\"main\",\"protected\":false}]"]
+
+[[provider_script]]
+cli = "codex"
+stage = "gh"
+when_argv = ["repos/acme/demo"]
+forbid_argv = ["--method", "--input"]
+times = 0
+lines = ["{\"full_name\":\"acme/demo\",\"default_branch\":\"main\",\"fork\":false}"]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", description = "Add the export", autopilot = false, lane = "plan", target_branch = "main" }
+save = { card = "/id", run = "/run_id" }
+
+[[step]]
+as = "worker:worker-1"
+path = "/api/v1/workers/worker-1/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "plan" }]
+
+[[step]]
+as = "worker:worker-1"
+path = "/api/v1/workers/worker-1/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "{\"summary\":\"Plan\",\"tasks\":[{\"id\":\"task\",\"title\":\"Task\",\"prompt\":\"Implement\",\"harness\":\"claude\",\"depends_on\":[]}]}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "implement" }
+
+[[step]]
+as = "worker:worker-1"
+path = "/api/v1/workers/worker-1/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "implement" }]
+
+[[step]]
+as = "worker:worker-1"
+path = "/api/v1/workers/worker-1/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Finished", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "test" }
+
+[[step]]
+as = "worker:worker-1"
+path = "/api/v1/workers/worker-1/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "test" }]
+
+[[step]]
+as = "worker:worker-1"
+path = "/api/v1/workers/worker-1/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "Finished", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["test-fixture"], returncode = 0 }] } } }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "review" }
+
+[[step]]
+as = "worker:worker-1"
+path = "/api/v1/workers/worker-1/claim"
+body = {}
+save = { job = "/job/id", token = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "review" }]
+
+[[step]]
+as = "worker:worker-1"
+path = "/api/v1/workers/worker-1/complete"
+body = { job_id = "${job}", lease_token = "${token}", result = { ok = true, summary = "{\"approved\":true,\"summary\":\"Exact source reviewed\"}", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } } }
+
+[[step]]
+path = "/api/v1/cards/${card}/move"
+body = { lane = "done" }
+
+[[step]]
+as = "worker:worker-1"
+path = "/api/v1/workers/worker-1/claim"
+body = {}
+save = { mjob = "/job/id", mtoken = "/job/lease_token" }
+expect = [{ pointer = "/job/stage", equals = "merge" }, { pointer = "/job/attempt", equals = 1 }]
+
+# The worker answers that the merge failed, and nothing says what it left behind.
+[[step]]
+as = "worker:worker-1"
+path = "/api/v1/workers/worker-1/complete"
+body = { job_id = "${mjob}", lease_token = "${mtoken}", result = { ok = false, error = "merge_failed", summary = "The merge helper lost its connection to the forge", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["@adapter:github-merge"], returncode = 1 }] } } }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [{ pointer = "/status", equals = "parked" }, { pointer = "/jobs/[id=${mjob}]/0/status", one_of = ["failed", "blocked"] }]
+
+# An absence is proof only from the two-minute read on; then the merge is queued again as its second attempt.
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "200s", until = [{ pointer = "/jobs/[id=${mjob}]/0/status", equals = "queued" }] }
+
+[[step]]
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [{ pointer = "/jobs/[stage=merge]", len = 1 }, { pointer = "/jobs/[id=${mjob}]/0/publication_pending", exists = false }]
+
+[[step]]
+as = "worker:worker-1"
+path = "/api/v1/workers/worker-1/claim"
+body = {}
+save = { rjob = "/job/id", rtoken = "/job/lease_token" }
+expect = [{ pointer = "/job/id", equals = "${mjob}" }, { pointer = "/job/stage", equals = "merge" }, { pointer = "/job/attempt", equals = 2 }]
+
+[[step]]
+as = "worker:worker-1"
+path = "/api/v1/workers/worker-1/complete"
+body = { job_id = "${rjob}", lease_token = "${rtoken}", result = { ok = true, summary = "Merged the verified head", data = { git = { base_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, commands = [{ argv = ["@adapter:github-merge"], returncode = 0 }], merge = { merged = true, target_branch = "main", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", pr_number = 8, pr_url = "https://github.com/acme/demo/pull/8", verified_via = "github_api", merge_commit = "cccccccccccccccccccccccccccccccccccccccc", tree = "dddddddddddddddddddddddddddddddddddddddd" } } } }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/cards/${card}"
+pointer = "/lane"
+equals = "done"
+
+[[expect]]
+get = "/api/v1/events?after=0"
+pointer = "/events/[kind=publication.reconciled]"
+len = 0

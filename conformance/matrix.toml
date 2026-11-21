@@ -329,3 +329,22 @@ reason = "the lead takes Claude Code over the planner's Codex on most cards, so 
 scenario = "a-blocked-merge-failure-reaches-the-question-bounded-and-without-private-fields"
 flag = "waits_stops"
 reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror, and the question still gets the bounded facts"
+
+# A `[[flag-only]]` scenario shows a behaviour that exists only behind flags, so v1 has no expectation for it. It runs
+# only against a system with the Rust controller (`systems` narrows that) and only in a run with every flag it names
+# on (`cargo xtask conformance --flags a,b` or `--flags all`); everywhere else it is skipped and reported.
+
+[[flag-only]]
+scenario = "a-merge-whose-answer-was-lost-is-read-back-merged-and-verified"
+flags = ["effect_reconcile", "waits_stops"]
+reason = "an uncertain merge is read back through the forge before any owner stop; a merged pull request of the verified head is verified as the owner's reconciliation would"
+
+[[flag-only]]
+scenario = "a-merge-the-read-back-proves-absent-is-merged-again-once"
+flags = ["effect_reconcile", "waits_stops"]
+reason = "an uncertain merge is read back through the forge before any owner stop; a proven absence after the worker's own answer merges again once as a new effect"
+
+[[flag-only]]
+scenario = "two-verified-cards-for-one-branch-merge-one-at-a-time-in-queue-order"
+flags = ["landing_train"]
+reason = "verified cards join their branch's landing train, which hands out one merge step per branch at a time, in queue order"
