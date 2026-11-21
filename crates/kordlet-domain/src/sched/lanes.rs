@@ -381,7 +381,7 @@ pub fn schedule(
         .filter(|(_, doc)| ready(view, doc, now))
         .collect();
     // A stable sort: ties keep the queue's own order (v1's scan order), never the random step id.
-    ready_steps.sort_by(|(_, a), (_, b)| (lane_of(a), ready_at(a)).cmp(&(lane_of(b), ready_at(b))));
+    ready_steps.sort_by_key(|(_, doc)| (lane_of(doc), ready_at(doc)));
     // Free slots and load per node, from what runs now.
     let running = view.running_steps();
     let mut free: BTreeMap<String, BTreeMap<SlotClass, u32>> = BTreeMap::new();
