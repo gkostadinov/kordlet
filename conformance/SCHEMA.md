@@ -232,9 +232,11 @@ at different steps and replays exactly. `--seed <n>` sets it; without one the ru
 prints it. Every scenario prints the boundary chosen, and a failed one adds a line with the procedure's notes and the
 command that replays it. The process workers keep running across the move, and the two controllers share one clock.
 Both procedures pause the controller (v1 records `controller.paused` and `controller.resumed` events); the runner
-resumes it afterwards unless the scenario had paused it itself. A flip boundary where a job is in its publication or
-deploy critical section is passed over, because the flip waits for such a job and a scripted worker cannot finish it
-while the runner waits; the move happens at the next boundary without one, and the report says so. A scenario whose
+resumes it afterwards unless the scenario had paused it itself. A boundary where a job is in its publication or
+deploy critical section (a merge or deploy step runs) is passed over, because the flip waits for such a job, the
+handback refuses while one runs, and a scripted worker cannot finish it while the runner waits; the move happens at
+the next boundary without one, and the report says so. A drill skips every `[[flag-only]]` scenario and reports it:
+part of each drilled scenario runs on v1's controller, which has none of their behaviours. A scenario whose
 steps rely on state v1's controller keeps only in memory (its authentication rate windows, which any restart of
 either controller clears) names them with `memory_steps = [first, last]`; a boundary before any step from `first + 1`
 to `last` moves to the one before step `last + 1`.
