@@ -434,6 +434,12 @@ pub const V1_REASONS: &[(&str, FailureClass, &str)] = &[
     ("dependency_merge_conflict", Code, "merge_conflict"),
     ("ci_failed", Code, "ci_failed"),
     ("ci_no_source_progress", Code, "no_progress"),
+    // Reasons v1 never wrote, reported beside v1's category for the incident regression set (ARCHITECTURE.md 7.5): a
+    // check whose runner collected no tests, an agent whose final message says it was blocked, and an implementation
+    // that left its base unchanged (flag `ChangeRequired`). Each result also carries its exact `data.failure_code`.
+    ("zero_tests_collected", Env, "zero_tests_collected"),
+    ("agent_blocked", Code, "no_progress"),
+    ("no_source_change", Code, "no_progress"),
     // Destination.
     ("destination_changed", Destination, "moved"),
     // Recovery's own configuration.

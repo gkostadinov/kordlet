@@ -4,8 +4,9 @@
 //! exactly; model text supplies no argv. `@adapter:<name>` expands through the local adapter registry and accepts no
 //! dynamic arguments; `@python` resolves to the dependency or runtime Python. Each command is a live `command` entry;
 //! the result carries an exact receipt (`argv`, `returncode`, `duration_s`, `error`) and a bounded redacted tail. A
-//! non-zero exit fails the stage, so a test runner that collected nothing (pytest exit 5) is a failure, and a test
-//! run that changed tracked source is not a verified snapshot.
+//! non-zero exit fails the stage, so a test runner that collected nothing (pytest exit 5) is a failure; so is a known
+//! runner that exits 0 while its own summary says it collected zero tests ([`Collected`], `env.zero_tests_collected`);
+//! and a test run that changed tracked source is not a verified snapshot.
 //!
 //! The merge and deploy stages share [`enrolled`], [`run_commands`] and [`destination_moved`]; their own proofs
 //! (merge receipts, health checks) belong to their stage modules.
@@ -404,8 +405,175 @@ fn capitalized(stage: &str) -> String {
     }
 }
 
+/// The reason a run that collected no tests reports, and its failure code (`env.zero_tests_collected`).
+pub const ZERO_TESTS_REASON: &str = "zero_tests_collected";
+pub const ZERO_TESTS_CODE: &str = "env.zero_tests_collected";
+
+/// How many tests a command's output says its test runner collected, read line by line from the runners whose
+/// summary lines are known: libtest (`cargo test`: `running N tests`), nextest (`Starting N tests across`), pytest
+/// (`collected N items`, `/ N selected`, `no tests ran`), unittest (`Ran N tests in`), `node --test` (`# tests N`,
+/// `ℹ tests N`), Jest (`Tests: ... N total`, `No tests found, exiting with code 0`), Vitest (`Tests  N passed (N)`,
+/// `No test files found, exiting with code 0`), `go test` (`ok  \t<pkg>`, `[no tests to run]`, `[no test files]`)
+/// and XCTest, xcodebuild and Swift Testing (`Executed N tests`, `Test run with N tests`). A command whose output
+/// names none of them is not read at all ([`Collected::zero`] is `false`), so a project whose checks are not one of
+/// these runners is judged exactly as before. Counts add up over the whole output: a workspace whose doc tests
+/// collect nothing beside unit tests that ran is not zero. Lines are read without terminal colours.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Collected {
+    /// Some runner's summary line was seen.
+    pub recognised: bool,
+    /// The tests those lines say were collected.
+    pub total: u64,
+}
+
+impl Collected {
+    /// Reads one line of output.
+    pub fn line(&mut self, raw: &str) {
+        let plain = strip_colours(raw);
+        // `go test` writes its package lines with tabs: `ok  \t<pkg>\t0.1s` and `?   \t<pkg>\t[no test files]`.
+        if plain.starts_with("ok  \t") || plain.starts_with("ok \t") {
+            self.recognised = true;
+            if !plain.contains("[no tests to run]") {
+                self.total += 1;
+            }
+            return;
+        }
+        if plain.starts_with("?   \t") && plain.contains("[no test files]") {
+            self.recognised = true;
+            return;
+        }
+        let text = plain
+            .trim()
+            .trim_start_matches(['✔', '✓', '✗', '✘', '◇', '▶', '⏵', '•'])
+            .trim_matches('=')
+            .trim();
+        let lower = text.to_lowercase();
+        let words: Vec<&str> = lower.split_whitespace().collect();
+        let number = |i: usize| words.get(i).and_then(|w| w.trim_end_matches(',').parse::<u64>().ok());
+        let tests_word = |i: usize| words.get(i).is_some_and(|w| matches!(*w, "test" | "tests"));
+        let mut count = |n: u64| {
+            self.recognised = true;
+            self.total = self.total.saturating_add(n);
+        };
+        match words.as_slice() {
+            // libtest: `running 3 tests`, `running 1 test`.
+            ["running", _, _] if tests_word(2) => {
+                if let Some(n) = number(1) {
+                    count(n);
+                }
+            }
+            // nextest: `Starting 3 tests across 2 binaries (1 test skipped)`.
+            ["starting", _, _, "across", ..] if tests_word(2) => {
+                if let Some(n) = number(1) {
+                    count(n);
+                }
+            }
+            // unittest: `Ran 3 tests in 0.001s`.
+            ["ran", _, _, "in", ..] if tests_word(2) => {
+                if let Some(n) = number(1) {
+                    count(n);
+                }
+            }
+            // XCTest and xcodebuild: `Executed 3 tests, with 0 failures (0 unexpected) in 0.01 (0.02) seconds`.
+            ["executed", _, _, ..] if words.get(2).is_some_and(|w| matches!(*w, "test," | "tests,")) => {
+                if let Some(n) = number(1) {
+                    count(n);
+                }
+            }
+            // Swift Testing: `Test run with 3 tests passed after 0.01 seconds.`
+            ["test", "run", "with", _, _, ..] if tests_word(4) => {
+                if let Some(n) = number(3) {
+                    count(n);
+                }
+            }
+            // pytest: `collected 3 items`, `collected 3 items / 3 deselected / 0 selected`.
+            ["collected", _, "item" | "items", ..] => {
+                let selected = words
+                    .windows(2)
+                    .find(|w| w[1] == "selected")
+                    .and_then(|w| w[0].parse::<u64>().ok());
+                if let Some(n) = selected.or_else(|| number(1)) {
+                    count(n);
+                }
+            }
+            // `node --test`: TAP `# tests 3` and the spec reporter's `ℹ tests 3`.
+            ["#" | "ℹ", "tests", _] => {
+                if let Some(n) = number(2) {
+                    count(n);
+                }
+            }
+            // Jest: `Tests:       1 failed, 2 passed, 3 total`.
+            ["tests:", .., _, "total"] => {
+                if let Some(n) = number(words.len() - 2) {
+                    count(n);
+                }
+            }
+            // Vitest: `Tests  2 passed (2)`, `Tests  1 failed | 2 passed (3)`.
+            ["tests", .., last] if last.starts_with('(') && last.ends_with(')') => {
+                if let Ok(n) = last.trim_matches(['(', ')']).parse::<u64>() {
+                    count(n);
+                }
+            }
+            _ => {
+                // pytest `no tests ran in 0.01s`; Jest `No tests found, exiting with code 0`; Vitest `No test files
+                // found, exiting with code 0`. Each is the runner's own statement that it collected nothing.
+                if lower.starts_with("no tests ran")
+                    || lower.starts_with("no tests found, exiting with code")
+                    || lower.starts_with("no test files found, exiting with code")
+                {
+                    count(0);
+                }
+            }
+        }
+    }
+
+    /// The output is a known runner's and it collected no test.
+    pub fn zero(&self) -> bool {
+        self.recognised && self.total == 0
+    }
+}
+
+/// `text` without terminal escape sequences (`ESC [` parameters, intermediates, a final byte).
+fn strip_colours(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            while chars.next_if(|c| ('\u{30}'..='\u{3f}').contains(c)).is_some() {}
+            while chars.next_if(|c| ('\u{20}'..='\u{2f}').contains(c)).is_some() {}
+            chars.next_if(|c| ('\u{40}'..='\u{7e}').contains(c));
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Fails `result` because command `index` (1-based) of `stage` exited 0 while its runner collected no tests: nothing
+/// was verified. The reason is plain, the code is `env.zero_tests_collected`, and v1's category is `code`, so a v1
+/// controller routes it as the failed check it is.
+pub fn zero_tests_failure(result: &mut JobResult, stage: &str, index: usize, tail: &[String]) {
+    result.ok = false;
+    result.extra.insert("error".into(), json!(ZERO_TESTS_REASON));
+    result.summary = format!(
+        "{} command {index} collected no tests: its test runner reported zero tests, so nothing was verified. Check \
+         the command's test filter and discovery path.\n{}",
+        capitalized(stage),
+        tail.join("\n")
+    );
+    let d = data(result);
+    d.insert(
+        "failure".into(),
+        json!({"category": "code", "reason": ZERO_TESTS_REASON,
+               "message": "The test runner collected no tests"}),
+    );
+    d.insert("failure_code".into(), json!(ZERO_TESTS_CODE));
+}
+
 /// Runs the enrolled commands in order under one stage deadline. Returns `false` (with `result` filled) when one
-/// failed or could not start; `extra_env` is added for every command (merge adapter variables).
+/// failed or could not start; `extra_env` is added for every command (merge adapter variables). In the test stage a
+/// command that exits 0 while its runner collected no tests ([`Collected`]) fails the stage too.
 pub fn run_commands(
     input: &StageInput<'_>,
     expected: &[Vec<String>],
@@ -466,6 +634,7 @@ pub fn run_commands(
             &feed_id(&job_id, &stage, index, input.clock.now().0),
         );
         let mut tail: Vec<String> = Vec::new();
+        let mut collected = Collected::default();
         let outcome = input.exec.run(
             &req,
             &mut |_, line| {
@@ -474,6 +643,7 @@ pub fn run_commands(
                 if tail.len() > TAIL_LINES {
                     tail.remove(0);
                 }
+                collected.line(line);
                 feed.line(line);
             },
             input.cancelled,
@@ -529,6 +699,11 @@ pub fn run_commands(
                 index + 1,
                 tail.join("\n")
             );
+            return Ok(false);
+        }
+        // A run that collects zero tests is a failure, also when the runner exits 0 (a filter that matches nothing).
+        if stage == "test" && collected.zero() {
+            zero_tests_failure(result, &stage, index + 1, &tail);
             return Ok(false);
         }
     }
@@ -1182,6 +1357,125 @@ mod tests {
         assert!(!result.summary.contains("hunter2-secret-value"));
         assert_eq!(exec.calls.lock().unwrap().len(), 2);
         assert_eq!(result.extra["data"]["commands"][1]["returncode"], 5);
+    }
+
+    // Incident `zero-tests-collected`: each known runner's summary is read for how many tests it collected; output
+    // that names no runner is not read; counts add up over the whole output.
+    #[test]
+    fn each_known_runners_summary_says_how_many_tests_it_collected() {
+        let read = |lines: &[&str]| {
+            let mut c = Collected::default();
+            for l in lines {
+                c.line(l);
+            }
+            c
+        };
+        let zero = [
+            &[
+                "running 0 tests",
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out",
+            ][..],
+            &["     Starting 0 tests across 3 binaries (12 tests skipped)"],
+            &[
+                "collected 4 items / 4 deselected / 0 selected",
+                "==== 4 deselected in 0.01s ====",
+            ],
+            &["collected 0 items"],
+            &["============================ no tests ran in 0.01s ============================"],
+            &["Ran 0 tests in 0.000s", "", "OK"],
+            &["TAP version 13", "1..0", "# tests 0", "# pass 0"],
+            &["\u{2139} tests 0", "\u{2139} suites 0"],
+            &["No tests found, exiting with code 0"],
+            &["No test files found, exiting with code 0"],
+            &[
+                "ok  \texample.com/pkg\t0.012s [no tests to run]",
+                "?   \texample.com/cmd\t[no test files]",
+            ],
+            &["\t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds"],
+            &["\u{2714} Test run with 0 tests passed after 0.001 seconds."],
+            &["\u{1b}[1m\u{1b}[32mrunning 0 tests\u{1b}[0m"],
+        ];
+        for lines in zero {
+            let c = read(lines);
+            assert!(c.zero(), "{lines:?}: {c:?}");
+        }
+        let ran = [
+            &["running 0 tests", "running 3 tests", "test result: ok. 3 passed"][..],
+            &["Starting 12 tests across 3 binaries"],
+            &["collected 3 items"],
+            &["Ran 1 test in 0.001s"],
+            &["# tests 2"],
+            &["Tests:       1 failed, 2 passed, 3 total"],
+            &[" Tests  2 passed (2)"],
+            &[
+                "ok  \texample.com/pkg\t0.012s",
+                "?   \texample.com/cmd\t[no test files]",
+            ],
+            &[
+                "Executed 0 tests, with 0 failures",
+                "Test run with 4 tests passed after 0.01 seconds.",
+            ],
+        ];
+        for lines in ran {
+            let c = read(lines);
+            assert!(c.recognised && !c.zero(), "{lines:?}: {c:?}");
+        }
+        for unknown in [
+            &["ok"][..],
+            &["all checks passed", "0 problems"],
+            &[],
+            &["running the linter"],
+        ] {
+            let c = read(unknown);
+            assert!(!c.recognised && !c.zero(), "{unknown:?}: {c:?}");
+        }
+    }
+
+    // Incident `zero-tests-collected`: a test command that exits 0 while its runner collected no tests fails the test
+    // stage with a plain reason, v1's category `code` and the code `env.zero_tests_collected`, and the next command
+    // does not run. A command that ran tests, or prints no runner summary, passes as before.
+    #[test]
+    fn a_test_run_that_collects_zero_tests_fails_the_stage_even_when_it_exits_0() {
+        let (dir, root) = repo();
+        let exec = FakeExec {
+            calls: Mutex::default(),
+            act: Box::new(|req, line| {
+                match req.argv[0].as_str() {
+                    "cargo" => {
+                        line(Channel::Stdout, "running 0 tests");
+                        line(Channel::Stdout, "test result: ok. 0 passed; 0 failed; 5 filtered out");
+                    }
+                    "go" => line(Channel::Stdout, "ok  \texample.com/pkg\t0.010s"),
+                    _ => line(Channel::Stdout, "lint clean"),
+                }
+                exit(0)
+            }),
+        };
+        let commands = json!([["go", "test"], ["cargo", "test", "missing_filter"], ["never"]]);
+        let (result, _) = check(dir.path(), &root, &local(commands.clone()), &job(commands), &exec);
+        assert!(!result.ok);
+        assert_eq!(result.extra["error"], ZERO_TESTS_REASON);
+        assert!(
+            result
+                .summary
+                .starts_with("Test command 2 collected no tests: its test runner reported zero tests"),
+            "{}",
+            result.summary
+        );
+        assert!(result.summary.ends_with("5 filtered out"), "{}", result.summary);
+        assert_eq!(result.extra["data"]["failure"]["category"], "code");
+        assert_eq!(result.extra["data"]["failure"]["reason"], ZERO_TESTS_REASON);
+        assert_eq!(result.extra["data"]["failure_code"], ZERO_TESTS_CODE);
+        assert_eq!(result.extra["data"]["commands"][1]["returncode"], 0);
+        assert_eq!(exec.calls.lock().unwrap().len(), 2, "the stage stops there");
+        assert_eq!(
+            kordlet_types::failure::from_v1_reason(ZERO_TESTS_REASON).full_code(),
+            ZERO_TESTS_CODE
+        );
+
+        let commands = json!([["go", "test"], ["lint"]]);
+        let (passed, _) = check(dir.path(), &root, &local(commands.clone()), &job(commands), &exec);
+        assert!(passed.ok, "{passed:?}");
     }
 
     #[test]

@@ -62,6 +62,9 @@ pub const ENV_ALLOWLIST_KEY: &str = "env_allowlist";
 /// The key of the claim reply that carries the steering cap of the job's sessions (`SteerLimit`, the configured cap of
 /// [`crate::config::steer_limit`]; `kordlet_worker::execute::agent::STEER_LIMIT_KEY` holds the same literal).
 pub const STEER_LIMIT_KEY: &str = "steer_limit";
+/// The key of the claim reply that tells the worker an implementation that leaves its base unchanged is a failure, not
+/// a completed change (`ChangeRequired`; `kordlet_worker::execute::agent::CHANGE_REQUIRED_KEY` holds the same literal).
+pub const CHANGE_REQUIRED_KEY: &str = "change_required";
 
 /// The project configuration a claimed step carries to its worker (`controller.py:871`).
 pub const PROJECT_CONFIG_KEYS: [&str; 16] = [
@@ -837,6 +840,12 @@ fn grant(
         let limit = work.with(|c| crate::config::steer_limit(c.flags, c.config));
         claimed.insert(STEER_LIMIT_KEY.into(), Value::from(limit));
     }
+    // `ChangeRequired`: an implement step whose head is still its base is a failure the worker reports, so an unchanged
+    // base is never tested and reviewed as a completed change. Only in the reply; off, the claim is v1's.
+    claimed.remove(CHANGE_REQUIRED_KEY);
+    if work.ctx.flags.on(kordlet_types::Flag::ChangeRequired) && step.stage() == "implement" {
+        claimed.insert(CHANGE_REQUIRED_KEY.into(), Value::Bool(true));
+    }
     // `LeadSession`: a repair or integration is a turn of the run's lead session: where to resume it (for the worker
     // it lives on), the handoff brief and the merged findings. Only in the reply; off, the claim is v1's.
     claimed.remove(crate::workflow::lead::LEAD_SESSION_KEY);
@@ -1545,6 +1554,40 @@ mod tests {
         let granted = job_of(&take(&mut off, "worker-1", &fake)).expect("granted");
         assert!(granted.get(STALL_WATCHDOG_KEY).is_none(), "{granted}");
         assert!(granted.get(WARM_WORKTREES_KEY).is_none(), "{granted}");
+    }
+
+    // `ChangeRequired` rides on an implement step's claim reply only: no other stage gets it, the step document never
+    // carries it, and with the flag off the reply has no such key. The worker reads the same literal.
+    #[test]
+    fn change_required_rides_on_an_implement_claim_reply_only() {
+        assert_eq!(CHANGE_REQUIRED_KEY, "change_required");
+        let fake = Fake::default();
+        for (stage, flagged, expected) in [
+            ("implement", true, Some(json!(true))),
+            ("plan", true, None),
+            ("implement", false, None),
+        ] {
+            let mut w = world();
+            if flagged {
+                w.flags = kordlet_types::Flags::from_iter([kordlet_types::Flag::ChangeRequired]);
+            }
+            queued(&mut w, "job-1", stage, json!("codex"));
+            let first = take(&mut w, "worker-1", &fake);
+            // An implement step is routed first: the router's answer, then the claim with the ticket.
+            let decision = match first.reply.clone() {
+                Reply::ClaimPending { ticket } => {
+                    let answer = json!({"worker_id": "worker-1", "harness": "codex", "source": "router", "usage": {}});
+                    let answered = route_answered(&mut w.ctx(), &ticket, &answer).unwrap();
+                    w.commit(&answered);
+                    take_ticket(&mut w, "worker-1", &ticket, &fake)
+                }
+                _ => first,
+            };
+            let granted = job_of(&decision).expect("granted");
+            assert_eq!(granted.get(CHANGE_REQUIRED_KEY).cloned(), expected, "{stage} {flagged}");
+            let step = w.view.step("job-1").unwrap().to_v1();
+            assert!(step.get(CHANGE_REQUIRED_KEY).is_none());
+        }
     }
 
     // `EnvAllowlist` and `SteerLimit` ride on the claim reply only: the allowlist switch, and the cap the steer command

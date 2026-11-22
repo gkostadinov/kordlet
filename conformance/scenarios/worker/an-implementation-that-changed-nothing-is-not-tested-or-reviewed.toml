@@ -1,0 +1,79 @@
+name = "an-implementation-that-changed-nothing-is-not-tested-or-reviewed"
+area = "worker"
+description = """
+With ChangeRequired on, an implementation whose agent exits 0 but leaves the source exactly as its base is a failed
+step with the reason no_source_change, not a completed change: no test or review step runs on the unchanged base,
+and the run does not complete."""
+guarantees = [3]
+covers = ["swarmhub/controller.py::Controller._advance"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+[[provider_script]]
+cli = "claude"
+stage = "implement"
+when_stdin = ["add a note\n\nPrior task evidence"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Write"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "The note is already there.", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add a note", idempotency_key = "unchanged", base_commit = "${head.demo}", external_plan = { summary = "One change", tasks = [{ id = "a", title = "Note", prompt = "add a note", harness = "claude", depends_on = [] }] } }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/jobs/[stage=implement]/0/status", one_of = ["failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/error"
+equals = "no_source_change"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/data/failure_code"
+equals = "code.no_progress"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=implement]/0/result/data/git/head"
+equals = "${head.demo}"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=test]/0"
+exists = false
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/jobs/[stage=review]/0"
+exists = false
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+not_equals = "completed"

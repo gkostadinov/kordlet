@@ -1,0 +1,6 @@
+# Rust tests added by work package EVAL-05-HELD (the worker holds the incident set: zero collected tests, a blocked final message and, with change_required, an unchanged base are failures), per crate. See docs/v2/README.md.
+package = "EVAL-05-HELD"
+
+[added]
+kordlet-worker = 6
+kordlet-domain = 1

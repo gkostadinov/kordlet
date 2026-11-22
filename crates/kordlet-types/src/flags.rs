@@ -46,6 +46,9 @@ pub enum Flag {
     TimeLedger,
     PlanDedupe,
     RoleRouting,
+    /// An implementation whose head is still its base is not a completed change: the step fails instead of going on
+    /// to test and review its unchanged base (the incident regression set's `unchanged-base`).
+    ChangeRequired,
 }
 
 /// How a flag's state is carried back to v1 at handback.
@@ -69,7 +72,7 @@ impl HandbackClass {
 
 impl Flag {
     /// Every flag, in declaration order.
-    pub const ALL: [Flag; 26] = [
+    pub const ALL: [Flag; 27] = [
         Flag::WaitsStops,
         Flag::RecoveryLadders,
         Flag::ActiveTimeBudget,
@@ -96,6 +99,7 @@ impl Flag {
         Flag::TimeLedger,
         Flag::PlanDedupe,
         Flag::RoleRouting,
+        Flag::ChangeRequired,
     ];
 
     /// The handback class of this flag.
@@ -121,6 +125,9 @@ impl Flag {
             // on: the handback aligns the assignee with that implementation (`mirror_map::routing`).
             Flag::RoleRouting => Degrade,
             Flag::WorkflowTemplates => Park,
+            // An implementation that left its base unchanged is recorded as a failed implement step with a v1 reason
+            // and category (`no_source_change`, `code`): a row v1 writes itself for any failed implementation.
+            Flag::ChangeRequired => Exact,
         }
     }
 
@@ -163,6 +170,7 @@ impl Flag {
             Flag::TimeLedger => "time_ledger",
             Flag::PlanDedupe => "plan_dedupe",
             Flag::RoleRouting => "role_routing",
+            Flag::ChangeRequired => "change_required",
         }
     }
 }
@@ -311,6 +319,7 @@ mod tests {
             ("time_ledger", "exact"),
             ("plan_dedupe", "degrade"),
             ("role_routing", "degrade"),
+            ("change_required", "exact"),
         ];
         let actual: Vec<(&str, &str)> = Flag::ALL.iter().map(|f| (f.as_str(), f.handback().as_str())).collect();
         assert_eq!(actual, expected);

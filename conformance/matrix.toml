@@ -330,6 +330,26 @@ scenario = "a-blocked-merge-failure-reaches-the-question-bounded-and-without-pri
 flag = "waits_stops"
 reason = "the run is parked with an open wait instead of blocked; v1 sees it blocked through the mirror, and the question still gets the bounded facts"
 
+[[flag-difference]]
+scenario = "session-persistence-follows-the-actual-invocation"
+flag = "change_required"
+reason = "the fixture's implementation sessions write nothing, so with a Rust controller and worker the unchanged base fails as no_source_change instead of being tested and reviewed; the sessions' invocations and persistence are as v1's"
+
+[[flag-difference]]
+scenario = "claude-stream-json-steers-live-with-remote-control-and-a-known-session"
+flag = "change_required"
+reason = "the fixture's steered implementation writes nothing, so with a Rust controller and worker the unchanged base fails as no_source_change instead of being tested and reviewed; the steering turns are as v1's"
+
+[[flag-difference]]
+scenario = "claude-stream-json-interrupt-is-a-control-request-then-guidance"
+flag = "change_required"
+reason = "the fixture's interrupted implementation writes nothing, so with a Rust controller and worker the unchanged base fails as no_source_change instead of being tested and reviewed; the interrupt and guidance are as v1's"
+
+[[flag-difference]]
+scenario = "claude-stream-json-message-written-as-a-turn-ends-starts-the-next-turn"
+flag = "change_required"
+reason = "the fixture's implementation writes nothing, so with a Rust controller and worker the unchanged base fails as no_source_change instead of being tested and reviewed; the next turn starts as v1's does"
+
 # A `[[flag-only]]` scenario shows a behaviour that exists only behind flags, so v1 has no expectation for it. It runs
 # only against a system with the Rust controller (`systems` narrows that) and only in a run with every flag it names
 # on (`cargo xtask conformance --flags a,b` or `--flags all`); everywhere else it is skipped and reported.
@@ -348,6 +368,12 @@ reason = "an uncertain merge is read back through the forge before any owner sto
 scenario = "two-verified-cards-for-one-branch-merge-one-at-a-time-in-queue-order"
 flags = ["landing_train"]
 reason = "verified cards join their branch's landing train, which hands out one merge step per branch at a time, in queue order"
+
+[[flag-only]]
+scenario = "an-implementation-that-changed-nothing-is-not-tested-or-reviewed"
+flags = ["change_required"]
+systems = ["rust"]
+reason = "the Rust controller's claim tells the Rust worker that an implementation leaving its base unchanged is a failure (no_source_change), so the unchanged base is never tested or reviewed as a completed change"
 
 [[flag-only]]
 scenario = "a-qa-visual-card-captures-reviews-and-completes-on-the-owners-acceptance"
