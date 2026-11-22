@@ -2963,7 +2963,7 @@ pub const STEER_LIMIT_KEY: &str = "steer_limit";
 pub const CHANGE_REQUIRED_KEY: &str = "change_required";
 
 /// The failure of an implementation whose source tree is still its base's (`ChangeRequired`): there is no change to
-/// test or review. The error and v1 reason `no_source_change` under v1's category `code`, the code `code.no_progress`,
+/// test or review. The error and reason `no_source_change` under v1's category `code`, the code `code.no_progress`,
 /// and the agent's own result kept below the reason.
 pub fn no_source_change(result: &mut JobResult, base: &str) {
     let agent = clip(&result.summary, 1500);

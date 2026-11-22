@@ -125,8 +125,8 @@ impl Flag {
             // on: the handback aligns the assignee with that implementation (`mirror_map::routing`).
             Flag::RoleRouting => Degrade,
             Flag::WorkflowTemplates => Park,
-            // An implementation that left its base unchanged is recorded as a failed implement step with a v1 reason
-            // and category (`no_source_change`, `code`): a row v1 writes itself for any failed implementation.
+            // An implementation that left its base unchanged is recorded as a failed implement step with a reason
+            // and v1 category (`no_source_change`, `code`): a row v1 writes itself for any failed implementation.
             Flag::ChangeRequired => Exact,
         }
     }

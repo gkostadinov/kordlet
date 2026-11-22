@@ -1468,10 +1468,6 @@ mod tests {
         assert_eq!(result.extra["data"]["failure_code"], ZERO_TESTS_CODE);
         assert_eq!(result.extra["data"]["commands"][1]["returncode"], 0);
         assert_eq!(exec.calls.lock().unwrap().len(), 2, "the stage stops there");
-        assert_eq!(
-            kordlet_types::failure::from_v1_reason(ZERO_TESTS_REASON).full_code(),
-            ZERO_TESTS_CODE
-        );
 
         let commands = json!([["go", "test"], ["lint"]]);
         let (passed, _) = check(dir.path(), &root, &local(commands.clone()), &job(commands), &exec);
