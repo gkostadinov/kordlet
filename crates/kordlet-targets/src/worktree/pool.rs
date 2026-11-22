@@ -19,7 +19,9 @@
 //! never cleaned), sends the attempt to a worktree of its own. A read-only agent stage (a plan, a review, an answer)
 //! always gets a worktree of its own (`cards/<job>-attempt-N`), so a review started beside its test
 //! (`ParallelGates`), which may still run when the failed test's repair starts, never holds the card's worktree the
-//! lead session lives in. A trusted stage gets a gate checkout of its own. The
+//! lead session lives in. Such a worktree is removed as soon as its stage finishes (clean, its branch in the enrolled
+//! repository), as a gate checkout is: nothing resumes in it, and its ignored build output would otherwise stay for
+//! the whole retention window. A trusted stage gets a gate checkout of its own. The
 //! attempt's branch is made in the mirror, as v1 makes it in the enrolled repository. A base the mirror cannot get,
 //! and any mirror error (its init, its `origin`, a fetch, a worktree), falls back to v1's checkout for that attempt,
 //! and the cause is logged; a mirror Git ran on and refused is moved aside then, while none of the project's warm
@@ -28,8 +30,9 @@
 //!
 //! `LeadSession`: a CLI keys its saved sessions to the working directory, so a lead turn (a repair or an integration
 //! that resumes the run's lead session) is built in the directory the session ran in: the card's worktree, which it
-//! takes by the rules above anyway (no read-only stage is in it), or the worktree of its own the lead's attempt got beside it when the card's was
-//! held, once that attempt finished, its lock is free and it is clean (`Workspace::warm_lead_dir`). The attempt still
+//! takes by the rules above anyway (no read-only stage is in it), or the worktree of its own the lead's attempt got
+//! beside it when the card's was held, once that attempt finished, its lock is free, it is clean and its entry names
+//! the same card (`Workspace::warm_lead_dir`). The attempt still
 //! runs on its own branch from its own base. When neither can be had the turn runs elsewhere and starts a fresh session
 //! with the handoff brief.
 //!
@@ -56,6 +59,17 @@ pub const WARM_DIR: &str = ".warm";
 
 /// The one stage that takes the card's worktree: the card's implementation and its lead turns (repairs, integrations).
 const IMPLEMENT: &str = "implement";
+
+/// The registry field (a list) of the branches earlier attempts left at a warm worktree's path that are not yet in the
+/// enrolled repository; the entry's own `branch` is unpublished when its `unpublished` is true.
+const PENDING_BRANCHES: &str = "pending_branches";
+
+/// Whether a finished warm worktree of `stage` is kept for the retention window: an implementation's (the card's next
+/// attempt and its lead turns reuse it, warm). A read-only stage's (a plan, a review, a brainstorm, an answer) and a
+/// gate checkout go as soon as they finish. An entry without a stage is kept, as before.
+pub(crate) fn keeps_warm(stage: Option<&str>) -> bool {
+    stage.is_none_or(|s| s == IMPLEMENT)
+}
 
 /// How long a previous attempt's leftover processes get between the polite signal and the kill.
 const LEFTOVER_GRACE: Duration = Duration::from_secs(5);
@@ -386,6 +400,22 @@ impl Workspace {
         let now = kordlet_proc::clock::wall_us().0 as f64 / 1e6;
         self.registry
             .record(WARM_WORKTREES, &path, |e| {
+                // An earlier attempt's branch at this path that is not yet in the enrolled repository is kept on the
+                // entry, so the next publish still tries it.
+                if e.extra.remove("unpublished") == Some(serde_json::Value::Bool(true)) {
+                    let earlier = e
+                        .extra
+                        .get("branch")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
+                    if let Some(earlier) = earlier.filter(|b| *b != branch) {
+                        let mut pending = pending_branches(e);
+                        if !pending.contains(&earlier) {
+                            pending.push(earlier);
+                        }
+                        e.extra.insert(PENDING_BRANCHES.into(), pending.into());
+                    }
+                }
                 e.job_id = Some(job.id.clone());
                 e.stage = Some(job.stage.clone());
                 e.created_at = Some(now);
@@ -395,6 +425,7 @@ impl Workspace {
                 e.extra.insert("root".into(), path_arg(root).into());
                 e.extra.insert("base".into(), base.into());
                 e.extra.insert("branch".into(), branch.clone().into());
+                e.extra.insert("run_id".into(), card.clone().into());
             })
             .map_err(|e| checkout_failed(&e.to_string()))?;
         Ok(Some(WarmCheckout { path, branch, guard }))
@@ -407,8 +438,9 @@ impl Workspace {
     /// directory must be one of this project's card worktrees; its job finished (its entry says so and it is not
     /// retained), or the directory is gone (retention removed it: it is made afresh at the same path); its lock free (a
     /// live holder is never stolen from; only a finished attempt's leftover tree is stopped, as [`warm_lock`] does);
-    /// a worktree of this mirror; and clean on the branch its entry records. Otherwise `None`, and the attempt takes a
-    /// worktree as any other does.
+    /// its entry, while it has one, an implementation of the same card (`card`, the run); a worktree of this mirror;
+    /// and clean on the branch its entry records. Otherwise `None`, and the attempt takes a worktree as any other
+    /// does.
     fn warm_lead_dir(
         &self,
         pool: &Pool,
@@ -430,6 +462,13 @@ impl Workspace {
             .load(WARM_WORKTREES)
             .get(&dir.to_string_lossy().into_owned())
             .cloned();
+        // The same card's, and an implementation's: a lead session only ever ran in one.
+        let foreign = |e: &Entry| {
+            e.extra.get("run_id").and_then(serde_json::Value::as_str) != Some(card) || !keeps_warm(e.stage.as_deref())
+        };
+        if entry.as_ref().is_some_and(foreign) {
+            return None;
+        }
         let present = std::fs::symlink_metadata(dir).is_ok();
         if present
             && entry
@@ -475,7 +514,7 @@ impl Workspace {
         let mut kept: Vec<(PathBuf, Entry)> = Vec::new();
         for (path, entry) in live {
             let finished = entry.finished_at.is_some();
-            let retention = if policy.pressure || !is_agent_stage(entry.stage.as_deref()) {
+            let retention = if policy.pressure || !keeps_warm(entry.stage.as_deref()) {
                 0.0
             } else {
                 policy.job_retention_s
@@ -484,16 +523,16 @@ impl Workspace {
                 kept.push((path, entry));
                 continue;
             }
-            // A branch not yet in the enrolled repository keeps its worktree until it is.
-            if entry.extra.get("unpublished") == Some(&serde_json::Value::Bool(true)) {
-                if let Some(branch) = self.warm_publish_branch(&entry) {
-                    report.unpublished.push(branch);
+            // A branch not yet in the enrolled repository (the entry's own, or an earlier attempt's at this path) keeps
+            // its worktree until it is.
+            let unpublished = entry.extra.get("unpublished") == Some(&serde_json::Value::Bool(true));
+            if unpublished || !pending_branches(&entry).is_empty() {
+                let still = self.warm_publish_all(&path, &entry, false);
+                if !still.is_empty() {
+                    report.unpublished.extend(still);
                     kept.push((path, entry));
                     continue;
                 }
-                let _ = self.registry.record(WARM_WORKTREES, &path, |e| {
-                    e.extra.remove("unpublished");
-                });
             }
             match self.warm_remove(&path) {
                 Some(true) => report.removed.push(path),
@@ -583,6 +622,41 @@ impl Workspace {
     /// Answers the branch when it could not be put there: the branch stays in the mirror (a fetch never prunes the
     /// mirror's own branches), the worktree is kept, and the next retention pass tries again.
     pub(crate) fn warm_publish_branch(&self, entry: &Entry) -> Option<String> {
+        let branch = entry.extra.get("branch").and_then(serde_json::Value::as_str)?;
+        self.warm_publish_named(entry, branch)
+    }
+
+    /// Puts what a warm worktree's entry holds unpublished into the enrolled repository: its own branch when `own` (its
+    /// job just finished) or when the entry says it is unpublished, and every branch an earlier attempt left at the
+    /// same path ([`PENDING_BRANCHES`]). Records what is still unpublished and answers it; empty when all is there.
+    pub(crate) fn warm_publish_all(&self, path: &Path, entry: &Entry, own: bool) -> Vec<String> {
+        let unpublished = entry.extra.get("unpublished") == Some(&serde_json::Value::Bool(true));
+        let mine = (own || unpublished).then(|| self.warm_publish_branch(entry)).flatten();
+        let earlier = pending_branches(entry);
+        let left: Vec<String> = earlier
+            .iter()
+            .filter(|b| self.warm_publish_named(entry, b).is_some())
+            .cloned()
+            .collect();
+        if mine.is_some() != unpublished || left != earlier {
+            let _ = self.registry.record(WARM_WORKTREES, path, |e| {
+                if mine.is_some() {
+                    e.extra.insert("unpublished".into(), serde_json::Value::Bool(true));
+                } else {
+                    e.extra.remove("unpublished");
+                }
+                if left.is_empty() {
+                    e.extra.remove(PENDING_BRANCHES);
+                } else {
+                    e.extra.insert(PENDING_BRANCHES.into(), left.clone().into());
+                }
+            });
+        }
+        mine.into_iter().chain(left).collect()
+    }
+
+    /// [`Self::warm_publish_branch`] for one named branch of the entry's project.
+    fn warm_publish_named(&self, entry: &Entry, branch: &str) -> Option<String> {
         let text = |k: &str| {
             entry
                 .extra
@@ -590,9 +664,10 @@ impl Workspace {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string)
         };
-        let (Some(project), Some(root), Some(branch)) = (text("project"), text("root"), text("branch")) else {
+        let (Some(project), Some(root)) = (text("project"), text("root")) else {
             return None;
         };
+        let branch = branch.to_string();
         let mirror = self.cfg.state.join("projects").join(&project).join("mirror.git");
         if !branch.starts_with("codex/swarm-") {
             return None;
@@ -682,6 +757,21 @@ impl Workspace {
             .then(|| BareMirror::open(self.git.clone(), &path, root).ok())
             .flatten()
     }
+}
+
+/// The branches earlier attempts left unpublished at a warm worktree's path ([`PENDING_BRANCHES`]).
+fn pending_branches(entry: &Entry) -> Vec<String> {
+    entry
+        .extra
+        .get(PENDING_BRANCHES)
+        .and_then(serde_json::Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether a warm worktree is a gate checkout: it holds nothing of an agent's, so it is removed whatever its state.

@@ -19,6 +19,7 @@ use serde_json::json;
 
 use super::bundle::sha256_hex;
 use super::checkout::{DEPENDENCY_EXCLUDES, OWNER_WORKTREE_PREFIX, Workspace, WorkspaceConfig, fail, path_arg};
+use super::pool::keeps_warm;
 use super::registry::{APP_WORKTREES, Entry, JOB_WORKTREES, WARM_WORKTREES};
 use super::wtlock::{Holder, WorktreeLock};
 
@@ -465,20 +466,17 @@ impl Workspace {
                 cleanable.extend(mine.into_iter().map(|(path, _)| path));
             }
         }
-        // `WarmWorktrees`: the warm worktrees of the job start their retention clock; a gate checkout goes at once. Its
-        // ignored build output stays: it is what keeps the card's next attempt warm.
-        // The attempt's branch goes to the enrolled repository, as v1's checkout leaves it there; with a retention of
-        // zero the agent's worktree goes at once too.
+        // `WarmWorktrees`: an implementation's warm worktree starts its retention clock, and its ignored build output
+        // stays: it is what keeps the card's next attempt warm. A gate checkout and a read-only agent stage's worktree
+        // (a plan, a review, a brainstorm, an answer: nothing resumes in it) go at once, so a review that builds leaves
+        // nothing behind; one holding uncommitted work is retained and listed instead, as any agent's.
+        // The attempt's branch goes to the enrolled repository, as v1's checkout leaves it there, with any branch an
+        // earlier attempt left unpublished at the same path; with a retention of zero every worktree goes at once.
         if let Ok((true, mine)) = self.registry.finish_job(WARM_WORKTREES, job_id, seconds(now)) {
             for (path, entry) in mine.iter().filter(|(_, e)| is_agent_stage(e.stage.as_deref())) {
-                if let Some(branch) = self.warm_publish_branch(entry) {
-                    let _ = self.registry.record(WARM_WORKTREES, path, |e| {
-                        e.extra.insert("unpublished".into(), serde_json::Value::Bool(true));
-                    });
-                    report.unpublished.push(branch);
-                }
+                report.unpublished.extend(self.warm_publish_all(path, entry, true));
             }
-            if self.cfg.job_retention_hours == 0.0 || mine.iter().any(|(_, e)| !is_agent_stage(e.stage.as_deref())) {
+            if self.cfg.job_retention_hours == 0.0 || mine.iter().any(|(_, e)| !keeps_warm(e.stage.as_deref())) {
                 report.merge(self.warm_gc(&GcPolicy::from_config(&self.cfg, false), seconds(now)));
             }
         }

@@ -1839,6 +1839,180 @@ mod tests {
         assert_eq!(rebuilt.head().unwrap(), tested.head);
     }
 
+    // Review of 8faa62e (Medium 2): a read-only agent stage's warm worktree (a review, a plan) is its own and nothing
+    // resumes in it, so it is removed as soon as the stage finishes, ignored build output and all, once its branch is in
+    // the enrolled repository; one holding uncommitted work is retained and listed instead. The card's implementation
+    // worktree and the lead's own beside it keep their retention, and the lead's repair still resumes where its session
+    // ran.
+    #[test]
+    fn a_read_only_stage_worktree_goes_when_it_finishes_and_the_lead_turn_still_resumes() {
+        let rig = rig(false);
+        let warm = rig.dir.path().join("worktrees/.warm/demo");
+        let card = warm.join("cards/run-1");
+        let holder = rig
+            .ws
+            .prepare(&warm_job("j0", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(holder.path(), card);
+        let first = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let lead = first.path().to_path_buf();
+        assert_eq!(lead, warm.join("cards/j1-attempt-1"));
+        commit(&first, ".gitignore", "target/\n");
+        commit(&first, "feature.txt", "done\n");
+        let tested = reference(&first.upload_bundle(&rig.art).unwrap());
+        drop(first);
+        drop(holder);
+        let now = kordlet_proc::clock::wall_us();
+        rig.ws.finish("j0", now);
+        rig.ws.finish("j1", now);
+        let at_checkpoint = |id: &str, stage: &str| {
+            let mut job = warm_job(id, stage, 1);
+            job.workspace.base_commit = Some(rig.repo.head().to_string());
+            job.workspace.bundles = vec![tested.clone()];
+            job
+        };
+        let in_repo = |branch: &str| {
+            !rig.ws
+                .git()
+                .git(rig.repo.path(), &["branch", "--list", branch])
+                .unwrap()
+                .text()
+                .is_empty()
+        };
+        // A review that builds: its output is ignored, so the worktree is clean, and it goes when the review finishes.
+        let review = rig
+            .ws
+            .prepare(&at_checkpoint("r1", "review"), &project(&rig), &rig.art)
+            .unwrap();
+        let reviewed = review.path().to_path_buf();
+        assert_eq!(reviewed, warm.join("cards/r1-attempt-1"));
+        std::fs::create_dir_all(reviewed.join("target")).unwrap();
+        std::fs::write(reviewed.join("target/build.bin"), vec![0u8; 4096]).unwrap();
+        drop(review);
+        let report = rig.ws.finish("r1", now);
+        assert!(report.removed.contains(&reviewed), "{report:?}");
+        assert!(!reviewed.exists());
+        assert!(
+            in_repo("codex/swarm-worker-1-r1-attempt-1"),
+            "its branch is published first"
+        );
+        let entries = rig.ws.registry().load(WARM_WORKTREES);
+        assert!(!entries.contains_key(&reviewed.to_string_lossy().into_owned()));
+        assert!(card.is_dir() && lead.is_dir(), "implementations keep their retention");
+        // A plan that left uncommitted work: retained and listed, never removed.
+        let plan = rig
+            .ws
+            .prepare(&at_checkpoint("p1", "plan"), &project(&rig), &rig.art)
+            .unwrap();
+        let planned = plan.path().to_path_buf();
+        assert_eq!(planned, warm.join("cards/p1-attempt-1"));
+        std::fs::write(planned.join("notes.txt"), "mine\n").unwrap();
+        drop(plan);
+        let report = rig.ws.finish("p1", now);
+        assert!(report.retained.contains(&planned), "{report:?}");
+        assert_eq!(std::fs::read_to_string(planned.join("notes.txt")).unwrap(), "mine\n");
+        assert!(
+            rig.ws
+                .dispositions()
+                .iter()
+                .any(|d| d.path == planned && d.registry == "warm")
+        );
+        // The lead's repair resumes in the lead's directory, untouched by the read-only stages that came and went.
+        let repair = rig
+            .ws
+            .prepare_reusing(&at_checkpoint("j2", "implement"), &project(&rig), &rig.art, Some(&lead))
+            .unwrap();
+        assert_eq!(repair.path(), lead);
+        assert_eq!(repair.head().unwrap(), tested.head);
+    }
+
+    // Review of 0dfad24 (Low 7): a lead turn is built in a warm attempt directory only when its entry names the same
+    // card; and when the directory is taken again, a branch of the earlier attempt that could not yet be put into the
+    // enrolled repository is kept on the entry and published with the next one, never forgotten.
+    #[test]
+    fn a_warm_lead_turn_takes_only_its_own_cards_directory_and_keeps_an_unpublished_branch() {
+        let rig = rig(false);
+        let warm = rig.dir.path().join("worktrees/.warm/demo");
+        let card = warm.join("cards/run-1");
+        let holder = rig
+            .ws
+            .prepare(&warm_job("j0", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(holder.path(), card);
+        let first = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let lead = first.path().to_path_buf();
+        assert_eq!(lead, warm.join("cards/j1-attempt-1"));
+        commit(&first, "feature.txt", "done\n");
+        let tested = reference(&first.upload_bundle(&rig.art).unwrap());
+        drop(first);
+        drop(holder);
+        // The enrolled repository refuses the lead's branch for now (its ref is locked).
+        let earlier = "codex/swarm-worker-1-j1-attempt-1";
+        let refs = rig.repo.path().join(".git/refs/heads/codex");
+        std::fs::create_dir_all(&refs).unwrap();
+        let ref_lock = refs.join("swarm-worker-1-j1-attempt-1.lock");
+        std::fs::write(&ref_lock, "").unwrap();
+        let now = kordlet_proc::clock::wall_us();
+        rig.ws.finish("j0", now);
+        let report = rig.ws.finish("j1", now);
+        assert_eq!(report.unpublished, vec![earlier.to_string()]);
+        let in_repo = |branch: &str| {
+            !rig.ws
+                .git()
+                .git(rig.repo.path(), &["branch", "--list", branch])
+                .unwrap()
+                .text()
+                .is_empty()
+        };
+        assert!(!in_repo(earlier));
+        let repair = |id: &str| {
+            let mut job = warm_job(id, "implement", 1);
+            job.workspace.base_commit = Some(rig.repo.head().to_string());
+            job.workspace.bundles = vec![tested.clone()];
+            job
+        };
+        // Another card's lead turn naming this directory: never given it.
+        let other = JobSpec {
+            run_id: "run-2".into(),
+            ..warm_job("j2", "implement", 1)
+        };
+        let elsewhere = rig
+            .ws
+            .prepare_reusing(&other, &project(&rig), &rig.art, Some(&lead))
+            .unwrap();
+        assert_eq!(elsewhere.path(), warm.join("cards/run-2"));
+        drop(elsewhere);
+        rig.ws.finish("j2", now);
+        // The same card's: built there, and the earlier branch stays owed.
+        let resumed = rig
+            .ws
+            .prepare_reusing(&repair("j3"), &project(&rig), &rig.art, Some(&lead))
+            .unwrap();
+        assert_eq!(resumed.path(), lead);
+        assert_eq!(resumed.branch(), Some("codex/swarm-worker-1-j3-attempt-1"));
+        drop(resumed);
+        std::fs::remove_file(&ref_lock).unwrap();
+        let report = rig.ws.finish("j3", now);
+        assert!(report.unpublished.is_empty(), "{report:?}");
+        assert!(
+            in_repo(earlier),
+            "the earlier attempt's branch is published with the next one"
+        );
+        assert!(in_repo("codex/swarm-worker-1-j3-attempt-1"));
+        let entry = rig.ws.registry().load(WARM_WORKTREES)[&lead.to_string_lossy().into_owned()].clone();
+        assert!(!entry.extra.contains_key("unpublished") && !entry.extra.contains_key("pending_branches"));
+        assert_eq!(
+            entry.extra.get("run_id").and_then(serde_json::Value::as_str),
+            Some("run-1")
+        );
+    }
+
     // Review of 670a087: any mirror error falls back to v1's checkout for that attempt. A failing fetch leaves a healthy
     // mirror as it is; a mirror Git can no longer read is moved aside (kept), and its next use makes it afresh. The
     // card worktree of the old mirror is kept, untouched, and the attempt gets a worktree of its own.
