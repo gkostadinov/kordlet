@@ -552,16 +552,24 @@ impl ReplayAttester {
 /// (read through `versions` at most every [`VERSION_CHECK_S`]), after a job on it failed with an `auth`, `model` or
 /// `env` code ([`RouteAttester::note_failure`], from [`route_failure`]), and every
 /// [`kordlet_exec::attest::IDLE_REATTEST_S`]. Only the routes that are due are probed, off the beat's thread; a probe
-/// that panics records those routes as failed with that reason, and attestation carries on at the next refresh. The
+/// that panics records those routes as failed with that reason, without lengthening their wait, and attestation
+/// carries on at the next refresh. The
 /// beat's `routes` stay within [`ROUTES_BUDGET`] bytes.
 pub struct RouteAttester {
     routes: Vec<kordlet_exec::attest::Route>,
     probe: RouteProbeFn,
     versions: Option<RouteVersionFn>,
     tools_now: Option<RouteToolsFn>,
+    credentials: Option<RouteCredentialFn>,
     project_tools: BTreeMap<String, Vec<String>>,
     state: Mutex<RouteState>,
 }
+
+/// What a [`RouteAttester`] asks to tell that a route's login changed: a stamp of each route's CLI login file, in
+/// order (its modification time and size, never its contents; `None` where there is no such file or the CLI keeps its
+/// login elsewhere). A changed stamp ends the route's streak of refusals, so a login fixed after a long streak is
+/// attested again after the first wait ([`kordlet_exec::attest::FAILED_REATTEST_S`]), not the longest.
+pub type RouteCredentialFn = Box<dyn Fn(&[kordlet_exec::attest::Route]) -> Vec<Option<String>> + Send + Sync>;
 
 /// What a [`RouteAttester`] asks to tell that a missing tool was installed without probing a route: whether each tool
 /// of the project profiles is present now (a lookup on the `PATH`, nothing run).
@@ -612,6 +620,8 @@ struct RouteState {
     refusals: BTreeMap<kordlet_exec::attest::Route, u32>,
     /// The tools as `tools_now` last saw them, and when.
     tools_seen: Option<(i64, BTreeMap<String, bool>)>,
+    /// The stamp of each route's login file as `credentials` last read it.
+    credentials: BTreeMap<kordlet_exec::attest::Route, Option<String>>,
     running: bool,
 }
 
@@ -706,9 +716,45 @@ impl RouteAttester {
             probe,
             versions,
             tools_now,
+            credentials: None,
             project_tools,
             state: Mutex::new(RouteState::default()),
         })
+    }
+
+    /// The attester that also reads a stamp of each route's CLI login file through `read`, at the cadence of the
+    /// versions ([`VERSION_CHECK_S`]): when one changes, the route's streak of refusals ends
+    /// ([`RouteCredentialFn`]). Only on an attester nothing else holds yet (the one a constructor just made); otherwise
+    /// it is returned as it is.
+    pub fn with_credential_stamps(mut self: Arc<Self>, read: RouteCredentialFn) -> Arc<Self> {
+        if let Some(me) = Arc::get_mut(&mut self) {
+            me.credentials = Some(read);
+        }
+        self
+    }
+
+    /// Reads the login stamps and ends the streak of refusals of every route whose stamp changed since the last
+    /// reading (the first reading only records them). A reader that panics or answers for other routes changes
+    /// nothing.
+    fn note_credentials(&self) {
+        let Some(read) = &self.credentials else {
+            return;
+        };
+        let n = self.routes.len();
+        let Some(stamps) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&self.routes)))
+            .ok()
+            .filter(|v| v.len() == n)
+        else {
+            return;
+        };
+        let mut s = self.state();
+        for (route, stamp) in self.routes.iter().zip(stamps) {
+            let changed = s.credentials.get(route).is_some_and(|seen| *seen != stamp);
+            if changed && s.refusals.remove(route).is_some() {
+                tracing::info!(provider = %route.provider, "the route's CLI login file changed; its refusals in a row start again, so it is attested again after the first wait");
+            }
+            s.credentials.insert(route.clone(), stamp);
+        }
     }
 
     /// Whether a refusing attestation `a` may be due again at `now_s` (the gate of [`RouteAttester::refresh_if_due`];
@@ -838,6 +884,7 @@ impl RouteAttester {
             s.last.clear();
             s.refusals.clear();
             s.tools_seen = None;
+            s.credentials.clear();
         }
     }
 
@@ -885,6 +932,7 @@ impl RouteAttester {
     /// versions were read.
     pub fn check(&self, now_s: i64) {
         let versions = self.read_versions();
+        self.note_credentials();
         let last = self.state().last.clone();
         self.look_up_tools(&last, now_s);
         let (failures, refusals, tools_seen) = {
@@ -921,6 +969,9 @@ impl RouteAttester {
             return;
         }
         self.attest_routes(&due, versions.as_deref(), &failures, now_s);
+        if self.credentials.is_some() {
+            self.state().versions_at_s = Some(now_s);
+        }
     }
 
     /// Probes the routes at `picked` and stores their attestations in place of their last ones. An attestation whose
@@ -935,6 +986,9 @@ impl RouteAttester {
     ) {
         let routes: Vec<kordlet_exec::attest::Route> = picked.iter().map(|&i| self.routes[i].clone()).collect();
         let probed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.probe)(&routes)));
+        // A probe that panicked (or answered for other routes) says nothing of the routes: it does not lengthen their
+        // wait ([`kordlet_exec::attest::refused_reattest_s`]).
+        let answered = matches!(&probed, Ok(probes) if probes.len() == routes.len());
         let fresh: Vec<kordlet_exec::attest::RouteAttestation> = match probed {
             Ok(probes) if probes.len() == routes.len() => routes
                 .iter()
@@ -980,7 +1034,7 @@ impl RouteAttester {
             }
         }
         s.last = merged;
-        for a in &fresh {
+        for a in fresh.iter().filter(|_| answered) {
             if a.refuses() {
                 *s.refusals.entry(a.route.clone()).or_insert(0) += 1;
             } else {
@@ -1015,7 +1069,7 @@ impl RouteAttester {
                         || a.at > now_s
                         || self.refusal_due(&s, a, now_s)
                 });
-            let versions = self.versions.is_some()
+            let versions = (self.versions.is_some() || self.credentials.is_some())
                 && s.versions_at_s
                     .is_none_or(|at| now_s - at >= VERSION_CHECK_S || at > now_s);
             if !(idle || versions || !s.failures.is_empty()) {
@@ -2211,6 +2265,10 @@ fn renew(sup: &Supervisor, linked: &Linked) {
             telemetry["slept"] = slept;
         }
     }
+    // Attempt branches the worker could not put into the enrolled repository, whatever `Slots` says.
+    if let Some(worktrees) = linked.machine.as_ref().and_then(|m| m.worktrees_report()) {
+        telemetry["worktrees"] = worktrees;
+    }
     if let Some(attester) = &linked.replay {
         attester.refresh_if_due(sup.clock.now().0);
         telemetry["replay"] = attester.telemetry();
@@ -2694,6 +2752,72 @@ pub(crate) mod tests {
         assert_eq!(n(), 5);
         assert!(attester.state().refusals.is_empty(), "a pass ends the streak");
         assert_eq!(attester.telemetry().unwrap()[0]["eligible"], true);
+    }
+
+    // REVIEW-FIXES-03 (Medium 2): after a long streak of refusals a route waited up to six hours even once its login
+    // was fixed, and with QuotaDispatch got no job meanwhile. The wait now stops at an hour, and a changed login file
+    // ends the streak: the route is attested again after the first wait.
+    #[test]
+    fn a_route_whose_login_file_changes_is_attested_again_after_the_first_wait() {
+        let micro = Arc::new(Mutex::new(Err("auth.login_expired".to_string())));
+        let tools = Arc::new(Mutex::new(BTreeMap::from([("make".to_string(), true)])));
+        let (attester, probes, _) = shared_attester(micro.clone(), tools);
+        let stamp = Arc::new(Mutex::new(Some("100:10".to_string())));
+        let read = stamp.clone();
+        let attester = attester.with_credential_stamps(Box::new(move |routes| {
+            routes.iter().map(|_| read.lock().unwrap().clone()).collect()
+        }));
+        let n = || probes.load(Ordering::SeqCst);
+        let wait = kordlet_exec::attest::FAILED_REATTEST_S;
+        let mut at = 1_000;
+        attester.check(at);
+        for streak in [1, 2, 4] {
+            at += streak * wait;
+            attester.check(at);
+        }
+        assert_eq!(n(), 4);
+        assert_eq!(attester.state().refusals.values().copied().collect::<Vec<_>>(), [4]);
+        attester.check(at + wait);
+        assert_eq!(n(), 4, "the longest wait, an hour, still holds");
+        attester.check(at + kordlet_exec::attest::REFUSED_REATTEST_MAX_S);
+        assert_eq!(n(), 5, "never more than an hour");
+        at += kordlet_exec::attest::REFUSED_REATTEST_MAX_S;
+        // The owner signs in again: the login file changes, and the route is attested after the first wait.
+        *micro.lock().unwrap() = Ok(());
+        *stamp.lock().unwrap() = Some("200:12".to_string());
+        attester.check(at + wait);
+        assert_eq!(n(), 6);
+        assert_eq!(attester.telemetry().unwrap()[0]["eligible"], true);
+    }
+
+    // REVIEW-FIXES-03 (Medium 2): a probe that panicked counted as a refusal, so a broken probe doubled the route's wait
+    // like a refused login. It now leaves the wait as it was.
+    #[test]
+    fn a_probe_that_panics_does_not_lengthen_the_routes_wait() {
+        use kordlet_exec::attest::Route;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let attester = RouteAttester::new(
+            vec![Route {
+                node: "worker-1".into(),
+                account: "default".into(),
+                provider: "alpha".into(),
+                model: "default".into(),
+                effort: "default".into(),
+            }],
+            Box::new(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                panic!("the probe broke");
+            }),
+        );
+        attester.set_enabled(true);
+        let wait = kordlet_exec::attest::FAILED_REATTEST_S;
+        for k in 0..3 {
+            attester.check(1_000 + k * wait);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "probed after the first wait each time");
+        assert!(attester.state().refusals.is_empty());
+        assert_eq!(attester.telemetry().unwrap()[0]["eligible"], false);
     }
 
     // REVIEW-FIXES-02: a route refused only for a missing tool is not probed on a timer: the tools are looked up every

@@ -7,8 +7,8 @@
 //! or `none`) and whether the node enforces egress. A provider whose configured key file is readable by group or
 //! others is refused, with the file's mode in the message. A route is attested at enrollment, when its CLI version
 //! changes, every 6 hours while idle, and after an `auth`, `model` or `env` failure; it is eligible only while its
-//! last attestation passed. A refused route is attested again after a wait that doubles with each refusal in a row
-//! ([`refused_reattest_s`]), or, refused only for tools the node lacks, once one of them is installed.
+//! last attestation passed. A refused route is attested again after a wait that doubles with each refusal in a row up
+//! to an hour ([`refused_reattest_s`]), or, refused only for tools the node lacks, once one of them is installed.
 //!
 //! [`attest`] is pure: the driver runs the micro-request ([`AttestProbe`] in, [`Attestation`] out, through
 //! `Executor::attest`) and the canary, and hands over what it saw as a [`RouteProbe`].
@@ -50,13 +50,20 @@ pub const IDLE_REATTEST_S: i64 = 6 * 3600;
 /// attested again, and with `QuotaDispatch` it keeps the node from that provider's work until it is.
 pub const FAILED_REATTEST_S: i64 = 600;
 
+/// The longest wait between two attestations of a refused route ([`refused_reattest_s`]): a login fixed after a long
+/// streak of refusals keeps the route out of dispatch for at most this long, even where the worker cannot see the
+/// login change (the worker resets the streak when it can).
+pub const REFUSED_REATTEST_MAX_S: i64 = 3600;
+
 /// How long after a refusing attestation a route is probed again, when `streak` attestations in a row refused it:
-/// [`FAILED_REATTEST_S`] after the first, doubling with each further one, never more than [`IDLE_REATTEST_S`]. A cause
-/// that does not pass by itself (a login that expired, a canary the node always fails) is probed about a dozen times a
-/// day rather than every ten minutes.
+/// [`FAILED_REATTEST_S`] after the first, doubling with each further one (10, 20, 40 minutes), never more than
+/// [`REFUSED_REATTEST_MAX_S`]. A cause that does not pass by itself (a login that expired, a canary the node always
+/// fails) is probed about once an hour rather than every ten minutes.
 pub fn refused_reattest_s(streak: u32) -> i64 {
     let doublings = streak.saturating_sub(1).min(16);
-    FAILED_REATTEST_S.saturating_mul(1 << doublings).min(IDLE_REATTEST_S)
+    FAILED_REATTEST_S
+        .saturating_mul(1 << doublings)
+        .min(REFUSED_REATTEST_MAX_S)
 }
 
 /// The start of the reason of a tool the profile needs that the node lacks ([`attest`]).
@@ -527,15 +534,17 @@ mod tests {
     }
 
     // REVIEW-FIXES-02: a route refused for a cause that does not pass by itself was probed every ten minutes forever.
-    // The wait now doubles with each refusal in a row, up to the six idle hours.
+    // The wait now doubles with each refusal in a row. REVIEW-FIXES-03 (Medium 2): up to an hour, not the six idle
+    // hours, so a route whose login was fixed is not kept out of dispatch for up to six hours.
     #[test]
-    fn a_route_refused_again_and_again_waits_twice_as_long_each_time_up_to_six_hours() {
+    fn a_route_refused_again_and_again_waits_twice_as_long_each_time_up_to_an_hour() {
         assert_eq!(refused_reattest_s(0), FAILED_REATTEST_S);
         assert_eq!(refused_reattest_s(1), FAILED_REATTEST_S);
         assert_eq!(refused_reattest_s(2), 2 * FAILED_REATTEST_S);
-        assert_eq!(refused_reattest_s(4), 8 * FAILED_REATTEST_S);
-        assert_eq!(refused_reattest_s(7), IDLE_REATTEST_S);
-        assert_eq!(refused_reattest_s(u32::MAX), IDLE_REATTEST_S);
+        assert_eq!(refused_reattest_s(3), 4 * FAILED_REATTEST_S);
+        assert_eq!(refused_reattest_s(4), REFUSED_REATTEST_MAX_S);
+        assert_eq!(refused_reattest_s(7), 3600);
+        assert_eq!(refused_reattest_s(u32::MAX), 3600);
         let mut probe = passing();
         probe.micro_request = Err("auth.login_expired".into());
         let refused = attest(&route(), &probe, &[], 1000);

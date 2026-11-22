@@ -417,6 +417,36 @@ fn install_routes(
         run_loop::RouteAttester::project_tools_of(cfg),
         Some(Box::new(move || present_now())),
     )
+    .with_credential_stamps(Box::new(|routes| {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        routes
+            .iter()
+            .map(|r| credential_stamp(&r.provider, &|name| std::env::var(name).ok(), home.as_deref()))
+            .collect()
+    }))
+}
+
+/// A stamp of the login file of a route's CLI, which the route attester compares to tell a changed login
+/// ([`run_loop::RouteCredentialFn`]): the file's modification time and size, never its contents. Claude's
+/// `.credentials.json` in `$CLAUDE_CONFIG_DIR` (else `~/.claude`), Codex's `auth.json` in `$CODEX_HOME` (else
+/// `~/.codex`), the directories the drivers' CLIs read. `None` for any other provider, a relative directory, and a
+/// file that is not there (Claude on macOS keeps its login in the keychain).
+fn credential_stamp(provider: &str, env: &dyn Fn(&str) -> Option<String>, home: Option<&Path>) -> Option<String> {
+    let dir = |var: &str, default: &str| {
+        env(var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.map(|h| h.join(default)))
+            .filter(|d| d.is_absolute())
+    };
+    let file = match provider {
+        "claude" => dir("CLAUDE_CONFIG_DIR", ".claude")?.join(".credentials.json"),
+        "codex" => dir("CODEX_HOME", ".codex")?.join("auth.json"),
+        _ => return None,
+    };
+    let meta = std::fs::metadata(&file).ok().filter(std::fs::Metadata::is_file)?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{}:{}", modified.as_nanos(), meta.len()))
 }
 
 /// How often an idle worker reads its accounts again (v1 `_telemetry`).
@@ -787,6 +817,9 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     }
     let gc_host = host.clone();
     let last_gc: Arc<std::sync::Mutex<Option<std::time::Instant>>> = Arc::new(std::sync::Mutex::new(None));
+    // `Slots`' governor; it also carries what the logged retention pass found to every link beat.
+    let machine = Arc::new(kordlet_worker::governor::Machine::live(state.to_path_buf()));
+    let gc_machine = machine.clone();
     let deps = Deps {
         client,
         clock: Arc::new(kordlet_proc::clock::SystemClock),
@@ -816,7 +849,9 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
             };
             if due {
                 let policy = GcPolicy::from_config(gc_host.workspace.config(), false);
-                log_gc(&gc_host.workspace.gc(&policy, now));
+                let report = gc_host.workspace.gc(&policy, now);
+                log_gc(&report);
+                gc_machine.note_worktrees(worktree_telemetry(&report));
             }
             // Under the floor this runs the same pass before every claim; the ten-minute pass above is the one logged.
             gc_host.workspace.relieve_disk_pressure(now).is_ok()
@@ -858,7 +893,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
             registered_capacity: live.registered_capacity(),
             // `Slots`: the governor reads this machine's memory pressure, load and the state directory's free space,
             // and keeps the machine awake while a job is held, once the controller's beats say the flag is on.
-            machine: Some(Arc::new(kordlet_worker::governor::Machine::live(state.to_path_buf()))),
+            machine: Some(machine),
         }),
     };
     let reason = run_loop::run(&cfg, deps);
@@ -906,13 +941,49 @@ fn gc_notices(report: &GcReport) -> Vec<String> {
             owed.join(", ")
         ));
     }
-    for (branch, bundle) in &report.bundled {
+    let mut bundled = report.bundled.clone();
+    bundled.sort();
+    bundled.dedup();
+    for (branch, bundle) in &bundled {
         notices.push(format!(
-            "attempt branch {branch} could not be put into the enrolled repository; its commits were bundled to {}",
+            "attempt branch {branch} is not in the enrolled repository yet; its commits are held in {} and every pass tries to put it there",
             bundle.display()
         ));
     }
     notices
+}
+
+/// The most branch names of each kind [`worktree_telemetry`] carries, and the most characters of each.
+const TELEMETRY_BRANCHES: usize = 3;
+const TELEMETRY_BRANCH_CHARS: usize = 80;
+
+/// The beat's `worktrees` telemetry of a retention pass, `None` when it found nothing the owner must know: how many
+/// attempt branches are not yet in the enrolled repository (`unpublished`, kept with their worktrees) and how many are
+/// held only in a bundle in the worker's state (`bundled`), the first few of each by name, and whether the warm trees
+/// still do not fit (`disk_low`). Paths stay in the log.
+fn worktree_telemetry(report: &GcReport) -> Option<Value> {
+    let mut unpublished = report.unpublished.clone();
+    unpublished.sort();
+    unpublished.dedup();
+    let mut bundled: Vec<String> = report.bundled.iter().map(|(b, _)| b.clone()).collect();
+    bundled.sort();
+    bundled.dedup();
+    if unpublished.is_empty() && bundled.is_empty() && report.disk_low.is_none() {
+        return None;
+    }
+    let names = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .take(TELEMETRY_BRANCHES)
+            .map(|b| b.chars().take(TELEMETRY_BRANCH_CHARS).collect())
+            .collect()
+    };
+    Some(serde_json::json!({
+        "unpublished": unpublished.len(),
+        "bundled": bundled.len(),
+        "disk_low": report.disk_low.is_some(),
+        "unpublished_branches": names(&unpublished),
+        "bundled_branches": names(&bundled),
+    }))
 }
 
 /// Logs [`gc_notices`] of a retention pass.
@@ -2337,6 +2408,7 @@ pub(crate) mod replay {
 mod evidence_retry_tests {
     use super::*;
     use kordlet_worker::v1_client::ControllerError;
+    use serde_json::json;
 
     // REVIEW-FIXES-02: the retention pass's report reached nothing the owner sees; a branch that cannot be published
     // kept its worktree under the floor with `capacity.disk_low` and no word why. Each part is now a logged line.
@@ -2357,6 +2429,59 @@ mod evidence_retry_tests {
         assert!(notices[0].starts_with("capacity.disk_low: 100 MiB free") && notices[0].contains("1 attempt branch"));
         assert!(notices[1].ends_with(": codex/swarm-w-a"), "{notices:?}");
         assert!(notices[2].contains("codex/swarm-w-b") && notices[2].contains("/s/unpublished-branches/p/b.bundle"));
+    }
+
+    // REVIEW-FIXES-03 (Medium 1): unpublished and bundled attempt branches reached only the log. The ten-minute pass
+    // now leaves their counts and first names for every link beat (`worktrees`), and nothing when all is published.
+    #[test]
+    fn a_retention_pass_leaves_unpublished_and_bundled_branches_for_the_beat() {
+        assert_eq!(worktree_telemetry(&GcReport::default()), None);
+        let report = GcReport {
+            unpublished: vec!["codex/swarm-w-a".into(), "codex/swarm-w-a".into()],
+            bundled: (0..5)
+                .map(|i| (format!("codex/swarm-w-b{i}"), PathBuf::from("/s/b.bundle")))
+                .collect(),
+            ..GcReport::default()
+        };
+        let t = worktree_telemetry(&report).unwrap();
+        assert_eq!(t["unpublished"], 1);
+        assert_eq!(t["bundled"], 5);
+        assert_eq!(t["disk_low"], false);
+        assert_eq!(t["unpublished_branches"], json!(["codex/swarm-w-a"]));
+        assert_eq!(t["bundled_branches"].as_array().unwrap().len(), TELEMETRY_BRANCHES);
+        assert!(!t.to_string().contains("/s/"), "paths stay in the log");
+        assert!(t.to_string().len() <= kordlet_worker::governor::WORKTREES_BUDGET);
+        let machine =
+            kordlet_worker::governor::Machine::new(Box::new(kordlet_worker::governor::Gauges::calm), Box::new(|| None));
+        machine.note_worktrees(Some(t.clone()));
+        assert_eq!(machine.worktrees_report(), Some(t));
+        // Over the budget, only the counts stay.
+        machine.note_worktrees(Some(
+            json!({"unpublished": 9, "unpublished_branches": ["x".repeat(600)]}),
+        ));
+        assert_eq!(machine.worktrees_report(), Some(json!({"unpublished": 9})));
+    }
+
+    // REVIEW-FIXES-03 (Medium 2): the route attester ends a route's refusals when its CLI's login file changes; the stamp
+    // is the file's time and size, from the directory the CLI reads, and nothing for a CLI without such a file.
+    #[test]
+    fn a_login_file_stamp_follows_the_cli_directory_and_changes_with_the_file() {
+        let home = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let codex_home = codex.path().to_string_lossy().into_owned();
+        let env = move |name: &str| (name == "CODEX_HOME").then(|| codex_home.clone());
+        assert_eq!(credential_stamp("codex", &env, Some(home.path())), None);
+        assert_eq!(credential_stamp("claude", &env, Some(home.path())), None);
+        std::fs::write(codex.path().join("auth.json"), "{}").unwrap();
+        let first = credential_stamp("codex", &env, Some(home.path())).unwrap();
+        assert!(first.ends_with(":2"), "{first}");
+        std::fs::write(codex.path().join("auth.json"), "{\"a\":1}").unwrap();
+        assert_ne!(credential_stamp("codex", &env, Some(home.path())).unwrap(), first);
+        std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+        std::fs::write(home.path().join(".claude/.credentials.json"), "{}").unwrap();
+        assert!(credential_stamp("claude", &env, Some(home.path())).is_some());
+        assert_eq!(credential_stamp("paseo", &env, Some(home.path())), None);
+        assert_eq!(credential_stamp("claude", &|_| Some("relative".into()), None), None);
     }
 
     // QUOTA-IDLE-01: an idle worker reads its accounts as v1's telemetry thread does, unless `usage.enabled` is off;

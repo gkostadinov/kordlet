@@ -621,19 +621,48 @@ pub enum Verdict {
 /// or the deterministic rule), so the pass decides who may run a step and in what order, never which of them the
 /// router picks.
 pub fn admits(view: &dyn View, assignments: &[Assignment], step: &Step, worker: &Worker) -> Verdict {
+    admits_in(view, assignments, &QueueOrder::of(view), step, worker)
+}
+
+/// The queue's own order of the queued steps (v1's scan order, as [`schedule`] and the claim's scan keep it): each
+/// step's position. Built once per claim ([`QueueOrder::of`]) and handed to every [`admits_in`] of it, so a claim that
+/// asks for each queued step and each candidate worker does not list the queue again for every question.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QueueOrder(BTreeMap<String, usize>);
+
+impl QueueOrder {
+    /// The order of `view`'s queued steps now.
+    pub fn of(view: &dyn View) -> QueueOrder {
+        QueueOrder(
+            view.queued_steps()
+                .iter()
+                .enumerate()
+                .map(|(position, s)| (s.id().to_string(), position))
+                .collect(),
+        )
+    }
+
+    /// A step's position; a step not queued comes after every queued one.
+    pub fn position(&self, id: &str) -> usize {
+        self.0.get(id).copied().unwrap_or(usize::MAX)
+    }
+}
+
+/// [`admits`] with the queue's order built by the caller ([`QueueOrder::of`]), once for all its questions.
+pub fn admits_in(
+    view: &dyn View,
+    assignments: &[Assignment],
+    order: &QueueOrder,
+    step: &Step,
+    worker: &Worker,
+) -> Verdict {
     let doc = step.to_v1();
     let class = slot_of(&doc);
     // "Ahead" is the pass's own order: lane, then `ready_at`, then the queue's own order (v1's scan order, as
     // [`schedule`] and the claim's scan keep it), never the random step id. With the id, a step the pass placed on
     // this worker that only sorted first by its id took the slot of the step the scan offers first, so the claim
     // skipped that step and handed the worker a later one.
-    let queue: BTreeMap<String, usize> = view
-        .queued_steps()
-        .iter()
-        .enumerate()
-        .map(|(position, s)| (s.id().to_string(), position))
-        .collect();
-    let position = |id: &str| queue.get(id).copied().unwrap_or(usize::MAX);
+    let position = |id: &str| order.position(id);
     let key = (lane_of(&doc), ready_at(&doc), position(step.id()));
     let wdoc = node_doc(view, worker);
     let total = slots_of(&wdoc).get(&class).copied().unwrap_or(0);
@@ -1042,6 +1071,40 @@ mod tests {
         );
         assert_eq!(
             admits(&view, &assigned, &second, &view.worker(&second_on).unwrap()),
+            Verdict::Take
+        );
+    }
+
+    // REVIEW-FIXES-03 (Low 6): admits listed the whole queue again for every step and worker a claim asked about. The
+    // claim now builds the queue's order once and hands it to each question; the order it is given is the one read.
+    #[test]
+    fn the_claims_candidates_read_the_queue_order_they_are_given() {
+        let view = fixture::view(&json!({"runs": [run()], "workers": [worker("w1", &["codex"]),
+            worker("w2", &["codex"])], "jobs": [queued("z-queued-first", "implement", Some("codex"), NOW),
+            queued("a-queued-second", "implement", Some("codex"), NOW)]}));
+        let (assigned, _) = pass_on(&view);
+        let order = QueueOrder::of(&view);
+        assert_eq!(order.position("z-queued-first"), 0);
+        assert_eq!(order.position("a-queued-second"), 1);
+        assert_eq!(order.position("not-queued"), usize::MAX);
+        let first = view.step("z-queued-first").unwrap();
+        let second = view.step("a-queued-second").unwrap();
+        let first_on = view.worker(&assigned[0].worker_id).unwrap();
+        for (step, worker) in [(&first, &first_on), (&second, &first_on)] {
+            assert_eq!(
+                admits_in(&view, &assigned, &order, step, worker),
+                admits(&view, &assigned, step, worker)
+            );
+        }
+        // In the queue's order the step placed on that worker is ahead of the second one; handed the reverse order, it
+        // is not: the order handed over is the one counted.
+        assert_eq!(admits(&view, &assigned, &second, &first_on), Verdict::Leave);
+        let reversed = QueueOrder(BTreeMap::from([
+            ("a-queued-second".to_string(), 0),
+            ("z-queued-first".to_string(), 1),
+        ]));
+        assert_eq!(
+            admits_in(&view, &assigned, &reversed, &second, &first_on),
             Verdict::Take
         );
     }

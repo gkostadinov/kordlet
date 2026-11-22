@@ -70,7 +70,9 @@ pub struct GcReport {
     /// project's mirror with its worktree, and the next pass tries again.
     pub unpublished: Vec<String>,
     /// `WarmWorktrees`: attempt branches the enrolled repository could not take after repeated passes, or whose target
-    /// is gone, each with the bundle of its commits in the worker's state; they no longer keep their worktree.
+    /// stayed gone, each with the bundle of its commits in the worker's state: those bundled by this pass and those an
+    /// earlier pass bundled that are still not in the enrolled repository (every pass tries them again,
+    /// `pool::BUNDLED_BRANCHES`). They no longer keep their worktree.
     pub bundled: Vec<(String, PathBuf)>,
 }
 

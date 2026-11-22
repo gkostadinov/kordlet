@@ -71,23 +71,56 @@ const PUBLISH_FAILURES: &str = "publish_failures";
 /// The registry field (seconds since the epoch) of the first of those passes.
 const PUBLISH_FAILING_SINCE: &str = "publish_failing_since";
 
+/// The registry field (a count) of the passes in a row, the last of them included, that found the target gone (the
+/// project's mirror or the enrolled repository); a pass that finds it there ends the count.
+const PUBLISH_GONE_PASSES: &str = "publish_gone_passes";
+
+/// The registry field (seconds since the epoch) of the first of those passes.
+const PUBLISH_GONE_SINCE: &str = "publish_gone_since";
+
+/// The registry fields of a warm worktree's failed publishes, which a publish that went through, and the worktree
+/// taken again, clear.
+const PUBLISH_COUNTS: [&str; 4] = [
+    PUBLISH_FAILURES,
+    PUBLISH_FAILING_SINCE,
+    PUBLISH_GONE_PASSES,
+    PUBLISH_GONE_SINCE,
+];
+
 /// How long a finished warm worktree's branches may keep failing to publish, over at least [`PUBLISH_ATTEMPTS`]
 /// passes, before they are bundled. Under the free-space floor a pass runs before every claim, so the count alone
 /// would be reached in a minute.
 pub(crate) const PUBLISH_GRACE_S: f64 = 3600.0;
 
-/// The registry field (a list) of the branches of a warm worktree's path that were bundled into the worker's state
-/// ([`UNPUBLISHED_DIR`]) instead of published.
-const BUNDLED_BRANCHES: &str = "bundled_branches";
-
 /// How many passes in a row, over at least [`PUBLISH_GRACE_S`], may fail to publish a finished warm worktree's branches
-/// before they are bundled into the worker's state and the worktree may go. A target that is gone (the project's
-/// mirror, the enrolled repository) is bundled at once.
+/// before they are bundled into the worker's state and the worktree may go.
 pub(crate) const PUBLISH_ATTEMPTS: u64 = 3;
 
+/// How many passes in a row, over at least [`PUBLISH_GONE_GRACE_S`], must find the target gone (the project's mirror or
+/// the enrolled repository) before the branches are bundled: a disk that is not mounted for a moment, or a checkout
+/// being moved, is not taken for one that is gone.
+pub(crate) const PUBLISH_GONE_ATTEMPTS: u64 = 2;
+
+/// The least time between the first and the last of the [`PUBLISH_GONE_ATTEMPTS`] passes.
+pub(crate) const PUBLISH_GONE_GRACE_S: f64 = 600.0;
+
 /// Under the worker's state: `<project>/<branch>-<tip>.bundle`, the commits of attempt branches the enrolled repository
-/// could not take, beyond its branches as the project's mirror last fetched them.
+/// could not take, beyond the commits it had when the bundle was made (the whole branch when it was gone).
 pub const UNPUBLISHED_DIR: &str = "unpublished-branches";
+
+/// The registry of the attempt branches held in a bundle in the worker's state ([`UNPUBLISHED_DIR`]) and not yet in
+/// the enrolled repository, keyed by the bundle's path: `branch`, `tip`, `project`, `root`, `cause`, `bundled_at` and
+/// `tried_at`. Every retention pass tries to put each one into the enrolled repository again
+/// ([`Workspace::warm_retry_bundled`]); the worktree it came from is not kept for it.
+pub const BUNDLED_BRANCHES: &str = "bundled-branches.json";
+
+/// The least time between two tries to put a bundled branch into the enrolled repository: under the free-space floor a
+/// pass runs before every claim.
+pub(crate) const BUNDLE_RETRY_S: f64 = 300.0;
+
+/// The most commits of the enrolled repository (its branch, remote-tracking and tag tips, the most recent first) a
+/// bundle is cut against; past them a bundle only holds more than it needs.
+const BUNDLE_BASES: usize = 600;
 
 /// Whether a finished warm worktree of `stage` is kept for the retention window: an implementation's (the card's next
 /// attempt and its lead turns reuse it, warm). A read-only stage's (a plan, a review, a brainstorm, an answer) and a
@@ -446,6 +479,11 @@ impl Workspace {
                 e.created_at = Some(now);
                 e.finished_at = None;
                 e.retained = None;
+                // The failed passes counted for the earlier attempt start again: the new attempt's branch, or the
+                // earlier one now pending, is never bundled on a count and a first failure the earlier one left.
+                for field in PUBLISH_COUNTS {
+                    e.extra.remove(field);
+                }
                 e.extra.insert("project".into(), project.clone().into());
                 e.extra.insert("root".into(), path_arg(root).into());
                 e.extra.insert("base".into(), base.into());
@@ -524,6 +562,8 @@ impl Workspace {
     pub(crate) fn warm_gc(&self, policy: &GcPolicy, now_s: f64) -> GcReport {
         let mut report = GcReport::default();
         let entries = self.registry.load(WARM_WORKTREES);
+        // Branches bundled by an earlier pass go into the enrolled repository once it takes them.
+        self.warm_retry_bundled(&mut report, now_s);
         if entries.is_empty() && !self.cfg.worktrees.join(WARM_DIR).exists() {
             return report;
         }
@@ -540,6 +580,8 @@ impl Workspace {
         // Worktrees kept because a branch they hold is not yet in the enrolled repository: never the governor's to
         // evict.
         let mut owed: Vec<PathBuf> = Vec::new();
+        // Worktrees whose owed branches this pass already settled or counted: each is counted once a pass.
+        let mut settled: Vec<PathBuf> = Vec::new();
         for (path, entry) in live {
             let finished = entry.finished_at.is_some();
             let retention = if policy.pressure || !keeps_warm(entry.stage.as_deref()) {
@@ -553,10 +595,13 @@ impl Workspace {
             }
             // A branch not yet in the enrolled repository (the entry's own, or an earlier attempt's at this path) keeps
             // its worktree until it is, or until it is bundled into the worker's state ([`Self::warm_settle_owed`]).
-            if owes_branches(&entry) && self.warm_settle_owed(&path, &entry, &mut report, now_s) {
-                owed.push(path.clone());
-                kept.push((path, entry));
-                continue;
+            if owes_branches(&entry) {
+                settled.push(path.clone());
+                if self.warm_settle_owed(&path, &entry, &mut report, now_s) {
+                    owed.push(path.clone());
+                    kept.push((path, entry));
+                    continue;
+                }
             }
             match self.warm_remove(&path) {
                 Some(true) => report.removed.push(path),
@@ -590,7 +635,7 @@ impl Workspace {
             // repository is published before the governor may evict it; while it cannot be (nor bundled yet), it is
             // kept like one in use, so its entry, the one record that retries the publish, is never forgotten with it.
             for (path, entry) in &kept {
-                if entry.finished_at.is_none() || owed.contains(path) || !owes_branches(entry) {
+                if entry.finished_at.is_none() || settled.contains(path) || !owes_branches(entry) {
                     continue;
                 }
                 if self.warm_settle_owed(path, entry, &mut report, now_s) {
@@ -693,61 +738,92 @@ impl Workspace {
     /// Settles what a finished warm worktree owes the enrolled repository before retention or the governor may remove
     /// it; answers whether it must stay. Its branches are published when they can be. A pass that cannot is counted,
     /// and the branches are named in the report ([`GcReport::unpublished`]) until [`PUBLISH_ATTEMPTS`] passes over
-    /// [`PUBLISH_GRACE_S`] have failed. From then on, or at once when the target is gone (the project's mirror or the enrolled
-    /// repository), each branch is bundled into the worker's state ([`UNPUBLISHED_DIR`], named in
-    /// [`GcReport::bundled`] and logged with its cause) and no longer keeps the worktree; it also stays in the mirror.
-    /// A branch no repository on this node can bundle keeps its worktree, the only copy left, and stays named.
+    /// [`PUBLISH_GRACE_S`] have failed, or, while the target is gone (the project's mirror or the enrolled repository),
+    /// until [`PUBLISH_GONE_ATTEMPTS`] passes in a row over [`PUBLISH_GONE_GRACE_S`] found it gone. Then each branch is bundled into the worker's
+    /// state ([`UNPUBLISHED_DIR`]), logged with its cause and listed in [`BUNDLED_BRANCHES`], whose every later pass
+    /// tries to put it into the enrolled repository again ([`Self::warm_retry_bundled`]); it no longer keeps the
+    /// worktree, and it also stays in the mirror. A branch no repository on this node can bundle, or whose bundle
+    /// cannot be listed, keeps its worktree, the only copy left, and stays named.
     fn warm_settle_owed(&self, path: &Path, entry: &Entry, report: &mut GcReport, now_s: f64) -> bool {
         let still = self.warm_publish_all(path, entry, false);
         if still.is_empty() {
-            if entry.extra.contains_key(PUBLISH_FAILURES) {
+            if PUBLISH_COUNTS.iter().any(|f| entry.extra.contains_key(*f)) {
                 let _ = self.registry.record(WARM_WORKTREES, path, |e| {
-                    e.extra.remove(PUBLISH_FAILURES);
-                    e.extra.remove(PUBLISH_FAILING_SINCE);
+                    for field in PUBLISH_COUNTS {
+                        e.extra.remove(field);
+                    }
                 });
             }
             return false;
         }
-        let failures = entry
-            .extra
-            .get(PUBLISH_FAILURES)
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0)
-            .saturating_add(1);
-        let since = entry
-            .extra
-            .get(PUBLISH_FAILING_SINCE)
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(now_s);
+        let count = |field: &str| entry.extra.get(field).and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let first = |field: &str| {
+            entry
+                .extra
+                .get(field)
+                .and_then(serde_json::Value::as_f64)
+                .filter(|s| *s <= now_s)
+                .unwrap_or(now_s)
+        };
+        let failures = count(PUBLISH_FAILURES).saturating_add(1);
+        let since = first(PUBLISH_FAILING_SINCE);
         let gone = self.publish_target_gone(entry);
-        if (failures < PUBLISH_ATTEMPTS || now_s - since < PUBLISH_GRACE_S) && gone.is_none() {
-            let _ = self.registry.record(WARM_WORKTREES, path, |e| {
-                e.extra.insert(PUBLISH_FAILURES.into(), failures.into());
-                e.extra.insert(PUBLISH_FAILING_SINCE.into(), since.into());
-            });
+        // A target found gone must stay gone over its own passes: the passes that found it refusing do not count.
+        let gone_passes = if gone.is_some() {
+            count(PUBLISH_GONE_PASSES).saturating_add(1)
+        } else {
+            0
+        };
+        let gone_since = gone.is_some().then(|| first(PUBLISH_GONE_SINCE));
+        let counts = |e: &mut Entry| {
+            e.extra.insert(PUBLISH_FAILURES.into(), failures.into());
+            e.extra.insert(PUBLISH_FAILING_SINCE.into(), since.into());
+            match gone_since {
+                Some(at) => {
+                    e.extra.insert(PUBLISH_GONE_PASSES.into(), gone_passes.into());
+                    e.extra.insert(PUBLISH_GONE_SINCE.into(), at.into());
+                }
+                None => {
+                    e.extra.remove(PUBLISH_GONE_PASSES);
+                    e.extra.remove(PUBLISH_GONE_SINCE);
+                }
+            }
+        };
+        let cause = match (gone, gone_since) {
+            (Some(gone), Some(at)) if gone_passes >= PUBLISH_GONE_ATTEMPTS && now_s - at >= PUBLISH_GONE_GRACE_S => {
+                Some(format!(
+                    "{gone}, so found by {gone_passes} passes in a row over {:.0} minutes",
+                    (now_s - at) / 60.0
+                ))
+            }
+            (None, _) if failures >= PUBLISH_ATTEMPTS && now_s - since >= PUBLISH_GRACE_S => Some(format!(
+                "the enrolled repository refused it {failures} times in a row over {:.0} minutes",
+                (now_s - since) / 60.0
+            )),
+            _ => None,
+        };
+        let Some(cause) = cause else {
+            let _ = self.registry.record(WARM_WORKTREES, path, counts);
             report.unpublished.extend(still);
             return true;
-        }
-        let cause = gone.map_or_else(
-            || {
-                format!(
-                    "the enrolled repository refused it {failures} times in a row over {:.0} minutes",
-                    (now_s - since) / 60.0
-                )
-            },
-            str::to_string,
-        );
+        };
         let mut settled: Vec<String> = Vec::new();
         let mut left: Vec<String> = Vec::new();
         for branch in still {
             match self.warm_bundle_branch(entry, &branch) {
-                Ok(Some(file)) => {
-                    tracing::warn!(target: "kordlet::worktree", %branch, %cause, bundle = %file.display(), "an attempt's branch could not be put into the enrolled repository; it was bundled into the worker's state and stays in the project's mirror, so its worktree may go");
-                    report.bundled.push((branch.clone(), file));
+                Ok(Some((file, tip))) if self.list_bundled(entry, &branch, &tip, &file, &cause, now_s) => {
+                    tracing::warn!(target: "kordlet::worktree", %branch, %cause, bundle = %file.display(), "an attempt's branch could not be put into the enrolled repository; it was bundled into the worker's state, stays in the project's mirror and is tried again every pass, so its worktree may go");
+                    if !report.bundled.iter().any(|(b, _)| *b == branch) {
+                        report.bundled.push((branch.clone(), file));
+                    }
                     settled.push(branch);
                 }
+                Ok(Some((file, _))) => {
+                    tracing::warn!(target: "kordlet::worktree", %branch, %cause, bundle = %file.display(), "an attempt's branch was bundled, but the bundle could not be listed to be published later; its worktree is kept");
+                    left.push(branch);
+                }
                 Ok(None) => {
-                    tracing::info!(target: "kordlet::worktree", %branch, %cause, "an attempt's branch could not be put into the enrolled repository, but its commits are all on the enrolled repository's branches; its worktree may go");
+                    tracing::info!(target: "kordlet::worktree", %branch, %cause, "an attempt's branch could not be put into the enrolled repository, but the enrolled repository has all its commits; its worktree may go");
                     settled.push(branch);
                 }
                 Err(why) => {
@@ -758,7 +834,7 @@ impl Workspace {
         }
         let own = entry.extra.get("branch").and_then(serde_json::Value::as_str);
         let _ = self.registry.record(WARM_WORKTREES, path, |e| {
-            e.extra.insert(PUBLISH_FAILURES.into(), failures.into());
+            counts(e);
             if own.is_some_and(|b| settled.iter().any(|s| s == b)) {
                 e.extra.remove("unpublished");
             }
@@ -771,26 +847,129 @@ impl Workspace {
             } else {
                 e.extra.insert(PENDING_BRANCHES.into(), pending.into());
             }
-            let mut bundled: Vec<String> = e
-                .extra
-                .get(BUNDLED_BRANCHES)
-                .and_then(serde_json::Value::as_array)
-                .map(|l| {
-                    l.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            for branch in &settled {
-                if !bundled.contains(branch) {
-                    bundled.push(branch.clone());
-                }
-            }
-            e.extra.insert(BUNDLED_BRANCHES.into(), bundled.into());
         });
         report.unpublished.extend(left.iter().cloned());
         !left.is_empty()
+    }
+
+    /// Lists a bundled branch in [`BUNDLED_BRANCHES`], so later passes put it into the enrolled repository; answers
+    /// whether it is listed.
+    fn list_bundled(&self, entry: &Entry, branch: &str, tip: &str, file: &Path, cause: &str, now_s: f64) -> bool {
+        let text = |k: &str| entry.extra.get(k).and_then(serde_json::Value::as_str);
+        let (Some(project), Some(root)) = (text("project"), text("root")) else {
+            return false;
+        };
+        self.registry
+            .record(BUNDLED_BRANCHES, file, |e| {
+                e.extra.insert("branch".into(), branch.into());
+                e.extra.insert("tip".into(), tip.into());
+                e.extra.insert("project".into(), project.into());
+                e.extra.insert("root".into(), root.into());
+                e.extra.insert("cause".into(), cause.into());
+                e.extra.entry("bundled_at").or_insert_with(|| now_s.into());
+                e.extra.remove("tried_at");
+            })
+            .is_ok()
+    }
+
+    /// Tries to put every branch listed in [`BUNDLED_BRANCHES`] into its enrolled repository, each at most every
+    /// [`BUNDLE_RETRY_S`]: from the project's mirror while it still has the branch at the bundled tip, else from the
+    /// bundle. Only a branch the enrolled repository lacks or has at an ancestor of the tip is written (never forced
+    /// over a commit of the owner's). Once the enrolled repository has the tip on the branch, the entry and its bundle
+    /// go. Every branch still waiting is named in [`GcReport::bundled`] with its bundle; one neither the bundle nor
+    /// the mirror holds any more (the owner removed the bundle) is forgotten with a warning.
+    pub(crate) fn warm_retry_bundled(&self, report: &mut GcReport, now_s: f64) {
+        for (key, entry) in self.registry.load(BUNDLED_BRANCHES) {
+            let file = PathBuf::from(&key);
+            let text = |k: &str| entry.extra.get(k).and_then(serde_json::Value::as_str);
+            let (Some(branch), Some(tip), Some(project), Some(root)) =
+                (text("branch"), text("tip"), text("project"), text("root"))
+            else {
+                tracing::warn!(target: "kordlet::worktree", bundle = %file.display(), "a bundled branch's entry is incomplete; it stays listed and its bundle is kept");
+                report.bundled.push((String::from("(unknown)"), file));
+                continue;
+            };
+            let tried = entry.extra.get("tried_at").and_then(serde_json::Value::as_f64);
+            if tried.is_some_and(|t| t <= now_s && now_s - t < BUNDLE_RETRY_S) {
+                report.bundled.push((branch.to_string(), file));
+                continue;
+            }
+            match self.publish_bundled(&file, branch, tip, project, root) {
+                Ok(true) => {
+                    let _ = self.registry.forget(BUNDLED_BRANCHES, &key);
+                    let _ = std::fs::remove_file(&file);
+                    tracing::info!(target: "kordlet::worktree", %branch, "a bundled attempt branch is now in the enrolled repository; its bundle was removed");
+                }
+                Ok(false) => {
+                    let _ = self.registry.forget(BUNDLED_BRANCHES, &key);
+                    tracing::warn!(target: "kordlet::worktree", %branch, bundle = %file.display(), "a bundled attempt branch is held neither by its bundle nor by the project's mirror any more; it is no longer listed");
+                }
+                Err(why) => {
+                    let _ = self.registry.record(BUNDLED_BRANCHES, &file, |e| {
+                        e.extra.insert("tried_at".into(), now_s.into());
+                        e.extra.insert("waiting".into(), why.into());
+                    });
+                    report.bundled.push((branch.to_string(), file));
+                }
+            }
+        }
+    }
+
+    /// One try of [`Self::warm_retry_bundled`]: `Ok(true)` when the enrolled repository has `tip` on `branch` now,
+    /// `Ok(false)` when nothing on this node holds it any more, else why it waits.
+    fn publish_bundled(&self, file: &Path, branch: &str, tip: &str, project: &str, root: &str) -> Result<bool, String> {
+        if !branch.starts_with("codex/swarm-") || branch.contains("..") || !is_revision(tip) || !is_identifier(project)
+        {
+            return Err("its entry names no attempt branch".into());
+        }
+        let root = Path::new(root);
+        if !root.is_dir() {
+            return Err("the enrolled repository is gone".into());
+        }
+        let reference = format!("refs/heads/{branch}");
+        let peeled = format!("{reference}^{{commit}}");
+        let has_tip = |dir: &Path| match self.git.try_git(dir, &["rev-parse", "--verify", "-q", &peeled]) {
+            Ok(out) if out.ok() && is_revision(out.text()) => {
+                out.text() == tip || self.git.is_ancestor(dir, tip, out.text()).unwrap_or(false)
+            }
+            _ => false,
+        };
+        if has_tip(root) {
+            return Ok(true);
+        }
+        let mirror = self.cfg.state.join("projects").join(project).join("mirror.git");
+        let from_mirror = mirror.join("HEAD").exists() && {
+            self.git.harden(&mirror, true);
+            matches!(
+                self.git.try_git(&mirror, &["rev-parse", "--verify", "-q", &peeled]),
+                Ok(out) if out.ok() && out.text() == tip
+            )
+        };
+        let source = if from_mirror {
+            mirror
+        } else if file.is_file() {
+            file.to_path_buf()
+        } else {
+            return Ok(false);
+        };
+        // Not forced: a branch the owner moved elsewhere is never overwritten.
+        let fetched = self.git.run_unchecked(
+            root,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-write-fetch-head",
+                &path_arg(&source),
+                &format!("{reference}:{reference}"),
+            ],
+            Duration::from_secs(300),
+        );
+        if fetched.is_ok_and(|o| o.ok()) && has_tip(root) {
+            Ok(true)
+        } else {
+            Err("the enrolled repository did not take it".into())
+        }
     }
 
     /// Why the entry's branches can never reach the enrolled repository from here: the project's mirror (where they
@@ -808,11 +987,66 @@ impl Workspace {
         }
     }
 
+    /// The commits the enrolled repository of `entry` has now, as the tips of its branches, remote-tracking branches
+    /// and tags, the most recent first, at most [`BUNDLE_BASES`]; empty when it is gone or cannot be read.
+    fn enrolled_tips(&self, entry: &Entry) -> Vec<String> {
+        let Some(root) = entry
+            .extra
+            .get("root")
+            .and_then(serde_json::Value::as_str)
+            .map(Path::new)
+            .filter(|r| r.is_dir())
+        else {
+            return Vec::new();
+        };
+        let listed = self.git.try_git(
+            root,
+            &[
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--format=%(objectname)",
+                "refs/heads",
+                "refs/remotes",
+                "refs/tags",
+            ],
+        );
+        let Some(out) = listed.ok().filter(|o| o.ok()) else {
+            return Vec::new();
+        };
+        let mut tips: Vec<String> = Vec::new();
+        for line in out.stdout.lines().map(str::trim).filter(|l| is_revision(l)) {
+            if tips.len() >= BUNDLE_BASES {
+                break;
+            }
+            if !tips.iter().any(|t| t == line) {
+                tips.push(line.to_string());
+            }
+        }
+        tips
+    }
+
+    /// Whether `file` is a bundle Git accepts in `source` (its prerequisites there) that holds `reference` at `tip`.
+    fn bundle_holds(&self, source: &Path, file: &Path, reference: &str, tip: &str) -> bool {
+        let file = path_arg(file);
+        let verified = self
+            .git
+            .run_unchecked(source, &["bundle", "verify", "-q", &file], Duration::from_secs(600));
+        if !verified.is_ok_and(|o| o.ok()) {
+            return false;
+        }
+        self.git
+            .try_git(source, &["bundle", "list-heads", &file, reference])
+            .is_ok_and(|o| o.ok() && o.stdout.lines().any(|l| l.split_whitespace().eq([tip, reference])))
+    }
+
     /// Bundles an attempt branch from the project's mirror, or from a mirror moved aside when the mirror no longer has
-    /// it, into [`UNPUBLISHED_DIR`]: the branch's commits beyond the enrolled repository's branches as that mirror last
-    /// fetched them (`--not --remotes=origin`), so a large project's history is not copied again. `Ok(None)` when it
-    /// has no such commit (nothing to keep); the error says why no repository here could bundle it.
-    fn warm_bundle_branch(&self, entry: &Entry, branch: &str) -> Result<Option<PathBuf>, String> {
+    /// it, into [`UNPUBLISHED_DIR`], answering the bundle and the branch's tip: the branch's commits beyond those the
+    /// enrolled repository has now ([`Self::enrolled_tips`]), or its whole history when the enrolled repository is
+    /// gone, so a commit only the mirror holds is never left out. The bundle is verified and synced to disk before it
+    /// is named; an existing bundle of the same tip is used only when it verifies too. `Ok(None)` when the enrolled
+    /// repository has every commit of the branch (nothing to keep); the error says why no repository here could
+    /// bundle it.
+    fn warm_bundle_branch(&self, entry: &Entry, branch: &str) -> Result<Option<(PathBuf, String)>, String> {
         let project = entry
             .extra
             .get("project")
@@ -837,7 +1071,19 @@ impl Workspace {
         aside.reverse();
         let mut sources = vec![projects.join("mirror.git")];
         sources.extend(aside);
+        let bases = self.enrolled_tips(entry);
         let reference = format!("refs/heads/{branch}");
+        // `args`, then the branch less what the enrolled repository has (a base this mirror lacks is skipped).
+        let beyond = |args: &[&str]| -> Vec<String> {
+            let mut argv: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            argv.push("--ignore-missing".into());
+            argv.push(reference.clone());
+            if !bases.is_empty() {
+                argv.push("--not".into());
+                argv.extend(bases.iter().cloned());
+            }
+            argv
+        };
         let mut why = String::from("no mirror of the project on this node holds it");
         for source in sources.iter().filter(|s| s.join("HEAD").exists()) {
             self.git.harden(source, true);
@@ -848,10 +1094,9 @@ impl Workspace {
                 Ok(out) if out.ok() && is_revision(out.text()) => out.text().to_string(),
                 _ => continue,
             };
-            match self.git.try_git(
-                source,
-                &["rev-list", "--count", &reference, "--not", "--remotes=origin"],
-            ) {
+            let count = beyond(&["rev-list", "--count"]);
+            let count: Vec<&str> = count.iter().map(String::as_str).collect();
+            match self.git.try_git(source, &count) {
                 Ok(out) if out.ok() && out.text() == "0" => return Ok(None),
                 Ok(out) if out.ok() => {}
                 _ => {
@@ -863,29 +1108,33 @@ impl Workspace {
             kordlet_proc::private_dir(&self.cfg.state.join(UNPUBLISHED_DIR))
                 .and_then(|()| kordlet_proc::private_dir(&dir))
                 .map_err(|e| format!("the bundle directory cannot be made: {e}"))?;
-            let file = dir.join(format!("{}-{}.bundle", branch.replace('/', "__"), &tip[..12]));
-            if file.is_file() {
-                return Ok(Some(file));
+            let stem = format!("{}-{}", branch.replace('/', "__"), &tip[..12]);
+            let file = dir.join(format!("{stem}.bundle"));
+            if file.is_file() && self.bundle_holds(source, &file, &reference, &tip) {
+                return Ok(Some((file, tip)));
             }
-            let partial = dir.join(format!("{}-{}.partial", branch.replace('/', "__"), &tip[..12]));
-            let made = self.git.run_unchecked(
-                source,
-                &[
-                    "bundle",
-                    "create",
-                    "-q",
-                    &path_arg(&partial),
-                    &reference,
-                    "--not",
-                    "--remotes=origin",
-                ],
-                Duration::from_secs(600),
-            );
-            if made.is_ok_and(|o| o.ok()) && std::fs::rename(&partial, &file).is_ok() {
-                return Ok(Some(file));
+            let partial = dir.join(format!("{stem}.partial"));
+            let _ = std::fs::remove_file(&partial);
+            let partial_arg = path_arg(&partial);
+            let create = beyond(&["bundle", "create", "-q", &partial_arg]);
+            let create: Vec<&str> = create.iter().map(String::as_str).collect();
+            let made = self.git.run_unchecked(source, &create, Duration::from_secs(600));
+            let kept = made.is_ok_and(|o| o.ok())
+                && self.bundle_holds(source, &partial, &reference, &tip)
+                && std::fs::File::open(&partial)
+                    .and_then(|f| kordlet_proc::fs::sync_file(&f))
+                    .is_ok()
+                && {
+                    // Windows cannot rename over a file; a bundle there that did not verify is replaced.
+                    let _ = std::fs::remove_file(&file);
+                    std::fs::rename(&partial, &file).is_ok()
+                }
+                && kordlet_proc::fs::sync_dir(&dir).is_ok();
+            if kept {
+                return Ok(Some((file, tip)));
             }
             let _ = std::fs::remove_file(&partial);
-            why = format!("git could not bundle it from {}", source.display());
+            why = format!("git could not bundle and verify it from {}", source.display());
         }
         Err(why)
     }
@@ -931,11 +1180,20 @@ impl Workspace {
     }
 
     /// Removes one warm worktree under its lock: `Some(true)` removed, `Some(false)` it holds work (kept), `None` it
-    /// is in use or could not be removed now.
+    /// is in use or could not be removed now. A worktree holds work when it has uncommitted changes, and, when its
+    /// entry names its branch, when its HEAD is not on that branch (detached, or switched to another branch whose
+    /// commits only it may name), as a reuse checks.
     fn warm_remove(&self, path: &Path) -> Option<bool> {
         let holder = Holder::current("warm-gc", 0, 0);
         let guard = WorktreeLock::acquire(path, holder).ok()?;
-        if self.holds_work(path, None).unwrap_or(true) && !is_gate(path) {
+        let branch = self
+            .registry
+            .load(WARM_WORKTREES)
+            .get(&path.to_string_lossy().into_owned())
+            .and_then(|e| e.extra.get("branch"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        if !is_gate(path) && self.holds_work(path, branch.as_deref()).unwrap_or(true) {
             return Some(false);
         }
         let removed = matches!(self.remove_worktree(path), Removal::Done);

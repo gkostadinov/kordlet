@@ -116,6 +116,19 @@ mod tests {
             assert!(!mirror::mirror_dir(dir.path()).join(mirror::DRY_RUN_DIR).exists());
         }
 
+        // REVIEW-FIXES-03 (Low 4): a dry run interrupted by a crash left its scratch database, with the lease tokens the
+        // vault restored in plaintext, inside the mirror directory, and nothing removed it. The real build now does.
+        #[test]
+        fn building_the_mirror_removes_a_dry_run_left_behind() {
+            let (_v1, dir, j) = imported();
+            let scratch = mirror::mirror_dir(dir.path()).join(mirror::DRY_RUN_DIR);
+            std::fs::create_dir_all(&scratch).unwrap();
+            std::fs::write(scratch.join(MIRROR_DB), "left by a crash").unwrap();
+            let report = mirror::build(&j, &handback_opts().mirror).unwrap();
+            assert!(report.path.is_file());
+            assert!(!scratch.exists(), "the dry run's scratch directory is gone");
+        }
+
         // `sqlite_sequence` has no unique key: written with `INSERT OR REPLACE` beside the row SQLite made itself, the
         // journal's cursor sat in a second row the counter never read, and v1 went on from its highest row.
         #[test]

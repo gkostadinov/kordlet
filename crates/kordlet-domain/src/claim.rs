@@ -269,8 +269,8 @@ fn scan(
     // `Slots`: the lane scheduler's pass decides the order and the candidates; the scan goes in its lane order and a
     // step's candidates are the workers the pass admits for it ([`crate::sched::lanes::admits`]). Off, the scan is v1's.
     let slots = work.ctx.flags.on(kordlet_types::Flag::Slots);
-    let assignments = if slots {
-        let (assigned, order) = work.with(|c| {
+    let (assignments, queue_order) = if slots {
+        let (assigned, order, queue) = work.with(|c| {
             use crate::sched::lanes::{Policy, lane_of, ready_at, schedule};
             let (assigned, _) = schedule(c.view, c.now, c.config, c.flags, &Policy::default());
             // Ties keep the queue's own order (v1's scan order), never the random step id: a test and a review
@@ -286,12 +286,18 @@ fn scan(
                 })
                 .collect();
             order.sort();
-            (assigned, order.into_iter().map(|(_, _, _, id)| id).collect::<Vec<_>>())
+            // The queue's order, once for every candidate question of this claim ([`crate::sched::lanes::admits_in`]).
+            let queue = crate::sched::lanes::QueueOrder::of(c.view);
+            (
+                assigned,
+                order.into_iter().map(|(_, _, _, id)| id).collect::<Vec<_>>(),
+                queue,
+            )
         });
         ids = order;
-        assigned
+        (assigned, queue)
     } else {
-        Vec::new()
+        (Vec::new(), crate::sched::lanes::QueueOrder::default())
     };
     let mut prepared = None;
     for id in ids {
@@ -359,7 +365,7 @@ fn scan(
                 found
                     .into_iter()
                     .filter(|w| {
-                        crate::sched::lanes::admits(c.view, &assignments, &step, w)
+                        crate::sched::lanes::admits_in(c.view, &assignments, &queue_order, &step, w)
                             == crate::sched::lanes::Verdict::Take
                     })
                     .collect()

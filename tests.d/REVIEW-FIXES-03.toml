@@ -1,0 +1,9 @@
+# Rust tests added by work package REVIEW-FIXES-03 (a missing enrolled repository is waited for over two passes before a warm worktree's branch is bundled, and the whole branch is bundled then; bundled branches are listed and put into the enrolled repository by every later pass; a bundle leaves out only what the enrolled repository has and is verified before it is named; reusing a warm worktree restarts its failed publish count; a warm worktree off its branch is retained; unpublished and bundled branches reach every link beat; a refused route waits at most an hour, a changed login file ends its streak and a panicking probe does not lengthen it; building the v1 mirror removes a dry run left behind; a claim builds the queue order once), per crate. See docs/v2/README.md.
+package = "REVIEW-FIXES-03"
+
+[added]
+kordlet-cli = 2
+kordlet-compat-v1 = 1
+kordlet-domain = 1
+kordlet-targets = 5
+kordlet-worker = 2

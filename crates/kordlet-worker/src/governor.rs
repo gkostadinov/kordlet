@@ -143,7 +143,13 @@ pub struct Machine {
     cores: u32,
     /// The sleep watch and what it measured since the last beat that got through.
     sleep: Mutex<SleepState>,
+    /// What the last checkout retention pass left the owner to know ([`Machine::note_worktrees`]).
+    worktrees: Mutex<Option<serde_json::Value>>,
 }
+
+/// The most bytes of the beat's `worktrees` telemetry ([`Machine::note_worktrees`]), so the beat stays within the
+/// controller's cap beside the routes.
+pub const WORKTREES_BUDGET: usize = 512;
 
 /// What [`Machine::observe_sleep`] keeps between beats.
 #[derive(Debug, Default)]
@@ -191,7 +197,29 @@ impl Machine {
             awake: Mutex::new((None, false)),
             cores: std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1)),
             sleep: Mutex::new(SleepState::default()),
+            worktrees: Mutex::new(None),
         }
+    }
+
+    /// Keeps what the worker's last checkout retention pass left the owner to know (attempt branches not yet in the
+    /// enrolled repository, branches held only in a bundle in the worker's state, the warm trees still short of
+    /// room), for every beat's `worktrees` telemetry whatever `Slots` says; `None` when there is nothing to say. A
+    /// value over [`WORKTREES_BUDGET`] bytes keeps only its counts.
+    pub fn note_worktrees(&self, report: Option<serde_json::Value>) {
+        let kept = report.map(|mut v| {
+            if v.to_string().len() > WORKTREES_BUDGET
+                && let Some(map) = v.as_object_mut()
+            {
+                map.retain(|_, field| field.is_number() || field.is_boolean());
+            }
+            v
+        });
+        *self.worktrees.lock().unwrap_or_else(|p| p.into_inner()) = kept;
+    }
+
+    /// The beat's `worktrees` telemetry ([`Machine::note_worktrees`]).
+    pub fn worktrees_report(&self) -> Option<serde_json::Value> {
+        self.worktrees.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// The same machine with `cores` cores (for its default slot counts).

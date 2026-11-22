@@ -173,9 +173,13 @@ pub fn watermark(path: &Path, pragmas: &Pragmas) -> Result<Option<i64>, MirrorEr
     Ok(Some(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?))
 }
 
-/// Builds the mirror of `journal` in `<journal dir>/v1-mirror/`, checks it and renames it into place.
+/// Builds the mirror of `journal` in `<journal dir>/v1-mirror/`, checks it and renames it into place. A scratch
+/// directory a [`dry_run`] left behind (a crash between its build and its removal) goes first: its database holds the
+/// plaintext lease tokens restored from the vault, and nothing else ever removes it.
 pub fn build(journal: &Journal, opts: &MirrorOpts) -> Result<MirrorReport, MirrorError> {
-    build_into(journal, &mirror_dir(journal.dir()), opts)
+    let dir = mirror_dir(journal.dir());
+    let _ = std::fs::remove_dir_all(dir.join(DRY_RUN_DIR));
+    build_into(journal, &dir, opts)
 }
 
 /// [`build`] into another directory.

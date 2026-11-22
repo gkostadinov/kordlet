@@ -2325,19 +2325,237 @@ mod tests {
         );
     }
 
-    // REVIEW-FIXES-02: once the enrolled repository is gone (moved or unenrolled) no pass can ever publish; the branch
-    // is bundled at the first pass and its worktree goes, with the cause logged.
+    // REVIEW-FIXES-03 (Medium 1): an enrolled repository missing for a moment (a disk not mounted, a checkout being
+    // moved) had the branch bundled at the first pass and its worktree removed. Now "gone" waits over passes of its
+    // own (those that found the repository refusing do not count): the branch is named and kept while the repository
+    // is missing, and goes into it once it is back, with nothing bundled.
     #[test]
-    fn a_branch_whose_enrolled_repository_is_gone_is_bundled_at_once() {
+    fn an_enrolled_repository_missing_for_a_moment_keeps_the_branch_and_publishes_it_when_it_is_back() {
+        let rig = rig(false);
+        let branch = "codex/swarm-worker-1-j1-attempt-1";
+        let (card, lock, now) = refused_warm_branch(&rig);
+        let mut policy = GcPolicy::from_config(rig.ws.config(), true);
+        policy.pressure = true;
+        let at = |minutes: i64| TsUs(now.0 + minutes * 60_000_000);
+        // Refused for most of an hour first.
+        for minutes in [10, 20, 60] {
+            let report = rig.ws.gc(&policy, at(minutes));
+            assert!(report.bundled.is_empty() && card.is_dir(), "{report:?}");
+        }
+        let moved = rig.dir.path().join("src-unmounted");
+        std::fs::rename(rig.repo.path(), &moved).unwrap();
+        let report = rig.ws.gc(&policy, at(80));
+        assert!(report.bundled.is_empty() && card.is_dir(), "{report:?}");
+        assert_eq!(report.unpublished, vec![branch.to_string()]);
+        std::fs::remove_file(moved.join(".git/refs/heads/codex").join(lock.file_name().unwrap())).unwrap();
+        std::fs::rename(&moved, rig.repo.path()).unwrap();
+        let report = rig.ws.gc(&policy, at(81));
+        assert!(report.bundled.is_empty() && report.unpublished.is_empty(), "{report:?}");
+        let heads = rig
+            .ws
+            .git()
+            .git(rig.repo.path(), &["branch", "--list", branch])
+            .unwrap();
+        assert!(!heads.text().is_empty(), "the branch is in the enrolled repository");
+        assert!(!rig.ws.cfg.state.join(super::super::pool::UNPUBLISHED_DIR).exists());
+    }
+
+    // REVIEW-FIXES-03 (Medium 1): once the enrolled repository has stayed gone over two passes ten minutes apart, the
+    // branch's whole history is bundled (nothing of it can be assumed to be anywhere else) and its worktree goes; the
+    // bundle is listed, and once the repository is back the next pass puts the branch into it and drops the bundle.
+    #[test]
+    fn a_branch_whose_enrolled_repository_stays_gone_is_bundled_whole_and_published_when_it_is_back() {
+        let rig = rig(false);
+        let branch = "codex/swarm-worker-1-j1-attempt-1";
+        let (card, lock, now) = refused_warm_branch(&rig);
+        let mut policy = GcPolicy::from_config(rig.ws.config(), true);
+        policy.pressure = true;
+        let at = |seconds: i64| TsUs(now.0 + seconds * 1_000_000);
+        let moved = rig.dir.path().join("src-moved");
+        std::fs::rename(rig.repo.path(), &moved).unwrap();
+        for seconds in [1, 300] {
+            let report = rig.ws.gc(&policy, at(seconds));
+            assert!(report.bundled.is_empty() && card.is_dir(), "{report:?}");
+            assert_eq!(report.unpublished, vec![branch.to_string()]);
+        }
+        let report = rig.ws.gc(&policy, at(660));
+        assert_eq!(report.bundled.len(), 1, "{report:?}");
+        assert!(report.removed.contains(&card), "{report:?}");
+        let bundle = report.bundled[0].1.clone();
+        // The whole history: it verifies in an empty repository, which has no commit at all.
+        let empty = rig.dir.path().join("empty");
+        let git = rig.ws.git();
+        git.git(rig.dir.path(), &["init", "-q", &path_arg(&empty)]).unwrap();
+        assert!(
+            git.try_git(&empty, &["bundle", "verify", &path_arg(&bundle)])
+                .unwrap()
+                .ok()
+        );
+        let listed = rig.ws.registry().load(super::super::pool::BUNDLED_BRANCHES);
+        assert_eq!(listed.len(), 1);
+        // Still gone: listed and named every pass.
+        let report = rig.ws.gc(&policy, at(1_000));
+        assert_eq!(report.bundled, vec![(branch.to_string(), bundle.clone())]);
+        // Back, and taking the branch: published at the next try, the bundle dropped.
+        std::fs::remove_file(moved.join(".git/refs/heads/codex").join(lock.file_name().unwrap())).unwrap();
+        std::fs::rename(&moved, rig.repo.path()).unwrap();
+        let report = rig.ws.gc(&policy, at(1_400));
+        assert!(report.bundled.is_empty(), "{report:?}");
+        assert!(!bundle.exists());
+        assert!(rig.ws.registry().load(super::super::pool::BUNDLED_BRANCHES).is_empty());
+        let heads = git.git(rig.repo.path(), &["branch", "--list", branch]).unwrap();
+        assert!(!heads.text().is_empty(), "the branch is in the enrolled repository");
+    }
+
+    // REVIEW-FIXES-03 (Medium 1): a bundled branch was never published again (the list of bundled branches was
+    // written on the worktree's entry, which went with the worktree, and nothing read it). Now each pass tries it, at
+    // most every five minutes, from the mirror or, once the mirror lost it, from the bundle.
+    #[test]
+    fn a_bundled_branch_is_published_from_its_bundle_once_the_enrolled_repository_takes_it() {
+        let mut rig = rig(false);
+        let branch = "codex/swarm-worker-1-j1-attempt-1";
+        let (_card, lock, now) = refused_warm_branch(&rig);
+        rig.ws.cfg.min_free_bytes = u64::MAX / 4;
+        let policy = GcPolicy::from_config(rig.ws.config(), false);
+        let at = |minutes: i64| TsUs(now.0 + minutes * 60_000_000);
+        let git = rig.ws.git();
+        let mirror = rig.ws.cfg.state.join("projects/demo/mirror.git");
+        let tip = git
+            .git(&mirror, &["rev-parse", &format!("refs/heads/{branch}")])
+            .unwrap()
+            .text()
+            .to_string();
+        for minutes in [10, 20, 75] {
+            rig.ws.gc(&policy, at(minutes));
+        }
+        let listed = rig.ws.registry().load(super::super::pool::BUNDLED_BRANCHES);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let bundle = PathBuf::from(listed.keys().next().unwrap());
+        // Tried again and refused: named, its wait recorded.
+        let report = rig.ws.gc(&policy, at(80));
+        assert_eq!(report.bundled, vec![(branch.to_string(), bundle.clone())]);
+        // The mirror loses the branch; the owner releases it. Within five minutes of the last try: not tried yet.
+        git.git(&mirror, &["update-ref", "-d", &format!("refs/heads/{branch}")])
+            .unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        let report = rig.ws.gc(&policy, at(83));
+        assert_eq!(report.bundled.len(), 1, "{report:?}");
+        let report = rig.ws.gc(&policy, at(86));
+        assert!(report.bundled.is_empty(), "{report:?}");
+        let published = git
+            .git(rig.repo.path(), &["rev-parse", &format!("refs/heads/{branch}")])
+            .unwrap();
+        assert_eq!(published.text(), tip, "published from the bundle");
+        assert!(!bundle.exists());
+    }
+
+    // REVIEW-FIXES-03 (Low 3): the bundle left out the commits on the mirror's remote-tracking branches, which the
+    // enrolled repository may no longer have (the owner deleted an earlier attempt's branch after the mirror fetched
+    // it), and a file already at the bundle's name was taken for it. Now only what the enrolled repository has at the
+    // moment is left out, and a bundle is named only once Git verified it.
+    #[test]
+    fn a_bundle_holds_every_commit_the_enrolled_repository_lacks_whatever_the_mirror_fetched() {
+        let mut rig = rig(false);
+        let branch = "codex/swarm-worker-1-j1-attempt-1";
+        let (_card, _lock, now) = refused_warm_branch(&rig);
+        rig.ws.cfg.min_free_bytes = u64::MAX / 4;
+        let git = rig.ws.git();
+        let mirror = rig.ws.cfg.state.join("projects/demo/mirror.git");
+        // The mirror once fetched a branch of the enrolled repository holding the attempt's commits; it is gone there.
+        let tip = git
+            .git(&mirror, &["rev-parse", &format!("refs/heads/{branch}")])
+            .unwrap()
+            .text()
+            .to_string();
+        git.git(&mirror, &["update-ref", "refs/remotes/origin/deleted-by-owner", &tip])
+            .unwrap();
+        let policy = GcPolicy::from_config(rig.ws.config(), false);
+        let at = |minutes: i64| TsUs(now.0 + minutes * 60_000_000);
+        for minutes in [10, 20] {
+            rig.ws.gc(&policy, at(minutes));
+        }
+        // A file left at the bundle's name (a crash mid-write) is not taken for the bundle.
+        let dir = rig.ws.cfg.state.join(super::super::pool::UNPUBLISHED_DIR).join("demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let named = dir.join(format!("codex__swarm-worker-1-j1-attempt-1-{}.bundle", &tip[..12]));
+        std::fs::write(&named, "not a bundle").unwrap();
+        let report = rig.ws.gc(&policy, at(75));
+        assert_eq!(report.bundled.len(), 1, "{report:?}");
+        assert_eq!(report.bundled[0].1, named);
+        // The enrolled repository can take the branch from the bundle alone.
+        let bundle = path_arg(&report.bundled[0].1);
+        assert!(
+            git.try_git(rig.repo.path(), &["bundle", "verify", &bundle])
+                .unwrap()
+                .ok()
+        );
+        git.git(
+            rig.repo.path(),
+            &[
+                "fetch",
+                "-q",
+                &bundle,
+                &format!("refs/heads/{branch}:refs/heads/from-bundle"),
+            ],
+        )
+        .unwrap();
+        let fetched = git
+            .git(rig.repo.path(), &["rev-parse", "refs/heads/from-bundle"])
+            .unwrap();
+        assert_eq!(fetched.text(), tip);
+    }
+
+    // REVIEW-FIXES-03 (Medium 1): the failed passes counted for an earlier attempt stayed on the entry when the card's
+    // worktree was taken again, so the next attempt's branch could be bundled on its first refusal.
+    #[test]
+    fn taking_a_warm_worktree_again_starts_its_failed_publish_count_afresh() {
         let rig = rig(false);
         let (card, _lock, now) = refused_warm_branch(&rig);
-        std::fs::remove_dir_all(rig.repo.path()).unwrap();
+        let mut policy = GcPolicy::from_config(rig.ws.config(), true);
+        policy.pressure = true;
+        rig.ws.gc(&policy, TsUs(now.0 + 1_000_000));
+        let key = card.to_string_lossy().into_owned();
+        let entry = rig.ws.registry().load(WARM_WORKTREES)[&key].clone();
+        assert_eq!(entry.extra.get("publish_failures"), Some(&serde_json::json!(1)));
+        let again = rig
+            .ws
+            .prepare(&warm_job("j2", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(again.path(), card);
+        drop(again);
+        let entry = rig.ws.registry().load(WARM_WORKTREES)[&key].clone();
+        assert!(
+            !entry.extra.contains_key("publish_failures") && !entry.extra.contains_key("publish_failing_since"),
+            "{entry:?}"
+        );
+        assert_eq!(
+            entry.extra.get("pending_branches"),
+            Some(&serde_json::json!(["codex/swarm-worker-1-j1-attempt-1"]))
+        );
+    }
+
+    // REVIEW-FIXES-03 (Low 5): retention removed a clean warm worktree whatever its HEAD, so a commit made on a
+    // detached HEAD (named by nothing else) went with it. A worktree not on its entry's branch is retained instead.
+    #[test]
+    fn a_warm_worktree_off_its_branch_is_retained_not_removed() {
+        let rig = rig(false);
+        let job = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card = job.path().to_path_buf();
+        commit(&job, "feature.txt", "done\n");
+        job.git.git(&card, &["checkout", "-q", "--detach"]).unwrap();
+        commit(&job, "only-here.txt", "detached\n");
+        drop(job);
+        let now = kordlet_proc::clock::wall_us();
+        assert!(rig.ws.finish("j1", now).unpublished.is_empty());
         let mut policy = GcPolicy::from_config(rig.ws.config(), true);
         policy.pressure = true;
         let report = rig.ws.gc(&policy, TsUs(now.0 + 1));
-        assert_eq!(report.bundled.len(), 1, "{report:?}");
-        assert!(report.removed.contains(&card), "{report:?}");
-        assert!(report.bundled[0].1.is_file());
+        assert!(!report.removed.contains(&card), "{report:?}");
+        assert!(report.retained.contains(&card), "{report:?}");
+        assert!(card.is_dir());
     }
 
     #[test]
