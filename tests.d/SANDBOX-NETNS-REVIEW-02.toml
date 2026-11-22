@@ -1,0 +1,6 @@
+# Rust tests added by work package SANDBOX-NETNS-REVIEW-02 (review of HUB-SMB-01 and WINDOWS-BUILD-01: a hub rename is tried again only on Unix and for the error kinds of EEXIST, EBUSY and ENOENT, not raw errno numbers; off Unix a process is tied to the parent its process-table row records only when that parent is no younger than it), per crate; counted on every Unix platform.
+package = "SANDBOX-NETNS-REVIEW-02"
+
+[added]
+kordlet-hub = 1
+kordlet-proc = 1

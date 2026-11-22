@@ -177,11 +177,12 @@ pub fn tie_to_parent(parent: &ProcIdentity) -> io::Result<()> {
         )
     };
     #[cfg(unix)]
-    let ppid = Some(crate::posix::ppid());
-    // Windows keeps no live parent link; the process table records the pid that created this one.
+    let linked = crate::posix::ppid() == parent.pid;
+    // Windows keeps no live parent link; the process table records the pid that created this one, which a younger
+    // process may have taken over since.
     #[cfg(not(unix))]
-    let ppid = process(std::process::id()).map(|row| row.ppid);
-    if ppid != Some(parent.pid) || !alive(parent) {
+    let linked = recorded_parent_is(process(std::process::id()).as_ref(), parent);
+    if !linked || !alive(parent) {
         return Err(mismatch());
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -192,6 +193,14 @@ pub fn tie_to_parent(parent: &ProcIdentity) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether the process table's row of this process (`own`) names `parent` as the one that created it: the recorded
+/// parent pid is the parent's, and the parent was born no later than this process, so a younger process that took over
+/// the freed pid does not pass.
+#[cfg(any(not(unix), test))]
+fn recorded_parent_is(own: Option<&ProcRow>, parent: &ProcIdentity) -> bool {
+    own.is_some_and(|row| row.ppid == parent.pid && parent.start <= row.start)
 }
 
 /// Blocks until the process `id` has exited: by a kqueue `NOTE_EXIT` event on macOS and the BSDs, by looking every
@@ -707,6 +716,21 @@ mod tests {
         assert!(!in_tree(99, &root, &rows));
         let reused = ProcIdentity { pid: 10, start: 7 };
         assert!(!in_tree(11, &reused, &rows));
+    }
+
+    // SANDBOX-NETNS-REVIEW-02 (LOW): off Unix a process is tied to the parent its table row records only when that
+    // parent is no younger than it, so a process that took over the freed parent pid later never passes.
+    #[test]
+    fn a_recorded_parent_must_be_no_younger_than_the_process() {
+        let own = row(20, 10, 200);
+        assert!(recorded_parent_is(Some(&own), &ProcIdentity { pid: 10, start: 100 }));
+        assert!(recorded_parent_is(Some(&own), &ProcIdentity { pid: 10, start: 200 }));
+        assert!(
+            !recorded_parent_is(Some(&own), &ProcIdentity { pid: 10, start: 300 }),
+            "a reused pid"
+        );
+        assert!(!recorded_parent_is(Some(&own), &ProcIdentity { pid: 11, start: 100 }));
+        assert!(!recorded_parent_is(None, &ProcIdentity { pid: 10, start: 100 }));
     }
 
     // On macOS a process's exit is watched by a kernel event (`event`, so no look every second is behind it), which

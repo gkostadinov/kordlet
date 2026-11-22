@@ -929,7 +929,7 @@ fn rename_over(
         match rename(temp, path) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                let raced = matches!(e.raw_os_error(), Some(17 | 16 | 2)) && temp.exists();
+                let raced = raced_rename(&e) && temp.exists();
                 attempt += 1;
                 if !raced || attempt >= RENAME_TRIES {
                     return Err(HubError::io(&e, temp));
@@ -939,6 +939,17 @@ fn rename_over(
             }
         }
     }
+}
+
+/// Whether a failed rename is one a concurrent replace of the same file causes on the macOS SMB client ([`rename_over`]):
+/// `EEXIST`, `EBUSY` or `ENOENT`, read as the kinds the standard library gives them, on Unix only. Elsewhere none is.
+fn raced_rename(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    cfg!(unix)
+        && matches!(
+            e.kind(),
+            ErrorKind::AlreadyExists | ErrorKind::ResourceBusy | ErrorKind::NotFound
+        )
 }
 
 /// `Path.mkdir()` (no parents): `FileExistsError` when it exists.
@@ -1106,6 +1117,8 @@ mod tests {
         assert!(read_json(&tmp.path().join("missing.json")).unwrap_err().not_found());
     }
 
+    // Unix errnos: only a Unix rename is tried again (`raced_rename`).
+    #[cfg(unix)]
     #[test]
     fn a_rename_that_raced_another_replace_is_tried_again_and_any_other_failure_is_reported_at_once() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1152,5 +1165,18 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!((calls, err.not_found()), (1, true));
+    }
+
+    // SANDBOX-NETNS-REVIEW-02 (LOW): the raced errnos are read by kind, on Unix only, not as raw numbers that mean other
+    // things elsewhere; a permission or other failure is never one.
+    #[test]
+    fn only_the_unix_kinds_of_a_raced_rename_are_tried_again() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::AlreadyExists, ErrorKind::ResourceBusy, ErrorKind::NotFound] {
+            assert_eq!(raced_rename(&Error::from(kind)), cfg!(unix), "{kind:?}");
+        }
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::Other, ErrorKind::CrossesDevices] {
+            assert!(!raced_rename(&Error::from(kind)), "{kind:?}");
+        }
     }
 }
