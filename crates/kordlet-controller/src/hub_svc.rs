@@ -25,6 +25,14 @@
 //! runs on a blocking thread under [`PASS_BOUND`]; a pass never starts while the last one still runs. Conflicts on
 //! the share (claims and locks the records do not hold) are counted for the owner and never imported or removed.
 //!
+//! **The share down (stage H5).** Verbs never touch the share once the adoption window is closed, so they keep being
+//! answered and journaled while it is down. A sync pass that finds the share unavailable (its channel marker cannot
+//! be read, an operation does not answer, or it goes away during the pass) stops without importing or writing
+//! anything, and the mirror and reverse sync never take a share that is down for releases or build a tree where it
+//! was mounted. Failed passes back off ([`share_retry`]: 5 s doubling to 2 minutes, verbs do not shorten the wait);
+//! the outage is journaled as `hub.unavailable` at the first failure and at each doubling of the count, and its end
+//! as `hub.available`. The first pass after the share returns mirrors everything the journal gained meanwhile.
+//!
 //! **Cutover adoption.** From the moment the authority starts until it serves its first exclusive verb (claim,
 //! task-update, complete, release, resource-acquire, resource-release), every sync pass adopts the share's exclusive
 //! state exactly as it is (`kordlet_hub::reverse_sync::adopt`: active and blocked tasks with their claims, every
@@ -277,6 +285,31 @@ pub struct SyncReport {
     pub mirror_ms: u64,
     /// Why the pass stopped, naming no path.
     pub error: Option<String>,
+    /// Whether it stopped because the share is unavailable (it did not answer, its channel marker cannot be read, or
+    /// it went away during the pass).
+    pub share_down: bool,
+    /// Failed passes in a row, this one included (0 after a pass that completed).
+    pub failures: u32,
+    /// How long the authority waits before the next pass after a failure (verbs do not shorten it).
+    pub retry_after: Option<Duration>,
+}
+
+/// How long the authority waits after the first failed pass in a row; each further failure doubles it, up to
+/// [`SHARE_RETRY_MAX`]. Verbs keep being served from the journal meanwhile, and the next pass writes everything
+/// they changed.
+pub const SHARE_RETRY_FIRST: Duration = Duration::from_secs(5);
+/// The longest wait between two passes while the share is down: how late the mirror can catch up after it returns.
+pub const SHARE_RETRY_MAX: Duration = Duration::from_secs(120);
+
+/// The wait after `failures` failed passes in a row (at least one).
+pub fn share_retry(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    SHARE_RETRY_FIRST.saturating_mul(1 << doublings).min(SHARE_RETRY_MAX)
+}
+
+/// Whether a pass's error means the share is unavailable, as opposed to a fault of the controller's own.
+pub fn share_is_down(error: &str) -> bool {
+    error.starts_with("the share ") || error == "the tree is not the configured channel"
 }
 
 fn ms(since: Instant) -> u64 {
@@ -381,6 +414,8 @@ pub struct HubAuthority {
     grace_started: std::sync::Mutex<Option<Instant>>,
     /// When the adopted leases were last renewed.
     renewed: std::sync::Mutex<Option<Instant>>,
+    /// Failed sync passes in a row.
+    failures: std::sync::Mutex<u32>,
 }
 
 /// Where the adoption window stands.
@@ -428,6 +463,7 @@ impl HubAuthority {
             flux_age: FLUX_AGE,
             grace_started: std::sync::Mutex::new(None),
             renewed: std::sync::Mutex::new(None),
+            failures: std::sync::Mutex::new(0),
         }
     }
 
@@ -750,14 +786,54 @@ impl HubAuthority {
         Ok(report)
     }
 
-    /// One sync pass: the share's own files, then legacy writes imported, then the records mirrored.
+    /// One sync pass: the share's own files, then legacy writes imported, then the records mirrored. A failed pass
+    /// counts towards the wait before the next one ([`share_retry`]); while the share is down its unavailability is
+    /// journaled (`hub.unavailable`, at the first failure and then at each doubling of the count) and its return
+    /// once (`hub.available`).
     pub async fn sync_once(&self) -> SyncReport {
         let mut report = SyncReport {
             at_us: now_us(),
             ..SyncReport::default()
         };
         let _ = self.pass(&mut report).await;
+        self.outcome(&mut report).await;
         report
+    }
+
+    async fn outcome(&self, report: &mut SyncReport) {
+        let (before, failures) = match self.failures.lock() {
+            Ok(mut f) => {
+                let before = *f;
+                *f = if report.error.is_some() {
+                    before.saturating_add(1)
+                } else {
+                    0
+                };
+                (before, *f)
+            }
+            Err(_) => return,
+        };
+        report.failures = failures;
+        let cmd = match &report.error {
+            None if before > 0 => Some(Cmd::Available { at_us: now_us() }),
+            None => None,
+            Some(error) => {
+                let wait = share_retry(failures);
+                report.retry_after = Some(wait);
+                report.share_down = share_is_down(error);
+                (report.share_down && failures.is_power_of_two()).then(|| Cmd::Unavailable {
+                    reason: error.clone(),
+                    failures,
+                    next_at_us: now_us().saturating_add(i64::try_from(wait.as_micros()).unwrap_or(i64::MAX)),
+                })
+            }
+        };
+        if let Some(cmd) = cmd {
+            let _ = self
+                .handle
+                .submit(Submission::new(Command::Hub(cmd), Actor::new("system")))
+                .await;
+        }
     }
 
     async fn pass(&self, report: &mut SyncReport) -> Option<()> {
@@ -768,32 +844,42 @@ impl HubAuthority {
         let files = self
             .bounded(move || {
                 // Only from the configured channel, and only what reads cleanly: a share that is down or a file
-                // half written never replaces the copy the verbs answer from.
-                let marker = std::fs::read_to_string(root.join("channel.json"))
-                    .ok()
-                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+                // half written never replaces the copy the verbs answer from. A marker that cannot be read at all is
+                // the share being unavailable (unmounted, gone, unreadable); one that reads but names another channel
+                // is the wrong tree.
+                let Ok(text) = std::fs::read_to_string(root.join("channel.json")) else {
+                    return Err(true);
+                };
+                let marker = serde_json::from_str::<serde_json::Value>(&text).ok();
                 if marker
                     .as_ref()
                     .and_then(|m| m.get("channel_id"))
                     .and_then(serde_json::Value::as_str)
                     != Some(channel.as_str())
                 {
-                    return None;
+                    return Err(false);
                 }
                 let agents_md = std::fs::read_to_string(root.join("AGENTS.md")).ok();
                 let machines = std::fs::read_to_string(root.join("machines.json"))
                     .ok()
                     .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-                Some((agents_md, machines))
+                Ok((agents_md, machines))
             })
             .await;
         let Some(files) = files else {
             fail(report, "the share did not answer");
             return None;
         };
-        let Some((agents_md, machines)) = files else {
-            fail(report, "the tree is not the configured channel");
-            return Some(());
+        let (agents_md, machines) = match files {
+            Ok(files) => files,
+            Err(true) => {
+                fail(report, "the share is unavailable");
+                return None;
+            }
+            Err(false) => {
+                fail(report, "the tree is not the configured channel");
+                return Some(());
+            }
         };
         let held = self.handle.live().entity(KIND, CHANNEL).unwrap_or_default();
         let agents_md = agents_md.or_else(|| held.get("agents_md").and_then(|v| v.as_str()).map(str::to_string));
@@ -924,7 +1010,8 @@ impl HubAuthority {
         }
     }
 
-    /// Syncs after each change (gathered for [`SYNC_GAP`]) and every [`SYNC_EVERY`].
+    /// Syncs after each change (gathered for [`SYNC_GAP`]) and every [`SYNC_EVERY`]; after a failed pass, not before
+    /// its [`share_retry`] wait (changes made meanwhile are all in the next pass).
     pub async fn run(self: Arc<Self>) {
         loop {
             tokio::select! {
@@ -934,10 +1021,20 @@ impl HubAuthority {
             tokio::time::sleep(SYNC_GAP).await;
             let report = self.sync_once().await;
             if let Some(e) = &report.error {
-                tracing::warn!(error = %e, "the hub sync pass did not complete");
+                if report.failures.is_power_of_two() {
+                    tracing::warn!(error = %e, failures = report.failures, "the hub sync pass did not complete");
+                } else {
+                    tracing::debug!(error = %e, failures = report.failures, "the hub sync pass did not complete");
+                }
+            } else if report.failures == 0 && self.last_sync().failures > 0 {
+                tracing::info!("the hub share answers again; the mirror caught up");
             }
+            let wait = report.retry_after;
             if let Ok(mut last) = self.last.lock() {
                 *last = report;
+            }
+            if let Some(wait) = wait {
+                tokio::time::sleep(wait).await;
             }
         }
     }
@@ -1201,5 +1298,24 @@ mod tests {
             path: "/srv/hub/registry".into(),
         };
         assert!(!reason(&os).contains("/srv"), "{}", reason(&os));
+    }
+
+    #[test]
+    fn a_share_that_is_down_is_tried_again_less_and_less_often_up_to_two_minutes() {
+        let waits: Vec<u64> = (1..=8).map(|n| share_retry(n).as_secs()).collect();
+        assert_eq!(waits, vec![5, 10, 20, 40, 80, 120, 120, 120]);
+        assert_eq!(share_retry(u32::MAX), SHARE_RETRY_MAX);
+        for down in [
+            "the share is unavailable",
+            "the share did not answer",
+            "the share did not answer: No such file or directory (os error 2)",
+            "the tree is not the configured channel",
+        ] {
+            assert!(share_is_down(down), "{down}");
+        }
+        assert!(!share_is_down("the hub kept changing during the adoption"));
+        assert!(!share_is_down("the adoption could not be recorded"));
+        let missing = HubError::value(kordlet_hub::backend::NOT_THE_CHANNEL);
+        assert!(share_is_down(&reason(&missing)), "a share that went away mid-pass");
     }
 }

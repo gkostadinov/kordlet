@@ -32,6 +32,12 @@
 //! interrupted one) is skipped for this pass and reported busy, never taken over or removed, and the pass goes on.
 //! [`mirror_cached`] reads only the files that changed since its [`FileCache`] last read them.
 //!
+//! **The share going away (stage H5).** A pass never creates the root, and creates any other folder one level at a
+//! time, each only while the channel marker is still there; files are written into folders made that way, never by
+//! creating parents blindly. So a share unmounted during a pass fails the pass instead of leaving a tree on the
+//! local disk where it was mounted. A folder of the mirror's that is missing because the whole share is missing is
+//! not taken for a removal, and the watermark moves only when the share is still there at the end of the pass.
+//!
 //! **Adoption.** At the cutover the files the records adopted from the share become the mirror's: [`adopt`] records
 //! the hash of the bytes each was adopted from, and its claim or lock folder, as if the mirror had written them, so
 //! a later change of the records is mirrored over them (temp file and rename, as always). It writes only the
@@ -45,7 +51,9 @@ use kordlet_types::api::hub::{
     HubAckRecord, HubClaim, HubMessageRecord, HubRegistration, HubResourceLock, HubState, HubTaskEvent, HubTaskRecord,
 };
 
-use crate::fs::layout::{HubError, Json, identifier, obj, opt, parse, read_json, resource_dir, s, strs, write_json};
+use crate::fs::layout::{
+    HubError, Json, identifier, obj, opt, parse, read_json, resource_dir, s, strs, write_json, write_json_in,
+};
 use crate::fs::locks::{BUSY, Mutation};
 
 /// What one mirror pass did.
@@ -459,6 +467,47 @@ struct Pass<'a> {
 const SAVE_EVERY: usize = 200;
 
 impl Pass<'_> {
+    /// Whether the share is still there: its channel marker (checked in full when the pass began) is a file. A share
+    /// that went away during the pass fails it, so nothing is created where it was and nothing is taken for a release.
+    fn present(&self) -> Result<(), HubError> {
+        if self.root.join("channel.json").is_file() {
+            Ok(())
+        } else {
+            Err(HubError::value(crate::backend::NOT_THE_CHANNEL))
+        }
+    }
+
+    /// Creates `dir` and the folders between it and the root, one at a time and never the root itself, each only
+    /// while the share is still there.
+    fn make_dirs(&self, dir: &Path) -> Result<(), HubError> {
+        let rel = dir
+            .strip_prefix(self.root)
+            .map_err(|_| HubError::value("a mirror folder outside the tree"))?;
+        let mut at = self.root.to_path_buf();
+        for part in rel.components() {
+            at.push(part);
+            if at.is_dir() {
+                continue;
+            }
+            self.present()?;
+            match std::fs::create_dir(&at) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && at.is_dir() => {}
+                Err(e) => return Err(HubError::io(&e, &at)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a file of the tree (temp file and rename) into a folder made by [`Pass::make_dirs`], never by creating
+    /// parents blindly, which would build a tree where a share that went away was mounted.
+    fn write(&self, path: &Path, value: &Json) -> Result<(), HubError> {
+        if let Some(parent) = path.parent() {
+            self.make_dirs(parent)?;
+        }
+        write_json_in(path, value)
+    }
+
     fn rel(&self, path: &Path) -> String {
         path.strip_prefix(self.root)
             .unwrap_or(path)
@@ -528,7 +577,7 @@ impl Pass<'_> {
             }
             _ => {}
         }
-        write_json(path, value)?;
+        self.write(path, value)?;
         self.cache.forget(path);
         self.st.written.files.insert(rel, want);
         self.wrote()
@@ -580,7 +629,7 @@ impl Pass<'_> {
         if fresh.as_ref().is_some_and(|(have, _)| *have == want) {
             self.report.unchanged += 1;
         } else {
-            write_json(path, &doc)?;
+            self.write(path, &doc)?;
             self.cache.forget(path);
             self.wrote()?;
         }
@@ -644,6 +693,12 @@ impl Pass<'_> {
     fn remove_own(&mut self, dir: &Path, heartbeat_may_differ: bool) -> bool {
         let rel = self.rel(dir);
         if !dir.exists() {
+            // Gone because the whole share is gone is not a removal: the folder stays the mirror's, and the pass
+            // fails at its end.
+            if self.present().is_err() {
+                self.conflict(dir);
+                return false;
+            }
             self.forget_dir(&rel);
             return true;
         }
@@ -718,7 +773,7 @@ impl Pass<'_> {
         if self.cache.hash(path).as_ref() == Some(&want) {
             self.report.unchanged += 1;
         } else {
-            write_json(path, &value)?;
+            self.write(path, &value)?;
             self.cache.forget(path);
             self.wrote()?;
         }
@@ -838,7 +893,7 @@ pub fn mirror_with(
         let path = root.join("registry").join(format!("{}.json", r.id));
         if p.cache.hash(&path).is_none() {
             let reservation = root.join("registry").join(format!("{}.registration", r.id));
-            std::fs::create_dir_all(&reservation).map_err(|e| HubError::io(&e, &reservation))?;
+            p.make_dirs(&reservation)?;
         }
         p.put_registration(&path, r)?;
     }
@@ -870,7 +925,7 @@ pub fn mirror_with(
             continue;
         }
         for sub in ["events", "artifacts"] {
-            std::fs::create_dir_all(dir.join(sub)).map_err(|e| HubError::io(&e, &dir))?;
+            p.make_dirs(&dir.join(sub))?;
         }
         // Inside a task folder, as hub-v1 clients do: under its `.mutation` lock.
         let _lock = if fresh {
@@ -942,7 +997,7 @@ pub fn mirror_with(
         } else if let Some(_lock) = p.take(&folder)? {
             p.cache.forget(&index);
             let value = hint(read_json(&index).ok(), state);
-            write_json(&index, &value)?;
+            p.write(&index, &value)?;
             p.cache.forget(&index);
             p.wrote()?;
             p.st.written
@@ -979,6 +1034,8 @@ pub fn mirror_with(
             p.remove_own(&root.join(&rel), false);
         }
     }
+    // A share that went away during the pass: the watermark does not move (what was written is found again).
+    p.present()?;
     p.st.watermark = watermark;
     save_state(&file, &p.st)?;
     Ok(p.report)

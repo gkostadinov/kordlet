@@ -882,6 +882,13 @@ pub fn write_json(path: &Path, value: &Json) -> Result<(), HubError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| HubError::io(&e, parent))?;
     }
+    write_json_in(path, value)
+}
+
+/// [`write_json`] into a folder that must already exist: no parent is created, so a write can never make a tree
+/// where the share was (a share that went away fails the write instead).
+pub fn write_json_in(path: &Path, value: &Json) -> Result<(), HubError> {
+    check_cancel()?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

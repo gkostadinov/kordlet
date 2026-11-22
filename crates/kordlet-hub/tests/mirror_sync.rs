@@ -960,3 +960,86 @@ fn writes_in_progress_are_reported_with_their_age_and_finished_tasks_are_not() {
     );
     assert!(adoption.in_flux.iter().all(|(_, age)| *age < 60));
 }
+
+/// Every entry under `dir`, relative to it (empty when it does not exist).
+fn listing(dir: &Path) -> Vec<String> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            out.push(e.path().strip_prefix(base).unwrap().to_string_lossy().into_owned());
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                walk(base, &e.path(), out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn a_share_that_is_down_is_never_taken_for_releases_and_a_real_release_still_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = share(tmp.path(), CHANNEL);
+    let st = tmp.path().join("state");
+    let s = state();
+    mirror::mirror(&root, CHANNEL, &s, 1, &st).unwrap();
+    let lock = root.join("resources").join(resource_dir("example:checkout"));
+    assert!(lock.is_dir() && root.join("tasks").join(t1()).join("claim").is_dir());
+
+    // The whole share away (an unmount): every scan and adoption fails; nothing is released.
+    let away = tmp.path().join("away");
+    std::fs::rename(&root, &away).unwrap();
+    assert!(reverse_sync::scan(&root, CHANNEL, &s, &written(&st)).is_err());
+    assert!(reverse_sync::adopt(&root, CHANNEL, &s, &written(&st)).is_err());
+    std::fs::rename(&away, &root).unwrap();
+
+    // The marker is there but the folder that held the locks is not (a share half there): no release either.
+    std::fs::rename(root.join("resources"), tmp.path().join("resources-away")).unwrap();
+    let scanned = reverse_sync::scan(&root, CHANNEL, &s, &written(&st));
+    assert!(scanned.is_err(), "{scanned:?}");
+    assert!(reverse_sync::adopt(&root, CHANNEL, &s, &written(&st)).is_err());
+    std::fs::rename(tmp.path().join("resources-away"), root.join("resources")).unwrap();
+    let back = reverse_sync::scan(&root, CHANNEL, &s, &written(&st)).unwrap();
+    assert!(
+        back.released_locks.is_empty() && back.released_tasks.is_empty(),
+        "{back:?}"
+    );
+
+    // A lock folder removed on the share while the share is there is a release, as before.
+    std::fs::remove_file(lock.join("owner.json")).unwrap();
+    std::fs::remove_dir(&lock).unwrap();
+    let released = reverse_sync::scan(&root, CHANNEL, &s, &written(&st)).unwrap();
+    assert_eq!(released.released_locks, vec!["example:checkout".to_string()]);
+}
+
+#[test]
+fn a_mirror_pass_never_builds_a_tree_where_the_share_was() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = tmp.path().join("state");
+    let s = state();
+    // Unmounted: the root is gone, or an empty mount point is left where it was.
+    let gone = tmp.path().join("gone").join("hub");
+    assert!(mirror::mirror(&gone, CHANNEL, &s, 1, &st).is_err());
+    assert!(!tmp.path().join("gone").exists(), "nothing was created");
+    let mount = tmp.path().join("mount");
+    std::fs::create_dir(&mount).unwrap();
+    assert!(mirror::mirror(&mount, CHANNEL, &s, 1, &st).is_err());
+    assert!(listing(&mount).is_empty(), "the mount point is left empty");
+    assert_eq!(
+        mirror::written(&st, CHANNEL).unwrap().0,
+        0,
+        "the watermark did not move"
+    );
+
+    // A share that is there but lost folders gets them back one level at a time, inside the tree only.
+    let root = share(tmp.path(), CHANNEL);
+    for d in ["registry", "tasks", "acks"] {
+        std::fs::remove_dir(root.join(d)).unwrap();
+    }
+    let pass = mirror::mirror(&root, CHANNEL, &s, 2, &st).unwrap();
+    assert!(pass.conflicts.is_empty(), "{pass:?}");
+    assert!(root.join("registry/a1.json").is_file() && root.join("acks/a1").is_dir());
+    assert!(root.join("tasks").join(t1()).join("claim/owner.json").is_file());
+    assert_eq!(mirror::written(&st, CHANNEL).unwrap().0, 2);
+}

@@ -18,6 +18,12 @@
 //! change on a known task, a resource lock the controller does not hold. Those are conflicts, reported for the owner.
 //! A listing that fails fails the scan (a partial one would look clean); a record that cannot be read is listed.
 //!
+//! **A share that is down is not a release (stage H5).** A folder's absence is taken for a release only when, after
+//! the scan, the channel marker still holds the configured id and what held the folder is still there
+//! (`resources/`, the task's folder with its `task.json`). Otherwise the scan fails and nothing is released, so a
+//! share unmounted during a scan, or a tree missing `resources/`, never releases the locks and claims the
+//! controller holds. The same holds for an adoption.
+//!
 //! **Cutover adoption.** Until the controller serves its first exclusive verb, [`adopt`] takes the share's exclusive
 //! state as it is instead: every task with its state and claim (a finished task keeps its claim folder and holds
 //! nothing), every resource lock with its holder and time, stale ones too, and a lock whose folder left the share is
@@ -227,6 +233,22 @@ fn check_channel(root: &Path, channel_id: &str) -> Result<(), HubError> {
     Ok(())
 }
 
+/// Before a folder's absence is taken for a release made on the share: the share is still the channel, and what
+/// held the folder is still there (`resources/`, and each released task's folder with its `task.json`). A share that
+/// went away during the scan, or a tree missing the folder that held them, is the share being unavailable: nothing
+/// is released.
+fn still_there(root: &Path, channel_id: &str, locks: &[String], tasks: &[HubTaskRecord]) -> Result<(), HubError> {
+    check_channel(root, channel_id)?;
+    let gone = (!locks.is_empty() && !root.join("resources").is_dir())
+        || tasks
+            .iter()
+            .any(|t| !root.join("tasks").join(&t.id).join("task.json").is_file());
+    if gone {
+        return Err(HubError::value(crate::backend::NOT_THE_CHANNEL));
+    }
+    Ok(())
+}
+
 fn name_of(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -402,6 +424,9 @@ pub fn scan_cached(
         if !folders.contains(&sha) && written.made.contains(&format!("resources/{sha}")) {
             out.released_locks.push(l.resource.clone());
         }
+    }
+    if !(out.released_locks.is_empty() && out.released_tasks.is_empty()) {
+        still_there(root, channel_id, &out.released_locks, &out.released_tasks)?;
     }
     Ok(out)
 }
@@ -913,13 +938,18 @@ pub fn adopt_cached(
             held: Held::Lock(l),
         });
     }
-    // A lock the records hold whose folder left the share was released there.
-    for k in &known.locks {
-        if !folders.contains(&resource_dir(&k.resource)) {
-            out.changes.push(HubRecordChange::Unlock {
-                resource: k.resource.clone(),
-            });
-        }
+    // A lock the records hold whose folder left the share was released there (while the share is still there).
+    let left: Vec<String> = known
+        .locks
+        .iter()
+        .filter(|k| !folders.contains(&resource_dir(&k.resource)))
+        .map(|k| k.resource.clone())
+        .collect();
+    if !left.is_empty() {
+        still_there(root, channel_id, &left, &[])?;
+    }
+    for resource in left {
+        out.changes.push(HubRecordChange::Unlock { resource });
     }
     imports.conflicts.retain(|c| !adopted.contains(c));
     // The adoption takes releases on the share in itself.
