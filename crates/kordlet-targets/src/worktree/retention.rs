@@ -19,8 +19,8 @@ use serde_json::json;
 
 use super::bundle::sha256_hex;
 use super::checkout::{
-    DEPENDENCY_EXCLUDES, GIT_TIMEOUT, OWNER_WORKTREE_PREFIX, PinnedGit, Workspace, WorkspaceConfig, fail,
-    is_identifier, path_arg, repository_dir,
+    DEPENDENCY_EXCLUDES, GIT_TIMEOUT, OWNER_WORKTREE_PREFIX, PinnedGit, Workspace, WorkspaceConfig, checkout_failed,
+    fail, filled_gitlinks, gitlink_line, is_identifier, path_arg, repository_dir,
 };
 use super::pool::keeps_warm;
 use super::registry::{APP_WORKTREES, Entry, JOB_WORKTREES, WARM_WORKTREES};
@@ -56,7 +56,7 @@ pub(crate) fn clear_refused(e: &mut Entry) {
 }
 
 /// Marks an entry retained because it holds work: a refusal it carried no longer applies.
-fn mark_holding(e: &mut Entry) {
+pub(crate) fn mark_holding(e: &mut Entry) {
     e.retained = Some(true);
     e.extra.remove(RETAINED_REASON);
 }
@@ -196,12 +196,18 @@ impl Workspace {
             return false;
         };
         let marker_is_file = std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_file());
-        if entry.finished_at.is_none() || entry.retained == Some(true) || is_link(path) || !marker_is_file {
+        // One kept only because its `.git` was refused is checked again here: restored, it is reclaimed like any other.
+        let refused = pin_refused(&entry);
+        if entry.finished_at.is_none() || (entry.retained == Some(true) && !refused) || is_link(path) || !marker_is_file
+        {
             return false;
         }
         let Pin::Checked(pinned) = self.pin_worktree(path, &entry) else {
             return false;
         };
+        if refused {
+            let _ = self.registry.record(JOB_WORKTREES, path, clear_refused);
+        }
         let expected = self.attempt_branch(path, &entry);
         if !matches!(self.holds_work(&pinned, Some(&expected)), Ok(false)) {
             return false;
@@ -260,116 +266,180 @@ impl Workspace {
         }
         // A submodule or nested repository the index records (mode 160000) whose folder holds a repository may hold work
         // `worktree remove --force` would delete: it is checked without its own configuration ([`Self::nested_holds_work`]).
+        // Only the gitlink lines are kept: a large repository's whole listing passes the output caps.
         let listed = self
             .git
-            .run_pinned_unchecked(pinned, &["ls-files", "-s", "-z"], Duration::from_secs(120))?;
+            .run_pinned_lines(pinned, &["ls-files", "-s"], Duration::from_secs(120), &gitlink_line)?;
         if !listed.ok() {
             return Ok(true);
         }
-        Ok(filled_gitlinks(&pinned.work_tree, &listed.stdout)
-            .any(|(dir, recorded)| self.nested_holds_work(&dir, &recorded)))
+        let Some(found) = filled_gitlinks(&pinned.work_tree, &listed.stdout) else {
+            return Ok(true);
+        };
+        for (dir, recorded) in found {
+            if self.nested_holds_work(&dir, &recorded, 0)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether a filled submodule or nested repository at `dir`, recorded at commit `recorded`, holds work: its HEAD is
-    /// not `recorded`, a stash, a local branch whose commits are neither reachable from `recorded` nor its `origin`
-    /// branch's, uncommitted or untracked (not ignored) changes, or a filled submodule of its own. Its refs are read as
-    /// plain files. The changes are read by `git status` over its work tree through a private Git directory the worker
-    /// writes (its index copied, its objects borrowed), with neither its own configuration nor the user's or the
-    /// system's: nothing it configures (a filter, a filesystem monitor, a hook) can run. Anything that cannot be read
-    /// holds work.
-    fn nested_holds_work(&self, dir: &Path, recorded: &str) -> bool {
+    /// not `recorded`, it has a stash, uncommitted or untracked (not ignored) changes, a filled submodule of its own that
+    /// holds work (checked the same way, at most [`NESTED_DEPTH`] deep), or a commit (the recorded one, or a local
+    /// branch's tip) that no remote-tracking ref reaches: a repository with no remote holds work, its commits are
+    /// nowhere else. Its refs are read as plain files. The changes and the reachability are read by Git through a
+    /// private Git directory the worker writes (its index copied, its objects borrowed), with neither its own
+    /// configuration nor the user's or the system's: nothing it configures (a filter, a filesystem monitor, a hook) can
+    /// run. Refs or files that cannot be read hold work; a Git command that could not run (a timeout, a cancel) or a
+    /// private directory that could not be written is an error, so the caller defers the worktree.
+    fn nested_holds_work(&self, dir: &Path, recorded: &str, depth: usize) -> Result<bool, FailureCode> {
+        if depth > NESTED_DEPTH {
+            return Ok(true);
+        }
         let Some((git_dir, common)) = nested_dirs(&dir.join(".git")) else {
-            return true;
+            return Ok(true);
         };
         if std::fs::symlink_metadata(common.join("reftable")).is_ok() {
-            return true;
+            return Ok(true);
         }
         let Some(refs) = plain_refs(&common) else {
-            return true;
+            return Ok(true);
         };
         let head = match read_text(&git_dir.join("HEAD"), 4096) {
             Some(head) => match head.strip_prefix("ref:") {
                 Some(name) => match plain_ref(&git_dir, name.trim()).or_else(|| refs.get(name.trim()).cloned()) {
                     Some(sha) => sha,
-                    None => return true,
+                    None => return Ok(true),
                 },
                 None => head,
             },
-            None => return true,
+            None => return Ok(true),
         };
         if head != recorded || refs.contains_key("refs/stash") {
-            return true;
+            return Ok(true);
+        }
+        let remotes: Vec<&str> = refs
+            .iter()
+            .filter(|(name, _)| name.starts_with("refs/remotes/"))
+            .map(|(_, sha)| sha.as_str())
+            .collect();
+        let mut tips: Vec<&str> = vec![recorded];
+        tips.extend(
+            refs.iter()
+                .filter(|(name, _)| name.starts_with("refs/heads/"))
+                .map(|(_, sha)| sha.as_str()),
+        );
+        if remotes.is_empty() || remotes.len() + tips.len() > NESTED_REFS {
+            return Ok(true);
         }
         let Some(index) = kordlet_proc::fs::read_regular(&git_dir.join("index"), 512 << 20).ok() else {
-            return true;
+            return Ok(true);
         };
         // The private Git directory: the worker's own configuration, HEAD at `recorded`, the nested repository's index
-        // and ignore rules as data, its objects through an alternate.
-        let base = self.cfg.state.join("nested-check");
+        // and ignore rules as data, its objects through an alternate. It goes when the check ends, whatever it found.
+        let base = self.cfg.state.join(NESTED_CHECKS);
         static CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let private = base.join(format!("{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&private);
+        let private = Scratch(base.join(format!("{}-{n}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&private.0);
         let objects = common.join("objects");
-        let made = kordlet_proc::private_dir(&base)
-            .and_then(|()| kordlet_proc::private_dir(&private))
-            .and_then(|()| std::fs::create_dir_all(private.join("objects/info")))
-            .and_then(|()| std::fs::create_dir_all(private.join("refs")))
-            .and_then(|()| std::fs::create_dir_all(private.join("info")))
-            .and_then(|()| std::fs::write(private.join("HEAD"), format!("{recorded}\n")))
+        kordlet_proc::private_dir(&base)
+            .and_then(|()| kordlet_proc::private_dir(&private.0))
+            .and_then(|()| std::fs::create_dir_all(private.0.join("objects/info")))
+            .and_then(|()| std::fs::create_dir_all(private.0.join("refs")))
+            .and_then(|()| std::fs::create_dir_all(private.0.join("info")))
+            .and_then(|()| std::fs::write(private.0.join("HEAD"), format!("{recorded}\n")))
             .and_then(|()| {
                 std::fs::write(
-                    private.join("config"),
+                    private.0.join("config"),
                     "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
                 )
             })
             .and_then(|()| {
                 std::fs::write(
-                    private.join("objects/info/alternates"),
+                    private.0.join("objects/info/alternates"),
                     format!("{}\n", objects.display()),
                 )
             })
-            .and_then(|()| std::fs::write(private.join("index"), &index))
+            .and_then(|()| std::fs::write(private.0.join("index"), &index))
             .and_then(
                 |()| match kordlet_proc::fs::read_regular(&common.join("info/exclude"), 1 << 20) {
-                    Ok(exclude) => std::fs::write(private.join("info/exclude"), exclude),
+                    Ok(exclude) => std::fs::write(private.0.join("info/exclude"), exclude),
                     Err(_) => Ok(()),
                 },
-            );
-        let holds = made.is_err() || {
-            self.git.harden(&base, true);
-            let git_dir_arg = format!("--git-dir={}", path_arg(&private));
-            let work_tree = format!("--work-tree={}", path_arg(dir));
-            let run = |args: &[&str]| {
-                let mut argv = vec![git_dir_arg.as_str(), work_tree.as_str()];
-                argv.extend(args);
-                self.git
-                    .run_unchecked(&private, &argv, Duration::from_secs(120))
-                    .ok()
-                    .filter(|o| o.ok())
-            };
-            let changed = match run(&["status", "--porcelain", "--ignore-submodules=all"]) {
-                Some(out) => !out.stdout.trim().is_empty(),
-                None => true,
-            };
-            let nested = match run(&["ls-files", "-s", "-z"]) {
-                Some(out) => filled_gitlinks(dir, &out.stdout).next().is_some(),
-                None => true,
-            };
-            changed
-                || nested
-                || refs.iter().any(|(name, tip)| {
-                    let Some(branch) = name.strip_prefix("refs/heads/") else {
-                        return false;
-                    };
-                    let pushed = refs.get(&format!("refs/remotes/origin/{branch}")) == Some(tip);
-                    let reachable =
-                        tip == recorded || run(&["merge-base", "--is-ancestor", tip.as_str(), recorded]).is_some();
-                    !pushed && !reachable
-                })
+            )
+            .map_err(|e| {
+                checkout_failed(&format!(
+                    "A nested repository's check could not write its private directory: {e}"
+                ))
+            })?;
+        self.git.harden(&base, true);
+        let git_dir_arg = format!("--git-dir={}", path_arg(&private.0));
+        let work_tree = format!("--work-tree={}", path_arg(dir));
+        let argv = |args: &[&str]| -> Vec<String> {
+            let mut argv = vec![git_dir_arg.clone(), work_tree.clone()];
+            argv.extend(args.iter().map(|a| a.to_string()));
+            argv
         };
-        let _ = std::fs::remove_dir_all(&private);
-        holds
+        let run = |args: &[&str]| -> Result<super::checkout::GitOut, FailureCode> {
+            let argv = argv(args);
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            self.git.run_unchecked(&private.0, &argv, Duration::from_secs(120))
+        };
+        let status = run(&["status", "--porcelain", "--ignore-submodules=all"])?;
+        if !status.ok() || !status.stdout.trim().is_empty() {
+            return Ok(true);
+        }
+        let mut reach = vec!["rev-list", "--count"];
+        reach.extend(tips.iter().copied());
+        reach.push("--not");
+        reach.extend(remotes.iter().copied());
+        let beyond = run(&reach)?;
+        if !beyond.ok() || beyond.text() != "0" {
+            return Ok(true);
+        }
+        let listed = {
+            let argv = argv(&["ls-files", "-s"]);
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            self.git
+                .run_unchecked_lines(&private.0, &argv, Duration::from_secs(120), &gitlink_line)?
+        };
+        if !listed.ok() {
+            return Ok(true);
+        }
+        let Some(inner) = filled_gitlinks(dir, &listed.stdout) else {
+            return Ok(true);
+        };
+        for (sub, commit) in inner {
+            if self.nested_holds_work(&sub, &commit, depth + 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Removes what nested-repository checks of an earlier run of the worker left in its state
+    /// (`<state>/nested-check/<pid>-<n>`, when it stopped during one). Call it at the worker's start.
+    pub fn sweep_nested_checks(&self) -> usize {
+        let base = self.cfg.state.join(NESTED_CHECKS);
+        let mine = format!("{}-", std::process::id());
+        let mut removed = 0;
+        for entry in std::fs::read_dir(&base).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&mine) {
+                continue;
+            }
+            let path = entry.path();
+            let gone = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if gone.is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// The worktree at `path` checked ([`PinnedGit::check`]) against the repositories the worker made it from: the
@@ -794,16 +864,20 @@ pub(crate) enum Removal {
     Locked(Option<String>),
 }
 
-/// The gitlinks (`ls-files -s -z` lines of mode 160000) under `work_tree` whose folder holds a repository (`.git`),
-/// with the commit each records.
-fn filled_gitlinks<'a>(work_tree: &'a Path, listed: &'a str) -> impl Iterator<Item = (PathBuf, String)> + 'a {
-    listed.split('\0').filter_map(move |line| {
-        let (meta, name) = line.split_once('\t')?;
-        let mut parts = meta.split_whitespace();
-        let (mode, sha) = (parts.next()?, parts.next()?);
-        let dir = work_tree.join(name);
-        (mode == "160000" && std::fs::symlink_metadata(dir.join(".git")).is_ok()).then(|| (dir, sha.to_string()))
-    })
+/// Where nested-repository checks write their private Git directories, under the worker's state.
+const NESTED_CHECKS: &str = "nested-check";
+/// How deep submodules of submodules are checked; deeper ones hold work.
+const NESTED_DEPTH: usize = 4;
+/// The most refs (remote-tracking ones and tips) a nested repository's reachability check names; more hold work.
+const NESTED_REFS: usize = 4000;
+
+/// A private directory removed when dropped.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// A small text file, read without following a link, trimmed.

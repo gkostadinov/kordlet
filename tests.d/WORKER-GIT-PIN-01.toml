@@ -2,5 +2,5 @@
 package = "WORKER-GIT-PIN-01"
 
 [added]
-kordlet-targets = 13
+kordlet-targets = 19
 kordlet-worker = 1

@@ -736,6 +736,11 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     host.workspace = kordlet_targets::worktree::checkout::Workspace::new(workspace);
     // The new workspace learns the enrolled roots (a job worktree recorded without its repository is checked against them).
     host.set_projects(host.projects());
+    // No job runs yet: what a stopped worker left of its nested-repository checks goes.
+    let swept = host.workspace.sweep_nested_checks();
+    if swept > 0 {
+        tracing::info!(target: "kordlet::worktree", swept, "removed leftover nested-repository check directories");
+    }
     host.node.default_bypass = cfg.sandbox_default.as_deref() == Some("bypass");
     if !imported {
         // A native enrollment is confined by Kordlet's own OS profile, so the node first shows it can apply one. The

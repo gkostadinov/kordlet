@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kordlet_proc::CancelToken;
-use kordlet_proc::run::{BoundedCommand, CollectSink, RunError, Runner, SystemRunner};
+use kordlet_proc::run::{BoundedCommand, CollectSink, OutputSink, RunError, Runner, SystemRunner};
 use kordlet_types::failure::{FailureClass, FailureCode, from_v1_reason};
 use serde::{Deserialize, Serialize};
 
@@ -239,6 +239,116 @@ pub(crate) fn repository_dir(repo: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Which output lines a filtered run keeps ([`Git::run_unchecked_lines`]).
+type KeepLine<'a> = &'a dyn Fn(&[u8]) -> bool;
+
+/// Collects a command's output, its stdout filtered line by line when `keep` is given.
+struct LineFilter<'a> {
+    keep: Option<KeepLine<'a>>,
+    partial: Vec<u8>,
+    out: CollectSink,
+}
+
+impl LineFilter<'_> {
+    fn flush(&mut self) {
+        if let Some(keep) = self.keep
+            && !self.partial.is_empty()
+        {
+            let line = std::mem::take(&mut self.partial);
+            if keep(&line) {
+                self.out.stdout.extend_from_slice(&line);
+            }
+        }
+    }
+}
+
+impl OutputSink for LineFilter<'_> {
+    fn stdout(&mut self, chunk: &[u8]) {
+        let Some(keep) = self.keep else {
+            self.out.stdout.extend_from_slice(chunk);
+            return;
+        };
+        let mut rest = chunk;
+        while let Some(pos) = rest.iter().position(|b| *b == b'\n') {
+            self.partial.extend_from_slice(&rest[..=pos]);
+            let line = std::mem::take(&mut self.partial);
+            if keep(&line) {
+                self.out.stdout.extend_from_slice(&line);
+            }
+            rest = &rest[pos + 1..];
+        }
+        self.partial.extend_from_slice(rest);
+    }
+    fn stderr(&mut self, chunk: &[u8]) {
+        self.out.stderr.extend_from_slice(chunk);
+    }
+}
+
+/// The gitlinks of `git ls-files -s` output (mode 160000) under `work_tree` whose folder holds a repository (`.git`),
+/// with the commit each records. A path Git quoted is unquoted; `None` when one cannot be read (or a line not), so the
+/// caller counts that as work.
+pub(crate) fn filled_gitlinks(work_tree: &Path, listed: &str) -> Option<Vec<(PathBuf, String)>> {
+    let mut found = Vec::new();
+    for line in listed.lines().filter(|l| !l.is_empty()) {
+        let (meta, name) = line.split_once('\t')?;
+        let mut parts = meta.split_whitespace();
+        let (mode, sha) = (parts.next()?, parts.next()?);
+        if mode != "160000" {
+            continue;
+        }
+        if !is_revision(sha) {
+            return None;
+        }
+        let dir = work_tree.join(unquote(name)?);
+        if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
+            found.push((dir, sha.to_string()));
+        }
+    }
+    Some(found)
+}
+
+/// Keeps the gitlink lines of `git ls-files -s` output ([`Git::run_unchecked_lines`]).
+pub(crate) fn gitlink_line(line: &[u8]) -> bool {
+    line.starts_with(b"160000 ")
+}
+
+/// A path as `git ls-files` prints it, C-quoted when it holds a quote, a backslash or a control character; `None` when
+/// the quoting cannot be read.
+fn unquote(name: &str) -> Option<String> {
+    let Some(inner) = name.strip_prefix('"') else {
+        return Some(name.to_string());
+    };
+    let inner = inner.strip_suffix('"')?;
+    let mut out: Vec<u8> = Vec::new();
+    let mut bytes = inner.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        match bytes.next()? {
+            b'a' => out.push(7),
+            b'b' => out.push(8),
+            b't' => out.push(b'\t'),
+            b'n' => out.push(b'\n'),
+            b'v' => out.push(11),
+            b'f' => out.push(12),
+            b'r' => out.push(b'\r'),
+            b'"' => out.push(b'"'),
+            b'\\' => out.push(b'\\'),
+            d @ b'0'..=b'3' => {
+                let (e, f) = (bytes.next()?, bytes.next()?);
+                if !(b'0'..=b'7').contains(&e) || !(b'0'..=b'7').contains(&f) {
+                    return None;
+                }
+                out.push((d - b'0') * 64 + (e - b'0') * 8 + (f - b'0'));
+            }
+            _ => return None,
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Removes secrets from text before it reaches a failure.
 pub type Redactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
@@ -368,6 +478,29 @@ impl Git {
     /// Runs `git -C root args` and returns its output whatever the exit code; a command that could not run, timed
     /// out, was cancelled or printed more than the caps allow is a failure.
     pub fn run_unchecked(&self, root: &Path, args: &[&str], timeout: Duration) -> Result<GitOut, FailureCode> {
+        self.run_kept(root, args, timeout, None)
+    }
+
+    /// [`Git::run_unchecked`] keeping only the output lines `keep` takes (each with its newline), for a listing whose
+    /// whole length may pass the command's output caps (`ls-files` of a large repository): only the 1 MiB line cap
+    /// applies to it, and the lines it drops are never held.
+    pub(crate) fn run_unchecked_lines(
+        &self,
+        root: &Path,
+        args: &[&str],
+        timeout: Duration,
+        keep: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<GitOut, FailureCode> {
+        self.run_kept(root, args, timeout, Some(keep))
+    }
+
+    fn run_kept(
+        &self,
+        root: &Path,
+        args: &[&str],
+        timeout: Duration,
+        keep: Option<KeepLine<'_>>,
+    ) -> Result<GitOut, FailureCode> {
         let mut argv: Vec<OsString> = [
             "git",
             "-c",
@@ -413,8 +546,20 @@ impl Git {
                 ..Default::default()
             });
         }
-        let mut sink = CollectSink::default();
-        match self.runner.run(&command, &mut sink, &self.cancel) {
+        let mut sink = LineFilter {
+            keep,
+            partial: Vec::new(),
+            out: CollectSink::default(),
+        };
+        if keep.is_some() {
+            // The lines dropped count toward the totals too: only the line cap bounds a filtered listing.
+            command.caps.general = usize::MAX / 2;
+            command.caps.session = usize::MAX / 2;
+        }
+        let ran = self.runner.run(&command, &mut sink, &self.cancel);
+        sink.flush();
+        let sink = sink.out;
+        match ran {
             Ok(result) if result.timed_out => Err(v1_fail("timeout", "Git command interrupted: timeout")),
             Ok(result) if result.stdout_truncated || result.stderr_truncated => Err(v1_fail(
                 "output_limit",
@@ -451,6 +596,19 @@ impl Git {
         let argv = pinned.argv(&self.no_hooks(), args);
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
         self.run_unchecked(&pinned.work_tree, &argv, timeout)
+    }
+
+    /// [`Git::run_pinned_unchecked`] keeping only the output lines `keep` takes ([`Git::run_unchecked_lines`]).
+    pub(crate) fn run_pinned_lines(
+        &self,
+        pinned: &PinnedGit,
+        args: &[&str],
+        timeout: Duration,
+        keep: &dyn Fn(&[u8]) -> bool,
+    ) -> Result<GitOut, FailureCode> {
+        let argv = pinned.argv(&self.no_hooks(), args);
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        self.run_unchecked_lines(&pinned.work_tree, &argv, timeout, keep)
     }
 
     /// [`Git::run_pinned_unchecked`] that fails on a non-zero exit, as [`Git::run`].
@@ -1835,8 +1993,9 @@ mod tests {
     }
 
     // Retention never runs anything inside a nested repository of a worktree, a session's `git init sub/` the worker's
-    // own `add --all` recorded as a gitlink: the status skips inside submodules, and such a folder holding a repository
-    // counts as work and is kept. A submodule that was never filled leaves its worktree removable.
+    // own `add --all` recorded as a gitlink, here with a change: its own filter never runs and the worktree is kept (one
+    // left clean is kept too, `a_session_repository_with_no_remote_keeps_its_worktree`). A submodule that was never
+    // filled leaves its worktree removable.
     #[cfg(unix)]
     #[test]
     fn retention_runs_nothing_inside_a_nested_repository_and_keeps_its_worktree() {
@@ -1891,9 +2050,9 @@ mod tests {
     }
 
     // A project's submodule a session (or a test command) filled with `git submodule update --init` and left as it found
-    // it does not keep its worktree: it is removed when due, as any other. One whose submodule holds a commit reachable
-    // neither from the recorded commit nor from its `origin`, or a change, is kept; and the filter its configuration
-    // names never runs while that is found out.
+    // it does not keep its worktree: it is removed when due, as any other. One whose submodule holds a commit no
+    // remote-tracking ref reaches, or a change, is kept; and the filter its configuration names never runs while that
+    // is found out.
     #[cfg(unix)]
     #[test]
     fn a_filled_submodule_keeps_its_worktree_only_while_it_holds_work() {
@@ -1964,6 +2123,271 @@ mod tests {
         );
         assert!(report.retained.contains(&changed), "{report:?}");
         assert!(!marker.exists(), "the submodule's filter never ran");
+    }
+
+    /// Commits everything in `dir` as a session would.
+    fn session_commit(dir: &Path, message: &str) {
+        session_git(dir, &["add", "-A"]);
+        session_git(
+            dir,
+            &[
+                "-c",
+                "user.name=s",
+                "-c",
+                "user.email=s@localhost",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+        );
+    }
+
+    /// `git submodule …` with local file transport allowed, as a test's submodules need.
+    fn submodule(dir: &Path, args: &[&str]) {
+        session_git(
+            dir,
+            &[&["-c", "protocol.file.allow=always", "submodule"][..], args].concat(),
+        );
+    }
+
+    /// A new repository at `dir` with one committed file, on `main`.
+    fn upstream(dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        session_git(dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("file.txt"), "content\n").unwrap();
+        session_commit(dir, "first");
+        dir.to_path_buf()
+    }
+
+    // A repository whose `ls-files -s` listing is larger than a command's 1 MiB line cap (and would be one line with
+    // `-z`): retention, a lead turn's reclaim and the warm card's reuse still check and take its worktrees.
+    #[test]
+    fn retention_and_reuse_work_in_a_repository_with_a_large_listing() {
+        let rig = rig(false);
+        let now = TsUs(1_000_000_000_000_000);
+        let root = rig.repo.path().to_path_buf();
+        let dir = root.join("d".repeat(40));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..5000 {
+            std::fs::write(dir.join(format!("{n:05}-{}", "f".repeat(180))), "x").unwrap();
+        }
+        session_commit(&root, "many");
+        let listed = rig
+            .ws
+            .git
+            .run_unchecked_lines(&root, &["ls-files", "-s"], GIT_TIMEOUT, &|_| false);
+        assert!(listed.is_ok(), "the filtered listing passes the caps");
+        let whole = rig.ws.git.try_git(&root, &["ls-files", "-s", "-z"]);
+        assert!(whole.is_err(), "the whole listing as one line does not");
+
+        let c = rig
+            .ws
+            .prepare(&job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let first = c.path().to_path_buf();
+        drop(c);
+        rig.ws.finish("j1", now);
+        let report = rig.ws.gc(&due(), now);
+        assert!(report.removed.contains(&first) && !first.exists(), "{report:?}");
+
+        let c = rig
+            .ws
+            .prepare(&job("j2", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let lead = c.path().to_path_buf();
+        drop(c);
+        rig.ws.finish("j2", now);
+        let resumed = rig
+            .ws
+            .prepare_reusing(&job("j3", "implement", 1), &project(&rig), &rig.art, Some(&lead))
+            .unwrap();
+        assert_eq!(resumed.path(), lead, "reclaimed");
+        drop(resumed);
+
+        let card = rig
+            .ws
+            .prepare(&warm_job("j4", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card_dir = card.path().to_path_buf();
+        drop(card);
+        rig.ws.finish("j4", now);
+        let again = rig
+            .ws
+            .prepare(&warm_job("j5", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(again.path(), card_dir, "the card's worktree is reused");
+        let entry = &rig.ws.registry().load(WARM_WORKTREES)[&card_dir.to_string_lossy().into_owned()];
+        assert_eq!(entry.retained, None);
+    }
+
+    // Submodules filled recursively (`--init --recursive`) and left as found do not keep their worktree.
+    #[test]
+    fn recursively_filled_submodules_left_as_found_do_not_keep_their_worktree() {
+        let rig = rig(false);
+        let now = TsUs(1_000_000_000_000_000);
+        let inner = upstream(&rig.dir.path().join("inner"));
+        let outer = upstream(&rig.dir.path().join("outer"));
+        submodule(&outer, &["add", "-q", &path_arg(&inner), "inner"]);
+        session_commit(&outer, "inner");
+        let root = rig.repo.path().to_path_buf();
+        submodule(&root, &["add", "-q", &path_arg(&outer), "lib"]);
+        session_commit(&root, "lib");
+        let c = rig
+            .ws
+            .prepare(&job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let path = c.path().to_path_buf();
+        drop(c);
+        submodule(&path, &["update", "--init", "--recursive", "-q"]);
+        assert!(path.join("lib/inner/file.txt").is_file(), "filled recursively");
+        rig.ws.finish("j1", now);
+        let report = rig.ws.gc(&due(), now);
+        assert!(report.removed.contains(&path) && !path.exists(), "{report:?}");
+    }
+
+    // A nested repository's check that cannot run now (its private directory cannot be written) defers the worktree,
+    // never keeps it for good; the next pass that can check removes it.
+    #[test]
+    fn a_nested_check_that_cannot_run_defers_its_worktree() {
+        let rig = rig(false);
+        let now = TsUs(1_000_000_000_000_000);
+        let lib = upstream(&rig.dir.path().join("lib"));
+        let root = rig.repo.path().to_path_buf();
+        submodule(&root, &["add", "-q", &path_arg(&lib), "lib"]);
+        session_commit(&root, "lib");
+        let c = rig
+            .ws
+            .prepare(&job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let path = c.path().to_path_buf();
+        drop(c);
+        submodule(&path, &["update", "--init", "-q"]);
+        rig.ws.finish("j1", now);
+        let blocker = rig.dir.path().join("state/nested-check");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let report = rig.ws.gc(&due(), now);
+        assert!(report.deferred.contains(&path) && path.exists(), "{report:?}");
+        assert!(
+            !report.retained.contains(&path) && rig.ws.dispositions().is_empty(),
+            "{report:?}"
+        );
+        std::fs::remove_file(&blocker).unwrap();
+        let report = rig.ws.gc(&due(), now);
+        assert!(report.removed.contains(&path) && !path.exists(), "{report:?}");
+    }
+
+    // A session's own repository inside its worktree (`git init sub/`, committed), recorded by the worker only as a
+    // gitlink, holds commits nothing else has: clean as it is, it keeps its worktree, and a warm card holding one is
+    // never checked out over.
+    #[test]
+    fn a_session_repository_with_no_remote_keeps_its_worktree() {
+        let rig = rig(false);
+        let now = TsUs(1_000_000_000_000_000);
+        let c = rig
+            .ws
+            .prepare(&job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let path = c.path().to_path_buf();
+        drop(c);
+        upstream(&path.join("sub"));
+        rig.ws.git.git(&path, &["add", "--all"]).unwrap();
+        rig.ws.git.git(&path, &["commit", "-q", "-m", "work"]).unwrap();
+        rig.ws.finish("j1", now);
+        let report = rig.ws.gc(&due(), now);
+        assert!(
+            report.retained.contains(&path) && path.join("sub/file.txt").exists(),
+            "{report:?}"
+        );
+
+        let card = rig
+            .ws
+            .prepare(&warm_job("j2", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card_dir = card.path().to_path_buf();
+        upstream(&card_dir.join("sub"));
+        rig.ws.git.git(&card_dir, &["add", "--all"]).unwrap();
+        rig.ws.git.git(&card_dir, &["commit", "-q", "-m", "work"]).unwrap();
+        drop(card);
+        rig.ws.finish("j2", now);
+        let next = rig
+            .ws
+            .prepare(&warm_job("j3", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_ne!(next.path(), card_dir, "the card holding it is not reused");
+        assert!(card_dir.join("sub/file.txt").exists());
+    }
+
+    // A card's worktree whose `.git` no longer leads to the mirror is kept with that reason; restored, the card's next
+    // attempt takes it again and its entry no longer says so.
+    #[test]
+    fn a_refused_card_is_kept_with_its_reason_and_taken_again_once_restored() {
+        let rig = rig(false);
+        let now = TsUs(1_000_000_000_000_000);
+        let card = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card_dir = card.path().to_path_buf();
+        drop(card);
+        rig.ws.finish("j1", now);
+        let original = std::fs::read(card_dir.join(".git")).unwrap();
+        std::fs::write(card_dir.join(".git"), "gitdir: /nonexistent/.git\n").unwrap();
+        let other = rig
+            .ws
+            .prepare(&warm_job("j2", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_ne!(other.path(), card_dir);
+        drop(other);
+        rig.ws.finish("j2", now);
+        let key = card_dir.to_string_lossy().into_owned();
+        let entry = rig.ws.registry().load(WARM_WORKTREES)[&key].clone();
+        assert_eq!(
+            entry.extra.get(super::super::retention::RETAINED_REASON),
+            Some(&serde_json::json!(super::super::retention::PIN_REFUSED))
+        );
+        std::fs::write(card_dir.join(".git"), original).unwrap();
+        let again = rig
+            .ws
+            .prepare(&warm_job("j3", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(again.path(), card_dir, "taken again");
+        let entry = rig.ws.registry().load(WARM_WORKTREES)[&key].clone();
+        assert_eq!(entry.retained, None);
+        assert!(!entry.extra.contains_key(super::super::retention::RETAINED_REASON));
+    }
+
+    // A lead turn reclaims a worktree a pass refused once its `.git` is restored, without waiting for another pass; and
+    // the worker's start sweeps what an earlier run's nested checks left.
+    #[test]
+    fn a_restored_refused_worktree_is_reclaimed_at_once_and_leftover_checks_are_swept() {
+        let rig = rig(false);
+        let now = TsUs(1_000_000_000_000_000);
+        let c = rig
+            .ws
+            .prepare(&job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let lead = c.path().to_path_buf();
+        drop(c);
+        let original = std::fs::read(lead.join(".git")).unwrap();
+        std::fs::write(lead.join(".git"), "gitdir: /nonexistent/.git\n").unwrap();
+        rig.ws.finish("j1", now);
+        let report = rig.ws.gc(&due(), now);
+        assert!(report.retained.contains(&lead), "{report:?}");
+        std::fs::write(lead.join(".git"), original).unwrap();
+        let resumed = rig
+            .ws
+            .prepare_reusing(&job("j2", "implement", 1), &project(&rig), &rig.art, Some(&lead))
+            .unwrap();
+        assert_eq!(resumed.path(), lead, "reclaimed without another pass");
+        drop(resumed);
+
+        let checks = rig.dir.path().join("state/nested-check");
+        std::fs::create_dir_all(checks.join("1-0/objects")).unwrap();
+        let mine = checks.join(format!("{}-9", std::process::id()));
+        std::fs::create_dir_all(&mine).unwrap();
+        assert_eq!(rig.ws.sweep_nested_checks(), 1);
+        assert!(!checks.join("1-0").exists() && mine.exists(), "only an earlier run's");
     }
 
     // A checked worktree's Git never recurses into a submodule, whatever the configuration says.
