@@ -3719,14 +3719,24 @@ mod deltas_e2e_tests {
         let feed = DeltaFeed::new("job-1", 1, LEASE);
         let closing = AtomicBool::new(false);
         let code_host = format!("ghp_{}", "b".repeat(36));
+        // Ends the delivering thread however the scope ends: a failed check inside the scope must fail the test, not
+        // leave the scope waiting for a thread that only stops when `closing` is set.
+        struct Release<'a>(&'a AtomicBool, &'a DeltaFeed);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.1.wake();
+            }
+        }
         let seen = std::thread::scope(|scope| {
             scope.spawn(|| deliver_deltas(&feed, &client, &closing));
-            let mut next = |item: &str| {
+            let _release = Release(&closing, &feed);
+            let mut next = |item: &str, within: Duration| {
                 rt.block_on(async {
                     loop {
-                        let d = tokio::time::timeout(Duration::from_secs(5), viewer.recv())
+                        let d = tokio::time::timeout(within, viewer.recv())
                             .await
-                            .expect("a delta within five seconds")
+                            .expect("a delta in time")
                             .unwrap();
                         if d.worker == "worker-1" && d.item_id == item {
                             return d;
@@ -3734,17 +3744,18 @@ mod deltas_e2e_tests {
                     }
                 })
             };
-            // The first post opens the connection; the latency is measured on the open link, as a session streams.
+            // The first post opens the connection, which a loaded machine can be slow to accept; the latency is
+            // measured on the open link, as a session streams.
             feed.push("msg-e2e:warm", "warming up ");
-            next("msg-e2e:warm");
+            next("msg-e2e:warm", Duration::from_secs(120));
             let before = head();
             let began = Instant::now();
             feed.push("msg-e2e:0", &format!("pushed with {code_host} then "));
-            let seen = next("msg-e2e:0");
+            let seen = next("msg-e2e:0", Duration::from_secs(5));
             let latency = began.elapsed();
             for n in 1..=20 {
                 feed.push(&format!("msg-e2e:{n}"), "more ");
-                next(&format!("msg-e2e:{n}"));
+                next(&format!("msg-e2e:{n}"), Duration::from_secs(5));
             }
             closing.store(true, std::sync::atomic::Ordering::SeqCst);
             feed.wake();
