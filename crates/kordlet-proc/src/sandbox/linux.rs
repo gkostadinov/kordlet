@@ -17,6 +17,16 @@
 //! starts programs only from the profile's toolchain ([`exec_roots`]), the workspace and its temporary directory: the
 //! read roots grant no `EXECUTE` right there.
 //!
+//! A session with network (a provider's CLI under `LoopbackOnly`) reaches TCP through the egress proxy on loopback, and
+//! never a Unix socket: Landlock does not govern `connect` to a socket bound to a path, and every such socket of the
+//! worker's user (its systemd user manager and D-Bus session bus, so `systemd-run --user`; a tmux or screen server; an
+//! SSH or GPG agent; a container engine) would run code outside the sandbox. Its seccomp filter
+//! ([`unix_socket_filter`]) refuses `socket(AF_UNIX, …)` and `io_uring_setup` with `EACCES`; `socketpair` stays. Where
+//! the kernel has Landlock ABI 6, every profile also scopes abstract Unix sockets and signals to the session's own
+//! domain ([`scopes`]): no abstract socket of a process outside it, no signal to one. Every profile makes the session's
+//! first process a child subreaper (`PR_SET_CHILD_SUBREAPER`, kept across `exec`), so a process its tools orphan or
+//! detach into a session of its own stays below it, where the worker's tracking of the tree finds and stops it.
+//!
 //! Every profile that limits writes also grants the session's own places, its temporary directory and (with network)
 //! its private CLI home ([`SandboxProfile::session_roots`]), also below a denied path: a provider's CLI that cannot
 //! write its temporary files and its own state does not start. Linking or renaming a file out of a denied directory
@@ -36,6 +46,117 @@ pub fn threads_in_status(status: &str) -> Option<usize> {
         .lines()
         .find_map(|line| line.strip_prefix("Threads:"))
         .and_then(|rest| rest.trim().parse().ok())
+}
+
+/// One classic BPF instruction (`struct sock_filter`), as plain data so the programs can be built and checked on every
+/// platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Insn {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+/// `BPF_LD | BPF_W | BPF_ABS`.
+pub const BPF_LD_W_ABS: u16 = 0x20;
+/// `BPF_JMP | BPF_JEQ | BPF_K`.
+pub const BPF_JEQ_K: u16 = 0x15;
+/// `BPF_JMP | BPF_JGE | BPF_K`.
+pub const BPF_JGE_K: u16 = 0x35;
+/// `BPF_RET | BPF_K`.
+pub const BPF_RET_K: u16 = 0x06;
+/// `SECCOMP_RET_KILL_PROCESS`.
+pub const RET_KILL_PROCESS: u32 = 0x8000_0000;
+/// `SECCOMP_RET_ERRNO`, the errno in the low bits.
+pub const RET_ERRNO: u32 = 0x0005_0000;
+/// `SECCOMP_RET_ALLOW`.
+pub const RET_ALLOW: u32 = 0x7fff_0000;
+/// `EACCES`.
+pub const EACCES: u32 = 13;
+/// `AF_UNIX`.
+pub const AF_UNIX: u32 = 1;
+/// `io_uring_setup`, the same number on x86-64 and arm64.
+pub const SYS_IO_URING_SETUP: u32 = 425;
+/// x32 system calls carry this bit; none is allowed through.
+pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+/// Offsets in `struct seccomp_data`: the call's number, its architecture, and the low half of its first argument (on
+/// the little-endian architectures this builds for).
+pub const SECCOMP_NR: u32 = 0;
+pub const SECCOMP_ARCH: u32 = 4;
+pub const SECCOMP_ARG0_LOW: u32 = 16;
+
+fn insn(code: u16, jt: u8, jf: u8, k: u32) -> Insn {
+    Insn { code, jt, jf, k }
+}
+
+/// The seccomp program of a session with network, for the architecture `arch` (its `AUDIT_ARCH_*`) whose `socket`
+/// call is `socket_nr`: another architecture is stopped; `socket` of the `AF_UNIX` family, `io_uring_setup` (whose
+/// rings can make a socket without the `socket` call) and any x32 call answer `EACCES`; every other call is allowed,
+/// `socket` of the other families and `socketpair` (whose two ends reach nothing outside) among them.
+pub fn unix_socket_program(arch: u32, socket_nr: u32) -> Vec<Insn> {
+    vec![
+        insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARCH),
+        insn(BPF_JEQ_K, 1, 0, arch),
+        insn(BPF_RET_K, 0, 0, RET_KILL_PROCESS),
+        insn(BPF_LD_W_ABS, 0, 0, SECCOMP_NR),
+        insn(BPF_JGE_K, 5, 0, X32_SYSCALL_BIT),
+        insn(BPF_JEQ_K, 4, 0, SYS_IO_URING_SETUP),
+        insn(BPF_JEQ_K, 0, 2, socket_nr),
+        insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG0_LOW),
+        insn(BPF_JEQ_K, 1, 0, AF_UNIX),
+        insn(BPF_RET_K, 0, 0, RET_ALLOW),
+        insn(BPF_RET_K, 0, 0, RET_ERRNO | EACCES),
+    ]
+}
+
+/// Runs a seccomp program over one call (`arch`, `nr`, the first argument), as the kernel would: what it returns.
+/// Only the instructions the programs here use; anything else, or a jump out of the program, kills.
+pub fn evaluate(program: &[Insn], arch: u32, nr: u32, arg0: u64) -> u32 {
+    let mut acc: u32 = 0;
+    let mut pc = 0usize;
+    while let Some(i) = program.get(pc) {
+        pc += 1;
+        match i.code {
+            BPF_LD_W_ABS => {
+                acc = match i.k {
+                    SECCOMP_NR => nr,
+                    SECCOMP_ARCH => arch,
+                    SECCOMP_ARG0_LOW => arg0 as u32,
+                    _ => return RET_KILL_PROCESS,
+                }
+            }
+            BPF_JEQ_K => pc += usize::from(if acc == i.k { i.jt } else { i.jf }),
+            BPF_JGE_K => pc += usize::from(if acc >= i.k { i.jt } else { i.jf }),
+            BPF_RET_K => return i.k,
+            _ => return RET_KILL_PROCESS,
+        }
+    }
+    RET_KILL_PROCESS
+}
+
+/// `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`: no connection to an abstract Unix socket bound outside the domain (ABI 6).
+pub const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+/// `LANDLOCK_SCOPE_SIGNAL`: no signal to a process outside the domain (ABI 6).
+pub const SCOPE_SIGNAL: u64 = 1 << 1;
+
+/// The Landlock scopes a ruleset of this ABI asks for: abstract Unix sockets and signals from ABI 6, nothing before.
+pub fn scopes(abi: u32) -> u64 {
+    if abi >= 6 {
+        SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL
+    } else {
+        0
+    }
+}
+
+/// The size of the ruleset attribute a kernel of this ABI reads: the file rights alone before ABI 4, the network
+/// rights from 4, the scopes from 6.
+pub fn ruleset_attr_size(abi: u32) -> usize {
+    match abi {
+        0..=3 => 8,
+        4..=5 => 16,
+        _ => 24,
+    }
 }
 
 /// Fails unless this process has exactly one thread (Linux), as the helper must when it restricts itself.
@@ -99,6 +220,8 @@ mod imp {
     struct RulesetAttr {
         handled_access_fs: u64,
         handled_access_net: u64,
+        /// The scopes (ABI 6); a kernel of an older ABI is given a shorter attribute that leaves it out.
+        scoped: u64,
     }
 
     #[repr(C, packed)]
@@ -112,21 +235,21 @@ mod imp {
     const AUDIT_ARCH: u32 = 0xc000_003e;
     #[cfg(target_arch = "aarch64")]
     const AUDIT_ARCH: u32 = 0xc000_00b7;
-    /// `io_uring_setup`, the same number on both architectures.
-    const SYS_IO_URING_SETUP: u32 = 425;
-    /// x32 system calls carry this bit; none is allowed through.
-    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
-
-    const BPF_LD_W_ABS: u16 = 0x20;
-    const BPF_JEQ_K: u16 = 0x15;
-    const BPF_JGE_K: u16 = 0x35;
-    const BPF_RET_K: u16 = 0x06;
-    const RET_KILL_PROCESS: u32 = 0x8000_0000;
-    const RET_ERRNO: u32 = 0x0005_0000;
-    const RET_ALLOW: u32 = 0x7fff_0000;
+    use super::{
+        BPF_JEQ_K, BPF_JGE_K, BPF_LD_W_ABS, BPF_RET_K, RET_ALLOW, RET_ERRNO, RET_KILL_PROCESS, SYS_IO_URING_SETUP,
+        X32_SYSCALL_BIT,
+    };
 
     fn bpf(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
         libc::sock_filter { code, jt, jf, k }
+    }
+
+    /// The seccomp program of a session with network on this architecture ([`super::unix_socket_program`]).
+    pub fn unix_socket_filter() -> Vec<libc::sock_filter> {
+        super::unix_socket_program(AUDIT_ARCH, libc::SYS_socket as u32)
+            .into_iter()
+            .map(|i| bpf(i.code, i.jt, i.jf, i.k))
+            .collect()
     }
 
     /// The seccomp program of a session without network: another architecture is stopped; `socket` and
@@ -183,7 +306,8 @@ mod imp {
     pub struct Ruleset {
         fd: OwnedFd,
         enforcement: Enforcement,
-        /// The socket filter of a session without network, built before `fork`.
+        /// The socket filter, built before `fork`: no socket at all without network ([`socket_filter`]), no Unix
+        /// socket with it ([`unix_socket_filter`]).
         sockets: Option<Vec<libc::sock_filter>>,
     }
 
@@ -261,12 +385,9 @@ mod imp {
                 } else {
                     0
                 },
+                scoped: super::scopes(abi),
             };
-            let size = if abi >= 4 {
-                std::mem::size_of::<RulesetAttr>()
-            } else {
-                std::mem::size_of::<u64>()
-            };
+            let size = super::ruleset_attr_size(abi).min(std::mem::size_of::<RulesetAttr>());
             // SAFETY: `attr` is a valid ruleset attribute of at least `size` bytes.
             let fd = unsafe {
                 libc::syscall(
@@ -287,7 +408,11 @@ mod imp {
                     fs: true,
                     net: net_enforced || no_network || profile.net == NetPolicy::Unrestricted,
                 },
-                sockets: no_network.then(socket_filter),
+                sockets: Some(if no_network {
+                    socket_filter()
+                } else {
+                    unix_socket_filter()
+                }),
             };
             // The policy's own write roots and the session's own places (under every network policy: a CLI writes its
             // temporary files wherever it runs).
@@ -388,13 +513,18 @@ mod imp {
             self.enforcement
         }
 
-        /// Restricts the calling thread (and everything it later executes). Only `prctl` (no new privileges, and the
-        /// prebuilt socket filter of a session without network) and `landlock_restrict_self`: async-signal-safe, so it
-        /// may run between `fork` and `exec`.
+        /// Restricts the calling thread (and everything it later executes). Only `prctl` (no new privileges, a child
+        /// subreaper, and the prebuilt socket filter) and `landlock_restrict_self`: async-signal-safe, so it may run
+        /// between `fork` and `exec`.
         pub fn restrict_self(&self) -> io::Result<()> {
             // SAFETY: plain system calls with integer arguments.
             unsafe {
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // What the session's tools orphan, or detach into a session of their own, stays below its first
+                // process (the attribute survives `exec`), where the worker's tracking of the tree still finds it.
+                if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 if libc::syscall(libc::SYS_landlock_restrict_self, self.fd.as_raw_fd(), 0u32) != 0 {
@@ -553,7 +683,8 @@ mod imp {
         }
 
         // A replay's tools reach no socket: not a loopback port another process listens on, not a Unix socket bound to
-        // a path (which Landlock does not cover); the same scripts reach both under a loopback profile.
+        // a path (which Landlock does not cover); outside the sandbox the same script reaches the Unix socket, and a
+        // loopback profile the port.
         #[test]
         fn no_network_refuses_a_loopback_port_and_a_unix_socket() {
             let dir = tempfile::tempdir().unwrap();
@@ -566,9 +697,11 @@ mod imp {
                 sock.display()
             );
             let tcp_try = format!("python3 -I -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}))'");
+            let outside = Command::new("/bin/sh").args(["-c", &unix_try]).output().unwrap();
+            assert!(outside.status.success(), "the control: {outside:?}");
             let mut loopback = SandboxProfile::workspace_write(&ws, vec![]);
             loopback.loopback_ports.push(port);
-            let Some(control) = sh(&loopback, &unix_try) else {
+            let Some(control) = sh(&loopback, &tcp_try) else {
                 eprintln!("skipped: this kernel has no Landlock");
                 let _ = held.kill();
                 return;
@@ -589,6 +722,121 @@ mod imp {
             );
             let _ = held.kill();
             let _ = held.wait();
+        }
+
+        // SANDBOX-SOCKETS-01: a session with network (a provider's CLI) reaches its loopback port and makes a socket
+        // pair, but reaches no Unix socket: not one bound to a path outside it (the systemd user manager, a tmux
+        // server, an SSH agent, a container engine), not an abstract one, and not one in its own workspace either
+        // (seccomp cannot tell them apart). Outside the sandbox the same scripts reach both sockets.
+        #[test]
+        fn a_networked_session_reaches_no_unix_socket_but_its_loopback_port() {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            fs::create_dir(&ws).unwrap();
+            let sock = dir.path().join("s.sock");
+            let (mut held, port) = listeners(&sock);
+            let abstract_name = format!("kordlet-sandbox-test-{}", std::process::id());
+            let mut abstract_held = Command::new("python3")
+                .args([
+                    "-I",
+                    "-c",
+                    "import socket, sys, time\n\
+                     u = socket.socket(socket.AF_UNIX); u.bind('\\0' + sys.argv[1]); u.listen()\n\
+                     print('ready', flush=True)\n\
+                     time.sleep(120)\n",
+                    &abstract_name,
+                ])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::BufRead as _;
+                let mut line = String::new();
+                std::io::BufReader::new(abstract_held.stdout.take().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+            }
+            let unix_try = format!(
+                "python3 -I -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"{}\")'",
+                sock.display()
+            );
+            let abstract_try = format!(
+                "python3 -I -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"\\0{abstract_name}\")'"
+            );
+            let own_try = format!(
+                "python3 -I -c 'import socket; s = socket.socket(socket.AF_UNIX); s.bind(\"{}\")'",
+                ws.join("own.sock").display()
+            );
+            let tcp_try = format!("python3 -I -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}))'");
+            let pair =
+                "python3 -I -c 'import socket; a, b = socket.socketpair(); a.send(b\"x\"); assert b.recv(1) == b\"x\"'";
+            for control in [&unix_try, &abstract_try] {
+                let out = Command::new("/bin/sh").args(["-c", control]).output().unwrap();
+                assert!(out.status.success(), "the control: {control}: {out:?}");
+            }
+            let mut profile = SandboxProfile::workspace_write(&ws, vec![]);
+            profile.loopback_ports.push(port);
+            let Some(tcp) = sh(&profile, &tcp_try) else {
+                eprintln!("skipped: this kernel has no Landlock");
+                for child in [&mut held, &mut abstract_held] {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return;
+            };
+            assert!(tcp.status.success(), "the loopback port: {tcp:?}");
+            assert!(sh(&profile, pair).unwrap().status.success(), "a socket pair");
+            for script in [&unix_try, &abstract_try, &own_try] {
+                let out = sh(&profile, script).unwrap();
+                assert!(!out.status.success(), "{script}: {out:?}");
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("Permission denied"),
+                    "{out:?}"
+                );
+            }
+            assert!(
+                sh(&SandboxProfile::read_only(&ws), &unix_try).is_some_and(|o| !o.status.success()),
+                "a read-only session neither"
+            );
+            for child in [&mut held, &mut abstract_held] {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+
+        // SANDBOX-SOCKETS-01: where the kernel has Landlock ABI 6 a session signals no process outside its domain (the
+        // worker, another session, the owner's programs) while it still signals its own children.
+        #[test]
+        fn a_session_signals_only_its_own_processes_with_abi_6() {
+            if abi().is_none_or(|v| v < 6) {
+                eprintln!("skipped: this kernel has no Landlock ABI 6");
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let mut outside = Command::new("sleep").arg("30").spawn().unwrap();
+            let profile = SandboxProfile::workspace_write(dir.path(), vec![]);
+            let own = sh(&profile, "sleep 30 & kill $!").unwrap();
+            assert!(own.status.success(), "its own child: {own:?}");
+            let out = sh(&profile, &format!("kill {}", outside.id())).unwrap();
+            assert!(!out.status.success(), "{out:?}");
+            assert!(outside.try_wait().unwrap().is_none(), "the outside process lives");
+            let _ = outside.kill();
+            let _ = outside.wait();
+        }
+
+        // SANDBOX-SOCKETS-01: a process the session's tools orphan stays below the session's first process (a child
+        // subreaper), where the worker's tracking of the tree finds it, never under init.
+        #[test]
+        fn an_orphan_of_the_session_stays_below_its_first_process() {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = SandboxProfile::workspace_write(dir.path(), vec![]);
+            let script = "sh -c 'sleep 30 >/dev/null 2>&1 & echo $!' > orphan; o=$(cat orphan); \
+                          p=$(cut -d' ' -f4 /proc/$o/stat); kill $o; [ \"$p\" = \"$$\" ] && echo below";
+            let Some(out) = sh(&profile, &format!("cd '{}' && {script}", dir.path().display())) else {
+                eprintln!("skipped: this kernel has no Landlock");
+                return;
+            };
+            assert!(String::from_utf8_lossy(&out.stdout).contains("below"), "{out:?}");
         }
 
         #[test]
@@ -815,6 +1063,41 @@ mod tests {
         assert_eq!(threads_in_status("Name:\tkordlet\nThreads:\t1\nSigQ:\t0/1\n"), Some(1));
         assert_eq!(threads_in_status("Threads:  12\n"), Some(12));
         assert_eq!(threads_in_status("Name: x\n"), None);
+    }
+
+    // SANDBOX-SOCKETS-01: the seccomp program of a session with network refuses a Unix socket and an io_uring ring,
+    // and lets every other socket family, a socket pair and other calls through; another architecture or an x32 call
+    // never passes. Checked for x86-64 and arm64 on every platform.
+    #[test]
+    fn the_networked_program_refuses_only_unix_sockets_and_rings() {
+        // (AUDIT_ARCH_*, socket, socketpair, connect)
+        for (arch, socket, socketpair, connect) in [(0xc000_003e_u32, 41, 53, 42), (0xc000_00b7, 198, 199, 203)] {
+            let program = unix_socket_program(arch, socket);
+            let run = |nr: u32, arg0: u64| evaluate(&program, arch, nr, arg0);
+            let refused = RET_ERRNO | EACCES;
+            assert_eq!(run(socket, u64::from(AF_UNIX)), refused, "AF_UNIX");
+            assert_eq!(
+                run(socket, 0xffff_ffff_0000_0001),
+                refused,
+                "only the low half is the family"
+            );
+            assert_eq!(run(SYS_IO_URING_SETUP, 0), refused, "io_uring_setup");
+            assert_eq!(run(X32_SYSCALL_BIT | socket, 2), refused, "x32");
+            for family in [2, 10, 16, 17] {
+                assert_eq!(run(socket, family), RET_ALLOW, "family {family}");
+            }
+            assert_eq!(run(socketpair, u64::from(AF_UNIX)), RET_ALLOW, "socketpair");
+            assert_eq!(run(connect, 3), RET_ALLOW, "connect");
+            assert_eq!(evaluate(&program, 0x4000_0003, socket, 2), RET_KILL_PROCESS);
+        }
+    }
+
+    #[test]
+    fn scopes_and_the_attribute_follow_the_landlock_abi() {
+        assert_eq!(scopes(5), 0);
+        assert_eq!(scopes(6), SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL);
+        assert_eq!(scopes(7), SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL);
+        assert_eq!([1, 3, 4, 5, 6, 7].map(ruleset_attr_size), [8, 8, 16, 16, 24, 24]);
     }
 
     #[cfg(target_os = "linux")]

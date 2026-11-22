@@ -257,6 +257,9 @@ fn apply_job(out: &mut Vec<(OsString, OsString)>, job: &JobVars) {
         set(out, OsString::from(name), OsString::from(value));
     }
     if let Some(temp) = &job.temp {
+        // A confined session (the only kind with a temporary directory of its own) is never told where the user's
+        // Unix sockets are: its sandbox refuses them, and a tool should not be pointed at them either.
+        out.retain(|(n, _)| !SOCKET_NAMES.iter().any(|s| same(n, s)));
         for name in TEMP_NAMES {
             set(out, OsString::from(name), temp.as_os_str().to_os_string());
         }
@@ -351,6 +354,22 @@ pub struct JobVars {
 /// The variables that name a session's temporary directory: the POSIX and Windows ones, and Claude Code's own
 /// temporary root (it reads `CLAUDE_CODE_TMPDIR`, else `/tmp`, never `TMPDIR`).
 pub const TEMP_NAMES: &[&str] = &["TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR"];
+
+/// The variables that name the user's Unix sockets and their runtime directory, which a confined session (one with its
+/// own temporary directory) never gets: the D-Bus session and system buses (through which `systemd-run --user` starts
+/// a unit outside the sandbox), the runtime directory that holds them and the systemd user manager's, the SSH and GPG
+/// agents, and a tmux or screen server the worker happens to run under.
+pub const SOCKET_NAMES: &[&str] = &[
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DBUS_SYSTEM_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "GPG_AGENT_INFO",
+    "TMUX",
+    "TMUX_PANE",
+    "STY",
+];
 
 /// The cache variables a session with its own temporary directory gets, each naming a directory inside it: the XDG
 /// cache (where Claude Code's and most tools' caches go on Linux) and npm's cache, never the owner's.
@@ -778,5 +797,39 @@ b"
             Some(OsString::from("/var/worker-tmp")),
             "no session places, no change"
         );
+    }
+
+    // SANDBOX-SOCKETS-01: a confined session (one with its own temporary directory) is never told where the user's
+    // Unix sockets are, on every base spec, its declared names included; a session without one keeps them as before.
+    #[test]
+    fn a_confined_session_gets_no_unix_socket_variable() {
+        let job = JobVars::default()
+            .with_temp(Path::new("/no/such/state/session-tmp/1-0"))
+            .unwrap();
+        let mut service = service();
+        for name in SOCKET_NAMES {
+            service.push(((*name).into(), "/run/user/1000/bus".into()));
+        }
+        let declared: Vec<String> = SOCKET_NAMES.iter().map(|n| n.to_string()).collect();
+        for base in [
+            EnvSpec::InheritStripped,
+            EnvSpec::Allowlist(declared.clone()),
+            EnvSpec::InheritFull,
+        ] {
+            let built = build_env(
+                &base.clone().with_job(job.clone()),
+                service.clone(),
+                &JobVars::default(),
+            );
+            for name in SOCKET_NAMES {
+                assert!(value(&built, name).is_none(), "{name} in {base:?}");
+            }
+            assert!(value(&built, "PATH").is_some(), "{base:?}");
+            let open = build_env(&base, service.clone(), &JobVars::default());
+            assert!(
+                value(&open, "XDG_RUNTIME_DIR").is_some(),
+                "no session places, no change: {base:?}"
+            );
+        }
     }
 }

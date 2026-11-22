@@ -1,9 +1,10 @@
 //! macOS: a Seatbelt profile run through `/usr/bin/sandbox-exec`.
 //!
 //! The policy allows by default and then denies, because later rules win in SBPL: every write except the writable
-//! directories and the terminal devices, every read and write under the denied paths, and every network operation
-//! except to and from loopback, the keychain's Mach services ([`KEYCHAIN_SERVICES`]), and starting anything outside the
-//! sandbox through Launch Services or Apple events ([`LAUNCH_SERVICES`]). After the denies the session
+//! directories and the terminal devices, every read and write under the denied paths, every network operation
+//! except to and from loopback TCP and Unix sockets in the session's own places ([`unix_socket_rule`]), the keychain's
+//! Mach services ([`KEYCHAIN_SERVICES`]), starting anything outside the sandbox through Launch Services or Apple
+//! events ([`LAUNCH_SERVICES`]), and a signal to a process outside the sandbox. After the denies the session
 //! gets back what sits below a denied path (the worker's state directory and worktree root are denied whole): its own
 //! workspace ([`SandboxProfile::regranted_roots`]), the places it reads again ([`SandboxProfile::reread_roots`]) and its
 //! own places, its temporary directory and private CLI home ([`SandboxProfile::session_roots`]). Of the denied
@@ -136,15 +137,50 @@ pub fn policy(profile: &SandboxProfile) -> String {
             LAUNCH_SERVICES.map(|n| format!("(global-name \"{n}\")")).join(" ")
         ));
     }
-    if profile.net == NetPolicy::LoopbackOnly {
-        p.push_str("(deny network*)\n");
-        // Not `network* (local ip ...)`: an outbound socket's unbound local end matches it and lets every connection
-        // through.
-        p.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
-        p.push_str("(allow network-bind network-inbound (local ip \"localhost:*\"))\n");
-        p.push_str("(allow network* (remote unix-socket) (local unix-socket))\n");
+    if !profile.is_bypass() {
+        // No signal to a process outside the sandbox (the worker, another session, the owner's programs); the
+        // session's own processes still signal each other.
+        p.push_str("(deny signal)\n(allow signal (target same-sandbox))\n");
+    }
+    match profile.net {
+        NetPolicy::LoopbackOnly => {
+            p.push_str("(deny network*)\n");
+            // Not `network* (local ip ...)`: an outbound socket's unbound local end matches it and lets every
+            // connection through.
+            p.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
+            p.push_str("(allow network-bind network-inbound (local ip \"localhost:*\"))\n");
+            p.push_str(&unix_socket_rule(profile));
+        }
+        NetPolicy::Unrestricted if !profile.is_bypass() => {
+            p.push_str("(deny network* (remote unix-socket) (local unix-socket))\n");
+            p.push_str(&unix_socket_rule(profile));
+        }
+        _ => {}
     }
     p
+}
+
+/// The Unix sockets a session with network binds and reaches: only those in its own places and its workspace
+/// ([`SandboxProfile::unix_socket_roots`]), after a deny of every other. Neither Claude Code nor Codex needs any
+/// other: they reach their provider through the egress proxy on loopback TCP, which resolves the host name itself, so
+/// not even the system's resolver (`/var/run/mDNSResponder`) or log (`/var/run/syslog`) is reached; a socket pair
+/// (a child's standard streams) is not a network operation. Out of reach so: the user's agents and servers (an SSH or
+/// GPG agent, a tmux or screen server, Docker's socket, launchd's listeners in `/private/tmp`) and the system's
+/// daemons, each of which would run code outside the sandbox or speak for the user.
+fn unix_socket_rule(profile: &SandboxProfile) -> String {
+    let roots: Vec<String> = profile.unix_socket_roots().iter().map(|r| quote(&real(r))).collect();
+    if roots.is_empty() {
+        return String::new();
+    }
+    let remote: Vec<String> = roots
+        .iter()
+        .map(|r| format!("(remote unix-socket (subpath {r}))"))
+        .collect();
+    let local: Vec<String> = roots
+        .iter()
+        .map(|r| format!("(local unix-socket (subpath {r}))"))
+        .collect();
+    format!("(allow network* {} {})\n", remote.join(" "), local.join(" "))
 }
 
 /// The Mach services of the keychain an allow-by-default profile denies: the security server of the file keychains
@@ -467,6 +503,54 @@ mod tests {
             !policy(&replay).contains("mach-lookup"),
             "a replay looks up no Mach service at all"
         );
+    }
+
+    // SANDBOX-SOCKETS-01: a session with network reaches Unix sockets only in its own places and a workspace-write
+    // session's workspace (never a cache directory), every other one denied before; and it signals only processes of
+    // its own sandbox. Before, every Unix socket was allowed. A bypass is unchanged, a replay denies by default.
+    #[test]
+    fn the_policy_allows_unix_sockets_only_in_the_sessions_places() {
+        let ro = policy(
+            &SandboxProfile::read_only("/no/such/ws")
+                .with_temp("/no/such/tmp")
+                .with_cli_home("/no/such/home"),
+        );
+        assert!(
+            !ro.contains("(allow network* (remote unix-socket) (local unix-socket))"),
+            "not every Unix socket: {ro}"
+        );
+        let rule = "(allow network* (remote unix-socket (subpath \"/no/such/tmp\")) (remote unix-socket (subpath \
+                    \"/no/such/home\")) (local unix-socket (subpath \"/no/such/tmp\")) (local unix-socket (subpath \
+                    \"/no/such/home\")))";
+        let deny = ro.find("(deny network*)\n").unwrap();
+        assert!(ro.find(rule).is_some_and(|at| at > deny), "{ro}");
+        assert!(
+            !ro.contains("(subpath \"/no/such/ws\"))"),
+            "a read-only workspace gets none: {ro}"
+        );
+        assert!(
+            ro.contains("(deny signal)\n(allow signal (target same-sandbox))\n"),
+            "{ro}"
+        );
+        let ww = policy(&SandboxProfile::workspace_write(
+            "/no/such/ws",
+            vec![std::path::PathBuf::from("/no/such/cache")],
+        ));
+        assert!(
+            ww.contains("(allow network* (remote unix-socket (subpath \"/no/such/ws\")) (local unix-socket (subpath \"/no/such/ws\")))"),
+            "{ww}"
+        );
+        assert!(!ww.contains("unix-socket (subpath \"/no/such/cache\")"), "{ww}");
+        let mut open_net = SandboxProfile::workspace_write("/no/such/ws", vec![]);
+        open_net.net = NetPolicy::Unrestricted;
+        let open_net = policy(&open_net);
+        assert!(
+            open_net.contains("(deny network* (remote unix-socket) (local unix-socket))"),
+            "{open_net}"
+        );
+        assert_eq!(policy(&SandboxProfile::bypass()), "(version 1)\n(allow default)\n");
+        let replay = policy(&SandboxProfile::replay("/no/such/ws").with_temp("/no/such/tmp"));
+        assert!(!replay.contains("unix-socket"), "{replay}");
     }
 
     #[cfg(target_os = "macos")]
@@ -1129,8 +1213,15 @@ mod tests {
                 python.display(),
                 sock.display()
             );
+            // Since SANDBOX-SOCKETS-01 a loopback profile reaches no Unix socket outside its places either: the control
+            // runs outside any sandbox.
             assert!(
-                sh(&loopback, &unix_try).status.success(),
+                std::process::Command::new("/bin/sh")
+                    .args(["-c", &unix_try])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
                 "the control: the Unix socket is reachable otherwise"
             );
             let out = sh(&replay, &unix_try);
@@ -1156,6 +1247,103 @@ mod tests {
             );
             let _ = held.kill();
             let _ = held.wait();
+        }
+
+        // SANDBOX-SOCKETS-01: a confined session with network reaches no Unix socket outside its own places (a listener
+        // of the same user elsewhere, as an SSH agent, a tmux server or Docker's socket would be; the system's
+        // resolver) and signals no process outside its sandbox; what a provider's CLI and its tools need still works:
+        // loopback TCP (the egress proxy), a socket pair, a Unix socket of its own in its temporary directory (and a
+        // workspace-write session's in its workspace), signals to its own children. Outside the sandbox the same
+        // scripts reach the listener and the resolver.
+        #[test]
+        fn a_confined_session_reaches_no_unix_socket_outside_its_places() {
+            let dir = tempfile::tempdir().unwrap();
+            let [ws, tmp, home, outside] = ["ws", "t", "h", "o"].map(|d| dir.path().join(d));
+            for d in [&ws, &tmp, &home, &outside] {
+                fs::create_dir(d).unwrap();
+            }
+            let sock = outside.join("s.sock");
+            let (mut held, port) = listeners(&sock);
+            let connect = |path: &std::path::Path| {
+                format!(
+                    "python3 -I -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"{}\")'",
+                    path.display()
+                )
+            };
+            let resolver = std::path::Path::new("/var/run/mDNSResponder");
+            let outside_sh = |script: &str| {
+                std::process::Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .output()
+                    .unwrap()
+            };
+            for target in [sock.as_path(), resolver] {
+                let control = outside_sh(&connect(target));
+                assert!(
+                    control.status.success(),
+                    "the control: {}: {control:?}",
+                    target.display()
+                );
+            }
+            let needs = |place: &std::path::Path| {
+                format!(
+                    "python3 -I -c 'import socket, subprocess\n\
+                     a, b = socket.socketpair(); a.send(b\"x\"); assert b.recv(1) == b\"x\"\n\
+                     socket.create_connection((\"127.0.0.1\", {port})).close()\n\
+                     s = socket.socket(socket.AF_UNIX); s.bind(\"{p}\"); s.listen()\n\
+                     c = socket.socket(socket.AF_UNIX); c.connect(\"{p}\")\n\
+                     assert subprocess.run([\"/usr/bin/true\"]).returncode == 0\n\
+                     print(\"needs-met\")'; sleep 30 & kill $! && echo signalled-own",
+                    p = place.join("own.sock").display()
+                )
+            };
+            let mut other = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            for (profile, places) in [
+                (
+                    SandboxProfile::read_only(&ws).with_temp(&tmp).with_cli_home(&home),
+                    vec![tmp.clone(), home.clone()],
+                ),
+                (
+                    SandboxProfile::workspace_write(&ws, vec![])
+                        .with_temp(&tmp)
+                        .with_cli_home(&home),
+                    vec![ws.clone(), tmp.clone()],
+                ),
+            ] {
+                for place in &places {
+                    let _ = fs::remove_file(place.join("own.sock"));
+                    let out = sh(&profile, &needs(place));
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    assert!(
+                        text.contains("needs-met") && text.contains("signalled-own"),
+                        "{}: {out:?}",
+                        place.display()
+                    );
+                }
+                for target in [sock.as_path(), resolver] {
+                    let out = sh(&profile, &connect(target));
+                    assert!(!out.status.success(), "{}: {out:?}", target.display());
+                    assert!(
+                        String::from_utf8_lossy(&out.stderr).contains("not permitted"),
+                        "{out:?}"
+                    );
+                }
+                let out = sh(&profile, &format!("kill {}", other.id()));
+                assert!(!out.status.success(), "a signal left the sandbox: {out:?}");
+                assert!(other.try_wait().unwrap().is_none(), "the outside process lives");
+            }
+            let read_only_ws = sh(
+                &SandboxProfile::read_only(&ws).with_temp(&tmp),
+                &format!(
+                    "python3 -I -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"{}\")'",
+                    ws.join("ro.sock").display()
+                ),
+            );
+            assert!(!read_only_ws.status.success(), "{read_only_ws:?}");
+            for child in [&mut held, &mut other] {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
 
         #[test]
