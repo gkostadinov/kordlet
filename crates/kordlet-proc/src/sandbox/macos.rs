@@ -4,7 +4,8 @@
 //! directories and the terminal devices, every read and write under the denied paths, every network operation
 //! except to and from loopback TCP and Unix sockets in the session's own places ([`unix_socket_rule`]), the keychain's
 //! Mach services ([`KEYCHAIN_SERVICES`]), starting anything outside the sandbox through Launch Services or Apple
-//! events ([`LAUNCH_SERVICES`]), and a signal to a process outside the sandbox. After the denies the session
+//! events ([`LAUNCH_SERVICES`]), a preference written through the preferences daemon, the pasteboard
+//! ([`PASTEBOARD_SERVICES`]), and a signal to a process outside the sandbox. After the denies the session
 //! gets back what sits below a denied path (the worker's state directory and worktree root are denied whole): its own
 //! workspace ([`SandboxProfile::regranted_roots`]), the places it reads again ([`SandboxProfile::reread_roots`]) and its
 //! own places, its temporary directory and private CLI home ([`SandboxProfile::session_roots`]). Of the denied
@@ -136,6 +137,15 @@ pub fn policy(profile: &SandboxProfile) -> String {
             "(deny mach-lookup {})\n",
             LAUNCH_SERVICES.map(|n| format!("(global-name \"{n}\")")).join(" ")
         ));
+        // No preference written for it: the preferences daemon writes `~/Library/Preferences` as the user whatever
+        // the file denies say, and what is set there (a terminal's startup command, a login item) runs later outside
+        // the sandbox. Reading stays, which toolchains need (the global domain's locale).
+        p.push_str("(deny user-preference-write)\n");
+        // No pasteboard: it holds what the owner copied, and what is put there the owner may paste into a shell.
+        p.push_str(&format!(
+            "(deny mach-lookup {})\n",
+            PASTEBOARD_SERVICES.map(|n| format!("(global-name \"{n}\")")).join(" ")
+        ));
     }
     if !profile.is_bypass() {
         // No signal to a process outside the sandbox (the worker, another session, the owner's programs); the
@@ -197,6 +207,9 @@ pub const LAUNCH_SERVICES: [&str; 3] = [
     "com.apple.lsd.modifydb",
     "com.apple.coreservices.appleevents",
 ];
+
+/// The pasteboard server's Mach service, which an allow-by-default profile denies (reading and writing the clipboard).
+pub const PASTEBOARD_SERVICES: [&str; 1] = ["com.apple.pasteboard.1"];
 
 /// The instruction files a CLI looks for in each directory above its worktree, which read as missing in a denied one.
 pub const INSTRUCTION_FILES: [&str; 4] = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md"];
@@ -330,6 +343,12 @@ mod tests {
         assert!(text.contains("(allow file-write* (subpath \"/no/such/ws\"))"));
         assert!(text.contains("(subpath \"/no/such/\\\"secret\")"));
         assert!(text.contains("(deny network*)"));
+        // SANDBOX-REVIEW-02: no preference written through the daemon, no pasteboard.
+        assert!(text.contains("(deny user-preference-write)\n"), "{text}");
+        assert!(
+            text.contains("(deny mach-lookup (global-name \"com.apple.pasteboard.1\"))"),
+            "{text}"
+        );
         let ro = policy(&SandboxProfile::read_only("/no/such/ws"));
         assert!(ro.contains("(deny file-write*)"));
         assert!(!ro.contains("(subpath \"/no/such/ws\")"));
@@ -1094,6 +1113,98 @@ mod tests {
             ] {
                 let out = sh(&profile, &open);
                 assert!(!Probe::appears(&marker), "an application was started: {out:?}");
+            }
+        }
+
+        // SANDBOX-REVIEW-02 (HIGH): a confined session cannot have the preferences daemon write a preference for it
+        // (`defaults write`, `CFPreferencesSetAppValue`): the daemon writes `~/Library/Preferences` as the user,
+        // whatever the file denies say, and a terminal's startup command or a login item set there runs later outside
+        // the sandbox. Reading the global domain (a toolchain's locale) still works. Outside the sandbox, with the same
+        // file denies, the write lands.
+        #[test]
+        fn a_confined_session_writes_no_preference_through_the_daemon() {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            fs::create_dir_all(&ws).unwrap();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let domain = format!("com.kordlet.sandbox-canary-{}-{nanos}", std::process::id());
+            struct Cleanup(String);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = std::process::Command::new("/usr/bin/defaults")
+                        .args(["delete", &self.0])
+                        .output();
+                    if let Some(home) = std::env::var_os("HOME") {
+                        let plist = std::path::Path::new(&home)
+                            .join("Library/Preferences")
+                            .join(format!("{}.plist", self.0));
+                        let _ = fs::remove_file(plist);
+                    }
+                }
+            }
+            let _cleanup = Cleanup(domain.clone());
+            let written = || {
+                std::process::Command::new("/usr/bin/defaults")
+                    .args(["read", &domain, "probe"])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            };
+            let write = format!("/usr/bin/defaults write {domain} probe planted");
+            let control = format!(
+                "(version 1)(allow default)(deny file-write*)(allow file-write* (subpath {}))",
+                quote(&real(&ws))
+            );
+            let out = std::process::Command::new(SANDBOX_EXEC)
+                .args(["-p", &control, "/bin/sh", "-c", &write])
+                .output()
+                .unwrap();
+            assert!(
+                written(),
+                "the control: the daemon writes it for a file-confined process: {out:?}"
+            );
+            let _ = std::process::Command::new("/usr/bin/defaults")
+                .args(["delete", &domain])
+                .output();
+            assert!(!written());
+            for profile in [
+                SandboxProfile::read_only(&ws),
+                SandboxProfile::workspace_write(&ws, vec![]),
+            ] {
+                let out = sh(&profile, &write);
+                assert!(!written(), "a preference was written: {out:?}");
+                let read = sh(&profile, "/usr/bin/defaults read -g >/dev/null");
+                assert!(read.status.success(), "the global domain reads: {read:?}");
+            }
+        }
+
+        // SANDBOX-REVIEW-02 (MEDIUM): a confined session reaches no pasteboard (it could read what the owner copied, a
+        // password among it, or put a command there for the owner to paste). Only reading is tried here: writing would
+        // replace the owner's clipboard in the control. Outside the sandbox `pbpaste` answers.
+        #[test]
+        fn a_confined_session_reaches_no_pasteboard() {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            fs::create_dir_all(&ws).unwrap();
+            let paste = "/usr/bin/pbpaste >/dev/null";
+            let control = std::process::Command::new("/bin/sh")
+                .args(["-c", paste])
+                .output()
+                .unwrap();
+            if !control.status.success() {
+                eprintln!("skipped: no pasteboard here: {control:?}");
+                return;
+            }
+            for profile in [
+                SandboxProfile::read_only(&ws),
+                SandboxProfile::workspace_write(&ws, vec![]),
+            ] {
+                let out = sh(&profile, paste);
+                assert!(!out.status.success(), "the pasteboard answered: {out:?}");
             }
         }
 
