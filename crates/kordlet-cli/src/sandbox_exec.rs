@@ -5,14 +5,19 @@
 //! point starts no runtime and no thread before it hands over. `kordlet sandbox-exec --probe <url>` (no profile) is the
 //! canary's network check: it tries one request through `kordlet-net` and prints `open` when any answer came back,
 //! `closed` otherwise. A `tcp://<ip>:<port>` target is tried as a bare TCP connection, a `udp://<ip>:<port>` one as a
-//! datagram that must be echoed back.
+//! datagram that must be echoed back. `kordlet sandbox-exec --netns-check` says whether this node can give a confined
+//! session a network namespace of its own (`available`, or `unavailable: <why>`), making only a throwaway one.
+//!
+//! On Linux the helper runs a loopback-only session with ports in a user and network namespace of its own whose
+//! loopback ports are forwarded to the worker's ([`netns_hooks`]): the listeners are bound and the forwarder connects
+//! through `kordlet-net`, the only crate that binds or connects a socket.
 
 use std::ffi::OsString;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use kordlet_proc::sandbox::exec::run_helper;
+use kordlet_proc::sandbox::exec::run_helper_with;
 use kordlet_proc::sandbox::profile::SandboxProfile;
 
 /// The exit code when the profile could not be applied (nothing was run).
@@ -27,6 +32,12 @@ pub fn command() -> Command {
                 .long("probe")
                 .action(ArgAction::SetTrue)
                 .help("Try to connect out and report whether the sandbox stopped it"),
+        )
+        .arg(
+            Arg::new("netns-check")
+                .long("netns-check")
+                .action(ArgAction::SetTrue)
+                .help("Say whether a session can get a network namespace of its own here"),
         )
         .arg(
             Arg::new("profile")
@@ -51,6 +62,18 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
         .get_many::<OsString>("command")
         .map(|v| v.cloned().collect())
         .unwrap_or_default();
+    if matches.get_flag("netns-check") {
+        return match netns_check() {
+            Ok(()) => {
+                println!("available");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                println!("unavailable: {why}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if matches.get_flag("probe") {
         let Some(target) = argv.first().and_then(|t| t.to_str()) else {
             eprintln!("kordlet sandbox-exec --probe: give the URL to try");
@@ -73,13 +96,48 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
             return ExitCode::from(SANDBOX_FAILED);
         }
     };
-    match run_helper(&profile, &argv) {
+    match run_helper_with(&profile, &argv, netns_hooks().as_ref()) {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
             eprintln!("kordlet sandbox-exec: {e}");
             ExitCode::from(SANDBOX_FAILED)
         }
     }
+}
+
+/// Whether a session can get a network namespace of its own on this node (Linux only).
+fn netns_check() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        kordlet_proc::sandbox::linux::netns_check()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("only Linux sessions get a network namespace of their own".into())
+    }
+}
+
+/// What a session's own network namespace needs from `kordlet-net`: its loopback listeners, and the forwarder that
+/// relays them to the worker's loopback. `None` off Unix.
+fn netns_hooks() -> Option<kordlet_proc::sandbox::linux::NetnsHooks> {
+    #[cfg(unix)]
+    {
+        Some(kordlet_proc::sandbox::linux::NetnsHooks {
+            listen: kordlet_net::listen::session_loopback,
+            relay: forward,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// The forwarder of a session's own network namespace, in its own process below the helper.
+#[cfg(unix)]
+fn forward(listeners: Vec<(std::os::fd::OwnedFd, u16)>) -> std::io::Result<()> {
+    let grant = kordlet_net::LiveGrant::issue("session loopback forwarder");
+    kordlet_net::listen::forward_loopback(&grant, listeners)
 }
 
 /// One request to `target`; true when any answer came back (a status, a redirect, anything past the connection). A
@@ -160,6 +218,20 @@ mod tests {
         assert!(!probe(&format!("tcp://{addr}")));
         assert!(!probe("udp://not-an-address"));
         assert!(!probe("tcp://host.example:80"));
+    }
+
+    // SANDBOX-NETNS-01: the namespace check is a flag of its own; off Linux it says why there is none. The helper is
+    // given the namespace's hooks wherever it runs a Unix sandbox.
+    #[test]
+    fn the_namespace_check_is_a_flag_and_says_why_not() {
+        let m = command()
+            .try_get_matches_from(["sandbox-exec", "--netns-check"])
+            .unwrap();
+        assert!(m.get_flag("netns-check"));
+        if !cfg!(target_os = "linux") {
+            assert!(netns_check().unwrap_err().contains("Linux"));
+        }
+        assert_eq!(netns_hooks().is_some(), cfg!(unix));
     }
 
     #[test]

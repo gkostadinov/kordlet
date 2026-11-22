@@ -150,6 +150,20 @@ pub fn spawn_sandboxed_with(
 /// one is marked close-on-exec first: `crate::posix::cloexec_from`). On Windows it runs a bypass command and returns
 /// its exit code.
 pub fn run_helper(profile: &SandboxProfile, argv: &[OsString]) -> Result<i32, SandboxError> {
+    run_helper_with(profile, argv, None)
+}
+
+/// [`run_helper`], given what a session's own network namespace needs from the network crate: on Linux a
+/// loopback-only session with ports then runs in a user and network namespace of its own whose loopback ports are
+/// forwarded to the worker's, so it reaches no other host on them; where the namespace cannot be made it runs as
+/// [`run_helper`] runs it ([`super::linux::Ruleset::run_below_reaper_in`]). Elsewhere `netns` is unused.
+pub fn run_helper_with(
+    profile: &SandboxProfile,
+    argv: &[OsString],
+    netns: Option<&super::linux::NetnsHooks>,
+) -> Result<i32, SandboxError> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = netns;
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| SandboxError::Profile("empty command".into()))?;
@@ -172,7 +186,7 @@ pub fn run_helper(profile: &SandboxProfile, argv: &[OsString]) -> Result<i32, Sa
             let _ = (program, args);
             super::linux::ensure_single_threaded()?;
             let ruleset = super::linux::Ruleset::build(profile)?;
-            ruleset.run_below_reaper(argv)
+            ruleset.run_below_reaper_in(argv, netns, profile)
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {

@@ -202,6 +202,122 @@ pub fn udp_echo(addr: SocketAddr, policy: NetPolicy) -> io::Result<UdpEcho> {
     })
 }
 
+/// The loopback listener a confined session's own network namespace gets for one of its ports
+/// (`kordlet_proc::sandbox::linux::NetnsHooks::listen`): bound on `127.0.0.1:<port>` by the sandbox helper's child,
+/// inside the new namespace, before it restricts itself, and handed to the forwarder ([`forward_loopback`]).
+#[cfg(unix)]
+pub fn session_loopback(port: u16) -> io::Result<std::os::fd::OwnedFd> {
+    match tcp(SocketAddr::from(([127, 0, 0, 1], port)), NetPolicy::new())?.into_bound() {
+        Bound::Tcp(l) => Ok(std::os::fd::OwnedFd::from(l)),
+        _ => Err(io::Error::other("not a TCP listener")),
+    }
+}
+
+/// The most connections [`forward_loopback`] relays at once; more wait in the listen queue.
+pub const FORWARD_MAX_CONNECTIONS: usize = 128;
+
+/// How long [`forward_loopback`] waits for the worker's side of a connection.
+#[cfg(unix)]
+const FORWARD_CONNECT_WAIT: Duration = Duration::from_secs(10);
+
+/// How long [`forward_loopback`] waits for more from the session once the worker's side of a connection closed.
+#[cfg(unix)]
+const FORWARD_IDLE_AFTER_CLOSE: Duration = Duration::from_secs(60);
+
+/// Serves loopback listeners bound in a confined session's own network namespace ([`session_loopback`]) from this
+/// process, which stays in the worker's namespace: every connection accepted on one is relayed, both ways, to its
+/// paired port on this namespace's loopback (`127.0.0.1`), the egress proxy the session's environment names. A
+/// connection the worker's side refuses is closed. Bytes are relayed as they come; nothing is read into or kept. Runs
+/// until a listener fails, and returns that error.
+#[cfg(unix)]
+pub fn forward_loopback(
+    _grant: &crate::grant::LiveGrant,
+    listeners: Vec<(std::os::fd::OwnedFd, u16)>,
+) -> io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let active = Arc::new(AtomicUsize::new(0));
+    let (failed, failure) = std::sync::mpsc::channel::<io::Error>();
+    for (fd, port) in listeners {
+        let listener = std::net::TcpListener::from(fd);
+        listener.set_nonblocking(false)?;
+        let target = SocketAddr::from(([127, 0, 0, 1], port));
+        let (active, failed) = (active.clone(), failed.clone());
+        std::thread::Builder::new()
+            .name("kordlet-forward".into())
+            .spawn(move || {
+                loop {
+                    while active.load(Ordering::SeqCst) >= FORWARD_MAX_CONNECTIONS {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let inside = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(e)
+                            if e.kind() == io::ErrorKind::Interrupted
+                                || e.kind() == io::ErrorKind::ConnectionAborted =>
+                        {
+                            continue;
+                        }
+                        Err(e) => {
+                            let _ = failed.send(e);
+                            return;
+                        }
+                    };
+                    active.fetch_add(1, Ordering::SeqCst);
+                    let done = active.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("kordlet-forward-conn".into())
+                        .spawn(move || {
+                            relay_one(inside, target);
+                            done.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    if spawned.is_err() {
+                        // The connection was moved into the closure that did not start; it is closed with it.
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+            })?;
+    }
+    drop(failed);
+    match failure.recv() {
+        Ok(error) => Err(error),
+        Err(_) => Err(io::Error::other("no listener to forward")),
+    }
+}
+
+/// Relays one connection both ways until each side has closed its half; closes `inside` when the target refuses.
+#[cfg(unix)]
+fn relay_one(inside: std::net::TcpStream, target: SocketAddr) {
+    use std::net::Shutdown;
+    let Ok(outside) = std::net::TcpStream::connect_timeout(&target, FORWARD_CONNECT_WAIT) else {
+        return;
+    };
+    let _ = inside.set_nodelay(true);
+    let _ = outside.set_nodelay(true);
+    let (Ok(mut inside_read), Ok(mut outside_write)) = (inside.try_clone(), outside.try_clone()) else {
+        return;
+    };
+    let upstream = std::thread::Builder::new()
+        .name("kordlet-forward-up".into())
+        .spawn(move || {
+            let _ = io::copy(&mut inside_read, &mut outside_write);
+            let _ = outside_write.shutdown(Shutdown::Write);
+        });
+    let (mut outside_read, mut inside_write) = (outside, inside);
+    let _ = io::copy(&mut outside_read, &mut inside_write);
+    let _ = inside_write.shutdown(Shutdown::Write);
+    // The worker's side is done: what the session still sends goes on, but a side left open and idle no longer holds
+    // the relay (the timeout is the socket's, so it reaches the other thread's read too).
+    let _ = inside_write.set_read_timeout(Some(FORWARD_IDLE_AFTER_CLOSE));
+    match upstream {
+        Ok(up) => {
+            let _ = up.join();
+        }
+        Err(_) => {
+            let _ = inside_write.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 /// TLS settings of a listener: a certificate chain and its private key, both PEM.
 #[derive(Clone)]
 pub struct TlsConfig {
@@ -481,6 +597,78 @@ mod tests {
     use super::*;
     use crate::client::{Client, Request};
     use crate::grant::test_grant;
+
+    /// A loopback listener standing in for one bound in a session's namespace, and its port.
+    #[cfg(unix)]
+    fn namespace_stand_in() -> (std::os::fd::OwnedFd, u16) {
+        let fd = session_loopback(0).unwrap();
+        let listener = std::net::TcpListener::from(fd);
+        let port = listener.local_addr().unwrap().port();
+        (std::os::fd::OwnedFd::from(listener), port)
+    }
+
+    // SANDBOX-NETNS-01: the forwarder relays a connection made to a session's namespace listener to its paired port on
+    // the worker's loopback, both ways and with each side's close passed on, for several connections.
+    #[cfg(unix)]
+    #[test]
+    fn the_forwarder_relays_each_connection_to_its_port_on_the_workers_loopback() {
+        use std::io::{Read as _, Write as _};
+        let upstream = match tcp(SocketAddr::from(([127, 0, 0, 1], 0)), NetPolicy::new())
+            .unwrap()
+            .into_bound()
+        {
+            Bound::Tcp(l) => l,
+            _ => unreachable!(),
+        };
+        upstream.set_nonblocking(false).unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in upstream.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut got = Vec::new();
+                let _ = stream.read_to_end(&mut got);
+                got.splice(0..0, b"proxy:".iter().copied());
+                let _ = stream.write_all(&got);
+            }
+        });
+        let (fd, port) = namespace_stand_in();
+        std::thread::spawn(move || forward_loopback(&test_grant(), vec![(fd, upstream_port)]));
+        for word in ["first", "second"] {
+            let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            client.write_all(word.as_bytes()).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut back = String::new();
+            client.read_to_string(&mut back).unwrap();
+            assert_eq!(back, format!("proxy:{word}"));
+        }
+    }
+
+    // SANDBOX-NETNS-01: when nothing answers on the worker's side the forwarder closes the session's connection at
+    // once, as a refused connection would end, and goes on serving.
+    #[cfg(unix)]
+    #[test]
+    fn the_forwarder_closes_a_connection_the_workers_side_refuses() {
+        use std::io::Read as _;
+        let closed_port = {
+            let l = tcp(SocketAddr::from(([127, 0, 0, 1], 0)), NetPolicy::new()).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let (fd, port) = namespace_stand_in();
+        std::thread::spawn(move || forward_loopback(&test_grant(), vec![(fd, closed_port)]));
+        for _ in 0..2 {
+            let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut buf = [0u8; 8];
+            match client.read(&mut buf) {
+                Ok(n) => assert_eq!(n, 0, "closed"),
+                Err(e) => assert!(
+                    !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+                    "still open: {e}"
+                ),
+            }
+        }
+    }
 
     // SANDBOX-REVIEW-02: the egress canary's probes. A datagram to the echo responder comes back, one to a port nobody
     // answers on does not; a TCP connection to a bound listener is accepted, one to a closed port is not. The echo

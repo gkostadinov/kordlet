@@ -134,6 +134,11 @@ pub struct RouteProbe {
     pub canary: Canary,
     pub layer: SandboxLayer,
     pub egress_enforced: bool,
+    /// How a confined session with network is kept to its egress proxy on this node
+    /// (`kordlet_proc::sandbox::linux::net_isolation`): on Linux `namespace`, or `port_only: <why>` where the node
+    /// cannot give a session a network namespace of its own; `None` elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_isolation: Option<String>,
     /// The mode bits of the provider's configured key file, when it has one.
     pub key_file_mode: Option<(String, u32)>,
     pub cli_version: Option<String>,
@@ -148,6 +153,10 @@ pub struct RouteAttestation {
     pub reasons: Vec<String>,
     pub layer: SandboxLayer,
     pub egress_enforced: bool,
+    /// What the probe said of the node's network isolation ([`RouteProbe::net_isolation`]). It never refuses a route:
+    /// a session without a namespace of its own runs as before. Left out of the wire when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_isolation: Option<String>,
     pub tools: BTreeMap<String, bool>,
     /// The projects whose profile needs a tool this node lacks, each with the tools it lacks, sorted: the route stays
     /// eligible for every other project ([`attest_projects`]). Left out of the wire when empty, so a reader that
@@ -216,6 +225,7 @@ pub fn attest(route: &Route, probe: &RouteProbe, required_tools: &[String], now_
         reasons,
         layer: probe.layer,
         egress_enforced: probe.egress_enforced,
+        net_isolation: probe.net_isolation.clone(),
         tools: probe.tools.clone(),
         project_missing_tools: BTreeMap::new(),
         cli_version: probe.cli_version.clone(),
@@ -352,9 +362,29 @@ mod tests {
             },
             layer: SandboxLayer::KordletOs,
             egress_enforced: true,
+            net_isolation: None,
             key_file_mode: Some(("keys/model.key".into(), 0o100600)),
             cli_version: Some("2.1.0".into()),
         }
+    }
+
+    // SANDBOX-NETNS-01: the node's network isolation travels with the attestation, so a Linux node whose sessions
+    // share its network namespace shows it, and never refuses the route; unknown, it is left off the wire, so a reader
+    // that does not know the field sees what it always saw.
+    #[test]
+    fn the_network_isolation_is_attested_and_refuses_nothing() {
+        let mut probe = passing();
+        probe.net_isolation = Some("port_only: creating a user and network namespace failed: errno 1".into());
+        let a = attest(&route(), &probe, &["npm".into()], 1000);
+        assert!(a.eligible, "{:?}", a.reasons);
+        assert_eq!(a.net_isolation, probe.net_isolation);
+        let wire = serde_json::to_value(&a).unwrap();
+        assert!(wire["net_isolation"].as_str().unwrap().starts_with("port_only: "));
+        let none = attest(&route(), &passing(), &["npm".into()], 1000);
+        let wire = serde_json::to_value(&none).unwrap();
+        assert!(wire.get("net_isolation").is_none());
+        let back: RouteAttestation = serde_json::from_value(wire).unwrap();
+        assert_eq!(back.net_isolation, None);
     }
 
     #[test]

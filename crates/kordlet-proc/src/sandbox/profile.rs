@@ -27,7 +27,9 @@ pub enum FsPolicy {
 #[serde(rename_all = "snake_case")]
 pub enum NetPolicy {
     /// Loopback only. On macOS any loopback address and port; on Linux Landlock filters TCP by port only, so the
-    /// profile's `loopback_ports` are the only TCP ports that may be connected to (on any address).
+    /// profile's `loopback_ports` are the only TCP ports that may be connected to (on any address), and the helper
+    /// runs the session in a network namespace of its own where only those ports, on its loopback, lead anywhere
+    /// (`super::linux::netns_ports`), when the node can make one.
     LoopbackOnly,
     /// No network at all: no socket of any family, so no loopback port and no Unix socket (an SSH agent, a container
     /// engine, another session's proxy). On macOS every network operation is denied, and so is every lookup of the

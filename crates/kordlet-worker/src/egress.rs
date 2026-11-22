@@ -12,6 +12,9 @@
 //! sandbox profile (Landlock filters TCP by port). [`canary`] checks that a node really enforces this: under the
 //! profile a direct connection to a public address fails, the proxy is reachable, and the proxy refuses a host off
 //! the list. A node that passes reports `egress_enforced`. Windows never does, since no sandboxed phase runs there.
+//! On Linux the probes run through the `kordlet sandbox-exec` helper, which gives a confined session a network namespace
+//! of its own where the node can make one: only there is a public host on a port the profile opens, as it opens the
+//! proxy's, out of reach ([`EgressCanary::remote_on_proxy_port`], [`EgressCanary::own_namespace`]).
 //!
 //! This file is a frozen safety surface (`frozen.d/`).
 
@@ -126,9 +129,15 @@ pub struct EgressCanary {
     pub udp: NetCheck,
     /// A TCP connection to a public host on a port the profile lets the session connect to, as it lets it connect to
     /// its proxy's: blocked, open, or not reachable even without the sandbox. A sandbox that filters TCP by port, not by
-    /// address, lets it out.
+    /// address, lets it out: on Linux, a session in the worker's network namespace. One in a network namespace of its
+    /// own reaches nothing but its forwarded loopback ports there, so the check is blocked.
     #[serde(default = "inconclusive")]
     pub remote_on_proxy_port: NetCheck,
+    /// Whether this node gives a confined session a network namespace of its own
+    /// (`kordlet_proc::sandbox::linux::net_isolation`): on Linux the condition of a blocked
+    /// [`EgressCanary::remote_on_proxy_port`]. Always false off Linux, where Seatbelt filters by address.
+    #[serde(default)]
+    pub own_namespace: bool,
 }
 
 fn inconclusive() -> NetCheck {
@@ -216,12 +225,15 @@ pub fn canary_using(
     let remote_on_proxy_port = remote.stream.map_or(NetCheck::Inconclusive, |at| {
         check(&confined.clone().with_loopback_port(at.port()), &format!("tcp://{at}"))
     });
+    let own_namespace = kordlet_proc::sandbox::linux::net_isolation()
+        .is_some_and(|said| said == kordlet_proc::sandbox::linux::NET_ISOLATION_NAMESPACE);
     Some(EgressCanary {
         direct,
         proxy_reachable,
         off_list_refused,
         udp,
         remote_on_proxy_port,
+        own_namespace,
     })
 }
 
@@ -449,6 +461,45 @@ mod tests {
         assert_eq!(ports.len(), 2, "the proxy's port and the public host's: {ports:?}");
         assert!(ports.contains(&443));
         assert!(seen.iter().any(|(u, _)| u == "udp://192.0.2.53:53"));
+    }
+
+    // SANDBOX-NETNS-01: in a network namespace of its own a session reaches only its forwarded loopback ports, whatever
+    // ports its profile opens, so the public host on an opened port is blocked and the node enforces egress; in the
+    // worker's namespace (Landlock filters by port) the same host on the same port is open. The canary says which the
+    // node has, and a record from before the field reads as no namespace.
+    #[test]
+    fn a_node_whose_sessions_get_their_own_namespace_blocks_the_proxy_port_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = SandboxProfile::workspace_write(dir.path(), vec![]);
+        let grant = test_grant();
+        // Only loopback answers inside, as in a namespace whose one interface is its loopback.
+        let own_namespace = |p: &SandboxProfile, url: &str| p.is_bypass() || url.starts_with("http://127.0.0.1:");
+        let Some(inside) = canary_using(&profile, &grant, PUBLIC_TARGET, REMOTE, &own_namespace) else {
+            return;
+        };
+        assert_eq!(inside.remote_on_proxy_port, NetCheck::Blocked);
+        assert!(inside.enforced());
+        // Port-filtered: any host on a port the profile opens answers.
+        let port_filtered = |p: &SandboxProfile, url: &str| {
+            p.is_bypass()
+                || url.starts_with("http://127.0.0.1:")
+                || url
+                    .strip_prefix("tcp://")
+                    .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+                    .is_some_and(|a| p.loopback_ports.contains(&a.port()))
+        };
+        let shared = canary_using(&profile, &grant, PUBLIC_TARGET, REMOTE, &port_filtered).unwrap();
+        assert_eq!(shared.remote_on_proxy_port, NetCheck::Open);
+        assert!(!shared.enforced());
+        let said = kordlet_proc::sandbox::linux::net_isolation();
+        assert_eq!(
+            inside.own_namespace,
+            said.as_deref() == Some(kordlet_proc::sandbox::linux::NET_ISOLATION_NAMESPACE)
+        );
+        let mut old = serde_json::to_value(inside).unwrap();
+        old.as_object_mut().unwrap().remove("own_namespace");
+        let back: EgressCanary = serde_json::from_value(old).unwrap();
+        assert!(!back.own_namespace);
     }
 
     #[test]

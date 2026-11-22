@@ -23,9 +23,10 @@
 //! SSH or GPG agent; a container engine) would run code outside the sandbox. Its seccomp filter
 //! ([`unix_socket_filter`]) lets `socket` make only a TCP stream (IPv4 or IPv6) or a netlink socket, so no Unix socket,
 //! no UDP (Landlock does not filter it: DNS or any datagram to any host), no ICMP and no raw socket, and refuses
-//! `io_uring_setup`, with `EACCES`; `socketpair` stays. What remains: Landlock filters TCP by port, not by address, so
-//! a TCP stream may connect to any host on the egress proxy's (random, per session) port; seccomp cannot read the
-//! address `connect` is given. Where
+//! `io_uring_setup`, with `EACCES`; `socketpair` stays. Landlock filters TCP by port, not by address, and seccomp cannot
+//! read the address `connect` is given, so in the worker's network namespace a TCP stream may connect to any host on
+//! the egress proxy's (random, per session) port: the helper closes that with a network namespace of the session's own
+//! where the node can make one (below). Where
 //! the kernel has Landlock ABI 6, every profile also scopes abstract Unix sockets and signals to the session's own
 //! domain ([`scopes`]): no abstract socket of a process outside it, no signal to one. The helper is a child subreaper
 //! (`PR_SET_CHILD_SUBREAPER`) and runs the session's program in a restricted child below itself
@@ -40,11 +41,133 @@
 //! replacing an own place needs a right on its parent, which the session never gets. Below a denied path (the worker's
 //! state directory) a read-only workspace and the places the session reads again
 //! ([`SandboxProfile::reread_roots`]) are granted by rules of their own: Landlock rules add up.
+//!
+//! # A network namespace of the session's own
+//!
+//! Landlock's port rules cannot tell the egress proxy on loopback from any other host on the same port. So when the
+//! helper is given [`NetnsHooks`] (the `kordlet` binary gives them; the network crate alone binds and connects
+//! sockets), a loopback-only session with ports ([`netns_ports`]) runs in a user and network namespace of its own
+//! (`unshare(CLONE_NEWUSER | CLONE_NEWNET)`, unprivileged): its only interface is its own loopback, brought up by the
+//! child before it restricts itself, where a listener bound for each of the profile's ports is relayed by a forwarder
+//! process of the helper's, which stays in the worker's namespace, to the same port on the worker's loopback (the
+//! egress proxy). Every outbound connection of the session must then go through the proxy; nothing else is routed.
+//! The user namespace maps the worker's user and group to themselves only, and the program, started without new
+//! privileges and not as root, keeps no capability in it. Where the namespace cannot be made (unprivileged user
+//! namespaces off, AppArmor's `kernel.apparmor_restrict_unprivileged_userns` without a profile that allows this binary
+//! `userns`, a service manager that restricts namespaces) the session runs as before, in the worker's namespace with
+//! TCP filtered by port, and never fails for it: [`net_isolation`] says which a node gets, for its attestation.
 
 #[cfg(target_os = "linux")]
 pub use imp::*;
 
-use super::profile::SandboxError;
+use super::profile::{NetPolicy, SandboxError, SandboxProfile};
+
+/// What a session's own network namespace needs from the network crate, which alone binds and connects sockets.
+#[derive(Clone, Copy)]
+pub struct NetnsHooks {
+    /// Run inside the session's new namespace, loopback up, before the session restricts itself: a TCP listener bound on
+    /// `127.0.0.1:<port>`.
+    #[cfg(unix)]
+    pub listen: fn(u16) -> std::io::Result<std::os::fd::OwnedFd>,
+    /// Run in a process of its own that stays in the worker's namespace: serves each listener, relaying every
+    /// connection it accepts to the paired port on the worker's loopback. Returns only when it fails.
+    #[cfg(unix)]
+    pub relay: fn(Vec<(std::os::fd::OwnedFd, u16)>) -> std::io::Result<()>,
+}
+
+/// The most ports a session's own namespace forwards; a profile with more runs in the worker's namespace.
+pub const NETNS_MAX_PORTS: usize = 16;
+
+/// The loopback ports a session's own network namespace forwards to the worker's loopback: the profile's, sorted and
+/// without repeats. Empty, so no namespace, unless the profile is loopback-only with ports (a session with network
+/// reaching its egress proxy) and names at most [`NETNS_MAX_PORTS`].
+pub fn netns_ports(profile: &SandboxProfile) -> Vec<u16> {
+    if profile.is_bypass() || profile.net != NetPolicy::LoopbackOnly {
+        return Vec::new();
+    }
+    let mut ports: Vec<u16> = profile.loopback_ports.iter().copied().filter(|p| *p != 0).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    if ports.len() > NETNS_MAX_PORTS {
+        return Vec::new();
+    }
+    ports
+}
+
+/// The one line of a `uid_map` or `gid_map` that maps `id` to itself: all an unprivileged process may write for the
+/// user namespace it made.
+pub fn id_map(id: u32) -> String {
+    format!("{id} {id} 1\n")
+}
+
+/// The steps of making a session's own network namespace, in order; a failure names the step.
+pub const NETNS_STEPS: [&str; 6] = [
+    "creating a user and network namespace",
+    "denying setgroups in it",
+    "mapping the user into it",
+    "mapping the group into it",
+    "bringing its loopback up",
+    "binding the forwarded port in it",
+];
+
+/// Why a node cannot give a session its own network namespace, from the step that failed (an index of
+/// [`NETNS_STEPS`]), its errno, and the kernel's switches as read from `/proc/sys`: AppArmor's restriction of
+/// unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns`), Debian's
+/// `kernel.unprivileged_userns_clone` and `user.max_user_namespaces`. Plain text without `|`, for the attestation.
+pub fn netns_reason(
+    step: usize,
+    errno: i32,
+    apparmor_restrict: Option<bool>,
+    unprivileged_clone: Option<bool>,
+    max_user_namespaces: Option<u64>,
+) -> String {
+    const EPERM: i32 = 1;
+    const EACCES: i32 = 13;
+    const ENOSPC: i32 = 28;
+    const EINVAL: i32 = 22;
+    let what = NETNS_STEPS.get(step).copied().unwrap_or("an unknown step");
+    let denied = errno == EPERM || errno == EACCES;
+    let why = if step == 0 && max_user_namespaces == Some(0) {
+        "user.max_user_namespaces is 0".to_string()
+    } else if step == 0 && errno == ENOSPC {
+        "the user namespace limit is reached".to_string()
+    } else if step == 0 && unprivileged_clone == Some(false) && denied {
+        "kernel.unprivileged_userns_clone is 0".to_string()
+    } else if apparmor_restrict == Some(true) && denied {
+        "AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns=1): an AppArmor \
+         profile must allow this binary userns"
+            .to_string()
+    } else if step == 0 && errno == EINVAL {
+        "the kernel refused the namespace flags".to_string()
+    } else if step == 0 && denied {
+        "the service manager or a seccomp filter refuses new namespaces".to_string()
+    } else {
+        format!("errno {errno}")
+    };
+    format!("{what} failed: {why}")
+}
+
+/// How a session with network is kept to its egress proxy on this node, for its attestation: `namespace` (a network
+/// namespace of its own, only the proxy's port forwarded), or `port_only: <why>` (the worker's namespace, TCP filtered
+/// by port, so any host on the proxy's port is reachable). `None` off Linux: Seatbelt filters by address.
+pub fn net_isolation() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(match imp::netns_check() {
+            Ok(()) => NET_ISOLATION_NAMESPACE.to_string(),
+            Err(why) => format!("{NET_ISOLATION_PORT_ONLY}: {why}"),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// [`net_isolation`] of a node whose sessions get a network namespace of their own.
+pub const NET_ISOLATION_NAMESPACE: &str = "namespace";
+/// The start of [`net_isolation`] of a node whose sessions share the worker's network namespace.
+pub const NET_ISOLATION_PORT_ONLY: &str = "port_only";
 
 /// The `Threads:` count of a `/proc/<pid>/status` text.
 pub fn threads_in_status(status: &str) -> Option<usize> {
@@ -235,6 +358,7 @@ mod imp {
     use std::process::Command;
 
     use super::super::profile::{Enforcement, NetPolicy, SandboxError, SandboxProfile, real};
+    use super::NetnsHooks;
 
     const CREATE_RULESET_VERSION: u32 = 1;
     const RULE_PATH_BENEATH: libc::c_int = 1;
@@ -662,7 +786,425 @@ mod imp {
         }
     }
 
+    // ------------------------------------------------------------------------------- the session's own namespace
+
+    /// `SIOCGIFFLAGS` and `SIOCSIFFLAGS`, the same on every Linux architecture this builds for.
+    const SIOCGIFFLAGS: u32 = 0x8913;
+    const SIOCSIFFLAGS: u32 = 0x8914;
+    /// `IFF_UP`.
+    const IFF_UP: libc::c_short = 0x1;
+
+    /// `struct ifreq` with its flags member: the name, the flags, and the rest of the union (40 bytes in all).
+    #[repr(C)]
+    struct IfreqFlags {
+        name: [u8; 16],
+        flags: libc::c_short,
+        _rest: [u8; 22],
+    }
+
+    /// Brings the `lo` interface of this process's network namespace up. Only `socket`, `ioctl` and `close`, so it may
+    /// run in the child of a multi-threaded process.
+    fn loopback_up() -> io::Result<()> {
+        // SAFETY: plain system calls on a socket this function owns and a local request structure.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let fd = OwnedFd::from_raw_fd(fd);
+            let mut req = IfreqFlags {
+                name: [0; 16],
+                flags: 0,
+                _rest: [0; 22],
+            };
+            req.name[..2].copy_from_slice(b"lo");
+            if libc::ioctl(fd.as_raw_fd(), SIOCGIFFLAGS as _, &mut req as *mut IfreqFlags) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            req.flags |= IFF_UP;
+            if libc::ioctl(fd.as_raw_fd(), SIOCSIFFLAGS as _, &req as *const IfreqFlags) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes `bytes` to a `/proc` file in one `write`, with `open`, `write` and `close` only (async-signal-safe).
+    fn write_proc(path: &std::ffi::CStr, bytes: &[u8]) -> io::Result<()> {
+        // SAFETY: a NUL-terminated path and a live buffer; the descriptor is closed before returning.
+        unsafe {
+            let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let written = libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+            let error = io::Error::last_os_error();
+            libc::close(fd);
+            if written != bytes.len() as isize {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves the calling (single-threaded) process into a new user and network namespace, maps the given user and
+    /// group (written before as [`super::id_map`] lines) to themselves, and brings the new loopback up. Only system
+    /// calls, so it may also run in the child of a multi-threaded process. On failure: the index of the step
+    /// ([`super::NETNS_STEPS`]) and its error.
+    fn enter_own_netns(uid_map: &[u8], gid_map: &[u8]) -> Result<(), (usize, io::Error)> {
+        // SAFETY: unshare takes flags only.
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
+            return Err((0, io::Error::last_os_error()));
+        }
+        match write_proc(c"/proc/self/setgroups", b"deny") {
+            Err(e) if e.raw_os_error() != Some(libc::ENOENT) => return Err((1, e)),
+            _ => {}
+        }
+        write_proc(c"/proc/self/uid_map", uid_map).map_err(|e| (2, e))?;
+        write_proc(c"/proc/self/gid_map", gid_map).map_err(|e| (3, e))?;
+        loopback_up().map_err(|e| (4, e))
+    }
+
+    /// The kernel's switches that decide whether an unprivileged process may make a user namespace.
+    fn userns_switches() -> (Option<bool>, Option<bool>, Option<u64>) {
+        let read = |p: &str| std::fs::read_to_string(p).ok().map(|s| s.trim().to_string());
+        (
+            read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").map(|v| v != "0"),
+            read("/proc/sys/kernel/unprivileged_userns_clone").map(|v| v != "0"),
+            read("/proc/sys/user/max_user_namespaces").and_then(|v| v.parse().ok()),
+        )
+    }
+
+    /// The reason of a failed step, with the kernel's switches.
+    fn reason(step: usize, error: &io::Error) -> String {
+        let (apparmor, clone, max) = userns_switches();
+        super::netns_reason(step, error.raw_os_error().unwrap_or(0), apparmor, clone, max)
+    }
+
+    /// Whether this node can give a session a user and network namespace of its own: a throwaway child makes one,
+    /// maps its user and brings its loopback up, then ends; nothing else changes. Only system calls in the child, so
+    /// any process may call it (the worker's attestation does). The reason names the step that failed and the switch
+    /// that likely refused it ([`super::netns_reason`]).
+    pub fn netns_check() -> Result<(), String> {
+        // SAFETY: geteuid and getegid cannot fail.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let (uid_map, gid_map) = (super::id_map(uid), super::id_map(gid));
+        let mut pipe = [0; 2];
+        // SAFETY: pipe2 writes two descriptors into a local array; fork's child makes only system calls (no
+        // allocation, no lock) before _exit; the parent closes both descriptors and reaps the child.
+        unsafe {
+            if libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+                return Err(format!("no pipe: {}", io::Error::last_os_error()));
+            }
+            let child = libc::fork();
+            if child < 0 {
+                let error = io::Error::last_os_error();
+                libc::close(pipe[0]);
+                libc::close(pipe[1]);
+                return Err(format!("no fork: {error}"));
+            }
+            if child == 0 {
+                libc::close(pipe[0]);
+                if let Err((step, error)) = enter_own_netns(uid_map.as_bytes(), gid_map.as_bytes()) {
+                    let errno = error.raw_os_error().unwrap_or(0).to_le_bytes();
+                    let report = [step as u8, errno[0], errno[1], errno[2], errno[3]];
+                    libc::write(pipe[1], report.as_ptr().cast(), report.len());
+                    libc::_exit(1);
+                }
+                libc::_exit(0);
+            }
+            libc::close(pipe[1]);
+            let mut report = [0u8; 5];
+            let mut got = 0usize;
+            while got < report.len() {
+                let n = libc::read(pipe[0], report[got..].as_mut_ptr().cast(), report.len() - got);
+                if n > 0 {
+                    got += n as usize;
+                } else if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            libc::close(pipe[0]);
+            let mut status = 0;
+            while libc::waitpid(child, &mut status, 0) < 0 {
+                if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            }
+            if got == report.len() {
+                let errno = i32::from_le_bytes([report[1], report[2], report[3], report[4]]);
+                return Err(reason(usize::from(report[0]), &io::Error::from_raw_os_error(errno)));
+            }
+            if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+                Ok(())
+            } else {
+                Err("the namespace check ended without a report".into())
+            }
+        }
+    }
+
+    /// A pair of connected `AF_UNIX` sequenced-packet sockets (close-on-exec), between the helper and its child.
+    fn packet_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [0; 2];
+        // SAFETY: socketpair writes two new descriptors into a local array.
+        if unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both descriptors were just made and are owned by nobody else.
+        Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    }
+
+    /// The control buffer of a message that carries up to [`super::NETNS_MAX_PORTS`] descriptors, aligned for
+    /// `cmsghdr`.
+    fn control_buffer() -> Vec<u64> {
+        // SAFETY: CMSG_SPACE is arithmetic.
+        let bytes =
+            unsafe { libc::CMSG_SPACE((super::NETNS_MAX_PORTS * std::mem::size_of::<libc::c_int>()) as u32) } as usize;
+        vec![0u64; bytes.div_ceil(8)]
+    }
+
+    /// Sends one message, with descriptors (`SCM_RIGHTS`) when `fds` is not empty.
+    fn send_message(sock: &OwnedFd, bytes: &[u8], fds: &[libc::c_int]) -> io::Result<()> {
+        if fds.len() > super::NETNS_MAX_PORTS {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many descriptors"));
+        }
+        let mut control = control_buffer();
+        let mut iov = libc::iovec {
+            iov_base: bytes.as_ptr() as *mut libc::c_void,
+            iov_len: bytes.len(),
+        };
+        // SAFETY: the message header points at live locals: one I/O vector over `bytes` and a control buffer large
+        // enough for `fds`, whose header and data are written through the CMSG macros inside it.
+        unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            if !fds.is_empty() {
+                let data = std::mem::size_of_val(fds);
+                msg.msg_control = control.as_mut_ptr().cast();
+                msg.msg_controllen = libc::CMSG_SPACE(data as u32) as _;
+                let header = libc::CMSG_FIRSTHDR(&msg);
+                (*header).cmsg_level = libc::SOL_SOCKET;
+                (*header).cmsg_type = libc::SCM_RIGHTS;
+                (*header).cmsg_len = libc::CMSG_LEN(data as u32) as _;
+                std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(header).cast::<libc::c_int>(), fds.len());
+            }
+            loop {
+                let sent = libc::sendmsg(sock.as_raw_fd(), &msg, libc::MSG_NOSIGNAL);
+                if sent >= 0 {
+                    return Ok(());
+                }
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Receives one message and the descriptors it carries (close-on-exec). An empty message: the other end closed.
+    fn recv_message(sock: &OwnedFd) -> io::Result<(Vec<u8>, Vec<OwnedFd>)> {
+        let mut buf = vec![0u8; 1024];
+        let mut control = control_buffer();
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        // SAFETY: the message header points at live locals; the kernel fills at most their lengths, and the CMSG
+        // macros walk only the control length it reports.
+        unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = (control.len() * 8) as _;
+            let got = loop {
+                let got = libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC);
+                if got >= 0 {
+                    break got as usize;
+                }
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    return Err(error);
+                }
+            };
+            let mut fds = Vec::new();
+            let mut header = libc::CMSG_FIRSTHDR(&msg);
+            while !header.is_null() {
+                if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
+                    let data = libc::CMSG_DATA(header).cast::<libc::c_int>();
+                    let len = (*header).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                    for i in 0..len / std::mem::size_of::<libc::c_int>() {
+                        fds.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i))));
+                    }
+                }
+                header = libc::CMSG_NXTHDR(&msg, header);
+            }
+            if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+                return Err(io::Error::other("descriptors were cut off"));
+            }
+            buf.truncate(got);
+            Ok((buf, fds))
+        }
+    }
+
+    /// The child's report that its namespace is ready: the listeners ride with it.
+    const NETNS_READY: &[u8] = b"ready";
+    /// The helper's word that the forwarder runs: the child may restrict itself and start the program.
+    const NETNS_GO: &[u8] = b"go";
+    /// The start of the child's report that it could not make its namespace, followed by the reason.
+    const NETNS_FAILED: &[u8] = b"failed: ";
+
+    /// How the helper starts the session's program.
+    enum Start<'a> {
+        /// In the worker's network namespace.
+        Shared,
+        /// In a network namespace of its own, these ports forwarded.
+        OwnNamespace(&'a NetnsHooks, &'a [u16]),
+    }
+
     impl Ruleset {
+        /// In the child, after `fork`, signals back to their defaults: restricts itself and execs the program, or ends
+        /// with 125.
+        ///
+        /// SAFETY: call only in a single-threaded child; `program` and `pointers` must be a NUL-terminated program
+        /// name and argument vector that outlive the call.
+        unsafe fn exec_restricted(&self, program: &std::ffi::CStr, pointers: &[*const libc::c_char]) -> ! {
+            unsafe {
+                if let Err(e) = self.restrict(false) {
+                    eprintln!("kordlet sandbox-exec: sandbox setup failed: {e}");
+                    libc::_exit(125);
+                }
+                libc::execvp(program.as_ptr(), pointers.as_ptr());
+                eprintln!(
+                    "kordlet sandbox-exec: sandbox setup failed: {}",
+                    io::Error::last_os_error()
+                );
+                libc::_exit(125);
+            }
+        }
+
+        /// Forks the session's child in a network namespace of its own: the child makes the namespace, binds a
+        /// listener for each port in it (`hooks.listen`) and hands them over; the helper forks the forwarder
+        /// (`hooks.relay`, in the worker's namespace) and tells the child to go on, which restricts itself and execs
+        /// the program. Returns the child and the forwarder, or why there is no namespace, with nothing left running.
+        ///
+        /// SAFETY: call only in the single-threaded helper, the forwarded signals held; `program` and `pointers` as for
+        /// [`Ruleset::exec_restricted`].
+        unsafe fn fork_in_own_netns(
+            &self,
+            hooks: &NetnsHooks,
+            ports: &[u16],
+            program: &std::ffi::CStr,
+            pointers: &[*const libc::c_char],
+        ) -> Result<(libc::pid_t, libc::pid_t), String> {
+            let (here, there) = packet_pair().map_err(|e| format!("no socket pair: {e}"))?;
+            // SAFETY (the block): fork in a single-threaded process; each side owns what it keeps of the pair.
+            unsafe {
+                let helper = libc::getpid();
+                let child = libc::fork();
+                if child < 0 {
+                    return Err(format!("no fork: {}", io::Error::last_os_error()));
+                }
+                if child == 0 {
+                    drop(here);
+                    reset_signals_for_exec();
+                    let (uid, gid) = (libc::geteuid(), libc::getegid());
+                    let made = enter_own_netns(super::id_map(uid).as_bytes(), super::id_map(gid).as_bytes())
+                        .map_err(|(step, e)| reason(step, &e))
+                        .and_then(|()| {
+                            ports
+                                .iter()
+                                .map(|port| (hooks.listen)(*port))
+                                .collect::<io::Result<Vec<OwnedFd>>>()
+                                .map_err(|e| reason(5, &e))
+                        });
+                    let listeners = match made {
+                        Ok(listeners) => listeners,
+                        Err(why) => {
+                            let mut report = NETNS_FAILED.to_vec();
+                            report.extend_from_slice(why.as_bytes());
+                            let _ = send_message(&there, &report, &[]);
+                            libc::_exit(0);
+                        }
+                    };
+                    let raw: Vec<libc::c_int> = listeners.iter().map(AsRawFd::as_raw_fd).collect();
+                    if send_message(&there, NETNS_READY, &raw).is_err() {
+                        libc::_exit(125);
+                    }
+                    drop(listeners);
+                    match recv_message(&there) {
+                        Ok((word, _)) if word == NETNS_GO => {}
+                        _ => libc::_exit(125),
+                    }
+                    drop(there);
+                    self.exec_restricted(program, pointers);
+                }
+                drop(there);
+                let end = |pids: &[libc::pid_t], why: String| -> Result<(libc::pid_t, libc::pid_t), String> {
+                    for pid in pids {
+                        libc::kill(*pid, libc::SIGKILL);
+                        let mut status = 0;
+                        while libc::waitpid(*pid, &mut status, 0) < 0
+                            && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                        {}
+                    }
+                    Err(why)
+                };
+                let (report, listeners) = match recv_message(&here) {
+                    Ok(got) => got,
+                    Err(e) => return end(&[child], format!("no report from the child: {e}")),
+                };
+                if report != NETNS_READY || listeners.len() != ports.len() {
+                    let why = match report.strip_prefix(NETNS_FAILED) {
+                        Some(why) => String::from_utf8_lossy(why).into_owned(),
+                        None if report.is_empty() => "the child ended before it reported".into(),
+                        None => "the child's report was malformed".into(),
+                    };
+                    return end(&[child], why);
+                }
+                let relay = libc::fork();
+                if relay < 0 {
+                    return end(
+                        &[child],
+                        format!("no fork for the forwarder: {}", io::Error::last_os_error()),
+                    );
+                }
+                if relay == 0 {
+                    // The forwarder: ends with the helper, ignores what the worker sends the session (the program
+                    // still reaches its proxy while it winds down), and serves the listeners until killed.
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 || libc::getppid() != helper {
+                        libc::_exit(0);
+                    }
+                    for signal in FORWARDED {
+                        libc::signal(signal, libc::SIG_IGN);
+                    }
+                    drop(here);
+                    let pairs: Vec<(OwnedFd, u16)> = listeners.into_iter().zip(ports.iter().copied()).collect();
+                    let served = (hooks.relay)(pairs);
+                    if let Err(e) = served {
+                        eprintln!("kordlet sandbox-exec: the session's loopback forwarder stopped: {e}");
+                    }
+                    libc::_exit(0);
+                }
+                drop(listeners);
+                if let Err(e) = send_message(&here, NETNS_GO, &[]) {
+                    return end(&[child, relay], format!("the child did not take the go: {e}"));
+                }
+                Ok((child, relay))
+            }
+        }
+
         /// Runs `argv` under the ruleset below a reaper, in the helper (single-threaded, so it may fork and then do
         /// anything in the child). The helper makes itself a child subreaper and forks; the child restricts itself and
         /// execs the program; the helper waits on every process that ends below it (`waitpid(-1)`), so what the
@@ -670,7 +1212,31 @@ mod imp {
         /// waits for it (Node's and tokio's runtimes do not), and passes the program the signals it is sent
         /// ([`FORWARDED`]). When the program ends the helper ends the same way: with its exit code, or by the same
         /// signal. The helper itself is never restricted; it runs no code but this loop.
+        ///
+        /// Given `netns` and a profile whose [`super::netns_ports`] are not empty, the child first moves into a user and
+        /// network namespace of its own whose loopback ports are forwarded to the worker's by a forwarder process below
+        /// the helper ([`Ruleset::fork_in_own_netns`]), which the helper kills when the program ends. When the namespace
+        /// cannot be made the program runs in the worker's namespace, as without `netns`.
+        pub fn run_below_reaper_in(
+            &self,
+            argv: &[std::ffi::OsString],
+            netns: Option<&NetnsHooks>,
+            profile: &SandboxProfile,
+        ) -> Result<i32, SandboxError> {
+            let ports = super::netns_ports(profile);
+            let start = match netns {
+                Some(hooks) if !ports.is_empty() => Start::OwnNamespace(hooks, &ports),
+                _ => Start::Shared,
+            };
+            self.reap(argv, start)
+        }
+
+        /// [`Ruleset::run_below_reaper_in`] without a namespace of the session's own.
         pub fn run_below_reaper(&self, argv: &[std::ffi::OsString]) -> Result<i32, SandboxError> {
+            self.reap(argv, Start::Shared)
+        }
+
+        fn reap(&self, argv: &[std::ffi::OsString], start: Start<'_>) -> Result<i32, SandboxError> {
             use std::ffi::CString;
             let args: Vec<CString> = argv
                 .iter()
@@ -698,7 +1264,20 @@ mod imp {
                 if libc::sigprocmask(libc::SIG_BLOCK, &held, &mut before) != 0 {
                     return Err(io::Error::last_os_error().into());
                 }
-                let child = libc::fork();
+                let mut relay: libc::pid_t = 0;
+                let own = match start {
+                    Start::OwnNamespace(hooks, ports) => self.fork_in_own_netns(hooks, ports, program, &pointers).ok(),
+                    Start::Shared => None,
+                };
+                let child = match own {
+                    Some((child, forwarder)) => {
+                        relay = forwarder;
+                        child
+                    }
+                    // No namespace of its own (none asked for, or none could be made): the worker's, TCP filtered by
+                    // port, as the attestation says (`super::net_isolation`).
+                    None => libc::fork(),
+                };
                 if child < 0 {
                     let error = io::Error::last_os_error();
                     libc::sigprocmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
@@ -706,16 +1285,7 @@ mod imp {
                 }
                 if child == 0 {
                     reset_signals_for_exec();
-                    if let Err(e) = self.restrict(false) {
-                        eprintln!("kordlet sandbox-exec: sandbox setup failed: {e}");
-                        libc::_exit(125);
-                    }
-                    libc::execvp(program.as_ptr(), pointers.as_ptr());
-                    eprintln!(
-                        "kordlet sandbox-exec: sandbox setup failed: {}",
-                        io::Error::last_os_error()
-                    );
-                    libc::_exit(125);
+                    self.exec_restricted(program, &pointers);
                 }
                 REAPED_CHILD.store(child, std::sync::atomic::Ordering::SeqCst);
                 let handler: extern "C" fn(libc::c_int) = forward;
@@ -732,8 +1302,20 @@ mod imp {
                             _ => return Err(io::Error::last_os_error().into()),
                         }
                     }
+                    if ended == relay {
+                        // Reaped already: never signal its number again.
+                        relay = 0;
+                    }
                     if ended != child {
                         continue;
+                    }
+                    if relay > 0 {
+                        // The program ended: its forwarder goes with it.
+                        libc::kill(relay, libc::SIGKILL);
+                        let mut gone = 0;
+                        while libc::waitpid(relay, &mut gone, 0) < 0
+                            && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                        {}
                     }
                     if libc::WIFEXITED(status) {
                         return Ok(libc::WEXITSTATUS(status));
@@ -1323,6 +1905,56 @@ mod imp {
             assert!(!out.status.success() && !home.join("g").exists(), "{out:?}");
         }
 
+        // SANDBOX-NETNS-01: the child hands the helper its listeners over a sequenced-packet pair: the message and each
+        // descriptor arrive, close-on-exec, and an ended peer reads as an empty message.
+        #[test]
+        fn descriptors_pass_between_the_helper_and_its_child() {
+            use std::io::{Read as _, Write as _};
+            let (a, b) = packet_pair().unwrap();
+            let file = tempfile::tempfile().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let held = fs::File::open(dir.path()).unwrap();
+            send_message(&a, NETNS_READY, &[file.as_raw_fd(), held.as_raw_fd()]).unwrap();
+            let (said, fds) = recv_message(&b).unwrap();
+            assert_eq!(said, NETNS_READY);
+            assert_eq!(fds.len(), 2);
+            // SAFETY: fcntl on a descriptor this test owns.
+            let flags = unsafe { libc::fcntl(fds[0].as_raw_fd(), libc::F_GETFD) };
+            assert!(flags & libc::FD_CLOEXEC != 0);
+            let mut passed = fs::File::from(fds.into_iter().next().unwrap());
+            passed.write_all(b"through").unwrap();
+            let mut original = file;
+            std::io::Seek::rewind(&mut original).unwrap();
+            let mut text = String::new();
+            original.read_to_string(&mut text).unwrap();
+            assert_eq!(text, "through");
+            drop(a);
+            assert!(recv_message(&b).unwrap().0.is_empty(), "an ended peer");
+            let too_many = vec![held.as_raw_fd(); super::super::NETNS_MAX_PORTS + 1];
+            let (c, _d) = packet_pair().unwrap();
+            assert!(send_message(&c, NETNS_READY, &too_many).is_err());
+        }
+
+        // SANDBOX-NETNS-01: the check makes a throwaway namespace in a child and leaves this process where it was; where
+        // it cannot, the reason names the step.
+        #[test]
+        fn the_namespace_check_leaves_this_process_in_its_namespace() {
+            let before = fs::read_link("/proc/self/ns/net").unwrap();
+            match netns_check() {
+                Ok(()) => eprintln!("this node can make a network namespace of a session's own"),
+                Err(why) => {
+                    eprintln!("no namespace here: {why}");
+                    assert!(
+                        super::super::NETNS_STEPS.iter().any(|s| why.starts_with(s))
+                            || why.starts_with("no ")
+                            || why.starts_with("the namespace check"),
+                        "{why}"
+                    );
+                }
+            }
+            assert_eq!(fs::read_link("/proc/self/ns/net").unwrap(), before);
+        }
+
         #[test]
         fn bypass_changes_nothing() {
             let dir = tempfile::tempdir().unwrap();
@@ -1434,6 +2066,73 @@ mod tests {
             }
             assert_eq!(run(AF_NETLINK, 3, 0), RET_ALLOW, "NETLINK_ROUTE");
             assert_eq!(run(AF_NETLINK, 3, NETLINK_AUDIT), refused, "another netlink family");
+        }
+    }
+
+    // SANDBOX-NETNS-01: only a loopback-only session with ports gets a namespace of its own, which forwards each of its
+    // ports once; a replay (no network), an unrestricted or bypass profile, a profile without ports or with more than
+    // the cap stays in the worker's namespace.
+    #[test]
+    fn only_a_loopback_session_with_ports_gets_its_own_namespace() {
+        let ws = std::path::Path::new("/w");
+        let profile = SandboxProfile::workspace_write(ws, vec![])
+            .with_loopback_port(4321)
+            .with_loopback_port(443)
+            .with_loopback_port(4321)
+            .with_loopback_port(0);
+        assert_eq!(netns_ports(&profile), [443, 4321]);
+        assert!(netns_ports(&SandboxProfile::workspace_write(ws, vec![])).is_empty());
+        assert!(netns_ports(&SandboxProfile::replay(ws).with_loopback_port(443)).is_empty());
+        assert!(netns_ports(&SandboxProfile::bypass().with_loopback_port(443)).is_empty());
+        let mut open = SandboxProfile::read_only(ws).with_loopback_port(443);
+        open.net = NetPolicy::Unrestricted;
+        assert!(netns_ports(&open).is_empty());
+        let mut many = SandboxProfile::read_only(ws);
+        many.loopback_ports = (1..=NETNS_MAX_PORTS as u16 + 1).collect();
+        assert!(netns_ports(&many).is_empty(), "more than the cap");
+        many.loopback_ports.pop();
+        assert_eq!(netns_ports(&many).len(), NETNS_MAX_PORTS);
+        assert_eq!(id_map(1001), "1001 1001 1\n");
+    }
+
+    // SANDBOX-NETNS-01: the attestation says which switch most likely refused the namespace, so the owner knows what
+    // to change; the reason is plain text without `|`.
+    #[test]
+    fn a_refused_namespace_names_the_switch_that_refused_it() {
+        let apparmor = netns_reason(0, 1, Some(true), None, Some(63_000));
+        assert!(
+            apparmor.contains("apparmor_restrict_unprivileged_userns=1"),
+            "{apparmor}"
+        );
+        assert!(apparmor.starts_with("creating a user and network namespace failed"));
+        // On Ubuntu the restriction may let the namespace be made but deny the capabilities in it.
+        let caps = netns_reason(2, 1, Some(true), None, None);
+        assert!(
+            caps.starts_with("mapping the user into it failed") && caps.contains("AppArmor"),
+            "{caps}"
+        );
+        assert!(netns_reason(0, 28, None, None, Some(0)).contains("max_user_namespaces is 0"));
+        assert!(netns_reason(0, 28, None, None, Some(10)).contains("limit is reached"));
+        assert!(netns_reason(0, 1, Some(false), Some(false), None).contains("unprivileged_userns_clone is 0"));
+        assert!(netns_reason(0, 1, Some(false), Some(true), None).contains("service manager"));
+        assert!(netns_reason(4, 19, None, None, None).ends_with("errno 19"));
+        assert!(netns_reason(9, 1, None, None, None).starts_with("an unknown step"));
+        for step in 0..=NETNS_STEPS.len() {
+            for errno in [1, 13, 22, 28, 99] {
+                assert!(!netns_reason(step, errno, Some(true), Some(false), Some(0)).contains('|'));
+            }
+        }
+    }
+
+    #[test]
+    fn net_isolation_is_said_on_linux_only() {
+        let said = net_isolation();
+        assert_eq!(said.is_some(), cfg!(target_os = "linux"));
+        if let Some(said) = said {
+            assert!(
+                said == NET_ISOLATION_NAMESPACE || said.starts_with(&format!("{NET_ISOLATION_PORT_ONLY}: ")),
+                "{said}"
+            );
         }
     }
 

@@ -1010,6 +1010,7 @@ impl RouteAttester {
                     reasons: vec!["the route probe failed on this node".into()],
                     layer: kordlet_exec::attest::SandboxLayer::None,
                     egress_enforced: false,
+                    net_isolation: None,
                     tools: Default::default(),
                     project_missing_tools: Default::default(),
                     cli_version: None,
@@ -2459,6 +2460,7 @@ pub(crate) mod tests {
                         },
                         layer: SandboxLayer::KordletOs,
                         egress_enforced: false,
+                        net_isolation: None,
                         key_file_mode: None,
                         cli_version: None,
                     })
@@ -2531,6 +2533,7 @@ pub(crate) mod tests {
                         },
                         layer: SandboxLayer::KordletOs,
                         egress_enforced: false,
+                        net_isolation: None,
                         key_file_mode: None,
                         cli_version: probe_versions.lock().unwrap().get(&r.provider).cloned(),
                     })
@@ -2661,6 +2664,7 @@ pub(crate) mod tests {
                         },
                         layer: SandboxLayer::KordletOs,
                         egress_enforced: false,
+                        net_isolation: None,
                         key_file_mode: None,
                         cli_version: None,
                     })
@@ -2717,6 +2721,7 @@ pub(crate) mod tests {
                         },
                         layer: SandboxLayer::KordletOs,
                         egress_enforced: false,
+                        net_isolation: None,
                         key_file_mode: None,
                         cli_version: None,
                     })

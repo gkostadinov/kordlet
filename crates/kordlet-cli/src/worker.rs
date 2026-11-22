@@ -390,6 +390,13 @@ fn install_routes(
                 (canary, layer)
             };
             let egress = replay.as_ref().is_some_and(|r| r.egress_enforced());
+            // Whether a confined session gets a network namespace of its own here (Linux), so the gap of a node that
+            // cannot make one shows in its attestation; an imported route runs under its tool's own sandbox instead.
+            let net_isolation = if imported {
+                None
+            } else {
+                kordlet_proc::sandbox::linux::net_isolation()
+            };
             let present = look_up();
             routes
                 .iter()
@@ -407,6 +414,7 @@ fn install_routes(
                         canary,
                         layer,
                         egress_enforced: egress,
+                        net_isolation: net_isolation.clone(),
                         key_file_mode,
                         cli_version: attested.ok().and_then(|a| a.cli_version),
                     }

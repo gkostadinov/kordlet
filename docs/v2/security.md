@@ -185,12 +185,20 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   public host on a port the profile lets the session connect to, as it lets it connect to its proxy's, are all blocked
   while each answers outside the sandbox, and the proxy answers and refuses a host off its list; a check that cannot
   be made (an offline node) is no pass. On macOS Seatbelt filters by address, so all of these are blocked (a
-  connection to one of the machine's own addresses counts as loopback there). On Linux they are not all: Landlock filters TCP by port,
-  not by address, and seccomp cannot read the address `connect` is given, so a confined session there can still open
-  a TCP connection to any host on its proxy's port (a random port, new for every session and named in its
-  environment). That is what remains of direct egress on Linux, and why a Linux node does not pass the session canary;
-  closing it needs a network namespace with only loopback and a forwarder to the proxy, which Kordlet does not set up
-  yet. The candidate replays' canary is a separate one: replays run with no socket at all, which Linux enforces.
+  connection to one of the machine's own addresses counts as loopback there). On Linux Landlock filters TCP by port,
+  not by address, and seccomp cannot read the address `connect` is given, so in the worker's network namespace a
+  confined session could open a TCP connection to any host on its proxy's port (a random port, new for every session
+  and named in its environment). The `kordlet sandbox-exec` helper therefore runs a confined session with network in a
+  user and network namespace of its own (`unshare(CLONE_NEWUSER | CLONE_NEWNET)`, made by an unprivileged process; no
+  capability, setuid helper or service change on the worker): its only interface is its own loopback, where a listener
+  for each of the profile's ports (the proxy's) is relayed by a forwarder process of the helper's, in the worker's
+  namespace, to the same port on the worker's loopback. Nothing else is routed, so every outbound connection goes
+  through the proxy, and the session canary's connection to a public host on an opened port is blocked. The user
+  namespace maps only the worker's user and group to themselves; the program, started without new privileges and not
+  as root, keeps no capability in it, and Landlock still denies it mounts. A node that cannot make the namespace runs
+  the session as before, with TCP filtered by port, and never fails a job for it; its route attestations say which
+  (`net_isolation`: `namespace`, or `port_only: <why>`, see [Linux network namespaces](#linux-network-namespaces)).
+  The candidate replays' canary is a separate one: replays run with no socket at all, which Linux enforces.
 - **Evidence-only work** runs in an empty ephemeral directory with no Git and no tools.
 - **Structural dry run.** Every side effect, including reading a credential, needs a `LiveGrant`; the test suites
   run with trap listeners that fail on any non-loopback socket.
@@ -199,6 +207,51 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   way: a driver publishes a message's text only up to a safe end (after whitespace, never inside a private key block
   or an explicit secret that has begun), redacted as a whole, so a secret split across two deltas never shows in
   halves; the worker and the controller redact each piece again, and the controller journals none of them.
+
+### Linux network namespaces
+
+A confined Linux session with network gets a network namespace of its own so that Landlock's port-only TCP rules
+cannot be used to reach another host on the proxy's port. The helper's child makes it, unprivileged, with
+`unshare(CLONE_NEWUSER | CLONE_NEWNET)`, writes `deny` to `setgroups` and a one-line `uid_map` and `gid_map` mapping
+the worker's user and group to themselves, brings its loopback up, binds `127.0.0.1:<port>` for each of the profile's
+ports (at most 16; a profile with more runs in the worker's namespace), and hands the listeners to the helper over a
+socket pair. The helper forks the forwarder, which stays in the worker's namespace, ignores the signals meant for the
+program, dies with the helper (`PR_SET_PDEATHSIG`) and is killed when the program ends; it relays each connection to
+the same port on the worker's loopback and keeps nothing it relays. Only then does the child restrict itself (Landlock,
+seccomp) and start the program. The listeners are bound and the forwarder connects through `kordlet-net`, which alone
+binds or connects sockets; `kordlet-proc` only makes the namespace and passes descriptors.
+
+This design was chosen over two others. Giving the worker's systemd unit `CAP_SYS_ADMIN` or `CAP_NET_ADMIN`
+(`AmbientCapabilities=`) and entering prepared namespaces with `setns` would hand every session started below the
+worker a capability close to root unless each one dropped it correctly, a far larger risk than the gap it closes.
+Starting the session through util-linux `unshare` makes the same system call through another program on `PATH`, and
+still needs a forwarder in a process that stays outside; doing it in the helper keeps one binary, one check and one
+fallback.
+
+Whether a node can make the namespace is checked by a throwaway child at every route attestation (the same check is
+`kordlet sandbox-exec --netns-check`, which prints `available` or `unavailable: <why>`). On Ubuntu 23.10 and later
+`kernel.apparmor_restrict_unprivileged_userns=1` denies the capabilities an unconfined program would have in a user
+namespace it makes, so the namespace fails there until AppArmor lets the `kordlet` binary make user namespaces. The
+owner allows it for the installed binaries only, not system-wide, with a profile such as
+`/etc/apparmor.d/kordlet`, loaded with `apparmor_parser -r` (or a reload of the `apparmor` service):
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+
+profile kordlet /<install>/versions/*/kordlet flags=(unconfined) {
+  userns,
+
+  include if exists <local/kordlet>
+}
+```
+
+`<install>` is the service's install directory (`kordlet run-current` starts `<install>/versions/<version>/kordlet`,
+and the helper is that same binary), so a new version is covered without changing the profile. The profile confines
+nothing else (`flags=(unconfined)`). Turning the sysctl off instead (`kernel.apparmor_restrict_unprivileged_userns=0`)
+also works but lifts the restriction for every program on the host. A Debian kernel with
+`kernel.unprivileged_userns_clone=0`, `user.max_user_namespaces=0`, or a service unit with `RestrictNamespaces=` or a
+`SystemCallFilter=` that refuses `unshare` also prevents it; the attestation names the switch it found.
 
 ## Approvals
 
@@ -315,6 +368,13 @@ system's credential and Kordlet places, or the worker's own token, state and oth
   test suite that binds one fails there while a socket pair works; on a kernel before Landlock ABI 6 such a session
   can still signal the worker user's other processes. A process a session leaves behind may outlive it (see above),
   keeping the session's profile.
+- **Direct egress on a Linux node without user namespaces.** Where the node cannot make a network namespace of the
+  session's own (see [Linux network namespaces](#linux-network-namespaces)), a confined session there runs in the
+  worker's network namespace and can open a TCP connection to any host on its proxy's port, and such a node does not
+  pass the session canary. Its route attestations say `port_only` with the reason; jobs run as before. In a namespace
+  of its own a session still reaches every port its profile forwards on the worker's loopback (the proxy's). A program
+  started under a profile in-process, without the helper (`direct_command`: tests, and replays, which have no socket at
+  all), stays in the caller's namespace.
 - **Bypass enrollments** run agents without a sandbox. A prompt-injected session there can do anything the OS user
   can. Use a dedicated unprivileged user, or a VM, for untrusted repositories.
 - **Worktrees are not a security boundary.** They keep changes attributable, not contained.

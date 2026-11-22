@@ -1,0 +1,10 @@
+# Rust tests added by work package SANDBOX-NETNS-01 (on Linux a confined session with network runs in a user and network namespace of its own, made unprivileged by the sandbox helper's child, whose loopback ports are forwarded by a forwarder process in the worker's namespace to the worker's loopback, so no other host is reachable on the proxy's port; a node that cannot make the namespace runs sessions as before and says why in its route attestations' `net_isolation`, which the controller keeps without refusing the route; the egress canary says whether the node has the namespace; `kordlet sandbox-exec --netns-check`), per crate; counted on every Unix platform (the Linux namespace, descriptor-passing and helper tests come on top where they run). See docs/v2/README.md.
+package = "SANDBOX-NETNS-01"
+
+[added]
+kordlet-cli = 1
+kordlet-domain = 1
+kordlet-exec = 1
+kordlet-net = 2
+kordlet-proc = 3
+kordlet-worker = 1

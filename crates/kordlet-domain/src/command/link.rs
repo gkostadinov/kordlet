@@ -221,6 +221,8 @@ pub const MAX_REASONS: usize = 8;
 pub const MAX_PROJECTS_MISSING: usize = 8;
 /// See [`MAX_PROJECTS_MISSING`].
 pub const MAX_TOOLS_MISSING: usize = 16;
+/// The most characters of a route's `net_isolation` kept (`kordlet_exec::attest::RouteAttestation::net_isolation`).
+pub const MAX_NET_ISOLATION: usize = 300;
 /// How long a route's attestation holds before it is journaled again (`kordlet_exec::attest::IDLE_REATTEST_S`, the
 /// same six hours: the worker attests again then), in seconds.
 pub const ATTESTATION_FRESH_S: i64 = 6 * 3600;
@@ -320,6 +322,21 @@ fn route_attestation(worker_id: &str, item: &Value, now: TsUs) -> Option<(String
     if !project_missing.is_empty() {
         record["project_missing_tools"] = Value::Object(project_missing);
     }
+    // How the node keeps a confined session to its egress proxy (`namespace`, or `port_only: <why>` on a Linux node that
+    // cannot give a session a network namespace of its own): shown, never a refusal. Kept only when said, plain and
+    // short.
+    if let Some(isolation) = item
+        .get("net_isolation")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let kept: String = isolation
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_NET_ISOLATION)
+            .collect();
+        record["net_isolation"] = Value::String(kept);
+    }
     let eligible = record["eligible"].as_bool().unwrap_or(false);
     Some((key, eligible, record))
 }
@@ -354,6 +371,7 @@ pub fn route_attestations(view: &dyn View, worker_id: &str, telemetry: &Value, n
                 "cli_version",
                 "egress_enforced",
                 "project_missing_tools",
+                "net_isolation",
             ]
             .iter()
             .all(|k| p.get(*k) == record.get(*k))
@@ -1062,6 +1080,44 @@ mod tests {
         let mut odd = a;
         odd["project_missing_tools"] = json!({"demo": ["make"], "x|y": ["make"]});
         assert!(!route_attestation("w1", &odd, now).unwrap().1);
+    }
+
+    // SANDBOX-NETNS-01: a Linux node that cannot give a session a network namespace of its own says so in its route
+    // attestation; the record keeps it (plain, bounded), journals it again when it changes, and the route stays
+    // eligible. An attestation without it reads as it always did.
+    #[test]
+    fn the_network_isolation_of_a_route_is_kept_and_refuses_nothing() {
+        let mut view = world();
+        view.put(&crate::entities::node::Node::from_v1(&json!({"id": "w1", "machine": "m1"})).unwrap());
+        let on = Flags::from_iter([Flag::LinkV2, Flag::QuotaDispatch]);
+        let now = TsUs(NOW);
+        let plain = attestation("w1", "codex", true, &[]);
+        let (_, eligible, record) = route_attestation("w1", &plain, now).unwrap();
+        assert!(eligible && record.get("net_isolation").is_none());
+        let mut gap = plain.clone();
+        gap["net_isolation"] = json!(format!(
+            "port_only: creating a user and network namespace failed: AppArmor\n{}",
+            "x".repeat(400)
+        ));
+        let (_, eligible, record) = route_attestation("w1", &gap, now).unwrap();
+        assert!(eligible, "never a refusal");
+        let kept = record["net_isolation"].as_str().unwrap();
+        assert!(kept.starts_with("port_only: ") && !kept.contains('\n'));
+        assert_eq!(kept.chars().count(), MAX_NET_ISOLATION);
+        assert_eq!(beat_into(&mut view, &on, 1, json!({"routes": [gap.clone()]})).len(), 1);
+        assert!(
+            beat_into(&mut view, &on, 2, json!({"routes": [gap]})).is_empty(),
+            "unchanged"
+        );
+        let mut closed = plain;
+        closed["net_isolation"] = json!("namespace");
+        assert_eq!(
+            beat_into(&mut view, &on, 3, json!({"routes": [closed]})).len(),
+            1,
+            "a change is journaled"
+        );
+        let routes = view.node("w1").unwrap().to_v1()["routes"].clone();
+        assert_eq!(routes["default|codex|default|default"]["net_isolation"], "namespace");
     }
 
     #[test]
