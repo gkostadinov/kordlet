@@ -623,7 +623,18 @@ pub enum Verdict {
 pub fn admits(view: &dyn View, assignments: &[Assignment], step: &Step, worker: &Worker) -> Verdict {
     let doc = step.to_v1();
     let class = slot_of(&doc);
-    let key = (lane_of(&doc), ready_at(&doc), step.id().to_string());
+    // "Ahead" is the pass's own order: lane, then `ready_at`, then the queue's own order (v1's scan order, as
+    // [`schedule`] and the claim's scan keep it), never the random step id. With the id, a step the pass placed on
+    // this worker that only sorted first by its id took the slot of the step the scan offers first, so the claim
+    // skipped that step and handed the worker a later one.
+    let queue: BTreeMap<String, usize> = view
+        .queued_steps()
+        .iter()
+        .enumerate()
+        .map(|(position, s)| (s.id().to_string(), position))
+        .collect();
+    let position = |id: &str| queue.get(id).copied().unwrap_or(usize::MAX);
+    let key = (lane_of(&doc), ready_at(&doc), position(step.id()));
     let wdoc = node_doc(view, worker);
     let total = slots_of(&wdoc).get(&class).copied().unwrap_or(0);
     let busy = view
@@ -638,7 +649,7 @@ pub fn admits(view: &dyn View, assignments: &[Assignment], step: &Step, worker: 
         .filter(|a| {
             view.step(&a.step_id).is_some_and(|s| {
                 let d = s.to_v1();
-                (lane_of(&d), ready_at(&d), a.step_id.clone()) < key
+                (lane_of(&d), ready_at(&d), position(&a.step_id)) < key
             })
         })
         .count();
@@ -999,6 +1010,39 @@ mod tests {
         assert_eq!(
             admits(&closed, &[], &step, &closed.worker("w1").unwrap()),
             Verdict::Leave
+        );
+    }
+
+    // Steps ready at the same moment are ahead of one another in the queue's own order, as the pass and the claim's
+    // scan order them, never by their ids: the step queued first is a candidate on every worker with a free slot,
+    // even on the one the pass placed a later step with a smaller id on.
+    #[test]
+    fn the_claims_candidates_count_the_steps_ahead_in_the_queues_order_not_by_their_ids() {
+        let view = fixture::view(&json!({"runs": [run()], "workers": [worker("w1", &["codex"]),
+            worker("w2", &["codex"])], "jobs": [queued("z-queued-first", "implement", Some("codex"), NOW),
+            queued("a-queued-second", "implement", Some("codex"), NOW)]}));
+        let (assigned, _) = pass_on(&view);
+        assert_eq!(assigned.len(), 2, "one agent slot each");
+        assert_eq!(assigned[0].step_id, "z-queued-first");
+        let first = view.step("z-queued-first").unwrap();
+        let second = view.step("a-queued-second").unwrap();
+        let first_on = assigned[0].worker_id.clone();
+        let second_on = assigned[1].worker_id.clone();
+        for w in ["w1", "w2"] {
+            assert_eq!(
+                admits(&view, &assigned, &first, &view.worker(w).unwrap()),
+                Verdict::Take,
+                "the step queued first is a candidate on {w}"
+            );
+        }
+        assert_eq!(
+            admits(&view, &assigned, &second, &view.worker(&first_on).unwrap()),
+            Verdict::Leave,
+            "the step queued first holds that worker's one slot"
+        );
+        assert_eq!(
+            admits(&view, &assigned, &second, &view.worker(&second_on).unwrap()),
+            Verdict::Take
         );
     }
 

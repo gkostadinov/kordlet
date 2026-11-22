@@ -1,0 +1,5 @@
+# Rust tests added by work package LINK-ORDER-01 (under Slots the claim's candidates count the steps placed ahead of a step in the pass's own order: lane, then ready_at, then the queue's own order, never the step ids), per crate. See docs/v2/README.md.
+package = "LINK-ORDER-01"
+
+[added]
+kordlet-domain = 1
