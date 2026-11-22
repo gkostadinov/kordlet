@@ -1,0 +1,115 @@
+name = "a-qa-visual-card-captures-reviews-and-completes-on-the-owners-acceptance"
+area = "worker"
+description = """
+With workflow templates on, a qa-visual card runs end to end through the controller's dispatch and a real worker
+process: the enrolled tests build the head, the enrolled capture command shoots it and the worker stores each image
+with a screenshot receipt for exactly that head, labelled by the project's profile; the read-only reviewer receives
+the stored screenshots as its review inputs; and the run is done only once the owner accepts, never on the
+reviewer's word."""
+guarantees = [3, 6, 7]
+covers = ["swarmhub/controller.py::Controller._advance"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Check this isolated fixture"
+allowed_harnesses = ["claude"]
+planner_harness = "claude"
+review_harness = "claude"
+max_attempts = 1
+max_repairs = 0
+recovery = { enabled = false }
+test_commands = [["@python", "check.py"]]
+capture = { command = ["@python", "shots.py"], output_dir = "shots", label = "fixture" }
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+".gitignore" = "shots/\n"
+"check.py" = "print('ok')\n"
+"shots.py" = '''
+import pathlib
+out = pathlib.Path("shots")
+out.mkdir(exist_ok=True)
+(out / "home.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"fixture-home-screen")
+'''
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["claude"]
+projects = ["demo"]
+
+# The reviewer is read-only and gets the capture's stored screenshots as its review inputs.
+[[provider_script]]
+cli = "claude"
+stage = "review"
+when_stdin = ["Independently review"]
+expect_argv = ["-p", "--tools", "Read,Grep,Glob"]
+expect_stdin = ["Private review evidence files", "home.png"]
+lines = [
+  '{"type": "system", "subtype": "init", "model": "fake-claude", "tools": ["Read"], "session_id": "${session_id}"}',
+  '{"type": "result", "subtype": "success", "session_id": "${session_id}", "result": "{\"approved\": true, \"summary\": \"The home screen matches\"}", "structured_output": {"approved": true, "summary": "The home screen matches"}, "usage": {}}',
+]
+
+[[step]]
+path = "/api/v1/cards"
+body = { project = "demo", title = "Visual QA", description = "Check the home screen", template = "qa-visual" }
+save = { card = "/id" }
+
+[[step]]
+path = "/api/v1/cards/${card}"
+method = "GET"
+save = { run = "/run_id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "180s", until = [{ pointer = "/workflow/phases/accept/status", equals = "running" }] }
+
+[[step]]
+id = "reviewed"
+path = "/api/v1/runs/${run}"
+method = "GET"
+expect = [
+  { pointer = "/status", equals = "running" },
+  { pointer = "/summary", equals = "Waiting for your acceptance of the accept phase" },
+  { pointer = "/jobs/*/stage", equals = ["test", "capture", "review"] },
+  { pointer = "/jobs/[stage=capture]/0/result/data/capture/receipts", len = 1 },
+  { pointer = "/jobs/[stage=capture]/0/result/data/capture/receipts/0/kind", equals = "screenshot" },
+  { pointer = "/jobs/[stage=capture]/0/result/data/capture/receipts/0/observed/label", equals = "fixture" },
+  { pointer = "/jobs/[stage=capture]/0/result/artifacts", len = 1 },
+  { pointer = "/workflow/receipts/screenshots/phase", equals = "capture" },
+  { pointer = "/workflow/receipts/findings_resolved/phase", equals = "review" },
+  { pointer = "/workflow/receipts/acceptance", exists = false },
+]
+save = { tested = "/jobs/[stage=test]/0/result/data/git/head" }
+
+[[expect]]
+step = "reviewed"
+pointer = "/jobs/[stage=capture]/0/result/data/capture/receipts/0/scope/commit"
+equals = "${tested}"
+
+[[expect]]
+step = "reviewed"
+pointer = "/jobs/[stage=review]/0/result/data/git/head"
+equals = "${tested}"
+
+[[step]]
+path = "/api/v2/cards/${card}/accept"
+headers = { Origin = "${base_url}", "Idempotency-Key" = "accept-visual-qa-1" }
+body = { phase = "accept", accepted = true }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/workflow/lane"
+equals = "done"
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/workflow/receipts/acceptance/ref"
+equals = "owner"

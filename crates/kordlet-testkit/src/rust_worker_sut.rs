@@ -156,8 +156,12 @@ pub(crate) fn spawn_worker(
         let root = rt.vars.get(&format!("repo.{p}")).cloned().unwrap_or(Value::Null);
         let mut entry = Map::new();
         entry.insert("root".into(), root);
-        if let Some(cmds) = rt.projects.get(p).and_then(|c| c.get("test_commands")) {
-            entry.insert("test_commands".into(), cmds.clone());
+        // The trusted commands a scenario's project enrolls, the same on both sides as an owner enrolls them: the
+        // tests, and a workflow template's capture profile and observation commands.
+        for key in ["test_commands", "capture", "observe_commands"] {
+            if let Some(value) = rt.projects.get(p).and_then(|c| c.get(key)) {
+                entry.insert(key.into(), value.clone());
+            }
         }
         projects.insert(p.clone(), Value::Object(entry));
     }

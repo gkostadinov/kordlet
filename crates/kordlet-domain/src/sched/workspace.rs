@@ -137,7 +137,8 @@ fn build(view: &dyn View, config: &Config, step: &Step, run: &Run, deps: &dyn Wo
                 bundles = vec![bundle.clone()];
             }
         }
-        ("review", None) if reviewed.is_some() => {
+        // `WorkflowTemplates`: likewise a template run's capture, agent turn or observation.
+        ("review" | "capture" | "answer" | "observe", None) if reviewed.is_some() => {
             let source = reviewed.unwrap_or(&Value::Null);
             expected = git_of(source, "head").clone();
             let bundle = git_of(source, "bundle");
@@ -145,7 +146,7 @@ fn build(view: &dyn View, config: &Config, step: &Step, run: &Run, deps: &dyn Wo
                 bundles = vec![bundle.clone()];
             }
         }
-        ("review" | "deploy" | "answer" | "merge", _) => {
+        ("review" | "deploy" | "answer" | "merge" | "capture", _) => {
             let last = all_jobs.iter().rev().find(|j| {
                 field(j, "stage").as_str() == Some("test") && field(j, "status").as_str() == Some("succeeded")
             });

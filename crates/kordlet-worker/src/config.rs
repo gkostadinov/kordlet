@@ -425,8 +425,15 @@ fn validate_project(project: &Value) -> Result<(), ConfigError> {
         "deploy_commands",
         "merge_commands",
         "evidence_commands",
+        "observe_commands",
     ] {
         commands(project.get(key).unwrap_or(&Value::Array(Vec::new()))).map_err(bad)?;
+    }
+    // A workflow's capture profile: a command, an output directory inside the checkout and a known label.
+    if project.get("capture").is_some_and(|c| !c.is_null()) {
+        crate::execute::capture::CaptureSpec::from_job(&serde_json::json!({"head": "enrollment"}), project)
+            .map_err(|e| ConfigError(format!("Invalid capture profile: {e}")))?;
+        commands(&Value::Array(vec![project["capture"]["command"].clone()])).map_err(bad)?;
     }
     let empty = Value::Object(Default::default());
     let registry = match project.get("command_adapters").unwrap_or(&empty) {

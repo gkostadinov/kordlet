@@ -164,6 +164,7 @@ A project's policy, as v1 names it.
 - `auto_merge`
 - `authorization`
 - `base_ref`
+- `capture`
 - `ci_autofix`
 - `completion_action`
 - `default_branch`
@@ -195,6 +196,8 @@ A project's policy, as v1 names it.
 - `merge_worker`
 - `model`
 - `name`
+- `observe_commands`
+- `observe_ttl_s`
 - `parallel_steps`
 - `permission_mode`
 - `planner_harness`

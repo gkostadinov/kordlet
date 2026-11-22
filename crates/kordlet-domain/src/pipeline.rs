@@ -2070,7 +2070,11 @@ pub fn expected_commit(view: &dyn View, step: &Map<String, Value>) -> Value {
     if py::truthy(g(step, "recovery_failure_id")) && py::truthy(g(step, "dispatch_workspace")) {
         return gv(g(step, "dispatch_workspace"), "expected_commit").clone();
     }
-    if !matches!(text(g(step, "stage")), "review" | "deploy" | "answer" | "merge") {
+    // `WorkflowTemplates`: a template run's capture shoots the head under test, chosen as a review's is.
+    if !matches!(
+        text(g(step, "stage")),
+        "review" | "deploy" | "answer" | "merge" | "capture"
+    ) {
         return Value::Null;
     }
     if text(g(step, "stage")) == "review"
@@ -2422,6 +2426,13 @@ pub fn validate_git(view: &dyn View, config: &Config, step: &Step, result: &Map<
         let expected = expected_commit(view, &job);
         if py::truthy(&expected) && gv(&git, "head") != &expected {
             return Err("Review/deployment must use the exact tested commit".into());
+        }
+    }
+    // `WorkflowTemplates`: screenshots are evidence only of the exact head under test, which the capture must not move.
+    if stage == "capture" && ok {
+        let expected = expected_commit(view, &job);
+        if (py::truthy(&expected) && gv(&git, "head") != &expected) || py::truthy(gv(&git, "bundle")) {
+            return Err("A capture must shoot the exact head under test without changing it".into());
         }
     }
     Ok(())

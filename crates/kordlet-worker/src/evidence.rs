@@ -402,7 +402,8 @@ fn json_len(value: &Value) -> usize {
     compact.chars().count() + extra
 }
 
-/// Downloads only verified PNG and JSON inputs from successful implement and test stages at this exact head into a
+/// Downloads only verified PNG and JSON inputs from successful implement, test and (a workflow template's) capture
+/// stages at this exact head into a
 /// fresh private directory (v1 `download_review_inputs`). Returns the manifest the reviewer sees.
 pub fn download_review_inputs(
     job: &Value,
@@ -422,7 +423,10 @@ pub fn download_review_inputs(
         .rev()
     {
         if context.get("status").and_then(Value::as_str) != Some("succeeded")
-            || !matches!(context.get("stage").and_then(Value::as_str), Some("implement" | "test"))
+            || !matches!(
+                context.get("stage").and_then(Value::as_str),
+                Some("implement" | "test" | "capture")
+            )
             || context.pointer("/git/head").and_then(Value::as_str) != Some(head)
         {
             continue;

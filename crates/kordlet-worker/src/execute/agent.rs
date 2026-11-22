@@ -66,8 +66,10 @@ use crate::run_loop::{Emitter, Job, JobCtx, JobResult, JobRunner, RealWaiter, Wa
 use crate::steer_inbox::STEERABLE_STAGES;
 use crate::v1_client::{ControllerError, V1Client};
 
-/// The stages a v1 controller leases.
-pub const STAGES: [&str; 8] = [
+/// The stages a v1 controller leases, and the trusted command stages of a workflow template's run
+/// (`WorkflowTemplates`): `capture` (the project's enrolled capture command, `super::capture`) and `observe` (its
+/// enrolled read-only observation commands, [`WorkerHost::observe_stage`]).
+pub const STAGES: [&str; 10] = [
     "plan",
     "implement",
     "test",
@@ -76,7 +78,14 @@ pub const STAGES: [&str; 8] = [
     "answer",
     "merge",
     "brainstorm",
+    "capture",
+    "observe",
 ];
+/// The step field that carries the controller's copy of the project's observation commands
+/// (`kordlet_domain::workflow::engine::OBSERVE_COMMANDS_FIELD` holds the same literal).
+pub const OBSERVE_COMMANDS_FIELD: &str = "observe_commands";
+/// The most output lines an observation keeps per command for its fact.
+const OBSERVE_LINES: usize = 20_000;
 /// The longest prompt a job may carry.
 pub const MAX_PROMPT: usize = 30_000;
 /// The longest a stage may run (v1 `min(14400, ...)`).
@@ -508,6 +517,44 @@ impl JobCommands {
     /// The worker's secrets with this job's own.
     fn secrets(&self, worker: &[String]) -> Vec<String> {
         worker.iter().cloned().chain(self.secret.iter().cloned()).collect()
+    }
+}
+
+/// An executor that keeps each command's standard output lines (at most [`OBSERVE_LINES`], and whether that was all)
+/// while passing every line on: what an observation read is its fact.
+struct Recording<'a> {
+    inner: &'a dyn CommandExec,
+    outputs: Mutex<Vec<(Vec<String>, bool)>>,
+}
+
+impl CommandExec for Recording<'_> {
+    fn run(
+        &self,
+        req: &kordlet_targets::worktree::deps::CommandRequest,
+        on_line: &mut dyn FnMut(kordlet_targets::worktree::deps::Channel, &str),
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<kordlet_targets::worktree::deps::CommandOutcome, kordlet_targets::worktree::deps::ExecError> {
+        let mut lines = Vec::new();
+        let mut complete = true;
+        let outcome = self.inner.run(
+            req,
+            &mut |channel, line| {
+                if channel == kordlet_targets::worktree::deps::Channel::Stdout {
+                    if lines.len() < OBSERVE_LINES {
+                        lines.push(line.to_string());
+                    } else {
+                        complete = false;
+                    }
+                }
+                on_line(channel, line);
+            },
+            cancelled,
+        );
+        self.outputs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((lines, complete));
+        outcome
     }
 }
 
@@ -962,6 +1009,8 @@ impl WorkerHost {
         let mut confined_pin: Option<PinGuard> = None;
         let mut result = match stage {
             "test" => self.test_stage(job, ctx, local, &cwd, runtime.as_ref(), &commands),
+            "capture" => self.capture_stage(job, ctx, local, &cwd, &commands),
+            "observe" => self.observe_stage(job, ctx, local, &cwd, &commands),
             "merge" => super::merge::execute(self, job, &emit),
             "deploy" => super::deploy::execute(self, job, &emit),
             _ => match &integration {
@@ -1129,7 +1178,13 @@ impl WorkerHost {
             };
             let (uploaded, skipped) = evidence::gather_evidence(&job.spec, local, &dir, &mut upload)
                 .map_err(|e| e.to_result(runtime.as_ref(), &refs))?;
-            result.extra.insert("artifacts".into(), json!(uploaded));
+            // A capture's stored screenshots come first and stay: its receipts name them.
+            let mut artifacts = match result.extra.remove("artifacts") {
+                Some(Value::Array(kept)) if stage == "capture" => kept,
+                _ => Vec::new(),
+            };
+            artifacts.extend(uploaded);
+            result.extra.insert("artifacts".into(), json!(artifacts));
             if skipped > 0 {
                 data(&mut result).insert("skipped_evidence_artifacts".into(), json!(skipped));
             }
@@ -1166,8 +1221,9 @@ impl WorkerHost {
     }
 
     /// The trusted commands of a job in `cwd` ([`JobCommands`]): confined when the enrollment's sessions run under
-    /// Kordlet's OS profile and the stage runs trusted commands (implement, test), else v1's executor. `owner` is the
-    /// owner's checkout the worktree belongs to, read like a session reads it.
+    /// Kordlet's OS profile and the stage runs trusted commands in its checkout (implement, test, a workflow's
+    /// capture), else v1's executor. `owner` is the owner's checkout the worktree belongs to, read like a session
+    /// reads it. An observation reads a target outside the checkout and keeps v1's executor, as deploy does.
     pub(crate) fn job_commands(
         &self,
         job: &Job,
@@ -1176,7 +1232,7 @@ impl WorkerHost {
         owner: Option<&Path>,
     ) -> Result<JobCommands, StageError> {
         let unconfined = || JobCommands::unconfined(self.exec.clone());
-        if !matches!(job.stage.as_str(), "implement" | "test") {
+        if !matches!(job.stage.as_str(), "implement" | "test" | "capture") {
             return Ok(unconfined());
         }
         // The layer an implementation session of this enrollment gets on this node; the mode does not change it.
@@ -1510,6 +1566,92 @@ impl WorkerHost {
             tools: commands.tools.as_deref(),
         };
         run_test_stage(&input, &scope)
+    }
+
+    /// The capture stage of a workflow template's run (`super::capture::execute`), in the checkout of the head under
+    /// test, storing each screenshot as an evidence artifact of the job.
+    fn capture_stage(&self, job: &Job, ctx: &JobCtx, local: &Value, cwd: &Path, commands: &JobCommands) -> JobResult {
+        let refs = self.secret_refs();
+        let env = match self.command_env(job, local, Some(cwd), None) {
+            Ok(e) => e,
+            Err(e) => return e.to_result(None, &refs),
+        };
+        let cancel = ctx.cancel.clone();
+        let cancelled_fn = move || cancel.is_cancelled();
+        let input = self.stage_input(job, ctx, local, cwd, None, env, commands, &cancelled_fn);
+        let mut upload = |name: &str, raw: &[u8]| -> Result<Value, StageError> {
+            let body = evidence::artifact_body(&job.spec, name, raw);
+            (self.upload_evidence)(&body).map_err(|_| StageError::config("Controller transport is unavailable"))
+        };
+        super::capture::execute(&input, &self.worker_id, &mut upload)
+    }
+
+    /// The observation stage of a workflow template's run: the project's enrolled read-only observation commands
+    /// (`observe_commands`, which must equal the controller's copy the step carries), each once, in order, as every
+    /// trusted command runs. The result carries their exit codes and one fact per command: the sha256 of its standard
+    /// output lines (joined with newlines), their count, whether all were kept, and a bounded redacted tail, with the
+    /// time they were read. A model supplies no argv.
+    fn observe_stage(&self, job: &Job, ctx: &JobCtx, local: &Value, cwd: &Path, commands: &JobCommands) -> JobResult {
+        let refs = self.secret_refs();
+        let expected = match super::command_stage::commands(local.get("observe_commands").unwrap_or(&json!([]))) {
+            Ok(e) => e,
+            Err(e) => return e.to_result(None, &refs),
+        };
+        if expected.is_empty() || job.spec.get(OBSERVE_COMMANDS_FIELD) != Some(&json!(expected)) {
+            return StageError::config(
+                "Controller observation commands do not exactly match the local project enrollment",
+            )
+            .to_result(None, &refs);
+        }
+        let env = match self.command_env(job, local, Some(cwd), None) {
+            Ok(e) => e,
+            Err(e) => return e.to_result(None, &refs),
+        };
+        let cancel = ctx.cancel.clone();
+        let cancelled_fn = move || cancel.is_cancelled();
+        let recording = Recording {
+            inner: commands.exec(),
+            outputs: Mutex::new(Vec::new()),
+        };
+        let mut input = self.stage_input(job, ctx, local, cwd, None, env, commands, &cancelled_fn);
+        input.exec = &recording;
+        let mut result = super::command_stage::new_result();
+        match super::command_stage::run_commands(&input, &expected, None, &[], &mut result) {
+            Ok(true) => {}
+            Ok(false) => return result,
+            Err(e) => return e.to_result(None, &refs),
+        }
+        let secrets: Vec<&str> = input.secrets.iter().map(String::as_str).collect();
+        let outputs = recording.outputs.into_inner().unwrap_or_else(|p| p.into_inner());
+        let facts: Vec<Value> = outputs
+            .iter()
+            .enumerate()
+            .map(|(i, (lines, complete))| {
+                let text = lines.join("\n");
+                let tail: Vec<String> = lines
+                    .iter()
+                    .rev()
+                    .take(20)
+                    .rev()
+                    .map(|l| {
+                        kordlet_secrets::redact::redact_with(l, &secrets)
+                            .chars()
+                            .take(400)
+                            .collect()
+                    })
+                    .collect();
+                json!({"index": i + 1, "sha256": kordlet_types::hash::sha256_hex(text.as_bytes()),
+                    "lines": lines.len(), "complete": complete, "tail": tail.join("\n")})
+            })
+            .collect();
+        let at = self.clock.now().0;
+        result.summary = format!(
+            "Observed {} fact{} with the enrolled read-only commands.",
+            facts.len(),
+            if facts.len() == 1 { "" } else { "s" }
+        );
+        data(&mut result).insert("observation".into(), json!({"observed_at_us": at, "facts": facts}));
+        result
     }
 
     /// The harness settings of a job with the owner's profile applied (v1 `_harness_settings`).
@@ -6082,6 +6224,112 @@ pub(crate) mod tests {
         assert_eq!(result["ok"], true, "{result}");
         assert_eq!(result["data"]["git"]["head"], rig.repo.head());
         assert_eq!(rig.drivers.made.load(Ordering::SeqCst), 0);
+    }
+
+    /// A rig whose trusted commands run for real and whose evidence uploads the controller confirms.
+    #[cfg(unix)]
+    fn workflow_rig(local: Value) -> (Rig, Arc<Mutex<Vec<Value>>>) {
+        let posted: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = posted.clone();
+        let rig = rig(Script::default(), move |host| {
+            host.exec = Arc::new(kordlet_targets::worktree::deps::ProcExec::default());
+            host.upload_evidence = Arc::new(move |body: &Value| {
+                let raw = evidence::base64_decode(body["data"].as_str().unwrap_or_default()).unwrap_or_default();
+                seen.lock().unwrap().push(body.clone());
+                Ok(
+                    json!({"id": format!("art-{}", seen.lock().unwrap().len()), "job_id": body["job_id"],
+                    "sha256": kordlet_types::hash::sha256_hex(&raw), "name": body["name"]}),
+                )
+            });
+        });
+        let mut projects = rig.host.projects();
+        for (k, v) in local.as_object().cloned().unwrap_or_default() {
+            projects.get_mut("demo").unwrap()[k] = v;
+        }
+        rig.host.set_projects(projects);
+        (rig, posted)
+    }
+
+    // A workflow's capture runs the enrolled capture command at the head under test and stores each image with a
+    // screenshot receipt for that head, labelled by the profile.
+    #[cfg(unix)]
+    #[test]
+    fn the_capture_stage_stores_each_screenshot_with_a_receipt_for_the_checkouts_head() {
+        let png = "printf '\\211PNG\\r\\n\\032\\nfixture' > shots/home.png";
+        let profile = json!({"command": ["/bin/sh", "-c", format!("mkdir -p shots && {png}")], "output_dir": "shots",
+            "label": "fixture", "toolchain": "fixture-toolchain"});
+        let (rig, posted) = workflow_rig(json!({"capture": profile}));
+        let result = rig.run(rig.job("capture", json!({"capture_profile": profile, "harness": null})));
+        assert_eq!(result["ok"], true, "{result}");
+        let head = rig.repo.head();
+        assert_eq!(result["data"]["git"]["head"], head);
+        let receipts = result["data"]["capture"]["receipts"].as_array().unwrap();
+        assert_eq!(receipts.len(), 1);
+        let r: kordlet_types::receipt::EvidenceReceipt = serde_json::from_value(receipts[0].clone()).unwrap();
+        assert_eq!((r.kind.as_str(), r.status.as_str()), ("screenshot", "captured"));
+        assert_eq!(r.id, r.content_id());
+        assert_eq!(r.scope["commit"], json!(head));
+        assert_eq!(r.scope["toolchain"], "fixture-toolchain");
+        assert_eq!(r.observed["label"], "fixture", "the profile's label");
+        assert_eq!(
+            result["artifacts"][0]["sha256"],
+            json!(r.artifacts[0]),
+            "the image is stored"
+        );
+        assert_eq!(posted.lock().unwrap()[0]["name"], "home.png");
+        assert_eq!(result["data"]["commands"][0]["returncode"], 0);
+        // The controller's copy must equal the worker's own: another command is never run.
+        let (rig, posted) = workflow_rig(json!({"capture": profile}));
+        let mut other = profile.clone();
+        other["command"] = json!(["/bin/sh", "-c", "touch planted"]);
+        let result = rig.run(rig.job("capture", json!({"capture_profile": other, "harness": null})));
+        assert_eq!(result["ok"], false);
+        assert!(
+            result["summary"].as_str().unwrap().contains("exactly match"),
+            "{result}"
+        );
+        assert!(posted.lock().unwrap().is_empty());
+        // A command that writes no image stores nothing and fails.
+        let empty = json!({"command": ["/bin/sh", "-c", "mkdir -p shots"], "output_dir": "shots", "label": "fixture"});
+        let (rig, _) = workflow_rig(json!({"capture": empty}));
+        let result = rig.run(rig.job("capture", json!({"capture_profile": empty, "harness": null})));
+        assert_eq!(
+            (&result["ok"], &result["error"]),
+            (&json!(false), &json!("capture_no_images"))
+        );
+        // A command that changes tracked source shoots no evidence of the head under test.
+        let dirty = json!({"command": ["/bin/sh", "-c", format!("mkdir -p shots && {png} && echo x >> README.md")],
+            "output_dir": "shots", "label": "fixture"});
+        let (rig, posted) = workflow_rig(json!({"capture": dirty}));
+        let result = rig.run(rig.job("capture", json!({"capture_profile": dirty, "harness": null})));
+        assert_eq!(result["error"], "capture_modified_source", "{result}");
+        assert!(posted.lock().unwrap().is_empty());
+    }
+
+    // A workflow's observation runs the enrolled read-only commands and records a hashed fact per command.
+    #[cfg(unix)]
+    #[test]
+    fn the_observe_stage_records_a_hashed_fact_per_enrolled_command() {
+        let commands = json!([["/bin/sh", "-c", "echo service up"]]);
+        let (rig, _) = workflow_rig(json!({"observe_commands": commands}));
+        let result = rig.run(rig.job("observe", json!({"observe_commands": commands, "harness": null})));
+        assert_eq!(result["ok"], true, "{result}");
+        let fact = &result["data"]["observation"]["facts"][0];
+        assert_eq!(fact["sha256"], json!(kordlet_types::hash::sha256_hex(b"service up")));
+        assert_eq!((&fact["tail"], &fact["complete"]), (&json!("service up"), &json!(true)));
+        assert!(result["data"]["observation"]["observed_at_us"].is_i64());
+        assert_eq!(result["data"]["commands"][0]["argv"], commands[0]);
+        // The controller cannot supply another command.
+        let (rig, _) = workflow_rig(json!({"observe_commands": commands}));
+        let result = rig.run(rig.job(
+            "observe",
+            json!({"observe_commands": [["/bin/sh", "-c", "touch planted"]], "harness": null}),
+        ));
+        assert_eq!(result["ok"], false);
+        assert!(
+            result["summary"].as_str().unwrap().contains("exactly match"),
+            "{result}"
+        );
     }
 
     /// Runs a confined job's commands under their profile without the `kordlet` binary, through `sandbox-exec` as the

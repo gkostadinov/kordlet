@@ -458,6 +458,7 @@ const PROJECT_KEYS: &[&str] = &[
     "auto_merge",
     "authorization",
     "base_ref",
+    "capture",
     "ci_autofix",
     "completion_action",
     "default_branch",
@@ -489,6 +490,8 @@ const PROJECT_KEYS: &[&str] = &[
     "merge_worker",
     "model",
     "name",
+    "observe_commands",
+    "observe_ttl_s",
     "parallel_steps",
     "permission_mode",
     "planner_harness",
@@ -785,10 +788,33 @@ fn project(base: &Path, id: &str, table: &toml::Table) -> Result<Map<String, Val
             }
         }
     }
-    for key in ["test_commands", "deploy_commands", "merge_commands"] {
+    for key in ["test_commands", "deploy_commands", "merge_commands", "observe_commands"] {
         if let Some(commands) = policy.get(key) {
             check_commands(&at(key), commands)?;
         }
+    }
+    // `WorkflowTemplates`: the qa-visual capture profile, the same as the worker enrolls it.
+    if let Some(capture) = policy.get("capture") {
+        let command = capture.get("command").cloned().unwrap_or(Value::Null);
+        check_commands(&at("capture"), &Value::Array(vec![command]))?;
+        let dir = capture.get("output_dir").and_then(Value::as_str).unwrap_or_default();
+        let inside = !dir.is_empty()
+            && Path::new(dir)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        let label = capture.get("label").and_then(Value::as_str).unwrap_or_default();
+        if !inside || !["fixture", "native_render", "live_capture"].contains(&label) {
+            return Err(bad(
+                at("capture"),
+                "needs a command, an output_dir inside the checkout and a label: fixture, native_render or \
+                 live_capture",
+            ));
+        }
+    }
+    if let Some(ttl) = policy.get("observe_ttl_s")
+        && !ttl.as_i64().is_some_and(|t| t > 0)
+    {
+        return Err(bad(at("observe_ttl_s"), "must be a positive number of seconds"));
     }
     let non_empty = |key: &str| policy.get(key).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
     if truthy(policy.get("auto_deploy"))

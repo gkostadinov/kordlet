@@ -71,9 +71,11 @@ fn step_set(events: &mut Vec<NewEvent>, id: &str, set: Value, unset: &[&str]) {
     ));
 }
 
-/// Whether a stored step is an unanswered evidence question the controller may settle.
+/// Whether a stored step is an unanswered evidence question the controller may settle. A read-only agent phase of a
+/// workflow template runs as an answer step marked with its phase (`workflow::engine`): it is no question, and only
+/// its workflow decides about it.
 fn stage_is_answer(doc: &Value) -> bool {
-    s(doc, "stage") == "answer"
+    s(doc, "stage") == "answer" && s(doc, crate::workflow::engine::PHASE_FIELD).is_empty()
 }
 
 /// v1 `_delegate_evidence_answer(job, run)`: moves an answer step to the context-only workers the owner enrolled,

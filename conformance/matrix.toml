@@ -348,3 +348,9 @@ reason = "an uncertain merge is read back through the forge before any owner sto
 scenario = "two-verified-cards-for-one-branch-merge-one-at-a-time-in-queue-order"
 flags = ["landing_train"]
 reason = "verified cards join their branch's landing train, which hands out one merge step per branch at a time, in queue order"
+
+[[flag-only]]
+scenario = "a-qa-visual-card-captures-reviews-and-completes-on-the-owners-acceptance"
+flags = ["workflow_templates"]
+systems = ["rust"]
+reason = "a qa-visual card runs its template's phases: the Rust worker's capture stage stores screenshot receipts for the head under test, the reviewer gets them, and the owner's acceptance completes the run"

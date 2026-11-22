@@ -239,17 +239,178 @@ pub fn done(receipts: &[EvidenceReceipt], head: &str, acceptance_required: bool,
     verdict(FINDINGS_KIND, "resolved", false) && (!acceptance_required || verdict(ACCEPTANCE_KIND, "accepted", true))
 }
 
-/// Registration point: runs a job of this stage kind. The capture command runs only through the job executor, in a
-/// prepared checkout, like every trusted command.
+/// The step field that carries the controller's copy of the project's capture profile
+/// (`kordlet_domain::workflow::engine::CAPTURE_PROFILE_FIELD` holds the same literal).
+pub const PROFILE_FIELD: &str = "capture_profile";
+/// The most images one capture stores (the review reads at most as many, `crate::evidence::MAX_FILES`).
+pub const MAX_IMAGES: usize = crate::evidence::MAX_FILES;
+/// The largest image one capture stores (an evidence upload's limit, `crate::evidence::MAX_BUNDLE`).
+pub const MAX_STORED_IMAGE: usize = crate::evidence::MAX_BUNDLE as usize;
+
+/// Registration point: runs a job of this stage kind through the installed worker host, which prepares the checkout
+/// at the head under test and runs [`execute`] there; without a host it fails closed.
 pub fn run(job: &Job, ctx: &mut JobCtx) -> JobResult {
-    let _ = (job, ctx);
-    JobResult {
-        ok: false,
-        summary: "The capture stage runs only through the job executor, with a prepared checkout and the worker's \
-                  enrolled project profile"
-            .to_string(),
-        extra: Map::new(),
+    super::agent::run(job, ctx)
+}
+
+fn failed(message: &str, reason: &str) -> JobResult {
+    let mut result = JobResult::failure(message, reason);
+    result.extra.insert(
+        "data".into(),
+        json!({"failure": {"category": "capture", "reason": reason, "repair_code": false}}),
+    );
+    result
+}
+
+/// Runs the capture stage in a checkout the job executor prepared (`input.cwd`, at the head under test):
+///
+/// 1. the worker's own enrolled `capture` profile must equal the controller's copy the step carries;
+/// 2. the output directory must hold no image yet, so nothing the repository already holds passes as a screenshot;
+/// 3. the profile's command runs once, as every trusted command does, and must leave tracked source and the head
+///    unchanged;
+/// 4. each image (at most [`MAX_IMAGES`], each at most [`MAX_STORED_IMAGE`]) is stored through `upload`, which the
+///    controller must confirm with its hash and this job, and gets one `screenshot` receipt for the head, this
+///    platform, the profile's toolchain and the profile's label.
+///
+/// `upload(name, bytes)` posts one evidence file and returns the controller's answer; `worker` names this worker in
+/// the receipts.
+pub fn execute(
+    input: &super::command_stage::StageInput<'_>,
+    worker: &str,
+    upload: &mut crate::evidence::Upload<'_>,
+) -> JobResult {
+    let secrets: Vec<&str> = input.secrets.iter().map(String::as_str).collect();
+    let local = input.local.get("capture").cloned().unwrap_or(Value::Null);
+    if !local.is_object() {
+        return super::command_stage::StageError::config("The project enrolls no capture profile on this worker")
+            .to_result(None, &secrets);
     }
+    if input.job.get(PROFILE_FIELD) != Some(&local) {
+        return super::command_stage::StageError::config(
+            "Controller capture profile does not exactly match the local project enrollment",
+        )
+        .to_result(None, &secrets);
+    }
+    let head_of = || {
+        input
+            .git
+            .git(input.cwd, &["rev-parse", "HEAD"])
+            .map(|o| o.text().trim().to_string())
+            .ok()
+            .filter(|h| h.len() == 40)
+    };
+    let Some(head) = head_of() else {
+        return failed("The checkout has no readable head", "capture_no_head");
+    };
+    let platform = format!(
+        "{}-{}",
+        crate::preflight::host_platform(),
+        crate::preflight::arch_name(std::env::consts::ARCH)
+    );
+    let toolchain = local
+        .get("toolchain")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("unrecorded")
+        .to_string();
+    let spec = match CaptureSpec::from_job(
+        &json!({"head": head, "platform": platform, "toolchain": toolchain}),
+        input.local,
+    ) {
+        Ok(spec) => spec,
+        Err(e) => {
+            return super::command_stage::StageError::config(&format!("Invalid capture profile: {e}"))
+                .to_result(None, &secrets);
+        }
+    };
+    if std::fs::symlink_metadata(input.cwd.join(&spec.output_dir)).is_ok() {
+        match spec.output_in(input.cwd) {
+            Ok(dir) if collect(&dir).is_empty() => {}
+            Ok(_) => {
+                return failed(
+                    "The capture output directory already holds images before the capture ran; they would not be \
+                     evidence of this head",
+                    "capture_stale_images",
+                );
+            }
+            Err(_) => return failed("The capture output directory leaves the checkout", "capture_output_dir"),
+        }
+    }
+    let mut result = super::command_stage::new_result();
+    match super::command_stage::run_commands(input, std::slice::from_ref(&spec.command), None, &[], &mut result) {
+        Ok(true) => {}
+        Ok(false) => return result,
+        Err(e) => return e.to_result(None, &secrets),
+    }
+    let dirty = input
+        .git
+        .git(input.cwd, &["diff", "--name-only", "HEAD"])
+        .map(|o| o.text().trim().to_string());
+    if dirty.as_deref() != Ok("") || head_of().as_deref() != Some(head.as_str()) {
+        return failed(
+            "The capture command changed tracked source or the head; its screenshots are not evidence of the head \
+             under test",
+            "capture_modified_source",
+        );
+    }
+    let Ok(dir) = spec.output_in(input.cwd) else {
+        return failed(
+            "The capture command left no output directory inside the checkout",
+            "capture_output_dir",
+        );
+    };
+    let images = collect(&dir);
+    if images.is_empty() {
+        return failed("The capture command produced no image", "capture_no_images");
+    }
+    if images.len() > MAX_IMAGES || images.iter().any(|(_, b)| b.len() > MAX_STORED_IMAGE) {
+        return failed(
+            &format!("The capture produced more than {MAX_IMAGES} images or one above the evidence size limit"),
+            "capture_too_large",
+        );
+    }
+    let mut stored = Vec::new();
+    for (name, bytes) in &images {
+        let answer = match upload(name, bytes) {
+            Ok(answer) => answer,
+            Err(e) => return e.to_result(None, &secrets),
+        };
+        if answer.get("sha256").and_then(Value::as_str) != Some(kordlet_types::hash::sha256_hex(bytes).as_str())
+            || answer.get("job_id") != input.job.get("id")
+        {
+            return failed(
+                "The controller did not confirm a stored screenshot",
+                "checksum_mismatch",
+            );
+        }
+        stored.push(answer);
+    }
+    let mut produced_by = Map::new();
+    produced_by.insert("worker".into(), json!(worker));
+    produced_by.insert("executor".into(), json!("capture"));
+    let receipts = receipts(&spec, &images, &produced_by, input.clock.now().0);
+    result.summary = format!(
+        "Captured {} screenshot{} of {} ({}, {}).",
+        receipts.len(),
+        if receipts.len() == 1 { "" } else { "s" },
+        &head[..12],
+        spec.label,
+        spec.platform
+    );
+    let mut data = result
+        .extra
+        .get("data")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    data.insert(
+        "capture".into(),
+        json!({"label": spec.label, "head": head, "platform": spec.platform, "toolchain": spec.toolchain,
+            "receipts": receipts}),
+    );
+    result.extra.insert("data".into(), Value::Object(data));
+    result.extra.insert("artifacts".into(), Value::Array(stored));
+    result
 }
 
 #[cfg(test)]
