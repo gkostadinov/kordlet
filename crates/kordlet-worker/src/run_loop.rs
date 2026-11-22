@@ -917,18 +917,23 @@ impl RouteAttester {
     }
 
     /// Attests on a thread of its own when it is on and something may be due: it never attested a route, one's last
-    /// attestation is [`kordlet_exec::attest::IDLE_REATTEST_S`] old, a job on one failed for the route, or the CLIs'
-    /// versions were last read [`VERSION_CHECK_S`] ago. The thread attests only the routes that are due.
+    /// attestation is [`kordlet_exec::attest::IDLE_REATTEST_S`] old (or refused the route
+    /// [`kordlet_exec::attest::FAILED_REATTEST_S`] ago), a job on one failed for the route, or the CLIs' versions were
+    /// last read [`VERSION_CHECK_S`] ago. The thread attests only the routes that are due.
     pub fn refresh_if_due(self: &Arc<Self>, now_s: i64) {
         {
             let mut s = self.state();
             if !s.enabled || s.running {
                 return;
             }
+            // A refused route is due again after `FAILED_REATTEST_S`: it takes no job, so no job failure would have it
+            // attested before the idle six hours.
             let idle = s.last.len() < self.routes.len()
-                || s.last
-                    .iter()
-                    .any(|a| now_s - a.at >= kordlet_exec::attest::IDLE_REATTEST_S || a.at > now_s);
+                || s.last.iter().any(|a| {
+                    now_s - a.at >= kordlet_exec::attest::IDLE_REATTEST_S
+                        || a.at > now_s
+                        || (a.refuses() && now_s - a.at >= kordlet_exec::attest::FAILED_REATTEST_S)
+                });
             let versions = self.versions.is_some()
                 && s.versions_at_s
                     .is_none_or(|at| now_s - at >= VERSION_CHECK_S || at > now_s);
