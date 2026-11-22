@@ -235,6 +235,12 @@ pub fn primary_action(doc: &Value, origin: &Origin) -> Option<Value> {
             Origin::Unresolved(why) => why.clone(),
             _ => String::new(),
         }})),
+        // A custody effect whose outcome the custody process could not prove: its target is looked at by the owner.
+        Some("outcome_unknown" | "postcondition_not_observed" | "permit_still_valid") => Some(json!({
+            "id": "inspect_target",
+            "label": "Look at the effect's target, then check again; nothing is sent again by a check"})),
+        Some("effect_failed") => Some(json!({"id": "inspect_receipt",
+            "label": "Read the effect's failed receipt; the run can be retried with a new permit"})),
         _ => None,
     }
 }
