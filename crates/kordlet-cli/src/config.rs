@@ -286,11 +286,14 @@ impl Default for RawAuth {
 
 /// `[custody]`. The custody process (`kordlet fx`) runs on the controller's host as the controller's own OS user, which
 /// no agent runs as. A worker's brokered model turns (candidate replays) are relayed to it over its control socket,
-/// and only while the controller's custody isolation fact is `isolated`; without `fx_socket` they are not relayed.
+/// and only while the controller's custody isolation fact is `isolated`; without `fx_socket` they are not relayed. The
+/// custody process also holds the fleet release key and the permit key (`kordlet admin custody`), and signs fleet
+/// releases and permits over the same socket.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 struct RawCustody {
-    /// The custody process's control socket. Optional: without it no brokered turn is relayed.
+    /// The custody process's control socket. Optional: without it no brokered turn is relayed, and no fleet release or
+    /// permit is signed.
     fx_socket: Option<PathBuf>,
     /// The longest one relayed model turn may take, the provider's time included, in seconds (10 to 3,600).
     turn_timeout_s: u64,
@@ -1262,6 +1265,7 @@ impl Kordlet {
         config.limits.ingress_queue = self.limits.ingress_queue;
         config.limits.tail_check = self.limits.tail_check;
         config.custody = self.custody.sessions.clone();
+        config.fx_socket = self.custody.fx_socket.clone();
         config.limits.idem_ttl_us =
             Some(i64::try_from(self.limits.idem_ttl_days * 86_400 * 1_000_000).unwrap_or(i64::MAX));
         config

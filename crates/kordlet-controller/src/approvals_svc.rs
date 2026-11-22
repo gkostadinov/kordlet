@@ -14,24 +14,96 @@
 //!
 //! So one approval yields one permit: a second `Authorize` for it finds it consumed, and two concurrent ones are
 //! serialised by the domain's single writer.
+//!
+//! **The service.** With the custody process's control socket configured (`[custody] fx_socket`), [`service`] runs
+//! the [`ApprovalsService`] (its state, under [`SERVICE`]): [`issue`] with the production signer [`FxPermitSigner`],
+//! which asks `fx` to sign each permit (`sign-permit`, `kordlet_worker::fx::SigningKeys`) and reads the custody
+//! isolation fact for every request (`crate::release::custody_now`), and the domain's commands submitted to the one
+//! writer as the actor [`ACTOR`]. Without the socket nothing is run and no permit is issued. Its caller today is the
+//! fleet release signing (`crate::release::sign_fleet`, `kordlet admin sign-release`): a fleet manifest is signed in
+//! `fx` only on a permit for exactly its payload. On a `shared_user` host a tier 2 or higher request ends in the
+//! refusal of step 2, which names the owner action.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
-use kordlet_domain::command::approval::{AuthorizeArgs, Cmd, Reply as ApprovalReply, payload_parts, tier_floor};
-use kordlet_domain::permit::{Permit, may_issue, signing_bytes};
+use kordlet_domain::command::approval::{
+    AuthorizeArgs, Cmd, Reply as ApprovalReply, RequestArgs, payload_parts, tier_floor,
+};
+#[cfg(test)]
+use kordlet_domain::permit::signing_bytes;
+use kordlet_domain::permit::{Permit, may_issue};
 use kordlet_domain::tier::{Effect, EffectClasses, TargetProfile, Tier, classify};
+use kordlet_net::ipc::Endpoint;
+use kordlet_secrets::custody::CustodyIsolation;
 use kordlet_types::TsUs;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// How long a permit is valid.
 pub const PERMIT_TTL_US: i64 = 10 * 60 * 1_000_000;
+
+/// The service name, for `Handle::service_state`.
+pub const SERVICE: &str = "approvals_svc";
+
+/// The actor the service's domain commands are journaled under.
+pub const ACTOR: &str = "approvals";
+
+/// The source of a permit issued under build mode (`crate::release`): no approval was consumed.
+pub const BUILD_MODE_SOURCE: &str = "build_mode";
+
+/// How long the controller waits for the custody process to answer.
+pub const FX_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a domain command of the service waits for the writer.
+pub const SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Signs permits under `kordlet/permit/v1` with the custody process's key, and reports its custody isolation.
 pub trait PermitSigner {
     /// `isolated` or `shared_user`.
     fn custody(&self) -> &'static str;
-    /// The signature over the permit's bytes, hex.
-    fn sign(&self, bytes: &[u8]) -> Result<String, String>;
+    /// The signature over the permit's bytes (`kordlet_domain::permit::signing_bytes`), hex.
+    fn sign(&self, permit: &Permit) -> Result<String, String>;
+}
+
+/// One request to the custody process's control socket; its refusal as the error.
+pub fn fx_call(endpoint: &Endpoint, req: &Value) -> Result<Value, String> {
+    let answer =
+        kordlet_net::ipc::call_within(endpoint, req, FX_WAIT).map_err(|e| format!("the custody process: {e}"))?;
+    if answer.get("ok") == Some(&Value::Bool(true)) {
+        Ok(answer)
+    } else {
+        Err(answer
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("the custody process refused")
+            .to_string())
+    }
+}
+
+/// The production [`PermitSigner`]: the custody process on this host signs with the permit key only it holds, over
+/// its control socket; the custody isolation fact is read for every permit.
+pub struct FxPermitSigner {
+    pub endpoint: Endpoint,
+    pub isolation: Box<dyn Fn() -> CustodyIsolation + Send + Sync>,
+}
+
+impl PermitSigner for FxPermitSigner {
+    fn custody(&self) -> &'static str {
+        match (self.isolation)() {
+            CustodyIsolation::Isolated => "isolated",
+            CustodyIsolation::SharedUser => "shared_user",
+        }
+    }
+
+    fn sign(&self, permit: &Permit) -> Result<String, String> {
+        let answer = fx_call(&self.endpoint, &json!({"op": "sign-permit", "permit": permit}))?;
+        answer
+            .get("signature")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "the custody process answered no signature".to_string())
+    }
 }
 
 /// A signed permit.
@@ -122,8 +194,115 @@ pub fn issue(
         nonce,
         epoch: req.epoch,
     };
-    let signature = signer.sign(&signing_bytes(&permit)).map_err(IssueError::Signer)?;
+    let signature = signer.sign(&permit).map_err(IssueError::Signer)?;
     Ok(SignedPermit { permit, signature })
+}
+
+/// A permit for `payload` that consumes no approval, for the one caller whose policy skips the owner's tap: a fleet
+/// release under build mode (`crate::release::build_mode`, a recorded setting that ends with the compat window). The
+/// tier is classified and the custody rule applied exactly as in [`issue`]; the source says build mode, and the nonce
+/// is derived from the payload and `now`.
+pub fn issue_build_mode(
+    signer: &dyn PermitSigner,
+    payload: &Value,
+    profile: &TargetProfile,
+    epoch: u64,
+    now: TsUs,
+) -> Result<SignedPermit, IssueError> {
+    let req = PermitRequest {
+        payload: payload.clone(),
+        profile: profile.clone(),
+        attempt: 0,
+        fences: BTreeMap::new(),
+        epoch,
+    };
+    let tier = classify_request(&req)?;
+    may_issue(tier, signer.custody())?;
+    let (effect_type, _, _) = payload_parts(payload).map_err(|e| IssueError::Payload(format!("{e:?}")))?;
+    let payload_sha256 = kordlet_domain::approval::payload_sha256(payload);
+    let nonce = kordlet_types::hash::sha256_hex(format!("{BUILD_MODE_SOURCE}\0{}\0{payload_sha256}", now.0).as_bytes())
+        [..32]
+        .to_string();
+    let permit = Permit {
+        effect: effect_type,
+        payload_sha256,
+        attempt: 0,
+        fences: BTreeMap::new(),
+        source: BUILD_MODE_SOURCE.into(),
+        not_before_us: now.0,
+        expires_at_us: now.0 + PERMIT_TTL_US,
+        nonce,
+        epoch,
+    };
+    let signature = signer.sign(&permit).map_err(IssueError::Signer)?;
+    Ok(SignedPermit { permit, signature })
+}
+
+/// The approvals service the controller runs when the custody process's socket is configured: permits through
+/// [`issue`] with its signer, approval requests, both submitted to the one writer as [`ACTOR`]. Blocking: call it
+/// from a blocking thread (an admin connection, `spawn_blocking`), never from the runtime's own workers.
+pub struct ApprovalsService {
+    signer: Box<dyn PermitSigner + Send + Sync>,
+    handle: crate::Handle,
+    rt: tokio::runtime::Handle,
+}
+
+impl ApprovalsService {
+    pub fn new(signer: Box<dyn PermitSigner + Send + Sync>, handle: crate::Handle, rt: tokio::runtime::Handle) -> Self {
+        ApprovalsService { signer, handle, rt }
+    }
+
+    /// The signer permits are signed with.
+    pub fn signer(&self) -> &dyn PermitSigner {
+        &*self.signer
+    }
+
+    /// The controller's write epoch, which every permit names.
+    pub fn epoch(&self) -> u64 {
+        self.handle
+            .journal()
+            .readers()
+            .epoch()
+            .ok()
+            .and_then(|e| u64::try_from(e).ok())
+            .unwrap_or(0)
+    }
+
+    /// The controller's clock now.
+    pub fn now(&self) -> TsUs {
+        self.handle.now()
+    }
+
+    fn submit(&self, cmd: Cmd) -> Result<kordlet_domain::Reply, String> {
+        let sub = kordlet_domain::Submission::new(
+            kordlet_domain::Command::Approval(cmd),
+            kordlet_domain::Actor::new(ACTOR),
+        );
+        let handle = self.handle.clone();
+        match self
+            .rt
+            .block_on(async move { tokio::time::timeout(SUBMIT_TIMEOUT, handle.submit_detailed(sub)).await })
+        {
+            Ok(Ok(kordlet_domain::Reply::RejectedAfterCommit(r))) => Err(format!("rejected: {}", r.status())),
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("the writer did not answer in time".into()),
+        }
+    }
+
+    /// Issues a permit for `req` ([`issue`]).
+    pub fn issue(&self, req: &PermitRequest) -> Result<SignedPermit, IssueError> {
+        let now = self.now();
+        issue(&*self.signer, req, now, &mut |cmd| self.submit(cmd))
+    }
+
+    /// Asks the owner for an approval: answers its id (the pending one when the same payload is pending already).
+    pub fn request(&self, args: RequestArgs) -> Result<String, String> {
+        match self.submit(Cmd::Request(Box::new(args)))? {
+            kordlet_domain::Reply::Approval(ApprovalReply::Requested { id, .. }) => Ok(id),
+            _ => Err("unexpected reply".into()),
+        }
+    }
 }
 
 /// Registration point: the projections this module contributes.
@@ -136,10 +315,25 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
 }
 
-/// Registration point: starts this module's service, or returns `None` when it has nothing to run.
+/// Registration point: with the custody process's socket configured, the [`ApprovalsService`] as this module's state
+/// (no task of its own runs: the task waits until shutdown). Without it `None`.
 pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
-    let _ = deps;
-    None
+    let socket = deps.config.fx_socket.clone()?;
+    let journal = deps.handle.journal().clone();
+    let signer = FxPermitSigner {
+        endpoint: Endpoint::Unix(socket),
+        isolation: Box::new(move || crate::release::custody_now(&journal)),
+    };
+    let state: Arc<ApprovalsService> = Arc::new(ApprovalsService::new(
+        Box::new(signer),
+        deps.handle.clone(),
+        tokio::runtime::Handle::current(),
+    ));
+    Some(crate::ServiceHandle {
+        name: SERVICE,
+        state: Some(state),
+        task: tokio::spawn(std::future::pending::<()>()),
+    })
 }
 
 #[cfg(test)]
@@ -161,8 +355,8 @@ mod tests {
         fn custody(&self) -> &'static str {
             self.custody
         }
-        fn sign(&self, bytes: &[u8]) -> Result<String, String> {
-            Ok(self.signer.sign(PERMIT, bytes).to_hex())
+        fn sign(&self, permit: &Permit) -> Result<String, String> {
+            Ok(self.signer.sign(PERMIT, &signing_bytes(permit)).to_hex())
         }
     }
 
@@ -324,5 +518,70 @@ mod tests {
             issue(&fx, &req(probe), TsUs(1), &mut automatic).is_ok(),
             "tier 0 is unaffected"
         );
+    }
+
+    // A build-mode permit consumes no approval but keeps every other rule: the tier is classified from the payload, a
+    // shared_user host gets none (the refusal names the owner action), and the permit names build mode as its source.
+    #[test]
+    fn a_build_mode_permit_keeps_the_custody_rule_and_names_its_source() {
+        let payload = json!({"effect_type": "release.sign", "targets": ["release:fleet"],
+            "params": {"manifest_sha256": "ab".repeat(32)}});
+        let shared = Fx {
+            signer: Signer::from_seed(&[7; 32]),
+            custody: "shared_user",
+        };
+        let refused = issue_build_mode(&shared, &payload, &profile(), 2, TsUs(10)).unwrap_err();
+        assert!(refused.to_string().contains("Owner action"), "{refused}");
+        let isolated = Fx {
+            signer: Signer::from_seed(&[7; 32]),
+            custody: "isolated",
+        };
+        let permit = issue_build_mode(&isolated, &payload, &profile(), 2, TsUs(10)).unwrap();
+        assert_eq!(permit.permit.source, BUILD_MODE_SOURCE);
+        assert_eq!(permit.permit.effect, "release.sign");
+        assert_eq!(permit.permit.epoch, 2);
+        assert_eq!(
+            permit.permit.payload_sha256,
+            kordlet_domain::approval::payload_sha256(&payload)
+        );
+        assert!(verify(
+            &isolated.signer.public_key(),
+            PERMIT,
+            &signing_bytes(&permit.permit),
+            &Signature::from_hex(&permit.signature).unwrap()
+        ));
+        assert_eq!(
+            classify_request(&req(payload)).unwrap(),
+            Tier::T3,
+            "signing a fleet release is tier 3"
+        );
+    }
+
+    // The production signer reports the custody fact it reads, and an fx that is not there signs nothing.
+    #[test]
+    fn the_fx_signer_reads_the_custody_fact_and_needs_fx() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = FxPermitSigner {
+            endpoint: Endpoint::Unix(dir.path().join("absent.sock")),
+            isolation: Box::new(|| CustodyIsolation::SharedUser),
+        };
+        assert_eq!(signer.custody(), "shared_user");
+        let isolated = FxPermitSigner {
+            isolation: Box::new(|| CustodyIsolation::Isolated),
+            ..signer
+        };
+        assert_eq!(isolated.custody(), "isolated");
+        let permit = Permit {
+            effect: "release.sign".into(),
+            payload_sha256: "a".repeat(64),
+            attempt: 0,
+            fences: BTreeMap::new(),
+            source: "approval:ap-1".into(),
+            not_before_us: 1,
+            expires_at_us: 2,
+            nonce: "n".repeat(32),
+            epoch: 1,
+        };
+        assert!(isolated.sign(&permit).unwrap_err().contains("custody process"));
     }
 }

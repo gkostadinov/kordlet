@@ -15,6 +15,8 @@
 //! | `{"op": "hub-reopen-adoption", "reason"}` | `{"ok": true, "adoption_open": true}` (the owner's rollback to H3) |
 //! | `{"op": "publish-release", "channel": "staging", "signed", "artifacts"}` | `{"ok": true, "manifest_sha256"}` |
 //! | `{"op": "sign-release", "request"}` | `{"ok": true, "signed"}` (`crate::release::sign_fleet`) |
+//! | `{"op": "custody-keys"}` | `{"ok": true, "custody_isolation", "epoch", "controller_epoch", "fleet", "permit"}` (`crate::release::custody_op`) |
+//! | `{"op": "custody-key-init", "key": "fleet"\|"permit"}` | `{"ok": true, "key", "public_key", "fingerprint"}` |
 //!
 //! A failure answers `{"ok": false, "error": "<cause>"}`.
 //!
@@ -105,6 +107,8 @@ pub const SERVICE: &str = "admin_sock";
 pub const ENDPOINT_NAME: &str = "admin";
 /// How long an admin command waits for the writer.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a release or custody-key command waits: it asks the custody process and the writer in turn.
+pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// The eval channel's name inside the run directory.
 pub const EVAL_ENDPOINT_NAME: &str = "eval";
@@ -777,13 +781,24 @@ pub fn handle_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value)
                 Err(_) => error("the writer did not answer in time"),
             }
         }
-        "publish-release" | "sign-release" => {
+        "publish-release" | "sign-release" | "custody-keys" | "custody-key-init" => {
             let journal = handle.journal().clone();
             let now = journal.clock().now();
             let req = req.clone();
+            let fx_socket = handle.config().fx_socket.clone();
+            let approvals = handle
+                .service_state(crate::approvals_svc::SERVICE)
+                .and_then(|s| s.downcast::<crate::approvals_svc::ApprovalsService>().ok());
+            let custody_op = op.starts_with("custody-");
             match rt.block_on(tokio::time::timeout(
-                COMMAND_TIMEOUT,
-                tokio::task::spawn_blocking(move || crate::release::admin_op(&journal, &req, now)),
+                RELEASE_TIMEOUT,
+                tokio::task::spawn_blocking(move || {
+                    if custody_op {
+                        return crate::release::custody_op(&journal, fx_socket.as_deref(), &req);
+                    }
+                    let ports = crate::release::FleetPorts::of(&journal, fx_socket.as_deref(), approvals);
+                    crate::release::admin_op(&journal, &req, now, &ports)
+                }),
             )) {
                 Ok(Ok(reply)) => reply,
                 Ok(Err(e)) => error(e),

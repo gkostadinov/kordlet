@@ -9,6 +9,22 @@
 //!   approved `release_sign` approval is bound to the manifest's hash, unless the private setting
 //!   `rollout.build_mode` is true while the compat window is open (build mode skips the tap and nothing else).
 //!
+//! **Signing in custody.** In production the custody port is the controller's custody process (`kordlet fx`, its
+//! child on this host, [`FxCustody`]), which holds the fleet key in its custody store and never lets it out
+//! (`kordlet_worker::fx::SigningKeys`). The approval becomes a permit first ([`Approvals`], the approvals service
+//! `crate::approvals_svc`): the domain's `Authorize` consumes the accepted `release_sign` approval bound to the
+//! manifest's payload (`ReleaseManifest::sign_payload`, tier 3), and `fx` signs that permit with its permit key. `fx`
+//! then signs the manifest only on that permit, for exactly that payload, once. Under build mode the permit names
+//! build mode as its source and consumes no approval. Without an accepted approval the request asks the owner for one
+//! (a pending `release_sign` approval on the subject `release:fleet`, superseding an earlier manifest's) and is
+//! refused; the owner accepts it with a passkey and runs `kordlet admin sign-release` again within 15 minutes.
+//!
+//! **The keys.** The owner makes the fleet key and the permit key inside `fx` with `kordlet admin custody fleet-key
+//! init` and `kordlet admin custody permit-key init` ([`custody_op`]), refused unless custody isolation is `isolated`.
+//! Only their public halves and fingerprints are answered and kept, in the settings [`FLEET_KEY_KEY`] and
+//! [`PERMIT_KEY_KEY`]; workers pin the fleet key's public half (`[release] public_key`), served to them and the owner
+//! at `GET /api/v2/release/key`.
+//!
 //! Publishing checks every binary against its manifest entry and puts it in the content-addressed store. The
 //! published manifest of a channel is a setting; `release.published` and `release.signing_refused` are journaled.
 //!
@@ -22,16 +38,21 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use kordlet_domain::command::approval::RequestArgs;
+use kordlet_domain::tier::{TargetProfile, Tier};
 use kordlet_journal::Journal;
 use kordlet_journal::cas::Sha256;
 use kordlet_journal::settings::COMPAT_WINDOW_OPEN;
+use kordlet_net::ipc::Endpoint;
 use kordlet_secrets::custody::{CustodyCheck, CustodyIsolation};
 use kordlet_types::events::release::{
     CustodyChecked, Published, ReleaseEvent, ReleaseManifest, SignedManifest, SignedRollback, SigningRefused,
 };
 use kordlet_types::{Event, NewEvent, TsUs};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+
+use crate::approvals_svc::{ApprovalsService, IssueError, PermitRequest, SignedPermit, fx_call, issue_build_mode};
 
 /// The channels.
 pub const CHANNELS: [&str; 2] = ["staging", "fleet"];
@@ -47,6 +68,17 @@ pub const ROLLBACKS_KEY: &str = "release.rollbacks";
 pub const APPROVAL_KIND: &str = "release_sign";
 /// The largest binary published.
 pub const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+/// The setting that holds the fleet key's public half and fingerprint (`{public_key, fingerprint}`).
+pub const FLEET_KEY_KEY: &str = "release.fleet_key";
+/// The setting that holds the permit key's public half and fingerprint.
+pub const PERMIT_KEY_KEY: &str = "approvals.permit_key";
+/// The subject of every `release_sign` approval: a new manifest's request supersedes a pending earlier one.
+pub const APPROVAL_SUBJECT: &str = "release:fleet";
+/// How long a `release_sign` approval stays pending.
+pub const APPROVAL_TTL_S: i64 = 24 * 3_600;
+/// What the owner does to reach custody isolation `isolated`.
+pub const OWNER_ACTION: &str = "Owner action: run the controller, its custody process and the eval role as an OS user \
+     that no agent runs as, with private custody and eval directories (docs/v2/security.md, Custody isolation)";
 
 /// The setting that holds a channel's published manifest.
 pub fn channel_key(channel: &str) -> String {
@@ -96,26 +128,90 @@ pub struct SignRequest {
 /// The custody store: its isolation, and the fleet key that signs inside it.
 pub trait Custody {
     fn isolation(&self) -> CustodyIsolation;
-    /// Signs `bytes` under `kordlet/release/v1` with the fleet key; answers the signature in hex.
-    fn sign(&self, bytes: &[u8]) -> Result<String, String>;
+    /// Whether the custody process can sign now (it holds the fleet and permit keys, for this epoch): checked before
+    /// an approval is spent.
+    fn ready(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Signs `manifest` under `kordlet/release/v1` with the fleet key, on `permit` (for its sign payload); answers the
+    /// signature in hex.
+    fn sign(&self, manifest: &ReleaseManifest, permit: &SignedPermit) -> Result<String, String>;
 }
 
-/// Answers whether an approval of `kind` bound to `subject` is approved.
+/// The permits a fleet signing needs (the approvals service, [`ApprovalsService`], in production).
 pub trait Approvals {
-    fn approved(&self, kind: &str, subject: &str) -> bool;
+    /// The permit of the accepted `release_sign` approval bound to `payload`, which it consumes.
+    /// [`IssueError::Authority`] when none is accepted.
+    fn permit(&self, payload: &Value) -> Result<SignedPermit, IssueError>;
+    /// A permit for `payload` under build mode, consuming no approval.
+    fn build_mode_permit(&self, payload: &Value) -> Result<SignedPermit, IssueError>;
+    /// Asks the owner for the `release_sign` approval of `payload`; answers its id.
+    fn ask_owner(&self, payload: &Value, preview: &str) -> Result<String, String>;
 }
 
-/// No approvals system: nothing is approved.
+/// What no approvals service grants.
+const NO_SERVICE: &str =
+    "no approvals service runs: the controller has no custody process socket ([custody] fx_socket)";
+
+/// No approvals service: no permit is issued.
 pub struct NoApprovals;
 
 impl Approvals for NoApprovals {
-    fn approved(&self, _kind: &str, _subject: &str) -> bool {
-        false
+    fn permit(&self, _payload: &Value) -> Result<SignedPermit, IssueError> {
+        Err(IssueError::Signer(NO_SERVICE.into()))
+    }
+
+    fn build_mode_permit(&self, _payload: &Value) -> Result<SignedPermit, IssueError> {
+        Err(IssueError::Signer(NO_SERVICE.into()))
+    }
+
+    fn ask_owner(&self, _payload: &Value, _preview: &str) -> Result<String, String> {
+        Err(NO_SERVICE.into())
     }
 }
 
-/// The production custody port until the custody process holds a fleet key: the isolation the local check found,
-/// and no key, so every fleet signing is refused.
+/// The profile of the release target: anything undeclared is tier 3.
+fn release_profile() -> TargetProfile {
+    TargetProfile {
+        read_only: Vec::new(),
+        mutating: Vec::new(),
+        mutating_tier: Tier::T3,
+        highest: Tier::T3,
+    }
+}
+
+impl Approvals for ApprovalsService {
+    fn permit(&self, payload: &Value) -> Result<SignedPermit, IssueError> {
+        self.issue(&PermitRequest {
+            payload: payload.clone(),
+            profile: release_profile(),
+            attempt: 0,
+            fences: BTreeMap::new(),
+            epoch: self.epoch(),
+        })
+    }
+
+    fn build_mode_permit(&self, payload: &Value) -> Result<SignedPermit, IssueError> {
+        issue_build_mode(self.signer(), payload, &release_profile(), self.epoch(), self.now())
+    }
+
+    fn ask_owner(&self, payload: &Value, preview: &str) -> Result<String, String> {
+        self.request(RequestArgs {
+            kind: APPROVAL_KIND.into(),
+            tier: Tier::T3,
+            subject: APPROVAL_SUBJECT.into(),
+            payload: payload.clone(),
+            preview: preview.into(),
+            targets: Vec::new(),
+            blast_radius: "fleet".into(),
+            requested_by: "admin".into(),
+            ttl_s: APPROVAL_TTL_S,
+        })
+    }
+}
+
+/// The custody port without a custody process socket: the isolation the local check found, and no key, so every
+/// fleet signing is refused.
 pub struct LocalCustody(pub CustodyCheck);
 
 impl Custody for LocalCustody {
@@ -123,9 +219,105 @@ impl Custody for LocalCustody {
         self.0.isolation
     }
 
-    fn sign(&self, _bytes: &[u8]) -> Result<String, String> {
-        Err("the custody store holds no fleet key".to_string())
+    fn sign(&self, _manifest: &ReleaseManifest, _permit: &SignedPermit) -> Result<String, String> {
+        Err("the controller has no custody process socket ([custody] fx_socket), so no fleet key signs".to_string())
     }
+}
+
+/// The production custody port: the custody process on this host over its control socket, holding the fleet key.
+pub struct FxCustody {
+    pub endpoint: Endpoint,
+    pub isolation: CustodyIsolation,
+    /// The controller's write epoch, which `fx` must serve.
+    pub epoch: u64,
+}
+
+impl FxCustody {
+    /// The public half of the fleet key `fx` holds, checking that it holds the permit key too and serves this epoch.
+    fn fleet_key(&self) -> Result<kordlet_secrets::PublicKey, String> {
+        let keys = fx_call(&self.endpoint, &json!({"op": "keys"}))?;
+        let public = |name: &str| {
+            keys.get(name)
+                .and_then(|k| k.get("public_key"))
+                .and_then(Value::as_str)
+                .and_then(kordlet_secrets::PublicKey::from_hex)
+        };
+        let fleet = public("fleet").ok_or(
+            "the custody process holds no fleet key; the owner makes it with `kordlet admin custody fleet-key init`",
+        )?;
+        public("permit").ok_or(
+            "the custody process holds no permit key; the owner makes it with `kordlet admin custody permit-key init`",
+        )?;
+        let epoch = keys.get("epoch").and_then(Value::as_u64);
+        if epoch != Some(self.epoch) {
+            return Err(format!(
+                "the custody process serves epoch {}, the controller writes epoch {}; the owner sets `epoch = {}` in \
+                 the custody process's configuration",
+                epoch.map_or("unknown".to_string(), |e| e.to_string()),
+                self.epoch,
+                self.epoch
+            ));
+        }
+        Ok(fleet)
+    }
+}
+
+impl Custody for FxCustody {
+    fn isolation(&self) -> CustodyIsolation {
+        self.isolation
+    }
+
+    fn ready(&self) -> Result<(), String> {
+        self.fleet_key().map(|_| ())
+    }
+
+    fn sign(&self, manifest: &ReleaseManifest, permit: &SignedPermit) -> Result<String, String> {
+        let fleet = self.fleet_key()?;
+        let answer = fx_call(
+            &self.endpoint,
+            &json!({"op": "sign-release", "manifest": manifest, "permit": permit.permit,
+                "signature": permit.signature}),
+        )?;
+        let signature = answer
+            .get("signature")
+            .and_then(Value::as_str)
+            .ok_or("the custody process answered no signature")?;
+        // What comes back must verify under the key workers pin, or nothing is published.
+        let verifies = kordlet_secrets::Signature::from_hex(signature).is_some_and(|sig| {
+            kordlet_secrets::verify(&fleet, kordlet_secrets::sign::RELEASE, &manifest.signing_bytes(), &sig)
+        });
+        if !verifies {
+            return Err("the custody process's signature does not verify under its fleet key".into());
+        }
+        Ok(signature.to_string())
+    }
+}
+
+/// The custody isolation fact now: `isolated` only when a fresh local check says so and so does the journaled fact,
+/// when one is recorded.
+pub fn custody_now(journal: &Journal) -> CustodyIsolation {
+    let fresh = local_custody(journal.dir()).isolation;
+    let recorded = journal
+        .readers()
+        .setting(CUSTODY_KEY)
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_value::<CustodyCheck>(v).ok())
+        .map(|c| c.isolation);
+    match (fresh, recorded) {
+        (CustodyIsolation::Isolated, None | Some(CustodyIsolation::Isolated)) => CustodyIsolation::Isolated,
+        _ => CustodyIsolation::SharedUser,
+    }
+}
+
+/// The controller's write epoch.
+pub fn epoch_of(journal: &Journal) -> u64 {
+    journal
+        .readers()
+        .epoch()
+        .ok()
+        .and_then(|e| u64::try_from(e).ok())
+        .unwrap_or(0)
 }
 
 fn check_channel(channel: &str) -> Result<(), ReleaseError> {
@@ -284,7 +476,9 @@ pub fn build_mode(journal: &Journal) -> Result<bool, ReleaseError> {
 /// Every reason a fleet request fails its checks, before any approval or signing.
 fn fleet_checks(req: &SignRequest, custody: &dyn Custody) -> Result<(), String> {
     if custody.isolation() != CustodyIsolation::Isolated {
-        return Err("custody isolation is shared_user: fleet releases are not signed on this host".into());
+        return Err(format!(
+            "custody isolation is shared_user: fleet releases are not signed on this host. {OWNER_ACTION}"
+        ));
     }
     let build = &req.build;
     if build.branch != "main" || !build.ci_passed {
@@ -318,15 +512,40 @@ pub fn sign_fleet(
     now: TsUs,
 ) -> Result<SignedManifest, ReleaseError> {
     let sha = req.manifest.sha256();
+    let payload = req.manifest.sign_payload();
     let outcome = (|| -> Result<(SignedManifest, bool), String> {
         fleet_checks(req, custody)?;
-        let approved = approvals.approved(APPROVAL_KIND, &sha);
-        let build_mode = !approved && build_mode(journal).map_err(|e| e.to_string())?;
-        if !approved && !build_mode {
-            return Err("no approved release_sign approval is bound to this manifest".into());
-        }
+        custody.ready()?;
+        // The binaries are checked before an approval is spent on them.
         store_artifacts(journal, &req.manifest, &req.artifacts).map_err(|e| e.to_string())?;
-        let signature = custody.sign(&req.manifest.signing_bytes())?;
+        let (permit, build_mode) = match approvals.permit(&payload) {
+            Ok(permit) => (permit, false),
+            Err(IssueError::Authority(why)) => {
+                if build_mode(journal).map_err(|e| e.to_string())? {
+                    let permit = approvals.build_mode_permit(&payload).map_err(|e| e.to_string())?;
+                    (permit, true)
+                } else {
+                    let preview = format!(
+                        "Sign fleet release {} (sequence {}, manifest {})",
+                        req.manifest.version,
+                        req.manifest.sequence,
+                        &sha[..16]
+                    );
+                    return Err(match approvals.ask_owner(&payload, &preview) {
+                        Ok(id) => format!(
+                            "no accepted release_sign approval is bound to this manifest ({why}). Approval {id} asks \
+                             the owner: accept it with a passkey, then run sign-release again within 15 minutes"
+                        ),
+                        Err(e) => format!(
+                            "no accepted release_sign approval is bound to this manifest ({why}), and none could be \
+                             requested: {e}"
+                        ),
+                    });
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let signature = custody.sign(&req.manifest, &permit)?;
         Ok((
             SignedManifest {
                 manifest: req.manifest.clone(),
@@ -433,9 +652,129 @@ pub fn record_custody(journal: &Journal, check: CustodyCheck, now: TsUs) -> Resu
     Ok(check.isolation)
 }
 
+/// The ports a fleet signing goes through: the custody process and the approvals service when the controller has the
+/// custody process's socket, else [`LocalCustody`] and [`NoApprovals`], which sign nothing.
+pub struct FleetPorts {
+    pub custody: Box<dyn Custody + Send>,
+    pub approvals: Box<dyn Approvals + Send>,
+}
+
+impl FleetPorts {
+    /// The ports of a controller: `fx_socket` is `[custody] fx_socket`, `approvals` the running approvals service.
+    pub fn of(
+        journal: &Journal,
+        fx_socket: Option<&Path>,
+        approvals: Option<std::sync::Arc<ApprovalsService>>,
+    ) -> FleetPorts {
+        struct Shared(std::sync::Arc<ApprovalsService>);
+        impl Approvals for Shared {
+            fn permit(&self, payload: &Value) -> Result<SignedPermit, IssueError> {
+                self.0.permit(payload)
+            }
+            fn build_mode_permit(&self, payload: &Value) -> Result<SignedPermit, IssueError> {
+                self.0.build_mode_permit(payload)
+            }
+            fn ask_owner(&self, payload: &Value, preview: &str) -> Result<String, String> {
+                self.0.ask_owner(payload, preview)
+            }
+        }
+        let custody: Box<dyn Custody + Send> = match fx_socket {
+            Some(socket) => Box::new(FxCustody {
+                endpoint: Endpoint::Unix(socket.to_path_buf()),
+                isolation: custody_now(journal),
+                epoch: epoch_of(journal),
+            }),
+            None => Box::new(LocalCustody(local_custody(journal.dir()))),
+        };
+        let approvals: Box<dyn Approvals + Send> = match approvals {
+            Some(service) => Box::new(Shared(service)),
+            None => Box::new(NoApprovals),
+        };
+        FleetPorts { custody, approvals }
+    }
+}
+
+/// The custody-key ops of the admin socket, relayed to the custody process at `fx_socket`:
+///
+/// - `{"op": "custody-keys"}` answers custody isolation and the public half and fingerprint of each key the custody
+///   process holds (`null` for one it does not), and keeps them in [`FLEET_KEY_KEY`] and [`PERMIT_KEY_KEY`];
+/// - `{"op": "custody-key-init", "key": "fleet"|"permit"}` makes that key inside the custody process, refused unless
+///   custody isolation is `isolated` (the refusal names the owner action) and when the key exists already; it answers
+///   only the public half and fingerprint. Blocking.
+pub fn custody_op(journal: &Journal, fx_socket: Option<&Path>, req: &Value) -> Value {
+    let fail = |e: &dyn std::fmt::Display| json!({"ok": false, "error": e.to_string()});
+    let Some(socket) = fx_socket else {
+        return fail(&"the controller has no custody process socket ([custody] fx_socket)");
+    };
+    let endpoint = Endpoint::Unix(socket.to_path_buf());
+    let isolation = custody_now(journal);
+    let keep = |name: &str, key: &Value| -> Result<(), ReleaseError> {
+        let setting = match name {
+            "fleet" => FLEET_KEY_KEY,
+            "permit" => PERMIT_KEY_KEY,
+            _ => return Ok(()),
+        };
+        if key.is_null() || journal.readers().setting(setting)?.as_ref() == Some(key) {
+            return Ok(());
+        }
+        let key = key.clone();
+        journal
+            .writer()
+            .submit(move |tx| tx.put_setting(setting, &key))
+            .wait()
+            .map(|_| ())
+            .map_err(|e| ReleaseError::Storage(e.to_string()))
+    };
+    match req.get("op").and_then(Value::as_str) {
+        Some("custody-keys") => {
+            let keys = match fx_call(&endpoint, &json!({"op": "keys"})) {
+                Ok(k) => k,
+                Err(e) => return fail(&e),
+            };
+            for name in ["fleet", "permit"] {
+                if let Err(e) = keep(name, &keys[name]) {
+                    return fail(&e);
+                }
+            }
+            json!({"ok": true, "custody_isolation": isolation, "epoch": keys["epoch"],
+                "controller_epoch": epoch_of(journal), "fleet": keys["fleet"], "permit": keys["permit"]})
+        }
+        Some("custody-key-init") => {
+            let Some(name) = req
+                .get("key")
+                .and_then(Value::as_str)
+                .filter(|k| ["fleet", "permit"].contains(k))
+            else {
+                return fail(&"custody-key-init names the key: fleet or permit");
+            };
+            if isolation != CustodyIsolation::Isolated {
+                return fail(&format!(
+                    "custody isolation is shared_user: no {name} key is made on this host. {OWNER_ACTION}"
+                ));
+            }
+            let made = match fx_call(&endpoint, &json!({"op": "key-init", "key": name})) {
+                Ok(m) => m,
+                Err(e) => return fail(&e),
+            };
+            let key = json!({"public_key": made["public_key"], "fingerprint": made["fingerprint"]});
+            if let Err(e) = keep(name, &key) {
+                return fail(&e);
+            }
+            json!({"ok": true, "key": name, "public_key": key["public_key"], "fingerprint": key["fingerprint"]})
+        }
+        _ => fail(&"unknown custody op"),
+    }
+}
+
+/// The fleet key's public half and fingerprint as the custody process answered them (`{public_key, fingerprint}`),
+/// for workers to pin; `None` before the owner made it.
+pub fn fleet_key(journal: &Journal) -> Result<Option<Value>, ReleaseError> {
+    Ok(journal.readers().setting(FLEET_KEY_KEY)?)
+}
+
 /// The admin-socket ops of this service: `publish-release` (`{channel: "staging", signed, artifacts}`) and
-/// `sign-release` (`{request}`). Blocking.
-pub fn admin_op(journal: &Journal, req: &Value, now: TsUs) -> Value {
+/// `sign-release` (`{request}`), signed through `fleet`. Blocking.
+pub fn admin_op(journal: &Journal, req: &Value, now: TsUs, fleet: &FleetPorts) -> Value {
     let fail = |e: &dyn std::fmt::Display| serde_json::json!({"ok": false, "error": e.to_string()});
     match req.get("op").and_then(Value::as_str) {
         Some("publish-release") => {
@@ -462,8 +801,7 @@ pub fn admin_op(journal: &Journal, req: &Value, now: TsUs) -> Value {
                 Some(Ok(r)) => r,
                 _ => return fail(&"the request has no sign request"),
             };
-            let custody = LocalCustody(local_custody(journal.dir()));
-            match sign_fleet(journal, &request, &custody, &NoApprovals, "admin", now) {
+            match sign_fleet(journal, &request, &*fleet.custody, &*fleet.approvals, "admin", now) {
                 Ok(signed) => serde_json::json!({"ok": true, "signed": signed}),
                 Err(e) => fail(&e),
             }
@@ -540,16 +878,61 @@ mod tests {
         fn isolation(&self) -> CustodyIsolation {
             self.isolation
         }
-        fn sign(&self, bytes: &[u8]) -> Result<String, String> {
+        fn sign(&self, manifest: &ReleaseManifest, permit: &SignedPermit) -> Result<String, String> {
+            // A permit for exactly this manifest's payload, as fx checks it.
+            if permit.permit.payload_sha256 != kordlet_domain::approval::payload_sha256(&manifest.sign_payload()) {
+                return Err("the permit is for another manifest".into());
+            }
             self.signed.set(self.signed.get() + 1);
-            Ok(self.signer.sign(sign::RELEASE, bytes).to_hex())
+            Ok(self.signer.sign(sign::RELEASE, &manifest.signing_bytes()).to_hex())
         }
     }
 
-    struct Approved(String);
+    fn permit_for(payload: &Value, source: &str) -> SignedPermit {
+        SignedPermit {
+            permit: kordlet_domain::permit::Permit {
+                effect: kordlet_types::events::release::SIGN_EFFECT.into(),
+                payload_sha256: kordlet_domain::approval::payload_sha256(payload),
+                attempt: 0,
+                fences: BTreeMap::new(),
+                source: source.into(),
+                not_before_us: NOW.0,
+                expires_at_us: NOW.0 + 1,
+                nonce: "n".repeat(32),
+                epoch: 1,
+            },
+            signature: "00".repeat(64),
+        }
+    }
+
+    /// An approvals stand-in: the payload of the manifest whose hash it holds is approved; every other one is asked
+    /// of the owner.
+    struct Approved {
+        manifest_sha256: String,
+        asked: Cell<usize>,
+    }
+
+    fn approved(sha: String) -> Approved {
+        Approved {
+            manifest_sha256: sha,
+            asked: Cell::new(0),
+        }
+    }
+
     impl Approvals for Approved {
-        fn approved(&self, kind: &str, subject: &str) -> bool {
-            kind == APPROVAL_KIND && subject == self.0
+        fn permit(&self, payload: &Value) -> Result<SignedPermit, IssueError> {
+            if payload["params"]["manifest_sha256"] == self.manifest_sha256.as_str() {
+                Ok(permit_for(payload, "approval:ap-1"))
+            } else {
+                Err(IssueError::Authority("nothing covers this effect".into()))
+            }
+        }
+        fn build_mode_permit(&self, payload: &Value) -> Result<SignedPermit, IssueError> {
+            Ok(permit_for(payload, crate::approvals_svc::BUILD_MODE_SOURCE))
+        }
+        fn ask_owner(&self, _payload: &Value, _preview: &str) -> Result<String, String> {
+            self.asked.set(self.asked.get() + 1);
+            Ok("ap-2".into())
         }
     }
 
@@ -605,7 +988,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let j = journal(&dir.path().join("data"));
         let (req, key) = fixture(dir.path());
-        let approvals = Approved(req.manifest.sha256());
+        let approvals = approved(req.manifest.sha256());
         let signed = sign_fleet(&j, &req, &key, &approvals, "owner", NOW).unwrap();
         assert!(sign::verify(
             &key.signer.public_key(),
@@ -626,13 +1009,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let j = journal(&dir.path().join("data"));
         let (req, mut key) = fixture(dir.path());
-        let approvals = Approved(req.manifest.sha256());
+        let approvals = approved(req.manifest.sha256());
 
         key.isolation = CustodyIsolation::SharedUser;
-        assert!(sign_fleet(&j, &req, &key, &approvals, "owner", NOW).is_err());
+        let shared = sign_fleet(&j, &req, &key, &approvals, "owner", NOW).unwrap_err();
+        assert!(shared.to_string().contains("Owner action"), "{shared}");
         key.isolation = CustodyIsolation::Isolated;
 
-        // Without an approval and with build mode off.
+        // Without an approval and with build mode off: refused, and the owner is asked for one.
+        let unapproved = approved("another manifest".into());
+        let refused = sign_fleet(&j, &req, &key, &unapproved, "owner", NOW).unwrap_err();
+        assert!(
+            refused.to_string().contains("Approval ap-2 asks the owner"),
+            "{refused}"
+        );
+        assert_eq!(unapproved.asked.get(), 1);
         assert!(sign_fleet(&j, &req, &key, &NoApprovals, "owner", NOW).is_err());
 
         // Build mode on but a rebuild whose hash differs: still refused.
@@ -660,7 +1051,8 @@ mod tests {
         assert!(kinds(&j).iter().all(|k| k == "release.signing_refused"));
 
         // Build mode with matching hashes signs without the tap, and says so.
-        sign_fleet(&j, &req, &key, &NoApprovals, "owner", NOW).unwrap();
+        sign_fleet(&j, &req, &key, &unapproved, "owner", NOW).unwrap();
+        assert_eq!(unapproved.asked.get(), 1, "build mode asks nobody");
         let last = j.readers().events_after(0, 100).unwrap().pop().unwrap();
         assert_eq!(last.payload["build_mode"], Value::Bool(true));
     }
@@ -716,11 +1108,17 @@ mod tests {
         record_custody(&j, check, NOW).unwrap();
         record_custody(&j, check, NOW).unwrap();
         assert_eq!(kinds(&j), ["release.custody_checked"]);
+        let ports = FleetPorts::of(&j, None, None);
         let refused = admin_op(
             &j,
             &serde_json::json!({"op": "publish-release", "channel": "fleet"}),
             NOW,
+            &ports,
         );
         assert_eq!(refused["ok"], Value::Bool(false));
+        assert_eq!(custody_now(&j), CustodyIsolation::SharedUser);
+        // Without the custody process's socket nothing signs and no key is made.
+        let none = custody_op(&j, None, &serde_json::json!({"op": "custody-key-init", "key": "fleet"}));
+        assert_eq!(none["ok"], Value::Bool(false));
     }
 }

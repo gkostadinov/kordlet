@@ -124,3 +124,35 @@ async fn a_worker_downloads_the_published_staging_manifest_and_binary_and_a_brai
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, b"[]");
 }
+
+// The fleet key's public half, as the custody process answered it when the owner made it, is served to workers and
+// the owner for pinning; before that there is none, and a brain reads nothing.
+#[tokio::test]
+async fn the_fleet_keys_public_half_is_served_for_pinning() {
+    let rig = rig();
+    let router = app(rig.state(), Vec::new());
+    assert_eq!(
+        call(&router, "/api/v2/release/key", WORKER).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let public = Signer::from_seed(&[9; 32]).public_key().to_hex();
+    let key = serde_json::json!({"public_key": public, "fingerprint": "ab".repeat(16)});
+    let journal = rig.journal.clone();
+    let kept = key.clone();
+    tokio::task::spawn_blocking(move || {
+        journal
+            .writer()
+            .submit(move |tx| tx.put_setting(release::FLEET_KEY_KEY, &kept))
+            .wait()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let (status, body) = call(&router, "/api/v2/release/key", WORKER).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), key);
+    assert_eq!(
+        call(&router, "/api/v2/release/key", BRAIN).await.0,
+        StatusCode::FORBIDDEN
+    );
+}

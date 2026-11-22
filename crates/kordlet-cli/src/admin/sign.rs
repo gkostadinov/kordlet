@@ -5,7 +5,13 @@
 //!   controller and the canary worker trust that key. `--public-key` prints the key's public half to pin.
 //! - `--channel fleet` (the default): sends the unsigned manifest, the build and rebuild attestations and the binaries'
 //!   paths to the controller, which signs in custody or refuses (`kordlet_controller::release::sign_fleet`). No fleet
-//!   key is ever read here.
+//!   key is ever read here. Without an accepted `release_sign` approval the controller asks the owner for one and
+//!   refuses; once the owner accepted it with a passkey, the same command signs (within 15 minutes).
+//!
+//! `kordlet admin custody` makes and shows the controller's signing keys, which live in its custody process (`fx`):
+//! `fleet-key init` and `permit-key init` make a key there (refused unless custody isolation is `isolated`, and when
+//! the key exists already), `fleet-key show`, `permit-key show` and `status` show what the custody process holds.
+//! Each prints a public half and its fingerprint only; no private key passes through this process.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -67,6 +73,30 @@ pub fn command() -> Command {
                 .action(ArgAction::Append)
                 .help("A target's binary"),
         )
+}
+
+/// How long a release or custody command waits for the controller: it checks every binary and asks the custody
+/// process and the writer in turn.
+pub const CALL_WAIT: std::time::Duration = std::time::Duration::from_secs(160);
+
+/// [`super::pause::call`] with [`CALL_WAIT`].
+fn call(run_dir: &Path, request: &Value) -> Result<Value, Failure> {
+    let endpoint = kordlet_controller::admin_sock::endpoint(run_dir);
+    let answer = kordlet_net::ipc::call_within(&endpoint, request, CALL_WAIT).map_err(|e| {
+        Failure(format!(
+            "the controller did not answer on its admin socket in {} ({e}); is it running with this run directory?",
+            run_dir.display()
+        ))
+    })?;
+    if answer.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(answer)
+    } else {
+        let reason = answer
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("the controller refused the request");
+        Err(Failure(reason.to_string()))
+    }
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path, what: &str) -> Result<T, Failure> {
@@ -157,7 +187,7 @@ fn sign_release(matches: &ArgMatches) -> Result<(), Failure> {
         };
         json!({"op": "sign-release", "request": request})
     };
-    let answer: Value = super::pause::call(&target.run_dir, &request)?;
+    let answer: Value = call(&target.run_dir, &request)?;
     println!("{}", serde_json::to_string_pretty(&answer)?);
     Ok(())
 }
@@ -165,6 +195,89 @@ fn sign_release(matches: &ArgMatches) -> Result<(), Failure> {
 /// Runs the `sign-release` command.
 pub fn run(matches: &ArgMatches) -> ExitCode {
     config::finish("sign-release", sign_release(matches))
+}
+
+/// The `custody` command: `fleet-key init|show`, `permit-key init|show`, `status`.
+pub fn custody_command() -> Command {
+    let key = |name: &'static str, what: &'static str| {
+        Command::new(name)
+            .about(what)
+            .subcommand_required(true)
+            .arg_required_else_help(true)
+            .subcommand(Command::new("init").about(
+                "Make the key inside the custody process (once; refused unless custody isolation is isolated) and \
+                 print its public half and fingerprint",
+            ))
+            .subcommand(Command::new("show").about("Print the key's public half and fingerprint"))
+    };
+    config::target_args(Command::new("custody"))
+        .about("Make and show the signing keys the controller's custody process holds")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(key(
+            "fleet-key",
+            "The key that signs fleet releases; workers pin its public half ([release] public_key)",
+        ))
+        .subcommand(key(
+            "permit-key",
+            "The key that signs permits for effects and fleet releases",
+        ))
+        .subcommand(Command::new("status").about("Print custody isolation and both keys' public halves"))
+}
+
+/// The request a `custody` command line sends, and the key whose answer it prints (`None`: the whole status).
+pub fn custody_request(matches: &ArgMatches) -> Result<(Value, Option<&'static str>), Failure> {
+    match matches.subcommand() {
+        Some(("status", _)) => Ok((json!({"op": "custody-keys"}), None)),
+        Some((name @ ("fleet-key" | "permit-key"), sub)) => {
+            let key = if name == "fleet-key" { "fleet" } else { "permit" };
+            match sub.subcommand_name() {
+                Some("init") => Ok((json!({"op": "custody-key-init", "key": key}), Some(key))),
+                Some("show") => Ok((json!({"op": "custody-keys"}), Some(key))),
+                _ => Err(Failure(format!("custody {name} needs init or show"))),
+            }
+        }
+        _ => Err(Failure("custody needs fleet-key, permit-key or status".into())),
+    }
+}
+
+/// What a `custody` command prints of the controller's answer: for one key its public half and fingerprint (or that
+/// none is held), else the status. Nothing else of the answer is printed.
+pub fn custody_output(answer: &Value, key: Option<&str>) -> Value {
+    let pick = |k: &Value| json!({"public_key": k.get("public_key"), "fingerprint": k.get("fingerprint")});
+    match key {
+        Some(key) if answer.get("public_key").is_some() => json!({"key": key, "public_key": answer["public_key"],
+            "fingerprint": answer["fingerprint"]}),
+        Some(key) => match answer.get(key) {
+            Some(k) if !k.is_null() => {
+                let mut out = pick(k);
+                out["key"] = json!(key);
+                out
+            }
+            _ => json!({"key": key, "held": false}),
+        },
+        None => {
+            let held = |name: &str| match answer.get(name) {
+                Some(k) if !k.is_null() => pick(k),
+                _ => Value::Null,
+            };
+            json!({"custody_isolation": answer.get("custody_isolation"), "fx_epoch": answer.get("epoch"),
+                "controller_epoch": answer.get("controller_epoch"), "fleet": held("fleet"), "permit": held("permit")})
+        }
+    }
+}
+
+fn custody(matches: &ArgMatches) -> Result<(), Failure> {
+    let (request, key) = custody_request(matches)?;
+    let target = config::target(matches)?;
+    let answer = call(&target.run_dir, &request)?;
+    println!("{}", serde_json::to_string_pretty(&custody_output(&answer, key))?);
+    Ok(())
+}
+
+/// Runs the `custody` command.
+pub fn custody_run(matches: &ArgMatches) -> ExitCode {
+    config::finish("custody", custody(matches))
 }
 
 #[cfg(test)]
@@ -193,5 +306,67 @@ mod tests {
             &signed,
             &Signer::from_seed(&[8; 32]).public_key()
         ));
+    }
+
+    fn custody_matches(args: &[&str]) -> ArgMatches {
+        let mut argv = vec!["custody", "--data-dir", "/var/kordlet"];
+        argv.extend_from_slice(args);
+        custody_command().try_get_matches_from(argv).unwrap()
+    }
+
+    // Each custody command line sends one admin op; `init` makes the named key, `show` and `status` only read.
+    #[test]
+    fn the_custody_commands_send_one_op_each() {
+        let ops = |args: &[&str]| custody_request(&custody_matches(args)).unwrap();
+        assert_eq!(
+            ops(&["fleet-key", "init"]),
+            (json!({"op": "custody-key-init", "key": "fleet"}), Some("fleet"))
+        );
+        assert_eq!(
+            ops(&["permit-key", "init"]),
+            (json!({"op": "custody-key-init", "key": "permit"}), Some("permit"))
+        );
+        assert_eq!(
+            ops(&["fleet-key", "show"]),
+            (json!({"op": "custody-keys"}), Some("fleet"))
+        );
+        assert_eq!(ops(&["status"]), (json!({"op": "custody-keys"}), None));
+        assert!(
+            custody_command()
+                .try_get_matches_from(["custody", "fleet-key"])
+                .is_err()
+        );
+        assert!(
+            custody_command()
+                .try_get_matches_from(["custody", "staging-key", "init"])
+                .is_err()
+        );
+    }
+
+    // What a custody command prints is a public half and its fingerprint, or that no key is held: nothing else the
+    // controller answered.
+    #[test]
+    fn a_custody_command_prints_public_halves_only() {
+        let key = json!({"public_key": "aa".repeat(32), "fingerprint": "bb".repeat(16)});
+        let made = json!({"ok": true, "key": "fleet", "public_key": key["public_key"], "fingerprint": key["fingerprint"],
+            "extra": "not printed"});
+        assert_eq!(
+            custody_output(&made, Some("fleet")),
+            json!({"key": "fleet", "public_key": key["public_key"], "fingerprint": key["fingerprint"]})
+        );
+        let status = json!({"ok": true, "custody_isolation": "isolated", "epoch": 2, "controller_epoch": 2,
+            "fleet": key, "permit": null});
+        assert_eq!(
+            custody_output(&status, Some("fleet")),
+            json!({"key": "fleet", "public_key": key["public_key"], "fingerprint": key["fingerprint"]})
+        );
+        assert_eq!(
+            custody_output(&status, Some("permit")),
+            json!({"key": "permit", "held": false})
+        );
+        let all = custody_output(&status, None);
+        assert_eq!(all["custody_isolation"], "isolated");
+        assert_eq!(all["fleet"], key);
+        assert!(all["permit"].is_null());
     }
 }

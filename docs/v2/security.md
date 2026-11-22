@@ -301,6 +301,16 @@ records `custody_isolation`: `isolated` when the custody store belongs to an OS 
 that host, and a canary on every bypass enrollment fails to read it; otherwise `shared_user`. On a `shared_user`
 host the controller issues no tier 2 or 3 permit, signs no fleet release, and holds no provider key of its own.
 
+**Signing keys.** The fleet release key and the permit key are Ed25519 keys made inside the custody process, in its
+custody store, by the owner's `kordlet admin custody fleet-key init` and `kordlet admin custody permit-key init`
+(relayed by the controller over its admin socket, refused unless custody isolation is `isolated`, and never replacing
+a key that exists). Only their public halves and fingerprints leave the custody process; no command prints a private
+key. A permit is signed there only after the domain's `Authorize` consumed the accepted approval or used the grant
+that covers its payload. A fleet manifest is signed there only on such a permit, for the `release.sign` payload of
+exactly that manifest (tier 3: the owner's passkey tap on the `release_sign` approval, or build mode), within the
+permit's window, for the controller's epoch, once. Workers pin the fleet key's public half (`[release] public_key`,
+also served at `GET /api/v2/release/key`) and verify every manifest under it before installing.
+
 **Topology.** The controller, the eval role and the custody process run as one dedicated OS user that no agent
 runs as; workers and their agents run as other users. The flip runbook sets this up in its custody step, with the
 owner's approval. Under this topology:

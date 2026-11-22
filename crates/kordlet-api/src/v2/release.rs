@@ -1,5 +1,7 @@
 //! `GET /api/v2/release/manifest`, `/api/v2/release/artifact/<triple>` and `/api/v2/release/rollbacks`: what a
-//! worker's updater downloads (`ARCHITECTURE.md` 10.3).
+//! worker's updater downloads (`ARCHITECTURE.md` 10.3). `GET /api/v2/release/key` answers the fleet key's public half
+//! and fingerprint (`{public_key, fingerprint}`, 404 before the owner made the key in the custody process), which the
+//! owner pins on each worker as `[release] public_key` and compares by fingerprint.
 //!
 //! `?channel=staging|fleet` picks the channel (`fleet` by default). Workers and the owner may read. The manifest is
 //! answered as it was signed; the binary as `application/octet-stream`. Nothing here verifies a signature: the
@@ -89,6 +91,14 @@ async fn get_rollbacks(State(state): State<AppState>, caller: Identity) -> Resul
     Ok(json_reply(StatusCode::OK, &value))
 }
 
+async fn get_key(State(state): State<AppState>, caller: Identity) -> Result<Response, ApiError> {
+    require_reader(&caller)?;
+    let journal = state.journal.clone();
+    let key = blocking(move || release::fleet_key(&journal)).await?;
+    let key = key.ok_or(ApiError::NotFound)?;
+    Ok(json_reply(StatusCode::OK, &key))
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -105,4 +115,5 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .route("/api/v2/release/manifest", get(get_manifest))
         .route("/api/v2/release/artifact/{triple}", get(get_artifact))
         .route("/api/v2/release/rollbacks", get(get_rollbacks))
+        .route("/api/v2/release/key", get(get_key))
 }

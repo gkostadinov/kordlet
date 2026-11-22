@@ -1,0 +1,9 @@
+# Rust tests added by work package CUSTODY-SIGNING-01 (the fleet release key and the permit key made and held in the controller's custody process; permits issued by the approvals service and signed there; fleet releases signed there only on a permit for exactly that manifest; the fleet key's public half served for pinning), per crate. See docs/v2/README.md.
+package = "CUSTODY-SIGNING-01"
+
+[added]
+kordlet-types = 1
+kordlet-worker = 3
+kordlet-controller = 2
+kordlet-api = 1
+kordlet-cli = 3

@@ -49,13 +49,13 @@ See [configuration](configuration.md) for how the pieces fit together.
 
 ## `custody`
 
-`[custody]`. The custody process (`kordlet fx`) runs on the controller's host as the controller's own OS user, which no agent runs as. A worker's brokered model turns (candidate replays) are relayed to it over its control socket, and only while the controller's custody isolation fact is `isolated`; without `fx_socket` they are not relayed.
+`[custody]`. The custody process (`kordlet fx`) runs on the controller's host as the controller's own OS user, which no agent runs as. A worker's brokered model turns (candidate replays) are relayed to it over its control socket, and only while the controller's custody isolation fact is `isolated`; without `fx_socket` they are not relayed. The custody process also holds the fleet release key and the permit key (`kordlet admin custody`), and signs fleet releases and permits over the same socket.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `fx_config` | string (optional) |  | The custody process's configuration. Optional: with it the controller starts `kordlet fx --config <file>` as its child, and starts it again when it ends. |
 | `fx_seal_key` | string (optional) |  | The custody process's public key (64 hex characters, printed by `kordlet fx` at start): the controller seals replay leases to it. Optional: without it no replay session is opened. |
-| `fx_socket` | string (optional) |  | The custody process's control socket. Optional: without it no brokered turn is relayed. |
+| `fx_socket` | string (optional) |  | The custody process's control socket. Optional: without it no brokered turn is relayed, and no fleet release or permit is signed. |
 | `host_agent_uids` | list of integer (optional) |  | The OS user ids agent enrollments run as on this host. Optional: unset, the controller's own user counts as one (a worker may run beside it as the same user), so its custody store is never isolated. Set it only when every worker on this host runs under its own user; the custody check then needs the custody and eval directories owned by a user not listed. |
 | `providers` | tables by name |  | Each metered provider a replay may use, by id: the custody slot its key is in and its models' price. |
 | `store_dir` | string (optional) |  | The custody store the controller reads metered provider keys from (a directory of private files). Required with `fx_seal_key`. |

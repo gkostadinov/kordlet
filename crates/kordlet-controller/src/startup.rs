@@ -91,6 +91,9 @@ pub struct Config {
     /// The custody process the controller opens candidate replays' broker sessions in (`crate::fx_sessions`); `None`
     /// opens none.
     pub custody: Option<crate::fx_sessions::CustodyConfig>,
+    /// The custody process's control socket (`[custody] fx_socket`): fleet releases and permits are signed through it
+    /// (`crate::release`, `crate::approvals_svc`); `None` signs neither.
+    pub fx_socket: Option<PathBuf>,
 }
 
 impl Config {
