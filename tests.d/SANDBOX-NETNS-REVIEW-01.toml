@@ -1,0 +1,7 @@
+# Rust tests added by work package SANDBOX-NETNS-REVIEW-01 (review of SANDBOX-NETNS-01: a worker whose last check said the node gives sessions a network namespace of their own requires it in every profile of a session with network, `require_netns`, and the helper then fails a session whose namespace cannot be made with the reason, as a sandbox failure, instead of running it in the worker's namespace; without the requirement it says the reason on standard error and falls back as before; the session's seccomp filter, with and without network, answers `unshare` and `clone` with a namespace flag EPERM and `clone3` ENOSYS), per crate; counted on every Unix platform (the Linux filter, helper and namespace tests come on top where they run). See docs/v2/security.md.
+package = "SANDBOX-NETNS-REVIEW-01"
+
+[added]
+kordlet-exec = 1
+kordlet-proc = 2
+kordlet-worker = 1

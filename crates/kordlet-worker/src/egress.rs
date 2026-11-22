@@ -104,9 +104,24 @@ pub fn env(handle: &ProxyHandle) -> Vec<(String, String)> {
     ]
 }
 
-/// The profile with the proxy's port opened (Linux needs it; macOS allows every loopback port).
+/// The profile with the proxy's port opened (Linux needs it; macOS allows every loopback port), requiring a network
+/// namespace of the session's own when this worker's last check said the node gives sessions one
+/// (`kordlet_proc::sandbox::linux::netns_attested`): a node that attests the namespace (and may attest egress
+/// enforced for it) never runs a session with network in the worker's namespace instead, where any host on the
+/// proxy's port is reachable; the helper fails such a session with the reason.
 pub fn confine(profile: SandboxProfile, handle: &ProxyHandle) -> SandboxProfile {
-    let port = handle.addr().port();
+    confine_port(
+        profile,
+        handle.addr().port(),
+        kordlet_proc::sandbox::linux::netns_attested(),
+    )
+}
+
+/// [`confine`] for the proxy's `port`, `own_namespace` saying whether the node attests a namespace of each session's
+/// own.
+fn confine_port(profile: SandboxProfile, port: u16, own_namespace: bool) -> SandboxProfile {
+    let required = profile.require_netns || own_namespace;
+    let profile = profile.with_netns_required(required);
     if profile.loopback_ports.contains(&port) {
         profile
     } else {
@@ -398,6 +413,29 @@ mod tests {
         let profile = confine(SandboxProfile::read_only(dir.path()), &handle);
         let profile = confine(profile, &handle);
         assert_eq!(profile.loopback_ports, [handle.addr().port()]);
+    }
+
+    // SANDBOX-NETNS-REVIEW-01 (MEDIUM): a node that attests a namespace of each session's own requires it of every
+    // confined session, so the helper refuses one whose namespace cannot be made instead of running it where any host
+    // on the proxy's port is reachable; a node that never had it keeps the fallback. Off Linux nothing is attested.
+    #[test]
+    fn a_node_that_attests_the_namespace_requires_it_of_every_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = SandboxProfile::workspace_write(dir.path(), vec![]);
+        let required = confine_port(base.clone(), 4321, true);
+        assert!(required.require_netns);
+        assert_eq!(required.loopback_ports, [4321]);
+        let back = SandboxProfile::from_json(&required.to_json()).unwrap();
+        assert!(back.require_netns, "the helper reads it from the profile file");
+        let fallback = confine_port(base.clone(), 4321, false);
+        assert!(!fallback.require_netns);
+        assert!(
+            confine_port(base.with_netns_required(true), 4321, false).require_netns,
+            "never dropped once set"
+        );
+        if !cfg!(target_os = "linux") {
+            assert!(!kordlet_proc::sandbox::linux::netns_attested());
+        }
     }
 
     /// Documentation addresses standing in for the public hosts: the fake probes do not connect.

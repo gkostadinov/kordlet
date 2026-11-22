@@ -55,7 +55,17 @@
 //! privileges and not as root, keeps no capability in it. Where the namespace cannot be made (unprivileged user
 //! namespaces off, AppArmor's `kernel.apparmor_restrict_unprivileged_userns` without a profile that allows this binary
 //! `userns`, a service manager that restricts namespaces) the session runs as before, in the worker's namespace with
-//! TCP filtered by port, and never fails for it: [`net_isolation`] says which a node gets, for its attestation.
+//! TCP filtered by port, and never fails for it: [`net_isolation`] says which a node gets, for its attestation. A node
+//! whose last check said it has the namespace ([`netns_attested`]) requires it of every session with network
+//! ([`SandboxProfile::require_netns`]): when one session's namespace cannot be made after all (the user namespace limit
+//! reached, a failed `fork`, more ports than the cap) the helper fails with the reason and runs nothing
+//! ([`netns_plan`], [`netns_fallback`]); without the requirement it says the reason on standard error and runs the
+//! session in the worker's namespace.
+//!
+//! The session itself makes no namespace: its seccomp filter answers `unshare` and `clone` with a namespace flag
+//! `EPERM`, and `clone3` (whose flags sit behind a pointer seccomp cannot read) `ENOSYS`, so the C library falls back
+//! to `clone` ([`namespace_guard`]). It can neither use up `user.max_user_namespaces` for the other sessions nor give
+//! the programs it starts a user namespace's capabilities.
 
 #[cfg(target_os = "linux")]
 pub use imp::*;
@@ -149,11 +159,19 @@ pub fn netns_reason(
 
 /// How a session with network is kept to its egress proxy on this node, for its attestation: `namespace` (a network
 /// namespace of its own, only the proxy's port forwarded), or `port_only: <why>` (the worker's namespace, TCP filtered
-/// by port, so any host on the proxy's port is reachable). `None` off Linux: Seatbelt filters by address.
+/// by port, so any host on the proxy's port is reachable). `None` off Linux: Seatbelt filters by address. The answer
+/// is kept for [`netns_attested`].
 pub fn net_isolation() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        Some(match imp::netns_check() {
+        let checked = imp::netns_check();
+        let said = if checked.is_ok() {
+            NETNS_SAID_NAMESPACE
+        } else {
+            NETNS_SAID_PORT_ONLY
+        };
+        NETNS_SAID.store(said, std::sync::atomic::Ordering::SeqCst);
+        Some(match checked {
             Ok(()) => NET_ISOLATION_NAMESPACE.to_string(),
             Err(why) => format!("{NET_ISOLATION_PORT_ONLY}: {why}"),
         })
@@ -161,6 +179,94 @@ pub fn net_isolation() -> Option<String> {
     #[cfg(not(target_os = "linux"))]
     {
         None
+    }
+}
+
+/// What this process's last [`net_isolation`] said: nothing yet (0), a namespace, or port only.
+static NETNS_SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const NETNS_SAID_NAMESPACE: u8 = 1;
+#[cfg(target_os = "linux")]
+const NETNS_SAID_PORT_ONLY: u8 = 2;
+
+/// Whether this process's last [`net_isolation`] (the worker's route attestation, its egress canary) said its
+/// sessions get a network namespace of their own: the worker then requires one of every session with network
+/// ([`SandboxProfile::require_netns`]), so a node that attests the namespace never runs such a session without it.
+/// False before any check, after one that said `port_only`, and off Linux.
+pub fn netns_attested() -> bool {
+    NETNS_SAID.load(std::sync::atomic::Ordering::SeqCst) == NETNS_SAID_NAMESPACE
+}
+
+/// How the helper starts a session's program ([`netns_plan`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetnsPlan {
+    /// In the worker's network namespace: the profile needs no namespace of its own, or does not require one.
+    Shared,
+    /// In a network namespace of its own, these loopback ports forwarded ([`netns_ports`]).
+    Own(Vec<u16>),
+    /// In the worker's network namespace although the profile wants one of its own (more ports than the cap), which
+    /// it does not require: the warning the helper writes to standard error first ([`netns_fallback`]).
+    Fallback(String),
+    /// Not at all: the profile requires a namespace of its own ([`SandboxProfile::require_netns`]) that the helper
+    /// cannot give it; the reason ([`netns_refusal`]).
+    Refuse(String),
+}
+
+/// Whether a namespace of its own is what keeps this profile to its ports: loopback-only, not a bypass, with a port
+/// to forward. Any other (no network, unrestricted, loopback without ports) is as confined in the worker's.
+fn wants_netns(profile: &SandboxProfile) -> bool {
+    !profile.is_bypass() && profile.net == NetPolicy::LoopbackOnly && profile.loopback_ports.iter().any(|p| *p != 0)
+}
+
+/// How the helper starts a session's program, before it tries anything: in a namespace of its own when the profile
+/// wants one and the network crate's listener and forwarder (`hooks`) are given; else refused, naming why, when the
+/// profile requires one; else in the worker's namespace, with a warning naming why when the helper was given the hooks
+/// but the profile has more ports than the cap.
+pub fn netns_plan(profile: &SandboxProfile, hooks: bool) -> NetnsPlan {
+    let ports = netns_ports(profile);
+    if !ports.is_empty() && hooks {
+        return NetnsPlan::Own(ports);
+    }
+    if !wants_netns(profile) || (!hooks && !profile.require_netns) {
+        return NetnsPlan::Shared;
+    }
+    let why = if ports.is_empty() {
+        let mut named: Vec<u16> = profile.loopback_ports.iter().copied().filter(|p| *p != 0).collect();
+        named.sort_unstable();
+        named.dedup();
+        format!(
+            "the profile opens {} loopback ports, more than the {NETNS_MAX_PORTS} a session's own namespace forwards",
+            named.len()
+        )
+    } else {
+        "this helper cannot forward a session's ports (it was not given the network crate's hooks)".to_string()
+    };
+    match netns_fallback(profile, &why) {
+        Ok(warning) => NetnsPlan::Fallback(warning),
+        Err(refusal) => NetnsPlan::Refuse(refusal),
+    }
+}
+
+/// Why a session that requires its own network namespace was not started: that the node attests one, and the cause.
+/// The helper reports it as `sandbox setup failed: ...`, which the job's failure carries as a sandbox problem.
+pub fn netns_refusal(why: &str) -> String {
+    format!(
+        "this node attests a network namespace of each session's own, and this session's could not be made, so it was \
+         not started: {why}"
+    )
+}
+
+/// What the helper does when a session's own namespace could not be made after it tried (`why`): with
+/// [`SandboxProfile::require_netns`] the refusal ([`netns_refusal`]), so nothing runs; without, the warning it writes
+/// to standard error before the program runs in the worker's namespace, TCP filtered by port only. Either way the
+/// cause is said.
+pub fn netns_fallback(profile: &SandboxProfile, why: &str) -> Result<String, String> {
+    if profile.require_netns {
+        Err(netns_refusal(why))
+    } else {
+        Ok(format!(
+            "kordlet sandbox-exec: the session's own network namespace could not be made, so it runs in the worker's, \
+             TCP filtered by port only: {why}"
+        ))
     }
 }
 
@@ -245,32 +351,114 @@ fn insn(code: u16, jt: u8, jf: u8, k: u32) -> Insn {
 /// Landlock's TCP port rules do not cover), which Landlock then lets connect to the egress proxy's port only, and for
 /// `AF_NETLINK` with protocol 0 (`NETLINK_ROUTE`: the kernel's routing and device tables, which reach nothing off the
 /// host and which the C library reads for the interface list); every other family, type and protocol (a Unix socket,
-/// UDP, ICMP, a raw or packet socket) answers `EACCES`. Every other call is allowed, `socketpair` (whose two ends reach
-/// nothing outside) among them.
+/// UDP, ICMP, a raw or packet socket) answers `EACCES`. No namespace is made ([`namespace_guard`]). Every other call is
+/// allowed, `socketpair` (whose two ends reach nothing outside) among them.
 pub fn unix_socket_program(arch: u32, socket_nr: u32) -> Vec<Insn> {
+    guarded(
+        arch,
+        vec![
+            /* 0 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARCH),
+            /* 1 */ insn(BPF_JEQ_K, 1, 0, arch),
+            /* 2 */ insn(BPF_RET_K, 0, 0, RET_KILL_PROCESS),
+            /* 3 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_NR),
+            /* 4 */ insn(BPF_JGE_K, 15, 0, X32_SYSCALL_BIT),
+            /* 5 */ insn(BPF_JEQ_K, 14, 0, SYS_IO_URING_SETUP),
+            /* 6 */ insn(BPF_JEQ_K, 0, 12, socket_nr),
+            /* 7 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG0_LOW),
+            /* 8 */ insn(BPF_JEQ_K, 8, 0, AF_NETLINK),
+            /* 9 */ insn(BPF_JEQ_K, 1, 0, AF_INET),
+            /* 10 */ insn(BPF_JEQ_K, 0, 9, AF_INET6),
+            /* 11 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG1_LOW),
+            /* 12 */ insn(BPF_AND_K, 0, 0, !SOCK_FLAGS),
+            /* 13 */ insn(BPF_JEQ_K, 0, 6, SOCK_STREAM),
+            /* 14 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG2_LOW),
+            /* 15 */ insn(BPF_JEQ_K, 3, 0, 0),
+            /* 16 */ insn(BPF_JEQ_K, 2, 3, IPPROTO_TCP),
+            /* 17 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG2_LOW),
+            /* 18 */ insn(BPF_JEQ_K, 0, 1, 0),
+            /* 19 */ insn(BPF_RET_K, 0, 0, RET_ALLOW),
+            /* 20 */ insn(BPF_RET_K, 0, 0, RET_ERRNO | EACCES),
+        ],
+    )
+}
+
+/// The seccomp program of a session without network (a replay's tools), for the architecture `arch` whose `socket`
+/// call is `socket_nr`: another architecture is stopped; `socket` and `io_uring_setup` (and any x32 call) answer
+/// `EACCES`; no namespace is made ([`namespace_guard`]); everything else is allowed.
+pub fn socket_program(arch: u32, socket_nr: u32) -> Vec<Insn> {
+    guarded(
+        arch,
+        vec![
+            /* 0 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARCH),
+            /* 1 */ insn(BPF_JEQ_K, 1, 0, arch),
+            /* 2 */ insn(BPF_RET_K, 0, 0, RET_KILL_PROCESS),
+            /* 3 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_NR),
+            /* 4 */ insn(BPF_JGE_K, 3, 0, X32_SYSCALL_BIT),
+            /* 5 */ insn(BPF_JEQ_K, 2, 0, socket_nr),
+            /* 6 */ insn(BPF_JEQ_K, 1, 0, SYS_IO_URING_SETUP),
+            /* 7 */ insn(BPF_RET_K, 0, 0, RET_ALLOW),
+            /* 8 */ insn(BPF_RET_K, 0, 0, RET_ERRNO | EACCES),
+        ],
+    )
+}
+
+/// `BPF_JMP | BPF_JSET | BPF_K`: jumps on `acc & k != 0`.
+pub const BPF_JSET_K: u16 = 0x45;
+/// `EPERM`.
+pub const EPERM: u32 = 1;
+/// `ENOSYS`.
+pub const ENOSYS: u32 = 38;
+/// The namespace flags of `clone`: `CLONE_NEWNS`, `CLONE_NEWCGROUP`, `CLONE_NEWUTS`, `CLONE_NEWIPC`, `CLONE_NEWUSER`,
+/// `CLONE_NEWPID` and `CLONE_NEWNET`. Its low byte is the exit signal, so `CLONE_NEWTIME` (`0x80`) is none there.
+pub const CLONE_NAMESPACES: u32 = 0x7e02_0000;
+/// The namespace flags of `unshare`: [`CLONE_NAMESPACES`] and `CLONE_NEWTIME`.
+pub const UNSHARE_NAMESPACES: u32 = CLONE_NAMESPACES | 0x80;
+/// `clone3`, the same number on x86-64 and arm64.
+pub const SYS_CLONE3: u32 = 435;
+
+/// The `clone` and `unshare` numbers of an architecture (its `AUDIT_ARCH_*`): x86-64 and arm64, the ones this builds
+/// for. Both take their flags as the first argument there.
+pub fn namespace_calls(arch: u32) -> Option<(u32, u32)> {
+    match arch {
+        0xc000_003e => Some((56, 272)),
+        0xc000_00b7 => Some((220, 97)),
+        _ => None,
+    }
+}
+
+/// The part of a session's seccomp program that keeps it from making a namespace, entered and left with the call's
+/// number loaded: `unshare` with any of [`UNSHARE_NAMESPACES`] and `clone` with any of [`CLONE_NAMESPACES`] answer
+/// `EPERM`, as the kernel answers a process without the capability; `clone3`, whose flags sit behind a pointer the
+/// filter cannot read, answers `ENOSYS`, so glibc falls back to `clone` (musl never uses it). A thread, `fork`, `vfork`
+/// and `posix_spawn` carry no namespace flag and pass. A session that cannot make a user namespace can neither use up
+/// `user.max_user_namespaces`, which other sessions' namespaces need, nor give the programs it starts a namespace's
+/// capabilities (the kernel surface Ubuntu's restriction of unprivileged user namespaces exists to remove). Empty for
+/// an architecture [`namespace_calls`] does not know.
+pub fn namespace_guard(arch: u32) -> Vec<Insn> {
+    let Some((clone, unshare)) = namespace_calls(arch) else {
+        return Vec::new();
+    };
     vec![
-        /* 0 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARCH),
-        /* 1 */ insn(BPF_JEQ_K, 1, 0, arch),
-        /* 2 */ insn(BPF_RET_K, 0, 0, RET_KILL_PROCESS),
-        /* 3 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_NR),
-        /* 4 */ insn(BPF_JGE_K, 15, 0, X32_SYSCALL_BIT),
-        /* 5 */ insn(BPF_JEQ_K, 14, 0, SYS_IO_URING_SETUP),
-        /* 6 */ insn(BPF_JEQ_K, 0, 12, socket_nr),
-        /* 7 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG0_LOW),
-        /* 8 */ insn(BPF_JEQ_K, 8, 0, AF_NETLINK),
-        /* 9 */ insn(BPF_JEQ_K, 1, 0, AF_INET),
-        /* 10 */ insn(BPF_JEQ_K, 0, 9, AF_INET6),
-        /* 11 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG1_LOW),
-        /* 12 */ insn(BPF_AND_K, 0, 0, !SOCK_FLAGS),
-        /* 13 */ insn(BPF_JEQ_K, 0, 6, SOCK_STREAM),
-        /* 14 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG2_LOW),
-        /* 15 */ insn(BPF_JEQ_K, 3, 0, 0),
-        /* 16 */ insn(BPF_JEQ_K, 2, 3, IPPROTO_TCP),
-        /* 17 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG2_LOW),
-        /* 18 */ insn(BPF_JEQ_K, 0, 1, 0),
-        /* 19 */ insn(BPF_RET_K, 0, 0, RET_ALLOW),
-        /* 20 */ insn(BPF_RET_K, 0, 0, RET_ERRNO | EACCES),
+        /* 0 */ insn(BPF_JEQ_K, 0, 1, SYS_CLONE3),
+        /* 1 */ insn(BPF_RET_K, 0, 0, RET_ERRNO | ENOSYS),
+        /* 2 */ insn(BPF_JEQ_K, 0, 2, unshare),
+        /* 3 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG0_LOW),
+        /* 4 */ insn(BPF_JSET_K, 3, 4, UNSHARE_NAMESPACES),
+        /* 5 */ insn(BPF_JEQ_K, 0, 4, clone),
+        /* 6 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG0_LOW),
+        /* 7 */ insn(BPF_JSET_K, 0, 1, CLONE_NAMESPACES),
+        /* 8 */ insn(BPF_RET_K, 0, 0, RET_ERRNO | EPERM),
+        /* 9 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_NR),
     ]
+}
+
+/// `program` (whose first four instructions check the architecture and load the call's number, and whose jumps all
+/// stay on their side of that point) with [`namespace_guard`] after them.
+fn guarded(arch: u32, mut program: Vec<Insn>) -> Vec<Insn> {
+    let tail = program.split_off(4);
+    program.extend(namespace_guard(arch));
+    program.extend(tail);
+    program
 }
 
 /// Runs a seccomp program over one call (`arch`, `nr`, the first argument, the second zero), as the kernel would:
@@ -305,6 +493,7 @@ pub fn evaluate_call(program: &[Insn], arch: u32, nr: u32, args: [u64; 3]) -> u3
                 }
             }
             BPF_AND_K => acc &= i.k,
+            BPF_JSET_K => pc += usize::from(if acc & i.k != 0 { i.jt } else { i.jf }),
             BPF_JEQ_K => pc += usize::from(if acc == i.k { i.jt } else { i.jf }),
             BPF_JGE_K => pc += usize::from(if acc >= i.k { i.jt } else { i.jf }),
             BPF_RET_K => return i.k,
@@ -415,11 +604,6 @@ mod imp {
     const AUDIT_ARCH: u32 = 0xc000_003e;
     #[cfg(target_arch = "aarch64")]
     const AUDIT_ARCH: u32 = 0xc000_00b7;
-    use super::{
-        BPF_JEQ_K, BPF_JGE_K, BPF_LD_W_ABS, BPF_RET_K, RET_ALLOW, RET_ERRNO, RET_KILL_PROCESS, SYS_IO_URING_SETUP,
-        X32_SYSCALL_BIT,
-    };
-
     fn bpf(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
         libc::sock_filter { code, jt, jf, k }
     }
@@ -432,22 +616,13 @@ mod imp {
             .collect()
     }
 
-    /// The seccomp program of a session without network: another architecture is stopped; `socket` and
-    /// `io_uring_setup` (and any x32 call) answer `EACCES`; everything else is allowed.
+    /// The seccomp program of a session without network on this architecture ([`super::socket_program`]).
     pub fn socket_filter() -> Vec<libc::sock_filter> {
-        vec![
-            bpf(BPF_LD_W_ABS, 0, 0, 4),
-            bpf(BPF_JEQ_K, 1, 0, AUDIT_ARCH),
-            bpf(BPF_RET_K, 0, 0, RET_KILL_PROCESS),
-            bpf(BPF_LD_W_ABS, 0, 0, 0),
-            bpf(BPF_JGE_K, 3, 0, X32_SYSCALL_BIT),
-            bpf(BPF_JEQ_K, 2, 0, libc::SYS_socket as u32),
-            bpf(BPF_JEQ_K, 1, 0, SYS_IO_URING_SETUP),
-            bpf(BPF_RET_K, 0, 0, RET_ALLOW),
-            bpf(BPF_RET_K, 0, 0, RET_ERRNO | libc::EACCES as u32),
-        ]
+        super::socket_program(AUDIT_ARCH, libc::SYS_socket as u32)
+            .into_iter()
+            .map(|i| bpf(i.code, i.jt, i.jf, i.k))
+            .collect()
     }
-
     #[repr(C)]
     struct NetPortAttr {
         allowed_access: u64,
@@ -804,6 +979,10 @@ mod imp {
 
     /// Brings the `lo` interface of this process's network namespace up. Only `socket`, `ioctl` and `close`, so it may
     /// run in the child of a multi-threaded process.
+    ///
+    /// Not a network socket in the sense of the rule that only `kordlet-net` binds or connects one
+    /// (`xtask/src/boundaries.rs`, `sockets-only-in-net`): the datagram socket is never bound, connected or sent on; it
+    /// is the handle `SIOCSIFFLAGS` needs, in the session's new namespace, whose only interface is that loopback.
     fn loopback_up() -> io::Result<()> {
         // SAFETY: plain system calls on a socket this function owns and a local request structure.
         unsafe {
@@ -946,6 +1125,10 @@ mod imp {
     }
 
     /// A pair of connected `AF_UNIX` sequenced-packet sockets (close-on-exec), between the helper and its child.
+    ///
+    /// Not a network socket in the sense of `sockets-only-in-net` (`xtask/src/boundaries.rs`): an unnamed pair has no
+    /// address, so nothing but its two ends, both this helper's, can reach it; like a pipe, it only carries the
+    /// listeners `kordlet-net` bound from the child to the helper.
     fn packet_pair() -> io::Result<(OwnedFd, OwnedFd)> {
         let mut fds = [0; 2];
         // SAFETY: socketpair writes two new descriptors into a local array.
@@ -1069,8 +1252,8 @@ mod imp {
     enum Start<'a> {
         /// In the worker's network namespace.
         Shared,
-        /// In a network namespace of its own, these ports forwarded.
-        OwnNamespace(&'a NetnsHooks, &'a [u16]),
+        /// In a network namespace of its own, these ports forwarded; the profile says whether it may fall back.
+        OwnNamespace(&'a NetnsHooks, &'a [u16], &'a SandboxProfile),
     }
 
     impl Ruleset {
@@ -1216,19 +1399,27 @@ mod imp {
         /// Given `netns` and a profile whose [`super::netns_ports`] are not empty, the child first moves into a user and
         /// network namespace of its own whose loopback ports are forwarded to the worker's by a forwarder process below
         /// the helper ([`Ruleset::fork_in_own_netns`]), which the helper kills when the program ends. When the namespace
-        /// cannot be made the program runs in the worker's namespace, as without `netns`.
+        /// cannot be made the helper says why on standard error and, unless the profile requires the namespace
+        /// ([`SandboxProfile::require_netns`]), runs the program in the worker's namespace, as without `netns`; a
+        /// profile that requires it fails with the reason and runs nothing ([`super::netns_plan`],
+        /// [`super::netns_fallback`]).
         pub fn run_below_reaper_in(
             &self,
             argv: &[std::ffi::OsString],
             netns: Option<&NetnsHooks>,
             profile: &SandboxProfile,
         ) -> Result<i32, SandboxError> {
-            let ports = super::netns_ports(profile);
-            let start = match netns {
-                Some(hooks) if !ports.is_empty() => Start::OwnNamespace(hooks, &ports),
-                _ => Start::Shared,
-            };
-            self.reap(argv, start)
+            match (super::netns_plan(profile, netns.is_some()), netns) {
+                (super::NetnsPlan::Own(ports), Some(hooks)) => {
+                    self.reap(argv, Start::OwnNamespace(hooks, &ports, profile))
+                }
+                (super::NetnsPlan::Refuse(why), _) => Err(io::Error::other(why).into()),
+                (super::NetnsPlan::Fallback(warning), _) => {
+                    eprintln!("{warning}");
+                    self.reap(argv, Start::Shared)
+                }
+                _ => self.reap(argv, Start::Shared),
+            }
         }
 
         /// [`Ruleset::run_below_reaper_in`] without a namespace of the session's own.
@@ -1266,7 +1457,23 @@ mod imp {
                 }
                 let mut relay: libc::pid_t = 0;
                 let own = match start {
-                    Start::OwnNamespace(hooks, ports) => self.fork_in_own_netns(hooks, ports, program, &pointers).ok(),
+                    Start::OwnNamespace(hooks, ports, profile) => {
+                        match self.fork_in_own_netns(hooks, ports, program, &pointers) {
+                            Ok(started) => Some(started),
+                            // Said either way; refused when the node attests the namespace, so nothing runs where
+                            // any host on the proxy's port is reachable.
+                            Err(why) => match super::netns_fallback(profile, &why) {
+                                Ok(warning) => {
+                                    eprintln!("{warning}");
+                                    None
+                                }
+                                Err(refusal) => {
+                                    libc::sigprocmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
+                                    return Err(io::Error::other(refusal).into());
+                                }
+                            },
+                        }
+                    }
                     Start::Shared => None,
                 };
                 let child = match own {
@@ -1406,6 +1613,66 @@ mod imp {
                     assert!(!supported());
                     None
                 }
+            }
+        }
+
+        // SANDBOX-NETNS-REVIEW-01: the namespace guard's numbers are this architecture's.
+        #[test]
+        fn the_namespace_guard_knows_this_architectures_calls() {
+            assert_eq!(
+                super::super::namespace_calls(AUDIT_ARCH),
+                Some((libc::SYS_clone as u32, libc::SYS_unshare as u32))
+            );
+            assert_eq!(libc::SYS_clone3 as u32, super::super::SYS_CLONE3);
+            assert_eq!(
+                libc::CLONE_NEWUSER as u32 & super::super::CLONE_NAMESPACES,
+                libc::CLONE_NEWUSER as u32
+            );
+            assert_eq!(
+                libc::CLONE_NEWNET as u32 & super::super::CLONE_NAMESPACES,
+                libc::CLONE_NEWNET as u32
+            );
+            assert_eq!(libc::ENOSYS as u32, super::super::ENOSYS);
+        }
+
+        // SANDBOX-NETNS-REVIEW-01 (MEDIUM): under the filter of a session with network and of one without, `unshare`
+        // with a namespace flag answers EPERM and `clone3` ENOSYS, while a thread, a fork and a started program work.
+        #[test]
+        fn a_sandboxed_program_makes_no_namespace_but_threads_and_forks() {
+            let script = "import ctypes, os, subprocess, threading\n\
+                          libc = ctypes.CDLL(None, use_errno=True)\n\
+                          def errno_of(r):\n\
+                          \x20   return 0 if r == 0 else ctypes.get_errno()\n\
+                          print(errno_of(libc.unshare(0x10000000)), errno_of(libc.unshare(0x40000000)))\n\
+                          print(errno_of(libc.unshare(0x200)), errno_of(libc.syscall(435, None, 0)))\n\
+                          out = []\n\
+                          t = threading.Thread(target=lambda: out.append('ok')); t.start(); t.join()\n\
+                          pid = os.fork()\n\
+                          if pid == 0: os._exit(0)\n\
+                          print(out[0], os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))\n\
+                          print(subprocess.run(['true']).returncode, flush=True)\n";
+            let dir = tempfile::tempdir().unwrap();
+            let ws = real(dir.path());
+            for profile in [
+                SandboxProfile::workspace_write(&ws, vec![]).with_loopback_port(9),
+                SandboxProfile::replay(&ws),
+            ] {
+                let argv: Vec<std::ffi::OsString> = vec!["python3".into(), "-I".into(), "-c".into(), script.into()];
+                let mut command = match command_in_process(&profile, &argv) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        assert!(e.is_unsupported(), "{e}");
+                        return;
+                    }
+                };
+                let out = command.output().unwrap();
+                assert!(out.status.success(), "{:?}: {out:?}", profile.net);
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    "1 1\n0 38\nok 0\n0\n",
+                    "{:?}: {out:?}",
+                    profile.net
+                );
             }
         }
 
@@ -2066,6 +2333,137 @@ mod tests {
             }
             assert_eq!(run(AF_NETLINK, 3, 0), RET_ALLOW, "NETLINK_ROUTE");
             assert_eq!(run(AF_NETLINK, 3, NETLINK_AUDIT), refused, "another netlink family");
+        }
+    }
+
+    // SANDBOX-NETNS-REVIEW-01 (MEDIUM): under both session programs, with network and without, `unshare` and `clone`
+    // with a namespace flag answer EPERM and `clone3` ENOSYS, on x86-64 and arm64; `clone` for a thread, a fork or a
+    // vfork-style spawn, `unshare` of a non-namespace flag, and other calls behave as before (the socket checks of the
+    // programs are unchanged). Only the low half of the flags is read, as the kernel's `clone` does.
+    #[test]
+    fn neither_session_program_lets_the_session_make_a_namespace() {
+        const CLONE_NEWNS: u64 = 0x0002_0000;
+        const CLONE_NEWCGROUP: u64 = 0x0200_0000;
+        const CLONE_NEWUTS: u64 = 0x0400_0000;
+        const CLONE_NEWIPC: u64 = 0x0800_0000;
+        const CLONE_NEWUSER: u64 = 0x1000_0000;
+        const CLONE_NEWPID: u64 = 0x2000_0000;
+        const CLONE_NEWNET: u64 = 0x4000_0000;
+        const CLONE_NEWTIME: u64 = 0x80;
+        const SIGCHLD: u64 = 17;
+        // glibc's pthread_create and posix_spawn, and fork.
+        const THREAD: u64 = 0x003d_0f00;
+        const SPAWN: u64 = 0x4100 | SIGCHLD;
+        const FORK: u64 = 0x0120_0000 | SIGCHLD;
+        // (AUDIT_ARCH_*, socket, clone, unshare, getpid)
+        for (arch, socket, clone, unshare, getpid) in
+            [(0xc000_003e_u32, 41, 56, 272, 39), (0xc000_00b7, 198, 220, 97, 172)]
+        {
+            for (name, program) in [
+                ("networked", unix_socket_program(arch, socket)),
+                ("offline", socket_program(arch, socket)),
+            ] {
+                let run = |nr: u32, arg0: u64| evaluate(&program, arch, nr, arg0);
+                let refused = RET_ERRNO | EPERM;
+                for flag in [
+                    CLONE_NEWUSER,
+                    CLONE_NEWNET,
+                    CLONE_NEWNS,
+                    CLONE_NEWPID,
+                    CLONE_NEWIPC,
+                    CLONE_NEWUTS,
+                    CLONE_NEWCGROUP,
+                    CLONE_NEWUSER | CLONE_NEWNET,
+                ] {
+                    assert_eq!(run(unshare, flag), refused, "{name} unshare {flag:#x}");
+                    assert_eq!(run(clone, flag | SIGCHLD), refused, "{name} clone {flag:#x}");
+                    assert_eq!(
+                        run(clone, 0xffff_ffff_0000_0000 | flag),
+                        refused,
+                        "{name} high bits {flag:#x}"
+                    );
+                }
+                assert_eq!(run(unshare, CLONE_NEWTIME), refused, "{name} unshare CLONE_NEWTIME");
+                assert_eq!(run(SYS_CLONE3, 0), RET_ERRNO | ENOSYS, "{name} clone3");
+                for flags in [THREAD, SPAWN, FORK, SIGCHLD, CLONE_NEWTIME | SIGCHLD] {
+                    assert_eq!(run(clone, flags), RET_ALLOW, "{name} clone {flags:#x}");
+                }
+                assert_eq!(run(unshare, 0x200), RET_ALLOW, "{name} unshare CLONE_FS");
+                assert_eq!(run(getpid, 0), RET_ALLOW, "{name} getpid");
+                assert_eq!(
+                    run(X32_SYSCALL_BIT | unshare, CLONE_NEWUSER),
+                    RET_ERRNO | EACCES,
+                    "{name} x32"
+                );
+                assert_eq!(
+                    evaluate(&program, 0x4000_0003, clone, 0),
+                    RET_KILL_PROCESS,
+                    "{name} i386"
+                );
+            }
+            let offline = socket_program(arch, socket);
+            assert_eq!(evaluate(&offline, arch, socket, u64::from(AF_INET)), RET_ERRNO | EACCES);
+            assert_eq!(evaluate(&offline, arch, SYS_IO_URING_SETUP, 0), RET_ERRNO | EACCES);
+        }
+        assert!(namespace_guard(0x4000_0003).is_empty());
+    }
+
+    // SANDBOX-NETNS-REVIEW-01 (MEDIUM): a profile that requires its own namespace is refused, naming why, when the
+    // helper cannot give one (more ports than the cap, no hooks); one that does not require it, or needs none (no
+    // network, no port, a bypass), runs in the worker's namespace. A failed attempt is refused with the cause under
+    // the requirement and said as a warning without it. The requirement survives the profile file and is absent from
+    // the JSON of a profile without it.
+    #[test]
+    fn a_required_namespace_is_never_silently_dropped() {
+        let ws = std::path::Path::new("/w");
+        let one = SandboxProfile::workspace_write(ws, vec![]).with_loopback_port(4321);
+        assert_eq!(netns_plan(&one, true), NetnsPlan::Own(vec![4321]));
+        assert_eq!(netns_plan(&one, false), NetnsPlan::Shared);
+        let required = one.clone().with_netns_required(true);
+        assert_eq!(netns_plan(&required, true), NetnsPlan::Own(vec![4321]));
+        match netns_plan(&required, false) {
+            NetnsPlan::Refuse(why) => assert!(why.contains("hooks") && why.contains("attests"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let mut many = required.clone();
+        many.loopback_ports = (1..=NETNS_MAX_PORTS as u16 + 1).collect();
+        match netns_plan(&many, true) {
+            NetnsPlan::Refuse(why) => assert!(why.contains("17 loopback ports"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        many.require_netns = false;
+        match netns_plan(&many, true) {
+            NetnsPlan::Fallback(warning) => assert!(
+                warning.starts_with("kordlet sandbox-exec: ") && warning.contains("17 loopback ports"),
+                "{warning}"
+            ),
+            other => panic!("the cap without the requirement: {other:?}"),
+        }
+        assert_eq!(netns_plan(&many, false), NetnsPlan::Shared, "no hooks, no requirement");
+        for needs_none in [
+            SandboxProfile::workspace_write(ws, vec![]).with_netns_required(true),
+            SandboxProfile::replay(ws)
+                .with_loopback_port(443)
+                .with_netns_required(true),
+            SandboxProfile::bypass()
+                .with_loopback_port(443)
+                .with_netns_required(true),
+        ] {
+            assert_eq!(netns_plan(&needs_none, false), NetnsPlan::Shared, "{needs_none:?}");
+        }
+        let cause = "creating a user and network namespace failed: the user namespace limit is reached";
+        let refused = netns_fallback(&required, cause).unwrap_err();
+        assert!(refused.ends_with(cause) && refused.contains("not started"), "{refused}");
+        let warned = netns_fallback(&one, cause).unwrap();
+        assert!(
+            warned.starts_with("kordlet sandbox-exec: ") && warned.ends_with(cause),
+            "{warned}"
+        );
+        let back = SandboxProfile::from_json(&required.to_json()).unwrap();
+        assert!(back.require_netns);
+        assert!(!String::from_utf8(one.to_json()).unwrap().contains("require_netns"));
+        if !cfg!(target_os = "linux") {
+            assert!(!netns_attested());
         }
     }
 

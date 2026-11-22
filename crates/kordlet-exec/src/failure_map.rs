@@ -432,4 +432,19 @@ mod tests {
             }
         );
     }
+
+    // SANDBOX-NETNS-REVIEW-01: the helper's line when a node that attests a namespace of each session's own cannot
+    // make one is a sandbox failure whose message names the cause, so the job's card says what refused it.
+    #[test]
+    fn a_refused_session_namespace_is_a_sandbox_failure_naming_its_cause() {
+        let cause = kordlet_proc::sandbox::linux::netns_reason(0, 28, Some(true), None, Some(63_000));
+        let line = format!(
+            "kordlet sandbox-exec: sandbox setup failed: {}",
+            kordlet_proc::sandbox::linux::netns_refusal(&cause)
+        );
+        let said = diagnose(&line, "stderr", &[]).unwrap();
+        assert_eq!(said.category, "sandbox", "{said:?}");
+        assert!(said.message.ends_with(&cause), "{said:?}");
+        assert!(said.message.contains("user namespace limit is reached"), "{said:?}");
+    }
 }

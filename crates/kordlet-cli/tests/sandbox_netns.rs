@@ -157,7 +157,100 @@ fn a_profile_with_more_ports_than_the_cap_stays_in_the_workers_namespace() {
     assert!(out.status.success(), "{out:?}");
     let ours = std::fs::read_link("/proc/self/ns/net").unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), ours.to_string_lossy());
+    // SANDBOX-NETNS-REVIEW-01: the fallback is said, with its cause.
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("17 loopback ports"),
+        "{out:?}"
+    );
 }
+
+// SANDBOX-NETNS-REVIEW-01: a profile that requires its own namespace (the worker sets it on a node that attests one)
+// never runs in the worker's namespace: when the namespace cannot be given (here more ports than the cap) the helper
+// exits with its sandbox-failure code, says why, and starts nothing. On a node that can make the namespace a profile
+// that requires it runs in one of its own.
+#[test]
+fn a_session_that_requires_its_own_namespace_never_runs_without_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let marker = ws.join("ran");
+    let script = format!("open('{}', 'w').write('x')", marker.display());
+    let mut many = SandboxProfile::workspace_write(&ws, vec![]).with_netns_required(true);
+    many.loopback_ports = (40_000..40_000 + kordlet_proc::sandbox::linux::NETNS_MAX_PORTS as u16 + 1).collect();
+    let Some(path) = write(dir.path(), &many) else {
+        return;
+    };
+    let out = run(&path, &script);
+    assert_eq!(out.status.code(), Some(125), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("sandbox setup failed") && said.contains("17 loopback ports"),
+        "{said}"
+    );
+    assert!(!marker.exists(), "the program never started");
+    let (mut held, proxy, _) = servers();
+    let one = SandboxProfile::workspace_write(&ws, vec![])
+        .with_loopback_port(proxy)
+        .with_netns_required(true);
+    let path = write(dir.path(), &one).unwrap();
+    let own = own_namespace();
+    let out = run(&path, "import os; print(os.readlink('/proc/self/ns/net'))");
+    let _ = held.kill();
+    let _ = held.wait();
+    let ours = std::fs::read_link("/proc/self/ns/net").unwrap();
+    if own {
+        assert!(out.status.success(), "{out:?}");
+        assert_ne!(String::from_utf8_lossy(&out.stdout).trim(), ours.to_string_lossy());
+    } else {
+        // A node without the namespace never attests one, so the worker never sets the requirement; set anyway, the
+        // session is refused with the reason the check gives.
+        assert_eq!(out.status.code(), Some(125), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("failed"), "{out:?}");
+    }
+}
+
+// SANDBOX-NETNS-REVIEW-01 (MEDIUM): the session itself cannot make a user or network namespace (it would use up
+// `user.max_user_namespaces` for the other sessions and give its tools a namespace's capabilities): `unshare` with a
+// namespace flag answers EPERM and `clone3` ENOSYS, while threads, `fork` and starting a program still work.
+#[test]
+fn a_session_cannot_make_namespaces_but_still_starts_threads_and_programs() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let (mut held, proxy, _) = servers();
+    let profile = SandboxProfile::workspace_write(&ws, vec![]).with_loopback_port(proxy);
+    let Some(path) = write(dir.path(), &profile) else {
+        let _ = held.kill();
+        return;
+    };
+    let out = run(&path, NAMESPACE_SCRIPT);
+    let _ = held.kill();
+    let _ = held.wait();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "unshare-user 1\nunshare-net 1\nunshare-fs 0\nclone3 38\nthread ok\nfork 0\nprogram 0",
+        "{out:?}"
+    );
+}
+
+/// Tries to make namespaces, then a thread, a fork and a program, printing what each answered (an errno, 0 for
+/// success). `clone3` (435 on x86-64 and arm64) is given no arguments: unfiltered it answers EINVAL, never a process.
+const NAMESPACE_SCRIPT: &str = "import ctypes, os, subprocess, threading\n\
+    libc = ctypes.CDLL(None, use_errno=True)\n\
+    def errno_of(r):\n\
+    \x20   return 0 if r == 0 else ctypes.get_errno()\n\
+    print('unshare-user', errno_of(libc.unshare(0x10000000)))\n\
+    print('unshare-net', errno_of(libc.unshare(0x40000000)))\n\
+    print('unshare-fs', errno_of(libc.unshare(0x200)))\n\
+    print('clone3', errno_of(libc.syscall(435, None, 0)))\n\
+    out = []\n\
+    t = threading.Thread(target=lambda: out.append('ok')); t.start(); t.join()\n\
+    print('thread', out[0])\n\
+    pid = os.fork()\n\
+    if pid == 0: os._exit(0)\n\
+    print('fork', os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))\n\
+    print('program', subprocess.run(['true']).returncode, flush=True)\n";
 
 #[test]
 fn the_forwarder_ends_with_the_program() {

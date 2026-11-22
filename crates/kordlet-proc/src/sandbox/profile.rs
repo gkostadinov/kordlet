@@ -82,6 +82,14 @@ pub struct SandboxProfile {
     /// ([`SandboxProfile::session_roots`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writes: Vec<PathBuf>,
+    /// On Linux, whether a loopback-only session with ports must run in a network namespace of its own: set by the
+    /// worker when its last check said this node gives sessions one (`super::linux::netns_attested`), so a session
+    /// whose namespace cannot be made this once (the user namespace limit reached, a failed `fork`, more ports than
+    /// the cap) is refused with the reason (`super::linux::netns_plan`) instead of running where any host on its
+    /// proxy's port is reachable. Unset, such a session runs in the worker's namespace, TCP filtered by port, as on a
+    /// node that never had the namespace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_netns: bool,
 }
 
 /// The toolchain directories a replay reads and runs programs from by default: the system's own binaries and
@@ -307,6 +315,7 @@ impl SandboxProfile {
             reads: Vec::new(),
             reread_within: Vec::new(),
             writes: Vec::new(),
+            require_netns: false,
         }
     }
 
@@ -326,6 +335,7 @@ impl SandboxProfile {
             reads: Vec::new(),
             reread_within: Vec::new(),
             writes: Vec::new(),
+            require_netns: false,
         }
     }
 
@@ -543,6 +553,7 @@ impl SandboxProfile {
             reads: Vec::new(),
             reread_within: Vec::new(),
             writes: Vec::new(),
+            require_netns: false,
         }
     }
 
@@ -566,6 +577,12 @@ impl SandboxProfile {
     /// Allows connecting to this loopback TCP port (Linux needs it; macOS allows every loopback port).
     pub fn with_loopback_port(mut self, port: u16) -> Self {
         self.loopback_ports.push(port);
+        self
+    }
+
+    /// Whether a session's own network namespace is required ([`SandboxProfile::require_netns`]).
+    pub fn with_netns_required(mut self, required: bool) -> Self {
+        self.require_netns = required;
         self
     }
 

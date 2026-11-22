@@ -268,6 +268,10 @@ const RULES: &[Rule] = &[
             Matcher::Contains(&["TcpSocket", "new_v6"]),
         ],
         // The fake provider CLIs stand in for third-party programs; everything else gets sockets from kordlet-net.
+        // Raw `libc::socket` and `libc::socketpair` calls are not matched: the only ones outside kordlet-net, in
+        // kordlet-proc/src/sandbox/linux.rs, open no network connection (`loopback_up`'s socket is an ioctl handle that
+        // is never bound or connected, `packet_pair` is an unnamed Unix pair between the helper and its child) and say
+        // so where they are made.
         allow: &[
             "crates/kordlet-testkit/src/bin/fake-claude.rs",
             "crates/kordlet-testkit/src/bin/fake-codex.rs",

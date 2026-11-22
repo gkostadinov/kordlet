@@ -156,7 +156,9 @@ pub fn run_helper(profile: &SandboxProfile, argv: &[OsString]) -> Result<i32, Sa
 /// [`run_helper`], given what a session's own network namespace needs from the network crate: on Linux a
 /// loopback-only session with ports then runs in a user and network namespace of its own whose loopback ports are
 /// forwarded to the worker's, so it reaches no other host on them; where the namespace cannot be made it runs as
-/// [`run_helper`] runs it ([`super::linux::Ruleset::run_below_reaper_in`]). Elsewhere `netns` is unused.
+/// [`run_helper`] runs it, unless the profile requires the namespace (`SandboxProfile::require_netns`), which then
+/// fails with the reason and runs nothing ([`super::linux::Ruleset::run_below_reaper_in`]). Elsewhere `netns` is
+/// unused.
 pub fn run_helper_with(
     profile: &SandboxProfile,
     argv: &[OsString],

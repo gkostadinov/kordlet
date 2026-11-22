@@ -195,9 +195,12 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   namespace, to the same port on the worker's loopback. Nothing else is routed, so every outbound connection goes
   through the proxy, and the session canary's connection to a public host on an opened port is blocked. The user
   namespace maps only the worker's user and group to themselves; the program, started without new privileges and not
-  as root, keeps no capability in it, and Landlock still denies it mounts. A node that cannot make the namespace runs
-  the session as before, with TCP filtered by port, and never fails a job for it; its route attestations say which
-  (`net_isolation`: `namespace`, or `port_only: <why>`, see [Linux network namespaces](#linux-network-namespaces)).
+  as root, keeps no capability in it, Landlock still denies it mounts, and its seccomp filter lets it make no namespace
+  of its own. A node that cannot make the namespace runs the session as before, with TCP filtered by port, and never
+  fails a job for it; its route attestations say which (`net_isolation`: `namespace`, or `port_only: <why>`, see
+  [Linux network namespaces](#linux-network-namespaces)). A node that attests `namespace` requires it of every
+  session with network: one whose namespace cannot be made after all fails with the reason instead of running in the
+  worker's namespace.
   The candidate replays' canary is a separate one: replays run with no socket at all, which Linux enforces.
 - **Evidence-only work** runs in an empty ephemeral directory with no Git and no tools.
 - **Structural dry run.** Every side effect, including reading a credential, needs a `LiveGrant`; the test suites
@@ -214,12 +217,30 @@ A confined Linux session with network gets a network namespace of its own so tha
 cannot be used to reach another host on the proxy's port. The helper's child makes it, unprivileged, with
 `unshare(CLONE_NEWUSER | CLONE_NEWNET)`, writes `deny` to `setgroups` and a one-line `uid_map` and `gid_map` mapping
 the worker's user and group to themselves, brings its loopback up, binds `127.0.0.1:<port>` for each of the profile's
-ports (at most 16; a profile with more runs in the worker's namespace), and hands the listeners to the helper over a
+ports (at most 16; a profile with more cannot have the namespace), and hands the listeners to the helper over a
 socket pair. The helper forks the forwarder, which stays in the worker's namespace, ignores the signals meant for the
 program, dies with the helper (`PR_SET_PDEATHSIG`) and is killed when the program ends; it relays each connection to
 the same port on the worker's loopback and keeps nothing it relays. Only then does the child restrict itself (Landlock,
 seccomp) and start the program. The listeners are bound and the forwarder connects through `kordlet-net`, which alone
 binds or connects sockets; `kordlet-proc` only makes the namespace and passes descriptors.
+
+When one session's namespace cannot be made (the user namespace limit reached, `fork` failing, more ports than the
+cap, the helper's handshake with its child failing) the helper always writes why to standard error. What it does next
+depends on what the node attests. A worker whose last check said `namespace` sets `require_netns` in every profile of
+a session with network, and the helper then exits with its sandbox-failure code (125) and runs nothing: the job fails
+as a sandbox problem whose message names the cause, rather than run where any host on the proxy's port is reachable
+on a node whose attestation says otherwise. A failure of that kind has the route attested again (while the controller
+asks for attestations), so a node that has lost the namespace for good soon says `port_only` and stops requiring it. Without the requirement (a node that never
+had the namespace) the session runs in the worker's namespace, as the attestation says.
+
+The session's program cannot make a namespace itself. Its seccomp filter, installed after the helper's child has made
+the session's namespace, answers `unshare` and `clone` with any namespace flag (`CLONE_NEWUSER`, `CLONE_NEWNET`,
+`CLONE_NEWNS`, `CLONE_NEWPID`, `CLONE_NEWIPC`, `CLONE_NEWUTS`, `CLONE_NEWCGROUP`, and `CLONE_NEWTIME` for `unshare`)
+with `EPERM`, and `clone3`, whose flags seccomp cannot read, with `ENOSYS`, so glibc falls back to `clone`; threads,
+`fork`, `vfork` and `posix_spawn` carry none of these flags and work as before. A session therefore cannot use up
+`user.max_user_namespaces`, which the other sessions' namespaces need, and none of the programs it starts gets the
+capabilities a user namespace gives, whatever AppArmor allows the binary. The same filter applies to a session without
+network (a replay's tools) and to one in the worker's namespace.
 
 This design was chosen over two others. Giving the worker's systemd unit `CAP_SYS_ADMIN` or `CAP_NET_ADMIN`
 (`AmbientCapabilities=`) and entering prepared namespaces with `setns` would hand every session started below the
@@ -248,7 +269,12 @@ profile kordlet /<install>/versions/*/kordlet flags=(unconfined) {
 
 `<install>` is the service's install directory (`kordlet run-current` starts `<install>/versions/<version>/kordlet`,
 and the helper is that same binary), so a new version is covered without changing the profile. The profile confines
-nothing else (`flags=(unconfined)`). Turning the sysctl off instead (`kernel.apparmor_restrict_unprivileged_userns=0`)
+nothing else (`flags=(unconfined)`): a profile without that flag would confine the worker and everything it starts to
+the profile's rules, which would have to list every file, program and network use of every provider's CLI and
+project toolchain. The `userns` it grants reaches no confined session, whose seccomp filter refuses every namespace
+(above). A program the worker starts outside a sandbox (a bypass enrollment's session, the worker's own Git commands)
+may run under the same profile and so may make a user namespace, as any program could on a host without the
+restriction (see [Residual risks](#residual-risks)). Turning the sysctl off instead (`kernel.apparmor_restrict_unprivileged_userns=0`)
 also works but lifts the restriction for every program on the host. A Debian kernel with
 `kernel.unprivileged_userns_clone=0`, `user.max_user_namespaces=0`, or a service unit with `RestrictNamespaces=` or a
 `SystemCallFilter=` that refuses `unshare` also prevents it; the attestation names the switch it found.
@@ -375,6 +401,10 @@ system's credential and Kordlet places, or the worker's own token, state and oth
   of its own a session still reaches every port its profile forwards on the worker's loopback (the proxy's). A program
   started under a profile in-process, without the helper (`direct_command`: tests, and replays, which have no socket at
   all), stays in the caller's namespace.
+- **User namespaces outside the sandbox on Ubuntu.** The AppArmor profile that lets the `kordlet` binary make user
+  namespaces is unconfined, so a program the worker starts without a sandbox (a bypass enrollment's session, the
+  worker's own Git commands) may run under it and make user namespaces too, with the kernel surface they expose. A
+  confined session cannot: its seccomp filter refuses every namespace.
 - **Bypass enrollments** run agents without a sandbox. A prompt-injected session there can do anything the OS user
   can. Use a dedicated unprivileged user, or a VM, for untrusted repositories.
 - **Worktrees are not a security boundary.** They keep changes attributable, not contained.
