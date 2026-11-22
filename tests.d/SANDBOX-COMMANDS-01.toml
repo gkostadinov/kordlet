@@ -1,0 +1,7 @@
+# Rust tests added by work package SANDBOX-COMMANDS-01 (on an enrollment whose sessions run under Kordlet's OS profile, the project's trusted test commands, evidence commands, dependency setup and runtime probes run under that profile too: the job's worktree, own temporary directory, evidence directory and its project's own package-manager caches writable, every session deny, the worktree's Git directories read-only, network only through a proxy for the project's package mirrors, the worker's Git pinned from the job's start, no keychain-asking NODE_USE_SYSTEM_CA on macOS; imported and bypass enrollments keep v1's executor exactly), per crate; counted on every platform (the live Seatbelt checks are skipped where Seatbelt is missing). See docs/v2/README.md.
+package = "SANDBOX-COMMANDS-01"
+
+[added]
+kordlet-cli = 1
+kordlet-targets = 1
+kordlet-worker = 6

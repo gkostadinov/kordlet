@@ -120,27 +120,65 @@ pub struct EgressCanary {
     pub proxy_reachable: bool,
     /// The proxy refused a tunnel to a host off the list.
     pub off_list_refused: bool,
+    /// A UDP datagram (a DNS query) to a public resolver answered: blocked, open, or not answered even without the
+    /// sandbox.
+    #[serde(default = "inconclusive")]
+    pub udp: NetCheck,
+    /// A TCP connection to a public host on a port the profile lets the session connect to, as it lets it connect to
+    /// its proxy's: blocked, open, or not reachable even without the sandbox. A sandbox that filters TCP by port, not by
+    /// address, lets it out.
+    #[serde(default = "inconclusive")]
+    pub remote_on_proxy_port: NetCheck,
+}
+
+fn inconclusive() -> NetCheck {
+    NetCheck::Inconclusive
 }
 
 impl EgressCanary {
-    /// Whether the node enforces egress (`egress_enforced`).
+    /// Whether the node enforces egress (`egress_enforced`): direct connections, datagrams and a connection to another
+    /// host on the proxy's port are all blocked, the proxy answers and refuses a host off its list. A check that could
+    /// not be made (an offline node, no address besides loopback) is no pass.
     pub fn enforced(&self) -> bool {
-        self.direct == NetCheck::Blocked && self.proxy_reachable && self.off_list_refused
+        self.direct == NetCheck::Blocked
+            && self.udp == NetCheck::Blocked
+            && self.remote_on_proxy_port == NetCheck::Blocked
+            && self.proxy_reachable
+            && self.off_list_refused
     }
+}
+
+/// The public resolver the canary sends its datagram (a DNS query for `example.com`) to.
+pub const PUBLIC_RESOLVER: ([u8; 4], u16) = ([1, 1, 1, 1], 53);
+
+/// The public hosts the canary's datagram and remote-port checks go to ([`canary_using`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteTargets {
+    /// A host that answers a DNS query over UDP.
+    pub datagram: Option<std::net::SocketAddr>,
+    /// A host that accepts a TCP connection: the profile is opened for its port as for the proxy's.
+    pub stream: Option<std::net::SocketAddr>,
 }
 
 /// Whether this node enforces egress under `profile`, checked through this binary's `sandbox-exec --probe` helper.
 pub fn canary(profile: &SandboxProfile, grant: &LiveGrant) -> bool {
-    canary_using(profile, grant, PUBLIC_TARGET, &helper_probe).is_some_and(|c| c.enforced())
+    let remote = RemoteTargets {
+        datagram: Some(std::net::SocketAddr::from(PUBLIC_RESOLVER)),
+        stream: kordlet_net::client::resolve(grant, "example.com", 443),
+    };
+    canary_using(profile, grant, PUBLIC_TARGET, remote, &helper_probe).is_some_and(|c| c.enforced())
 }
 
 /// Runs the canary with a given probe: `probe(profile, url)` starts a child under the profile that tries `url` and
-/// returns whether anything answered. `None` when the canary cannot run here at all (Windows, a profile that is not
-/// loopback-only or that this machine cannot enforce, a proxy that does not start).
+/// returns whether anything answered (`tcp://` a bare connection, `udp://` an answered datagram). `remote` names the
+/// public hosts of the datagram and remote-port checks; a check without one is inconclusive. `None` when the canary
+/// cannot run here at all (Windows, a profile that is not loopback-only or that this machine cannot enforce, a proxy
+/// that does not start).
 pub fn canary_using(
     profile: &SandboxProfile,
     grant: &LiveGrant,
     public_target: &str,
+    remote: RemoteTargets,
     probe: &dyn Fn(&SandboxProfile, &str) -> bool,
 ) -> Option<EgressCanary> {
     if cfg!(windows) || profile.net != NetPolicy::LoopbackOnly {
@@ -156,21 +194,34 @@ pub fn canary_using(
     .ok()?;
     let handle = proxy::serve(listener, Allowlist::new(), grant).ok()?;
     let confined = confine(profile.clone(), &handle);
-    let direct = if !probe(&SandboxProfile::bypass(), public_target) {
-        NetCheck::Inconclusive
-    } else if probe(&confined, public_target) {
-        NetCheck::Open
-    } else {
-        NetCheck::Blocked
+    let check = |confined: &SandboxProfile, target: &str| {
+        if !probe(&SandboxProfile::bypass(), target) {
+            NetCheck::Inconclusive
+        } else if probe(confined, target) {
+            NetCheck::Open
+        } else {
+            NetCheck::Blocked
+        }
     };
+    let direct = check(&confined, public_target);
     let proxy_reachable = probe(&confined, &format!("{}/", handle.url()));
     let off_list_refused = handle
         .probe_tunnel(grant, OFF_LIST_HOST, 443)
         .is_ok_and(|status| status == 403);
+    let udp = remote
+        .datagram
+        .map_or(NetCheck::Inconclusive, |at| check(&confined, &format!("udp://{at}")));
+    // The public host's port is opened as the proxy's is: a sandbox that filters by port only lets the session reach
+    // any host on it.
+    let remote_on_proxy_port = remote.stream.map_or(NetCheck::Inconclusive, |at| {
+        check(&confined.clone().with_loopback_port(at.port()), &format!("tcp://{at}"))
+    });
     Some(EgressCanary {
         direct,
         proxy_reachable,
         off_list_refused,
+        udp,
+        remote_on_proxy_port,
     })
 }
 
@@ -337,6 +388,69 @@ mod tests {
         assert_eq!(profile.loopback_ports, [handle.addr().port()]);
     }
 
+    /// Documentation addresses standing in for the public hosts: the fake probes do not connect.
+    const REMOTE: RemoteTargets = RemoteTargets {
+        datagram: Some(std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 53)),
+            53,
+        )),
+        stream: Some(std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 10)),
+            443,
+        )),
+    };
+
+    // SANDBOX-REVIEW-02 (HIGH): a sandbox that blocks direct HTTPS but lets a datagram out, or a TCP connection to a
+    // public host on a port it lets the session connect to (Landlock filters TCP by port only), does not enforce
+    // egress; nor does a check that cannot be made.
+    #[test]
+    fn the_canary_fails_when_datagrams_or_the_proxys_port_elsewhere_get_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = SandboxProfile::workspace_write(dir.path(), vec![]);
+        let grant = test_grant();
+        let lets = |out: &'static str| {
+            move |p: &SandboxProfile, url: &str| {
+                p.is_bypass() || url.starts_with("http://127.0.0.1:") || url.starts_with(out)
+            }
+        };
+        let Some(udp) = canary_using(&profile, &grant, PUBLIC_TARGET, REMOTE, &lets("udp://")) else {
+            assert!(!canary(&profile, &grant));
+            return;
+        };
+        assert_eq!(udp.direct, NetCheck::Blocked);
+        assert_eq!(udp.udp, NetCheck::Open);
+        assert!(!udp.enforced());
+        let port = canary_using(&profile, &grant, PUBLIC_TARGET, REMOTE, &lets("tcp://")).unwrap();
+        assert_eq!(port.remote_on_proxy_port, NetCheck::Open);
+        assert!(!port.enforced());
+        let unnamed = RemoteTargets {
+            datagram: None,
+            stream: None,
+        };
+        let none = canary_using(&profile, &grant, PUBLIC_TARGET, unnamed, &lets("nothing")).unwrap();
+        assert_eq!(
+            (none.udp, none.remote_on_proxy_port),
+            (NetCheck::Inconclusive, NetCheck::Inconclusive)
+        );
+        assert!(!none.enforced());
+        // The datagram goes to the resolver; the connection to the public host, under the profile opened for its port
+        // as for the proxy's.
+        let seen = RefCell::new(Vec::new());
+        let record = |p: &SandboxProfile, url: &str| {
+            if !p.is_bypass() {
+                seen.borrow_mut().push((url.to_string(), p.loopback_ports.clone()));
+            }
+            p.is_bypass()
+        };
+        canary_using(&profile, &grant, PUBLIC_TARGET, REMOTE, &record).unwrap();
+        let seen = seen.borrow();
+        let (tcp, ports) = seen.iter().find(|(u, _)| u.starts_with("tcp://")).unwrap();
+        assert_eq!(tcp, "tcp://192.0.2.10:443");
+        assert_eq!(ports.len(), 2, "the proxy's port and the public host's: {ports:?}");
+        assert!(ports.contains(&443));
+        assert!(seen.iter().any(|(u, _)| u == "udp://192.0.2.53:53"));
+    }
+
     #[test]
     fn the_canary_passes_only_when_direct_egress_is_blocked_and_the_proxy_refuses() {
         let dir = tempfile::tempdir().unwrap();
@@ -344,35 +458,41 @@ mod tests {
         let grant = test_grant();
         // A sandbox that blocks everything off loopback.
         let enforcing = |p: &SandboxProfile, url: &str| p.is_bypass() || url.starts_with("http://127.0.0.1:");
-        let Some(report) = canary_using(&profile, &grant, PUBLIC_TARGET, &enforcing) else {
+        let Some(report) = canary_using(&profile, &grant, PUBLIC_TARGET, REMOTE, &enforcing) else {
             // Windows, or a Linux kernel without Landlock network rules: never enforced.
             assert!(!canary(&profile, &grant));
             return;
         };
         assert_eq!(report.direct, NetCheck::Blocked);
+        assert_eq!(
+            (report.udp, report.remote_on_proxy_port),
+            (NetCheck::Blocked, NetCheck::Blocked)
+        );
         assert!(report.proxy_reachable && report.off_list_refused);
         assert!(report.enforced());
 
         // A sandbox that lets the child out directly.
         let leaky = |_: &SandboxProfile, _: &str| true;
-        let report = canary_using(&profile, &grant, PUBLIC_TARGET, &leaky).unwrap();
+        let report = canary_using(&profile, &grant, PUBLIC_TARGET, REMOTE, &leaky).unwrap();
         assert_eq!(report.direct, NetCheck::Open);
         assert!(!report.enforced());
 
         // No baseline (an offline node) is never a pass.
         let offline = |_: &SandboxProfile, url: &str| url.starts_with("http://127.0.0.1:");
-        let report = canary_using(&profile, &grant, PUBLIC_TARGET, &offline).unwrap();
+        let report = canary_using(&profile, &grant, PUBLIC_TARGET, REMOTE, &offline).unwrap();
         assert_eq!(report.direct, NetCheck::Inconclusive);
         assert!(!report.enforced());
 
         // The probe under the profile is given the proxy's port.
         let seen = RefCell::new(Vec::new());
         let record = |p: &SandboxProfile, _: &str| {
-            seen.borrow_mut().push(p.loopback_ports.clone());
+            if !p.is_bypass() {
+                seen.borrow_mut().push(p.loopback_ports.clone());
+            }
             false
         };
-        canary_using(&profile, &grant, PUBLIC_TARGET, &record).unwrap();
-        assert!(seen.borrow().iter().skip(1).all(|ports| ports.len() == 1));
+        canary_using(&profile, &grant, PUBLIC_TARGET, REMOTE, &record).unwrap();
+        assert!(seen.borrow().iter().all(|ports| ports.len() == 1));
     }
 
     // The replay canary runs under the replay profile itself: it passes only when, under it, the public address and a
@@ -422,7 +542,7 @@ mod tests {
     fn a_bypass_profile_or_windows_never_reports_egress_enforced() {
         let grant = test_grant();
         let always = |_: &SandboxProfile, _: &str| true;
-        assert!(canary_using(&SandboxProfile::bypass(), &grant, PUBLIC_TARGET, &always).is_none());
+        assert!(canary_using(&SandboxProfile::bypass(), &grant, PUBLIC_TARGET, REMOTE, &always).is_none());
         assert!(!canary(&SandboxProfile::bypass(), &grant));
         if cfg!(windows) {
             let dir = tempfile::tempdir().unwrap();

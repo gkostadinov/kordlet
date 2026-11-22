@@ -40,13 +40,14 @@ use kordlet_exec::failure_map::render_v1;
 use kordlet_exec::registry::ExecutorConfig;
 use kordlet_exec::steer::SteerMode;
 use kordlet_net::LiveGrant;
-use kordlet_proc::sandbox::profile::SandboxLayer;
+use kordlet_proc::sandbox::profile::{SandboxLayer, SandboxProfile};
 use kordlet_targets::deploy::HealthGet;
 use kordlet_targets::worktree::bundle::{Artifact, ArtifactSource, UploadedArtifact};
 use kordlet_targets::worktree::checkout::{
-    AppProjectRoot, Checkout, DEPENDENCY_EXCLUDES, Git, JobSpec, ProjectSpec, Workspace,
+    AppProjectRoot, Checkout, DEPENDENCY_EXCLUDES, Git, JobSpec, PinGuard, ProjectSpec, Workspace,
 };
-use kordlet_targets::worktree::deps::{CommandExec, CommandRequest};
+use kordlet_targets::worktree::deps::{Channel, CommandExec, CommandOutcome, CommandRequest, ExecError};
+use kordlet_targets::worktree::retention::{AdminState, admin_state};
 use kordlet_targets::worktree::sync::SourceSyncSpec;
 use kordlet_types::failure::{FailureClass, FailureCode};
 use kordlet_types::time::{parse_rfc3339, rfc3339};
@@ -395,6 +396,121 @@ pub type PostArtifact = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Syn
 /// An authenticated GET of a controller path: its body, `None` for a 404 ([`WorkerHost::kit_get`]).
 pub type KitGet = Arc<dyn Fn(&str) -> Result<Option<Vec<u8>>, String> + Send + Sync>;
 
+/// Makes the executor of a job's trusted commands under a Kordlet OS profile ([`WorkerHost::confined_exec`]).
+pub type ConfinedExec = Arc<dyn Fn(SandboxProfile) -> Arc<dyn CommandExec> + Send + Sync>;
+
+/// The places below a dependency cache where each project whose trusted commands run under Kordlet's OS profile keeps
+/// its own package-manager caches (`<state>/dependency-cache/confined/<project>`): such a command writes them, so they
+/// are never another project's, nor the ones an unconfined job's installs use.
+pub const CONFINED_TOOL_CACHES: &str = "confined";
+
+/// What [`WorkerHost::confined_exec`] is without the worker's binary: every command refused, never run unconfined.
+pub struct NoConfinedExec;
+
+impl CommandExec for NoConfinedExec {
+    fn run(
+        &self,
+        _req: &CommandRequest,
+        _on_line: &mut dyn FnMut(Channel, &str),
+        _cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<CommandOutcome, ExecError> {
+        Err(ExecError::Unavailable(
+            "no sandbox runner for trusted commands is configured".into(),
+        ))
+    }
+}
+
+/// Variables a confined command never inherits: those naming the user's Unix sockets and their runtime directory
+/// (`kordlet_proc::env::SOCKET_NAMES`, as a confined session), which its sandbox refuses; and on macOS those that ask
+/// for the keychain, which the profile keeps out of reach (Node's `NODE_USE_SYSTEM_CA` then stops every `node` and
+/// `npm` at its start).
+fn confined_unset() -> Vec<&'static str> {
+    let mut out = kordlet_proc::env::SOCKET_NAMES.to_vec();
+    if cfg!(target_os = "macos") {
+        out.push("NODE_USE_SYSTEM_CA");
+    }
+    out
+}
+
+/// A confined job's executor: the profile's runner, with the variables that name the job's own temporary directory
+/// and caches (and its egress proxy) on every command, under any the request sets itself, and without
+/// [`confined_unset`].
+struct ConfinedCommands {
+    inner: Arc<dyn CommandExec>,
+    set: Vec<(String, String)>,
+}
+
+impl CommandExec for ConfinedCommands {
+    fn run(
+        &self,
+        req: &CommandRequest,
+        on_line: &mut dyn FnMut(Channel, &str),
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<CommandOutcome, ExecError> {
+        let mut req = req.clone();
+        for (name, value) in &self.set {
+            if !req.set.iter().any(|(n, _)| n == name) {
+                req.unset.retain(|n| n != name);
+                req.set.push((name.clone(), value.clone()));
+            }
+        }
+        for name in confined_unset() {
+            if !req.set.iter().any(|(n, _)| n == name) && !req.unset.iter().any(|n| n == name) {
+                req.unset.push(name.to_string());
+            }
+        }
+        self.inner.run(&req, on_line, cancelled)
+    }
+}
+
+/// The trusted commands of one job: its runtime probes, dependency setup, test and evidence commands. When the
+/// enrollment's sessions run under Kordlet's OS profile (as [`modes::session_sandbox`] chooses it), so do these
+/// commands, since they run the code such a session wrote: a workspace-write profile on the worktree with the job's
+/// own temporary directory and caches, its evidence directory and its project's package-manager caches, every deny an
+/// agent session gets (the CLI homes, the worker's token file and state, every other worktree, relocated homes), the
+/// worktree's Git directories read-only, and network only through an egress proxy for the project's package mirrors
+/// (`egress.mirrors`), else loopback only. Every other enrollment (imported, bypass, the CLI's own tool sandbox)
+/// keeps v1's executor exactly. Held for the job: its places and proxy go when it ends.
+pub(crate) struct JobCommands {
+    exec: Arc<dyn CommandExec>,
+    /// The project's own package-manager caches ([`CONFINED_TOOL_CACHES`]), when confined.
+    tools: Option<PathBuf>,
+    /// The profile the commands run under, when confined.
+    profile: Option<SandboxProfile>,
+    /// The egress proxy's credential, redacted wherever a command's output goes.
+    secret: Option<String>,
+    _proxy: Option<kordlet_net::proxy::ProxyHandle>,
+    _temp: Option<modes::SessionTemp>,
+}
+
+impl JobCommands {
+    /// v1's executor, unconfined.
+    fn unconfined(exec: Arc<dyn CommandExec>) -> Self {
+        JobCommands {
+            exec,
+            tools: None,
+            profile: None,
+            secret: None,
+            _proxy: None,
+            _temp: None,
+        }
+    }
+
+    pub(crate) fn exec(&self) -> &dyn CommandExec {
+        self.exec.as_ref()
+    }
+
+    /// Whether the commands run under Kordlet's OS profile.
+    pub(crate) fn confined(&self) -> bool {
+        self.profile.is_some()
+    }
+
+    /// The worker's secrets with this job's own.
+    fn secrets(&self, worker: &[String]) -> Vec<String> {
+        worker.iter().cloned().chain(self.secret.iter().cloned()).collect()
+    }
+}
+
 /// Everything a job runs with besides its lease.
 pub struct WorkerHost {
     pub worker_id: String,
@@ -415,6 +531,12 @@ pub struct WorkerHost {
     /// The worker's own `runtime_preflight` settings (a bool or an object); `Null` when not configured.
     pub runtime_preflight: Value,
     pub node: NodeSandbox,
+    /// Where this worker's CLIs keep their logins and settings, copied into a confined session's private CLI home
+    /// (`modes::CliHome`); [`modes::CliLogins::none`] unless the worker's binary sets its own.
+    pub cli_logins: modes::CliLogins,
+    /// The worker's private places a confined session never reads (its token file, the managed projects' sources),
+    /// besides its state directory and worktree root.
+    pub private_files: Vec<PathBuf>,
     pub grant: LiveGrant,
     pub drivers: Arc<dyn DriverFactory>,
     pub artifacts: Arc<dyn ArtifactSource + Send + Sync>,
@@ -422,6 +544,9 @@ pub struct WorkerHost {
     /// How an upload waits between tries across a controller gap ([`PatientArtifacts`]).
     pub waiter: Arc<dyn Waiter>,
     pub exec: Arc<dyn CommandExec>,
+    /// The executor of a job's trusted commands when they run under Kordlet's OS profile ([`JobCommands`]): the worker's
+    /// binary runs them through its `sandbox-exec` helper. Without one ([`NoConfinedExec`]) such a command is refused.
+    pub confined_exec: ConfinedExec,
     pub clock: Arc<dyn Clock>,
     /// The clock the stall watchdog measures silence with (`Clock::monotonic_us`: awake time only, so a machine asleep
     /// is not a silent session); the host's clock unless a test sets its own.
@@ -493,11 +618,14 @@ impl WorkerHost {
             model_calls: false,
             runtime_preflight: Value::Null,
             node: NodeSandbox::default(),
+            cli_logins: modes::CliLogins::none(),
+            private_files: Vec::new(),
             grant: parts.grant,
             drivers: parts.drivers,
             artifacts: parts.artifacts,
             waiter: Arc::new(RealWaiter),
             exec: parts.exec,
+            confined_exec: Arc::new(|_| Arc::new(NoConfinedExec)),
             stall_clock: parts.clock.clone(),
             clock: parts.clock,
             health: parts.health,
@@ -768,12 +896,16 @@ impl WorkerHost {
         let cwd = checkout.path().to_path_buf();
         let base = checkout.base().to_string();
         let git = self.workspace.git();
-        let marker = git_marker(&cwd).ok_or_else(|| {
-            marker_changed(
-                "Job must use its worker-created Git worktree metadata",
-                "reference_mismatch",
-            )
-        })?;
+        // The `.git` file must still name the Git directory the worker checked when it made or took the worktree (its
+        // Git commands are pinned to that one anyway): it is the record a confined session's check compares with.
+        let marker = git_marker(&cwd)
+            .filter(|m| checkout.names_checked_git_dir(m))
+            .ok_or_else(|| {
+                marker_changed(
+                    "Job must use its worker-created Git worktree metadata",
+                    "reference_mismatch",
+                )
+            })?;
         let head = |c: &Path| git.git(c, &["rev-parse", "HEAD"]).map(|o| o.text().trim().to_string());
         let brainstorm_head = if stage == "brainstorm" {
             Some(head(&cwd).map_err(|e| self.failure(&e))?)
@@ -804,8 +936,18 @@ impl WorkerHost {
         let cancel = ctx.cancel.clone();
         let cancelled_fn = move || cancel.is_cancelled();
         let refs = self.secret_refs();
+        // The job's trusted commands run under Kordlet's OS profile when its sessions do. The checkout's own pin already
+        // holds the worker's Git to the Git directory checked at allocation, whatever such a command writes to `.git`;
+        // since such a command could also fill a nested repository, the worker's Git in the worktree runs from now on
+        // as after a confined session (no monitor, no process inside a submodule), pinned on top of it.
+        let commands = self
+            .job_commands(job, local, &cwd, checkout.owner())
+            .map_err(|e| e.to_result(None, &refs))?;
+        let _commands_pin = commands
+            .confined()
+            .then(|| git.pin(&cwd, checkout.git_dir(), checkout.common_dir(), true));
         let runtime = self
-            .prepare_runtime(job, &cwd, local, &cancelled_fn)
+            .prepare_runtime(job, &cwd, local, commands.exec(), &cancelled_fn)
             .map_err(|e| e.to_result(None, &refs))?;
         if let Some(rt) = runtime.as_ref().filter(|r| !r.ready) {
             let mut result = value_result(rt.failure_result());
@@ -816,8 +958,10 @@ impl WorkerHost {
             return Ok(result);
         }
         let mut dependency_python = None;
+        // The pin of a confined session's worktree to its checked Git directory, held for the rest of the job.
+        let mut confined_pin: Option<PinGuard> = None;
         let mut result = match stage {
-            "test" => self.test_stage(job, ctx, local, &cwd, runtime.as_ref()),
+            "test" => self.test_stage(job, ctx, local, &cwd, runtime.as_ref(), &commands),
             "merge" => super::merge::execute(self, job, &emit),
             "deploy" => super::deploy::execute(self, job, &emit),
             _ => match &integration {
@@ -827,9 +971,18 @@ impl WorkerHost {
                 }
                 _ => {
                     let integration = integration.as_ref().map(|i| json!(i));
-                    let (result, python) =
-                        self.agent_stage(job, ctx, local, &checkout, integration, &marker, runtime.as_ref())?;
+                    let (result, python, pin) = self.agent_stage(
+                        job,
+                        ctx,
+                        local,
+                        &checkout,
+                        integration,
+                        &marker,
+                        runtime.as_ref(),
+                        &commands,
+                    )?;
                     dependency_python = python;
+                    confined_pin = pin;
                     result
                 }
             },
@@ -856,7 +1009,22 @@ impl WorkerHost {
             if dependencies_ready {
                 add.extend(DEPENDENCY_EXCLUDES);
             }
+            // A confined session's worktree runs pinned to its checked Git directory (`confined_pin`), and a nested
+            // repository it left is never recorded as a submodule entry the base did not have; an unconfined one keeps
+            // v1's commands.
             git.git(&cwd, &add).map_err(|e| self.failure(&e))?;
+            if confined_pin.is_some() {
+                let added = new_gitlinks(git, &cwd, &base).map_err(|e| self.failure(&e))?;
+                if !added.is_empty() {
+                    return Ok(marker_changed(
+                        &format!(
+                            "Agent left a nested repository that would be recorded as a submodule entry: {}",
+                            added.join(", ")
+                        ),
+                        "source_mismatch",
+                    ));
+                }
+            }
             let merging = git
                 .try_git(&cwd, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
                 .is_ok_and(|o| o.ok());
@@ -870,10 +1038,16 @@ impl WorkerHost {
             }
             checkout.check_merge_resolution(true).map_err(|e| self.failure(&e))?;
         } else if matches!(stage, "plan" | "review" | "answer" | "brainstorm") {
-            // `--ignore-submodules=dirty`: nothing runs inside a nested repository or submodule the session filled (its
-            // own configuration could name a filter); a submodule moved to another commit still shows.
+            // After a confined session, `--ignore-submodules=dirty`: nothing runs inside a nested repository or
+            // submodule the session filled (its own configuration could name a filter); a submodule moved to another
+            // commit still shows. An unconfined session's check is exactly v1's.
+            let status: &[&str] = if confined_pin.is_some() {
+                &["status", "--porcelain", "--ignore-submodules=dirty"]
+            } else {
+                &["status", "--porcelain"]
+            };
             let dirty = git
-                .git(&cwd, &["status", "--porcelain", "--ignore-submodules=dirty"])
+                .git(&cwd, status)
                 .map(|o| !o.text().trim().is_empty())
                 .map_err(|e| self.failure(&e))?;
             let moved = match &brainstorm_head {
@@ -924,6 +1098,7 @@ impl WorkerHost {
                 &mut result,
                 runtime.as_ref(),
                 dependency_python.as_deref(),
+                &commands,
                 &cancelled_fn,
             )? {
                 return Ok(early);
@@ -990,12 +1165,141 @@ impl WorkerHost {
         Ok(env)
     }
 
+    /// The trusted commands of a job in `cwd` ([`JobCommands`]): confined when the enrollment's sessions run under
+    /// Kordlet's OS profile and the stage runs trusted commands (implement, test), else v1's executor. `owner` is the
+    /// owner's checkout the worktree belongs to, read like a session reads it.
+    pub(crate) fn job_commands(
+        &self,
+        job: &Job,
+        local: &Value,
+        cwd: &Path,
+        owner: Option<&Path>,
+    ) -> Result<JobCommands, StageError> {
+        let unconfined = || JobCommands::unconfined(self.exec.clone());
+        if !matches!(job.stage.as_str(), "implement" | "test") {
+            return Ok(unconfined());
+        }
+        // The layer an implementation session of this enrollment gets on this node; the mode does not change it.
+        let layer = modes::session_sandbox(
+            local,
+            self.imported,
+            "implement",
+            kordlet_exec::contract::SandboxMode::WorkspaceWrite,
+            cwd,
+            Vec::new(),
+            self.node,
+        )
+        .map(|s| s.layer);
+        if layer != Ok(SandboxLayer::KordletOs) {
+            return Ok(unconfined());
+        }
+        let refused = |what: &str| {
+            StageError::new(
+                &format!("The trusted commands' sandbox could not be prepared: {what}"),
+                "sandbox",
+                "sandbox",
+            )
+        };
+        let spec = &job.spec;
+        let temp = modes::SessionTemp::create(&self.state).map_err(|_| refused("its temporary directory"))?;
+        let project = spec.get("project").and_then(Value::as_str).unwrap_or_default();
+        if !crate::config::identifier_ok(project) {
+            return Err(refused("the project is not named"));
+        }
+        let tools = self
+            .state
+            .join("dependency-cache")
+            .join(CONFINED_TOOL_CACHES)
+            .join(project);
+        let mut writes: Vec<PathBuf> = Vec::new();
+        for name in kordlet_targets::worktree::deps::TOOL_CACHES {
+            let dir = tools.join(name);
+            kordlet_proc::private_dir(&dir).map_err(|_| refused("the project's package-manager caches"))?;
+            writes.push(dir);
+        }
+        writes.push(evidence::evidence_dir(&self.state, spec)?);
+        let git_roots: Vec<PathBuf> = [
+            Some(self.state.join("projects").join(project).join("mirror.git")),
+            local.get("root").and_then(Value::as_str).map(PathBuf::from),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let places = modes::SessionPlaces { temp, home: None };
+        let worker = modes::WorkerPlaces {
+            state: &self.state,
+            worktrees: &self.worktrees,
+            private: &self.private_files,
+        };
+        let env = |name: &str| std::env::var_os(name);
+        let mut profile = places.confine(
+            SandboxProfile::workspace_write(cwd, Vec::new()),
+            worker,
+            cwd,
+            owner,
+            &[],
+            &writes,
+            &git_roots,
+            &env,
+        );
+        let temp = places.temp;
+        let mut set: Vec<(String, String)> = Vec::new();
+        let temp_text = temp.path().to_string_lossy().into_owned();
+        for name in kordlet_proc::env::TEMP_NAMES {
+            set.push((name.to_string(), temp_text.clone()));
+        }
+        for (name, dir) in kordlet_proc::env::CACHE_NAMES {
+            set.push((name.to_string(), temp.path().join(dir).to_string_lossy().into_owned()));
+        }
+        // Network only for the project's package mirrors, through a proxy of this job's own; none named, loopback only.
+        let project_egress: crate::egress::ProjectEgress = local
+            .get("egress")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let (proxy, secret) = if project_egress.mirrors.is_empty() {
+            (None, None)
+        } else {
+            let list = crate::egress::for_phase(
+                crate::egress::EgressPhase::Gate,
+                &crate::egress::ProviderEgress::default(),
+                &project_egress,
+            );
+            let listener = kordlet_net::listen::tcp(
+                std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                kordlet_net::NetPolicy::new(),
+            )
+            .map_err(|_| refused("its egress proxy"))?;
+            let mut bytes = [0u8; 24];
+            kordlet_types::Entropy::fill(&mut kordlet_secrets::sign::OsEntropy, &mut bytes);
+            let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let handle = kordlet_net::proxy::serve_authenticated(listener, list, &self.grant, &token)
+                .map_err(|_| refused("its egress proxy"))?;
+            profile = crate::egress::confine(profile, &handle);
+            set.extend(crate::egress::env(&handle));
+            let secret = handle.credential().map(str::to_string);
+            (Some(handle), secret)
+        };
+        let exec: Arc<dyn CommandExec> = Arc::new(ConfinedCommands {
+            inner: (self.confined_exec)(profile.clone()),
+            set,
+        });
+        Ok(JobCommands {
+            exec,
+            tools: Some(tools),
+            profile: Some(profile),
+            secret,
+            _proxy: proxy,
+            _temp: Some(temp),
+        })
+    }
+
     /// Selects the runtime of an implementation or test job when the settings ask for it (v1 `_prepare_runtime`).
     fn prepare_runtime(
         &self,
         job: &Job,
         cwd: &Path,
         local: &Value,
+        exec: &dyn CommandExec,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<PreflightResult>, StageError> {
         let Some(settings) = preflight::settings_for(&job.stage, &self.runtime_preflight, local)? else {
@@ -1012,7 +1316,7 @@ impl WorkerHost {
             .map(PathBuf::from)
             .unwrap_or_default();
         let opts = preflight::AssessOpts {
-            exec: self.exec.as_ref(),
+            exec,
             env,
             home,
             platform: preflight::host_platform().to_string(),
@@ -1031,6 +1335,7 @@ impl WorkerHost {
         cwd: &'a Path,
         runtime: Option<&'a PreflightResult>,
         env: Vec<(String, String)>,
+        commands: &'a JobCommands,
         cancelled: &'a (dyn Fn() -> bool + Sync),
     ) -> StageInput<'a> {
         let emitter = ctx.emitter.clone();
@@ -1039,12 +1344,12 @@ impl WorkerHost {
             local,
             cwd,
             git: self.workspace.git(),
-            exec: self.exec.as_ref(),
+            exec: commands.exec(),
             env,
             runtime,
             emit: Arc::new(move |kind, data| emitter.emit(kind, data)),
             clock: self.clock.clone(),
-            secrets: self.secrets.clone(),
+            secrets: commands.secrets(&self.secrets),
             cancelled,
         }
     }
@@ -1061,9 +1366,11 @@ impl WorkerHost {
         result: &mut JobResult,
         runtime: Option<&PreflightResult>,
         dependency_python: Option<&str>,
+        commands: &JobCommands,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<JobResult>, JobResult> {
-        let refs = self.secret_refs();
+        let secrets = commands.secrets(&self.secrets);
+        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         let git = self.workspace.git();
         let recorded = data(result)
             .get("git")
@@ -1097,12 +1404,12 @@ impl WorkerHost {
                 self.clock.clone(),
                 &executable,
                 "evidence",
-                self.secrets.clone(),
+                secrets.clone(),
                 &evidence_feed_id(&job.id, index, self.clock.now().0),
             );
             let mut req = CommandRequest::new(executable.clone(), cwd, Duration::from_secs(120));
             req.set = env;
-            let outcome = self.exec.run(
+            let outcome = commands.exec().run(
                 &req,
                 &mut |_, line| {
                     tail.push(clip(&kordlet_secrets::redact::redact_with(line, &refs), 1000));
@@ -1185,6 +1492,7 @@ impl WorkerHost {
         local: &Value,
         cwd: &Path,
         runtime: Option<&PreflightResult>,
+        commands: &JobCommands,
     ) -> JobResult {
         let refs = self.secret_refs();
         let env = match self.command_env(job, local, Some(cwd), runtime) {
@@ -1193,12 +1501,13 @@ impl WorkerHost {
         };
         let cancel = ctx.cancel.clone();
         let cancelled_fn = move || cancel.is_cancelled();
-        let input = self.stage_input(job, ctx, local, cwd, runtime, env, &cancelled_fn);
+        let input = self.stage_input(job, ctx, local, cwd, runtime, env, commands, &cancelled_fn);
         let cache = self.state.join("dependency-cache");
         let scope = DependencyScope {
             worktrees: &self.worktrees,
             cache: &cache,
             owner_worktree: false,
+            tools: commands.tools.as_deref(),
         };
         run_test_stage(&input, &scope)
     }
@@ -1250,6 +1559,10 @@ impl WorkerHost {
             }
             profile.deny_paths.extend(confine.deny.iter().cloned());
         }
+        // A session under Kordlet's OS profile gets places of its own, held until it ends: a private temporary
+        // directory and its CLI's private home (an implementation's kept per worktree, so a later turn of its lead
+        // session resumes there), and its profile denies the worker's own places and every relocated CLI home.
+        let places = self.session_places(&mut sandbox, &call)?;
         // P2-10: the app project's root for the Codex app-server, the egress proxy of a confined session (held until
         // the session ends), and the job's own variables (v1 `_job_environment`) carried with the child's environment.
         sandbox.app_root = call.app_root.clone();
@@ -1263,6 +1576,11 @@ impl WorkerHost {
         )
         .map_err(|e| StageError::new(&e, "sandbox", "sandbox"))?;
         let mut job_vars = call.job.clone();
+        if let Some(places) = &places {
+            job_vars = places
+                .job_vars(call.harness, job_vars)
+                .map_err(|e| StageError::new(&e.to_string(), "sandbox", "sandbox"))?;
+        }
         if let Some(handle) = &proxy {
             let vars = crate::egress::env(handle);
             job_vars = job_vars
@@ -1322,7 +1640,14 @@ impl WorkerHost {
             .chain(call.extra_secrets.iter().cloned())
             .chain(proxy_secret.iter().cloned())
             .collect();
-        spec.deadline = Some(call.timeout);
+        spec.deadline = Some(session_deadline(
+            call.timeout,
+            places
+                .as_ref()
+                .and_then(|p| p.home.as_ref())
+                .and_then(|h| h.usable_until()),
+            now_ms(),
+        ));
         spec.resume = call.resume.clone();
         // `SteerLimit`: the cap the controller's steer command checks; without it, v1's 10.
         if let Some(cap) = call.steer_cap {
@@ -1384,7 +1709,124 @@ impl WorkerHost {
         if let Some(dir) = session_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
+        // A refreshed login goes back to where it came from; the temporary directory and a throwaway home go.
+        drop(places);
         Ok(run)
+    }
+
+    /// The common Git directories a job's worktree may belong to: the project's mirror (`WarmWorktrees`), the enrolled
+    /// root's and the owner checkout's Git directory (and the common directory of either when it is itself a linked
+    /// worktree).
+    fn git_commons(&self, spec: &Value, local: &Value, owner: Option<&Path>) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = spec
+            .get("project")
+            .and_then(Value::as_str)
+            .map(|p| self.state.join("projects").join(p).join("mirror.git"))
+            .into_iter()
+            .collect();
+        let roots = local
+            .get("root")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(owner.map(Path::to_path_buf));
+        for root in roots {
+            let dotgit = root.join(".git");
+            if dotgit.is_dir() {
+                out.push(dotgit);
+                continue;
+            }
+            // A root that is itself a linked worktree (mid-rebase or not): its common directory, by its `.git` file
+            // and `commondir`, which the owner keeps.
+            let common = kordlet_proc::fs::read_regular(&dotgit, 8192)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|t| t.strip_prefix("gitdir:").map(|g| PathBuf::from(g.trim())))
+                .map(|g| if g.is_absolute() { g } else { root.join(g) })
+                .and_then(|g| {
+                    let named = kordlet_proc::fs::read_regular(&g.join("commondir"), 8192).ok()?;
+                    let named = PathBuf::from(String::from_utf8_lossy(&named).trim());
+                    std::fs::canonicalize(if named.is_absolute() { named } else { g.join(named) }).ok()
+                });
+            match common {
+                Some(common) => out.push(common),
+                None => {
+                    tracing::warn!(target: "kordlet::worktree", root = %root.display(), "the enrolled root's Git directory could not be read; its worktrees are not accepted as this project's")
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a session of this stage runs under Kordlet's OS profile, as [`WorkerHost::session`] decides it.
+    pub(crate) fn will_confine(&self, harness: &str, settings: &Value, local: &Value, stage: &str, cwd: &Path) -> bool {
+        let Ok(effective) = modes::effective_permission_mode(harness, settings.get("permission_mode"), stage) else {
+            return false;
+        };
+        modes::session_sandbox(
+            local,
+            self.imported,
+            stage,
+            modes::sandbox_mode(&effective),
+            cwd,
+            Vec::new(),
+            self.node,
+        )
+        .is_ok_and(|s| s.layer == SandboxLayer::KordletOs)
+    }
+
+    /// The places of a session under Kordlet's OS profile ([`modes::SessionPlaces`]), granted in its profile; `None`
+    /// for a session without one (bypass, the CLI's own tool sandbox), which is left as it is. An implementation's
+    /// CLI home is kept per worktree: the next turn of its lead session resumes the session the CLI saved there.
+    fn session_places(
+        &self,
+        sandbox: &mut SessionSandbox,
+        call: &SessionCall<'_>,
+    ) -> Result<Option<modes::SessionPlaces>, StageError> {
+        let Some(profile) = sandbox.profile.take() else {
+            return Ok(None);
+        };
+        let lead = (call.stage == "implement").then_some(call.cwd);
+        // When the session may still run: its deadline from now.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as f64)
+            .unwrap_or(0.0);
+        let need_until = now_ms + call.timeout.as_millis() as f64;
+        let places = modes::SessionPlaces::prepare(
+            &self.state,
+            call.harness,
+            lead,
+            call.resume.as_deref(),
+            &self.cli_logins,
+            need_until,
+        )
+        .map_err(|_| StageError::new("The session's own directories could not be made", "sandbox", "sandbox"))?;
+        let mut handed: Vec<PathBuf> = call.confine.as_ref().map(|c| c.keep.clone()).unwrap_or_default();
+        handed.extend(call.inputs.iter().cloned());
+        // The session's kit, installed for it alone under the name `install_kit` gives it.
+        if (call.kit.is_some() || !call.subagents.is_empty())
+            && let Some(attempt) = call.cwd.file_name()
+        {
+            handed.push(self.state.join("kit-sessions").join(attempt));
+        }
+        let worker = modes::WorkerPlaces {
+            state: &self.state,
+            worktrees: &self.worktrees,
+            private: &self.private_files,
+        };
+        let env = |name: &str| std::env::var_os(name);
+        sandbox.profile = Some(places.confine(
+            profile,
+            worker,
+            call.cwd,
+            call.app_root.as_deref(),
+            &handed,
+            &call.writes,
+            &call.git_roots,
+            &env,
+        ));
+        Ok(Some(places))
     }
 
     /// The session's kit (#17), fetched from the controller with [`WorkerHost::kit_get`] and installed under a private
@@ -1460,7 +1902,8 @@ impl WorkerHost {
         integration: Option<Value>,
         marker: &[u8],
         runtime: Option<&PreflightResult>,
-    ) -> Result<(JobResult, Option<String>), JobResult> {
+        commands: &JobCommands,
+    ) -> Result<(JobResult, Option<String>, Option<PinGuard>), JobResult> {
         let spec = &job.spec;
         let stage = job.stage.as_str();
         let refs = self.secret_refs();
@@ -1473,6 +1916,22 @@ impl WorkerHost {
         let cwd = checkout.path();
         let base = checkout.base();
         let git = self.workspace.git();
+        // The worktree's Git administration as the worker made it, from the worker's own record of its `.git` file:
+        // checked again when the session has ended, before any Git command of the worker's runs there.
+        // Under Kordlet's OS profile only: an unconfined session keeps exactly v1's check of the `.git` file, and its
+        // own commits, branch switches and merges are its own.
+        let confined = self.will_confine(&harness, &settings, local, stage, cwd);
+        let commons = self.git_commons(spec, local, checkout.owner());
+        let admin_before = if confined {
+            Some(admin_state(cwd, Some(marker), &commons).map_err(|why| {
+                marker_changed(
+                    &format!("Job worktree's Git administration is not as the worker made it: {why}"),
+                    "reference_mismatch",
+                )
+            })?)
+        } else {
+            None
+        };
         let mut preamble = if stage == "brainstorm" {
             super::brainstorm::preamble(base)
         } else {
@@ -1496,6 +1955,11 @@ impl WorkerHost {
         if let Some(resolution) = checkout.merge_resolution() {
             let follow = if resolution.remaining.is_empty() {
                 "Leave the resolution uncommitted; the worker records the merge. ".to_string()
+            } else if confined {
+                // Its Git directories are read-only: the worker merges the other steps itself, a turn each.
+                "Leave the resolution uncommitted; the worker records the merge and then merges the other steps \
+                 itself, asking you to resolve any further conflict. "
+                    .to_string()
             } else {
                 format!(
                     "Then run git commit --no-edit, and for each of these commits run git merge --no-edit <commit> and \
@@ -1526,20 +1990,23 @@ impl WorkerHost {
         let cancel = ctx.cancel.clone();
         let cancelled_fn = move || cancel.is_cancelled();
         let mut dependency_receipt = None;
+        let mut dependency_ready = false;
         let mut dependency_python = None;
         if stage == "implement" {
             let env = self
                 .command_env(job, local, None, runtime)
                 .map_err(|e| e.to_result(runtime, &refs))?;
-            let input = self.stage_input(job, ctx, local, cwd, runtime, env, &cancelled_fn);
+            let input = self.stage_input(job, ctx, local, cwd, runtime, env, commands, &cancelled_fn);
             let cache = self.state.join("dependency-cache");
             let scope = DependencyScope {
                 worktrees: &self.worktrees,
                 cache: &cache,
                 owner_worktree: false,
+                tools: commands.tools.as_deref(),
             };
             match super::command_stage::prepare_dependencies(&input, &scope) {
                 Ok(Some((receipt, python))) => {
+                    dependency_ready = true;
                     dependency_receipt = Some(receipt);
                     dependency_python = python;
                 }
@@ -1578,6 +2045,8 @@ impl WorkerHost {
         }
         let context = spec.get("context").cloned().unwrap_or(json!([]));
         let mut context_text: String = context.to_string().chars().take(24_000).collect();
+        // What the worker hands this session below its denied state directory, and only this session's.
+        let mut session_inputs: Vec<PathBuf> = Vec::new();
         if stage == "review" {
             let head = git
                 .git(cwd, &["rev-parse", "HEAD"])
@@ -1587,6 +2056,7 @@ impl WorkerHost {
                 .state
                 .join("review-inputs")
                 .join(evidence::attempt_name(spec).map_err(|e| e.to_result(None, &refs))?);
+            session_inputs.push(output.clone());
             let fetch = self.fetch.clone();
             let inputs = evidence::download_review_inputs(spec, &head, &output, &mut |p| fetch(p)).map_err(|e| {
                 let mut out = JobResult::failure(&e.message, "review_evidence_unavailable");
@@ -1631,6 +2101,21 @@ impl WorkerHost {
         } else {
             None
         };
+        session_inputs.extend(evidence_dir.clone());
+        if integration.is_some()
+            && let Ok(attempt) = evidence::attempt_name(spec)
+        {
+            session_inputs.push(self.state.join("integration-inputs").join(attempt));
+        }
+        // The dependency environment the session is told to use: its interpreter's environment directory.
+        session_inputs.extend(
+            dependency_python
+                .as_deref()
+                .map(Path::new)
+                .and_then(|p| p.parent()?.parent())
+                .filter(|env| env.starts_with(self.state.join("dependency-cache")))
+                .map(Path::to_path_buf),
+        );
         let run_id = spec.get("run_id").and_then(Value::as_str).unwrap_or_default();
         let job_vars = implementation_vars(
             stage,
@@ -1696,7 +2181,19 @@ impl WorkerHost {
             env_allowlist: job_env_allowlist(spec),
             steer_cap: job_steer_limit(spec),
             subagents: crate::kit_surface::job_subagent_models(spec),
+            inputs: session_inputs,
+            writes: evidence_dir.iter().cloned().collect(),
+            git_roots: [
+                spec.get("project")
+                    .and_then(Value::as_str)
+                    .map(|p| self.state.join("projects").join(p).join("mirror.git")),
+                local.get("root").and_then(Value::as_str).map(PathBuf::from),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
         };
+        let template = call.clone();
         let (run, receipt) = match (&lead, resume) {
             (Some(turn), Some(session_id)) => {
                 let resumed = SessionCall {
@@ -1730,7 +2227,28 @@ impl WorkerHost {
                 Value::Null,
             ),
         };
+        // A confined session's worktree administration is checked as soon as it has ended, and every later Git
+        // command of the worker's in the worktree names the checked Git directory outright.
+        let pin = match &admin_before {
+            Some(before) => {
+                if let Err(why) = admin_unchanged(before, admin_state(cwd, Some(marker), &commons), &[]) {
+                    return Err(marker_changed(
+                        &format!("Agent changed Git worktree administration ({why}); no source operation was accepted"),
+                        "source_mismatch",
+                    ));
+                }
+                Some(git.pin(cwd, &before.git_dir, &before.common_dir, true))
+            }
+            None => None,
+        };
         let mut result = shape_result(&run, stage, &harness, &settings, &refs);
+        if let (Some(_), true) = (&admin_before, result.ok && stage == "implement")
+            && let Some(resolution) = checkout.merge_resolution().filter(|r| !r.remaining.is_empty())
+        {
+            let excludes = dependency_ready;
+            self.merge_remaining(&template, &run, ctx, checkout, resolution, excludes, marker, &commons)
+                .map_err(|e| e.into_result(runtime, &refs, self))?;
+        }
         if !receipt.is_null() {
             data(&mut result).insert(LEAD_SESSION_KEY.into(), receipt);
         }
@@ -1767,7 +2285,123 @@ impl WorkerHost {
                 "source_mismatch",
             ));
         }
-        Ok((result, dependency_python))
+        Ok((result, dependency_python, pin))
+    }
+
+    /// For a confined session, which cannot commit or merge: records the merge it resolved, then merges each other
+    /// step's head itself, and where that conflicts gives the session one more turn to resolve it (resuming it when
+    /// it can be), checks that turn's worktree administration and its conflict markers, and records the merge.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_remaining(
+        &self,
+        template: &SessionCall<'_>,
+        first: &AgentRun,
+        ctx: &JobCtx,
+        checkout: &Checkout,
+        resolution: &kordlet_targets::worktree::checkout::MergeResolution,
+        dependencies_ready: bool,
+        marker: &[u8],
+        commons: &[PathBuf],
+    ) -> Result<(), MergeStop> {
+        let git = self.workspace.git();
+        let cwd = checkout.path();
+        let job = template.job_id.clone();
+        // As the stage's own add: installed dependencies never go into a merge commit.
+        let mut add = vec!["add", "--all", "--", "."];
+        if dependencies_ready {
+            add.extend(DEPENDENCY_EXCLUDES);
+        }
+        let record = |what: &str| -> Result<(), MergeStop> {
+            checkout.check_merge_resolution(false).map_err(MergeStop::Code)?;
+            git.git(cwd, &add).map_err(MergeStop::Code)?;
+            let merging = git
+                .try_git(cwd, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+                .is_ok_and(|o| o.ok());
+            let staged = git
+                .try_git(cwd, &["diff", "--cached", "--quiet"])
+                .is_ok_and(|o| !o.ok());
+            if merging || staged {
+                git.git(cwd, &["commit", "--no-edit", "-m", &format!("Kordlet: {job} ({what})")])
+                    .map_err(MergeStop::Code)?;
+            }
+            Ok(())
+        };
+        record("merge of the parallel steps")?;
+        let mut session = first.persistent.then(|| first.session_id.clone()).flatten();
+        for head in &resolution.remaining {
+            let merged = git
+                .try_git(cwd, &["merge", "--no-edit", head])
+                .map_err(MergeStop::Code)?;
+            if merged.ok() {
+                continue;
+            }
+            let conflicts: Vec<String> = git
+                .try_git(cwd, &["diff", "--name-only", "--diff-filter=U"])
+                .map_err(MergeStop::Code)?
+                .lines();
+            let prompt = format!(
+                "The worker merged another step of this task ({head}) and left Git conflicts in: {}. Resolve every \
+                 conflict so each step's intended change is kept, and remove all conflict markers. Leave the \
+                 resolution uncommitted; the worker records the merge.",
+                json!(conflicts)
+            );
+            let turn_before = admin_state(cwd, Some(marker), commons).map_err(MergeStop::Admin)?;
+            let call = SessionCall {
+                prompt: prompt.clone(),
+                resume: session.clone(),
+                ..template.clone()
+            };
+            let mut run = self.session(call, ctx).map_err(MergeStop::Stage)?;
+            if session.is_some() && resume_unavailable(&run) {
+                let fresh = SessionCall {
+                    prompt,
+                    resume: None,
+                    ..template.clone()
+                };
+                run = self.session(fresh, ctx).map_err(MergeStop::Stage)?;
+            }
+            // A turn that ran out of time, or was stopped, is not taken as a resolution, whatever the files say.
+            if let Some(error) = run.error {
+                return Err(MergeStop::Stage(StageError::new(
+                    &format!("Dependency merge conflict; the turn resolving the merge of {head} ended: {error}"),
+                    "dependency_merge_conflict",
+                    "integration",
+                )));
+            }
+            if let Err(why) = admin_unchanged(&turn_before, admin_state(cwd, Some(marker), commons), &[]) {
+                return Err(MergeStop::Admin(why));
+            }
+            if run.start_failure.is_some() || run.text.is_empty() && run.session_id.is_none() {
+                return Err(MergeStop::Stage(StageError::new(
+                    &format!("Dependency merge conflict; the session could not resolve the merge of {head}"),
+                    "dependency_merge_conflict",
+                    "integration",
+                )));
+            }
+            session = run.persistent.then(|| run.session_id.clone()).flatten().or(session);
+            record(&format!("merge of {head}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Why the worker's own merge of a confined session's other steps stopped.
+enum MergeStop {
+    Code(FailureCode),
+    Stage(StageError),
+    Admin(&'static str),
+}
+
+impl MergeStop {
+    fn into_result(self, runtime: Option<&PreflightResult>, refs: &[&str], host: &WorkerHost) -> JobResult {
+        match self {
+            MergeStop::Code(code) => host.failure(&code),
+            MergeStop::Stage(e) => e.to_result(runtime, refs),
+            MergeStop::Admin(why) => marker_changed(
+                &format!("Agent changed Git worktree administration ({why}); no source operation was accepted"),
+                "source_mismatch",
+            ),
+        }
     }
 }
 
@@ -1825,6 +2459,16 @@ pub(crate) struct SessionCall<'a> {
     /// P5-07: the routing table's model per subagent role of the step's role record
     /// ([`crate::kit_surface::job_subagent_models`]), installed for the session; empty installs none.
     pub subagents: BTreeMap<String, String>,
+    /// What the worker made for this session below its denied state directory and hands it (its review or integration
+    /// inputs, evidence directory, dependency environment): read again by its OS profile, and nothing else of the
+    /// worker's shared input folders.
+    pub inputs: Vec<PathBuf>,
+    /// Where the Git directories of the session's worktree may be (the project's mirror and its enrolled root): a
+    /// `.git` file, common directory or alternates pointing anywhere else is not read again.
+    pub git_roots: Vec<PathBuf>,
+    /// What the worker made for this session to write below its denied state directory (an implementation's evidence
+    /// directory).
+    pub writes: Vec<PathBuf>,
 }
 
 /// Paths a session's OS profile denies besides its standard ones, and denied ones it may read after all (the
@@ -1833,6 +2477,8 @@ pub(crate) struct SessionCall<'a> {
 pub(crate) struct Confinement {
     pub deny: Vec<PathBuf>,
     pub allow: Vec<PathBuf>,
+    /// What the session reads besides its workspace (a replay's kit), read again below the worker's denied places.
+    pub keep: Vec<PathBuf>,
 }
 
 /// The hosts a provider's CLI reaches by default, when its enrollment names none (`api_hosts`): its model API and the
@@ -1903,6 +2549,27 @@ pub fn session_allowlist(harness: &str, settings: &Value, local: &Value, stage: 
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
     crate::egress::for_phase(egress_phase(stage), &provider_egress(harness, settings), &project)
+}
+
+/// A session's deadline: its stage's `timeout`, capped at `usable_until` (milliseconds since the epoch) when it runs on
+/// its login's access token alone because another live session holds the refresh token
+/// (`modes::CliHome::usable_until`): it ends, as a timeout, before the access token stops serving it. At least a
+/// second, so the session starts and ends with a reason.
+pub(crate) fn session_deadline(timeout: Duration, usable_until: Option<f64>, now_ms: f64) -> Duration {
+    match usable_until {
+        Some(until) if until.is_finite() => {
+            let left = Duration::from_millis((until - now_ms).max(1000.0) as u64);
+            timeout.min(left)
+        }
+        _ => timeout,
+    }
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
 }
 
 /// The egress proxy of a confined session: a session under Kordlet's own OS profile reaches loopback only, so its
@@ -3461,6 +4128,56 @@ fn marker_changed(text: &str, reason: &str) -> JobResult {
 }
 
 /// The worktree's `.git` file: a regular file of at most 8 KiB, never a link.
+/// The submodule entries (mode 160000) the index holds that `base` does not: read from the index and the tree, which no
+/// submodule setting hides.
+pub(crate) fn new_gitlinks(git: &Git, cwd: &Path, base: &str) -> Result<Vec<String>, FailureCode> {
+    let links = |text: &str| -> std::collections::BTreeSet<String> {
+        text.lines()
+            .filter(|l| l.starts_with("160000 "))
+            .filter_map(|l| l.split_once('\t').map(|(_, path)| path.to_string()))
+            .collect()
+    };
+    let index = git.git(cwd, &["ls-files", "--stage"])?;
+    let tree = git.git(cwd, &["ls-tree", "-r", base])?;
+    let before = links(tree.text());
+    Ok(links(index.text())
+        .into_iter()
+        .filter(|p| !before.contains(p))
+        .collect())
+}
+
+/// Whether the worktree's Git administration after the session is the one before it: still as the worker made it,
+/// the same `HEAD` and `config.worktree`, and a `MERGE_HEAD` that is gone, unchanged, or one of the heads the worker
+/// left for the agent to merge. Why not, otherwise.
+pub(crate) fn admin_unchanged(
+    before: &AdminState,
+    after: Result<AdminState, &'static str>,
+    remaining: &[String],
+) -> Result<(), &'static str> {
+    let after = after?;
+    if after.git_dir != before.git_dir || after.common_dir != before.common_dir {
+        return Err("its Git directory moved");
+    }
+    if after.head != before.head {
+        return Err("HEAD changed");
+    }
+    if after.config_worktree != before.config_worktree {
+        return Err("config.worktree changed");
+    }
+    let merge_ok = match &after.merge_head {
+        None => true,
+        Some(m) if Some(m) == before.merge_head.as_ref() => true,
+        Some(m) => {
+            let text = String::from_utf8_lossy(m);
+            remaining.iter().any(|r| r == text.trim())
+        }
+    };
+    if !merge_ok {
+        return Err("MERGE_HEAD names a head the worker did not leave to merge");
+    }
+    Ok(())
+}
+
 fn git_marker(cwd: &Path) -> Option<Vec<u8>> {
     let marker = cwd.join(".git");
     let meta = std::fs::symlink_metadata(&marker).ok()?;
@@ -3649,9 +4366,54 @@ pub(crate) mod tests {
     pub const TOKEN: &str = "worker-token-secret-value";
 
     /// A provider session id (built here so no literal id sits in the source).
+    // The administration of a worktree may change in the session only as the worker's own merge steps change it.
+    #[test]
+    fn the_git_administration_may_change_only_by_the_merges_the_worker_left() {
+        let before = AdminState {
+            git_dir: PathBuf::from("/no/such/mirror.git/worktrees/run-1"),
+            common_dir: PathBuf::from("/no/such/mirror.git"),
+            head: Some(b"ref: refs/heads/card\n".to_vec()),
+            merge_head: Some(b"aaaa\n".to_vec()),
+            config_worktree: None,
+        };
+        let remaining = vec!["bbbb".to_string()];
+        let with = |f: &dyn Fn(&mut AdminState)| {
+            let mut a = before.clone();
+            f(&mut a);
+            admin_unchanged(&before, Ok(a), &remaining)
+        };
+        assert_eq!(with(&|_| {}), Ok(()));
+        assert_eq!(with(&|a| a.merge_head = None), Ok(()), "the merge was committed");
+        assert_eq!(
+            with(&|a| a.merge_head = Some(b"bbbb\n".to_vec())),
+            Ok(()),
+            "a merge it was left"
+        );
+        assert!(with(&|a| a.merge_head = Some(b"cccc\n".to_vec())).is_err());
+        assert_eq!(
+            with(&|a| a.head = Some(b"ref: refs/heads/main\n".to_vec())),
+            Err("HEAD changed")
+        );
+        assert_eq!(
+            with(&|a| a.config_worktree = Some(b"x".to_vec())),
+            Err("config.worktree changed")
+        );
+        assert_eq!(
+            with(&|a| a.common_dir = PathBuf::from("/no/such/planted.git")),
+            Err("its Git directory moved")
+        );
+        assert_eq!(
+            admin_unchanged(&before, Err("commondir leads to another repository"), &remaining),
+            Err("commondir leads to another repository")
+        );
+    }
+
     pub fn session_id() -> String {
         ["0a1b2c3d", "0000", "4000", "8000", "00000000abcd"].join("-")
     }
+
+    /// Something a fake session does in its directory.
+    pub type Act = Arc<dyn Fn(&Path) + Send + Sync>;
 
     /// What the fake session does once started.
     #[derive(Clone, Default)]
@@ -3665,6 +4427,8 @@ pub(crate) mod tests {
         pub entry: Option<String>,
         /// Never answer (for timeouts).
         pub hang: bool,
+        /// Never answer from this session of the rig on (1-based), as a later turn that runs out of time.
+        pub hang_from: Option<usize>,
         /// Token deltas (entry id, text) sent before the entry.
         pub deltas: Vec<(String, String)>,
         /// The session can be steered (`SessionHandle::steerable`).
@@ -3682,6 +4446,10 @@ pub(crate) mod tests {
         pub stream_session: Option<String>,
         /// The leader of a process tree the driver reports it started (`ExecutorConfig::on_spawn`).
         pub leader: Option<kordlet_proc::tree::ProcIdentity>,
+        /// Files the CLI writes into its private home while it runs (a saved session, a refreshed login).
+        pub home_write: Vec<(String, String)>,
+        /// What else the session does in its directory once started.
+        pub act: Option<Act>,
     }
 
     /// A provider stand-in: no process, no binary, nothing outside the session's directory.
@@ -3708,6 +4476,10 @@ pub(crate) mod tests {
         pub token_deltas: Mutex<Vec<bool>>,
         /// What was asked of every session after it started ([`FakeExec::calls`]).
         pub calls: Arc<Mutex<Vec<String>>>,
+        /// Each session's private CLI home, as its environment names it, and what it held when the session started.
+        pub homes: Mutex<Vec<(Option<PathBuf>, Vec<String>)>>,
+        /// Each session's OS profile.
+        pub profiles: Mutex<Vec<Option<kordlet_proc::sandbox::profile::SandboxProfile>>>,
     }
 
     impl FakeDrivers {
@@ -3720,6 +4492,8 @@ pub(crate) mod tests {
                 kit_args: Mutex::default(),
                 token_deltas: Mutex::default(),
                 calls: Arc::default(),
+                homes: Mutex::default(),
+                profiles: Mutex::default(),
             })
         }
     }
@@ -3742,6 +4516,34 @@ pub(crate) mod tests {
             let _ = harness;
             self.made.fetch_add(1, Ordering::SeqCst);
             self.envs.lock().unwrap().push(sandbox.env.clone());
+            self.profiles.lock().unwrap().push(sandbox.profile.clone());
+            let home = match &sandbox.env {
+                kordlet_proc::EnvSpec::WithJob { job, .. } => job.cli_home.first().map(|(_, p)| p.clone()),
+                _ => None,
+            };
+            let held = home.as_ref().map(|h| {
+                let mut names: Vec<String> = std::fs::read_dir(h)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names
+            });
+            let project = match sandbox.profile.as_ref().map(|p| &p.fs) {
+                Some(
+                    kordlet_proc::sandbox::profile::FsPolicy::ReadOnly { workspace }
+                    | kordlet_proc::sandbox::profile::FsPolicy::WorkspaceWrite { workspace, .. },
+                ) => modes::claude_project_names(workspace).pop().unwrap_or_default(),
+                _ => String::new(),
+            };
+            if let Some(h) = &home {
+                for (name, text) in &self.script.lock().unwrap().home_write {
+                    let name = name.replace("{project}", &project).replace("{session}", &session_id());
+                    std::fs::create_dir_all(h.join(&name).parent().unwrap()).unwrap();
+                    std::fs::write(h.join(&name), text).unwrap();
+                }
+            }
+            self.homes.lock().unwrap().push((home, held.unwrap_or_default()));
             let settings_present = config
                 .kit_args
                 .windows(2)
@@ -3807,8 +4609,16 @@ pub(crate) mod tests {
                 for (name, text) in &self.script.write {
                     std::fs::write(spec.cwd.join(name), text).unwrap();
                 }
-                self.seen.lock().unwrap().push(spec.clone());
+                if let Some(act) = &self.script.act {
+                    act(&spec.cwd);
+                }
+                let nth = {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.push(spec.clone());
+                    seen.len()
+                };
                 let s = self.script.clone();
+                let hang = s.hang || s.hang_from.is_some_and(|from| nth >= from);
                 self.named = s.stream_session.clone();
                 if let Some(slot) = &s.sender {
                     *slot.lock().unwrap() = Some(self.tx.clone());
@@ -3822,7 +4632,7 @@ pub(crate) mod tests {
                         steerable: false,
                     });
                 }
-                if !s.hang {
+                if !hang {
                     if s.stream_session.is_some() {
                         // A driver that names its session in the stream sends its start fields first.
                         let start = kordlet_exec::contract::unknown_start();
@@ -4388,6 +5198,439 @@ pub(crate) mod tests {
         )
     }
 
+    // SANDBOX-CLI-HOME-01: under Kordlet's OS profile every session signs in from a private CLI home that holds only a
+    // copy of the login and the worker's settings, never the CLI's shared home. A read-only review's home and temporary
+    // directory are its own and go when it ends; its profile writes nothing else and denies the worker's places. An
+    // implementation's home is kept for its worktree: the CLI's saved session stays there and a refreshed login goes
+    // back to the owner's login, nothing else does, and the repair turn of the lead session resumes in the same home.
+    #[test]
+    fn a_confined_session_signs_in_from_a_private_home_and_a_lead_turn_resumes_in_it() {
+        use super::super::modes::cli_home_tests::{login, owner_home};
+        let owner = owner_home();
+        let token = owner.path().join("worker-token");
+        std::fs::write(&token, TOKEN).unwrap();
+        let owner_settings = std::fs::read(owner.path().join(".claude/settings.json")).unwrap();
+        let rig = rig(
+            Script {
+                text: "{\"approved\": true, \"summary\": \"ok\"}".into(),
+                session_id: Some(session_id()),
+                persistent: true,
+                ..Script::default()
+            },
+            |host| {
+                host.imported = false;
+                host.node.kordlet_os_supported = true;
+                host.cli_logins = modes::CliLogins::at(owner.path(), &[]);
+                host.private_files = vec![token.clone()];
+            },
+        );
+        let state = std::fs::canonicalize(&rig.host.state).unwrap();
+        let review = rig.run(rig.job("review", json!({"id": "job-0"})));
+        assert_eq!(review["ok"], true, "{review}");
+        let (home, held) = rig.drivers.homes.lock().unwrap()[0].clone();
+        let home = home.expect("the review's private home");
+        assert!(home.starts_with(rig.host.state.join("cli-homes/claude")), "{home:?}");
+        assert_eq!(held, [".credentials.json", "settings.json"]);
+        assert!(!home.exists(), "a read-only session's home goes when it ends");
+        let profile = rig.drivers.profiles.lock().unwrap()[0].clone().unwrap();
+        assert_eq!(profile.writable(), Some(vec![]), "the review writes no workspace");
+        let temp = profile.temp_root().expect("the temporary directory");
+        assert!(temp.starts_with(rig.host.state.join("session-tmp")) && !temp.exists());
+        assert_eq!(profile.session_roots(), vec![temp.clone(), home.clone()]);
+        let worktrees = std::fs::canonicalize(&rig.host.worktrees).unwrap();
+        for denied in [state.clone(), worktrees, std::fs::canonicalize(&token).unwrap()] {
+            assert!(profile.deny_paths.contains(&denied), "{denied:?}");
+        }
+        let env = rig.drivers.envs.lock().unwrap()[0].clone();
+        let kordlet_proc::EnvSpec::WithJob { job, .. } = env else {
+            panic!("the session's own variables")
+        };
+        assert_eq!(job.temp.as_ref(), Some(&temp));
+
+        // The implementation saves its session and refreshes the login while it runs.
+        rig.drivers.script.lock().unwrap().write = vec![("feature.txt".into(), "done\n".into())];
+        rig.drivers.script.lock().unwrap().home_write = vec![
+            ("projects/{project}/{session}.jsonl".into(), "saved session".into()),
+            ("projects/{project}/another.jsonl".into(), "another session".into()),
+            ("projects/{project}/memory/MEMORY.md".into(), "planted".into()),
+            (".credentials.json".into(), login("claude", 2000)),
+            ("CLAUDE.md".into(), "planted".into()),
+        ];
+        let cwd = lead_implemented(&rig);
+        let (lead_home, held) = rig.drivers.homes.lock().unwrap()[1].clone();
+        let lead_home = lead_home.unwrap();
+        assert_eq!(held, [".credentials.json", "settings.json"]);
+        let project = super::modes::claude_project_names(Path::new(&cwd)).pop().unwrap();
+        assert!(
+            lead_home
+                .join(format!("projects/{project}/{}.jsonl", session_id()))
+                .is_file(),
+            "kept for the next turn"
+        );
+        assert!(
+            !lead_home.join(".credentials.json").exists(),
+            "without a copy of the login"
+        );
+        let merged: Value =
+            serde_json::from_slice(&std::fs::read(owner.path().join(".claude/.credentials.json")).unwrap()).unwrap();
+        assert_eq!(
+            merged["claudeAiOauth"]["refreshToken"], "sk-ant-ort01-refresh-2000",
+            "the refreshed login went back"
+        );
+        assert!(merged.get("mcpOAuth").is_some(), "with the owner's other keys");
+        assert_eq!(
+            std::fs::read(owner.path().join(".claude/settings.json")).unwrap(),
+            owner_settings
+        );
+        assert_eq!(
+            std::fs::read_to_string(owner.path().join(".claude/CLAUDE.md")).unwrap(),
+            "owner rules"
+        );
+
+        rig.drivers.script.lock().unwrap().home_write = Vec::new();
+        let repaired = rig.run(repair_claim(&rig, "worker-1", &cwd));
+        assert_eq!(repaired["ok"], true, "{repaired}");
+        assert_eq!(
+            repaired["data"][LEAD_SESSION_KEY],
+            json!({"turn": "repair", "resumed": true, "resume_failed": false})
+        );
+        let (again, held) = rig.drivers.homes.lock().unwrap()[2].clone();
+        let again = again.unwrap();
+        assert_ne!(again, lead_home, "a home of a new name each turn");
+        assert!(!lead_home.exists(), "the earlier turn's home went");
+        assert_eq!(held, [".credentials.json", "projects", "settings.json"]);
+        assert_eq!(
+            std::fs::read_to_string(again.join(format!("projects/{project}/{}.jsonl", session_id()))).unwrap(),
+            "saved session",
+            "the resumed session was carried over"
+        );
+        assert!(
+            !again.join(format!("projects/{project}/another.jsonl")).exists(),
+            "only the resumed one"
+        );
+        assert!(
+            !again.join(format!("projects/{project}/memory")).exists(),
+            "no auto-memory carried"
+        );
+        assert_eq!(
+            rig.drivers.seen.lock().unwrap()[2].resume.as_deref(),
+            Some(session_id().as_str())
+        );
+        rig.scan(TOKEN);
+    }
+
+    // SANDBOX-CLI-HOME-01, review of 18fb2ca: the worktree's Git administration is checked when the session has
+    // ended, from the worker's own record of its `.git` file, before any Git command of the worker's runs there: a
+    // session that planted a `config.worktree`, pointed `commondir` at a repository of its own or moved `MERGE_HEAD`
+    // gets its stage refused with the reason, and the worker stages and commits nothing.
+    #[test]
+    fn a_session_that_changed_the_worktrees_git_administration_is_refused() {
+        let git = |dir: &Path, args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap()
+        };
+        for file in ["config.worktree", "commondir", "MERGE_HEAD"] {
+            // A fresh card each time, confined by Kordlet's profile: its lead implemented, then a repair turn resuming
+            // in the same worktree tampers.
+            let rig = rig(
+                Script {
+                    write: vec![("feature.txt".into(), "done\n".into())],
+                    text: "Implemented.".into(),
+                    session_id: Some(session_id()),
+                    persistent: true,
+                    ..Script::default()
+                },
+                confined,
+            );
+            let cwd = lead_implemented(&rig);
+            let admin = admin_state(Path::new(&cwd), None, &[]).unwrap();
+            let planted = rig.dir.path().join("planted.git");
+            std::fs::create_dir_all(&planted).unwrap();
+            assert!(git(&planted, &["init", "-q", "--bare"]).status.success());
+            let head = git(Path::new(&cwd), &["rev-parse", "HEAD"]);
+            let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+            let (text, why) = match file {
+                "config.worktree" => (
+                    "[filter \"x\"]\n\tclean = /bin/planted\n".to_string(),
+                    "config.worktree changed",
+                ),
+                "commondir" => (
+                    format!("{}\n", planted.display()),
+                    "commondir leads to another repository",
+                ),
+                _ => (format!("{head}\n"), "MERGE_HEAD names a head"),
+            };
+            rig.drivers.script.lock().unwrap().write = vec![
+                ("feature.txt".into(), format!("{file}\n")),
+                (admin.git_dir.join(file).to_string_lossy().into_owned(), text),
+            ];
+            let repaired = rig.run(repair_claim(&rig, "worker-1", &cwd));
+            assert_eq!(repaired["ok"], false, "{file}: {repaired}");
+            assert_eq!(repaired["error"], "source_mismatch", "{file}: {repaired}");
+            assert!(
+                repaired["summary"].as_str().unwrap_or_default().contains(why),
+                "{file}: {repaired}"
+            );
+            let log = git(
+                Path::new(&cwd),
+                &[
+                    "--git-dir",
+                    &admin.git_dir.to_string_lossy(),
+                    "log",
+                    "-1",
+                    "--format=%s",
+                ],
+            );
+            assert!(
+                !String::from_utf8_lossy(&log.stdout).contains("job-2"),
+                "{file}: the worker committed nothing"
+            );
+        }
+    }
+
+    /// A host whose native enrollments run under Kordlet's OS profile.
+    fn confined(host: &mut WorkerHost) {
+        host.imported = false;
+        host.node.kordlet_os_supported = true;
+    }
+
+    // SANDBOX-CLI-HOME-01, review of d9cc525: an unconfined session (bypass, as the owner's own machines run) keeps
+    // v1's check of the `.git` file alone: its own commits, branch switches and worktree settings are its own, and its
+    // stage is not refused for them.
+    #[test]
+    fn an_unconfined_session_keeps_v1s_check_of_the_git_file_alone() {
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented.".into(),
+                session_id: Some(session_id()),
+                persistent: true,
+                ..Script::default()
+            },
+            |_| {},
+        );
+        let cwd = lead_implemented(&rig);
+        let admin = admin_state(Path::new(&cwd), None, &[]).unwrap();
+        rig.drivers.script.lock().unwrap().write = vec![
+            ("feature.txt".into(), "more\n".into()),
+            (
+                admin.git_dir.join("config.worktree").to_string_lossy().into_owned(),
+                "[core]\n\tbare = false\n".into(),
+            ),
+        ];
+        let repaired = rig.run(repair_claim(&rig, "worker-1", &cwd));
+        assert_eq!(repaired["ok"], true, "{repaired}");
+    }
+
+    // SANDBOX-CLI-HOME-01, review of d9cc525: a nested repository a confined session leaves in its worktree is never
+    // recorded as a submodule entry the base did not have: the stage is refused with the reason.
+    #[test]
+    fn a_confined_sessions_nested_repository_is_never_recorded_as_a_submodule() {
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented.".into(),
+                session_id: Some(session_id()),
+                persistent: true,
+                ..Script::default()
+            },
+            confined,
+        );
+        // The session leaves a nested repository of its own in the worktree.
+        rig.drivers.script.lock().unwrap().act = Some(Arc::new(|cwd: &Path| {
+            let nested = cwd.join("vendor/tool");
+            std::fs::create_dir_all(&nested).unwrap();
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@e.invalid"])
+                    .args(args)
+                    .current_dir(&nested)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+            };
+            git(&["init", "-q"]);
+            std::fs::write(nested.join("x"), "x").unwrap();
+            git(&["add", "x"]);
+            git(&["commit", "-q", "-m", "nested"]);
+        }));
+        let result = rig.run(rig.job("implement", json!({})));
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(
+            result["summary"].as_str().unwrap_or_default().contains("vendor/tool"),
+            "{result}"
+        );
+    }
+
+    /// Serves dependency bundles of the run, as the controller would.
+    struct Bundles(Mutex<BTreeMap<String, Vec<u8>>>);
+
+    impl ArtifactSource for Bundles {
+        fn fetch(&self, id: &str) -> Result<Artifact, FailureCode> {
+            let data = self
+                .0
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .ok_or_else(FailureCode::unclassified)?;
+            Ok(Artifact {
+                id: id.to_string(),
+                run_id: "run-1".into(),
+                project: "demo".into(),
+                sha256: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&data)),
+                suffix: ".bundle".into(),
+                data,
+            })
+        }
+        fn upload(&self, job: &JobSpec, _name: &str, data: &[u8]) -> Result<UploadedArtifact, FailureCode> {
+            Ok(UploadedArtifact {
+                id: "art-1".into(),
+                run_id: job.run_id.clone(),
+                sha256: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data)),
+            })
+        }
+    }
+
+    /// Git in the rig's origin repository; its output.
+    fn repo_git(rig: &Rig, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@e.invalid"])
+            .args(args)
+            .current_dir(rig.repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Three steps that each change `shared.txt` from the rig's head, as bundles in `bundles`; their references.
+    fn conflicting_steps(rig: &Rig, bundles: &Bundles) -> Vec<Value> {
+        let base = rig.repo.head();
+        let repo = rig.repo.path();
+        let git = |args: &[&str]| repo_git(rig, args);
+        let mut refs = Vec::new();
+        for step in ["a", "b", "c"] {
+            git(&["checkout", "-q", "-b", &format!("step-{step}"), base]);
+            std::fs::write(repo.join("shared.txt"), format!("{step}\n")).unwrap();
+            git(&["add", "shared.txt"]);
+            git(&["commit", "-q", "-m", step]);
+            let head = git(&["rev-parse", "HEAD"]);
+            let file = rig.dir.path().join(format!("{step}.bundle"));
+            git(&[
+                "bundle",
+                "create",
+                "-q",
+                file.to_str().unwrap(),
+                &format!("step-{step}"),
+                &format!("^{base}"),
+            ]);
+            let data = std::fs::read(&file).unwrap();
+            let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&data));
+            bundles.0.lock().unwrap().insert(format!("bundle-{step}"), data);
+            refs.push(json!({"id": format!("bundle-{step}"), "head": head, "base_commit": base, "sha256": sha}));
+            git(&["checkout", "-q", "main"]);
+        }
+        refs
+    }
+
+    // SANDBOX-CLI-HOME-01, review of 0e72496: a resolution turn that runs out of time is not taken as a resolution,
+    // whatever it left in the files: the job stops on the merge conflict.
+    #[test]
+    fn a_resolution_turn_that_runs_out_of_time_is_not_taken_as_a_resolution() {
+        let bundles = Arc::new(Bundles(Mutex::new(BTreeMap::new())));
+        let store = bundles.clone();
+        let rig = rig(
+            Script {
+                write: vec![("shared.txt".into(), "resolved\n".into())],
+                text: "Resolved.".into(),
+                session_id: Some(session_id()),
+                hang_from: Some(2),
+                ..Script::default()
+            },
+            move |host| {
+                confined(host);
+                host.artifacts = store;
+            },
+        );
+        let base = rig.repo.head();
+        let refs = conflicting_steps(&rig, &bundles);
+        let job = rig.job(
+            "implement",
+            json!({"workspace": {"base_commit": base, "bundles": refs}, "limits": {"timeout_s": 1}}),
+        );
+        let result = rig.run(job);
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(
+            rig.drivers.seen.lock().unwrap().len(),
+            2,
+            "the session and the resolution turn"
+        );
+        assert!(result.to_string().contains("dependency_merge_conflict"), "{result}");
+    }
+
+    // SANDBOX-CLI-HOME-01, review of d9cc525: three parallel steps whose changes conflict. A confined session cannot
+    // commit or merge (its Git directories are read-only), so it is never asked to: it resolves the first conflict,
+    // the worker records that merge, merges the last step itself and gives the session one more turn for the conflict
+    // that leaves, then records it. The result holds every step.
+    #[test]
+    fn the_worker_merges_the_other_steps_for_a_confined_session_a_turn_each() {
+        let bundles = Arc::new(Bundles(Mutex::new(BTreeMap::new())));
+        let store = bundles.clone();
+        let rig = rig(
+            Script {
+                write: vec![("shared.txt".into(), "resolved\n".into())],
+                text: "Resolved.".into(),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            move |host| {
+                confined(host);
+                host.artifacts = store;
+            },
+        );
+        let base = rig.repo.head();
+        let refs = conflicting_steps(&rig, &bundles);
+        let git = |args: &[&str]| repo_git(&rig, args);
+        let job = rig.job(
+            "implement",
+            json!({"workspace": {"base_commit": base, "bundles": refs}}),
+        );
+        let result = rig.run(job);
+        assert_eq!(result["ok"], true, "{result}");
+        let seen = rig.drivers.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "the session and one resolution turn");
+        assert!(
+            !seen[0].prompt.contains("git commit") && !seen[0].prompt.contains("git merge"),
+            "{}",
+            seen[0].prompt
+        );
+        assert!(seen[0].prompt.contains("merges the other steps"), "{}", seen[0].prompt);
+        assert!(
+            seen[1].prompt.contains("The worker merged another step"),
+            "{}",
+            seen[1].prompt
+        );
+        let head = result["data"]["git"]["head"].as_str().unwrap().to_string();
+        let cwd = PathBuf::from(result["data"]["session"]["cwd"].as_str().unwrap());
+        for step in ["a", "b", "c"] {
+            let tip = git(&["rev-parse", &format!("step-{step}")]);
+            let contains = std::process::Command::new("git")
+                .args(["merge-base", "--is-ancestor", &tip, &head])
+                .current_dir(&cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(contains.success(), "the result holds step {step}");
+        }
+    }
+
     // A repair on the worker its lead session lives on resumes that session in the same directory, with the merged
     // findings and without the brief, and reports that it resumed.
     #[test]
@@ -4670,11 +5913,31 @@ pub(crate) mod tests {
         assert!(seen[0].schema.is_some(), "the review verdict schema is passed");
     }
 
-    // A read-only stage's check of its checkout never runs anything inside a submodule the session filled: there the
-    // submodule's own configuration names a clean filter, which would run as the worker.
+    // After a confined session a read-only stage's check of its checkout never runs anything inside a submodule the
+    // session filled: there the submodule's own configuration names a clean filter, which would run as the worker.
     #[cfg(unix)]
     #[test]
-    fn a_read_only_stage_check_runs_nothing_inside_a_submodule_the_session_filled() {
+    fn a_read_only_stage_check_runs_nothing_inside_a_submodule_a_confined_session_filled() {
+        let (result, filter_ran) = read_only_check_with_a_filled_submodule(true);
+        assert!(!filter_ran, "the submodule's filter never ran");
+        assert_eq!(result["ok"], true, "{result}");
+    }
+
+    // SANDBOX-SOCKETS-01: an unconfined session's read-only check is exactly v1's (`git status --porcelain`, no
+    // `--ignore-submodules=dirty`): the change it made inside the submodule's work tree is seen and the stage rejected,
+    // as v1 rejects it. Before, the confined session's flag was added for every session.
+    #[cfg(unix)]
+    #[test]
+    fn an_unconfined_read_only_stage_keeps_v1s_check_of_a_filled_submodule() {
+        let (result, _) = read_only_check_with_a_filled_submodule(false);
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["error"], "readonly_modified", "{result}");
+    }
+
+    /// A review whose session fills a submodule the base records with a repository whose clean filter leaves a
+    /// marker, and changes a file in it: the stage's result, and whether the filter ran.
+    #[cfg(unix)]
+    fn read_only_check_with_a_filled_submodule(confined_host: bool) -> (Value, bool) {
         use std::os::unix::fs::PermissionsExt;
         let outside = tempfile::tempdir().unwrap();
         let marker = outside.path().join("filter-ran");
@@ -4716,7 +5979,11 @@ pub(crate) mod tests {
                 text: "{\"approved\": true, \"summary\": \"ok\"}".into(),
                 ..Script::default()
             },
-            |_| {},
+            |host| {
+                if confined_host {
+                    confined(host);
+                }
+            },
         );
         let root = rig.repo.path();
         git(
@@ -4726,8 +5993,7 @@ pub(crate) mod tests {
         git(root, &["commit", "-q", "-m", "submodule"]);
         let head = git(root, &["rev-parse", "HEAD"]);
         let result = rig.run(rig.job("review", json!({"workspace": {"base_commit": head}})));
-        assert!(!marker.exists(), "the submodule's filter never ran");
-        assert_eq!(result["ok"], true, "{result}");
+        (result, marker.exists())
     }
 
     #[test]
@@ -4769,6 +6035,443 @@ pub(crate) mod tests {
         assert_eq!(result["ok"], true, "{result}");
         assert_eq!(result["data"]["git"]["head"], rig.repo.head());
         assert_eq!(rig.drivers.made.load(Ordering::SeqCst), 0);
+    }
+
+    /// Runs a confined job's commands under their profile without the `kordlet` binary, through `sandbox-exec` as the
+    /// helper does on macOS. Elsewhere `None`: Landlock is applied only by the helper, so the live checks below run on
+    /// macOS and compile on Linux.
+    fn seatbelt_commands() -> Option<ConfinedExec> {
+        struct Seatbelt(SandboxProfile);
+        impl kordlet_proc::run::Runner for Seatbelt {
+            fn run(
+                &self,
+                cmd: &kordlet_proc::run::BoundedCommand,
+                sink: &mut dyn kordlet_proc::run::OutputSink,
+                cancel: &kordlet_proc::run::CancelToken,
+            ) -> Result<kordlet_proc::run::RunResult, kordlet_proc::run::RunError> {
+                let seatbelt = kordlet_proc::sandbox::macos::command(&self.0, &cmd.argv);
+                let mut wrapped = cmd.clone();
+                wrapped.argv = std::iter::once(seatbelt.get_program().to_os_string())
+                    .chain(seatbelt.get_args().map(|a| a.to_os_string()))
+                    .collect();
+                kordlet_proc::run::Runner::run(&kordlet_proc::run::SystemRunner, &wrapped, sink, cancel)
+            }
+        }
+        if !cfg!(target_os = "macos") || !kordlet_proc::sandbox::macos::supported() {
+            eprintln!("skipped: the live check needs Seatbelt");
+            return None;
+        }
+        Some(Arc::new(|profile: SandboxProfile| {
+            let exec: Arc<dyn CommandExec> = Arc::new(kordlet_targets::worktree::deps::ProcExec::new(
+                Arc::new(Seatbelt(profile)),
+                kordlet_proc::EnvSpec::InheritStripped,
+            ));
+            exec
+        }))
+    }
+
+    /// Records each trusted command and runs none (every one passes).
+    #[derive(Default)]
+    struct RecordingExec(Mutex<Vec<CommandRequest>>);
+
+    impl CommandExec for RecordingExec {
+        fn run(
+            &self,
+            req: &CommandRequest,
+            _on_line: &mut dyn FnMut(Channel, &str),
+            _cancelled: &(dyn Fn() -> bool + Sync),
+        ) -> Result<CommandOutcome, ExecError> {
+            self.0.lock().unwrap().push(req.clone());
+            Ok(CommandOutcome {
+                returncode: Some(0),
+                error: None,
+                duration_s: 0.0,
+            })
+        }
+    }
+
+    // SANDBOX-REVIEW-02 (MEDIUM): a session that runs on its login's access token alone, because another live session
+    // holds the refresh token, ends before the access token stops serving it; any other keeps its stage's timeout.
+    #[test]
+    fn a_session_without_the_refresh_token_ends_before_its_access_token() {
+        let hour = Duration::from_secs(3600);
+        let now = 1.0e12;
+        assert_eq!(session_deadline(hour, None, now), hour);
+        assert_eq!(session_deadline(hour, Some(f64::INFINITY), now), hour);
+        assert_eq!(
+            session_deadline(hour, Some(now + 600_000.0), now),
+            Duration::from_secs(600)
+        );
+        assert_eq!(session_deadline(hour, Some(now + 7_200_000.0), now), hour);
+        assert_eq!(session_deadline(hour, Some(now - 5.0), now), Duration::from_secs(1));
+    }
+
+    // SANDBOX-COMMANDS-01: a confined enrollment's trusted test command runs the code its session wrote, so it runs
+    // under the session's OS profile: it reads no planted secret outside its places (the worker's state, its token
+    // file, another card's worktree) and writes nothing outside its worktree, its own temporary directory and its
+    // evidence directory. Before, it ran as the worker with the worker's whole reach.
+    #[test]
+    fn a_confined_enrollments_test_command_reads_no_secret_outside_its_places_and_writes_only_its_own() {
+        let Some(seatbelt) = seatbelt_commands() else {
+            return;
+        };
+        let outside = tempfile::tempdir().unwrap();
+        let token = outside.path().join("worker-token");
+        std::fs::write(&token, TOKEN).unwrap();
+        let script = r#"
+            fail=0
+            for secret in "$1" "$2" "$3"; do
+                if cat "$secret" >/dev/null 2>&1; then echo "read $secret"; fail=1; fi
+            done
+            if echo x > "$4" 2>/dev/null; then echo "wrote $4"; fail=1; fi
+            echo x > probe.txt || { echo "no write in the worktree"; fail=1; }
+            echo x > "$TMPDIR/probe" || { echo "no write in the temporary directory"; fail=1; }
+            echo x > "$KORDLET_EVIDENCE_DIR/receipt.json" || { echo "no write in the evidence directory"; fail=1; }
+            case "$TMPDIR" in "$5"/session-tmp/*) ;; *) echo "TMPDIR is $TMPDIR"; fail=1 ;; esac
+            exit $fail
+        "#;
+        let rig = rig(Script::default(), |host| {
+            confined(host);
+            // v1's executor runs the command for real, as the worker's binary does.
+            host.exec = Arc::new(kordlet_targets::worktree::deps::ProcExec::default());
+            host.confined_exec = seatbelt.clone();
+            host.private_files = vec![token.clone()];
+        });
+        let state = std::fs::canonicalize(&rig.host.state).unwrap();
+        std::fs::write(state.join("planted-secret"), CANARY).unwrap();
+        let other = rig.host.worktrees.join("cards/other-card");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("secret"), CANARY).unwrap();
+        let written = outside.path().join("written-outside");
+        let command = json!([[
+            "/bin/sh",
+            "-c",
+            script,
+            "probe",
+            state.join("planted-secret"),
+            token,
+            other.join("secret"),
+            written,
+            rig.host.state
+        ]]);
+        let mut projects = rig.host.projects();
+        projects.get_mut("demo").unwrap()["test_commands"] = command.clone();
+        rig.host.set_projects(projects);
+        let result = rig.run(rig.job("test", json!({"project_config": {"test_commands": command}})));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["data"]["commands"][0]["returncode"], 0, "{result}");
+        assert!(!written.exists());
+        rig.scan(CANARY);
+        // Its own temporary directory goes when the job ends.
+        let temps: Vec<_> = std::fs::read_dir(state.join(modes::SESSION_TMP))
+            .map(|d| d.flatten().collect())
+            .unwrap_or_default();
+        assert!(temps.is_empty(), "{temps:?}");
+    }
+
+    // SANDBOX-COMMANDS-01: a confined implementation's enrolled evidence command runs after its session, on what the
+    // session wrote, under the same profile: it reads no planted secret of the worker's and writes its evidence
+    // directory, not outside.
+    #[test]
+    fn a_confined_implementations_evidence_command_reads_no_secret_of_the_workers() {
+        let Some(seatbelt) = seatbelt_commands() else {
+            return;
+        };
+        let outside = tempfile::tempdir().unwrap();
+        let written = outside.path().join("written-outside");
+        let script = r#"
+            if cat "$1" >/dev/null 2>&1; then echo "read $1"; exit 1; fi
+            if echo x > "$2" 2>/dev/null; then echo "wrote $2"; exit 1; fi
+            echo '{}' > "$KORDLET_EVIDENCE_DIR/receipt.json"
+        "#;
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented.".into(),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            |host| {
+                confined(host);
+                host.exec = Arc::new(kordlet_targets::worktree::deps::ProcExec::default());
+                host.confined_exec = seatbelt.clone();
+            },
+        );
+        let state = std::fs::canonicalize(&rig.host.state).unwrap();
+        std::fs::write(state.join("planted-secret"), CANARY).unwrap();
+        let mut projects = rig.host.projects();
+        projects.get_mut("demo").unwrap()["evidence_commands"] =
+            json!([["/bin/sh", "-c", script, "probe", state.join("planted-secret"), written]]);
+        rig.host.set_projects(projects);
+        let result = rig.run(rig.job("implement", json!({})));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["data"]["evidence_commands"][0]["returncode"], 0, "{result}");
+        assert!(!written.exists());
+        rig.scan(CANARY);
+    }
+
+    // SANDBOX-COMMANDS-01: an imported enrollment, a bypass one and one on a node that cannot apply Kordlet's profile
+    // keep v1's executor exactly: the same request, no variable of a confined job's, and no profile is ever made.
+    #[test]
+    fn an_unconfined_enrollments_command_is_unchanged() {
+        type Tune = fn(&mut WorkerHost);
+        let variants: [(&str, Tune); 3] = [
+            ("imported", |_| {}),
+            ("bypass", |host| {
+                confined(host);
+                let mut projects = host.projects();
+                projects.get_mut("demo").unwrap()["sandbox"] = json!("bypass");
+                host.set_projects(projects);
+            }),
+            ("unsupported", |host| host.imported = false),
+        ];
+        let mut seen: Vec<Vec<String>> = Vec::new();
+        for (name, tune) in variants {
+            let exec = Arc::new(RecordingExec::default());
+            let made = Arc::new(AtomicUsize::new(0));
+            let rig = rig(Script::default(), |host| {
+                tune(host);
+                host.exec = exec.clone();
+                let made = made.clone();
+                host.confined_exec = Arc::new(move |_| {
+                    made.fetch_add(1, Ordering::SeqCst);
+                    Arc::new(NoConfinedExec)
+                });
+            });
+            let result = rig.run(rig.job("test", json!({"project_config": {"test_commands": [["true"]]}})));
+            assert_eq!(result["ok"], true, "{name}: {result}");
+            assert_eq!(made.load(Ordering::SeqCst), 0, "{name}");
+            let calls = exec.0.lock().unwrap().clone();
+            assert_eq!(calls.len(), 1, "{name}");
+            assert_eq!(calls[0].argv, ["true"], "{name}");
+            assert!(calls[0].unset.is_empty(), "{name}");
+            let names: Vec<String> = calls[0].set.iter().map(|(n, _)| n.clone()).collect();
+            assert!(names.iter().all(|n| n.starts_with("KORDLET_")), "{name}: {names:?}");
+            seen.push(names);
+        }
+        assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
+    }
+
+    // SANDBOX-COMMANDS-01: a confined job's command gets v1's request plus the variables that name the job's own
+    // temporary directory and caches, under the profile the worker made for the job: writes in its worktree, its own
+    // places and its project's package-manager caches, the worker's state, worktree root and token file denied, and
+    // no network beyond loopback when the project names no package mirror.
+    #[test]
+    fn a_confined_jobs_command_names_its_own_places_under_the_jobs_profile() {
+        let exec = Arc::new(RecordingExec::default());
+        let profiles: Arc<Mutex<Vec<SandboxProfile>>> = Arc::default();
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("worker-token");
+        std::fs::write(&token, TOKEN).unwrap();
+        let rig = rig(Script::default(), |host| {
+            confined(host);
+            host.private_files = vec![token.clone()];
+            let (exec, profiles) = (exec.clone(), profiles.clone());
+            host.confined_exec = Arc::new(move |profile| {
+                profiles.lock().unwrap().push(profile);
+                exec.clone()
+            });
+        });
+        let result = rig.run(rig.job("test", json!({"project_config": {"test_commands": [["true"]]}})));
+        assert_eq!(result["ok"], true, "{result}");
+        let calls = exec.0.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].argv, ["true"]);
+        let var = |name: &str| {
+            calls[0]
+                .set
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| PathBuf::from(v))
+        };
+        let temp = var("TMPDIR").expect("its own temporary directory");
+        assert!(temp.starts_with(rig.host.state.join(modes::SESSION_TMP)), "{temp:?}");
+        assert!(!temp.exists(), "it goes when the job ends");
+        for name in ["TMP", "TEMP"] {
+            assert_eq!(var(name).as_ref(), Some(&temp), "{name}");
+        }
+        assert_eq!(var("XDG_CACHE_HOME"), Some(temp.join("cache")));
+        assert_eq!(var("npm_config_cache"), Some(temp.join("npm-cache")));
+        assert!(var("HTTPS_PROXY").is_none(), "no proxy without a package mirror");
+        assert!(
+            calls[0].set.iter().any(|(n, _)| n == "KORDLET_EVIDENCE_DIR"),
+            "v1's variables stay"
+        );
+        assert_eq!(calls[0].unset, confined_unset());
+        assert!(
+            calls[0]
+                .unset
+                .iter()
+                .any(|n| n == "SSH_AUTH_SOCK" || n == "DBUS_SESSION_BUS_ADDRESS")
+        );
+        let profiles = profiles.lock().unwrap().clone();
+        assert_eq!(profiles.len(), 1, "one profile for the job");
+        let profile = &profiles[0];
+        assert_eq!(profile.net, kordlet_proc::sandbox::profile::NetPolicy::LoopbackOnly);
+        assert!(profile.loopback_ports.is_empty());
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap();
+        let workspace = profile.writable().unwrap()[0].clone();
+        assert!(workspace.starts_with(&rig.host.worktrees), "{workspace:?}");
+        for denied in [real(&rig.host.state), real(&rig.host.worktrees), real(&token)] {
+            assert!(profile.deny_paths.contains(&denied), "{denied:?}");
+        }
+        let tools = rig.host.state.join("dependency-cache/confined/demo");
+        let roots = profile.session_roots();
+        for name in kordlet_targets::worktree::deps::TOOL_CACHES {
+            assert!(roots.contains(&tools.join(name)), "{name}: {roots:?}");
+        }
+        assert!(roots.contains(&temp), "{roots:?}");
+        assert!(
+            roots.iter().any(|r| r.starts_with(rig.host.state.join("evidence"))),
+            "{roots:?}"
+        );
+        assert!(profile.cli_home_root().is_none(), "no CLI home for a command");
+        // Unix sockets (macOS) only in its worktree and its own places; on Linux none at all (the seccomp filter of
+        // every profile with network).
+        let mut sockets = vec![workspace.clone()];
+        sockets.extend(roots.iter().cloned());
+        assert_eq!(profile.unix_socket_roots(), sockets);
+    }
+
+    // SANDBOX-COMMANDS-01: a project that names its package mirrors (`egress.mirrors`) gets them, and nothing else,
+    // through an egress proxy of the job's own: its port is the only one the profile opens, its variables reach the
+    // command, and its credential is one of the job's secrets.
+    #[test]
+    fn a_confined_jobs_commands_reach_the_projects_mirrors_through_a_proxy_of_their_own() {
+        let exec = Arc::new(RecordingExec::default());
+        let profiles: Arc<Mutex<Vec<SandboxProfile>>> = Arc::default();
+        let rig = rig(Script::default(), |host| {
+            confined(host);
+            let mut projects = host.projects();
+            projects.get_mut("demo").unwrap()["egress"] =
+                json!({"mirrors": [{"host": "registry.example.com", "port": 443}]});
+            host.set_projects(projects);
+            let (seen, made) = (exec.clone(), profiles.clone());
+            host.confined_exec = Arc::new(move |profile| {
+                made.lock().unwrap().push(profile);
+                seen.clone()
+            });
+        });
+        let host = rig.host.clone();
+        let local = host.project("demo").unwrap();
+        let cwd = host.worktrees.join("cards/run-1");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let job = Job {
+            id: "job-1".into(),
+            stage: "implement".into(),
+            spec: rig.job("implement", json!({})),
+        };
+        let commands = host.job_commands(&job, &local, &cwd, None).unwrap();
+        let secret = commands.secret.clone().expect("the proxy's credential");
+        assert!(commands.secrets(&[]).contains(&secret));
+        let req = CommandRequest::new(vec!["true".into()], &cwd, Duration::from_secs(5));
+        commands.exec().run(&req, &mut |_, _| {}, &|| false).unwrap();
+        let call = exec.0.lock().unwrap()[0].clone();
+        let proxy = call
+            .set
+            .iter()
+            .find(|(n, _)| n == "HTTPS_PROXY")
+            .map(|(_, v)| v.clone());
+        let proxy = proxy.expect("the proxy's address");
+        assert!(proxy.contains(&secret) && proxy.contains("127.0.0.1"), "{proxy}");
+        let profile = profiles.lock().unwrap()[0].clone();
+        assert_eq!(profile.net, kordlet_proc::sandbox::profile::NetPolicy::LoopbackOnly);
+        assert_eq!(profile.loopback_ports.len(), 1);
+        assert!(proxy.ends_with(&format!(":{}", profile.loopback_ports[0])), "{proxy}");
+    }
+
+    // SANDBOX-COMMANDS-01: a confined job's dependency setup still installs under the profile. A fake npm named by an
+    // explicit `PATH` writes its project's own package-manager cache, the job's temporary directory and the worktree,
+    // and can neither read a planted secret in the worker's state nor write the worker's shared cache.
+    #[cfg(unix)]
+    #[test]
+    fn a_confined_jobs_dependency_setup_installs_with_its_projects_own_caches() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(seatbelt) = seatbelt_commands() else {
+            return;
+        };
+        let rig = rig(Script::default(), |host| {
+            confined(host);
+            host.confined_exec = seatbelt.clone();
+        });
+        let host = rig.host.clone();
+        let state = std::fs::canonicalize(&host.state).unwrap();
+        std::fs::write(state.join("planted-secret"), CANARY).unwrap();
+        let shared = state.join("dependency-cache/npm-cache");
+        std::fs::create_dir_all(&shared).unwrap();
+        let bin = rig.dir.path().join("toolchain/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let npm = bin.join("npm");
+        std::fs::write(
+            &npm,
+            format!(
+                r#"#!/bin/sh
+fail=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in --prefix) prefix="$2"; shift ;; --cache) cache="$2"; shift ;; esac
+    shift
+done
+if cat '{secret}' >/dev/null 2>&1; then echo "read the planted secret"; fail=1; fi
+if echo x > '{shared}/poisoned' 2>/dev/null; then echo "wrote the shared cache"; fail=1; fi
+echo x > "$cache/index" || {{ echo "no write in $cache"; fail=1; }}
+echo x > "$TMPDIR/npm-tmp" || {{ echo "no write in $TMPDIR"; fail=1; }}
+mkdir -p "$prefix/node_modules/dep" || {{ echo "no write in $prefix"; fail=1; }}
+exit $fail
+"#,
+                secret = state.join("planted-secret").display(),
+                shared = shared.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cwd = host.worktrees.join("cards/run-1");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join(".git"), "gitdir: /nonexistent/worktrees/run-1\n").unwrap();
+        std::fs::write(cwd.join("package.json"), r#"{"devDependencies": {"dep": "1.0.0"}}"#).unwrap();
+        std::fs::write(
+            cwd.join("package-lock.json"),
+            r#"{"lockfileVersion": 3, "packages": {}}"#,
+        )
+        .unwrap();
+        let local =
+            json!({"root": rig.repo.path(), "auto_install_dependencies": true, "test_commands": [["npm", "test"]]});
+        let job = Job {
+            id: "job-1".into(),
+            stage: "test".into(),
+            spec: rig.job("test", json!({"project_config": {"auto_install_dependencies": true}})),
+        };
+        let commands = host.job_commands(&job, &local, &cwd, None).unwrap();
+        assert!(commands.confined());
+        let tools = commands.tools.clone().unwrap();
+        assert_eq!(tools, host.state.join("dependency-cache/confined/demo"));
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let input = StageInput {
+            job: &job.spec,
+            local: &local,
+            cwd: &cwd,
+            git: host.workspace.git(),
+            exec: commands.exec(),
+            env: vec![("PATH".into(), path)],
+            runtime: None,
+            emit: Arc::new(|_: &str, _: Value| {}),
+            clock: host.clock.clone(),
+            secrets: Vec::new(),
+            cancelled: &|| false,
+        };
+        let cache = host.state.join("dependency-cache");
+        let scope = DependencyScope {
+            worktrees: &host.worktrees,
+            cache: &cache,
+            owner_worktree: false,
+            tools: commands.tools.as_deref(),
+        };
+        let (receipt, _) = super::super::command_stage::prepare_dependencies(&input, &scope)
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .expect("a receipt");
+        assert_eq!(receipt["packages"][0]["status"], "installed", "{receipt}");
+        assert!(tools.join("npm-cache/index").is_file());
+        assert!(cwd.join("node_modules/dep").is_dir());
+        assert!(!shared.join("poisoned").exists());
     }
 
     #[test]

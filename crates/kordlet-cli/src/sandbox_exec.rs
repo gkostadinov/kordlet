@@ -4,7 +4,8 @@
 //! single-threaded process rather than inside the multi-threaded worker (`kordlet_proc::sandbox::exec`). This entry
 //! point starts no runtime and no thread before it hands over. `kordlet sandbox-exec --probe <url>` (no profile) is the
 //! canary's network check: it tries one request through `kordlet-net` and prints `open` when any answer came back,
-//! `closed` otherwise.
+//! `closed` otherwise. A `tcp://<ip>:<port>` target is tried as a bare TCP connection, a `udp://<ip>:<port>` one as a
+//! datagram that must be echoed back.
 
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -81,9 +82,24 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
     }
 }
 
-/// One request to `target`; true when any answer came back (a status, a redirect, anything past the connection).
+/// One request to `target`; true when any answer came back (a status, a redirect, anything past the connection). A
+/// `tcp://` target: whether the connection is accepted; a `udp://` one: whether a datagram is echoed back.
 fn probe(target: &str) -> bool {
     use kordlet_net::{Client, LiveGrant, NetError, NetPolicy, Request};
+    for (scheme, udp) in [("tcp://", false), ("udp://", true)] {
+        if let Some(addr) = target.strip_prefix(scheme) {
+            let Ok(addr) = addr.parse::<std::net::SocketAddr>() else {
+                return false;
+            };
+            let grant = LiveGrant::issue("sandbox canary probe");
+            let wait = Duration::from_secs(3);
+            return if udp {
+                kordlet_net::client::udp_round_trip(&grant, addr, wait)
+            } else {
+                kordlet_net::client::tcp_reaches(&grant, addr, wait)
+            };
+        }
+    }
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
         return false;
     };
@@ -121,6 +137,29 @@ mod tests {
         assert_eq!(m.get_one::<String>("profile").map(String::as_str), Some("p.json"));
         let argv: Vec<OsString> = m.get_many::<OsString>("command").unwrap().cloned().collect();
         assert_eq!(argv, [OsString::from("git"), OsString::from("--version")]);
+    }
+
+    // SANDBOX-REVIEW-02: the canary's stream and datagram probes answer only where something listens, and a target
+    // that is no address reports closed.
+    #[test]
+    fn a_stream_or_datagram_probe_answers_only_where_something_listens() {
+        let echo = kordlet_net::listen::udp_echo(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            kordlet_net::NetPolicy::new(),
+        )
+        .unwrap();
+        assert!(probe(&format!("udp://{}", echo.addr())));
+        let listener = kordlet_net::listen::tcp(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            kordlet_net::NetPolicy::new(),
+        )
+        .unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(probe(&format!("tcp://{addr}")));
+        drop(listener);
+        assert!(!probe(&format!("tcp://{addr}")));
+        assert!(!probe("udp://not-an-address"));
+        assert!(!probe("tcp://host.example:80"));
     }
 
     #[test]

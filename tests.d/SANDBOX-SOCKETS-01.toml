@@ -1,0 +1,7 @@
+# Rust tests added by work package SANDBOX-SOCKETS-01 (a confined session with network reaches no Unix socket outside its own places: on Linux a seccomp filter refuses every AF_UNIX socket and io_uring ring, Landlock ABI 6 scopes abstract sockets and signals, and the session's first process is a child subreaper; on macOS only the session's own places' Unix sockets and signals within the sandbox; its environment names none of the user's sockets; the relocated credentials of other tools are denied; a job's worktree is pinned to the Git directory checked at allocation for the whole job, the bundles' merge and the integration included; an unconfined read-only stage keeps v1's status check), per crate; counted on every Unix platform (the Landlock and live Seatbelt tests come on top where they run). See docs/v2/README.md.
+package = "SANDBOX-SOCKETS-01"
+
+[added]
+kordlet-proc = 5
+kordlet-targets = 2
+kordlet-worker = 1

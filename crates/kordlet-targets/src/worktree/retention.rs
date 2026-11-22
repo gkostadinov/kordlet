@@ -64,6 +64,65 @@ pub(crate) fn mark_holding(e: &mut Entry) {
 /// Stages whose work is kept for inspection; every other stage is a trusted command stage.
 pub const AGENT_STAGES: [&str; 5] = ["plan", "brainstorm", "implement", "review", "answer"];
 
+/// A linked worktree's Git administration (`<common>/worktrees/<name>`) as the worker reads it without trusting it:
+/// a session that could write it could point `commondir` at a repository of its own, whose configuration (a clean
+/// filter, a textconv, a merge driver) the worker's own Git commands would then run, or move `HEAD` and `MERGE_HEAD`
+/// so the worker commits elsewhere. [`admin_state`] checks it and reads what must not change behind the worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminState {
+    /// The worktree's own Git directory, `<common>/worktrees/<one name>`.
+    pub git_dir: PathBuf,
+    /// The common Git directory it belongs to.
+    pub common_dir: PathBuf,
+    pub head: Option<Vec<u8>>,
+    pub merge_head: Option<Vec<u8>>,
+    pub config_worktree: Option<Vec<u8>>,
+}
+
+/// The state of an operation no worker step leaves behind for an agent: a sequencer, a rebase, a cherry-pick, a
+/// revert or a bisection.
+pub const FOREIGN_GIT_STATE: &[&str] = &[
+    "sequencer",
+    "rebase-merge",
+    "rebase-apply",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+];
+
+/// A file of a Git directory, read without following a link, at most 64 KiB; `None` when it is missing.
+fn admin_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, &'static str> {
+    match kordlet_proc::fs::read_regular(&dir.join(name), 64 * 1024) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("a Git administration file is not a plain file"),
+    }
+}
+
+/// Checks a linked worktree's Git administration with the worker's one check ([`PinnedGit::check`]) and reads what a
+/// session must not change behind the worker: `dotgit` is the worktree's `.git` file as the worker made it (or, when
+/// `None`, as it is now), the common directory must be one of `commons` (when any is given), and no state of an
+/// operation the worker never starts for an agent may be there ([`FOREIGN_GIT_STATE`]). Why not, otherwise.
+pub fn admin_state(worktree: &Path, dotgit: Option<&[u8]>, commons: &[PathBuf]) -> Result<AdminState, &'static str> {
+    let commons: Vec<PathBuf> = commons.iter().filter_map(|c| std::fs::canonicalize(c).ok()).collect();
+    let pinned = PinnedGit::inspect(worktree, dotgit, |common| {
+        commons.is_empty() || commons.iter().any(|c| c == common)
+    })?;
+    if FOREIGN_GIT_STATE
+        .iter()
+        .any(|name| std::fs::symlink_metadata(pinned.git_dir.join(name)).is_ok())
+    {
+        return Err("an operation the worker did not start is in progress");
+    }
+    Ok(AdminState {
+        head: admin_file(&pinned.git_dir, "HEAD")?,
+        merge_head: admin_file(&pinned.git_dir, "MERGE_HEAD")?,
+        config_worktree: admin_file(&pinned.git_dir, "config.worktree")?,
+        git_dir: pinned.git_dir,
+        common_dir: pinned.common,
+    })
+}
+
 /// When a checkout is due for removal.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GcPolicy {
@@ -330,7 +389,17 @@ impl Workspace {
                 .filter(|(name, _)| name.starts_with("refs/heads/"))
                 .map(|(_, sha)| sha.as_str()),
         );
-        if remotes.is_empty() || remotes.len() + tips.len() > NESTED_REFS {
+        // A submodule Git filled (its Git directory under the superproject's `modules`), checked out at the commit
+        // the superproject records, with no branch at another commit, has no commit of its own: the recorded one came
+        // from where the superproject's history points. Without a remote-tracking ref nothing else is needed to know
+        // that; a repository a session made (its own `.git` directory) still needs one.
+        let filled_by_git = std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_file())
+            && !std::fs::canonicalize(&git_dir)
+                .is_ok_and(|g| g.starts_with(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())))
+            && git_dir.components().any(|c| c.as_os_str() == "modules");
+        let own_commits = tips.iter().any(|t| *t != recorded);
+        let reach_needed = !(remotes.is_empty() && filled_by_git && !own_commits);
+        if (reach_needed && remotes.is_empty()) || remotes.len() + tips.len() > NESTED_REFS {
             return Ok(true);
         }
         let Some(index) = kordlet_proc::fs::read_regular(&git_dir.join("index"), 512 << 20).ok() else {
@@ -363,12 +432,19 @@ impl Workspace {
                 )
             })
             .and_then(|()| std::fs::write(private.0.join("index"), &index))
-            .and_then(
-                |()| match kordlet_proc::fs::read_regular(&common.join("info/exclude"), 1 << 20) {
-                    Ok(exclude) => std::fs::write(private.0.join("info/exclude"), exclude),
-                    Err(_) => Ok(()),
-                },
-            )
+            .and_then(|()| {
+                // The nested repository's own ignore rules and the owner's global ones (`core.excludesFile`), which
+                // the check, run without the user's configuration, would otherwise miss: a `.DS_Store` ignored
+                // everywhere is no work. Both are plain lists of patterns.
+                let mut exclude =
+                    kordlet_proc::fs::read_regular(&common.join("info/exclude"), 1 << 20).unwrap_or_default();
+                let global = self.cfg.git_excludes.clone().or_else(global_excludes);
+                if let Some(global) = global.and_then(|g| read_bounded(&g, 1 << 20)) {
+                    exclude.push(b'\n');
+                    exclude.extend(global);
+                }
+                std::fs::write(private.0.join("info/exclude"), exclude)
+            })
             .map_err(|e| {
                 checkout_failed(&format!(
                     "A nested repository's check could not write its private directory: {e}"
@@ -395,9 +471,11 @@ impl Workspace {
         reach.extend(tips.iter().copied());
         reach.push("--not");
         reach.extend(remotes.iter().copied());
-        let beyond = run(&reach)?;
-        if !beyond.ok() || beyond.text() != "0" {
-            return Ok(true);
+        if reach_needed {
+            let beyond = run(&reach)?;
+            if !beyond.ok() || beyond.text() != "0" {
+                return Ok(true);
+            }
         }
         let listed = {
             let argv = argv(&["ls-files", "-s"]);
@@ -864,6 +942,88 @@ pub(crate) enum Removal {
     Locked(Option<String>),
 }
 
+/// The owner's global ignore file as Git finds it: `core.excludesFile` from the global configuration
+/// (`$GIT_CONFIG_GLOBAL`, else `$XDG_CONFIG_HOME/git/config` and `~/.gitconfig`), else `$XDG_CONFIG_HOME/git/ignore`
+/// (`~/.config/git/ignore`). The configuration is read as text, nothing of it is run: only a plain `excludesFile` line
+/// of the `[core]` section counts, `~/` expanded.
+pub fn global_excludes() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
+    let configs: Vec<PathBuf> = match std::env::var_os("GIT_CONFIG_GLOBAL") {
+        Some(file) => vec![PathBuf::from(file)],
+        None => xdg
+            .iter()
+            .map(|x| x.join("git/config"))
+            .chain(home.iter().map(|h| h.join(".gitconfig")))
+            .collect(),
+    };
+    let mut found = None;
+    for config in configs {
+        if let Some(text) = read_bounded(&config, 1 << 20).and_then(|b| String::from_utf8(b).ok())
+            && let Some(value) = excludes_file(&text)
+        {
+            found = Some(value);
+        }
+    }
+    let expand = |v: String| match v.strip_prefix("~/") {
+        Some(rest) => home.as_ref().map(|h| h.join(rest)),
+        None => Some(PathBuf::from(v)).filter(|p| p.is_absolute()),
+    };
+    match found {
+        Some(value) => expand(value),
+        None => xdg.map(|x| x.join("git/ignore")),
+    }
+}
+
+/// The last `excludesFile` value of the `[core]` section of a Git configuration text (keys compare without case; a
+/// quoted value is unquoted). Includes and conditional sections are not followed.
+fn excludes_file(text: &str) -> Option<String> {
+    let mut core = false;
+    let mut found = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            core = line
+                .trim_start_matches('[')
+                .split(']')
+                .next()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("core"));
+            continue;
+        }
+        if !core || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("excludesfile")
+        {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
+            if !value.is_empty() {
+                found = Some(value.to_string());
+            }
+        }
+    }
+    found
+}
+
+/// The first `max` bytes of a regular file, following a link (the owner's dotfiles), or `None`.
+fn read_bounded(path: &Path, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut out = Vec::new();
+    file.take(max).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
 /// Where nested-repository checks write their private Git directories, under the worker's state.
 const NESTED_CHECKS: &str = "nested-check";
 /// How deep submodules of submodules are checked; deeper ones hold work.
@@ -1004,4 +1164,119 @@ fn attempt_dirs(root: &Path) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod admin_tests {
+    use super::*;
+
+    // SANDBOX-REVIEW-02: the owner's global ignore file is read from the `[core]` section's `excludesFile`, the last one
+    // winning, quoted or not, keys without case; another section's, a comment's or an empty value is not one.
+    #[test]
+    fn the_global_ignore_file_is_read_from_the_core_section() {
+        let text = "[user]\n\texcludesFile = /no/user\n[core]\n\t# excludesFile = /no/comment\n\tExcludesFile = /first\n\
+                    [Core]\n\texcludesfile = \"~/.gitignore_global\"\n[alias]\n\texcludesFile = /no/alias\n";
+        assert_eq!(excludes_file(text).as_deref(), Some("~/.gitignore_global"));
+        assert_eq!(excludes_file("[core]\n\texcludesFile =\n"), None);
+        assert_eq!(excludes_file("[user]\n\tname = x\n"), None);
+    }
+
+    fn run(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    /// A repository with one commit and a linked worktree of it.
+    fn linked() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a"), "x").unwrap();
+        run(&repo, &["add", "a"]);
+        run(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "m",
+            ],
+        );
+        let wt = dir.path().join("wt");
+        run(&repo, &["worktree", "add", "-q", "-b", "card", wt.to_str().unwrap()]);
+        (dir, repo, wt)
+    }
+
+    // SANDBOX-CLI-HOME-01, review of 18fb2ca: a worktree's Git administration is accepted only in the shape the worker
+    // makes, leading back to its own repository and worktree, with no operation in progress the worker never starts;
+    // a `commondir` or `gitdir` rewritten to point elsewhere, or a `.git` naming another directory, is refused.
+    #[test]
+    fn a_worktrees_git_administration_is_accepted_only_as_the_worker_made_it() {
+        let (dir, repo, wt) = linked();
+        let common = std::fs::canonicalize(repo.join(".git")).unwrap();
+        let ok = admin_state(&wt, None, &[repo.join(".git")]).unwrap();
+        assert_eq!(ok.common_dir, common);
+        assert!(ok.git_dir.starts_with(common.join("worktrees")));
+        assert!(ok.head.is_some() && ok.merge_head.is_none() && ok.config_worktree.is_none());
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        assert_eq!(
+            admin_state(&wt, None, std::slice::from_ref(&elsewhere)),
+            Err("the Git directory belongs to another repository")
+        );
+
+        let planted = dir.path().join("planted");
+        std::fs::create_dir(&planted).unwrap();
+        run(&planted, &["init", "-q", "--bare"]);
+        let commondir = ok.git_dir.join("commondir");
+        let saved = std::fs::read(&commondir).unwrap();
+        std::fs::write(&commondir, format!("{}\n", planted.display())).unwrap();
+        assert_eq!(
+            admin_state(&wt, None, &[]),
+            Err("commondir leads to another repository")
+        );
+        std::fs::write(&commondir, &saved).unwrap();
+
+        let back = ok.git_dir.join("gitdir");
+        let saved = std::fs::read(&back).unwrap();
+        std::fs::write(&back, format!("{}\n", repo.join(".git").display())).unwrap();
+        assert_eq!(
+            admin_state(&wt, None, &[]),
+            Err("the Git directory names another worktree")
+        );
+        std::fs::write(&back, &saved).unwrap();
+
+        std::fs::create_dir(ok.git_dir.join("rebase-merge")).unwrap();
+        assert_eq!(
+            admin_state(&wt, None, &[]),
+            Err("an operation the worker did not start is in progress")
+        );
+        std::fs::remove_dir(ok.git_dir.join("rebase-merge")).unwrap();
+
+        let other = format!("gitdir: {}\n", repo.join(".git").display());
+        assert_eq!(
+            admin_state(&wt, Some(other.as_bytes()), &[]),
+            Err("the Git directory is not <common>/worktrees/<name>")
+        );
+        assert_eq!(admin_state(&wt, None, &[]).unwrap(), ok, "as the worker made it again");
+
+        // A relative back link (`worktree.useRelativePaths`) is read relative to the Git directory.
+        std::fs::write(&back, "../../../../wt/.git\n").unwrap();
+        assert_eq!(
+            admin_state(&wt, None, &[]).unwrap(),
+            ok,
+            "relative to the Git directory"
+        );
+    }
 }

@@ -153,6 +153,55 @@ pub fn tcp(addr: SocketAddr, policy: NetPolicy) -> io::Result<Listener> {
     Ok(Listener { inner: Bound::Tcp(l) })
 }
 
+/// A UDP responder that echoes every datagram back to its sender until it is dropped: the egress canary's stand-in
+/// for a remote host a datagram should never reach ([`udp_echo`]).
+pub struct UdpEcho {
+    addr: SocketAddr,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl UdpEcho {
+    /// The address it answers on.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
+impl Drop for UdpEcho {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Binds a UDP echo responder at `addr` (loopback only unless the policy allows a wider bind; port 0 picks one).
+pub fn udp_echo(addr: SocketAddr, policy: NetPolicy) -> io::Result<UdpEcho> {
+    policy.check_listen(&addr).map_err(refused)?;
+    let socket = std::net::UdpSocket::bind(addr)?;
+    socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let addr = socket.local_addr()?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopping = stop.clone();
+    let thread = std::thread::Builder::new()
+        .name("kordlet-udp-echo".into())
+        .spawn(move || {
+            let mut buf = [0u8; 512];
+            while !stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Ok((n, from)) = socket.recv_from(&mut buf) {
+                    let _ = socket.send_to(&buf[..n], from);
+                }
+            }
+        })?;
+    Ok(UdpEcho {
+        addr,
+        stop,
+        thread: Some(thread),
+    })
+}
+
 /// TLS settings of a listener: a certificate chain and its private key, both PEM.
 #[derive(Clone)]
 pub struct TlsConfig {
@@ -432,6 +481,29 @@ mod tests {
     use super::*;
     use crate::client::{Client, Request};
     use crate::grant::test_grant;
+
+    // SANDBOX-REVIEW-02: the egress canary's probes. A datagram to the echo responder comes back, one to a port nobody
+    // answers on does not; a TCP connection to a bound listener is accepted, one to a closed port is not. The echo
+    // stops when dropped.
+    #[test]
+    fn the_canarys_datagram_and_stream_probes_answer_only_where_something_listens() {
+        let g = test_grant();
+        let echo = udp_echo(SocketAddr::from(([127, 0, 0, 1], 0)), NetPolicy::new()).unwrap();
+        let wait = Duration::from_secs(2);
+        assert!(crate::client::udp_round_trip(&g, echo.addr(), wait));
+        let gone = echo.addr();
+        drop(echo);
+        assert!(!crate::client::udp_round_trip(&g, gone, Duration::from_millis(300)));
+        assert!(
+            udp_echo(SocketAddr::from(([0, 0, 0, 0], 0)), NetPolicy::new()).is_err(),
+            "loopback only unless the policy allows more"
+        );
+        let listener = tcp(SocketAddr::from(([127, 0, 0, 1], 0)), NetPolicy::new()).unwrap();
+        let open = listener.local_addr().unwrap();
+        assert!(crate::client::tcp_reaches(&g, open, wait));
+        drop(listener);
+        assert!(!crate::client::tcp_reaches(&g, open, wait));
+    }
     use axum::Router;
     use axum::extract::ConnectInfo;
     use axum::http::{HeaderMap, StatusCode, header};

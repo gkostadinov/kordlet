@@ -618,6 +618,22 @@ fn install_replay(
     Ok(attester)
 }
 
+/// The executor of a job's trusted commands under Kordlet's OS profile (`agent::JobCommands`): v1's executor with
+/// the same environment, each command started through this binary's `sandbox-exec` helper under the job's profile,
+/// and refused, never run unconfined, where the profile cannot be applied.
+fn confined_commands(helper: &Path) -> agent::ConfinedExec {
+    let helper = helper.to_path_buf();
+    Arc::new(move |profile: SandboxProfile| {
+        let runner = Arc::new(kordlet_worker::verifier_lane::SandboxedRunner {
+            helper: helper.clone(),
+            profile,
+        });
+        let exec: Arc<dyn kordlet_targets::worktree::deps::CommandExec> =
+            Arc::new(ProcExec::new(runner, kordlet_proc::EnvSpec::InheritStripped));
+        exec
+    })
+}
+
 fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     let cfg = WorkerConfig::load(path).map_err(|e| e.0)?;
     cfg.validate().map_err(|e| e.0)?;
@@ -715,6 +731,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         health: Arc::new(NetHealth::new(grant.clone(), runtime.handle().clone())),
     });
     host.imported = imported;
+    host.confined_exec = confined_commands(&helper);
     host.evidence_answers = cfg.evidence_answers();
     host.model_calls = cfg.model_calls();
     // No call runs yet: what a stopped worker left of its model calls' private directories goes.
@@ -723,6 +740,9 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         tracing::info!(target: "kordlet::model_calls", swept, "removed leftover model-call directories");
     }
     host.secrets = secrets.clone();
+    // A confined session's private CLI home gets a copy of this worker's own CLI logins; its token file stays denied.
+    host.cli_logins = kordlet_worker::execute::modes::CliLogins::from_env();
+    host.private_files = vec![cfg.token_file.clone(), managed_sources_root(&cfg, &state, &worktrees)];
     host.runtime_preflight = cfg.runtime_preflight.clone();
     let upload_client = client.clone();
     host.upload_evidence = Arc::new(move |body| {
@@ -3844,5 +3864,47 @@ mod replay_root_tests {
         ] {
             assert_eq!(root(refused, Some(&managed)), None, "{refused}");
         }
+    }
+}
+
+#[cfg(test)]
+mod confined_commands_tests {
+    use super::*;
+    use kordlet_targets::worktree::deps::{CommandRequest, ExecError};
+
+    // SANDBOX-COMMANDS-01: a confined job's trusted command starts through this binary's `sandbox-exec` helper with the
+    // job's profile, with v1's argv after `--`; a profile that confines nothing is refused, never run unconfined.
+    #[cfg(unix)]
+    #[test]
+    fn a_confined_jobs_command_starts_through_the_helper_and_an_unconfined_profile_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("argv");
+        let helper = dir.path().join("kordlet");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+                record.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let make = confined_commands(&helper);
+        let profile = SandboxProfile::workspace_write(dir.path(), Vec::new());
+        if kordlet_proc::sandbox::exec::support(&profile).is_err() {
+            eprintln!("skipped: no sandbox here");
+            return;
+        }
+        let exec = make(profile);
+        let req = CommandRequest::new(vec!["true".into()], dir.path(), Duration::from_secs(20));
+        let outcome = exec.run(&req, &mut |_, _| {}, &|| false).unwrap();
+        assert_eq!(outcome.returncode, Some(0), "{outcome:?}");
+        let argv = std::fs::read_to_string(&record).unwrap();
+        let argv: Vec<&str> = argv.lines().collect();
+        assert_eq!(argv[..2], ["sandbox-exec", "--profile"], "{argv:?}");
+        assert_eq!(argv[3..], ["--", "true"], "{argv:?}");
+        let refused = make(SandboxProfile::bypass()).run(&req, &mut |_, _| {}, &|| false);
+        assert!(matches!(refused, Err(ExecError::Unavailable(_))), "{refused:?}");
     }
 }

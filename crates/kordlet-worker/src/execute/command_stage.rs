@@ -247,6 +247,9 @@ pub struct DependencyScope<'a> {
     pub cache: &'a Path,
     /// The checkout is a worktree of the owner's checkout that this worker created.
     pub owner_worktree: bool,
+    /// The project's own package-manager caches, when the job's trusted commands run under Kordlet's OS profile
+    /// (`deps::Prepare::tools`); `None` keeps v1's, inside `cache`.
+    pub tools: Option<&'a Path>,
 }
 
 /// Installs declared dependencies when both the controller and the local enrollment allow it (v1
@@ -303,6 +306,7 @@ pub fn prepare_dependencies(
             .and_then(|r| r.tools.get("python"))
             .and_then(|p| p.first())
             .cloned(),
+        tools: scope.tools.map(Path::to_path_buf),
     };
     let mut receipt = deps::prepare(input.cwd, &trusted, scope.cache, &opts)?;
     let python = receipt
@@ -986,6 +990,7 @@ mod tests {
             worktrees: dir,
             cache: &dir.join("cache"),
             owner_worktree: false,
+            tools: None,
         };
         let result = run_test_stage(&input, &scope);
         let events = events.lock().unwrap().clone();

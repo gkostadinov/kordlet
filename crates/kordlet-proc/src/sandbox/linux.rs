@@ -15,7 +15,31 @@
 //! family, and `io_uring_setup` (whose rings can make sockets), with `EACCES`, and stops a process of another
 //! architecture's system call table; `socketpair` stays, since its two ends reach nothing outside. Such a session also
 //! starts programs only from the profile's toolchain ([`exec_roots`]), the workspace and its temporary directory: the
-//! read roots grant no `EXECUTE` right there, and the temporary directory is writable besides the workspace.
+//! read roots grant no `EXECUTE` right there.
+//!
+//! A session with network (a provider's CLI under `LoopbackOnly`) reaches TCP through the egress proxy on loopback, and
+//! never a Unix socket: Landlock does not govern `connect` to a socket bound to a path, and every such socket of the
+//! worker's user (its systemd user manager and D-Bus session bus, so `systemd-run --user`; a tmux or screen server; an
+//! SSH or GPG agent; a container engine) would run code outside the sandbox. Its seccomp filter
+//! ([`unix_socket_filter`]) lets `socket` make only a TCP stream (IPv4 or IPv6) or a netlink socket, so no Unix socket,
+//! no UDP (Landlock does not filter it: DNS or any datagram to any host), no ICMP and no raw socket, and refuses
+//! `io_uring_setup`, with `EACCES`; `socketpair` stays. What remains: Landlock filters TCP by port, not by address, so
+//! a TCP stream may connect to any host on the egress proxy's (random, per session) port; seccomp cannot read the
+//! address `connect` is given. Where
+//! the kernel has Landlock ABI 6, every profile also scopes abstract Unix sockets and signals to the session's own
+//! domain ([`scopes`]): no abstract socket of a process outside it, no signal to one. The helper is a child subreaper
+//! (`PR_SET_CHILD_SUBREAPER`) and runs the session's program in a restricted child below itself
+//! ([`Ruleset::run_below_reaper`]), so a process its tools orphan or detach into a session of their own stays below it,
+//! where the worker's tracking of the tree finds and stops it, and is reaped as soon as it ends (the program, Node's or
+//! tokio's runtime, never waits for it). The helper passes on the signals it is sent and ends as the program does.
+//!
+//! Every profile that limits writes also grants the session's own places, its temporary directory and (with network)
+//! its private CLI home ([`SandboxProfile::session_roots`]), also below a denied path: a provider's CLI that cannot
+//! write its temporary files and its own state does not start. Linking or renaming a file out of a denied directory
+//! into them needs the `REFER` right on the source's directory, which a denied directory never has, and removing or
+//! replacing an own place needs a right on its parent, which the session never gets. Below a denied path (the worker's
+//! state directory) a read-only workspace and the places the session reads again
+//! ([`SandboxProfile::reread_roots`]) are granted by rules of their own: Landlock rules add up.
 
 #[cfg(target_os = "linux")]
 pub use imp::*;
@@ -28,6 +52,149 @@ pub fn threads_in_status(status: &str) -> Option<usize> {
         .lines()
         .find_map(|line| line.strip_prefix("Threads:"))
         .and_then(|rest| rest.trim().parse().ok())
+}
+
+/// One classic BPF instruction (`struct sock_filter`), as plain data so the programs can be built and checked on every
+/// platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Insn {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+/// `BPF_LD | BPF_W | BPF_ABS`.
+pub const BPF_LD_W_ABS: u16 = 0x20;
+/// `BPF_JMP | BPF_JEQ | BPF_K`.
+pub const BPF_JEQ_K: u16 = 0x15;
+/// `BPF_JMP | BPF_JGE | BPF_K`.
+pub const BPF_JGE_K: u16 = 0x35;
+/// `BPF_RET | BPF_K`.
+pub const BPF_RET_K: u16 = 0x06;
+/// `BPF_ALU | BPF_AND | BPF_K`.
+pub const BPF_AND_K: u16 = 0x54;
+/// `SECCOMP_RET_KILL_PROCESS`.
+pub const RET_KILL_PROCESS: u32 = 0x8000_0000;
+/// `SECCOMP_RET_ERRNO`, the errno in the low bits.
+pub const RET_ERRNO: u32 = 0x0005_0000;
+/// `SECCOMP_RET_ALLOW`.
+pub const RET_ALLOW: u32 = 0x7fff_0000;
+/// `EACCES`.
+pub const EACCES: u32 = 13;
+/// `AF_UNIX`.
+pub const AF_UNIX: u32 = 1;
+/// `AF_INET`.
+pub const AF_INET: u32 = 2;
+/// `AF_INET6`.
+pub const AF_INET6: u32 = 10;
+/// `AF_NETLINK`.
+pub const AF_NETLINK: u32 = 16;
+/// `SOCK_STREAM`.
+pub const SOCK_STREAM: u32 = 1;
+/// The flag bits `socket` takes in its type argument (`SOCK_NONBLOCK`, `SOCK_CLOEXEC`), masked off before the type is
+/// compared.
+pub const SOCK_FLAGS: u32 = 0o4000 | 0o2_000_000;
+/// `io_uring_setup`, the same number on x86-64 and arm64.
+pub const SYS_IO_URING_SETUP: u32 = 425;
+/// x32 system calls carry this bit; none is allowed through.
+pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+/// Offsets in `struct seccomp_data`: the call's number, its architecture, and the low half of its first argument (on
+/// the little-endian architectures this builds for).
+pub const SECCOMP_NR: u32 = 0;
+pub const SECCOMP_ARCH: u32 = 4;
+pub const SECCOMP_ARG0_LOW: u32 = 16;
+/// The low half of the second argument.
+pub const SECCOMP_ARG1_LOW: u32 = 24;
+
+fn insn(code: u16, jt: u8, jf: u8, k: u32) -> Insn {
+    Insn { code, jt, jf, k }
+}
+
+/// The seccomp program of a session with network, for the architecture `arch` (its `AUDIT_ARCH_*`) whose `socket`
+/// call is `socket_nr`: another architecture is stopped; `io_uring_setup` (whose rings can make a socket without the
+/// `socket` call) and any x32 call answer `EACCES`; `socket` is allowed only for a TCP stream (`AF_INET` or
+/// `AF_INET6` with `SOCK_STREAM`, its flag bits masked off), which Landlock then lets connect to the egress proxy's
+/// port only, and for `AF_NETLINK` (the kernel's own routing and device tables, which reach nothing off the host and
+/// which the C library reads for the interface list); every other family and type (a Unix socket, UDP, ICMP, a raw or
+/// packet socket) answers `EACCES`. Every other call is allowed, `socketpair` (whose two ends reach nothing outside)
+/// among them.
+pub fn unix_socket_program(arch: u32, socket_nr: u32) -> Vec<Insn> {
+    vec![
+        /* 0 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARCH),
+        /* 1 */ insn(BPF_JEQ_K, 1, 0, arch),
+        /* 2 */ insn(BPF_RET_K, 0, 0, RET_KILL_PROCESS),
+        /* 3 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_NR),
+        /* 4 */ insn(BPF_JGE_K, 10, 0, X32_SYSCALL_BIT),
+        /* 5 */ insn(BPF_JEQ_K, 9, 0, SYS_IO_URING_SETUP),
+        /* 6 */ insn(BPF_JEQ_K, 0, 7, socket_nr),
+        /* 7 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG0_LOW),
+        /* 8 */ insn(BPF_JEQ_K, 5, 0, AF_NETLINK),
+        /* 9 */ insn(BPF_JEQ_K, 1, 0, AF_INET),
+        /* 10 */ insn(BPF_JEQ_K, 0, 4, AF_INET6),
+        /* 11 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG1_LOW),
+        /* 12 */ insn(BPF_AND_K, 0, 0, !SOCK_FLAGS),
+        /* 13 */ insn(BPF_JEQ_K, 0, 1, SOCK_STREAM),
+        /* 14 */ insn(BPF_RET_K, 0, 0, RET_ALLOW),
+        /* 15 */ insn(BPF_RET_K, 0, 0, RET_ERRNO | EACCES),
+    ]
+}
+
+/// Runs a seccomp program over one call (`arch`, `nr`, the first argument, the second zero), as the kernel would:
+/// what it returns ([`evaluate_args`]).
+pub fn evaluate(program: &[Insn], arch: u32, nr: u32, arg0: u64) -> u32 {
+    evaluate_args(program, arch, nr, arg0, 0)
+}
+
+/// Runs a seccomp program over one call (`arch`, `nr`, its first two arguments), as the kernel would: what it
+/// returns. Only the instructions the programs here use; anything else, or a jump out of the program, kills.
+pub fn evaluate_args(program: &[Insn], arch: u32, nr: u32, arg0: u64, arg1: u64) -> u32 {
+    let mut acc: u32 = 0;
+    let mut pc = 0usize;
+    while let Some(i) = program.get(pc) {
+        pc += 1;
+        match i.code {
+            BPF_LD_W_ABS => {
+                acc = match i.k {
+                    SECCOMP_NR => nr,
+                    SECCOMP_ARCH => arch,
+                    SECCOMP_ARG0_LOW => arg0 as u32,
+                    SECCOMP_ARG1_LOW => arg1 as u32,
+                    _ => return RET_KILL_PROCESS,
+                }
+            }
+            BPF_AND_K => acc &= i.k,
+            BPF_JEQ_K => pc += usize::from(if acc == i.k { i.jt } else { i.jf }),
+            BPF_JGE_K => pc += usize::from(if acc >= i.k { i.jt } else { i.jf }),
+            BPF_RET_K => return i.k,
+            _ => return RET_KILL_PROCESS,
+        }
+    }
+    RET_KILL_PROCESS
+}
+
+/// `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`: no connection to an abstract Unix socket bound outside the domain (ABI 6).
+pub const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+/// `LANDLOCK_SCOPE_SIGNAL`: no signal to a process outside the domain (ABI 6).
+pub const SCOPE_SIGNAL: u64 = 1 << 1;
+
+/// The Landlock scopes a ruleset of this ABI asks for: abstract Unix sockets and signals from ABI 6, nothing before.
+pub fn scopes(abi: u32) -> u64 {
+    if abi >= 6 {
+        SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL
+    } else {
+        0
+    }
+}
+
+/// The size of the ruleset attribute a kernel of this ABI reads: the file rights alone before ABI 4, the network
+/// rights from 4, the scopes from 6.
+pub fn ruleset_attr_size(abi: u32) -> usize {
+    match abi {
+        0..=3 => 8,
+        4..=5 => 16,
+        _ => 24,
+    }
 }
 
 /// Fails unless this process has exactly one thread (Linux), as the helper must when it restricts itself.
@@ -91,6 +258,8 @@ mod imp {
     struct RulesetAttr {
         handled_access_fs: u64,
         handled_access_net: u64,
+        /// The scopes (ABI 6); a kernel of an older ABI is given a shorter attribute that leaves it out.
+        scoped: u64,
     }
 
     #[repr(C, packed)]
@@ -104,21 +273,21 @@ mod imp {
     const AUDIT_ARCH: u32 = 0xc000_003e;
     #[cfg(target_arch = "aarch64")]
     const AUDIT_ARCH: u32 = 0xc000_00b7;
-    /// `io_uring_setup`, the same number on both architectures.
-    const SYS_IO_URING_SETUP: u32 = 425;
-    /// x32 system calls carry this bit; none is allowed through.
-    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
-
-    const BPF_LD_W_ABS: u16 = 0x20;
-    const BPF_JEQ_K: u16 = 0x15;
-    const BPF_JGE_K: u16 = 0x35;
-    const BPF_RET_K: u16 = 0x06;
-    const RET_KILL_PROCESS: u32 = 0x8000_0000;
-    const RET_ERRNO: u32 = 0x0005_0000;
-    const RET_ALLOW: u32 = 0x7fff_0000;
+    use super::{
+        BPF_JEQ_K, BPF_JGE_K, BPF_LD_W_ABS, BPF_RET_K, RET_ALLOW, RET_ERRNO, RET_KILL_PROCESS, SYS_IO_URING_SETUP,
+        X32_SYSCALL_BIT,
+    };
 
     fn bpf(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
         libc::sock_filter { code, jt, jf, k }
+    }
+
+    /// The seccomp program of a session with network on this architecture ([`super::unix_socket_program`]).
+    pub fn unix_socket_filter() -> Vec<libc::sock_filter> {
+        super::unix_socket_program(AUDIT_ARCH, libc::SYS_socket as u32)
+            .into_iter()
+            .map(|i| bpf(i.code, i.jt, i.jf, i.k))
+            .collect()
     }
 
     /// The seccomp program of a session without network: another architecture is stopped; `socket` and
@@ -175,15 +344,18 @@ mod imp {
     pub struct Ruleset {
         fd: OwnedFd,
         enforcement: Enforcement,
-        /// The socket filter of a session without network, built before `fork`.
+        /// The socket filter, built before `fork`: no socket at all without network ([`socket_filter`]), no Unix
+        /// socket with it ([`unix_socket_filter`]).
         sockets: Option<Vec<libc::sock_filter>>,
     }
 
+    /// Opens the path itself for a rule, never what a symbolic link there points at (`O_NOFOLLOW`): a link placed
+    /// beside a denied path must not grant its target.
     fn open_path(path: &Path) -> io::Result<OwnedFd> {
         let mut bytes = path.as_os_str().as_bytes().to_vec();
         bytes.push(0);
         // SAFETY: `bytes` is a NUL-terminated path that outlives the call.
-        let fd = unsafe { libc::open(bytes.as_ptr().cast(), libc::O_PATH | libc::O_CLOEXEC) };
+        let fd = unsafe { libc::open(bytes.as_ptr().cast(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -191,7 +363,9 @@ mod imp {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    /// The directories beneath which reading is granted: `/` split around every denied path.
+    /// The directories beneath which reading is granted: `/` split around every denied path. A symbolic link beside
+    /// a denied path is never one: granted, it would grant its target (a denied directory, or one above it). What it
+    /// points at is granted, or not, in its own place; resolving the link needs no right.
     pub fn read_roots(denied: &[PathBuf]) -> Vec<PathBuf> {
         let denied: Vec<PathBuf> = denied.iter().map(|d| real(d)).filter(|d| d.is_absolute()).collect();
         if denied.is_empty() {
@@ -211,7 +385,10 @@ mod imp {
             let Ok(entries) = std::fs::read_dir(a) else { continue };
             for entry in entries.flatten() {
                 let child = entry.path();
-                if ancestors.contains(&child) || denied.iter().any(|d| d == &child) {
+                if ancestors.contains(&child)
+                    || denied.iter().any(|d| d == &child)
+                    || !entry.file_type().is_ok_and(|t| !t.is_symlink())
+                {
                     continue;
                 }
                 roots.push(child);
@@ -253,12 +430,9 @@ mod imp {
                 } else {
                     0
                 },
+                scoped: super::scopes(abi),
             };
-            let size = if abi >= 4 {
-                std::mem::size_of::<RulesetAttr>()
-            } else {
-                std::mem::size_of::<u64>()
-            };
+            let size = super::ruleset_attr_size(abi).min(std::mem::size_of::<RulesetAttr>());
             // SAFETY: `attr` is a valid ruleset attribute of at least `size` bytes.
             let fd = unsafe {
                 libc::syscall(
@@ -279,20 +453,36 @@ mod imp {
                     fs: true,
                     net: net_enforced || no_network || profile.net == NetPolicy::Unrestricted,
                 },
-                sockets: no_network.then(socket_filter),
+                sockets: Some(if no_network {
+                    socket_filter()
+                } else {
+                    unix_socket_filter()
+                }),
             };
+            // The policy's own write roots and the session's own places (under every network policy: a CLI writes its
+            // temporary files wherever it runs).
             let mut writable = profile.writable().unwrap_or_else(|| vec![PathBuf::from("/")]);
+            writable.extend(profile.session_roots());
             // Without network, the read roots carry no right to start a program: only the toolchain does, besides
             // the writable directories.
             let read = if no_network { READ & !EXECUTE } else { READ };
             for root in read_roots(&profile.deny_paths) {
                 ruleset.add_path(&root, read & handled_fs)?;
             }
+            // Below a denied path (the worker's state directory): the read-only workspace and the places the session
+            // reads again. Landlock rules add up, so a rule beneath a directory granted nothing grants this alone.
+            let regranted = profile
+                .regranted_roots()
+                .into_iter()
+                .filter(|(_, write)| !write)
+                .map(|(r, _)| r);
+            for root in regranted.chain(profile.reread_roots()) {
+                ruleset.add_path(&real(&root), read & handled_fs)?;
+            }
             if no_network {
                 for root in exec_roots(&profile.toolchain, &profile.deny_paths) {
                     ruleset.add_path(&root, EXECUTE & handled_fs)?;
                 }
-                writable.extend(profile.temp.iter().cloned());
             }
             for dir in writable {
                 ruleset.add_path(&real(&dir), handled_fs)?;
@@ -315,7 +505,7 @@ mod imp {
             let Ok(fd) = open_path(path) else {
                 return Ok(()); // a path that does not exist grants nothing
             };
-            let is_dir = std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
+            let is_dir = std::fs::symlink_metadata(path).map(|m| m.is_dir()).unwrap_or(false);
             // File rules may hold file rights only.
             let access = if is_dir {
                 access
@@ -368,13 +558,23 @@ mod imp {
             self.enforcement
         }
 
-        /// Restricts the calling thread (and everything it later executes). Only `prctl` (no new privileges, and the
-        /// prebuilt socket filter of a session without network) and `landlock_restrict_self`: async-signal-safe, so it
-        /// may run between `fork` and `exec`.
+        /// Restricts the calling thread (and everything it later executes). Only `prctl` (no new privileges, a child
+        /// subreaper, and the prebuilt socket filter) and `landlock_restrict_self`: async-signal-safe, so it may run
+        /// between `fork` and `exec`.
         pub fn restrict_self(&self) -> io::Result<()> {
+            self.restrict(true)
+        }
+
+        /// [`Ruleset::restrict_self`], making the calling process a child subreaper or not.
+        fn restrict(&self, subreaper: bool) -> io::Result<()> {
             // SAFETY: plain system calls with integer arguments.
             unsafe {
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // What the session's tools orphan, or detach into a session of their own, stays below its first
+                // process (the attribute survives `exec`), where the worker's tracking of the tree still finds it.
+                if subreaper && libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 if libc::syscall(libc::SYS_landlock_restrict_self, self.fd.as_raw_fd(), 0u32) != 0 {
@@ -396,6 +596,105 @@ mod imp {
                 }
             }
             Ok(())
+        }
+    }
+
+    /// The child of [`Ruleset::run_below_reaper`], for the signals the reaper passes on.
+    static REAPED_CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+    /// The signals the reaper passes on to the program it runs: what the worker or a driver sends the process it
+    /// started (an interrupt, a stop, a hang-up) is meant for the program.
+    const FORWARDED: [libc::c_int; 9] = [
+        libc::SIGINT,
+        libc::SIGTERM,
+        libc::SIGHUP,
+        libc::SIGQUIT,
+        libc::SIGUSR1,
+        libc::SIGUSR2,
+        libc::SIGWINCH,
+        libc::SIGCONT,
+        libc::SIGTSTP,
+    ];
+
+    extern "C" fn forward(signal: libc::c_int) {
+        let child = REAPED_CHILD.load(std::sync::atomic::Ordering::SeqCst);
+        if child > 0 {
+            // SAFETY: kill is async-signal-safe.
+            unsafe {
+                libc::kill(child, signal);
+            }
+        }
+    }
+
+    impl Ruleset {
+        /// Runs `argv` under the ruleset below a reaper, in the helper (single-threaded, so it may fork and then do
+        /// anything in the child). The helper makes itself a child subreaper and forks; the child restricts itself and
+        /// execs the program; the helper waits on every process that ends below it (`waitpid(-1)`), so what the
+        /// program's tools orphan or detach is reaped as it ends instead of staying a zombie under a program that never
+        /// waits for it (Node's and tokio's runtimes do not), and passes the program the signals it is sent
+        /// ([`FORWARDED`]). When the program ends the helper ends the same way: with its exit code, or by the same
+        /// signal. The helper itself is never restricted; it runs no code but this loop.
+        pub fn run_below_reaper(&self, argv: &[std::ffi::OsString]) -> Result<i32, SandboxError> {
+            use std::ffi::CString;
+            let args: Vec<CString> = argv
+                .iter()
+                .map(|a| CString::new(a.as_bytes()).map_err(|_| SandboxError::Profile("a NUL in the command".into())))
+                .collect::<Result<_, _>>()?;
+            let Some(program) = args.first() else {
+                return Err(SandboxError::Profile("empty command".into()));
+            };
+            let mut pointers: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
+            pointers.push(std::ptr::null());
+            // SAFETY: plain system calls; the helper is single-threaded, so the child may run any code before it
+            // execs; the argument vector outlives the exec.
+            unsafe {
+                if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error().into());
+                }
+                let child = libc::fork();
+                if child < 0 {
+                    return Err(io::Error::last_os_error().into());
+                }
+                if child == 0 {
+                    if let Err(e) = self.restrict(false) {
+                        eprintln!("kordlet sandbox-exec: sandbox setup failed: {e}");
+                        libc::_exit(125);
+                    }
+                    libc::execvp(program.as_ptr(), pointers.as_ptr());
+                    eprintln!(
+                        "kordlet sandbox-exec: sandbox setup failed: {}",
+                        io::Error::last_os_error()
+                    );
+                    libc::_exit(125);
+                }
+                REAPED_CHILD.store(child, std::sync::atomic::Ordering::SeqCst);
+                let handler: extern "C" fn(libc::c_int) = forward;
+                for signal in FORWARDED {
+                    libc::signal(signal, handler as libc::sighandler_t);
+                }
+                loop {
+                    let mut status: libc::c_int = 0;
+                    let ended = libc::waitpid(-1, &mut status, 0);
+                    if ended < 0 {
+                        match io::Error::last_os_error().raw_os_error() {
+                            Some(libc::EINTR) => continue,
+                            _ => return Err(io::Error::last_os_error().into()),
+                        }
+                    }
+                    if ended != child {
+                        continue;
+                    }
+                    if libc::WIFEXITED(status) {
+                        return Ok(libc::WEXITSTATUS(status));
+                    }
+                    if libc::WIFSIGNALED(status) {
+                        let signal = libc::WTERMSIG(status);
+                        libc::signal(signal, libc::SIG_DFL);
+                        libc::kill(libc::getpid(), signal);
+                        return Ok(128 + signal);
+                    }
+                }
+            }
         }
     }
 
@@ -467,6 +766,27 @@ mod imp {
             }
         }
 
+        // SANDBOX-REVIEW-02 (LOW): a symbolic link beside a denied path is no read root, so it never grants the denied
+        // directory it points at; and a rule never follows a link (`O_NOFOLLOW`): under the profile the denied file
+        // is unreadable through the link.
+        #[test]
+        fn a_link_beside_a_denied_path_grants_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = real(dir.path());
+            fs::create_dir(root.join("secret")).unwrap();
+            fs::write(root.join("secret/key"), "planted").unwrap();
+            std::os::unix::fs::symlink(root.join("secret"), root.join("link")).unwrap();
+            fs::create_dir(root.join("ws")).unwrap();
+            let roots = read_roots(&[root.join("secret")]);
+            assert!(!roots.contains(&root.join("link")), "{roots:?}");
+            assert!(roots.contains(&root.join("ws")), "{roots:?}");
+            let profile = SandboxProfile::workspace_write(root.join("ws"), vec![]).deny(root.join("secret"));
+            let Some(out) = sh(&profile, &format!("cat '{}'", root.join("link/key").display())) else {
+                return;
+            };
+            assert!(!out.status.success(), "read through the link: {out:?}");
+        }
+
         #[test]
         fn read_roots_skip_denied_paths_and_their_ancestors() {
             let dir = tempfile::tempdir().unwrap();
@@ -533,7 +853,8 @@ mod imp {
         }
 
         // A replay's tools reach no socket: not a loopback port another process listens on, not a Unix socket bound to
-        // a path (which Landlock does not cover); the same scripts reach both under a loopback profile.
+        // a path (which Landlock does not cover); outside the sandbox the same script reaches the Unix socket, and a
+        // loopback profile the port.
         #[test]
         fn no_network_refuses_a_loopback_port_and_a_unix_socket() {
             let dir = tempfile::tempdir().unwrap();
@@ -546,9 +867,11 @@ mod imp {
                 sock.display()
             );
             let tcp_try = format!("python3 -I -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}))'");
+            let outside = Command::new("/bin/sh").args(["-c", &unix_try]).output().unwrap();
+            assert!(outside.status.success(), "the control: {outside:?}");
             let mut loopback = SandboxProfile::workspace_write(&ws, vec![]);
             loopback.loopback_ports.push(port);
-            let Some(control) = sh(&loopback, &unix_try) else {
+            let Some(control) = sh(&loopback, &tcp_try) else {
                 eprintln!("skipped: this kernel has no Landlock");
                 let _ = held.kill();
                 return;
@@ -569,6 +892,174 @@ mod imp {
             );
             let _ = held.kill();
             let _ = held.wait();
+        }
+
+        // SANDBOX-REVIEW-02 (HIGH): a session with network opens no UDP, ICMP or raw socket (Landlock does not filter
+        // them): a datagram to a loopback receiver outside the sandbox arrives from outside it, never from inside,
+        // while a TCP stream to its loopback port still connects.
+        #[test]
+        fn a_networked_session_opens_no_datagram_socket() {
+            use std::io::BufRead as _;
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            fs::create_dir(&ws).unwrap();
+            let script = "import socket, time\n\
+                          t = socket.socket(); t.bind(('127.0.0.1', 0)); t.listen()\n\
+                          u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(('127.0.0.1', 0))\n\
+                          print(t.getsockname()[1], u.getsockname()[1], flush=True)\n\
+                          time.sleep(120)\n";
+            let mut held = Command::new("python3")
+                .args(["-I", "-c", script])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(held.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let ports: Vec<u16> = line.split_whitespace().map(|p| p.parse().unwrap()).collect();
+            let (tcp, udp) = (ports[0], ports[1]);
+            let send = format!(
+                "python3 -I -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b\"x\", (\"127.0.0.1\", {udp}))'"
+            );
+            let icmp =
+                "python3 -I -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)'";
+            let tcp_try = format!("python3 -I -c 'import socket; socket.create_connection((\"127.0.0.1\", {tcp}))'");
+            let outside = Command::new("/bin/sh").args(["-c", &send]).output().unwrap();
+            assert!(outside.status.success(), "the control: {outside:?}");
+            let mut profile = SandboxProfile::workspace_write(&ws, vec![]);
+            profile.loopback_ports.push(tcp);
+            let control = sh(&profile, &tcp_try);
+            let inside: Vec<_> = [send.as_str(), icmp]
+                .into_iter()
+                .filter_map(|script| sh(&profile, script).map(|out| (script, out)))
+                .collect();
+            let _ = held.kill();
+            let _ = held.wait();
+            let Some(control) = control else {
+                eprintln!("skipped: this kernel has no Landlock");
+                return;
+            };
+            assert!(control.status.success(), "a TCP stream to its port: {control:?}");
+            assert_eq!(inside.len(), 2);
+            for (script, out) in inside {
+                assert!(!out.status.success(), "{script}: {out:?}");
+            }
+        }
+
+        // SANDBOX-SOCKETS-01: a session with network (a provider's CLI) reaches its loopback port and makes a socket
+        // pair, but reaches no Unix socket: not one bound to a path outside it (the systemd user manager, a tmux
+        // server, an SSH agent, a container engine), not an abstract one, and not one in its own workspace either
+        // (seccomp cannot tell them apart). Outside the sandbox the same scripts reach both sockets.
+        #[test]
+        fn a_networked_session_reaches_no_unix_socket_but_its_loopback_port() {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            fs::create_dir(&ws).unwrap();
+            let sock = dir.path().join("s.sock");
+            let (mut held, port) = listeners(&sock);
+            let abstract_name = format!("kordlet-sandbox-test-{}", std::process::id());
+            let mut abstract_held = Command::new("python3")
+                .args([
+                    "-I",
+                    "-c",
+                    "import socket, sys, time\n\
+                     u = socket.socket(socket.AF_UNIX); u.bind('\\0' + sys.argv[1]); u.listen()\n\
+                     print('ready', flush=True)\n\
+                     time.sleep(120)\n",
+                    &abstract_name,
+                ])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::BufRead as _;
+                let mut line = String::new();
+                std::io::BufReader::new(abstract_held.stdout.take().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+            }
+            let unix_try = format!(
+                "python3 -I -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"{}\")'",
+                sock.display()
+            );
+            let abstract_try = format!(
+                "python3 -I -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"\\0{abstract_name}\")'"
+            );
+            let own_try = format!(
+                "python3 -I -c 'import socket; s = socket.socket(socket.AF_UNIX); s.bind(\"{}\")'",
+                ws.join("own.sock").display()
+            );
+            let tcp_try = format!("python3 -I -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}))'");
+            let pair =
+                "python3 -I -c 'import socket; a, b = socket.socketpair(); a.send(b\"x\"); assert b.recv(1) == b\"x\"'";
+            for control in [&unix_try, &abstract_try] {
+                let out = Command::new("/bin/sh").args(["-c", control]).output().unwrap();
+                assert!(out.status.success(), "the control: {control}: {out:?}");
+            }
+            let mut profile = SandboxProfile::workspace_write(&ws, vec![]);
+            profile.loopback_ports.push(port);
+            let Some(tcp) = sh(&profile, &tcp_try) else {
+                eprintln!("skipped: this kernel has no Landlock");
+                for child in [&mut held, &mut abstract_held] {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return;
+            };
+            assert!(tcp.status.success(), "the loopback port: {tcp:?}");
+            assert!(sh(&profile, pair).unwrap().status.success(), "a socket pair");
+            for script in [&unix_try, &abstract_try, &own_try] {
+                let out = sh(&profile, script).unwrap();
+                assert!(!out.status.success(), "{script}: {out:?}");
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("Permission denied"),
+                    "{out:?}"
+                );
+            }
+            assert!(
+                sh(&SandboxProfile::read_only(&ws), &unix_try).is_some_and(|o| !o.status.success()),
+                "a read-only session neither"
+            );
+            for child in [&mut held, &mut abstract_held] {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+
+        // SANDBOX-SOCKETS-01: where the kernel has Landlock ABI 6 a session signals no process outside its domain (the
+        // worker, another session, the owner's programs) while it still signals its own children.
+        #[test]
+        fn a_session_signals_only_its_own_processes_with_abi_6() {
+            if abi().is_none_or(|v| v < 6) {
+                eprintln!("skipped: this kernel has no Landlock ABI 6");
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let mut outside = Command::new("sleep").arg("30").spawn().unwrap();
+            let profile = SandboxProfile::workspace_write(dir.path(), vec![]);
+            let own = sh(&profile, "sleep 30 & kill $!").unwrap();
+            assert!(own.status.success(), "its own child: {own:?}");
+            let out = sh(&profile, &format!("kill {}", outside.id())).unwrap();
+            assert!(!out.status.success(), "{out:?}");
+            assert!(outside.try_wait().unwrap().is_none(), "the outside process lives");
+            let _ = outside.kill();
+            let _ = outside.wait();
+        }
+
+        // SANDBOX-SOCKETS-01: a process the session's tools orphan stays below the session's first process (a child
+        // subreaper), where the worker's tracking of the tree finds it, never under init.
+        #[test]
+        fn an_orphan_of_the_session_stays_below_its_first_process() {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = SandboxProfile::workspace_write(dir.path(), vec![]);
+            let script = "sh -c 'sleep 30 >/dev/null 2>&1 & echo $!' > orphan; o=$(cat orphan); \
+                          p=$(cut -d' ' -f4 /proc/$o/stat); kill $o; [ \"$p\" = \"$$\" ] && echo below";
+            let Some(out) = sh(&profile, &format!("cd '{}' && {script}", dir.path().display())) else {
+                eprintln!("skipped: this kernel has no Landlock");
+                return;
+            };
+            assert!(String::from_utf8_lossy(&out.stdout).contains("below"), "{out:?}");
         }
 
         #[test]
@@ -624,6 +1115,153 @@ mod imp {
             assert!(write.status.success(), "the temporary directory is writable: {write:?}");
         }
 
+        // SANDBOX-CLI-HOME-01: a provider's CLI reads and writes its temporary directory and private CLI home also in a
+        // read-only session, below the worker's denied state directory, and still writes neither its workspace, a
+        // sibling, the state directory nor another CLI's home; before, a read-only profile wrote nothing and the CLI
+        // died making its temporary root. A denied file linked or moved into its own places is refused.
+        #[test]
+        fn a_read_only_session_writes_only_its_places_below_the_denied_state() {
+            let dir = tempfile::tempdir().unwrap();
+            let [ws, state, other, sibling] = ["ws", "state", "other-codex", "sibling"].map(|d| dir.path().join(d));
+            for d in [&ws, &state, &other, &sibling] {
+                fs::create_dir(d).unwrap();
+            }
+            let tmp = state.join("session-tmp/1-0");
+            let home = state.join("cli-homes/claude/tmp-1-0");
+            fs::create_dir_all(&tmp).unwrap();
+            fs::create_dir_all(&home).unwrap();
+            fs::write(state.join("receipt"), "planted-canary-value").unwrap();
+            fs::write(other.join("auth.json"), "planted-canary-value").unwrap();
+            let profile = SandboxProfile::read_only(&ws)
+                .deny(&state)
+                .deny(&other)
+                .with_temp(&tmp)
+                .with_cli_home(&home);
+            let allowed = format!(
+                "mkdir '{t}/cli-1001' && echo x > '{t}/cli-1001/f' && cat '{t}/cli-1001/f' && mkdir '{h}/projects' \
+                 && echo x > '{h}/projects/s.jsonl' && cat '{h}/projects/s.jsonl'",
+                t = tmp.display(),
+                h = home.display()
+            );
+            let Some(out) = sh(&profile, &allowed) else {
+                eprintln!("skipped: this kernel has no Landlock");
+                return;
+            };
+            assert!(out.status.success(), "{out:?}");
+            for refused in [ws.join("f"), sibling.join("f"), state.join("f"), other.join("f")] {
+                let out = sh(&profile, &format!("echo x > '{}'", refused.display())).unwrap();
+                assert!(!out.status.success(), "{}: {out:?}", refused.display());
+                assert!(!refused.exists());
+            }
+            for secret in [state.join("receipt"), other.join("auth.json")] {
+                let link = home.join("linked");
+                let moved = tmp.join("moved");
+                let out = sh(
+                    &profile,
+                    &format!(
+                        "cat '{s}'; ln '{s}' '{l}'; mv '{s}' '{m}'; cat '{l}' '{m}'",
+                        s = secret.display(),
+                        l = link.display(),
+                        m = moved.display()
+                    ),
+                )
+                .unwrap();
+                assert!(
+                    !String::from_utf8_lossy(&out.stdout).contains("planted-canary-value"),
+                    "{out:?}"
+                );
+                assert!(!link.exists() && !moved.exists() && secret.exists());
+            }
+        }
+
+        // SANDBOX-CLI-HOME-01, review of 8a7966f: with the whole state directory denied, the session reads again only
+        // its own read-only worktree (still unwritable) and what it is given, never a sibling worktree or an entry made
+        // later; and it cannot remove or replace its own home, whose directory grants it no right.
+        #[test]
+        fn only_the_sessions_own_is_given_back_below_the_denied_state() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("state");
+            let ws = state.join("worktrees/cards/run-1");
+            let sibling = state.join("worktrees/cards/run-2");
+            let kit = state.join("kit-sessions");
+            let home = state.join("cli-homes/codex/lead-1");
+            let shared = dir.path().join("shared-codex");
+            for d in [&ws, &sibling, &kit, &home, &shared] {
+                fs::create_dir_all(d).unwrap();
+            }
+            fs::write(ws.join("a.txt"), "own").unwrap();
+            fs::write(sibling.join("b.txt"), "planted-canary-value").unwrap();
+            fs::write(kit.join("k.json"), "kit").unwrap();
+            let profile = SandboxProfile::read_only(&ws)
+                .deny(&state)
+                .deny(&shared)
+                .with_cli_home(&home)
+                .with_reads([kit.clone()])
+                .reread_within([state.clone()]);
+            fs::write(state.join("later.txt"), "planted-canary-value").unwrap();
+            let Some(out) = sh(
+                &profile,
+                &format!("cat '{}/a.txt' && cat '{}/k.json'", ws.display(), kit.display()),
+            ) else {
+                eprintln!("skipped: this kernel has no Landlock");
+                return;
+            };
+            assert!(out.status.success(), "{out:?}");
+            for refused in [
+                format!("cat '{}'", state.join("later.txt").display()),
+                format!("cat '{}'", sibling.join("b.txt").display()),
+                format!("echo x > '{}'", ws.join("new.txt").display()),
+                format!("rmdir '{}'", home.display()),
+                format!("mv '{h}' '{h}.x'", h = home.display()),
+            ] {
+                let out = sh(&profile, &refused).unwrap();
+                assert!(!out.status.success(), "{refused}: {out:?}");
+                assert!(!String::from_utf8_lossy(&out.stdout).contains("planted-canary-value"));
+            }
+            assert!(!ws.join("new.txt").exists() && home.is_dir());
+            // An instruction file a CLI looks for above its worktree reads as missing, as on macOS: Landlock checks
+            // the object opened, and a missing one is never reached.
+            let probe = sh(
+                &profile,
+                &format!("cat '{}/CLAUDE.md'", state.join("worktrees/cards").display()),
+            )
+            .unwrap();
+            assert!(
+                String::from_utf8_lossy(&probe.stderr).contains("No such file"),
+                "{probe:?}"
+            );
+        }
+
+        // A workspace-write session writes its workspace and its own places, and a replay's tools still get their
+        // temporary directory but never a CLI home.
+        #[test]
+        fn a_workspace_write_session_writes_its_places_and_a_replay_no_cli_home() {
+            let dir = tempfile::tempdir().unwrap();
+            let [ws, tmp, home] = ["ws", "tmp", "home"].map(|d| dir.path().join(d));
+            for d in [&ws, &tmp, &home] {
+                fs::create_dir(d).unwrap();
+            }
+            let profile = SandboxProfile::workspace_write(&ws, vec![])
+                .with_temp(&tmp)
+                .with_cli_home(&home);
+            let script = format!(
+                "echo x > '{}' && echo x > '{}' && echo x > '{}'",
+                ws.join("f").display(),
+                tmp.join("f").display(),
+                home.join("f").display()
+            );
+            let Some(out) = sh(&profile, &script) else {
+                eprintln!("skipped: this kernel has no Landlock");
+                return;
+            };
+            assert!(out.status.success(), "{out:?}");
+            let replay = SandboxProfile::replay(&ws).with_temp(&tmp).with_cli_home(&home);
+            let out = sh(&replay, &format!("echo y > '{}'", tmp.join("g").display())).unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let out = sh(&replay, &format!("echo y > '{}'", home.join("g").display())).unwrap();
+            assert!(!out.status.success() && !home.join("g").exists(), "{out:?}");
+        }
+
         #[test]
         fn bypass_changes_nothing() {
             let dir = tempfile::tempdir().unwrap();
@@ -648,6 +1286,75 @@ mod tests {
         assert_eq!(threads_in_status("Name:\tkordlet\nThreads:\t1\nSigQ:\t0/1\n"), Some(1));
         assert_eq!(threads_in_status("Threads:  12\n"), Some(12));
         assert_eq!(threads_in_status("Name: x\n"), None);
+    }
+
+    // SANDBOX-SOCKETS-01: the seccomp program of a session with network refuses a Unix socket and an io_uring ring,
+    // and lets a socket pair and other calls through; another architecture or an x32 call never passes. Checked for
+    // x86-64 and arm64 on every platform. SANDBOX-REVIEW-02: of the other families only a TCP stream and netlink pass.
+    #[test]
+    fn the_networked_program_refuses_only_unix_sockets_and_rings() {
+        // (AUDIT_ARCH_*, socket, socketpair, connect)
+        for (arch, socket, socketpair, connect) in [(0xc000_003e_u32, 41, 53, 42), (0xc000_00b7, 198, 199, 203)] {
+            let program = unix_socket_program(arch, socket);
+            let run = |nr: u32, arg0: u64| evaluate_args(&program, arch, nr, arg0, u64::from(SOCK_STREAM));
+            let refused = RET_ERRNO | EACCES;
+            assert_eq!(run(socket, u64::from(AF_UNIX)), refused, "AF_UNIX");
+            assert_eq!(
+                run(socket, 0xffff_ffff_0000_0001),
+                refused,
+                "only the low half is the family"
+            );
+            assert_eq!(run(SYS_IO_URING_SETUP, 0), refused, "io_uring_setup");
+            assert_eq!(run(X32_SYSCALL_BIT | socket, 2), refused, "x32");
+            for family in [AF_INET, AF_INET6, AF_NETLINK] {
+                assert_eq!(run(socket, u64::from(family)), RET_ALLOW, "family {family}");
+            }
+            assert_eq!(run(socketpair, u64::from(AF_UNIX)), RET_ALLOW, "socketpair");
+            assert_eq!(run(connect, 3), RET_ALLOW, "connect");
+            assert_eq!(evaluate(&program, 0x4000_0003, socket, 2), RET_KILL_PROCESS);
+        }
+    }
+
+    // SANDBOX-REVIEW-02 (HIGH): Landlock filters TCP by port only and UDP not at all, so with network a session could
+    // send UDP (a DNS tunnel, a datagram to any host), ICMP or raw packets anywhere. The program now lets `socket`
+    // through only for a TCP stream over IPv4 or IPv6, whatever flag bits the type carries, and for netlink; a UDP,
+    // ICMP, raw, packet or sequenced socket, and any other family, answers `EACCES`.
+    #[test]
+    fn the_networked_program_allows_only_tcp_streams_and_netlink() {
+        const SOCK_DGRAM: u64 = 2;
+        const SOCK_RAW: u64 = 3;
+        const SOCK_SEQPACKET: u64 = 5;
+        const AF_PACKET: u64 = 17;
+        for (arch, socket) in [(0xc000_003e_u32, 41), (0xc000_00b7, 198)] {
+            let program = unix_socket_program(arch, socket);
+            let run = |family: u64, kind: u64| evaluate_args(&program, arch, socket, family, kind);
+            let refused = RET_ERRNO | EACCES;
+            let flags = u64::from(SOCK_FLAGS);
+            for family in [u64::from(AF_INET), u64::from(AF_INET6)] {
+                assert_eq!(run(family, u64::from(SOCK_STREAM)), RET_ALLOW, "{family} stream");
+                assert_eq!(
+                    run(family, u64::from(SOCK_STREAM) | flags),
+                    RET_ALLOW,
+                    "{family} with flags"
+                );
+                for kind in [SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET, SOCK_DGRAM | flags, 0] {
+                    assert_eq!(run(family, kind), refused, "{family} type {kind:#x}");
+                }
+            }
+            assert_eq!(run(u64::from(AF_NETLINK), SOCK_RAW), RET_ALLOW, "netlink");
+            for family in [AF_PACKET, 0, 38] {
+                assert_eq!(run(family, u64::from(SOCK_STREAM)), refused, "family {family}");
+            }
+            assert_eq!(run(u64::from(AF_UNIX), u64::from(SOCK_STREAM)), refused, "AF_UNIX");
+        }
+    }
+
+    #[test]
+    fn scopes_and_the_attribute_follow_the_landlock_abi() {
+        assert_eq!(scopes(5), 0);
+        assert_eq!(scopes(6), SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL);
+        assert_eq!(scopes(7), SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL);
+        assert_eq!([1, 3, 4, 5, 6, 7].map(ruleset_attr_size), [8, 8, 16, 16, 24, 24]);
     }
 
     #[cfg(target_os = "linux")]

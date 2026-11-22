@@ -145,6 +145,44 @@ pub fn install_crypto_provider() {
     });
 }
 
+/// Whether a TCP connection to `target` is accepted within `timeout`: the egress canary's probe of an address a
+/// sandbox should keep a session from (nothing is sent on it).
+pub fn tcp_reaches(_grant: &LiveGrant, target: std::net::SocketAddr, timeout: Duration) -> bool {
+    std::net::TcpStream::connect_timeout(&target, timeout).is_ok()
+}
+
+/// Whether one UDP datagram to `target` is answered within `timeout`: the egress canary's probe of datagrams, which a
+/// sandbox should keep a session from sending. One datagram is sent, a DNS query for `example.com` (so a public
+/// resolver answers it); `false` when the socket cannot even be made.
+pub fn udp_round_trip(_grant: &LiveGrant, target: std::net::SocketAddr, timeout: Duration) -> bool {
+    let bind: std::net::SocketAddr = if target.is_ipv4() {
+        ([0, 0, 0, 0], 0).into()
+    } else {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let Ok(socket) = std::net::UdpSocket::bind(bind) else {
+        return false;
+    };
+    if socket.set_read_timeout(Some(timeout)).is_err() || socket.send_to(&DNS_QUERY, target).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    matches!(socket.recv_from(&mut buf), Ok((_, from)) if from == target)
+}
+
+/// A DNS query (id 0x6b64, recursion desired) for the `A` record of `example.com`.
+const DNS_QUERY: [u8; 29] = [
+    0x6b, 0x64, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 7, b'e', b'x', b'a', b'm', b'p', b'l',
+    b'e', 3, b'c', b'o', b'm', 0, 0x00, 0x01, 0x00, 0x01,
+];
+
+/// The first address `host` resolves to on `port`, through the system's resolver: what the egress canary connects to
+/// as another host.
+pub fn resolve(_grant: &LiveGrant, host: &str, port: u16) -> Option<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs as _;
+    (host, port).to_socket_addrs().ok()?.find(std::net::SocketAddr::is_ipv4)
+}
+
 /// Header names that always carry a credential, marked sensitive by [`Request::header`].
 const SENSITIVE_HEADERS: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "x-api-key"];
 

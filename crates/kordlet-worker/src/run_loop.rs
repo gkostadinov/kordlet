@@ -1825,6 +1825,12 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
         Err(LockBusy::Stopped) => return ExitReason::Stopped,
         Err(e) => return ExitReason::StateLocked(e.to_string()),
     };
+    // Under the state lock no session of this state directory runs: what a stopped worker left of its sessions'
+    // temporary directories and private CLI homes goes now.
+    let swept = crate::execute::modes::sweep_session_places(&state_dir);
+    if swept > 0 {
+        tracing::info!(target: "kordlet::cli_home", swept, "removed leftover session directories");
+    }
     let receipts = match Receipts::open(&state_dir) {
         Ok(r) => Arc::new(r),
         Err(_) => return ExitReason::Config(ConfigError("Worker receipts directory is unavailable".into())),
