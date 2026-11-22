@@ -89,6 +89,106 @@ release made there; the mirror never creates it again.
    `hub.adoption_reopened`). If H4 is turned on again later, the share's state is adopted as it is then.
 5. Turn authority off (`authority = false`) and restart the controller.
 
+## H5: the hub keeps answering while the share is down
+
+At H4 the controller can answer every verb from its journal, but no session can reach it without the share: each
+machine's local launcher runs the share's `bin/agent_hub.py` (directly, or over ssh through a gateway), so with the
+share down every verb fails before it starts. H5 replaces the local launcher, one machine at a time.
+
+### What changes
+
+* **The local launcher.** `kordlet hub --launcher <file>` prints a standard-library Python launcher and writes
+  nothing. It reads the machine's existing `agent-hub-config.json` (`machine`, `transport`, `root`, `gateway`, `ssh`)
+  unchanged and sends each verb first to `kordlet hub` in controller mode: on the machine itself, or on the ssh
+  gateway for a machine that reaches the hub through one. Only when that call did nothing (`kordlet hub` exited 75: no
+  controller configured, the controller unreachable or refusing before it ran anything, or kordlet missing) does a
+  read or append verb run the share's entry point as at H4, and only when the share is there (its entry point and
+  `channel.json` are files, probed in a child process so a hung mount cannot hang the session). An exclusive verb,
+  or one the launcher cannot classify, then exits 3. Any other answer of `kordlet hub` is the answer: no verb is run
+  twice. The whole call keeps the 20-second bound and the exact messages sessions know; a child still running at the
+  bound is killed. The private `transcripts` verb is passed to the local transcript client exactly as before. The
+  launcher writes nothing anywhere, so no verb can leave a local queue.
+* **Appends with the share down** go to the controller, which journals them; the mirror writes them out when the
+  share returns. With the controller down as well, every verb answers exit 3 with the channel's "unavailable"
+  message: the H4 fallback to the share has nowhere to write, and nothing is kept locally to replay.
+* **The controller.** Verbs never touch the share once the adoption window is closed. A sync pass that finds the
+  share unavailable (`channel.json` cannot be read, an operation does not answer, or the share goes away during the
+  pass) stops without importing or writing anything; passes then back off from 5 seconds, doubling to 2 minutes
+  (verbs do not shorten the wait), and the outage is journaled as `hub.unavailable` (at the first failure and at each
+  doubling of the count) and its end as `hub.available`. The first pass after the share returns mirrors everything
+  the journal gained, releases included.
+* **The mirror and reverse sync** never take a share that is down for releases: a missing claim or lock folder counts
+  as released only when the channel marker and the folder that held it (`resources/`, the task's folder) are still
+  there after the scan. The mirror never creates the root and creates other folders one level at a time while the
+  marker is there, so an unmount during a pass cannot leave a tree on the local disk where the share was mounted.
+
+`protocol` and the host of `register` answer from `AGENTS.md` and `machines.json` as the controller last read them.
+The adoption window must be closed (it closes with the first exclusive verb after the cutover): while it is open an
+exclusive verb needs the share and answers exit 3 without it.
+
+The gate: `cargo xtask ci` green, which runs the launcher's tests against stand-ins, the controller rehearsal on
+temporary trees (`crates/kordlet-controller/tests/h5_hub_share_down.rs`: every verb class answered with the share
+renamed away, made unreadable or missing `resources/`; nothing released or written where it was; the mirror caught
+up and read back through the file backend, and through the reference CLI when `KORDLET_HUB_V1_REFERENCE` names it)
+and the end-to-end test with the binary and a controller process (`crates/kordlet-cli/tests/h5_local_launcher.rs`).
+
+### Installing the launcher (the owner, per machine)
+
+The launcher replaces one file every session on that machine runs, so the owner installs it, one machine at a time.
+For each machine:
+
+1. Make sure `kordlet hub` in controller mode answers where the launcher will run it. On a machine with kordlet, its
+   hub configuration (`~/.config/kordlet/hub.toml`, or the file named below) holds `controller_url` and `token_file`
+   (an owner-only file with that machine's worker token). For a machine whose transport is `ssh`, the same holds on
+   its gateway, whose token then sends the verbs, as the share's shim does today. Check it with the machine's id and
+   root as in `agent-hub-config.json`; it should print the agents:
+
+   ```sh
+   KORDLET_HUB_BACKEND=controller kordlet hub --root <root> --machine <machine> agents
+   ```
+
+2. Write the launcher's configuration, for example `~/.config/kordlet/launcher.toml`. On a machine that runs kordlet
+   itself:
+
+   ```toml
+   # The absolute path of kordlet where it runs.
+   kordlet = "/usr/local/bin/kordlet"
+   # Only when kordlet hub should read another hub configuration than ~/.config/kordlet/hub.toml.
+   # hub_config = "/path/to/hub.toml"
+   ```
+
+   On a machine that reaches the hub through its ssh gateway (`transport` is `ssh`), the paths are the gateway's:
+
+   ```toml
+   kordlet = "/usr/local/bin/kordlet"
+   via = "gateway"
+   hub_config = "/home/<gateway user>/.config/kordlet/hub.toml"
+   ```
+
+3. Render it next to the current launcher, keep a copy of the current one, and put the new one in its place. The
+   configuration file beside it stays as it is:
+
+   ```sh
+   kordlet hub --launcher ~/.config/kordlet/launcher.toml > ~/.codex/agent-hub.py.h5
+   cp -p ~/.codex/agent-hub.py ~/.codex/agent-hub.pre-h5.py
+   chmod 700 ~/.codex/agent-hub.py.h5
+   mv ~/.codex/agent-hub.py.h5 ~/.codex/agent-hub.py
+   ```
+
+4. Check it as a session would: `python3 ~/.codex/agent-hub.py agents` prints the same agents as before. A session's
+   next `heartbeat` is then journaled by the controller as a `hub.applied` event naming this machine.
+
+Kordlet's own workers call their machine's launcher, so they keep answering with the share down too once it is in
+place.
+
+### Rolling back from H5 to H4
+
+On each machine, put the copy kept in step 3 (`agent-hub.pre-h5.py` in the same folder) back in place of
+`agent-hub.py`; the configuration file beside it was never changed. Sessions then reach the share's entry point
+again, exactly as at H4. The controller's changes need no rollback: with the share up they behave as at H4, and a
+pass that would have failed still fails, only reported and spaced out. Nothing needs to be cleaned up, because the
+launcher never wrote anything.
+
 ## Rules that do not change
 
 Hub tasks stay read-only cards managed by their original session, and tasks Kordlet created are never taken in
