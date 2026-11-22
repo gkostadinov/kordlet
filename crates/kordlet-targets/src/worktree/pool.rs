@@ -47,11 +47,13 @@ use std::time::Duration;
 
 use kordlet_types::failure::FailureCode;
 
-use super::checkout::{JobSpec, Workspace, checkout_failed, identifier, is_identifier, is_revision, path_arg};
+use super::checkout::{
+    GIT_TIMEOUT, JobSpec, PinnedGit, Workspace, checkout_failed, identifier, is_identifier, is_revision, path_arg,
+};
 use super::governor::{Action, Candidate, DiskGovernor, TreeKind};
 use super::mirror::{BareMirror, KEEP_QUARANTINED, MirrorHealth};
 use super::registry::{APP_WORKTREES, Entry, WARM_WORKTREES};
-use super::retention::{GcPolicy, GcReport, Removal, is_agent_stage, retention_due};
+use super::retention::{GcPolicy, GcReport, Pin, Removal, is_agent_stage, retention_due};
 use super::wtlock::{Guard, Holder, WorktreeLock};
 
 /// The directory under the worker's worktree root that holds every project's warm trees.
@@ -214,12 +216,21 @@ impl Pool {
         Ok(made)
     }
 
+    /// `dir` checked as one of this mirror's worktrees ([`PinnedGit::check`]): every Git command there after a session
+    /// runs through it, never through the worktree's `.git`, which the session could write.
+    pub(crate) fn pin(&self, dir: &Path) -> Option<PinnedGit> {
+        PinnedGit::check_in(dir, &[self.mirror.path().to_path_buf()])
+    }
+
     fn checkout(&self, dir: &Path, rev: &str) -> Result<(), FailureCode> {
+        let pinned = self.pin(dir).ok_or_else(|| {
+            checkout_failed("The card's worktree no longer leads to the project's mirror; it was left as it is")
+        })?;
         let git = self.mirror.git();
-        git.git(dir, &["checkout", "-q", "--force", "--detach", rev])?;
+        git.run_pinned(&pinned, &["checkout", "-q", "--force", "--detach", rev], GIT_TIMEOUT)?;
         // Untracked files go, nested repositories among them (`-ff`); ignored build output stays: it is what keeps the
         // card's next attempt warm.
-        git.git(dir, &["clean", "-q", "-ffd"])?;
+        git.run_pinned(&pinned, &["clean", "-q", "-ffd"], GIT_TIMEOUT)?;
         Ok(())
     }
 
@@ -424,7 +435,9 @@ impl Workspace {
             match lock(&card_dir) {
                 Some(guard)
                     if !card_dir.exists()
-                        || (mirror.owns(&card_dir) && !self.holds_work(&card_dir, None).unwrap_or(true)) =>
+                        || pool
+                            .pin(&card_dir)
+                            .is_some_and(|pinned| matches!(self.holds_work(&pinned, None), Ok(false))) =>
                 {
                     (pool.allocate(&card, base)?, Some(guard))
                 }
@@ -454,7 +467,11 @@ impl Workspace {
             (pool.gate_checkout(attempt, base)?, Some(guard))
         };
         let branch = self.branch_of(attempt);
-        self.git.git(&path, &["switch", "-q", "-C", &branch])?;
+        let pinned = pool
+            .pin(&path)
+            .ok_or_else(|| checkout_failed("The warm worktree no longer leads to the project's mirror"))?;
+        self.git
+            .run_pinned(&pinned, &["switch", "-q", "-C", &branch], GIT_TIMEOUT)?;
         let now = kordlet_proc::clock::wall_us().0 as f64 / 1e6;
         self.registry
             .record(WARM_WORKTREES, &path, |e| {
@@ -546,7 +563,8 @@ impl Workspace {
                 .as_ref()
                 .and_then(|e| e.extra.get("branch"))
                 .and_then(serde_json::Value::as_str);
-            if !pool.mirror.owns(dir) || !matches!(self.holds_work(dir, branch), Ok(false)) {
+            let pinned = pool.pin(dir)?;
+            if !matches!(self.holds_work(&pinned, branch), Ok(false)) {
                 return None;
             }
         }
@@ -1186,17 +1204,30 @@ impl Workspace {
     fn warm_remove(&self, path: &Path) -> Option<bool> {
         let holder = Holder::current("warm-gc", 0, 0);
         let guard = WorktreeLock::acquire(path, holder).ok()?;
-        let branch = self
+        let entry = self
             .registry
             .load(WARM_WORKTREES)
             .get(&path.to_string_lossy().into_owned())
-            .and_then(|e| e.extra.get("branch"))
+            .cloned()
+            .unwrap_or_default();
+        let branch = entry
+            .extra
+            .get("branch")
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
-        if !is_gate(path) && self.holds_work(path, branch.as_deref()).unwrap_or(true) {
+        // Git runs there only through the mirror's own Git directory for it; one whose `.git` leads elsewhere is kept.
+        let pinned = match self.pin_worktree(path, &entry) {
+            Pin::Checked(pinned) => pinned,
+            Pin::Refused => {
+                tracing::warn!(target: "kordlet::worktree", path = %path.display(), "a warm worktree's .git no longer leads to the project's mirror; it is kept as holding work and no Git command runs there");
+                return Some(false);
+            }
+            Pin::Unknown => return None,
+        };
+        if !is_gate(path) && self.holds_work(&pinned, branch.as_deref()).unwrap_or(true) {
             return Some(false);
         }
-        let removed = matches!(self.remove_worktree(path), Removal::Done);
+        let removed = matches!(self.remove_worktree(&pinned), Removal::Done);
         // Forgotten while the lock is still held, so no attempt records the path in between and loses its entry.
         if removed {
             let _ = self.registry.forget(WARM_WORKTREES, &path.to_string_lossy());

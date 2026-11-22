@@ -1,0 +1,5 @@
+# Rust tests added by work package WORKER-GIT-PIN-01 (every worker Git command in a job, owner-checkout or warm worktree after a session names the Git directory the worker made it with, with no hook and no filesystem monitor, never one a session's .git points at), per crate. See docs/v2/README.md.
+package = "WORKER-GIT-PIN-01"
+
+[added]
+kordlet-targets = 6

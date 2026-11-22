@@ -18,7 +18,10 @@ use kordlet_types::time::TsUs;
 use serde_json::json;
 
 use super::bundle::sha256_hex;
-use super::checkout::{DEPENDENCY_EXCLUDES, OWNER_WORKTREE_PREFIX, Workspace, WorkspaceConfig, fail, path_arg};
+use super::checkout::{
+    DEPENDENCY_EXCLUDES, GIT_TIMEOUT, OWNER_WORKTREE_PREFIX, PinnedGit, Workspace, WorkspaceConfig, fail,
+    is_identifier, path_arg,
+};
 use super::pool::keeps_warm;
 use super::registry::{APP_WORKTREES, Entry, JOB_WORKTREES, WARM_WORKTREES};
 use super::wtlock::{Holder, WorktreeLock};
@@ -161,8 +164,11 @@ impl Workspace {
         if entry.finished_at.is_none() || entry.retained == Some(true) || is_link(path) || !marker_is_file {
             return false;
         }
+        let Pin::Checked(pinned) = self.pin_worktree(path, &entry) else {
+            return false;
+        };
         let expected = self.attempt_branch(path, &entry);
-        if !matches!(self.holds_work(path, Some(&expected)), Ok(false)) {
+        if !matches!(self.holds_work(&pinned, Some(&expected)), Ok(false)) {
             return false;
         }
         let Ok(guard) = WorktreeLock::acquire(path, Holder::current("reclaim", 0, 0)) else {
@@ -170,7 +176,7 @@ impl Workspace {
         };
         let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let digest = sha256_hex(resolved.to_string_lossy().as_bytes());
-        if !matches!(self.remove_worktree(path), Removal::Done) {
+        if !matches!(self.remove_worktree(&pinned), Removal::Done) {
             return false;
         }
         let _ = self.registry.forget(JOB_WORKTREES, &text);
@@ -193,14 +199,15 @@ impl Workspace {
         })
     }
 
-    /// Whether the checkout at `path` holds work that must not be removed: uncommitted changes (installed
+    /// Whether the checked worktree `pinned` holds work that must not be removed: uncommitted changes (installed
     /// dependencies excluded), or a head that is not the attempt's own branch. `expected_head` is the branch to
-    /// compare with, when the worktree has one.
-    pub(crate) fn holds_work(&self, path: &Path, expected_head: Option<&str>) -> Result<bool, FailureCode> {
+    /// compare with, when the worktree has one. Git runs through the checked Git directory, never through the
+    /// worktree's `.git`.
+    pub(crate) fn holds_work(&self, pinned: &PinnedGit, expected_head: Option<&str>) -> Result<bool, FailureCode> {
         if let Some(expected) = expected_head {
             let head = self
                 .git
-                .try_git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"])?
+                .run_pinned_unchecked(pinned, &["symbolic-ref", "--quiet", "--short", "HEAD"], GIT_TIMEOUT)?
                 .text()
                 .to_string();
             if head != expected {
@@ -209,8 +216,69 @@ impl Workspace {
         }
         let mut args = vec!["status", "--porcelain", "--", "."];
         args.extend(DEPENDENCY_EXCLUDES);
-        let status = self.git.run_unchecked(path, &args, Duration::from_secs(120))?;
+        let status = self.git.run_pinned_unchecked(pinned, &args, Duration::from_secs(120))?;
         Ok(!status.ok() || !status.stdout.trim().is_empty())
+    }
+
+    /// The worktree at `path` checked ([`PinnedGit::check`]) against the repositories the worker made it from: the
+    /// repository its registry entry records (`repo`), the owner checkout it names (`owner`), its project's mirror
+    /// (`project`), or any project mirror under the worker's state. A job worktree made before its entry recorded
+    /// `repo` is checked against the repositories the worker recorded for its project's other job worktrees.
+    /// [`Pin::Unknown`] when no repository is known for it; [`Pin::Refused`] when one is and the worktree's `.git` does
+    /// not lead to it, as after a session repointed it.
+    pub(crate) fn pin_worktree(&self, path: &Path, entry: &Entry) -> Pin {
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        let mut repos: Vec<PathBuf> = Vec::new();
+        repos.extend(entry.extra.get("repo").and_then(|v| v.as_str()).map(PathBuf::from));
+        repos.extend(entry.owner.as_deref().map(|o| Path::new(o).join(".git")));
+        repos.extend(
+            entry
+                .extra
+                .get("project")
+                .and_then(|v| v.as_str())
+                .filter(|p| is_identifier(p))
+                .map(|p| self.cfg.state.join("projects").join(p).join("mirror.git")),
+        );
+        if repos.is_empty() {
+            repos = self.project_repos(path);
+        }
+        let repos: Vec<PathBuf> = repos.iter().filter_map(|r| real(r)).collect();
+        let projects = real(&self.cfg.state.join("projects"));
+        let mirror = |common: &Path| {
+            common.file_name().is_some_and(|n| n == "mirror.git")
+                && projects.is_some()
+                && common.parent().and_then(Path::parent).map(Path::to_path_buf) == projects
+        };
+        match PinnedGit::check(path, |common| mirror(common) || repos.iter().any(|r| r == common)) {
+            Some(pinned) => Pin::Checked(pinned),
+            None if repos.is_empty() => Pin::Unknown,
+            None => Pin::Refused,
+        }
+    }
+
+    /// The repositories recorded (`repo`) for the other job worktrees of the project a job worktree at
+    /// `<worktrees>/<project>/<run>/<attempt>` belongs to; empty for any other path.
+    fn project_repos(&self, path: &Path) -> Vec<PathBuf> {
+        let project = |p: &Path| -> Option<String> {
+            let rest = p.strip_prefix(&self.cfg.worktrees).ok()?;
+            let parts: Vec<_> = rest.components().collect();
+            (parts.len() == 3).then(|| parts[0].as_os_str().to_string_lossy().into_owned())
+        };
+        let Some(mine) = project(path) else {
+            return Vec::new();
+        };
+        let mut repos: Vec<PathBuf> = Vec::new();
+        for (text, entry) in self.registry.load(JOB_WORKTREES) {
+            if project(Path::new(&text)).as_ref() != Some(&mine) {
+                continue;
+            }
+            if let Some(repo) = entry.extra.get("repo").and_then(|v| v.as_str()).map(PathBuf::from)
+                && !repos.contains(&repo)
+            {
+                repos.push(repo);
+            }
+        }
+        repos
     }
 
     fn gc_job_worktrees(&self, policy: &GcPolicy, now_s: f64) -> GcReport {
@@ -260,8 +328,22 @@ impl Workspace {
             if !retention_due(&entry, retention, now_s, created) {
                 continue;
             }
+            let pinned = match self.pin_worktree(&path, &entry) {
+                Pin::Checked(pinned) => pinned,
+                Pin::Refused => {
+                    tracing::warn!(target: "kordlet::worktree", path = %path.display(), "a finished job worktree's .git no longer leads to the repository it was made in; it is kept as holding work and no Git command runs there");
+                    let _ = self.registry.record(JOB_WORKTREES, &path, |e| e.retained = Some(true));
+                    report.retained.push(path);
+                    continue;
+                }
+                Pin::Unknown => {
+                    tracing::warn!(target: "kordlet::worktree", path = %path.display(), "a finished job worktree records no repository it was made in, and none is known for its project; it is left as it is");
+                    report.deferred.push(path);
+                    continue;
+                }
+            };
             let expected = self.attempt_branch(&path, &entry);
-            match self.holds_work(&path, Some(&expected)) {
+            match self.holds_work(&pinned, Some(&expected)) {
                 Ok(true) => {
                     let _ = self.registry.record(JOB_WORKTREES, &path, |e| e.retained = Some(true));
                     report.retained.push(path);
@@ -278,7 +360,7 @@ impl Workspace {
                 report.deferred.push(path);
                 continue;
             };
-            match self.remove_worktree(&path) {
+            match self.remove_worktree(&pinned) {
                 Removal::Done => {
                     let _ = self.registry.forget(JOB_WORKTREES, &text);
                     let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
@@ -309,20 +391,14 @@ impl Workspace {
         report
     }
 
-    /// `git worktree remove --force` from the repository the worktree belongs to. `--force` only drops installed
-    /// dependencies, which the status check ignored. On Windows a failure falls back to a retrying removal; a
-    /// directory a process still holds open is reported as locked and left for the next pass.
-    pub(crate) fn remove_worktree(&self, path: &Path) -> Removal {
-        let common = self
-            .git
-            .try_git(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
-            .map(|o| o.text().to_string())
-            .unwrap_or_default();
-        if common.is_empty() {
-            return Removal::Deferred;
-        }
-        let removed = self.git.run_unchecked(
-            Path::new(&common),
+    /// `git worktree remove --force` from the repository the checked worktree belongs to ([`PinnedGit::common`]),
+    /// never one found through the worktree's `.git`. `--force` only drops installed dependencies, which the status
+    /// check ignored. On Windows a failure falls back to a retrying removal; a directory a process still holds open is
+    /// reported as locked and left for the next pass.
+    pub(crate) fn remove_worktree(&self, pinned: &PinnedGit) -> Removal {
+        let path = pinned.work_tree.as_path();
+        let removed = self.git.run_in_common(
+            pinned,
             &["worktree", "remove", "--force", &path_arg(path)],
             Duration::from_secs(300),
         );
@@ -334,7 +410,7 @@ impl Workspace {
                 Ok(()) => {
                     let _ = self
                         .git
-                        .run_unchecked(Path::new(&common), &["worktree", "prune"], Duration::from_secs(60));
+                        .run_in_common(pinned, &["worktree", "prune"], Duration::from_secs(60));
                     Removal::Done
                 }
                 Err(kordlet_proc::windows::RemoveError::Locked { holder }) => Removal::Locked(holder),
@@ -382,8 +458,15 @@ impl Workspace {
                 .map(|o| o.lines())
                 .unwrap_or_default();
             if listed.contains(&format!("worktree {}", path.to_string_lossy())) {
+                // Git runs there only through the owner checkout's own Git directory for it.
+                let Some(pinned) = PinnedGit::check_in(&path, &[owner.join(".git")]) else {
+                    tracing::warn!(target: "kordlet::worktree", path = %path.display(), "a finished worktree in an owner's checkout no longer leads to that checkout's repository; it is kept as holding work and no Git command runs there");
+                    let _ = self.registry.record(APP_WORKTREES, &path, |e| e.retained = Some(true));
+                    report.retained.push(path);
+                    continue;
+                };
                 // Uncommitted work in a placed worktree is kept like any other.
-                match self.holds_work(&path, None) {
+                match self.holds_work(&pinned, None) {
                     Ok(true) => {
                         let _ = self.registry.record(APP_WORKTREES, &path, |e| e.retained = Some(true));
                         report.retained.push(path);
@@ -395,9 +478,11 @@ impl Workspace {
                         continue;
                     }
                 }
-                let _ = self.git.try_git(&owner, &["worktree", "unlock", &path_arg(&path)]);
-                let removed = self.git.run_unchecked(
-                    &owner,
+                let _ = self
+                    .git
+                    .run_in_common(&pinned, &["worktree", "unlock", &path_arg(&path)], GIT_TIMEOUT);
+                let removed = self.git.run_in_common(
+                    &pinned,
                     &["worktree", "remove", "--force", &path_arg(&path)],
                     Duration::from_secs(120),
                 );
@@ -487,56 +572,27 @@ impl Workspace {
             }
         }
         for (path, entry) in cleanable {
-            let linked = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
-                && std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_file());
             // Ignored files are cleaned only through the Git directory the worker made the worktree with, named
-            // outright: a `.git` an agent repointed (at a repository whose `core.worktree` names another directory)
-            // is never followed, and the worktree is then left as it is.
-            if linked && let Some(git_dir) = self.cleanable_git_dir(&path, &entry) {
-                let git_dir = format!("--git-dir={}", path_arg(&git_dir));
-                let work_tree = format!("--work-tree={}", path_arg(&path));
-                let _ = self.git.run_unchecked(
-                    &path,
-                    &[&git_dir, &work_tree, "clean", "-fdXq"],
-                    Duration::from_secs(300),
-                );
+            // outright, with no hook and no filesystem monitor: a `.git` an agent repointed (at a repository whose
+            // `core.worktree` names another directory) is never followed, and the worktree is then left as it is.
+            if let Pin::Checked(pinned) = self.pin_worktree(&path, &entry) {
+                let _ = self
+                    .git
+                    .run_pinned_unchecked(&pinned, &["clean", "-fdXq"], Duration::from_secs(300));
             }
         }
         report
     }
+}
 
-    /// The Git directory a finished worktree is cleaned through: its `.git` file must name `<repo>/worktrees/<name>`
-    /// of a repository the worker made it from (the repository or owner checkout its registry entry names, or a
-    /// project mirror under the state directory), whose `commondir` leads back to that repository and whose `gitdir`
-    /// back to the worktree. `None` otherwise: nothing is cleaned there.
-    fn cleanable_git_dir(&self, path: &Path, entry: &Entry) -> Option<PathBuf> {
-        let real = |p: &Path| std::fs::canonicalize(p).ok();
-        let read = |p: &Path| -> Option<PathBuf> {
-            let bytes = kordlet_proc::fs::read_regular(p, 8192).ok()?;
-            Some(PathBuf::from(String::from_utf8_lossy(&bytes).trim().to_string()))
-        };
-        let named = read(&path.join(".git"))?;
-        let named = PathBuf::from(named.to_str()?.strip_prefix("gitdir:")?.trim());
-        let git_dir = real(&if named.is_absolute() { named } else { path.join(named) })?;
-        let parent = git_dir.parent()?;
-        if parent.file_name()? != "worktrees" {
-            return None;
-        }
-        let common = parent.parent()?.to_path_buf();
-        let resolve = |p: PathBuf| real(&if p.is_absolute() { p } else { git_dir.join(p) });
-        if resolve(read(&git_dir.join("commondir"))?)? != common {
-            return None;
-        }
-        if resolve(read(&git_dir.join("gitdir"))?)? != real(&path.join(".git"))? {
-            return None;
-        }
-        let mirror = common.file_name().is_some_and(|n| n == "mirror.git")
-            && common.parent().and_then(Path::parent).and_then(real) == real(&self.cfg.state.join("projects"));
-        let mut repos: Vec<PathBuf> = Vec::new();
-        repos.extend(entry.extra.get("repo").and_then(|v| v.as_str()).map(PathBuf::from));
-        repos.extend(entry.owner.as_deref().map(|o| Path::new(o).join(".git")));
-        (mirror || repos.iter().filter_map(|r| real(r)).any(|r| r == common)).then_some(git_dir)
-    }
+/// A worktree checked against the repositories the worker made it from ([`Workspace::pin_worktree`]).
+pub(crate) enum Pin {
+    /// Its Git directory, through which every Git command there runs.
+    Checked(PinnedGit),
+    /// A repository is known for it and its `.git` does not lead there: nothing runs there, and it is kept.
+    Refused,
+    /// No repository is known for it: nothing runs there, and it is left as it is.
+    Unknown,
 }
 
 pub(crate) enum Removal {
