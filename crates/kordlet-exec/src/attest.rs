@@ -43,6 +43,19 @@ pub fn version_line(output: &str) -> Option<String> {
 /// How long an idle route's attestation holds.
 pub const IDLE_REATTEST_S: i64 = 6 * 3600;
 
+/// How long a refusing attestation holds (a failed check, or a tool some project needs): a route refused by a probe
+/// that met a passing condition (a CLI mid-update, a canary under load, a tool installed since) is attested again
+/// this soon rather than after [`IDLE_REATTEST_S`]. A refused route takes no job, so no job failure would ever have it
+/// attested again, and with `QuotaDispatch` it keeps the node from that provider's work until it is.
+pub const FAILED_REATTEST_S: i64 = 600;
+
+impl RouteAttestation {
+    /// Whether this attestation refuses work: the route failed a check, or some project lacks a tool on the node.
+    pub fn refuses(&self) -> bool {
+        !self.eligible || !self.project_missing_tools.is_empty()
+    }
+}
+
 /// The sandbox layer a route runs under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -219,10 +232,12 @@ pub enum Trigger {
     Idle,
     /// After an `auth`, `model` or `env` failure on the route.
     Failure(String),
+    /// The last attestation refused the route ([`RouteAttestation::refuses`]) [`FAILED_REATTEST_S`] ago.
+    Refused,
 }
 
-/// Whether a route is due for attestation: never attested, its CLI version changed, idle for 6 hours, or it failed
-/// with a code of the `auth`, `model` or `env` class since.
+/// Whether a route is due for attestation: never attested, its CLI version changed, idle for 6 hours, its last
+/// attestation refused it 10 minutes ago, or it failed with a code of the `auth`, `model` or `env` class since.
 pub fn due(
     last: Option<&RouteAttestation>,
     cli_version: Option<&str>,
@@ -242,6 +257,9 @@ pub fn due(
     }
     if now_s - last.at >= IDLE_REATTEST_S {
         return Some(Trigger::Idle);
+    }
+    if last.refuses() && now_s - last.at >= FAILED_REATTEST_S {
+        return Some(Trigger::Refused);
     }
     None
 }
@@ -398,5 +416,30 @@ mod tests {
             None,
             "a code failure is not the route's"
         );
+    }
+
+    // O-6: a refused route takes no job, so only time has it attested again: ten minutes, not six hours, so a probe
+    // that met a passing condition keeps the node from the provider's work only that long. A passing one waits the six.
+    #[test]
+    fn a_refused_route_is_attested_again_after_ten_minutes() {
+        let mut probe = passing();
+        probe.micro_request = Err("env.tool_missing".into());
+        let refused = attest(&route(), &probe, &[], 1000);
+        assert!(refused.refuses());
+        assert_eq!(due(Some(&refused), None, None, 1000 + FAILED_REATTEST_S - 1), None);
+        assert_eq!(
+            due(Some(&refused), None, None, 1000 + FAILED_REATTEST_S),
+            Some(Trigger::Refused)
+        );
+        let mut tools = BTreeMap::new();
+        tools.insert("demo".to_string(), vec!["make".to_string()]);
+        let lacking = attest_projects(&route(), &passing(), &tools, 1000);
+        assert!(lacking.eligible && lacking.refuses());
+        assert_eq!(
+            due(Some(&lacking), None, None, 1000 + FAILED_REATTEST_S),
+            Some(Trigger::Refused)
+        );
+        let passed = attest(&route(), &passing(), &[], 1000);
+        assert_eq!(due(Some(&passed), None, None, 1000 + FAILED_REATTEST_S), None);
     }
 }

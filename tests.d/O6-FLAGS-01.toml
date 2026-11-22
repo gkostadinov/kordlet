@@ -1,0 +1,7 @@
+# Rust tests added by work package O6-FLAGS-01 (making quota_dispatch and token_deltas safe to turn on: the binding ceiling reads the CLI version the node attested, a reading with no reset holds only for the probe time and parks with that time, a route refusal is explained as the provider unavailable, a binding counts only its own machine's placements, a refused route is attested again after ten minutes, and the disk governor publishes an owed branch before it evicts its warm worktree), per crate. See docs/v2/README.md.
+package = "O6-FLAGS-01"
+
+[added]
+kordlet-domain = 4
+kordlet-exec = 1
+kordlet-targets = 1

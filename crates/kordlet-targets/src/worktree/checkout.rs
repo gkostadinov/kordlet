@@ -2204,6 +2204,58 @@ mod tests {
         drop(running);
     }
 
+    // O-6: under the disk floor the governor never evicts a finished warm worktree whose branch is still owed to the
+    // enrolled repository: it publishes it first, and while it cannot, keeps the worktree and its entry (the one
+    // record that retries the publish) and names the branch. Before, it removed both, and the branch was never
+    // published.
+    #[test]
+    fn the_disk_governor_publishes_an_owed_branch_before_it_evicts_its_worktree() {
+        let mut rig = rig(false);
+        let job = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let card = job.path().to_path_buf();
+        commit(&job, "feature.txt", "done\n");
+        drop(job);
+        // The enrolled repository refuses the branch for now (its ref is locked).
+        let branch = "codex/swarm-worker-1-j1-attempt-1";
+        let refs = rig.repo.path().join(".git/refs/heads/codex");
+        std::fs::create_dir_all(&refs).unwrap();
+        let ref_lock = refs.join("swarm-worker-1-j1-attempt-1.lock");
+        std::fs::write(&ref_lock, "").unwrap();
+        let now = kordlet_proc::clock::wall_us();
+        let report = rig.ws.finish("j1", now);
+        assert_eq!(report.unpublished, vec![branch.to_string()]);
+        // Under the floor, inside its retention: the governor's to act on.
+        rig.ws.cfg.min_free_bytes = u64::MAX / 4;
+        let later = TsUs(now.0 + 3_600_000_000);
+        let report = rig.ws.gc(&GcPolicy::from_config(rig.ws.config(), false), later);
+        assert!(!report.removed.contains(&card), "{report:?}");
+        assert!(card.is_dir());
+        assert!(report.unpublished.contains(&branch.to_string()), "{report:?}");
+        assert!(
+            rig.ws
+                .registry()
+                .load(WARM_WORKTREES)
+                .contains_key(&card.to_string_lossy().into_owned()),
+            "the entry that retries the publish stays"
+        );
+        // The repository takes it again: published, then evicted.
+        std::fs::remove_file(&ref_lock).unwrap();
+        let report = rig.ws.gc(&GcPolicy::from_config(rig.ws.config(), false), later);
+        assert!(report.removed.contains(&card), "{report:?}");
+        assert!(
+            !rig.ws
+                .git()
+                .git(rig.repo.path(), &["branch", "--list", branch])
+                .unwrap()
+                .text()
+                .is_empty(),
+            "the branch reached the enrolled repository first"
+        );
+    }
+
     #[test]
     fn disk_pressure_removes_only_finished_checkouts_and_names_the_numbers_when_it_stays_low() {
         let rig = rig(false);

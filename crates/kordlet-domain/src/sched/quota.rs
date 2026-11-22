@@ -61,6 +61,8 @@ pub struct Window {
     pub utilization_pct: Option<f64>,
     /// Unix seconds.
     pub reset_at: Option<i64>,
+    /// When the reading was taken (Unix seconds), if it says.
+    pub observed_at: Option<i64>,
     pub reservations: BTreeMap<String, f64>,
 }
 
@@ -76,6 +78,7 @@ impl Window {
             name: name.to_string(),
             utilization_pct: w.get("utilization_pct").and_then(Value::as_f64),
             reset_at: w.get("reset_at").and_then(Value::as_i64),
+            observed_at: w.get("observed_at").and_then(Value::as_i64),
             reservations: w
                 .get("reservations")
                 .and_then(Value::as_object)
@@ -84,17 +87,38 @@ impl Window {
         }
     }
 
-    /// The window as it stands at `now_s`: a reading whose reset has passed says nothing about the new window.
+    /// The window as it stands at `now_s`: a reading whose reset has passed says nothing about the new window. A
+    /// reading that names no reset holds for [`REJECTION_PROBE_S`] from when it was taken (one that says neither when
+    /// it was taken nor when the window resets holds not at all); then the window is unknown again and admits under
+    /// the concurrency ceiling, which learns. Without this a reading of a full window with no reset would hold its
+    /// account's steps for good: a Claude login is read only from the streams of its own sessions, and none is
+    /// admitted while the window looks full.
     pub fn at(mut self, now_s: i64) -> Window {
-        if self.reset_at.is_some_and(|r| r <= now_s) {
+        let expired = match (self.reset_at, self.utilization_pct) {
+            (Some(r), _) => r <= now_s,
+            (None, Some(_)) => self.observed_at.is_none_or(|at| now_s - at >= REJECTION_PROBE_S),
+            (None, None) => false,
+        };
+        if expired {
             self.utilization_pct = None;
             self.reset_at = None;
         }
         self
     }
 
+    /// When what the window holds now stops holding (Unix seconds): its reset, else, for a reading that names no
+    /// reset, [`REJECTION_PROBE_S`] after it was taken. `None` for an unknown window, which waits for an attempt on it
+    /// to end rather than for a time.
+    pub fn clears_at(&self) -> Option<i64> {
+        self.reset_at.or_else(|| {
+            self.utilization_pct?;
+            self.observed_at.map(|at| at + REJECTION_PROBE_S)
+        })
+    }
+
     fn reserved(&self) -> f64 {
-        self.reservations.values().sum()
+        // The sum of no floats is -0.0, which the owner would read as "-0% reserved".
+        self.reservations.values().sum::<f64>() + 0.0
     }
 }
 
@@ -256,20 +280,51 @@ pub fn holder<'a>(accounts: &'a [Value], key: &str) -> Option<&'a Value> {
     })
 }
 
-/// Whether a binding's CLI version passed the concurrent-refresh check: the worker reports `cli_versions.<harness>`
-/// and the account lists the versions that passed. An unknown version has not passed.
-fn refresh_checked(account: &Value, worker: &Value, harness: &str) -> bool {
-    let Some(version) = worker
+/// The CLI versions a binding of `harness` on `worker_id` runs: the worker's own `cli_versions.<harness>` when it
+/// reports one, else the versions its node attested for routes of that provider (`node.route_attested`, P5-01: the
+/// first line of the CLI's version answer, e.g. `2.1.0 (Claude Code)`). No worker reports `cli_versions`, so without
+/// the attested versions the owner's `refresh_checked` list could never lift the binding ceiling.
+fn binding_versions(view: &dyn View, worker: &Value, worker_id: &str, harness: &str) -> Vec<String> {
+    if let Some(v) = worker
         .get("cli_versions")
         .and_then(|v| v.get(harness))
         .and_then(Value::as_str)
-    else {
-        return false;
+    {
+        return vec![v.to_string()];
+    }
+    let Some(node) = view.node(worker_id).map(|n| crate::entities::run::V1Entity::to_v1(&n)) else {
+        return Vec::new();
     };
-    account
+    let mut out: Vec<String> = node
+        .get("routes")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| key.split('|').nth(1) == Some(harness))
+        .filter_map(|(_, a)| a.get("cli_version").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether a binding's CLI version passed the concurrent-refresh check: every version the binding runs
+/// ([`binding_versions`]) is one the account lists as passed, matched whole or by its leading version number (the
+/// owner writes `2.1.0`; the CLI answers `2.1.0 (Claude Code)`). An unknown version has not passed.
+fn refresh_checked(view: &dyn View, account: &Value, worker: &Value, harness: &str) -> bool {
+    let versions = binding_versions(view, worker, text(worker, "id"), harness);
+    let passed: Vec<&str> = account
         .get("refresh_checked")
         .and_then(Value::as_array)
-        .is_some_and(|v| v.iter().any(|x| x.as_str() == Some(version)))
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    !versions.is_empty()
+        && versions.iter().all(|v| {
+            let number = v.split_whitespace().next().unwrap_or("");
+            passed.iter().any(|p| *p == v || (!number.is_empty() && *p == number))
+        })
 }
 
 fn project_weight(config: &Config, project: &str) -> f64 {
@@ -282,9 +337,10 @@ fn project_weight(config: &Config, project: &str) -> f64 {
         .unwrap_or(1.0)
 }
 
-/// What the ledger knows beyond the journal during one pass: attempts admitted in this pass and not yet reserved.
+/// What the ledger knows beyond the journal during one pass: attempts admitted in this pass and not yet reserved,
+/// and the worker each was placed on when the placement said ([`Ledger::reserve_on`]).
 #[derive(Debug, Clone, Default)]
-struct Held(Vec<Reserved>);
+struct Held(Vec<Reserved>, BTreeMap<String, String>);
 
 /// Why a node may not run `harness` now by its route attestations (P5-01, `ARCHITECTURE.md` 5.3), or `None`. It is
 /// read here, in the `QuotaDispatch` admission, because a route is (node, account, provider, model, effort) and its
@@ -422,13 +478,19 @@ fn decide(
             None => bound_to(account, text(r, "worker_id")),
         };
         let pending: Vec<&Reserved> = held.0.iter().filter(|h| h.account_id == id).collect();
-        let pending_keys: BTreeSet<&str> = pending.iter().map(|h| h.attempt.as_str()).collect();
+        // A placement of this pass counts toward this binding unless it is known to be on another worker: a binding is
+        // one machine's login, so another machine's sessions never fill it.
+        let pending_keys: BTreeSet<&str> = pending
+            .iter()
+            .map(|h| h.attempt.as_str())
+            .filter(|k| held.1.get(*k).is_none_or(|w| w == worker_id))
+            .collect();
         let on_binding = running
             .iter()
             .filter(|r| text(r, "worker_id") == worker_id && mine(r))
             .count()
             + pending_keys.len();
-        if on_binding >= BINDING_CEILING && !refresh_checked(account, worker, harness) {
+        if on_binding >= BINDING_CEILING && !refresh_checked(view, account, worker, harness) {
             reasons.push(format!(
                 "{id} on {worker_id} runs {on_binding} sessions; at most {BINDING_CEILING} until its CLI passed the \
                  concurrent-refresh check"
@@ -453,7 +515,7 @@ fn decide(
             let verdict = admit_window(&w, owner_reserve, reserve, background, now_s)
                 .and_then(|()| fair_share(view, config, &w, owner_reserve, step, reserve, &queued));
             if let Err(why) = verdict {
-                refused.push((why, w.reset_at));
+                refused.push((why, w.clears_at()));
             }
         }
         if refused.is_empty() {
@@ -568,6 +630,23 @@ impl<'a> Ledger<'a> {
         }
     }
 
+    /// Why `worker`'s attested routes refuse `step` now ([`route_refusal`]), or `None`: always `None` with the ledger
+    /// off or for a step that spends no model quota, exactly as [`Ledger::admit`] decides. The scheduler explains such
+    /// a wait as the provider being unavailable on that node (it lifts when the route attests again), not as quota.
+    pub fn route_refusal(&self, step: &Step, worker: &Worker, now: TsUs) -> Option<String> {
+        let doc = step.to_v1();
+        if !self.on || reserve_pct(&doc) <= 0.0 {
+            return None;
+        }
+        route_refusal(
+            self.view,
+            worker.id(),
+            text(&doc, "harness"),
+            text(&doc, "project"),
+            now,
+        )
+    }
+
     /// Whether `step` may run on `worker` now, counting the attempts this ledger reserved in this pass.
     pub fn admit(&self, step: &Step, worker: &Worker, now: TsUs) -> Admission {
         if !self.on {
@@ -617,6 +696,16 @@ impl<'a> Ledger<'a> {
             })
             .collect();
         self.held.0.extend(out.iter().cloned());
+        out
+    }
+
+    /// [`Ledger::reserve`] for a placement on `worker`: the rest of the pass counts it toward that worker's binding
+    /// only, never toward the binding of the same account on another machine.
+    pub fn reserve_on(&mut self, step: &Step, account_id: &str, worker: &Worker) -> Vec<Reserved> {
+        let out = self.reserve(step, account_id);
+        if !out.is_empty() {
+            self.held.1.insert(attempt_key(&step.to_v1()), worker.id().to_string());
+        }
         out
     }
 
@@ -807,6 +896,7 @@ mod tests {
             name: "five_hour".into(),
             utilization_pct: used,
             reset_at: reset,
+            observed_at: None,
             reservations: reservations.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
         }
     }
@@ -991,6 +1081,110 @@ mod tests {
         view.put(&Worker::from_v1(&w).unwrap());
         let worker = view.worker("w1").unwrap();
         assert_eq!(admit(&view, &step, &worker, &Config::default(), now), Admission::Admit);
+    }
+
+    // O-6: no worker reports `cli_versions`, so the version a binding runs is the one its node attested for the
+    // provider's routes (`node.route_attested`), and the owner's `refresh_checked` list names it by its number. Before,
+    // the ceiling of 2 sessions per binding could never be lifted.
+    #[test]
+    fn the_refresh_check_reads_the_cli_version_the_node_attested() {
+        let now = fixture::now();
+        let mut jobs = Vec::new();
+        for id in ["r1", "r2"] {
+            let mut j = fixture::job(id, "implement", Some("claude"));
+            j["status"] = json!("running");
+            j["worker_id"] = json!("w1");
+            j["attempt"] = json!(1);
+            jobs.push(j);
+        }
+        jobs.push(fixture::job("s1", "implement", Some("claude")));
+        let mut view = fixture::view(&json!({"runs": [fixture::run()], "jobs": jobs,
+            "workers": [fixture::worker("w1", &["claude"])]}));
+        let mut doc = account(
+            json!({"five_hour": {"utilization_pct": 10.0, "reset_at": fixture::NOW + 3600, "reservations": {}}}),
+        );
+        doc.doc["refresh_checked"] = json!(["2.1.0"]);
+        view.put_doc(doc);
+        let node = |versions: &[&str]| {
+            let routes: serde_json::Map<String, Value> = versions
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    (
+                        format!("acct-{i}|claude|default|default"),
+                        json!({"eligible": true, "cli_version": v, "at": fixture::NOW}),
+                    )
+                })
+                .collect();
+            Node::from_v1(&json!({"id": "w1", "machine": "m1", "routes": routes})).unwrap()
+        };
+        let step = view.step("s1").unwrap();
+        let worker = view.worker("w1").unwrap();
+        let config = Config::default();
+        assert!(
+            matches!(admit(&view, &step, &worker, &config, now), Admission::Defer { .. }),
+            "no version known: the ceiling holds"
+        );
+        view.put(&node(&["2.1.0 (Claude Code)"]));
+        assert_eq!(admit(&view, &step, &worker, &config, now), Admission::Admit);
+        view.put(&node(&["2.1.0 (Claude Code)", "2.2.0 (Claude Code)"]));
+        assert!(
+            matches!(admit(&view, &step, &worker, &config, now), Admission::Defer { .. }),
+            "a version that did not pass keeps the ceiling"
+        );
+        view.put(&node(&["3.0.0"]));
+        assert!(matches!(
+            admit(&view, &step, &worker, &config, now),
+            Admission::Defer { .. }
+        ));
+    }
+
+    // O-6: a reading of a full window that names no reset parks the step until the probe time, and then the window is
+    // unknown again and admits under the ceiling. Before, it deferred with no time and held the step for good while no
+    // new reading came (a Claude login is read only from its own sessions' streams).
+    #[test]
+    fn a_full_reading_with_no_reset_holds_only_for_the_probe_time() {
+        let now = fixture::now();
+        let mut view = fixture::view(&json!({"runs": [fixture::run()],
+            "jobs": [fixture::job("s1", "implement", Some("claude"))],
+            "workers": [fixture::worker("w1", &["claude"])]}));
+        view.put_doc(account(
+            json!({"five_hour": {"utilization_pct": 100.0, "reset_at": null,
+            "observed_at": fixture::NOW, "reservations": {}}}),
+        ));
+        let step = view.step("s1").unwrap();
+        let worker = view.worker("w1").unwrap();
+        let config = Config::default();
+        let probe = fixture::NOW + REJECTION_PROBE_S;
+        assert_eq!(
+            admit(&view, &step, &worker, &config, now),
+            Admission::Defer {
+                until: Some(TsUs::from_secs(probe)),
+                reason: "max: five_hour is at 100% with 0% reserved".into()
+            }
+        );
+        let parks = parked(&view, &config, now);
+        assert_eq!(parks.len(), 1, "the step parks with a time and a reason");
+        assert_eq!(parks[0].until, probe);
+        assert_eq!(
+            admit(&view, &step, &worker, &config, TsUs::from_secs(probe)),
+            Admission::Admit
+        );
+        // A reading that says neither when it was taken nor when the window resets holds not at all.
+        view.put_doc(account(
+            json!({"five_hour": {"utilization_pct": 100.0, "reset_at": null,
+            "reservations": {}}}),
+        ));
+        assert_eq!(admit(&view, &step, &worker, &config, now), Admission::Admit);
+        // A known reset still holds until the reset.
+        view.put_doc(account(
+            json!({"five_hour": {"utilization_pct": 100.0, "reset_at": probe + 60,
+            "observed_at": fixture::NOW, "reservations": {}}}),
+        ));
+        assert!(matches!(
+            admit(&view, &step, &worker, &config, TsUs::from_secs(probe)),
+            Admission::Defer { .. }
+        ));
     }
 
     #[test]
@@ -1181,6 +1375,70 @@ mod tests {
             a.into_iter().map(|a| (a.step_id, a.worker_id)).collect(),
             e.into_iter().map(|e| (e.step_id, e.code)).collect(),
         )
+    }
+
+    // O-6: a step held back only by a node's failed route attestation is explained as the provider being unavailable
+    // there, lifted when the route attests again; before, it read `queued.quota`, "the window resets", which no reset
+    // ever lifted. With the flag off the route plays no part.
+    #[test]
+    fn a_failed_route_attestation_is_explained_as_the_provider_unavailable() {
+        let config = fixture::config(json!({"demo": {"allowed_harnesses": ["claude"]}}));
+        let mut w = fixture::worker("w1", &["claude"]);
+        w["slots"] = json!({"agent": 2});
+        let mut view = fixture::view(&json!({"runs": [fixture::run()],
+            "jobs": [fixture::job("s1", "implement", Some("claude"))], "workers": [w]}));
+        view.put(
+            &Node::from_v1(
+                &json!({"id": "w1", "machine": "m1", "routes": {"default|claude|default|default":
+                {"eligible": false, "reasons": ["the micro-request failed: env.tool_missing"], "at": fixture::NOW}}}),
+            )
+            .unwrap(),
+        );
+        view.volatile.insert(
+            (
+                crate::command::link::LINK.as_str().to_string(),
+                "w1".into(),
+                crate::command::link::ROUTES_ATTESTING.into(),
+            ),
+            json!({"at": fixture::now().0}),
+        );
+        let on = Flags::from_iter([Flag::QuotaDispatch]);
+        let (assigned, explained) = scheduled(&view, &config, &on);
+        assert!(assigned.is_empty(), "{assigned:?}");
+        assert_eq!(
+            explained,
+            vec![("s1".to_string(), "queued.provider_unavailable".to_string())]
+        );
+        let (assigned, _) = scheduled(&view, &config, &Flags::none());
+        assert_eq!(assigned.len(), 1, "off, the route plays no part");
+    }
+
+    // O-6: the binding ceiling is one machine's: placements of the same account on other machines in the same pass do
+    // not fill it. Before, two placements anywhere refused the account on every further machine for the pass.
+    #[test]
+    fn placements_on_other_machines_do_not_fill_a_bindings_ceiling() {
+        let config = fixture::config(json!({"demo": {"allowed_harnesses": ["claude"]}}));
+        let workers: Vec<Value> = ["w1", "w2", "w3"]
+            .iter()
+            .map(|id| {
+                let mut w = fixture::worker(id, &["claude"]);
+                w["slots"] = json!({"agent": 1});
+                w
+            })
+            .collect();
+        let jobs: Vec<Value> = (1..=3)
+            .map(|i| fixture::job(&format!("s{i}"), "implement", Some("claude")))
+            .collect();
+        let mut view = fixture::view(&json!({"runs": [fixture::run()], "jobs": jobs, "workers": workers}));
+        let mut doc = account(
+            json!({"five_hour": {"utilization_pct": 10.0, "reset_at": fixture::NOW + 3600, "reservations": {}}}),
+        );
+        doc.doc["bindings"] = json!(["w1", "w2", "w3"]);
+        view.put_doc(doc);
+        let (assigned, explained) = scheduled(&view, &config, &Flags::from_iter([Flag::QuotaDispatch]));
+        assert_eq!(assigned.len(), 3, "{assigned:?} {explained:?}");
+        let machines: BTreeSet<&str> = assigned.iter().map(|(_, w)| w.as_str()).collect();
+        assert_eq!(machines.len(), 3);
     }
 
     #[test]
