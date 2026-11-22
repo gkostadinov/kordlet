@@ -334,6 +334,9 @@ pub fn service(deps: &ServiceDeps) -> Option<ServiceHandle> {
         if !matches!(recorded, Ok(Ok(()))) {
             tracing::warn!(target: "kordlet::model_calls", "the controller's own user could not be recorded; no worker on its host takes a model call");
         }
+        // A service task that ends is a stopped part of the controller (`startup::supervise` degrades it); this one
+        // has nothing more to do, so it waits until shutdown aborts it.
+        std::future::pending::<()>().await;
     });
     Some(ServiceHandle {
         name: SERVICE,

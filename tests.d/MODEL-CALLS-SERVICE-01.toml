@@ -1,0 +1,5 @@
+# Rust tests added by work package MODEL-CALLS-SERVICE-01 (the model_calls service task stays alive after recording the controller's own user, so a controller with model calls set up is never left in the degraded mode service_stopped), per crate; counted on every Unix platform.
+package = "MODEL-CALLS-SERVICE-01"
+
+[added]
+kordlet-controller = 1

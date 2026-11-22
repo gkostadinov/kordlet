@@ -434,3 +434,21 @@ async fn a_replay_on_a_workers_login_names_its_session_kit_and_keeps_its_case_hi
     );
     h.shutdown().await;
 }
+
+// MODEL-CALLS-SERVICE-01: the service that records the controller's own user at start has nothing more to do after
+// that, yet a service task that ends leaves the controller in the degraded mode `service_stopped`. A controller with
+// model calls set up stays out of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recording_the_controllers_user_leaves_the_controller_undegraded() {
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let h = controller(data.path(), run.path(), json!({}));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let degraded: Vec<String> = h.live().degraded().into_iter().map(|d| d.mode.to_string()).collect();
+    assert!(
+        !degraded
+            .iter()
+            .any(|m| m == kordlet_controller::startup::SERVICE_FAILED),
+        "{degraded:?}"
+    );
+}
