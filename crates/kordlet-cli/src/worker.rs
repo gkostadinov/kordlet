@@ -734,6 +734,8 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     workspace.min_free_bytes = cfg.min_free_bytes();
     workspace.external_worktrees = cfg.worktree_dir.is_some();
     host.workspace = kordlet_targets::worktree::checkout::Workspace::new(workspace);
+    // The new workspace learns the enrolled roots (a job worktree recorded without its repository is checked against them).
+    host.set_projects(host.projects());
     host.node.default_bypass = cfg.sandbox_default.as_deref() == Some("bypass");
     if !imported {
         // A native enrollment is confined by Kordlet's own OS profile, so the node first shows it can apply one. The

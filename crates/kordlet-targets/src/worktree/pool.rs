@@ -53,7 +53,9 @@ use super::checkout::{
 use super::governor::{Action, Candidate, DiskGovernor, TreeKind};
 use super::mirror::{BareMirror, KEEP_QUARANTINED, MirrorHealth};
 use super::registry::{APP_WORKTREES, Entry, WARM_WORKTREES};
-use super::retention::{GcPolicy, GcReport, Pin, Removal, is_agent_stage, retention_due};
+use super::retention::{
+    GcPolicy, GcReport, Pin, Removal, clear_refused, is_agent_stage, mark_refused, pin_refused, retention_due,
+};
 use super::wtlock::{Guard, Holder, WorktreeLock};
 
 /// The directory under the worker's worktree root that holds every project's warm trees.
@@ -607,7 +609,12 @@ impl Workspace {
             } else {
                 policy.job_retention_s
             };
-            if !finished || entry.retained == Some(true) || !retention_due(&entry, retention, now_s, now_s) {
+            // A worktree kept because its `.git` was refused is checked again each pass ([`Self::warm_remove`]).
+            let refused = pin_refused(&entry);
+            if !finished
+                || (entry.retained == Some(true) && !refused)
+                || !retention_due(&entry, retention, now_s, now_s)
+            {
                 kept.push((path, entry));
                 continue;
             }
@@ -625,7 +632,9 @@ impl Workspace {
                 Some(true) => report.removed.push(path),
                 Some(false) => {
                     let _ = self.registry.record(WARM_WORKTREES, &path, |e| e.retained = Some(true));
-                    report.retained.push(path.clone());
+                    if !refused {
+                        report.retained.push(path.clone());
+                    }
                     kept.push((path, entry));
                 }
                 None => {
@@ -1217,9 +1226,17 @@ impl Workspace {
             .map(str::to_string);
         // Git runs there only through the mirror's own Git directory for it; one whose `.git` leads elsewhere is kept.
         let pinned = match self.pin_worktree(path, &entry) {
-            Pin::Checked(pinned) => pinned,
+            Pin::Checked(pinned) => {
+                if pin_refused(&entry) {
+                    let _ = self.registry.record(WARM_WORKTREES, path, clear_refused);
+                }
+                pinned
+            }
             Pin::Refused => {
-                tracing::warn!(target: "kordlet::worktree", path = %path.display(), "a warm worktree's .git no longer leads to the project's mirror; it is kept as holding work and no Git command runs there");
+                if !pin_refused(&entry) {
+                    tracing::warn!(target: "kordlet::worktree", path = %path.display(), "a warm worktree's .git no longer leads to the project's mirror; it is kept (pin_refused), no Git command runs there, and every pass checks it again");
+                    let _ = self.registry.record(WARM_WORKTREES, path, mark_refused);
+                }
                 return Some(false);
             }
             Pin::Unknown => return None,
