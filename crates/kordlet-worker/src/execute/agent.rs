@@ -1562,7 +1562,15 @@ impl WorkerHost {
         // A session under Kordlet's OS profile gets places of its own, held until it ends: a private temporary
         // directory and its CLI's private home (an implementation's kept per worktree, so a later turn of its lead
         // session resumes there), and its profile denies the worker's own places and every relocated CLI home.
-        let places = self.session_places(&mut sandbox, &call)?;
+        let mut places = self.session_places(&mut sandbox, &call)?;
+        // A session that would run on its login's access token alone, which serves it too briefly to be useful,
+        // waits (bounded) for the session holding the refresh token to end, else is retried later.
+        if let Some(home) = places.as_mut().and_then(|p| p.home.as_mut()) {
+            let need_until = now_ms() + call.timeout.as_millis() as f64;
+            login_ready(home, need_until, LOGIN_WAIT, Duration::from_secs(5), &|| {
+                ctx.cancelled()
+            })?;
+        }
         // P2-10: the app project's root for the Codex app-server, the egress proxy of a confined session (held until
         // the session ends), and the job's own variables (v1 `_job_environment`) carried with the child's environment.
         sandbox.app_root = call.app_root.clone();
@@ -2549,6 +2557,45 @@ pub fn session_allowlist(harness: &str, settings: &Value, local: &Value, stage: 
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
     crate::egress::for_phase(egress_phase(stage), &provider_egress(harness, settings), &project)
+}
+
+/// The least a session that runs on its login's access token alone must be able to run: below it, it does not start.
+pub(crate) const MIN_USEFUL_SESSION: Duration = Duration::from_secs(5 * 60);
+/// How long such a session waits for the session holding the refresh token to end before it is retried later.
+pub(crate) const LOGIN_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// Whether a session can start on its login: when its access token alone would serve it for less than
+/// [`MIN_USEFUL_SESSION`] (another live session holds the refresh token), it waits, polling every `poll` and taking the
+/// refresh token or the fresher login the holder merged back as soon as the holder has ended
+/// (`modes::CliHome::reseed`), for at most `wait`. Still too short then (or cancelled), the stage fails as a transient
+/// login problem (`authentication`, `login_busy`), which recovery retries without a code repair; it never starts a
+/// session doomed to time out at once.
+pub(crate) fn login_ready(
+    home: &mut modes::CliHome,
+    need_until: f64,
+    wait: Duration,
+    poll: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), StageError> {
+    let started = std::time::Instant::now();
+    loop {
+        let short = home
+            .usable_until()
+            .is_some_and(|until| until - now_ms() < MIN_USEFUL_SESSION.as_millis() as f64);
+        if !short {
+            return Ok(());
+        }
+        if cancelled() || started.elapsed() >= wait {
+            return Err(StageError::new(
+                "Login busy: another session is refreshing this login; the step is tried again later.",
+                "login_busy",
+                "authentication",
+            ));
+        }
+        std::thread::sleep(poll);
+        home.reseed(need_until)
+            .map_err(|_| StageError::new("The session's own directories could not be made", "sandbox", "sandbox"))?;
+    }
 }
 
 /// A session's deadline: its stage's `timeout`, capped at `usable_until` (milliseconds since the epoch) when it runs on
@@ -6088,6 +6135,44 @@ pub(crate) mod tests {
                 duration_s: 0.0,
             })
         }
+    }
+
+    // SANDBOX-REVIEW-03 (MEDIUM): a session whose access token would serve it less than five minutes while another
+    // holds the refresh token does not start a session doomed to time out: it waits (bounded) and then fails as a
+    // transient login problem, which recovery retries; once the holder has ended, it takes the refresh token and starts.
+    #[test]
+    fn a_session_whose_login_is_busy_waits_and_never_starts_doomed() {
+        use super::super::modes::cli_home_tests::{owner_home, stored};
+        let home = owner_home();
+        let state = tempfile::tempdir().unwrap();
+        let logins = modes::CliLogins::at(home.path(), &[]);
+        std::fs::write(home.path().join(".claude/.credentials.json"), stored("claude", 10)).unwrap();
+        let need = now_ms() + 4.0 * 3_600_000.0;
+        let prepare = || {
+            modes::CliHome::prepare(state.path(), "claude", None, None, &logins, need)
+                .unwrap()
+                .unwrap()
+        };
+        let holder = prepare();
+        let mut waiting = prepare();
+        assert!(
+            waiting
+                .usable_until()
+                .is_some_and(|u| u - now_ms() < MIN_USEFUL_SESSION.as_millis() as f64)
+        );
+        let poll = Duration::from_millis(20);
+        let busy = login_ready(&mut waiting, need, Duration::from_millis(100), poll, &|| false).unwrap_err();
+        assert_eq!(
+            (busy.reason.as_str(), busy.category.as_str()),
+            ("login_busy", "authentication")
+        );
+        let result = busy.to_result(None, &[]);
+        assert_eq!(result.extra["data"]["failure"]["category"], "authentication");
+        let cancelled = login_ready(&mut waiting, need, Duration::from_secs(60), poll, &|| true).unwrap_err();
+        assert_eq!(cancelled.reason, "login_busy");
+        drop(holder);
+        login_ready(&mut waiting, need, Duration::from_secs(5), poll, &|| false).unwrap();
+        assert_eq!(waiting.usable_until(), None, "it holds the refresh token now");
     }
 
     // SANDBOX-REVIEW-02 (MEDIUM): a session that runs on its login's access token alone, because another live session

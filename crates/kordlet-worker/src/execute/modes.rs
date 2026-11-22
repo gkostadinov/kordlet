@@ -1026,8 +1026,8 @@ fn usable_until(harness: &str, seed: &Value) -> Option<f64> {
 
 /// The file a credential at `path` is kept in: `path` itself unless it is a symbolic link (or missing); for a link
 /// (an owner who keeps the CLI's login in a dotfiles or secrets directory), the regular file it names, when that file
-/// belongs to the link's owner and has no other hard link. `None` for anything else: the link is then neither read
-/// through nor replaced by a regular file.
+/// belongs to the worker's own user and has no other hard link. `None` for anything else: the link is then neither
+/// read through nor replaced by a regular file.
 fn owner_file(path: &Path) -> Option<PathBuf> {
     let Ok(link) = std::fs::symlink_metadata(path) else {
         return Some(path.to_path_buf());
@@ -1043,11 +1043,20 @@ fn owner_file(path: &Path) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        if meta.uid() != link.uid() || meta.nlink() != 1 {
+        if meta.uid() != kordlet_proc::posix::euid() || meta.nlink() != 1 {
             return None;
         }
     }
     Some(target)
+}
+
+/// The homes of this worker process's running sessions that hold their login's refresh token. The worker's state
+/// lock keeps one worker process per state directory, so this, not the record on disk, says whether a holder is live.
+static LIVE_HOLDERS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn live_holders() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<PathBuf>> {
+    LIVE_HOLDERS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// The file under a harness's homes that names the one live session holding the login's refresh token (its home's
@@ -1601,8 +1610,7 @@ impl CliHome {
         logins: &CliLogins,
         need_until: f64,
     ) -> std::io::Result<Option<CliHome>> {
-        let (Some(file), Some((settings_name, settings))) =
-            (credential_file(harness), logins.private_settings(harness))
+        let (Some(_), Some((settings_name, settings))) = (credential_file(harness), logins.private_settings(harness))
         else {
             return Ok(None);
         };
@@ -1687,32 +1695,51 @@ impl CliHome {
             logins: logins.clone(),
         };
         kordlet_proc::atomic_write(&home.path.join(settings_name), &settings, true)?;
-        // The login part of the credential, from the first place the CLI would read it; its refresh token only when the
-        // access token would expire before the session could end.
-        for source in logins.sources(harness) {
-            if let Some(login) = logins.read(&source).and_then(|b| credential(harness, &b)) {
+        home.seed_login(need_until)?;
+        Ok(Some(home))
+    }
+
+    /// Copies the login part of the credential into the home, from the first place the CLI would read it; its refresh
+    /// token only when the access token would expire before the session could end (`need_until`) and no other live
+    /// session holds it. Two sessions with one refresh token race to refresh it, and the one that rotates it second
+    /// holds a spent token: another runs on the access token alone, its deadline capped at when that stops serving
+    /// ([`CliHome::usable_until`]).
+    fn seed_login(&mut self, need_until: f64) -> std::io::Result<()> {
+        let Some(file) = credential_file(self.harness) else {
+            return Ok(());
+        };
+        let harness = self.harness;
+        for source in self.logins.sources(harness) {
+            if let Some(login) = self.logins.read(&source).and_then(|b| credential(harness, &b)) {
                 let mut seed = seed_of(harness, &login);
-                // Two sessions with one refresh token race to refresh it, and the one that rotates it second holds a
-                // spent token: only one live session holds it; another runs on the access token alone, its deadline
-                // capped at when that stops serving.
                 let needed = refresh_needed(harness, &seed, need_until);
-                home.refresh_handed = needed && home.claim_refresh();
-                if !home.refresh_handed {
+                self.refresh_handed = needed && (self.refresh_handed || self.claim_refresh());
+                self.capped_until = None;
+                if !self.refresh_handed {
+                    // A fresher access token needs it no longer: it goes back at once.
+                    self.release_refresh();
                     if needed {
-                        home.capped_until = usable_until(harness, &seed);
+                        self.capped_until = usable_until(harness, &seed);
                     }
                     seed = without_refresh(harness, &seed);
                 }
-                home.seeded = Some(serde_json::to_vec(&seed).unwrap_or_default());
-                home.seed = seed;
-                home.source = Some(source);
+                self.seeded = Some(serde_json::to_vec(&seed).unwrap_or_default());
+                self.seed = seed;
+                self.source = Some(source);
                 break;
             }
         }
-        if let Some(bytes) = &home.seeded {
-            kordlet_proc::atomic_write(&home.path.join(file), bytes, true)?;
+        if let Some(bytes) = &self.seeded {
+            kordlet_proc::atomic_write(&self.path.join(file), bytes, true)?;
         }
-        Ok(Some(home))
+        Ok(())
+    }
+
+    /// Before the session starts, copies the login in again ([`CliHome::seed_login`]): a session that waits while
+    /// another holds the refresh token takes it once that one has ended, or a fresher access token the owner's login
+    /// got meanwhile (the holder's refresh, merged back when it ended).
+    pub fn reseed(&mut self, need_until: f64) -> std::io::Result<()> {
+        self.seed_login(need_until)
     }
 
     /// The directory.
@@ -1732,7 +1759,9 @@ impl CliHome {
     }
 
     /// Takes the login's refresh token for this session, under the login lock: only when no other live session holds
-    /// it (the holder named in [`REFRESH_HOLDER`] has gone, or there is none). A lock that cannot be taken is no claim.
+    /// it. The holder named in [`REFRESH_HOLDER`] is live only while its home is one this worker process holds for a
+    /// running session ([`LIVE_HOLDERS`]): a home whose holder record could not be removed when it ended (the lock
+    /// was busy), or one a stopped worker left, holds nothing. A lock that cannot be taken is no claim.
     fn claim_refresh(&self) -> bool {
         let lock_dir = self.dir.join("login.lock");
         let held = kordlet_proc::private_dir(&lock_dir).ok().and_then(|_| {
@@ -1745,15 +1774,22 @@ impl CliHome {
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
             .filter(|k| !k.is_empty() && k != &self.key && !k.contains('/') && !k.contains(".."));
-        if holder.is_some_and(|k| self.dir.join(k).exists()) {
+        if holder.is_some_and(|k| live_holders().contains(&self.dir.join(k))) {
             return false;
         }
-        kordlet_proc::fs::write_beneath(&self.dir, Path::new(REFRESH_HOLDER), self.key.as_bytes(), 256, true).is_ok()
+        let claimed =
+            kordlet_proc::fs::write_beneath(&self.dir, Path::new(REFRESH_HOLDER), self.key.as_bytes(), 256, true)
+                .is_ok();
+        if claimed {
+            live_holders().insert(self.path.clone());
+        }
+        claimed
     }
 
-    /// Gives the refresh token back when this session holds it, under the login lock.
+    /// Gives the refresh token back when this session holds it: at once in this process ([`LIVE_HOLDERS`]), and its
+    /// record under the login lock, when the lock can be taken (a record left behind names a holder no longer live).
     fn release_refresh(&self) {
-        if !self.refresh_handed {
+        if !live_holders().remove(&self.path) {
             return;
         }
         let lock_dir = self.dir.join("login.lock");
@@ -2929,6 +2965,56 @@ pub(crate) mod cli_home_tests {
         assert!(!session.sync_back(), "the lock is held");
         drop(held);
         assert!(session.sync_back());
+    }
+
+    // SANDBOX-REVIEW-03 (MEDIUM): a session that waits while another holds the refresh token takes it once the holder
+    // has ended (`reseed`); and a holder whose record could not be removed when it ended (the login lock was busy)
+    // holds nothing: the next session takes the token, without waiting for the worker's restart.
+    #[test]
+    fn a_waiting_session_takes_the_refresh_token_once_its_holder_ends() {
+        let home = owner_home();
+        let state = tempfile::tempdir().unwrap();
+        let logins = CliLogins::at(home.path(), &[]);
+        let real = home.path().join(".claude/.credentials.json");
+        std::fs::write(&real, stored("claude", 8 * 60)).unwrap();
+        let need = now_ms() + 9.0 * 3_600_000.0;
+        let long = || {
+            CliHome::prepare(state.path(), "claude", None, None, &logins, need)
+                .unwrap()
+                .unwrap()
+        };
+        let holder = long();
+        let mut waiting = long();
+        assert!(waiting.usable_until().is_some());
+        waiting.reseed(need).unwrap();
+        assert!(waiting.usable_until().is_some(), "still held");
+        drop(holder);
+        waiting.reseed(need).unwrap();
+        assert_eq!(waiting.usable_until(), None, "taken once the holder ended");
+        let copy = json_at(&waiting.path().join(".credentials.json"));
+        assert_eq!(copy["claudeAiOauth"]["refreshToken"], "sk-ant-ort01-refresh-480");
+        drop(waiting);
+        // A lead session's home stays for its worktree's next turn. Its record stays when the login lock is busy as it
+        // ends; it holds nothing then.
+        let worktrees = tempfile::tempdir().unwrap();
+        let card = worktrees.path().join("cards/run-1");
+        std::fs::create_dir_all(&card).unwrap();
+        let lead = CliHome::prepare(state.path(), "claude", Some(&card), None, &logins, need)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lead.usable_until(), None, "the lead session holds it");
+        let kept = lead.path().to_path_buf();
+        let lock = state.path().join("cli-homes/claude/login.lock");
+        let held = kordlet_proc::StateLock::acquire(&lock).unwrap();
+        drop(lead);
+        drop(held);
+        assert!(kept.is_dir(), "the lead home stays");
+        assert!(
+            state.path().join("cli-homes/claude").join(REFRESH_HOLDER).exists(),
+            "the record stayed"
+        );
+        let next = long();
+        assert_eq!(next.usable_until(), None, "the next session holds it");
     }
 
     // SANDBOX-REVIEW-02 (LOW): an owner who keeps the CLI's login behind a symbolic link (a dotfiles or secrets

@@ -1,0 +1,7 @@
+# Rust tests added by work package SANDBOX-REVIEW-03 (the review of SANDBOX-REVIEW-02: the reaper's child starts with default signal actions and nothing blocked, signals held around the fork, no core of the helper's own; the networked seccomp program checks the protocol, TCP and netlink routing only; a session whose login is busy waits, bounded, and never starts doomed, the holder known to the worker process; retention compares a filled submodule with the commit the published head records, and never opens an excludes file that is no regular file; a login behind a link must be the worker user's), per crate; counted on every platform (the Linux reaper tests come on top where they run). See docs/v2/README.md.
+package = "SANDBOX-REVIEW-03"
+
+[added]
+kordlet-proc = 1
+kordlet-targets = 1
+kordlet-worker = 2
