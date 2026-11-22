@@ -15,12 +15,7 @@
 //! family, and `io_uring_setup` (whose rings can make sockets), with `EACCES`, and stops a process of another
 //! architecture's system call table; `socketpair` stays, since its two ends reach nothing outside. Such a session also
 //! starts programs only from the profile's toolchain ([`exec_roots`]), the workspace and its temporary directory: the
-//! read roots grant no `EXECUTE` right there.
-//!
-//! Every profile that limits writes also grants the session's temporary directory ([`SandboxProfile::temp_root`]),
-//! and a profile with network its CLI's own state ([`SandboxProfile::state_roots`]): a provider's CLI that cannot write
-//! its settings and temporary files does not start. A file of state (a CLI's settings file) is granted as a file:
-//! written in place, never a sibling created next to it.
+//! read roots grant no `EXECUTE` right there, and the temporary directory is writable besides the workspace.
 
 #[cfg(target_os = "linux")]
 pub use imp::*;
@@ -286,11 +281,7 @@ mod imp {
                 },
                 sockets: no_network.then(socket_filter),
             };
-            // The policy's own write roots, the session's CLI state and its temporary directory (under every network
-            // policy: a CLI writes its own settings and temporary files wherever it runs).
             let mut writable = profile.writable().unwrap_or_else(|| vec![PathBuf::from("/")]);
-            writable.extend(profile.state_roots());
-            writable.extend(profile.temp_root());
             // Without network, the read roots carry no right to start a program: only the toolchain does, besides
             // the writable directories.
             let read = if no_network { READ & !EXECUTE } else { READ };
@@ -301,6 +292,7 @@ mod imp {
                 for root in exec_roots(&profile.toolchain, &profile.deny_paths) {
                     ruleset.add_path(&root, EXECUTE & handled_fs)?;
                 }
+                writable.extend(profile.temp.iter().cloned());
             }
             for dir in writable {
                 ruleset.add_path(&real(&dir), handled_fs)?;
@@ -630,76 +622,6 @@ mod imp {
             assert!(control.unwrap().status.success(), "the control");
             let write = sh(&replay, &format!("echo x > '{}'", tmp.join("f").display())).unwrap();
             assert!(write.status.success(), "the temporary directory is writable: {write:?}");
-        }
-
-        // SANDBOX-CLI-STATE-01: a provider's CLI writes its temporary directory and its own state (a directory and a
-        // settings file, written in place) also in a read-only session, which still writes neither its workspace nor
-        // a sibling directory; before, a read-only profile wrote nothing and the CLI died making its temporary root.
-        #[test]
-        fn a_read_only_session_writes_its_temp_and_cli_state_but_not_the_workspace_or_a_sibling() {
-            let dir = tempfile::tempdir().unwrap();
-            let [ws, tmp, state, sibling] = ["ws", "tmp", "state", "sibling"].map(|d| dir.path().join(d));
-            for d in [&ws, &tmp, &state, &sibling] {
-                fs::create_dir(d).unwrap();
-            }
-            let settings = dir.path().join("settings.json");
-            fs::write(&settings, "{}").unwrap();
-            let profile = SandboxProfile::read_only(&ws)
-                .with_temp(&tmp)
-                .with_state(vec![state.clone(), settings.clone()]);
-            let allowed = format!(
-                "mkdir '{t}/cli-1000' && echo x > '{t}/cli-1000/f' && mkdir -p '{s}/sessions' && echo x > '{s}/sessions/f' && echo y > '{j}'",
-                t = tmp.display(),
-                s = state.display(),
-                j = settings.display()
-            );
-            let Some(out) = sh(&profile, &allowed) else {
-                eprintln!("skipped: this kernel has no Landlock");
-                return;
-            };
-            assert!(out.status.success(), "{out:?}");
-            assert!(tmp.join("cli-1000/f").exists() && state.join("sessions/f").exists());
-            assert_eq!(
-                fs::read_to_string(&settings).unwrap(),
-                "y\n",
-                "the settings file is written in place"
-            );
-            for refused in [ws.join("f"), sibling.join("f"), dir.path().join("settings.json.tmp")] {
-                let out = sh(&profile, &format!("echo x > '{}'", refused.display())).unwrap();
-                assert!(!out.status.success(), "{}: {out:?}", refused.display());
-                assert!(!refused.exists());
-            }
-        }
-
-        #[test]
-        fn a_workspace_write_session_writes_its_cli_state_but_not_another_clis() {
-            let dir = tempfile::tempdir().unwrap();
-            let [ws, tmp, own, other] = ["ws", "tmp", "own", "other"].map(|d| dir.path().join(d));
-            for d in [&ws, &tmp, &own, &other] {
-                fs::create_dir(d).unwrap();
-            }
-            fs::write(other.join("auth.json"), "planted-canary-value").unwrap();
-            // The other CLI's state is denied, as the standard denies name it; naming it as state lifts nothing.
-            let profile = SandboxProfile::workspace_write(&ws, vec![])
-                .deny(&other)
-                .with_temp(&tmp)
-                .with_state(vec![own.clone(), other.clone()]);
-            let script = format!(
-                "echo x > '{}' && echo x > '{}' && echo x > '{}'",
-                ws.join("f").display(),
-                tmp.join("f").display(),
-                own.join("f").display()
-            );
-            let Some(out) = sh(&profile, &script) else {
-                eprintln!("skipped: this kernel has no Landlock");
-                return;
-            };
-            assert!(out.status.success(), "{out:?}");
-            let write = sh(&profile, &format!("echo x > '{}'", other.join("f").display())).unwrap();
-            assert!(!write.status.success() && !other.join("f").exists(), "{write:?}");
-            let read = sh(&profile, &format!("cat '{}'", other.join("auth.json").display())).unwrap();
-            assert!(!read.status.success());
-            assert!(!String::from_utf8_lossy(&read.stdout).contains("planted-canary-value"));
         }
 
         #[test]

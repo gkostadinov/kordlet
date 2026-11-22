@@ -1238,21 +1238,6 @@ impl WorkerHost {
                 "sandbox",
             ));
         }
-        // A session under Kordlet's OS profile writes its own temporary directory (removed when `session_temp` drops,
-        // after the session) and its CLI's own state, also when it is read-only; nothing else changes for it.
-        let session_temp = match &sandbox.profile {
-            Some(_) => Some(modes::SessionTemp::create(&self.state).map_err(|_| {
-                StageError::new(
-                    "The session's temporary directory could not be created",
-                    "sandbox",
-                    "sandbox",
-                )
-            })?),
-            None => None,
-        };
-        if let Some(temp) = &session_temp {
-            modes::session_files(&mut sandbox, call.harness, temp.path());
-        }
         if let (Some(confine), Some(profile)) = (&call.confine, sandbox.profile.as_mut()) {
             for path in &confine.allow {
                 *profile = profile.clone().allow_path(path);
@@ -1272,11 +1257,6 @@ impl WorkerHost {
         )
         .map_err(|e| StageError::new(&e, "sandbox", "sandbox"))?;
         let mut job_vars = call.job.clone();
-        if let Some(temp) = &session_temp {
-            job_vars = job_vars
-                .with_temp(temp.path())
-                .map_err(|e| StageError::new(&e.to_string(), "sandbox", "sandbox"))?;
-        }
         if let Some(handle) = &proxy {
             let vars = crate::egress::env(handle);
             job_vars = job_vars
@@ -1398,7 +1378,6 @@ impl WorkerHost {
         if let Some(dir) = session_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
-        drop(session_temp);
         Ok(run)
     }
 
@@ -5102,55 +5081,6 @@ pub(crate) mod tests {
             ..crate::preflight::PreflightResult::default()
         };
         assert!(implementation_vars("implement", None, Some(&runtime), None).is_err());
-    }
-
-    // SANDBOX-CLI-STATE-01: a read-only session under Kordlet's own profile gets a private temporary directory of its
-    // own under the worker's state, named by every temporary-directory variable of its environment, and removed when
-    // the session ends; a session without the profile keeps the worker's.
-    #[test]
-    fn a_confined_session_gets_its_own_temporary_directory_removed_at_its_end() {
-        let confined = rig(
-            Script {
-                text: "{\"approved\": true, \"summary\": \"ok\"}".into(),
-                session_id: Some(session_id()),
-                ..Script::default()
-            },
-            |host| {
-                host.imported = false;
-                host.node.kordlet_os_supported = true;
-            },
-        );
-        let result = confined.run(confined.job("review", json!({})));
-        assert_eq!(result["ok"], true, "{result}");
-        let envs = confined.drivers.envs.lock().unwrap().clone();
-        let kordlet_proc::EnvSpec::WithJob { job, .. } = &envs[0] else {
-            panic!("{envs:?}")
-        };
-        let temp = job.temp.clone().expect("the session's temporary directory");
-        assert!(temp.starts_with(confined.host.state.join("session-tmp")), "{temp:?}");
-        let built = kordlet_proc::env::build_env(&envs[0], [("TMPDIR", "/worker-tmp")], &Default::default());
-        for name in kordlet_proc::env::TEMP_NAMES {
-            let value = built.iter().find(|(n, _)| n == name).map(|(_, v)| PathBuf::from(v));
-            assert_eq!(value.as_ref(), Some(&temp), "{name}");
-        }
-        assert!(!temp.exists(), "removed when the session ended");
-
-        let plain = rig(
-            Script {
-                text: "{\"approved\": true, \"summary\": \"ok\"}".into(),
-                session_id: Some(session_id()),
-                ..Script::default()
-            },
-            |_| {},
-        );
-        let result = plain.run(plain.job("review", json!({})));
-        assert_eq!(result["ok"], true, "{result}");
-        let envs = plain.drivers.envs.lock().unwrap().clone();
-        assert!(
-            !matches!(&envs[0], kordlet_proc::EnvSpec::WithJob { job, .. } if job.temp.is_some()),
-            "{envs:?}"
-        );
-        assert!(!plain.host.state.join("session-tmp").exists());
     }
 
     // P2-10 review: a session under Kordlet's own profile gets its own authenticated proxy in the child's environment,
