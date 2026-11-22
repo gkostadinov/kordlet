@@ -360,6 +360,29 @@ pub fn try_on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<N
     } else {
         pipeline::project_policy(ctx.view, ctx.config, run_row.str("project"))?
     };
+    // `EffectReconcile`: an attempt the worker refused before running anything changed nothing outside, so there is
+    // nothing to reconcile: the owner is told the worker's refusal, and a refused deploy is v1's "cannot go ahead".
+    if matches!(stage.as_str(), "merge" | "deploy")
+        && ctx.flags.on(kordlet_types::Flag::EffectReconcile)
+        && crate::command::effect::refused_before_running(ctx.view, step)
+    {
+        let (cause, done) = if stage == "deploy" {
+            (BlockCause::DeployCannotProceed, "deployed")
+        } else {
+            (BlockCause::OutcomeUnconfirmed, "merged")
+        };
+        let why = summary.trim_end().trim_end_matches('.');
+        let why = if why.is_empty() {
+            "The worker gave no reason"
+        } else {
+            why
+        };
+        let text = format!(
+            "{why}. Nothing was {done}: the worker refused the {stage} before running anything. Fix that and retry."
+        );
+        finish(ctx, &mut out, &mut run_row, RunStatus::Blocked, &text, Some(cause));
+        return Ok(out);
+    }
     if matches!(stage.as_str(), "merge" | "deploy") {
         let text = format!(
             "{} did not confirm completion. Reconcile the external outcome before retrying.\n{summary}",

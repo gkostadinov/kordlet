@@ -23,6 +23,11 @@
 //! receipt the run's deploy completes with through the usual deploy completion; anything the schedule cannot prove
 //! goes to the owner. Nothing is deployed again by a read-back, and an environment deploy of a finished run, which
 //! blocks nothing, records no effect.
+//!
+//! **Refusals.** A merge or deploy attempt the worker refused before running anything ([`refused_before_running`]:
+//! an enrollment or authority refusal, a preflight refusal, no command and no receipt in its answer) proves nothing
+//! happened: its effect ends `failed`, as a merge that merged nothing, and the run is never read back. The failure
+//! takes v1's routing, which with the flag names the worker's refusal as the cause (`failure_routing`).
 
 use kordlet_types::events::effect::{
     EffectEvent, EffectIntended, EffectObserved, EffectStateChanged, Expect, HEALTH_CHECK_CAPABILITY, HEALTH_CHECK_KEY,
@@ -617,18 +622,97 @@ fn deploy_attempt_ended(view: &dyn View, step: &Step) -> Option<(String, EffectS
     let result = job.get("result").cloned().unwrap_or(Value::Null);
     let (to, reason) = match status {
         "running" | "queued" => return None,
+        // Before the fence: v1 never clears it, so a refusal on a later attempt still carries an earlier lost lease.
+        _ if refused_before_running(view, step) => (EffectState::Failed, NOTHING_RAN.to_string()),
         _ if job.get("lease_fenced") == Some(&Value::Bool(true)) => (EffectState::Unknown, LEASE_LOST.to_string()),
         "succeeded" if healthy_receipt(&doc.doc, &result) => (
             EffectState::Confirmed,
             "the worker's deploy receipt reports the deployed revision at the enrolled health address".to_string(),
         ),
-        "failed" | "blocked" if !result.pointer("/data/commands").is_some_and(Value::is_array) => (
-            EffectState::Failed,
-            "the deploy was refused before any deploy command ran".to_string(),
-        ),
         _ => (EffectState::Unknown, WORKER_REPORTED.to_string()),
     };
     Some((doc.id, to, reason))
+}
+
+/// Why an attempt's effect ended as `failed` when the worker refused it before running anything.
+pub const NOTHING_RAN: &str = "the worker refused the attempt before running anything, so nothing happened";
+
+/// Refusals both workers raise only before a merge or deploy stage runs anything: v1's `_command_stage` checks
+/// (`swarmhub/worker.py`) and the Rust worker's `execute::merge::enforce` and `execute::deploy::enforce`. A Python
+/// worker also reports some enrollment refusals after its deploy commands ran (it checks the health address and field
+/// again), with no command in the result, so only these are taken from it.
+const REFUSED_BEFORE_ACTING: [&str; 5] = [
+    "Controller commands do not exactly match the local project enrollment",
+    "Automatic deployment is not authorized in both local and controller enrollment",
+    "This project's isolation policy forbids merging",
+    "Protected PR policy and repository must match both enrollments",
+    "Merge destination is not authorized in local enrollment",
+];
+
+/// Whether an ended merge or deploy attempt that has an effect proves nothing ran: the worker answered (no lost
+/// lease) that it refused the attempt before acting, with no command and no receipt in its result. Then its effect
+/// ends as `failed` (nothing happened, as a merge that merged nothing), the run is never read back, and the failure
+/// takes v1's own routing with the worker's summary as the cause.
+///
+/// The refusal is decided from the result and the worker that answered:
+///
+/// - **Rust worker** (it registers [`HEALTH_CHECK_CAPABILITY`]): its deploy stage reports every command it ran, so a
+///   deploy that failed with no command ran none (an enrollment, checkout or preflight refusal, a cancel before
+///   execution). Its merge stage refuses with the category `configuration` only before it publishes; what it refuses
+///   after publishing (re-reading GitHub) is an `integrity` failure, which stays uncertain.
+/// - **Any worker**: a `configuration` refusal whose summary is one of [`REFUSED_BEFORE_ACTING`] or names a deploy
+///   environment that is not enrolled.
+///
+/// A health-only check is no attempt of its own and is never a refusal here; an attempt with no effect is not either.
+pub fn refused_before_running(view: &dyn View, step: &Step) -> bool {
+    let job = step.to_v1();
+    let stage = step.stage();
+    if !matches!(stage, "merge" | "deploy")
+        || job.get(HEALTH_CHECK_KEY).is_some_and(Value::is_object)
+        || !matches!(job.get("status").and_then(Value::as_str), Some("failed" | "blocked"))
+        || lease_lost(&job)
+        || effect_of_attempt(view, step.id(), step.attempt()).is_none()
+    {
+        return false;
+    }
+    // The worker's own answer: a step that ended with none (a lease the expiry fenced) proves nothing.
+    let result = job.get("result").cloned().unwrap_or(Value::Null);
+    if result.get("ok") != Some(&Value::Bool(false)) {
+        return false;
+    }
+    let data = result.get("data").cloned().unwrap_or(Value::Null);
+    let ran = data
+        .get("commands")
+        .and_then(Value::as_array)
+        .is_some_and(|c| !c.is_empty());
+    let receipt = [
+        "merge",
+        "health",
+        "deploy",
+        "publication_pending",
+        "ci_failure",
+        "destination",
+    ]
+    .iter()
+    .any(|k| data.get(*k).is_some_and(|v| !v.is_null()));
+    if ran || receipt {
+        return false;
+    }
+    let category = data.pointer("/failure/category").and_then(Value::as_str);
+    let configuration = category == Some("configuration")
+        || (category.is_none() && result.get("error").and_then(Value::as_str) == Some("authority_required"));
+    let rust = job
+        .get("worker_id")
+        .and_then(Value::as_str)
+        .is_some_and(|w| runs_health_checks(view, w));
+    if rust && (stage == "deploy" || configuration) {
+        return true;
+    }
+    let summary = result.get("summary").and_then(Value::as_str).unwrap_or_default();
+    let environment = summary.starts_with("Deployment environment ")
+        && summary.ends_with(" is not enrolled on this worker")
+        && stage == "deploy";
+    configuration && (REFUSED_BEFORE_ACTING.contains(&summary) || environment)
 }
 
 /// Whether a step result's `data.health` reports exactly what the effect `doc` expects: ok, the address, the revision.
@@ -970,6 +1054,7 @@ fn attempt_ended(view: &dyn View, config: &Config, step: &Step) -> Option<(Strin
             EffectState::Failed,
             "the pull request waits for its checks; the next poll is an effect of its own".to_string(),
         ),
+        _ if refused_before_running(view, step) => (EffectState::Failed, NOTHING_RAN.to_string()),
         _ if lease_lost(&job) => (EffectState::Unknown, LEASE_LOST.to_string()),
         // The worker found the destination moved, or the pull request's required checks failed, and merged nothing:
         // the controller validated that answer before it routed it (to the destination update or the CI repair).
@@ -1003,6 +1088,12 @@ pub fn reads_back(ctx: &Ctx<'_>, run_id: &str, cause: BlockCause) -> Option<Stri
     }
     let step_id = crate::wait::blocking_step(ctx.view, run_id)?;
     let step = ctx.view.step(&step_id)?;
+    // A worker that refused the attempt before running anything proved nothing happened: its effect is settled as
+    // such once the answer is applied, and nothing is left to read back. The finish asks the owner with the worker's
+    // own cause.
+    if refused_before_running(ctx.view, &step) {
+        return None;
+    }
     // A deploy (with waits and stops) is read back while its newest recorded attempt is uncertain, also across the
     // health-only checks that read it, which record no effect of their own.
     if step.stage() == "deploy" {
@@ -1945,8 +2036,14 @@ mod tests {
             ended(json!({"status": "failed", "result": {"ok": false, "summary": "not enrolled"}})),
             Some((EffectState::Failed, _))
         ));
+        // The Rust worker reports every deploy command it ran: an empty list ran none (EFFECT-REFUSAL-01).
         assert_eq!(
             ended(json!({"status": "failed", "result": {"ok": false, "data": {"commands": []}}})),
+            Some((EffectState::Failed, NOTHING_RAN.into()))
+        );
+        assert_eq!(
+            ended(json!({"status": "failed", "result": {"ok": false,
+                "data": {"commands": [{"argv": ["python3", "deploy.py"], "returncode": 1}]}}})),
             Some((EffectState::Unknown, WORKER_REPORTED.into()))
         );
         assert_eq!(
@@ -2273,5 +2370,215 @@ mod tests {
             assert!(!deploy_read_taken(&expect, &o, 1, false), "{o:?}");
             assert!(deploy_read_taken(&expect, &o, 3, true), "{o:?}: the last read is taken");
         }
+    }
+
+    // ------------------------------------------------------------------ EFFECT-REFUSAL-01: refusals before running
+
+    /// The live refusal: the worker would not run the deploy because the controller's commands differ from its own
+    /// enrollment. Nothing ran, so the result names no command.
+    const MISMATCH: &str = "Controller commands do not exactly match the local project enrollment";
+
+    fn refusal(summary: &str) -> Value {
+        json!({"ok": false, "summary": summary, "error": "authority_required",
+            "data": {"failure": {"category": "configuration", "reason": "authority_required", "repair_code": false}}})
+    }
+
+    /// A deploy world whose step `job-d` is queued behind a passed test of the verified head, so the real claim
+    /// records the attempt's effect.
+    fn queued_deploy(capable: bool) -> World {
+        let mut world = deploy_world(capable);
+        world.view.put(
+            &Step::from_v1(&json!({"id": "job-t", "run_id": "run-1", "project": "demo", "stage": "test",
+                "status": "succeeded", "cycle": 0, "attempt": 1, "result": {"ok": true, "data": {"git": {"head": B40}}}}))
+            .unwrap(),
+        );
+        patch_step(&mut world, json!({"status": "queued", "worker_id": null}));
+        world
+    }
+
+    /// Settles the ended attempt's effect as the reaction does. Answers its id, state and reason.
+    fn settle_attempt(world: &mut World, step_id: &str) -> (String, EffectState, String) {
+        let ended = attempt_ended(&world.view, &world.config, &world.view.step(step_id).unwrap()).unwrap();
+        world
+            .decide(Command::Effect(Cmd::Mark {
+                effect_id: ended.0.clone(),
+                to: ended.1,
+                reason: ended.2.clone(),
+            }))
+            .unwrap();
+        ended
+    }
+
+    // EFFECT-REFUSAL-01: the live result (a deploy the worker refused before running anything, its answer through the
+    // real claim and completion) parks no read-back: the run stops for the owner at once with the worker's refusal as
+    // the cause, the effect ends as nothing happened, and no health read follows. An earlier lost lease's fence on the
+    // step changes nothing.
+    #[test]
+    fn a_deploy_refused_before_running_stops_with_the_workers_cause_and_is_never_read_back() {
+        for fenced in [false, true] {
+            let mut world = queued_deploy(true);
+            if fenced {
+                patch_step(&mut world, json!({"lease_fenced": true}));
+            }
+            let step = claim_and_complete(&mut world, refusal(MISMATCH));
+            let job = step.to_v1();
+            assert_eq!(job["status"], "failed", "{}", job["result"]);
+            assert_eq!(job["result"]["summary"], MISMATCH);
+            assert!(job["result"]["data"].get("commands").is_none());
+            assert!(effect_of_attempt(&world.view, "job-d", step.attempt()).is_some());
+
+            let waits = open_waits(&world);
+            assert_eq!(waits.len(), 1, "{waits:?}");
+            assert_ne!(waits[0]["cause"], crate::wait::READ_BACK, "no read-back");
+            assert_eq!(waits[0]["stop"]["code"], "deploy_cannot_proceed");
+            assert_eq!(waits[0]["stop"]["headline"], "The deploy cannot go ahead");
+            assert_eq!(waits[0]["stop"]["primary"]["id"], "retry");
+            let because = waits[0]["stop"]["because"].as_str().unwrap();
+            assert!(because.starts_with(MISMATCH), "{because}");
+            assert!(because.contains("Nothing was deployed"), "{because}");
+            assert!(!because.contains("did not confirm"), "{because}");
+            let run = world.view.run("run-1").unwrap();
+            assert_eq!(run.status(), Some(RunStatus::Parked));
+            assert!(run.to_v1()["summary"].as_str().unwrap().starts_with(MISMATCH));
+
+            let (effect_id, to, reason) = settle_attempt(&mut world, "job-d");
+            assert_eq!((to, reason.as_str()), (EffectState::Failed, NOTHING_RAN));
+            assert_eq!(world.view.entity(KIND, &effect_id).unwrap()["state"], "failed");
+            let read = world
+                .decide(Command::Effect(Cmd::CheckHealth {
+                    effect_id,
+                    read: 3,
+                    last: true,
+                }))
+                .unwrap();
+            assert!(read.events.is_empty(), "no health read");
+            assert_eq!(world.view.step("job-d").unwrap().to_v1()["status"], "failed");
+        }
+    }
+
+    // EFFECT-REFUSAL-01: a deploy whose commands ran and then failed proves nothing either way: it is still read back.
+    #[test]
+    fn a_deploy_whose_commands_ran_and_failed_is_still_read_back() {
+        let mut world = queued_deploy(true);
+        let result = json!({"ok": false, "summary": "Deploy command 1 failed.", "error": "command_failed",
+            "data": {"commands": [{"argv": ["python3", "deploy.py"], "returncode": 1}]}});
+        let step = claim_and_complete(&mut world, result);
+        assert_eq!(step.to_v1()["status"], "failed", "{}", step.to_v1()["result"]);
+        assert!(!refused_before_running(&world.view, &step));
+        let waits = open_waits(&world);
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0]["cause"], crate::wait::READ_BACK);
+        let (_, to, reason) = settle_attempt(&mut world, "job-d");
+        assert_eq!((to, reason.as_str()), (EffectState::Unknown, WORKER_REPORTED));
+    }
+
+    // EFFECT-REFUSAL-01: what a refusal is decided from. A Rust worker's deploy that ran no command ran nothing; a
+    // Python worker (a named node checks the health) is believed only for the refusals it raises before any command,
+    // since it checks the health address again after its commands ran; a lost lease or a receipt is never a refusal.
+    #[test]
+    fn a_refusal_is_taken_only_where_the_worker_cannot_have_acted() {
+        let refused = |capable: bool, patch: Value| {
+            let mut world = deploy_world(capable);
+            if !capable {
+                world.project_mut().insert("health_from".into(), json!("node:worker-2"));
+                put_node(&mut world, "worker-2", true);
+            }
+            let events = claim_deploy(&mut world);
+            assert_eq!(events.len(), 3);
+            world.apply(&events);
+            patch_step(&mut world, patch);
+            refused_before_running(&world.view, &world.view.step("job-d").unwrap())
+        };
+        let failed = |result: Value| json!({"status": "failed", "result": result});
+        assert!(refused(true, failed(refusal(MISMATCH))));
+        assert!(refused(
+            true,
+            failed(refusal("Health URL does not match local deployment enrollment"))
+        ));
+        assert!(refused(
+            true,
+            failed(json!({"ok": false, "summary": "Job cancelled before execution.", "error": "cancelled"}))
+        ));
+        assert!(refused(false, failed(refusal(MISMATCH))));
+        assert!(refused(
+            false,
+            failed(refusal("Deployment environment staging is not enrolled on this worker"))
+        ));
+        assert!(
+            !refused(
+                false,
+                failed(refusal("Health URL does not match local deployment enrollment"))
+            ),
+            "a Python worker also says it after its commands ran"
+        );
+        assert!(
+            !refused(false, failed(json!({"ok": false, "summary": MISMATCH}))),
+            "not a refusal"
+        );
+        assert!(!refused(
+            true,
+            json!({"status": "blocked", "lease_fenced": true, "result": lease_expired()})
+        ));
+        let mut with_health = refusal(MISMATCH);
+        with_health["data"]["health"] = served(A40, 200);
+        assert!(!refused(true, failed(with_health)), "a receipt");
+        assert!(!refused(true, json!({"status": "running"})));
+        // A health-only check is no attempt of its own.
+        assert!(!refused(
+            true,
+            json!({"status": "failed", "result": refusal(MISMATCH),
+                "health_check": {"effect_id": "effect-x", "read": 0, "last": false}})
+        ));
+        // No effect, no refusal: with the flags off none is recorded, and the run stays v1's.
+        let mut off = deploy_world(true);
+        off.flags.set(Flag::WaitsStops, false);
+        assert!(claim_deploy(&mut off).is_empty());
+        patch_step(&mut off, failed(refusal(MISMATCH)));
+        assert!(!refused_before_running(&off.view, &off.view.step("job-d").unwrap()));
+    }
+
+    // EFFECT-REFUSAL-01: the same for a merge under a pull-request policy. A refusal before publishing settles the
+    // effect as merged nothing, and the failure routing stops for the owner with the worker's cause, never the
+    // read-back; a Rust worker's integrity refusal after it published (re-reading GitHub) stays uncertain and is read
+    // back.
+    #[test]
+    fn a_merge_refused_before_running_stops_with_the_workers_cause_and_is_never_read_back() {
+        let route = |capable: bool, result: Value| {
+            let mut world = merge_world(true);
+            put_node(&mut world, "worker-1", capable);
+            claim(&mut world, 1);
+            let mut step = world.view.step("job-m").unwrap().to_v1();
+            step["status"] = json!("failed");
+            step["result"] = result;
+            world.view.put(&Step::from_v1(&step).unwrap());
+            let run = world.view.run("run-1").unwrap();
+            let step = world.view.step("job-m").unwrap();
+            let events = crate::failure_routing::on_failure(&mut world.ctx(), &run, &step);
+            world.apply(&events);
+            world
+        };
+        for capable in [true, false] {
+            let mut world = route(
+                capable,
+                refusal("Merge destination is not authorized in local enrollment"),
+            );
+            let waits = open_waits(&world);
+            assert_eq!(waits.len(), 1, "{waits:?}");
+            assert_ne!(waits[0]["cause"], crate::wait::READ_BACK);
+            let because = waits[0]["stop"]["because"].as_str().unwrap();
+            assert!(
+                because.starts_with("Merge destination is not authorized in local enrollment. Nothing was merged"),
+                "{because}"
+            );
+            let (_, to, reason) = settle_attempt(&mut world, "job-m");
+            assert_eq!((to, reason.as_str()), (EffectState::Failed, NOTHING_RAN));
+        }
+        let after_publishing = json!({"ok": false,
+            "summary": "GitHub did not confirm the exact open pending pull request", "error": "reference_mismatch",
+            "data": {"failure": {"category": "integrity", "reason": "reference_mismatch", "repair_code": false}}});
+        let mut world = route(true, after_publishing);
+        assert_eq!(open_waits(&world)[0]["cause"], crate::wait::READ_BACK);
+        let (_, to, _) = settle_attempt(&mut world, "job-m");
+        assert_eq!(to, EffectState::Unknown);
     }
 }

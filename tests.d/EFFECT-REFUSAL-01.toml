@@ -1,0 +1,5 @@
+# Rust tests added by work package EFFECT-REFUSAL-01 (a merge or deploy attempt the worker refused before running anything settles its effect as nothing happened, is never read back, and stops for the owner with the worker's refusal as the cause), per crate. See docs/v2/README.md.
+package = "EFFECT-REFUSAL-01"
+
+[added]
+kordlet-domain = 4
