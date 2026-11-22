@@ -77,3 +77,35 @@ fn a_signal_sent_to_the_helper_reaches_the_program_and_the_helper_ends_by_it() {
     let status = child.wait().unwrap();
     assert_eq!(status.signal(), Some(15), "{status:?}");
 }
+
+// SANDBOX-REVIEW-03 (MEDIUM): the program starts with every signal at its default action, as an exec of the helper
+// left it: the helper's Rust runtime ignores `SIGPIPE`, which the program inherited, so a pipeline whose reader ended
+// early ran on and reported "Broken pipe". Now the writer ends quietly, and a signal sent in the gap before the helper
+// forwards it still reaches the program.
+#[test]
+fn the_program_starts_with_default_signal_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(profile) = profile(dir.path()) else {
+        return;
+    };
+    let out = Command::new(BIN)
+        .args(["sandbox-exec", "--profile"])
+        .arg(&profile)
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "yes | head -n 1 >/dev/null; grep -E '^SigIgn|^SigBlk' /proc/self/status",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("Broken pipe"), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        assert!(
+            line.ends_with("0000000000000000"),
+            "nothing ignored or blocked: {stdout}"
+        );
+    }
+}
