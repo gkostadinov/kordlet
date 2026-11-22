@@ -455,6 +455,35 @@ pub async fn sweep(
                 .await;
             continue;
         }
+        // A custody effect is read back by the custody process, which alone reaches its target
+        // (`crate::approvals_svc::custody_read_back`).
+        if let Expect::Custody { .. } = expect {
+            let service = handle
+                .service_state(crate::approvals_svc::SERVICE)
+                .and_then(|s| s.downcast::<crate::approvals_svc::ApprovalsService>().ok());
+            let observation = match (service, config.fx_socket.clone()) {
+                (Some(service), Some(socket)) => {
+                    let expect = expect.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let fx = crate::approvals_svc::FxEffects {
+                            endpoint: kordlet_net::ipc::Endpoint::Unix(socket),
+                        };
+                        crate::approvals_svc::custody_read_back(&service, &fx, &expect)
+                    })
+                    .await
+                    .unwrap_or_else(|_| Observation::Unreachable {
+                        detail: "the custody read-back stopped".into(),
+                    })
+                }
+                _ => Observation::Unreachable {
+                    detail: "this controller runs no custody process to read the effect back".into(),
+                },
+            };
+            if taken(expect, &observation, &read, true) {
+                let _ = observe(handle, id, observation, "system").await;
+            }
+            continue;
+        }
         let (origin, field) = {
             let live = handle.live();
             probe_target(&*live, &config.domain, doc, expect)
@@ -515,13 +544,24 @@ pub fn read_by_check(doc: &Value) -> bool {
 }
 
 /// Whether a read is submitted now or skipped for a later one of the schedule: an `absent` before
-/// [`kordlet_domain::effect::ABSENT_FROM_READ`] is not yet proof, and a forge that could not be read now may answer
-/// at the next read. The last read is always taken.
+/// [`kordlet_domain::effect::ABSENT_FROM_READ`] is not yet proof, a forge (or the custody process) that could not be
+/// read now may answer at the next read, and a custody permit that is still valid with no intent made may yet be
+/// acted on. The last read is always taken.
 pub fn taken(expect: &Expect, observation: &Observation, read: &Read, forge: bool) -> bool {
     if read.last {
         return true;
     }
     if forge && matches!(observation, Observation::Unreachable { .. }) {
+        return false;
+    }
+    if matches!(
+        observation,
+        Observation::Custody {
+            intent: false,
+            permit_expired: false,
+            ..
+        }
+    ) {
         return false;
     }
     !(kordlet_domain::effect::reconcile(expect, observation) == kordlet_domain::effect::Verdict::Absent
@@ -729,6 +769,43 @@ mod tests {
         assert!(taken(&health, &down, &at(0), false));
         assert!(through_forge(&expect));
         assert!(!through_forge(&health));
+    }
+
+    // A custody effect's permit that is still valid with no intent made may yet be acted on: that read waits, as one
+    // the custody process could not answer does; once the permit expired with no intent, the absence is taken from the
+    // two-minute read on, and a passed receipt at once.
+    #[test]
+    fn a_custody_permit_still_in_its_window_waits_for_a_later_read() {
+        let at = |n: usize| Read {
+            effect_id: "effect-1".into(),
+            last: n == 3,
+            n,
+        };
+        let expect = Expect::Custody {
+            nonce: "n1".into(),
+            effect_type: "vm.start".into(),
+            target: "hv:lab:node:n1".into(),
+            rules: vec![],
+            expires_at_us: 10,
+        };
+        let seen = |intent: bool, expired: bool, status: Option<&str>| Observation::Custody {
+            intent,
+            permit_expired: expired,
+            receipt_status: status.map(str::to_string),
+            rules_hold: None,
+            receipt: None,
+        };
+        assert!(!taken(&expect, &seen(false, false, None), &at(1), true));
+        assert!(
+            taken(&expect, &seen(false, false, None), &at(3), true),
+            "the last read is taken"
+        );
+        assert!(!taken(&expect, &seen(false, true, None), &at(1), true));
+        assert!(taken(&expect, &seen(false, true, None), &at(2), true));
+        assert!(taken(&expect, &seen(true, false, Some("passed")), &at(0), true));
+        let down = Observation::Unreachable { detail: "down".into() };
+        assert!(!taken(&expect, &down, &at(0), true));
+        assert!(!through_forge(&expect));
     }
 
     /// A scripted `gh`: answers by the read path.

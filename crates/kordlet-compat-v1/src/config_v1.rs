@@ -101,6 +101,7 @@ pub const PROJECT_KEYS: &[&str] = &[
     "stage_workers",
     "test_commands",
     "timeout_s",
+    "workflow_effects",
 ];
 
 /// The keys of v1's `worker.json` that the worker reads.

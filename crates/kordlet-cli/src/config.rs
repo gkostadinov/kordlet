@@ -508,6 +508,7 @@ const PROJECT_KEYS: &[&str] = &[
     "stage_workers",
     "test_commands",
     "timeout_s",
+    "workflow_effects",
 ];
 
 /// v1's stage names a project may route to a worker (`swarmhub/config.py:78`).

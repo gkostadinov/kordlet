@@ -1,0 +1,10 @@
+# Rust tests added by work package FX-EFFECTS-01 (the custody process serves effects to the controller under permits it checks itself, through the drivers of the targets its configuration enrolls, answering signed receipts; a workflow's effect phases and custody-signed observations run through it instead of parking, with read-back through the effect ledger), per crate. See docs/v2/README.md.
+package = "FX-EFFECTS-01"
+
+[added]
+kordlet-targets = 3
+kordlet-worker = 4
+kordlet-types = 1
+kordlet-domain = 4
+kordlet-controller = 1
+kordlet-cli = 3

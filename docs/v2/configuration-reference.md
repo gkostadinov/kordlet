@@ -211,3 +211,4 @@ A project's policy, as v1 names it.
 - `stage_workers`
 - `test_commands`
 - `timeout_s`
+- `workflow_effects`

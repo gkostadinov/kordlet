@@ -287,6 +287,31 @@ exactly what is shown; tier 4 is a human action: Kordlet never issues a permit f
 new payload is a new approval that supersedes the old one. The approval page shows what the controller derived
 from the payload first, and the requester's own words separately, labelled as theirs.
 
+## Custody effects
+
+An effect on a host, a hypervisor or an attached device is performed only by the custody process (`kordlet fx`),
+never by an agent or a worker, and only on a target its own configuration enrolls (`[[custody.targets]]`: an SSH host
+reached with the custody user's own ssh configuration and keys, a hypervisor node or a device through its enrolled
+tool). With no target enrolled nothing is performed. What a workflow phase performs comes from the project's
+enrollment (`workflow_effects`, keyed `<template>/<phase>`) or, after an approval gate, from the plan that gate
+showed; never from an agent's own say.
+
+- The controller classifies each effect (the target's own SSH profile, else its declared class), never below the
+  phase's tier, and issues a permit for exactly its payload: tier 0 and 1 automatically, tier 2 under a standing
+  grant or the owner's tap, tier 3 only on the owner's passkey assertion for that payload. From tier 2 on the effect
+  holds an exclusive lease on its target and the permit carries its fence, and on a `shared_user` host no such permit
+  is issued: the run stops naming the owner action.
+- The custody process serves the controller process only, and checks each permit itself: the signature under its own
+  permit key, the payload hash over what it is about to run, the window, the epoch, the fences, and single use (an
+  intent record made before anything is sent). The tier the target's own profile gives the effect must be within what
+  the permit's source authorizes: the automatic authority tier 1, a grant tier 2, an approval tier 3. It acts once,
+  observes the target again, and signs the outcome receipt with a receipt key that never leaves its custody store.
+- The controller records an effect in the effect ledger before it is sent, and a phase only from a receipt that
+  verifies under that key and is for exactly its permit and payload. An answer that did not come is `unknown`: it is
+  read back from the custody process (the intent record, the stored receipt, or a signed observation of the target
+  against the effect's expect rules), never sent again; with `effect_reconcile` that read-back runs on the ledger's
+  schedule, and `POST /api/v2/effects/<id>/reconcile` runs it again.
+
 ## Secrets
 
 macOS Keychain, Windows DPAPI-protected files, and on Linux one `0600` file per slot in `0700` directories with a
