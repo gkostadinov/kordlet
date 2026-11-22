@@ -26,6 +26,8 @@ exec = ["ssh.exec", "host.exec"]
 "device.dispatch" = "T3"
 "deploy.production" = "T3"
 "enrollment.enable_bypass" = "T3"
+# Signing a fleet release in the controller's custody process (ARCHITECTURE.md 10.3): the owner's passkey tap.
+"release.sign" = "T3"
 "lease.release_external" = "T3"
 "credentials.enter" = "T4"
 "login.complete" = "T4"

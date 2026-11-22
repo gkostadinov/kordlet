@@ -21,6 +21,13 @@
 //! controller notices a restart by it, since every session ends with the process. Its X25519 key (the one the controller seals leases to) is made once in its custody store
 //! and read afterwards; its public half is printed at start for the controller's `custody.fx_seal_key`. Live sessions
 //! end with the process; their frames stay spent ([`SpentFrames`]).
+//!
+//! The same control service holds the controller's two signing keys in that custody store ([`SigningKeys`]): the
+//! fleet release key ([`FLEET_KEY_SLOT`], `kordlet/release/v1`) and the permit key ([`PERMIT_KEY_SLOT`],
+//! `kordlet/permit/v1`). Each is made inside this process once, on the owner's command relayed by the controller
+//! (`key-init`), and only its public half ever leaves it. `fx` signs a permit the controller's approvals service built
+//! after the domain authorized it (`sign-permit`), and signs a fleet release manifest only on such a permit for exactly
+//! that manifest (`sign-release`, checked by `kordlet_targets::effects::permit::check` and spent once).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -196,6 +203,7 @@ pub fn open_key(
 pub fn custody_control(
     grant: &LiveGrant,
     custody: &FxCustody,
+    epoch: u64,
     parent: kordlet_proc::tree::ProcIdentity,
 ) -> Result<(FxControl, kordlet_secrets::seal::SealKey), String> {
     let store = kordlet_secrets::file::FileStore::new(&custody.store_dir);
@@ -207,6 +215,7 @@ pub fn custody_control(
     let seal_key = key.seal_key();
     let spent = SpentFrames::open(&custody.spent_dir).map_err(|e| format!("the spent-lease store: {e}"))?;
     let routes = provider_routes(&custody.providers)?;
+    let grant_keys = grant.clone();
     let grant = grant.clone();
     let models: ProviderModels = Box::new(move |id: &str| {
         let (provider, slot) = routes.get(id)?;
@@ -222,7 +231,8 @@ pub fn custody_control(
         models,
         parent,
         spent,
-    );
+    )
+    .with_keys(SigningKeys::new(store, grant_keys, epoch));
     Ok((control, seal_key))
 }
 
@@ -235,7 +245,7 @@ fn serve_custody(
     parent: kordlet_proc::tree::ProcIdentity,
 ) -> Result<(), String> {
     kordlet_proc::tree::tie_to_parent(&parent).map_err(|_| "fx's parent is not the process named".to_string())?;
-    let (control, seal_key) = custody_control(&grant, custody, parent)?;
+    let (control, seal_key) = custody_control(&grant, custody, epoch, parent)?;
     let endpoint = kordlet_net::ipc::Endpoint::Unix(custody.socket.clone());
     let listener = kordlet_net::ipc::bind(&endpoint).map_err(|e| format!("the control socket: {e}"))?;
     let stopper = listener.stopper();
@@ -528,6 +538,8 @@ impl SpentFrames {
 ///   [`REAPED_KEEP_US`].
 /// - `{"op": "boot"}` answers this start's boot id: `{"ok": true, "boot"}`. A restart has another, and holds none of
 ///   the sessions before it.
+/// - `{"op": "keys"}`, `{"op": "key-init", "key": "fleet"|"permit"}`, `{"op": "sign-permit", "permit"}` and
+///   `{"op": "sign-release", "manifest", "permit", "signature"}` are the signing keys' ([`SigningKeys::handle`]).
 ///
 /// Every refusal is `{"ok": false, "error"}`; no answer or error carries the key.
 ///
@@ -544,6 +556,8 @@ pub struct FxControl {
     /// The usage of sessions that ended on their own, with when, until the controller ends them.
     reaped: std::sync::Mutex<std::collections::BTreeMap<String, (kordlet_exec::broker::SessionUsage, i64)>>,
     boot: String,
+    /// The signing keys of the custody store; without them every signing op is refused.
+    keys: Option<SigningKeys>,
 }
 
 /// Tells apart two control services started in one process within the same microsecond.
@@ -575,7 +589,14 @@ impl FxControl {
                 kordlet_proc::clock::wall_us().0,
                 BOOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ),
+            keys: None,
         }
+    }
+
+    /// This service holding `keys`: it then answers `keys`, `key-init`, `sign-permit` and `sign-release`.
+    pub fn with_keys(mut self, keys: SigningKeys) -> FxControl {
+        self.keys = Some(keys);
+        self
     }
 
     /// This start's boot id: another for every start, so the controller can tell that the sessions it opened are gone.
@@ -625,6 +646,10 @@ impl FxControl {
                 Some("turn") => self.turn(req),
                 Some("end") => self.end(req),
                 Some("boot") => Ok(serde_json::json!({"ok": true, "boot": self.boot})),
+                Some(op @ ("keys" | "key-init" | "sign-permit" | "sign-release")) => match &self.keys {
+                    Some(keys) => keys.handle(op, req),
+                    None => Err("this fx holds no signing keys".to_string()),
+                },
                 _ => Err("the request names no operation `fx` knows".to_string()),
             }
         };
@@ -752,6 +777,268 @@ impl Unseal for SealedLeases {
     }
 }
 
+/// The custody store's slot of the fleet release key.
+pub const FLEET_KEY_SLOT: &str = "fx/fleet-release";
+/// The custody store's slot of the permit key.
+pub const PERMIT_KEY_SLOT: &str = "fx/permit";
+/// The longest a permit `fx` signs may run.
+pub const MAX_PERMIT_US: i64 = 60 * 60 * 1_000_000;
+/// How far ahead of now a permit's start may lie.
+pub const PERMIT_SKEW_US: i64 = 60 * 1_000_000;
+/// The most release permits whose nonces `fx` keeps spent at once.
+pub const MAX_RELEASE_NONCES: usize = 4_096;
+
+/// Which signing key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyKind {
+    /// Signs fleet release manifests under `kordlet/release/v1`.
+    Fleet,
+    /// Signs permits under `kordlet/permit/v1`.
+    Permit,
+}
+
+impl KeyKind {
+    /// `fleet` or `permit`.
+    pub fn parse(name: &str) -> Option<KeyKind> {
+        match name {
+            "fleet" => Some(KeyKind::Fleet),
+            "permit" => Some(KeyKind::Permit),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyKind::Fleet => "fleet",
+            KeyKind::Permit => "permit",
+        }
+    }
+
+    fn slot(self) -> &'static str {
+        match self {
+            KeyKind::Fleet => FLEET_KEY_SLOT,
+            KeyKind::Permit => PERMIT_KEY_SLOT,
+        }
+    }
+}
+
+/// The fingerprint of a public key the owner compares: the first 16 bytes of its SHA-256, hex.
+pub fn fingerprint(key: &kordlet_secrets::PublicKey) -> String {
+    kordlet_types::hash::sha256_hex(&key.to_bytes())[..32].to_string()
+}
+
+/// The controller's signing keys in `fx`'s custody store. A key is made here once (`key-init`; a slot that holds one
+/// already is never replaced) and read from the store for each signature, never kept in memory between requests, and
+/// no answer carries anything but a public half or a signature.
+///
+/// - `sign-permit` signs a permit the controller's approvals service built after the domain's `Authorize` committed:
+///   one that starts no more than [`PERMIT_SKEW_US`] ahead, runs at most [`MAX_PERMIT_US`], has not expired, and names
+///   this process's epoch. Which effects need which authority is the domain's; this process only bounds the permit.
+/// - `sign-release` signs a fleet release manifest with the fleet key only on a permit this process's permit key
+///   signed for exactly that manifest's payload (`ReleaseManifest::sign_payload`), within its window, for this epoch,
+///   with no lease fences, and whose nonce was not spent on an earlier release (kept in memory: a permit runs at most
+///   [`MAX_PERMIT_US`], and signing the same manifest twice gives the same signature).
+pub struct SigningKeys {
+    store: kordlet_secrets::file::FileStore,
+    grant: LiveGrant,
+    epoch: u64,
+    now_us: Box<dyn Fn() -> i64 + Send + Sync>,
+    /// Held while a key is made, so two `key-init`s never both write.
+    making: std::sync::Mutex<()>,
+    /// Release permits' nonces spent, with their expiry.
+    spent: std::sync::Mutex<std::collections::BTreeMap<String, i64>>,
+}
+
+impl SigningKeys {
+    /// The keys of `store` for permits of `epoch`, on the wall clock.
+    pub fn new(store: kordlet_secrets::file::FileStore, grant: LiveGrant, epoch: u64) -> SigningKeys {
+        SigningKeys::with_clock(store, grant, epoch, Box::new(|| kordlet_proc::clock::wall_us().0))
+    }
+
+    /// [`SigningKeys::new`] with the clock `now_us` (microseconds since the epoch).
+    pub fn with_clock(
+        store: kordlet_secrets::file::FileStore,
+        grant: LiveGrant,
+        epoch: u64,
+        now_us: Box<dyn Fn() -> i64 + Send + Sync>,
+    ) -> SigningKeys {
+        SigningKeys {
+            store,
+            grant,
+            epoch,
+            now_us,
+            making: Default::default(),
+            spent: Default::default(),
+        }
+    }
+
+    fn slot(kind: KeyKind) -> kordlet_secrets::Slot {
+        kind.slot().parse().expect("the key slots are valid slot names")
+    }
+
+    fn signer(&self, kind: KeyKind) -> Result<Option<kordlet_secrets::Signer>, String> {
+        use kordlet_secrets::SecretStore as _;
+        match self.store.read(&self.grant, &Self::slot(kind)) {
+            Ok(secret) => kordlet_secrets::Signer::from_secret(&secret)
+                .map(Some)
+                .map_err(|_| format!("the {} key in the custody store is not a key", kind.as_str())),
+            Err(kordlet_secrets::SecretError::NotFound) => Ok(None),
+            Err(e) => Err(format!("the {} key cannot be read: {e}", kind.as_str())),
+        }
+    }
+
+    fn held(&self, kind: KeyKind) -> Result<kordlet_secrets::Signer, String> {
+        self.signer(kind)?.ok_or_else(|| {
+            format!(
+                "the custody store holds no {} key; the owner makes it with `kordlet admin custody {}-key init`",
+                kind.as_str(),
+                kind.as_str()
+            )
+        })
+    }
+
+    /// The public half of a key, or `None` when the store holds none.
+    pub fn public(&self, kind: KeyKind) -> Result<Option<kordlet_secrets::PublicKey>, String> {
+        Ok(self.signer(kind)?.map(|s| s.public_key()))
+    }
+
+    /// Makes a key in the store and answers its public half; refused when the store holds one already.
+    pub fn init(&self, kind: KeyKind) -> Result<kordlet_secrets::PublicKey, String> {
+        use kordlet_secrets::SecretStore as _;
+        let _making = self.making.lock().unwrap_or_else(|p| p.into_inner());
+        if self.signer(kind)?.is_some() {
+            return Err(format!(
+                "the custody store holds a {} key already; it is never replaced",
+                kind.as_str()
+            ));
+        }
+        let signer = kordlet_secrets::Signer::generate(&mut kordlet_secrets::sign::OsEntropy);
+        self.store
+            .write(&self.grant, &Self::slot(kind), &signer.to_secret())
+            .map_err(|e| format!("the {} key cannot be stored: {e}", kind.as_str()))?;
+        Ok(signer.public_key())
+    }
+
+    /// Signs `permit` with the permit key, within the bounds above.
+    pub fn sign_permit(&self, permit: &kordlet_types::receipt::Permit) -> Result<String, String> {
+        let now = (self.now_us)();
+        if permit.effect.is_empty() || permit.nonce.is_empty() || permit.payload_sha256.len() != 64 {
+            return Err("the permit names no effect, nonce or payload hash".into());
+        }
+        if permit.expires_at_us <= now {
+            return Err("the permit has expired".into());
+        }
+        if permit.not_before_us > now.saturating_add(PERMIT_SKEW_US)
+            || permit.expires_at_us.saturating_sub(permit.not_before_us) > MAX_PERMIT_US
+        {
+            return Err("the permit runs longer than fx signs one".into());
+        }
+        if permit.epoch != self.epoch {
+            return Err(format!(
+                "the permit is for epoch {}, fx serves epoch {}; the owner sets `epoch` in fx's configuration to the \
+                 controller's",
+                permit.epoch, self.epoch
+            ));
+        }
+        let signer = self.held(KeyKind::Permit)?;
+        Ok(signer
+            .sign(
+                kordlet_secrets::sign::PERMIT,
+                &kordlet_types::receipt::permit_signing_bytes(permit),
+            )
+            .to_hex())
+    }
+
+    /// Signs `manifest` with the fleet key on `permit` (signed `signature`), as described above.
+    pub fn sign_release(
+        &self,
+        manifest: &kordlet_types::events::release::ReleaseManifest,
+        permit: &kordlet_types::receipt::Permit,
+        signature: &str,
+    ) -> Result<String, String> {
+        let now = (self.now_us)();
+        let permit_key = self.held(KeyKind::Permit)?.public_key();
+        kordlet_targets::effects::permit::check(
+            permit,
+            signature,
+            &permit_key,
+            &manifest.sign_payload(),
+            now,
+            &std::collections::BTreeMap::new(),
+            self.epoch,
+        )
+        .map_err(|e| format!("the release permit: {e}"))?;
+        let fleet = self.held(KeyKind::Fleet)?;
+        {
+            let mut spent = self.spent.lock().unwrap_or_else(|p| p.into_inner());
+            spent.retain(|_, expires| *expires > now);
+            if spent.contains_key(&permit.nonce) {
+                return Err("the release permit was used already".into());
+            }
+            if spent.len() >= MAX_RELEASE_NONCES {
+                return Err("fx holds as many spent release permits as it keeps; retry once some expire".into());
+            }
+            spent.insert(permit.nonce.clone(), permit.expires_at_us);
+        }
+        Ok(fleet
+            .sign(kordlet_secrets::sign::RELEASE, &manifest.signing_bytes())
+            .to_hex())
+    }
+
+    /// Answers one signing op of the control service.
+    pub fn handle(&self, op: &str, req: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let public = |kind| -> Result<serde_json::Value, String> {
+            Ok(match self.public(kind)? {
+                Some(key) => serde_json::json!({"public_key": key.to_hex(), "fingerprint": fingerprint(&key)}),
+                None => serde_json::Value::Null,
+            })
+        };
+        match op {
+            "keys" => Ok(serde_json::json!({"ok": true, "epoch": self.epoch,
+                "fleet": public(KeyKind::Fleet)?, "permit": public(KeyKind::Permit)?})),
+            "key-init" => {
+                let kind = req
+                    .get("key")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(KeyKind::parse)
+                    .ok_or("key-init names the key: fleet or permit")?;
+                let key = self.init(kind)?;
+                Ok(
+                    serde_json::json!({"ok": true, "key": kind.as_str(), "public_key": key.to_hex(),
+                    "fingerprint": fingerprint(&key)}),
+                )
+            }
+            "sign-permit" => {
+                let permit: kordlet_types::receipt::Permit = req
+                    .get("permit")
+                    .cloned()
+                    .and_then(|p| serde_json::from_value(p).ok())
+                    .ok_or("the request carries no permit")?;
+                Ok(serde_json::json!({"ok": true, "signature": self.sign_permit(&permit)?}))
+            }
+            "sign-release" => {
+                let manifest: kordlet_types::events::release::ReleaseManifest = req
+                    .get("manifest")
+                    .cloned()
+                    .and_then(|m| serde_json::from_value(m).ok())
+                    .ok_or("the request carries no release manifest")?;
+                let permit: kordlet_types::receipt::Permit = req
+                    .get("permit")
+                    .cloned()
+                    .and_then(|p| serde_json::from_value(p).ok())
+                    .ok_or("the request carries no permit")?;
+                let signature = req
+                    .get("signature")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or("the request carries no permit signature")?;
+                Ok(serde_json::json!({"ok": true,
+                    "signature": self.sign_release(&manifest, &permit, signature)?}))
+            }
+            _ => Err("the request names no operation `fx` knows".into()),
+        }
+    }
+}
+
 /// Serves `control` on `listener` (a private socket, 0700, of `fx`'s own user) until its stopper is used, to the
 /// controller process only: this process's user and the controller's exact process, so no other process of that user
 /// is served, and every other user is refused before its request is read. Sessions whose lease has expired are ended
@@ -843,8 +1130,8 @@ mod tests {
         );
         let custody = parse_config(&text).unwrap().custody.unwrap();
         let grant = kordlet_testkit::sut::test_grant();
-        let (control, seal_key) = custody_control(&grant, &custody, me()).unwrap();
-        let (_, again) = custody_control(&grant, &custody, me()).unwrap();
+        let (control, seal_key) = custody_control(&grant, &custody, 1, me()).unwrap();
+        let (_, again) = custody_control(&grant, &custody, 1, me()).unwrap();
         assert_eq!(again, seal_key, "the key is made once and read afterwards");
         let control = std::sync::Arc::new(control);
         let endpoint = kordlet_net::ipc::Endpoint::Unix(custody.socket.clone());
@@ -1567,5 +1854,161 @@ except OSError as e:
         let other = model(2).turn("sys", &messages, tools).unwrap_err();
         assert!(other.contains("no session is open"), "{other}");
         assert_eq!(server.requests().len(), 1);
+    }
+
+    /// The signing keys of a custody store under `dir`, for epoch 3, at the wall clock.
+    fn signing_keys(dir: &Path) -> SigningKeys {
+        SigningKeys::new(
+            kordlet_secrets::file::FileStore::new(dir.join("store")),
+            kordlet_testkit::sut::test_grant(),
+            3,
+        )
+    }
+
+    fn manifest(sequence: u64) -> kordlet_types::events::release::ReleaseManifest {
+        serde_json::from_value(
+            serde_json::json!({"version": format!("2.1.{sequence}"), "sequence": sequence,
+            "targets": {"x86_64-unknown-linux-musl": {"sha256": "ab".repeat(32), "size": 9}},
+            "min_launcher": "2.0.0", "protocols": [1]}),
+        )
+        .unwrap()
+    }
+
+    /// A permit for signing `m`, valid from now for ten minutes, with `nonce`.
+    fn release_permit(
+        m: &kordlet_types::events::release::ReleaseManifest,
+        nonce: &str,
+    ) -> kordlet_types::receipt::Permit {
+        let now = kordlet_proc::clock::wall_us().0;
+        kordlet_types::receipt::Permit {
+            effect: kordlet_types::events::release::SIGN_EFFECT.into(),
+            payload_sha256: kordlet_targets::effects::permit::payload_sha256(&m.sign_payload()),
+            attempt: 0,
+            fences: Default::default(),
+            source: "approval:ap-1".into(),
+            not_before_us: now,
+            expires_at_us: now + 600_000_000,
+            nonce: nonce.into(),
+            epoch: 3,
+        }
+    }
+
+    // Each key is made in the custody store once, inside fx, and never replaced; what fx answers about it is its public
+    // half and fingerprint, never the seed the store holds.
+    #[test]
+    fn a_signing_key_is_made_once_in_the_store_and_only_its_public_half_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = signing_keys(dir.path());
+        let none = keys.handle("keys", &serde_json::json!({"op": "keys"})).unwrap();
+        assert_eq!((none["fleet"].is_null(), none["permit"].is_null()), (true, true));
+        assert_eq!(none["epoch"], 3);
+        let made = keys
+            .handle("key-init", &serde_json::json!({"op": "key-init", "key": "fleet"}))
+            .unwrap();
+        let public = made["public_key"].as_str().unwrap().to_string();
+        assert_eq!(made["fingerprint"].as_str().unwrap().len(), 32);
+        let again = keys.handle("key-init", &serde_json::json!({"op": "key-init", "key": "fleet"}));
+        assert!(again.unwrap_err().contains("never replaced"));
+        assert!(keys.handle("key-init", &serde_json::json!({"key": "staging"})).is_err());
+        let listed = keys.handle("keys", &serde_json::json!({"op": "keys"})).unwrap();
+        assert_eq!(listed["fleet"]["public_key"], public.as_str());
+        assert!(listed["permit"].is_null());
+        let seed = std::fs::read_to_string(dir.path().join("store/fx/fleet-release.secret")).unwrap();
+        for answer in [made, listed] {
+            assert!(!answer.to_string().contains(seed.trim()), "the seed never leaves fx");
+        }
+        // A fresh reader of the same store finds the same key: it is read from the store, not kept in memory.
+        assert_eq!(
+            signing_keys(dir.path())
+                .public(KeyKind::Fleet)
+                .unwrap()
+                .unwrap()
+                .to_hex(),
+            public
+        );
+    }
+
+    // A fleet release is signed only on a permit fx's own permit key signed for exactly that manifest, in its window,
+    // of this epoch, and once; the signature verifies under the fleet key's public half, which is what workers pin.
+    #[test]
+    fn a_release_is_signed_only_on_a_permit_for_that_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = signing_keys(dir.path());
+        let m = manifest(7);
+        let permit = release_permit(&m, "n-1");
+        assert!(
+            keys.sign_permit(&permit).unwrap_err().contains("no permit key"),
+            "no key, no permit"
+        );
+        let permit_key = keys.init(KeyKind::Permit).unwrap();
+        let signature = keys.sign_permit(&permit).unwrap();
+        assert!(kordlet_secrets::verify(
+            &permit_key,
+            kordlet_secrets::sign::PERMIT,
+            &kordlet_types::receipt::permit_signing_bytes(&permit),
+            &kordlet_secrets::Signature::from_hex(&signature).unwrap()
+        ));
+        assert!(
+            keys.sign_release(&m, &permit, &signature)
+                .unwrap_err()
+                .contains("no fleet key")
+        );
+        let fleet = keys.init(KeyKind::Fleet).unwrap();
+
+        // Another manifest, a forged signature, another epoch or an expired permit sign nothing.
+        assert!(keys.sign_release(&manifest(8), &permit, &signature).is_err());
+        assert!(keys.sign_release(&m, &permit, &"00".repeat(64)).is_err());
+        let mut other_epoch = release_permit(&m, "n-2");
+        other_epoch.epoch = 4;
+        assert!(keys.sign_permit(&other_epoch).unwrap_err().contains("epoch"));
+        let mut expired = release_permit(&m, "n-3");
+        expired.expires_at_us = expired.not_before_us - 1;
+        assert!(keys.sign_permit(&expired).is_err());
+        let mut long = release_permit(&m, "n-4");
+        long.expires_at_us = long.not_before_us + MAX_PERMIT_US + 1;
+        assert!(keys.sign_permit(&long).is_err());
+
+        let signed = kordlet_types::events::release::SignedManifest {
+            signature: keys.sign_release(&m, &permit, &signature).unwrap(),
+            manifest: m.clone(),
+        };
+        assert!(crate::update::verify(&signed, &fleet));
+        assert!(
+            !crate::update::verify(&signed, &permit_key),
+            "signed with the fleet key only"
+        );
+        assert!(
+            keys.sign_release(&m, &permit, &signature)
+                .unwrap_err()
+                .contains("used already"),
+            "a permit signs once"
+        );
+    }
+
+    // The control service answers the signing ops only when it holds the keys, and only to the controller.
+    #[test]
+    fn the_control_service_answers_signing_ops_only_with_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctl = control(dir.path(), "http://127.0.0.1:9".into());
+        let refused = ctl.call(&serde_json::json!({"op": "keys"}));
+        assert!(
+            refused["error"].as_str().unwrap().contains("no signing keys"),
+            "{refused}"
+        );
+        let spent = SpentFrames::open(&dir.path().join("spent2")).unwrap();
+        let with_keys = FxControl::new(BrokerHost::new(), Box::new(TestSeal), Box::new(|_| None), me(), spent)
+            .with_keys(signing_keys(dir.path()));
+        let peer = kordlet_proc::PeerCred {
+            uid: kordlet_proc::peer::current_uid(),
+            pid: me().pid,
+        };
+        let made = with_keys.handle(&peer, &serde_json::json!({"op": "key-init", "key": "permit"}));
+        assert_eq!(made["ok"], true, "{made}");
+        let stranger = kordlet_proc::PeerCred {
+            uid: kordlet_proc::peer::current_uid(),
+            pid: std::process::id().wrapping_add(1_000_000),
+        };
+        let other = with_keys.handle(&stranger, &serde_json::json!({"op": "keys"}));
+        assert_eq!(other["ok"], false, "{other}");
     }
 }

@@ -20,6 +20,12 @@ pub const RELEASE_VER: u32 = 1;
 /// The worker protocol versions this build speaks (1: the v1 wire protocol). A release that shares none is refused.
 pub const SPOKEN_PROTOCOLS: &[u32] = &[1];
 
+/// The effect type a fleet release's approval and permit name.
+pub const SIGN_EFFECT: &str = "release.sign";
+
+/// The target a fleet release's approval and permit name.
+pub const FLEET_TARGET: &str = "release:fleet";
+
 /// One built binary of a release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseTarget {
@@ -82,6 +88,17 @@ impl ReleaseManifest {
     /// The manifest's identity: the SHA-256 of its signing bytes. An approval binds to it.
     pub fn sha256(&self) -> String {
         crate::hash::sha256_hex(&self.signing_bytes())
+    }
+
+    /// The payload a fleet signing is approved and permitted for: the effect [`SIGN_EFFECT`] on [`FLEET_TARGET`],
+    /// bound to the manifest's hash, version and sequence. The controller's approval, the permit and the custody
+    /// process's check all hash this one value, so a permit for one manifest never signs another.
+    pub fn sign_payload(&self) -> Value {
+        serde_json::json!({
+            "effect_type": SIGN_EFFECT,
+            "targets": [FLEET_TARGET],
+            "params": {"manifest_sha256": self.sha256(), "version": self.version, "sequence": self.sequence},
+        })
     }
 
     /// A target's entry.
@@ -267,6 +284,19 @@ mod tests {
             min_launcher: "2.0.0".into(),
             protocols: vec![1, 2],
         }
+    }
+
+    // The payload a fleet signing is approved for names the manifest by its hash: another manifest is another payload.
+    #[test]
+    fn the_sign_payload_binds_the_manifest() {
+        let one = manifest(1);
+        let payload = one.sign_payload();
+        assert_eq!(payload["effect_type"], SIGN_EFFECT);
+        assert_eq!(payload["targets"], serde_json::json!([FLEET_TARGET]));
+        assert_eq!(payload["params"]["manifest_sha256"], one.sha256());
+        let mut other = one.clone();
+        other.targets.get_mut("x86_64-unknown-linux-musl").unwrap().size = 7;
+        assert_ne!(other.sign_payload(), payload);
     }
 
     #[test]
