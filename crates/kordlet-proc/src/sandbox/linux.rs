@@ -27,9 +27,11 @@
 //! a TCP stream may connect to any host on the egress proxy's (random, per session) port; seccomp cannot read the
 //! address `connect` is given. Where
 //! the kernel has Landlock ABI 6, every profile also scopes abstract Unix sockets and signals to the session's own
-//! domain ([`scopes`]): no abstract socket of a process outside it, no signal to one. Every profile makes the session's
-//! first process a child subreaper (`PR_SET_CHILD_SUBREAPER`, kept across `exec`), so a process its tools orphan or
-//! detach into a session of its own stays below it, where the worker's tracking of the tree finds and stops it.
+//! domain ([`scopes`]): no abstract socket of a process outside it, no signal to one. The helper is a child subreaper
+//! (`PR_SET_CHILD_SUBREAPER`) and runs the session's program in a restricted child below itself
+//! ([`Ruleset::run_below_reaper`]), so a process its tools orphan or detach into a session of their own stays below it,
+//! where the worker's tracking of the tree finds and stops it, and is reaped as soon as it ends (the program, Node's or
+//! tokio's runtime, never waits for it). The helper passes on the signals it is sent and ends as the program does.
 //!
 //! Every profile that limits writes also grants the session's own places, its temporary directory and (with network)
 //! its private CLI home ([`SandboxProfile::session_roots`]), also below a denied path: a provider's CLI that cannot
@@ -560,6 +562,11 @@ mod imp {
         /// subreaper, and the prebuilt socket filter) and `landlock_restrict_self`: async-signal-safe, so it may run
         /// between `fork` and `exec`.
         pub fn restrict_self(&self) -> io::Result<()> {
+            self.restrict(true)
+        }
+
+        /// [`Ruleset::restrict_self`], making the calling process a child subreaper or not.
+        fn restrict(&self, subreaper: bool) -> io::Result<()> {
             // SAFETY: plain system calls with integer arguments.
             unsafe {
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
@@ -567,7 +574,7 @@ mod imp {
                 }
                 // What the session's tools orphan, or detach into a session of their own, stays below its first
                 // process (the attribute survives `exec`), where the worker's tracking of the tree still finds it.
-                if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
+                if subreaper && libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 if libc::syscall(libc::SYS_landlock_restrict_self, self.fd.as_raw_fd(), 0u32) != 0 {
@@ -589,6 +596,105 @@ mod imp {
                 }
             }
             Ok(())
+        }
+    }
+
+    /// The child of [`Ruleset::run_below_reaper`], for the signals the reaper passes on.
+    static REAPED_CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+    /// The signals the reaper passes on to the program it runs: what the worker or a driver sends the process it
+    /// started (an interrupt, a stop, a hang-up) is meant for the program.
+    const FORWARDED: [libc::c_int; 9] = [
+        libc::SIGINT,
+        libc::SIGTERM,
+        libc::SIGHUP,
+        libc::SIGQUIT,
+        libc::SIGUSR1,
+        libc::SIGUSR2,
+        libc::SIGWINCH,
+        libc::SIGCONT,
+        libc::SIGTSTP,
+    ];
+
+    extern "C" fn forward(signal: libc::c_int) {
+        let child = REAPED_CHILD.load(std::sync::atomic::Ordering::SeqCst);
+        if child > 0 {
+            // SAFETY: kill is async-signal-safe.
+            unsafe {
+                libc::kill(child, signal);
+            }
+        }
+    }
+
+    impl Ruleset {
+        /// Runs `argv` under the ruleset below a reaper, in the helper (single-threaded, so it may fork and then do
+        /// anything in the child). The helper makes itself a child subreaper and forks; the child restricts itself and
+        /// execs the program; the helper waits on every process that ends below it (`waitpid(-1)`), so what the
+        /// program's tools orphan or detach is reaped as it ends instead of staying a zombie under a program that never
+        /// waits for it (Node's and tokio's runtimes do not), and passes the program the signals it is sent
+        /// ([`FORWARDED`]). When the program ends the helper ends the same way: with its exit code, or by the same
+        /// signal. The helper itself is never restricted; it runs no code but this loop.
+        pub fn run_below_reaper(&self, argv: &[std::ffi::OsString]) -> Result<i32, SandboxError> {
+            use std::ffi::CString;
+            let args: Vec<CString> = argv
+                .iter()
+                .map(|a| CString::new(a.as_bytes()).map_err(|_| SandboxError::Profile("a NUL in the command".into())))
+                .collect::<Result<_, _>>()?;
+            let Some(program) = args.first() else {
+                return Err(SandboxError::Profile("empty command".into()));
+            };
+            let mut pointers: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
+            pointers.push(std::ptr::null());
+            // SAFETY: plain system calls; the helper is single-threaded, so the child may run any code before it
+            // execs; the argument vector outlives the exec.
+            unsafe {
+                if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error().into());
+                }
+                let child = libc::fork();
+                if child < 0 {
+                    return Err(io::Error::last_os_error().into());
+                }
+                if child == 0 {
+                    if let Err(e) = self.restrict(false) {
+                        eprintln!("kordlet sandbox-exec: sandbox setup failed: {e}");
+                        libc::_exit(125);
+                    }
+                    libc::execvp(program.as_ptr(), pointers.as_ptr());
+                    eprintln!(
+                        "kordlet sandbox-exec: sandbox setup failed: {}",
+                        io::Error::last_os_error()
+                    );
+                    libc::_exit(125);
+                }
+                REAPED_CHILD.store(child, std::sync::atomic::Ordering::SeqCst);
+                let handler: extern "C" fn(libc::c_int) = forward;
+                for signal in FORWARDED {
+                    libc::signal(signal, handler as libc::sighandler_t);
+                }
+                loop {
+                    let mut status: libc::c_int = 0;
+                    let ended = libc::waitpid(-1, &mut status, 0);
+                    if ended < 0 {
+                        match io::Error::last_os_error().raw_os_error() {
+                            Some(libc::EINTR) => continue,
+                            _ => return Err(io::Error::last_os_error().into()),
+                        }
+                    }
+                    if ended != child {
+                        continue;
+                    }
+                    if libc::WIFEXITED(status) {
+                        return Ok(libc::WEXITSTATUS(status));
+                    }
+                    if libc::WIFSIGNALED(status) {
+                        let signal = libc::WTERMSIG(status);
+                        libc::signal(signal, libc::SIG_DFL);
+                        libc::kill(libc::getpid(), signal);
+                        return Ok(128 + signal);
+                    }
+                }
+            }
         }
     }
 

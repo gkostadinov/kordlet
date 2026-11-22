@@ -143,10 +143,12 @@ pub fn spawn_sandboxed_with(
     Ok(SandboxedChild { child, profile: file })
 }
 
-/// The helper's side: applies the profile in this (single-threaded) process and runs `argv`. On POSIX it replaces this
-/// process and returns only on failure, and the program inherits no descriptor above standard error (each one is
-/// marked close-on-exec first: `crate::posix::cloexec_from`); on Windows it runs a bypass command and returns its exit
-/// code.
+/// The helper's side: applies the profile in this (single-threaded) process and runs `argv`. On macOS (and for a bypass)
+/// it replaces this process and returns only on failure; on Linux it runs the program in a restricted child below
+/// itself, reaping what the program's tools leave and passing on the signals it is sent, and returns the program's exit
+/// code ([`super::linux::Ruleset::run_below_reaper`]). The program inherits no descriptor above standard error (each
+/// one is marked close-on-exec first: `crate::posix::cloexec_from`). On Windows it runs a bypass command and returns
+/// its exit code.
 pub fn run_helper(profile: &SandboxProfile, argv: &[OsString]) -> Result<i32, SandboxError> {
     let (program, args) = argv
         .split_first()
@@ -165,10 +167,12 @@ pub fn run_helper(profile: &SandboxProfile, argv: &[OsString]) -> Result<i32, Sa
         }
         #[cfg(target_os = "linux")]
         {
+            // Below a reaper: the program runs in a child of this (single-threaded) helper, which reaps what the
+            // program's tools leave and ends as the program does.
+            let _ = (program, args);
             super::linux::ensure_single_threaded()?;
             let ruleset = super::linux::Ruleset::build(profile)?;
-            ruleset.restrict_self()?;
-            Err(Command::new(program).args(args).exec().into())
+            ruleset.run_below_reaper(argv)
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
