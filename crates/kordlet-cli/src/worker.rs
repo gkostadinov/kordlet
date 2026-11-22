@@ -18,7 +18,7 @@ use kordlet_net::LiveGrant;
 use kordlet_proc::sandbox::profile::SandboxProfile;
 use kordlet_targets::deploy::NetHealth;
 use kordlet_targets::worktree::deps::ProcExec;
-use kordlet_targets::worktree::retention::GcPolicy;
+use kordlet_targets::worktree::retention::{GcPolicy, GcReport};
 use kordlet_worker::config::WorkerConfig;
 use kordlet_worker::evidence::FetchError;
 use kordlet_worker::execute::agent::{self, ControllerArtifacts, HostParts, SystemDrivers, WorkerHost};
@@ -332,6 +332,20 @@ fn install_routes(
     let harnesses = cfg.harnesses.clone();
     let worktrees = worktrees.to_path_buf();
     let tools = run_loop::RouteAttester::tools_of(cfg);
+    // Whether each profile tool is on the `PATH` now: a lookup, nothing run.
+    let look_up = {
+        let tools = tools.clone();
+        Arc::new(move || -> std::collections::BTreeMap<String, bool> {
+            let path = std::env::var_os("PATH");
+            tools
+                .iter()
+                .map(|t| {
+                    let found = kordlet_targets::worktree::deps::which(t, path.as_deref()).is_some();
+                    (t.clone(), found)
+                })
+                .collect()
+        })
+    };
     let drivers = Arc::new(SystemDrivers {
         helper: helper.to_path_buf(),
     });
@@ -352,7 +366,8 @@ fn install_routes(
                 .collect()
         })
     };
-    run_loop::RouteAttester::with_checks(
+    let present_now = look_up.clone();
+    run_loop::RouteAttester::with_tool_lookup(
         run_loop::RouteAttester::routes_of(cfg),
         Box::new(move |routes| {
             let (canary, layer) = if imported {
@@ -375,14 +390,7 @@ fn install_routes(
                 (canary, layer)
             };
             let egress = replay.as_ref().is_some_and(|r| r.egress_enforced());
-            let path = std::env::var_os("PATH");
-            let present: std::collections::BTreeMap<String, bool> = tools
-                .iter()
-                .map(|t| {
-                    let found = kordlet_targets::worktree::deps::which(t, path.as_deref()).is_some();
-                    (t.clone(), found)
-                })
-                .collect();
+            let present = look_up();
             routes
                 .iter()
                 .map(|route| {
@@ -407,6 +415,7 @@ fn install_routes(
         }),
         Some(versions),
         run_loop::RouteAttester::project_tools_of(cfg),
+        Some(Box::new(move || present_now())),
     )
 }
 
@@ -807,8 +816,9 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
             };
             if due {
                 let policy = GcPolicy::from_config(gc_host.workspace.config(), false);
-                let _ = gc_host.workspace.gc(&policy, now);
+                log_gc(&gc_host.workspace.gc(&policy, now));
             }
+            // Under the floor this runs the same pass before every claim; the ten-minute pass above is the one logged.
             gc_host.workspace.relieve_disk_pressure(now).is_ok()
         }),
         heartbeat_fields: {
@@ -869,6 +879,47 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
             ExitCode::FAILURE
         }
     })
+}
+
+/// What a checkout retention pass leaves the owner to know, one line each: the warm trees that still do not fit
+/// (`capacity.disk_low` with the numbers, and how many worktrees only an unpublished branch keeps), the attempt branches
+/// the enrolled repository has not taken yet, and those bundled into the worker's state instead.
+fn gc_notices(report: &GcReport) -> Vec<String> {
+    let mut notices = Vec::new();
+    let mut owed = report.unpublished.clone();
+    owed.sort();
+    owed.dedup();
+    if let Some(short) = &report.disk_low {
+        let kept = if owed.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; {} attempt branch(es) not yet in the enrolled repository keep their warm worktrees",
+                owed.len()
+            )
+        };
+        notices.push(format!("{short}{kept}"));
+    }
+    if !owed.is_empty() {
+        notices.push(format!(
+            "attempt branches not yet in the enrolled repository (kept in the project's mirror with their worktrees, retried each pass): {}",
+            owed.join(", ")
+        ));
+    }
+    for (branch, bundle) in &report.bundled {
+        notices.push(format!(
+            "attempt branch {branch} could not be put into the enrolled repository; its commits were bundled to {}",
+            bundle.display()
+        ));
+    }
+    notices
+}
+
+/// Logs [`gc_notices`] of a retention pass.
+fn log_gc(report: &GcReport) {
+    for notice in gc_notices(report) {
+        tracing::warn!(target: "kordlet::worktree", "{notice}");
+    }
 }
 
 /// The version a worker registers with. The controller keeps a registration's `version` only in v1's shape (8 to 64
@@ -2286,6 +2337,27 @@ pub(crate) mod replay {
 mod evidence_retry_tests {
     use super::*;
     use kordlet_worker::v1_client::ControllerError;
+
+    // REVIEW-FIXES-02: the retention pass's report reached nothing the owner sees; a branch that cannot be published
+    // kept its worktree under the floor with `capacity.disk_low` and no word why. Each part is now a logged line.
+    #[test]
+    fn a_retention_pass_names_unpublished_and_bundled_branches_and_why_the_disk_stays_low() {
+        assert!(gc_notices(&GcReport::default()).is_empty());
+        let report = GcReport {
+            disk_low: Some("capacity.disk_low: 100 MiB free, floor 200 MiB".into()),
+            unpublished: vec!["codex/swarm-w-a".into(), "codex/swarm-w-a".into()],
+            bundled: vec![(
+                "codex/swarm-w-b".into(),
+                PathBuf::from("/s/unpublished-branches/p/b.bundle"),
+            )],
+            ..GcReport::default()
+        };
+        let notices = gc_notices(&report);
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        assert!(notices[0].starts_with("capacity.disk_low: 100 MiB free") && notices[0].contains("1 attempt branch"));
+        assert!(notices[1].ends_with(": codex/swarm-w-a"), "{notices:?}");
+        assert!(notices[2].contains("codex/swarm-w-b") && notices[2].contains("/s/unpublished-branches/p/b.bundle"));
+    }
 
     // QUOTA-IDLE-01: an idle worker reads its accounts as v1's telemetry thread does, unless `usage.enabled` is off;
     // a Codex reader that cannot start is a fixed reason, and Claude without a configured reader says so.

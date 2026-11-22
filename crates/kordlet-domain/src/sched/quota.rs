@@ -88,12 +88,24 @@ impl Window {
     }
 
     /// The window as it stands at `now_s`: a reading whose reset has passed says nothing about the new window. A
+    /// reading that names no reset holds until a newer one comes. This is what every reader outside the ledger sees
+    /// (the accounts view with `QuotaDispatch` off, the eval budget); the ledger's admission reads
+    /// [`Window::at_ledger`].
+    pub fn at(mut self, now_s: i64) -> Window {
+        if self.reset_at.is_some_and(|r| r <= now_s) {
+            self.utilization_pct = None;
+            self.reset_at = None;
+        }
+        self
+    }
+
+    /// The window as the quota ledger's admission reads it at `now_s` (`QuotaDispatch`): as [`Window::at`], and a
     /// reading that names no reset holds for [`REJECTION_PROBE_S`] from when it was taken (one that says neither when
     /// it was taken nor when the window resets holds not at all); then the window is unknown again and admits under
     /// the concurrency ceiling, which learns. Without this a reading of a full window with no reset would hold its
     /// account's steps for good: a Claude login is read only from the streams of its own sessions, and none is
     /// admitted while the window looks full.
-    pub fn at(mut self, now_s: i64) -> Window {
+    pub fn at_ledger(mut self, now_s: i64) -> Window {
         let expired = match (self.reset_at, self.utilization_pct) {
             (Some(r), _) => r <= now_s,
             (None, Some(_)) => self.observed_at.is_none_or(|at| now_s - at >= REJECTION_PROBE_S),
@@ -505,7 +517,7 @@ fn decide(
         let owner_reserve = account.get("owner_reserve_pct").and_then(Value::as_f64).unwrap_or(0.0);
         let mut refused = Vec::new();
         for name in window_names(account) {
-            let mut w = Window::of(account, &name).at(now_s);
+            let mut w = Window::of(account, &name).at_ledger(now_s);
             for h in pending.iter().filter(|h| h.window == name) {
                 w.reservations.insert(h.attempt.clone(), h.amount_pct);
             }
@@ -912,6 +924,31 @@ mod tests {
         // A reading whose reset passed is unknown again.
         let stale = window(Some(99.0), Some(100), &[]).at(100);
         assert_eq!((stale.utilization_pct, stale.reset_at), (None, None));
+        let stale = window(Some(99.0), Some(100), &[]).at_ledger(100);
+        assert_eq!((stale.utilization_pct, stale.reset_at), (None, None));
+    }
+
+    // REVIEW-FIXES-02: the expiry of a reading that names no reset was added to `Window::at`, which the accounts view
+    // and the eval budget read whatever the flag; with `QuotaDispatch` off they changed. Only the ledger's admission
+    // (`at_ledger`) lets such a reading lapse after the rejection probe time; `at` keeps it until a newer one comes.
+    #[test]
+    fn only_the_ledger_lets_a_reading_with_no_reset_lapse() {
+        let full = Window {
+            observed_at: Some(1_000),
+            ..window(Some(100.0), None, &[])
+        };
+        let later = 1_000 + REJECTION_PROBE_S;
+        let kept = full.clone().at(later);
+        assert_eq!(kept.utilization_pct, Some(100.0), "outside the ledger it holds");
+        assert_eq!(full.clone().at_ledger(later - 1).utilization_pct, Some(100.0));
+        assert_eq!(
+            full.clone().at_ledger(later).utilization_pct,
+            None,
+            "the ledger lets it lapse"
+        );
+        let unstamped = window(Some(100.0), None, &[]);
+        assert_eq!(unstamped.clone().at(later).utilization_pct, Some(100.0));
+        assert_eq!(unstamped.at_ledger(later).utilization_pct, None);
     }
 
     #[test]

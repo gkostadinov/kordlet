@@ -558,9 +558,14 @@ pub struct RouteAttester {
     routes: Vec<kordlet_exec::attest::Route>,
     probe: RouteProbeFn,
     versions: Option<RouteVersionFn>,
+    tools_now: Option<RouteToolsFn>,
     project_tools: BTreeMap<String, Vec<String>>,
     state: Mutex<RouteState>,
 }
+
+/// What a [`RouteAttester`] asks to tell that a missing tool was installed without probing a route: whether each tool
+/// of the project profiles is present now (a lookup on the `PATH`, nothing run).
+pub type RouteToolsFn = Box<dyn Fn() -> BTreeMap<String, bool> + Send + Sync>;
 
 /// What a [`RouteAttester`] asks: the probes of the given routes, in order, now.
 pub type RouteProbeFn =
@@ -603,6 +608,10 @@ struct RouteState {
     noted: u64,
     /// When the CLIs' versions were last read.
     versions_at_s: Option<i64>,
+    /// How many attestations in a row refused each route that the last one refused.
+    refusals: BTreeMap<kordlet_exec::attest::Route, u32>,
+    /// The tools as `tools_now` last saw them, and when.
+    tools_seen: Option<(i64, BTreeMap<String, bool>)>,
     running: bool,
 }
 
@@ -679,13 +688,64 @@ impl RouteAttester {
         versions: Option<RouteVersionFn>,
         project_tools: BTreeMap<String, Vec<String>>,
     ) -> Arc<RouteAttester> {
+        RouteAttester::with_tool_lookup(routes, probe, versions, project_tools, None)
+    }
+
+    /// [`RouteAttester::with_checks`] that also looks the profiles' tools up through `tools_now`: a route refused only
+    /// for tools the node lacks is then attested again once one of them is present (looked up every
+    /// [`kordlet_exec::attest::FAILED_REATTEST_S`]), not probed on a timer.
+    pub fn with_tool_lookup(
+        routes: Vec<kordlet_exec::attest::Route>,
+        probe: RouteProbeFn,
+        versions: Option<RouteVersionFn>,
+        project_tools: BTreeMap<String, Vec<String>>,
+        tools_now: Option<RouteToolsFn>,
+    ) -> Arc<RouteAttester> {
         Arc::new(RouteAttester {
             routes,
             probe,
             versions,
+            tools_now,
             project_tools,
             state: Mutex::new(RouteState::default()),
         })
+    }
+
+    /// Whether a refusing attestation `a` may be due again at `now_s` (the gate of [`RouteAttester::refresh_if_due`];
+    /// [`RouteAttester::check`] asks [`kordlet_exec::attest::due`]): refused only for tools while they can be looked up,
+    /// when they were last looked up [`kordlet_exec::attest::FAILED_REATTEST_S`] ago; otherwise after the backoff of
+    /// its refusals in a row.
+    fn refusal_due(&self, s: &RouteState, a: &kordlet_exec::attest::RouteAttestation, now_s: i64) -> bool {
+        if !a.refuses() {
+            return false;
+        }
+        if self.tools_now.is_some() && a.refused_for_tools_only() {
+            let looked = s.tools_seen.as_ref().map_or(a.at, |(at, _)| *at);
+            return now_s - looked >= kordlet_exec::attest::FAILED_REATTEST_S || looked > now_s;
+        }
+        let streak = s.refusals.get(&a.route).copied().unwrap_or(1);
+        now_s - a.at >= kordlet_exec::attest::refused_reattest_s(streak)
+    }
+
+    /// Looks the tools up again when a route was refused only for tools and they were last looked up
+    /// [`kordlet_exec::attest::FAILED_REATTEST_S`] ago (or never): what [`kordlet_exec::attest::due`] compares.
+    fn look_up_tools(&self, last: &[kordlet_exec::attest::RouteAttestation], now_s: i64) {
+        let Some(read) = &self.tools_now else {
+            return;
+        };
+        let wanted = {
+            let s = self.state();
+            last.iter().any(|a| a.refused_for_tools_only())
+                && s.tools_seen
+                    .as_ref()
+                    .is_none_or(|(at, _)| now_s - at >= kordlet_exec::attest::FAILED_REATTEST_S || *at > now_s)
+        };
+        if !wanted {
+            return;
+        }
+        // A lookup that panics knows no tool; it is tried again after the same wait.
+        let present = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_default();
+        self.state().tools_seen = Some((now_s, present));
     }
 
     /// The routes of a worker's enrollment: one per enrolled harness, at most 16.
@@ -776,6 +836,8 @@ impl RouteAttester {
             s.versions_at_s = None;
             s.failures.clear();
             s.last.clear();
+            s.refusals.clear();
+            s.tools_seen = None;
         }
     }
 
@@ -823,10 +885,17 @@ impl RouteAttester {
     /// versions were read.
     pub fn check(&self, now_s: i64) {
         let versions = self.read_versions();
-        let (last, failures) = {
+        let last = self.state().last.clone();
+        self.look_up_tools(&last, now_s);
+        let (failures, refusals, tools_seen) = {
             let s = self.state();
-            (s.last.clone(), s.failures.clone())
+            (s.failures.clone(), s.refusals.clone(), s.tools_seen.clone())
         };
+        let tools_now = self
+            .tools_now
+            .as_ref()
+            .and(tools_seen.as_ref())
+            .map(|(_, present)| present);
         let due: Vec<usize> = self
             .routes
             .iter()
@@ -835,8 +904,13 @@ impl RouteAttester {
                 let prev = last.iter().find(|a| &a.route == *route);
                 let version = versions.as_ref().and_then(|v| v[*i].as_deref());
                 let failure = failures.get(&route.provider).map(|(code, _)| code.as_str());
+                let refused = kordlet_exec::attest::Refusals {
+                    streak: refusals.get(*route).copied().unwrap_or(1),
+                    tools_now,
+                };
                 // A clock that went back past the last attestation attests again, as a refresh always did.
-                prev.is_some_and(|p| p.at > now_s) || kordlet_exec::attest::due(prev, version, failure, now_s).is_some()
+                prev.is_some_and(|p| p.at > now_s)
+                    || kordlet_exec::attest::due(prev, version, failure, refused, now_s).is_some()
             })
             .map(|(i, _)| i)
             .collect();
@@ -906,6 +980,13 @@ impl RouteAttester {
             }
         }
         s.last = merged;
+        for a in &fresh {
+            if a.refuses() {
+                *s.refusals.entry(a.route.clone()).or_insert(0) += 1;
+            } else {
+                s.refusals.remove(&a.route);
+            }
+        }
         for route in &routes {
             if seen
                 .get(&route.provider)
@@ -917,8 +998,8 @@ impl RouteAttester {
     }
 
     /// Attests on a thread of its own when it is on and something may be due: it never attested a route, one's last
-    /// attestation is [`kordlet_exec::attest::IDLE_REATTEST_S`] old (or refused the route
-    /// [`kordlet_exec::attest::FAILED_REATTEST_S`] ago), a job on one failed for the route, or the CLIs' versions were
+    /// attestation is [`kordlet_exec::attest::IDLE_REATTEST_S`] old (or refused the route and its backoff or tool lookup is
+    /// due, [`RouteAttester::refusal_due`]), a job on one failed for the route, or the CLIs' versions were
     /// last read [`VERSION_CHECK_S`] ago. The thread attests only the routes that are due.
     pub fn refresh_if_due(self: &Arc<Self>, now_s: i64) {
         {
@@ -926,13 +1007,13 @@ impl RouteAttester {
             if !s.enabled || s.running {
                 return;
             }
-            // A refused route is due again after `FAILED_REATTEST_S`: it takes no job, so no job failure would have it
-            // attested before the idle six hours.
+            // A refused route takes no job, so no job failure would have it attested before the idle six hours: it is due
+            // again after its backoff, or, refused only for tools, when they are looked up again.
             let idle = s.last.len() < self.routes.len()
                 || s.last.iter().any(|a| {
                     now_s - a.at >= kordlet_exec::attest::IDLE_REATTEST_S
                         || a.at > now_s
-                        || (a.refuses() && now_s - a.at >= kordlet_exec::attest::FAILED_REATTEST_S)
+                        || self.refusal_due(&s, a, now_s)
                 });
             let versions = self.versions.is_some()
                 && s.versions_at_s
@@ -2538,6 +2619,109 @@ pub(crate) mod tests {
         attester.check(1_002);
         assert_eq!(calls.lock().unwrap().len(), 3, "attested again for it");
         assert!(attester.state().failures.is_empty());
+    }
+
+    /// One route over `alpha` whose probe answers `micro` and `tools` as they stand at each call, counting its calls,
+    /// requiring `make` for the project `demo`, and looking the tools up through `tools` too, counting the lookups.
+    fn shared_attester(
+        micro: Arc<Mutex<Result<(), String>>>,
+        tools: Arc<Mutex<BTreeMap<String, bool>>>,
+    ) -> (Arc<RouteAttester>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        use kordlet_exec::attest::{Canary, Route, RouteProbe, SandboxLayer};
+        let (probes, lookups) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (counted, looked, seen) = (probes.clone(), lookups.clone(), tools.clone());
+        let attester = RouteAttester::with_tool_lookup(
+            vec![Route {
+                node: "worker-1".into(),
+                account: "default".into(),
+                provider: "alpha".into(),
+                model: "default".into(),
+                effort: "default".into(),
+            }],
+            Box::new(move |routes| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                routes
+                    .iter()
+                    .map(|_| RouteProbe {
+                        micro_request: micro.lock().unwrap().clone(),
+                        tools: tools.lock().unwrap().clone(),
+                        canary: Canary {
+                            can_write_worktree: true,
+                            can_run_toolchain: true,
+                            can_reach_registry: true,
+                            can_read_secret_store: false,
+                        },
+                        layer: SandboxLayer::KordletOs,
+                        egress_enforced: false,
+                        key_file_mode: None,
+                        cli_version: None,
+                    })
+                    .collect()
+            }),
+            None,
+            BTreeMap::from([("demo".to_string(), vec!["make".to_string()])]),
+            Some(Box::new(move || {
+                looked.fetch_add(1, Ordering::SeqCst);
+                seen.lock().unwrap().clone()
+            })),
+        );
+        attester.set_enabled(true);
+        (attester, probes, lookups)
+    }
+
+    // REVIEW-FIXES-02: a route refused for a cause that stays was probed every ten minutes forever. Now the wait doubles
+    // with each refusal in a row (10, 20, 40 minutes, ...), and a passing attestation ends the streak.
+    #[test]
+    fn a_route_refused_again_and_again_is_probed_after_a_doubling_wait() {
+        let micro = Arc::new(Mutex::new(Err("auth.login_expired".to_string())));
+        let tools = Arc::new(Mutex::new(BTreeMap::from([("make".to_string(), true)])));
+        let (attester, probes, _) = shared_attester(micro.clone(), tools);
+        let n = || probes.load(Ordering::SeqCst);
+        let wait = kordlet_exec::attest::FAILED_REATTEST_S;
+        attester.check(1_000);
+        assert_eq!(n(), 1);
+        let mut at = 1_000;
+        for (streak, expected) in [(1, 2), (2, 3), (4, 4)] {
+            attester.check(at + streak * wait - 1);
+            assert_eq!(n(), expected - 1, "not before {streak} times the wait");
+            at += streak * wait;
+            attester.check(at);
+            assert_eq!(n(), expected, "due after {streak} times the wait");
+        }
+        assert_eq!(attester.state().refusals.values().copied().collect::<Vec<_>>(), [4]);
+        *micro.lock().unwrap() = Ok(());
+        attester.check(at + 8 * wait);
+        assert_eq!(n(), 5);
+        assert!(attester.state().refusals.is_empty(), "a pass ends the streak");
+        assert_eq!(attester.telemetry().unwrap()[0]["eligible"], true);
+    }
+
+    // REVIEW-FIXES-02: a route refused only for a missing tool is not probed on a timer: the tools are looked up every
+    // ten minutes without probing, and the route is attested again once the tool is there.
+    #[test]
+    fn a_route_refused_only_for_a_tool_is_probed_again_once_the_tool_is_installed() {
+        let micro = Arc::new(Mutex::new(Ok(())));
+        let tools = Arc::new(Mutex::new(BTreeMap::from([("make".to_string(), false)])));
+        let (attester, probes, lookups) = shared_attester(micro, tools.clone());
+        let (n, looked) = (|| probes.load(Ordering::SeqCst), || lookups.load(Ordering::SeqCst));
+        let wait = kordlet_exec::attest::FAILED_REATTEST_S;
+        attester.check(1_000);
+        assert_eq!((n(), looked()), (1, 0));
+        assert_eq!(
+            attester.telemetry().unwrap()[0]["project_missing_tools"],
+            json!({"demo": ["make"]})
+        );
+        attester.check(1_000 + wait);
+        assert_eq!((n(), looked()), (1, 1), "looked up, not probed");
+        attester.check(1_000 + wait + 60);
+        assert_eq!((n(), looked()), (1, 1), "not looked up again within the wait");
+        attester.check(1_000 + 5 * 3600);
+        assert_eq!((n(), looked()), (1, 2), "no timer probes it");
+        tools.lock().unwrap().insert("make".into(), true);
+        attester.check(1_000 + 5 * 3600 + wait);
+        assert_eq!((n(), looked()), (2, 3), "the tool arrived: attested again");
+        assert_eq!(attester.telemetry().unwrap()[0]["eligible"], true);
+        assert!(attester.telemetry().unwrap()[0].get("project_missing_tools").is_none());
     }
 
     // The tools of the project profiles: a missing tool refuses the route for the projects whose commands start it,

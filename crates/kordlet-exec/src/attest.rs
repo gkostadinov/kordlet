@@ -7,7 +7,8 @@
 //! or `none`) and whether the node enforces egress. A provider whose configured key file is readable by group or
 //! others is refused, with the file's mode in the message. A route is attested at enrollment, when its CLI version
 //! changes, every 6 hours while idle, and after an `auth`, `model` or `env` failure; it is eligible only while its
-//! last attestation passed.
+//! last attestation passed. A refused route is attested again after a wait that doubles with each refusal in a row
+//! ([`refused_reattest_s`]), or, refused only for tools the node lacks, once one of them is installed.
 //!
 //! [`attest`] is pure: the driver runs the micro-request ([`AttestProbe`] in, [`Attestation`] out, through
 //! `Executor::attest`) and the canary, and hands over what it saw as a [`RouteProbe`].
@@ -49,10 +50,41 @@ pub const IDLE_REATTEST_S: i64 = 6 * 3600;
 /// attested again, and with `QuotaDispatch` it keeps the node from that provider's work until it is.
 pub const FAILED_REATTEST_S: i64 = 600;
 
+/// How long after a refusing attestation a route is probed again, when `streak` attestations in a row refused it:
+/// [`FAILED_REATTEST_S`] after the first, doubling with each further one, never more than [`IDLE_REATTEST_S`]. A cause
+/// that does not pass by itself (a login that expired, a canary the node always fails) is probed about a dozen times a
+/// day rather than every ten minutes.
+pub fn refused_reattest_s(streak: u32) -> i64 {
+    let doublings = streak.saturating_sub(1).min(16);
+    FAILED_REATTEST_S.saturating_mul(1 << doublings).min(IDLE_REATTEST_S)
+}
+
+/// The start of the reason of a tool the profile needs that the node lacks ([`attest`]).
+const TOOL_REASON: &str = "tool `";
+/// The end of the reason of too many projects lacking tools ([`attest_projects`]).
+const PROJECTS_REASON: &str = "projects lack tools";
+
 impl RouteAttestation {
     /// Whether this attestation refuses work: the route failed a check, or some project lacks a tool on the node.
     pub fn refuses(&self) -> bool {
         !self.eligible || !self.project_missing_tools.is_empty()
+    }
+
+    /// Whether it refuses only because the node lacks tools a project's profile needs: every other check passed. Only a
+    /// tool installed since can change that, which looking the tools up again tells without probing the route.
+    pub fn refused_for_tools_only(&self) -> bool {
+        self.refuses()
+            && self
+                .reasons
+                .iter()
+                .all(|r| r.starts_with(TOOL_REASON) || r.contains(PROJECTS_REASON))
+    }
+
+    /// Whether a tool this attestation found missing is present in `present` (the tools looked up again).
+    pub fn tool_arrived(&self, present: &BTreeMap<String, bool>) -> bool {
+        self.tools
+            .iter()
+            .any(|(tool, had)| !had && present.get(tool) == Some(&true))
     }
 }
 
@@ -144,7 +176,7 @@ pub fn attest(route: &Route, probe: &RouteProbe, required_tools: &[String], now_
     }
     for tool in required_tools {
         if probe.tools.get(tool) != Some(&true) {
-            reasons.push(format!("tool `{tool}` is missing"));
+            reasons.push(format!("{TOOL_REASON}{tool}` is missing"));
         }
     }
     // Kordlet's OS-profile canary says what a session under that profile can do. A route on the provider tool's own
@@ -213,7 +245,7 @@ pub fn attest_projects(
         let tools: std::collections::BTreeSet<&String> = missing.values().flatten().collect();
         let names: Vec<String> = tools.iter().map(|t| format!("`{t}`")).collect();
         a.reasons.push(format!(
-            "{} projects lack tools ({}) on this node",
+            "{} {PROJECTS_REASON} ({}) on this node",
             missing.len(),
             names.join(", ")
         ));
@@ -232,16 +264,31 @@ pub enum Trigger {
     Idle,
     /// After an `auth`, `model` or `env` failure on the route.
     Failure(String),
-    /// The last attestation refused the route ([`RouteAttestation::refuses`]) [`FAILED_REATTEST_S`] ago.
+    /// The last attestation refused the route ([`RouteAttestation::refuses`]) [`refused_reattest_s`] ago.
     Refused,
+    /// The last attestation refused the route only for tools the node lacked, and one of them is present now.
+    ToolArrived,
 }
 
-/// Whether a route is due for attestation: never attested, its CLI version changed, idle for 6 hours, its last
-/// attestation refused it 10 minutes ago, or it failed with a code of the `auth`, `model` or `env` class since.
+/// What a route's earlier refusals say about when it is attested again ([`due`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Refusals<'a> {
+    /// How many attestations in a row refused the route, the last one included.
+    pub streak: u32,
+    /// The tools as the node last looked them up, without probing the route, when it can: a route refused only for
+    /// tools is then attested again when one of them arrives, not on a timer.
+    pub tools_now: Option<&'a BTreeMap<String, bool>>,
+}
+
+/// Whether a route is due for attestation: never attested, its CLI version changed, idle for 6 hours, it failed with a
+/// code of the `auth`, `model` or `env` class since, or its last attestation refused it: after
+/// [`refused_reattest_s`] of the refusals in a row, or, refused only for tools while the node can look them up
+/// ([`Refusals::tools_now`]), once one of them is present.
 pub fn due(
     last: Option<&RouteAttestation>,
     cli_version: Option<&str>,
     failure_since: Option<&str>,
+    refusals: Refusals<'_>,
     now_s: i64,
 ) -> Option<Trigger> {
     let Some(last) = last else {
@@ -258,10 +305,13 @@ pub fn due(
     if now_s - last.at >= IDLE_REATTEST_S {
         return Some(Trigger::Idle);
     }
-    if last.refuses() && now_s - last.at >= FAILED_REATTEST_S {
-        return Some(Trigger::Refused);
+    if !last.refuses() {
+        return None;
     }
-    None
+    match refusals.tools_now {
+        Some(present) if last.refused_for_tools_only() => last.tool_arrived(present).then_some(Trigger::ToolArrived),
+        _ => (now_s - last.at >= refused_reattest_s(refusals.streak)).then_some(Trigger::Refused),
+    }
 }
 
 /// Whether a route may take work now: its last attestation passed.
@@ -397,22 +447,31 @@ mod tests {
     #[test]
     fn attestation_is_due_at_enrollment_on_a_new_cli_after_six_idle_hours_and_after_auth_failures() {
         let a = attest(&route(), &passing(), &[], 1000);
-        assert_eq!(due(None, None, None, 0), Some(Trigger::Enrollment));
-        assert_eq!(due(Some(&a), Some("2.1.0"), None, 1000 + 3600), None);
+        assert_eq!(due(None, None, None, Refusals::default(), 0), Some(Trigger::Enrollment));
         assert_eq!(
-            due(Some(&a), Some("2.2.0"), None, 1001),
+            due(Some(&a), Some("2.1.0"), None, Refusals::default(), 1000 + 3600),
+            None
+        );
+        assert_eq!(
+            due(Some(&a), Some("2.2.0"), None, Refusals::default(), 1001),
             Some(Trigger::CliVersionChanged)
         );
         assert_eq!(
-            due(Some(&a), Some("2.1.0"), None, 1000 + IDLE_REATTEST_S),
+            due(
+                Some(&a),
+                Some("2.1.0"),
+                None,
+                Refusals::default(),
+                1000 + IDLE_REATTEST_S
+            ),
             Some(Trigger::Idle)
         );
         assert_eq!(
-            due(Some(&a), None, Some("auth.login_expired"), 1001),
+            due(Some(&a), None, Some("auth.login_expired"), Refusals::default(), 1001),
             Some(Trigger::Failure("auth.login_expired".into()))
         );
         assert_eq!(
-            due(Some(&a), None, Some("code.tests_failed"), 1001),
+            due(Some(&a), None, Some("code.tests_failed"), Refusals::default(), 1001),
             None,
             "a code failure is not the route's"
         );
@@ -426,9 +485,24 @@ mod tests {
         probe.micro_request = Err("env.tool_missing".into());
         let refused = attest(&route(), &probe, &[], 1000);
         assert!(refused.refuses());
-        assert_eq!(due(Some(&refused), None, None, 1000 + FAILED_REATTEST_S - 1), None);
         assert_eq!(
-            due(Some(&refused), None, None, 1000 + FAILED_REATTEST_S),
+            due(
+                Some(&refused),
+                None,
+                None,
+                Refusals::default(),
+                1000 + FAILED_REATTEST_S - 1
+            ),
+            None
+        );
+        assert_eq!(
+            due(
+                Some(&refused),
+                None,
+                None,
+                Refusals::default(),
+                1000 + FAILED_REATTEST_S
+            ),
             Some(Trigger::Refused)
         );
         let mut tools = BTreeMap::new();
@@ -436,10 +510,90 @@ mod tests {
         let lacking = attest_projects(&route(), &passing(), &tools, 1000);
         assert!(lacking.eligible && lacking.refuses());
         assert_eq!(
-            due(Some(&lacking), None, None, 1000 + FAILED_REATTEST_S),
+            due(
+                Some(&lacking),
+                None,
+                None,
+                Refusals::default(),
+                1000 + FAILED_REATTEST_S
+            ),
             Some(Trigger::Refused)
         );
         let passed = attest(&route(), &passing(), &[], 1000);
-        assert_eq!(due(Some(&passed), None, None, 1000 + FAILED_REATTEST_S), None);
+        assert_eq!(
+            due(Some(&passed), None, None, Refusals::default(), 1000 + FAILED_REATTEST_S),
+            None
+        );
+    }
+
+    // REVIEW-FIXES-02: a route refused for a cause that does not pass by itself was probed every ten minutes forever.
+    // The wait now doubles with each refusal in a row, up to the six idle hours.
+    #[test]
+    fn a_route_refused_again_and_again_waits_twice_as_long_each_time_up_to_six_hours() {
+        assert_eq!(refused_reattest_s(0), FAILED_REATTEST_S);
+        assert_eq!(refused_reattest_s(1), FAILED_REATTEST_S);
+        assert_eq!(refused_reattest_s(2), 2 * FAILED_REATTEST_S);
+        assert_eq!(refused_reattest_s(4), 8 * FAILED_REATTEST_S);
+        assert_eq!(refused_reattest_s(7), IDLE_REATTEST_S);
+        assert_eq!(refused_reattest_s(u32::MAX), IDLE_REATTEST_S);
+        let mut probe = passing();
+        probe.micro_request = Err("auth.login_expired".into());
+        let refused = attest(&route(), &probe, &[], 1000);
+        assert!(!refused.refused_for_tools_only());
+        let third = Refusals {
+            streak: 3,
+            ..Refusals::default()
+        };
+        assert_eq!(
+            due(Some(&refused), None, None, third, 1000 + 4 * FAILED_REATTEST_S - 1),
+            None
+        );
+        assert_eq!(
+            due(Some(&refused), None, None, third, 1000 + 4 * FAILED_REATTEST_S),
+            Some(Trigger::Refused)
+        );
+    }
+
+    // REVIEW-FIXES-02: a route refused only for a missing tool is attested again when the tool arrives, which looking it
+    // up tells without probing the route; nothing else is due before the idle hours. Without a lookup, the backoff.
+    #[test]
+    fn a_route_refused_only_for_a_tool_is_attested_again_when_the_tool_arrives() {
+        let mut probe = passing();
+        probe.tools.insert("make".into(), false);
+        let needs = BTreeMap::from([("alpha".to_string(), vec!["make".to_string()])]);
+        let lacking = attest_projects(&route(), &probe, &needs, 1000);
+        assert!(lacking.refused_for_tools_only());
+        let whole = attest(&route(), &probe, &["make".into()], 1000);
+        assert!(!whole.eligible && whole.refused_for_tools_only());
+        let still = BTreeMap::from([("make".to_string(), false), ("npm".to_string(), true)]);
+        let arrived = BTreeMap::from([("make".to_string(), true), ("npm".to_string(), true)]);
+        for a in [&lacking, &whole] {
+            let looked = |present| Refusals {
+                streak: 1,
+                tools_now: Some(present),
+            };
+            assert_eq!(due(Some(a), None, None, looked(&still), 1000 + 5 * 3600), None);
+            assert_eq!(
+                due(Some(a), None, None, looked(&arrived), 1001),
+                Some(Trigger::ToolArrived)
+            );
+            assert_eq!(
+                due(Some(a), None, None, looked(&still), 1000 + IDLE_REATTEST_S),
+                Some(Trigger::Idle)
+            );
+        }
+        // A missing tool beside another cause is the backoff's, not the lookup's.
+        probe.canary.can_write_worktree = false;
+        let both = attest(&route(), &probe, &["make".into()], 1000);
+        assert!(!both.refused_for_tools_only());
+        let looked = Refusals {
+            streak: 1,
+            tools_now: Some(&arrived),
+        };
+        assert_eq!(due(Some(&both), None, None, looked, 1001), None);
+        assert_eq!(
+            due(Some(&both), None, None, looked, 1000 + FAILED_REATTEST_S),
+            Some(Trigger::Refused)
+        );
     }
 }

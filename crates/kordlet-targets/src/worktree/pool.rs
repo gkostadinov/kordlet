@@ -64,6 +64,31 @@ const IMPLEMENT: &str = "implement";
 /// enrolled repository; the entry's own `branch` is unpublished when its `unpublished` is true.
 const PENDING_BRANCHES: &str = "pending_branches";
 
+/// The registry field (a count) of the retention and governor passes in a row that could not put a finished warm
+/// worktree's branches into the enrolled repository.
+const PUBLISH_FAILURES: &str = "publish_failures";
+
+/// The registry field (seconds since the epoch) of the first of those passes.
+const PUBLISH_FAILING_SINCE: &str = "publish_failing_since";
+
+/// How long a finished warm worktree's branches may keep failing to publish, over at least [`PUBLISH_ATTEMPTS`]
+/// passes, before they are bundled. Under the free-space floor a pass runs before every claim, so the count alone
+/// would be reached in a minute.
+pub(crate) const PUBLISH_GRACE_S: f64 = 3600.0;
+
+/// The registry field (a list) of the branches of a warm worktree's path that were bundled into the worker's state
+/// ([`UNPUBLISHED_DIR`]) instead of published.
+const BUNDLED_BRANCHES: &str = "bundled_branches";
+
+/// How many passes in a row, over at least [`PUBLISH_GRACE_S`], may fail to publish a finished warm worktree's branches
+/// before they are bundled into the worker's state and the worktree may go. A target that is gone (the project's
+/// mirror, the enrolled repository) is bundled at once.
+pub(crate) const PUBLISH_ATTEMPTS: u64 = 3;
+
+/// Under the worker's state: `<project>/<branch>-<tip>.bundle`, the commits of attempt branches the enrolled repository
+/// could not take, beyond its branches as the project's mirror last fetched them.
+pub const UNPUBLISHED_DIR: &str = "unpublished-branches";
+
 /// Whether a finished warm worktree of `stage` is kept for the retention window: an implementation's (the card's next
 /// attempt and its lead turns reuse it, warm). A read-only stage's (a plan, a review, a brainstorm, an answer) and a
 /// gate checkout go as soon as they finish. An entry without a stage is kept, as before.
@@ -527,16 +552,11 @@ impl Workspace {
                 continue;
             }
             // A branch not yet in the enrolled repository (the entry's own, or an earlier attempt's at this path) keeps
-            // its worktree until it is.
-            let unpublished = entry.extra.get("unpublished") == Some(&serde_json::Value::Bool(true));
-            if unpublished || !pending_branches(&entry).is_empty() {
-                let still = self.warm_publish_all(&path, &entry, false);
-                if !still.is_empty() {
-                    report.unpublished.extend(still);
-                    owed.push(path.clone());
-                    kept.push((path, entry));
-                    continue;
-                }
+            // its worktree until it is, or until it is bundled into the worker's state ([`Self::warm_settle_owed`]).
+            if owes_branches(&entry) && self.warm_settle_owed(&path, &entry, &mut report, now_s) {
+                owed.push(path.clone());
+                kept.push((path, entry));
+                continue;
             }
             match self.warm_remove(&path) {
                 Some(true) => report.removed.push(path),
@@ -567,19 +587,13 @@ impl Workspace {
                 protected_paths: protected,
             };
             // A finished worktree whose branch (or an earlier attempt's at its path) is still owed to the enrolled
-            // repository is published before the governor may evict it; while it cannot be, it is kept like one in
-            // use, so its entry, the one record that retries the publish, is never forgotten with it.
+            // repository is published before the governor may evict it; while it cannot be (nor bundled yet), it is
+            // kept like one in use, so its entry, the one record that retries the publish, is never forgotten with it.
             for (path, entry) in &kept {
-                let unpublished = entry.extra.get("unpublished") == Some(&serde_json::Value::Bool(true));
-                if entry.finished_at.is_none()
-                    || owed.contains(path)
-                    || !(unpublished || !pending_branches(entry).is_empty())
-                {
+                if entry.finished_at.is_none() || owed.contains(path) || !owes_branches(entry) {
                     continue;
                 }
-                let still = self.warm_publish_all(path, entry, false);
-                if !still.is_empty() {
-                    report.unpublished.extend(still);
+                if self.warm_settle_owed(path, entry, &mut report, now_s) {
                     owed.push(path.clone());
                 }
             }
@@ -674,6 +688,206 @@ impl Workspace {
             });
         }
         mine.into_iter().chain(left).collect()
+    }
+
+    /// Settles what a finished warm worktree owes the enrolled repository before retention or the governor may remove
+    /// it; answers whether it must stay. Its branches are published when they can be. A pass that cannot is counted,
+    /// and the branches are named in the report ([`GcReport::unpublished`]) until [`PUBLISH_ATTEMPTS`] passes over
+    /// [`PUBLISH_GRACE_S`] have failed. From then on, or at once when the target is gone (the project's mirror or the enrolled
+    /// repository), each branch is bundled into the worker's state ([`UNPUBLISHED_DIR`], named in
+    /// [`GcReport::bundled`] and logged with its cause) and no longer keeps the worktree; it also stays in the mirror.
+    /// A branch no repository on this node can bundle keeps its worktree, the only copy left, and stays named.
+    fn warm_settle_owed(&self, path: &Path, entry: &Entry, report: &mut GcReport, now_s: f64) -> bool {
+        let still = self.warm_publish_all(path, entry, false);
+        if still.is_empty() {
+            if entry.extra.contains_key(PUBLISH_FAILURES) {
+                let _ = self.registry.record(WARM_WORKTREES, path, |e| {
+                    e.extra.remove(PUBLISH_FAILURES);
+                    e.extra.remove(PUBLISH_FAILING_SINCE);
+                });
+            }
+            return false;
+        }
+        let failures = entry
+            .extra
+            .get(PUBLISH_FAILURES)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            .saturating_add(1);
+        let since = entry
+            .extra
+            .get(PUBLISH_FAILING_SINCE)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(now_s);
+        let gone = self.publish_target_gone(entry);
+        if (failures < PUBLISH_ATTEMPTS || now_s - since < PUBLISH_GRACE_S) && gone.is_none() {
+            let _ = self.registry.record(WARM_WORKTREES, path, |e| {
+                e.extra.insert(PUBLISH_FAILURES.into(), failures.into());
+                e.extra.insert(PUBLISH_FAILING_SINCE.into(), since.into());
+            });
+            report.unpublished.extend(still);
+            return true;
+        }
+        let cause = gone.map_or_else(
+            || {
+                format!(
+                    "the enrolled repository refused it {failures} times in a row over {:.0} minutes",
+                    (now_s - since) / 60.0
+                )
+            },
+            str::to_string,
+        );
+        let mut settled: Vec<String> = Vec::new();
+        let mut left: Vec<String> = Vec::new();
+        for branch in still {
+            match self.warm_bundle_branch(entry, &branch) {
+                Ok(Some(file)) => {
+                    tracing::warn!(target: "kordlet::worktree", %branch, %cause, bundle = %file.display(), "an attempt's branch could not be put into the enrolled repository; it was bundled into the worker's state and stays in the project's mirror, so its worktree may go");
+                    report.bundled.push((branch.clone(), file));
+                    settled.push(branch);
+                }
+                Ok(None) => {
+                    tracing::info!(target: "kordlet::worktree", %branch, %cause, "an attempt's branch could not be put into the enrolled repository, but its commits are all on the enrolled repository's branches; its worktree may go");
+                    settled.push(branch);
+                }
+                Err(why) => {
+                    tracing::warn!(target: "kordlet::worktree", %branch, %cause, %why, "an attempt's branch could not be put into the enrolled repository nor bundled; its worktree is kept");
+                    left.push(branch);
+                }
+            }
+        }
+        let own = entry.extra.get("branch").and_then(serde_json::Value::as_str);
+        let _ = self.registry.record(WARM_WORKTREES, path, |e| {
+            e.extra.insert(PUBLISH_FAILURES.into(), failures.into());
+            if own.is_some_and(|b| settled.iter().any(|s| s == b)) {
+                e.extra.remove("unpublished");
+            }
+            let pending: Vec<String> = pending_branches(e)
+                .into_iter()
+                .filter(|b| !settled.contains(b))
+                .collect();
+            if pending.is_empty() {
+                e.extra.remove(PENDING_BRANCHES);
+            } else {
+                e.extra.insert(PENDING_BRANCHES.into(), pending.into());
+            }
+            let mut bundled: Vec<String> = e
+                .extra
+                .get(BUNDLED_BRANCHES)
+                .and_then(serde_json::Value::as_array)
+                .map(|l| {
+                    l.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for branch in &settled {
+                if !bundled.contains(branch) {
+                    bundled.push(branch.clone());
+                }
+            }
+            e.extra.insert(BUNDLED_BRANCHES.into(), bundled.into());
+        });
+        report.unpublished.extend(left.iter().cloned());
+        !left.is_empty()
+    }
+
+    /// Why the entry's branches can never reach the enrolled repository from here: the project's mirror (where they
+    /// live) or the enrolled repository is gone. `None` while both are there.
+    fn publish_target_gone(&self, entry: &Entry) -> Option<&'static str> {
+        let text = |k: &str| entry.extra.get(k).and_then(serde_json::Value::as_str);
+        let (project, root) = (text("project")?, text("root")?);
+        let mirror = self.cfg.state.join("projects").join(project).join("mirror.git");
+        if !mirror.join("HEAD").exists() {
+            Some("the project's mirror is gone")
+        } else if !Path::new(root).is_dir() {
+            Some("the enrolled repository is gone")
+        } else {
+            None
+        }
+    }
+
+    /// Bundles an attempt branch from the project's mirror, or from a mirror moved aside when the mirror no longer has
+    /// it, into [`UNPUBLISHED_DIR`]: the branch's commits beyond the enrolled repository's branches as that mirror last
+    /// fetched them (`--not --remotes=origin`), so a large project's history is not copied again. `Ok(None)` when it
+    /// has no such commit (nothing to keep); the error says why no repository here could bundle it.
+    fn warm_bundle_branch(&self, entry: &Entry, branch: &str) -> Result<Option<PathBuf>, String> {
+        let project = entry
+            .extra
+            .get("project")
+            .and_then(serde_json::Value::as_str)
+            .filter(|p| is_identifier(p))
+            .ok_or("the entry names no project")?;
+        if !branch.starts_with("codex/swarm-") || branch.contains("..") {
+            return Err("not an attempt branch".into());
+        }
+        let projects = self.cfg.state.join("projects").join(project);
+        let mut aside: Vec<PathBuf> = std::fs::read_dir(&projects)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("mirror.git.corrupt-"))
+            })
+            .collect();
+        aside.sort();
+        aside.reverse();
+        let mut sources = vec![projects.join("mirror.git")];
+        sources.extend(aside);
+        let reference = format!("refs/heads/{branch}");
+        let mut why = String::from("no mirror of the project on this node holds it");
+        for source in sources.iter().filter(|s| s.join("HEAD").exists()) {
+            self.git.harden(source, true);
+            let tip = match self.git.try_git(
+                source,
+                &["rev-parse", "--verify", "-q", &format!("{reference}^{{commit}}")],
+            ) {
+                Ok(out) if out.ok() && is_revision(out.text()) => out.text().to_string(),
+                _ => continue,
+            };
+            match self.git.try_git(
+                source,
+                &["rev-list", "--count", &reference, "--not", "--remotes=origin"],
+            ) {
+                Ok(out) if out.ok() && out.text() == "0" => return Ok(None),
+                Ok(out) if out.ok() => {}
+                _ => {
+                    why = format!("its commits could not be read in {}", source.display());
+                    continue;
+                }
+            }
+            let dir = self.cfg.state.join(UNPUBLISHED_DIR).join(project);
+            kordlet_proc::private_dir(&self.cfg.state.join(UNPUBLISHED_DIR))
+                .and_then(|()| kordlet_proc::private_dir(&dir))
+                .map_err(|e| format!("the bundle directory cannot be made: {e}"))?;
+            let file = dir.join(format!("{}-{}.bundle", branch.replace('/', "__"), &tip[..12]));
+            if file.is_file() {
+                return Ok(Some(file));
+            }
+            let partial = dir.join(format!("{}-{}.partial", branch.replace('/', "__"), &tip[..12]));
+            let made = self.git.run_unchecked(
+                source,
+                &[
+                    "bundle",
+                    "create",
+                    "-q",
+                    &path_arg(&partial),
+                    &reference,
+                    "--not",
+                    "--remotes=origin",
+                ],
+                Duration::from_secs(600),
+            );
+            if made.is_ok_and(|o| o.ok()) && std::fs::rename(&partial, &file).is_ok() {
+                return Ok(Some(file));
+            }
+            let _ = std::fs::remove_file(&partial);
+            why = format!("git could not bundle it from {}", source.display());
+        }
+        Err(why)
     }
 
     /// [`Self::warm_publish_branch`] for one named branch of the entry's project.
@@ -778,6 +992,11 @@ impl Workspace {
             .then(|| BareMirror::open(self.git.clone(), &path, root).ok())
             .flatten()
     }
+}
+
+/// Whether a warm worktree's entry still owes the enrolled repository a branch: its own, or an earlier attempt's.
+fn owes_branches(entry: &Entry) -> bool {
+    entry.extra.get("unpublished") == Some(&serde_json::Value::Bool(true)) || !pending_branches(entry).is_empty()
 }
 
 /// The branches earlier attempts left unpublished at a warm worktree's path ([`PENDING_BRANCHES`]).

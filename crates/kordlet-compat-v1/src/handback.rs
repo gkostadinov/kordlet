@@ -9,7 +9,9 @@
 //!    to end; an entry holding a v1 merge step only while that step runs, [`crate::mirror_map::landing::in_flight`]),
 //!    and while any merge or deploy step runs, under any policy and with no flag on (a publication or deploy critical
 //!    section; a queued one is carried, [`critical_running_in`]), and while an artifact the journal names is missing from
-//!    the store, which the mirror would fail on only after the release ([`crate::mirror::missing_artifacts`]). An attempt's state is derived as the expiry derives it ([`kordlet_domain::lease::attempt_state`] at
+//!    the store, which the mirror would fail on only after the release ([`crate::mirror::missing_artifacts`]), and
+//!    while the mirror database cannot be built and checked at all ([`crate::mirror::dry_run`], in a scratch
+//!    directory: rows of a table v1 does not create, a mismatch, a mirror directory that cannot be written). An attempt's state is derived as the expiry derives it ([`kordlet_domain::lease::attempt_state`] at
 //!    the handback's time): a running step past its lease deadline but inside its partition grace (`PartitionGrace`)
 //!    or its suspension (`Slots`) is still live on its worker, and v1, which knows only its own lease, would expire it
 //!    and dispatch the step again while the worker still runs it;
@@ -134,6 +136,9 @@ pub fn handback(journal: &Journal, opts: &HandbackOpts) -> Result<HandbackReport
     refuse_landing_in_flight(journal)?;
     refuse_critical_running(journal)?;
     refuse_missing_artifacts(journal)?;
+    // The mirror is built once before the release, so a build that fails for a reason the release does not change
+    // refuses here, with the authority still held, rather than after it with no mirror for v1.
+    mirror::dry_run(journal, &opts.mirror)?;
     let (released_epoch, mapped_events, held_leases) = match release(journal, opts)? {
         Some((epoch, mapped, held)) => (Some(epoch), mapped, held),
         None => (None, 0, 0),

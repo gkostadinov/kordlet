@@ -151,7 +151,7 @@ The v1 controller keys the scheduler and the services read, verbatim.
 | `router` | a table |
 | `runtime_preflight` | a table |
 | `session_history` | a table |
-| `steer_limit` | a whole number |
+| `steer_limit` | a whole number from 1 to 100 |
 | `usage` | a table |
 
 ## `[projects.<id>]` keys

@@ -2256,6 +2256,90 @@ mod tests {
         );
     }
 
+    /// A finished warm implementation whose branch the enrolled repository refuses (its ref locked) and the time it
+    /// finished.
+    fn refused_warm_branch(rig: &Rig) -> (PathBuf, PathBuf, TsUs) {
+        let job = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(rig), &rig.art)
+            .unwrap();
+        let card = job.path().to_path_buf();
+        commit(&job, "feature.txt", "done\n");
+        drop(job);
+        let refs = rig.repo.path().join(".git/refs/heads/codex");
+        std::fs::create_dir_all(&refs).unwrap();
+        let ref_lock = refs.join("swarm-worker-1-j1-attempt-1.lock");
+        std::fs::write(&ref_lock, "").unwrap();
+        let now = kordlet_proc::clock::wall_us();
+        assert_eq!(rig.ws.finish("j1", now).unpublished.len(), 1);
+        (card, ref_lock, now)
+    }
+
+    // REVIEW-FIXES-02: a branch the enrolled repository keeps refusing (here a locked ref; live, the owner has that
+    // branch checked out) pinned its warm worktree forever, and under the floor the node stayed `capacity.disk_low`.
+    // Now, after the passes and the grace, the branch's own commits are bundled into the worker's state, the report
+    // names the bundle, and the worktree is evicted; the branch also stays in the project's mirror.
+    #[test]
+    fn a_branch_the_enrolled_repository_keeps_refusing_is_bundled_and_its_worktree_evicted() {
+        let mut rig = rig(false);
+        let branch = "codex/swarm-worker-1-j1-attempt-1";
+        let (card, _lock, now) = refused_warm_branch(&rig);
+        rig.ws.cfg.min_free_bytes = u64::MAX / 4;
+        let policy = GcPolicy::from_config(rig.ws.config(), false);
+        let at = |minutes: i64| TsUs(now.0 + minutes * 60_000_000);
+        // Passes inside the hour: named, kept.
+        for minutes in [10, 20, 30, 60] {
+            let report = rig.ws.gc(&policy, at(minutes));
+            assert!(report.bundled.is_empty() && card.is_dir(), "{report:?}");
+            assert_eq!(report.unpublished, vec![branch.to_string()]);
+        }
+        // An hour after the first refusal: bundled, then evicted.
+        let report = rig.ws.gc(&policy, at(75));
+        assert_eq!(report.bundled.len(), 1, "{report:?}");
+        assert!(report.unpublished.is_empty(), "{report:?}");
+        assert!(report.removed.contains(&card), "{report:?}");
+        let (named, bundle) = &report.bundled[0];
+        assert_eq!(named, branch);
+        assert!(bundle.starts_with(rig.ws.cfg.state.join("unpublished-branches").join("demo")));
+        let git = rig.ws.git();
+        let file = bundle.to_string_lossy().into_owned();
+        assert!(git.try_git(rig.repo.path(), &["bundle", "verify", &file]).unwrap().ok());
+        let heads = git.git(rig.repo.path(), &["bundle", "list-heads", &file]).unwrap();
+        assert!(
+            heads.text().contains(&format!("refs/heads/{branch}")),
+            "{}",
+            heads.text()
+        );
+        assert!(
+            !rig.ws
+                .registry()
+                .load(WARM_WORKTREES)
+                .contains_key(&card.to_string_lossy().into_owned())
+        );
+        let mirror = rig.ws.cfg.state.join("projects/demo/mirror.git");
+        assert!(
+            git.try_git(&mirror, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+                .unwrap()
+                .ok(),
+            "the branch stays in the mirror"
+        );
+    }
+
+    // REVIEW-FIXES-02: once the enrolled repository is gone (moved or unenrolled) no pass can ever publish; the branch
+    // is bundled at the first pass and its worktree goes, with the cause logged.
+    #[test]
+    fn a_branch_whose_enrolled_repository_is_gone_is_bundled_at_once() {
+        let rig = rig(false);
+        let (card, _lock, now) = refused_warm_branch(&rig);
+        std::fs::remove_dir_all(rig.repo.path()).unwrap();
+        let mut policy = GcPolicy::from_config(rig.ws.config(), true);
+        policy.pressure = true;
+        let report = rig.ws.gc(&policy, TsUs(now.0 + 1));
+        assert_eq!(report.bundled.len(), 1, "{report:?}");
+        assert!(report.removed.contains(&card), "{report:?}");
+        assert!(report.bundled[0].1.is_file());
+    }
+
     #[test]
     fn disk_pressure_removes_only_finished_checkouts_and_names_the_numbers_when_it_stays_low() {
         let rig = rig(false);

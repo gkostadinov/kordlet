@@ -1,0 +1,11 @@
+# Rust tests added by work package REVIEW-FIXES-02 (a warm worktree's branch the enrolled repository keeps refusing, or whose repository is gone, is bundled into the worker's state and its worktree evicted, and the retention pass's unpublished and bundled branches reach the worker's log; a handback dry-runs its mirror before it releases the authority; a refused route is probed again after a doubling wait, and one refused only for a tool once the tool is installed; only the quota ledger lets a reading with no reset lapse; `steer_limit` outside 1 to 100 is refused at load), per crate. See docs/v2/README.md.
+package = "REVIEW-FIXES-02"
+
+[added]
+kordlet-api = 1
+kordlet-cli = 1
+kordlet-compat-v1 = 1
+kordlet-domain = 1
+kordlet-exec = 2
+kordlet-targets = 2
+kordlet-worker = 2

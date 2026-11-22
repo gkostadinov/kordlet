@@ -377,7 +377,8 @@ enum Kind {
     StringArray,
     Str,
     Number,
-    Integer,
+    /// A whole number from 1 to `kordlet_domain::config::MAX_STEER_LIMIT`: the steering cap.
+    SteerCap,
     Any,
 }
 
@@ -389,7 +390,7 @@ impl Kind {
             Kind::StringArray => "an array of strings",
             Kind::Str => "a string",
             Kind::Number => "a number",
-            Kind::Integer => "a whole number",
+            Kind::SteerCap => "a whole number from 1 to 100",
             Kind::Any => "a value",
         }
     }
@@ -403,7 +404,9 @@ impl Kind {
                 .is_some_and(|items| items.iter().all(toml::Value::is_str)),
             Kind::Str => value.is_str(),
             Kind::Number => value.is_integer() || value.is_float(),
-            Kind::Integer => value.is_integer(),
+            Kind::SteerCap => value
+                .as_integer()
+                .is_some_and(|n| (1..=kordlet_domain::config::MAX_STEER_LIMIT as i64).contains(&n)),
             Kind::Any => true,
         }
     }
@@ -429,8 +432,9 @@ const POLICY: &[(&str, Kind)] = &[
     ("router", Kind::Table),
     ("runtime_preflight", Kind::Table),
     ("session_history", Kind::Table),
-    // `SteerLimit`: the steering cap per job (`kordlet_domain::config::steer_limit`, clamped to 1..=100); v1 had none.
-    ("steer_limit", Kind::Integer),
+    // `SteerLimit`: the steering cap per job (`kordlet_domain::config::steer_limit`), 1 to 100; v1 had none. A value
+    // outside that is refused at load rather than clamped or dropped in silence by the deciders.
+    ("steer_limit", Kind::SteerCap),
     ("usage", Kind::Table),
 ];
 
@@ -1909,7 +1913,22 @@ mod tests {
             kordlet_domain::config::steer_limit(&kordlet_types::Flags::default(), &d),
             kordlet_domain::config::V1_STEER_LIMIT
         );
-        for bad in ["steer_limit = 2.5", "steer_limit = \"25\""] {
+        // REVIEW-FIXES-02: zero and negative caps were accepted, then clamped to 1 or dropped for v1's 10 in silence by
+        // the deciders, and a cap past 100 was cut to 100; each is now refused at load with its place.
+        let top = format!("{}[policy]\nsteer_limit = 100\n", minimal());
+        assert_eq!(
+            kordlet_domain::config::steer_limit(&on, &parse(&top).expect("parses").domain_config()),
+            100
+        );
+        let one = format!("{}[policy]\nsteer_limit = 1\n", minimal());
+        assert!(parse(&one).is_ok());
+        for bad in [
+            "steer_limit = 2.5",
+            "steer_limit = \"25\"",
+            "steer_limit = 0",
+            "steer_limit = -3",
+            "steer_limit = 101",
+        ] {
             assert_eq!(
                 key_of(&rejected(&format!("{}[policy]\n{bad}\n", minimal()))),
                 "policy.steer_limit",

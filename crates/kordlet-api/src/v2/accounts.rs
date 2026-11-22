@@ -17,8 +17,11 @@ use crate::auth::identity::Identity;
 use crate::errors::{ApiError, json_reply};
 use crate::state::AppState;
 
-/// An account document as the API answers it at `now_s` (Unix seconds).
-pub fn answer_of(doc: &Value, now_s: i64) -> AccountAnswer {
+/// An account document as the API answers it at `now_s` (Unix seconds). With `ledger` (`QuotaDispatch` on) the
+/// windows' price and surplus are read as the ledger's admission reads them ([`Window::at_ledger`]); off, as before
+/// ([`Window::at`]).
+pub fn answer_of(doc: &Value, now_s: i64, ledger: bool) -> AccountAnswer {
+    let as_of = |w: Window| if ledger { w.at_ledger(now_s) } else { w.at(now_s) };
     let s = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let owner_reserve = doc.get("owner_reserve_pct").and_then(Value::as_f64).unwrap_or(0.0);
     let windows = doc
@@ -40,11 +43,11 @@ pub fn answer_of(doc: &Value, now_s: i64) -> AccountAnswer {
                         .unwrap_or(0.0),
                     source: w.get("source").and_then(Value::as_str).map(str::to_string),
                     scarcity_price: {
-                        let w = Window::of(doc, name).at(now_s);
+                        let w = as_of(Window::of(doc, name));
                         w.utilization_pct.map(|_| scarcity_price(&w, now_s))
                     },
                     surplus_pct: {
-                        let w = Window::of(doc, name).at(now_s);
+                        let w = as_of(Window::of(doc, name));
                         w.utilization_pct.map(|_| surplus_pct(&w, owner_reserve, now_s))
                     },
                 })
@@ -75,12 +78,13 @@ async fn get_accounts(State(state): State<AppState>, caller: Identity) -> Result
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let ledger = state.controller.config().flags.on(kordlet_types::Flag::QuotaDispatch);
     let accounts: Vec<AccountAnswer> = state
         .controller
         .live()
         .docs_of(&KIND)
         .into_iter()
-        .map(|d| answer_of(&d.doc, now_s))
+        .map(|d| answer_of(&d.doc, now_s, ledger))
         .collect();
     Ok(json_reply(
         StatusCode::OK,
@@ -118,6 +122,7 @@ mod tests {
                     "source": "provider"},
                 "seven_day": {"utilization_pct": null, "reset_at": null, "reservations": {}}}}),
             1_800_000_000 - 9000,
+            false,
         );
         let five = a.windows.iter().find(|w| w.name == "five_hour").unwrap();
         assert_eq!(five.reserved_pct, 7.5);
@@ -135,5 +140,18 @@ mod tests {
             "unknown stays unknown"
         );
         assert!(a.spend_caps.is_empty(), "a subscription has no dollar caps");
+    }
+
+    // REVIEW-FIXES-02: with `QuotaDispatch` off the view reads a reading with no reset as before (it holds); on, as the
+    // ledger's admission reads it (it lapses after the rejection probe time).
+    #[test]
+    fn a_reading_with_no_reset_lapses_in_the_view_only_with_the_ledger_on() {
+        let doc = json!({"id": "max", "owner_reserve_pct": 15.0, "windows": {
+            "five_hour": {"utilization_pct": 40.0, "observed_at": 1_000, "reservations": {}}}});
+        let later = 1_000 + kordlet_domain::sched::quota::REJECTION_PROBE_S;
+        let off = answer_of(&doc, later, false);
+        assert!(off.windows[0].scarcity_price.is_some(), "flag off: as before");
+        let on = answer_of(&doc, later, true);
+        assert_eq!(on.windows[0].scarcity_price, None, "flag on: as the ledger reads it");
     }
 }

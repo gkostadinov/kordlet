@@ -87,6 +87,35 @@ mod tests {
             );
         }
 
+        // REVIEW-FIXES-02: any other deterministic failure of the mirror (here a token vault SQLite cannot read; live,
+        // rows of a table v1 does not create or a mismatch) came after the release too, and left the journal released
+        // with no mirror. The handback now builds the mirror once in a scratch directory first and releases nothing.
+        #[test]
+        fn a_handback_whose_mirror_cannot_be_built_refuses_before_it_releases_anything() {
+            let (_v1, dir, j) = imported();
+            j.writer()
+                .submit(|tx| tx.authority_acquire("rust-controller", TsUs(T0)))
+                .wait()
+                .unwrap();
+            let vault = kordlet_compat_v1::tokens::TokenVault::default_path(dir.path());
+            std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
+            std::fs::write(&vault, vec![0x5a; 8192]).unwrap();
+            let head = j.readers().head().unwrap().unwrap().seq;
+            match handback::handback(&j, &handback_opts()) {
+                Err(HandbackError::Mirror(_)) => {}
+                other => panic!("expected a refusal, got {:?}", other.map(|r| r.released_epoch)),
+            }
+            assert_eq!(j.readers().head().unwrap().unwrap().seq, head, "nothing journaled");
+            assert!(authority_held(&j), "the authority is still held");
+            assert!(!mirror::mirror_dir(dir.path()).join(MIRROR_DB).exists());
+            // Once the vault is readable, the same handback goes through and leaves no scratch behind.
+            std::fs::remove_file(&vault).unwrap();
+            let report = handback::handback(&j, &handback_opts()).unwrap();
+            assert!(report.released_epoch.is_some());
+            assert!(report.mirror.path.is_file());
+            assert!(!mirror::mirror_dir(dir.path()).join(mirror::DRY_RUN_DIR).exists());
+        }
+
         // `sqlite_sequence` has no unique key: written with `INSERT OR REPLACE` beside the row SQLite made itself, the
         // journal's cursor sat in a second row the counter never read, and v1 went on from its highest row.
         #[test]

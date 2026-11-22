@@ -180,6 +180,30 @@ pub fn build(journal: &Journal, opts: &MirrorOpts) -> Result<MirrorReport, Mirro
 
 /// [`build`] into another directory.
 pub fn build_into(journal: &Journal, dir: &Path, opts: &MirrorOpts) -> Result<MirrorReport, MirrorError> {
+    build_in(journal, dir, opts, true)
+}
+
+/// The scratch directory of [`dry_run`], inside the mirror directory.
+pub const DRY_RUN_DIR: &str = "dry-run";
+
+/// Builds and checks the mirror database of `journal` as [`build`] would, in a scratch directory inside the mirror
+/// directory ([`DRY_RUN_DIR`]), then removes it; the mirror itself is not touched. Asked before the handback releases
+/// the authority, so a build that fails for a reason the release does not change (rows of a table v1 does not create, a
+/// mismatch, a mirror directory that cannot be written) refuses the handback instead of leaving it released with no
+/// mirror. The artifacts are neither linked nor read here: [`missing_artifacts`] checks them once, and the real build
+/// links them; node credentials are not copied either.
+pub fn dry_run(journal: &Journal, opts: &MirrorOpts) -> Result<(), MirrorError> {
+    let mirror = mirror_dir(journal.dir());
+    kordlet_proc::private_dir(&mirror)?;
+    let scratch = mirror.join(DRY_RUN_DIR);
+    let _ = std::fs::remove_dir_all(&scratch);
+    let built = build_in(journal, &scratch, opts, false).map(|_| ());
+    let _ = std::fs::remove_dir_all(&scratch);
+    built
+}
+
+/// [`build_into`]; without `full` the artifacts are not linked nor the node credentials copied ([`dry_run`]).
+fn build_in(journal: &Journal, dir: &Path, opts: &MirrorOpts, full: bool) -> Result<MirrorReport, MirrorError> {
     let read = journal.readers();
     let watermark = read.head()?.map_or(0, |h| h.seq);
     let mut rows = manifest::journal_rows(journal, &opts.pragmas)?;
@@ -247,8 +271,11 @@ pub fn build_into(journal: &Journal, dir: &Path, opts: &MirrorOpts) -> Result<Mi
     }
     let manifest = manifest::manifest_of(&rows);
     drop(rows);
-    let artifacts = link_artifacts(journal, dir)?;
-    let node_credentials = copy_credentials(journal.dir(), dir)?;
+    let (artifacts, node_credentials) = if full {
+        (link_artifacts(journal, dir)?, copy_credentials(journal.dir(), dir)?)
+    } else {
+        (0, 0)
+    };
     let path = dir.join(MIRROR_DB);
     // The checkpoint above left no WAL, so the old mirror's companions go and the file is replaced in one rename
     // (POSIX); Windows cannot rename over a file, so there the old one is removed first.
