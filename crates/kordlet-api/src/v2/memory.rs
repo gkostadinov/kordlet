@@ -512,4 +512,59 @@ mod tests {
         let too_many = vec![row(1); kordlet_memory::import::history::MAX_ROWS + 1];
         assert!(matches!(import_history(&mem, &too_many), Err(ApiError::BadRequest(_))));
     }
+
+    // MEMORY-API-TYPES-01: what the memory routes answer reads back as the typed shapes of
+    // `kordlet_types::api::memory`: a fact, a note, a preference, an owner action on a fact and an import.
+    #[test]
+    fn the_answers_match_the_typed_memory_shapes() {
+        use kordlet_types::api::memory::{FactAction, HistoryImport, MemoryFact, MemoryNote, Preference};
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Memory::new(kordlet_memory::schema::open(&dir.path().join("memory.db")).unwrap());
+        let notes = [NoteFile {
+            name: "build.md".into(),
+            bytes: b"- The build uses cargo\n".to_vec(),
+            modified_us: 1_000,
+        }];
+        kordlet_memory::import::knowledge::import_notes(&mem, "notes", &notes, &Scope::Global, 2_000).unwrap();
+        let facts = mem
+            .query(
+                &Principal::Owner,
+                &Scope::Global,
+                None,
+                AsOf {
+                    system: 3_000,
+                    world: 3_000,
+                },
+            )
+            .unwrap();
+        let fact: MemoryFact = serde_json::from_value(fact_json(&facts[0])).unwrap();
+        assert_eq!(fact.statement, "The build uses cargo");
+        assert_eq!(fact.scope, "global");
+        let note = kordlet_memory::facts::Note {
+            id: "N-1".into(),
+            scope: Scope::Global,
+            subject: "build".into(),
+            text: "uses cargo".into(),
+            author: "owner".into(),
+            at_us: 5,
+        };
+        let back: MemoryNote = serde_json::from_value(note_json(&note)).unwrap();
+        assert_eq!(back.author, "owner");
+        let pref = kordlet_memory::continuity::StoredPreference {
+            id: "P-1".into(),
+            scope: Scope::Global,
+            quote: "always run the tests".into(),
+            source: "chat:1".into(),
+            status: "unconfirmed".into(),
+            fact_id: None,
+            at_us: 7,
+        };
+        let back: Preference = serde_json::from_value(preference_json(&pref)).unwrap();
+        assert_eq!(back.status, "unconfirmed");
+        let done: FactAction =
+            serde_json::from_value(invalidate_fact(&mem, &fact.id, "moved", 4_000).unwrap()).unwrap();
+        assert_eq!((done.status.as_str(), done.tombstone), ("invalidated", None));
+        let imported: HistoryImport = serde_json::from_value(import_history(&mem, &[row(1)]).unwrap()).unwrap();
+        assert_eq!(imported.added, 1);
+    }
 }

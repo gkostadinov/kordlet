@@ -1,0 +1,5 @@
+# Rust tests added by work package MEMORY-API-TYPES-01 (the typed shapes of /api/v2/memory/* in kordlet-types, checked against what the memory routes answer), per crate; counted on every Unix platform.
+package = "MEMORY-API-TYPES-01"
+
+[added]
+kordlet-api = 1
