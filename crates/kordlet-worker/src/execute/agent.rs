@@ -777,12 +777,16 @@ impl WorkerHost {
         let cwd = checkout.path().to_path_buf();
         let base = checkout.base().to_string();
         let git = self.workspace.git();
-        let marker = git_marker(&cwd).ok_or_else(|| {
-            marker_changed(
-                "Job must use its worker-created Git worktree metadata",
-                "reference_mismatch",
-            )
-        })?;
+        // The `.git` file must still name the Git directory the worker checked when it made or took the worktree (its
+        // Git commands are pinned to that one anyway): it is the record a confined session's check compares with.
+        let marker = git_marker(&cwd)
+            .filter(|m| checkout.names_checked_git_dir(m))
+            .ok_or_else(|| {
+                marker_changed(
+                    "Job must use its worker-created Git worktree metadata",
+                    "reference_mismatch",
+                )
+            })?;
         let head = |c: &Path| git.git(c, &["rev-parse", "HEAD"]).map(|o| o.text().trim().to_string());
         let brainstorm_head = if stage == "brainstorm" {
             Some(head(&cwd).map_err(|e| self.failure(&e))?)
@@ -897,10 +901,16 @@ impl WorkerHost {
             }
             checkout.check_merge_resolution(true).map_err(|e| self.failure(&e))?;
         } else if matches!(stage, "plan" | "review" | "answer" | "brainstorm") {
-            // `--ignore-submodules=dirty`: nothing runs inside a nested repository or submodule the session filled (its
-            // own configuration could name a filter); a submodule moved to another commit still shows.
+            // After a confined session, `--ignore-submodules=dirty`: nothing runs inside a nested repository or
+            // submodule the session filled (its own configuration could name a filter); a submodule moved to another
+            // commit still shows. An unconfined session's check is exactly v1's.
+            let status: &[&str] = if confined_pin.is_some() {
+                &["status", "--porcelain", "--ignore-submodules=dirty"]
+            } else {
+                &["status", "--porcelain"]
+            };
             let dirty = git
-                .git(&cwd, &["status", "--porcelain", "--ignore-submodules=dirty"])
+                .git(&cwd, status)
                 .map(|o| !o.text().trim().is_empty())
                 .map_err(|e| self.failure(&e))?;
             let moved = match &brainstorm_head {
@@ -5601,11 +5611,31 @@ pub(crate) mod tests {
         assert!(seen[0].schema.is_some(), "the review verdict schema is passed");
     }
 
-    // A read-only stage's check of its checkout never runs anything inside a submodule the session filled: there the
-    // submodule's own configuration names a clean filter, which would run as the worker.
+    // After a confined session a read-only stage's check of its checkout never runs anything inside a submodule the
+    // session filled: there the submodule's own configuration names a clean filter, which would run as the worker.
     #[cfg(unix)]
     #[test]
-    fn a_read_only_stage_check_runs_nothing_inside_a_submodule_the_session_filled() {
+    fn a_read_only_stage_check_runs_nothing_inside_a_submodule_a_confined_session_filled() {
+        let (result, filter_ran) = read_only_check_with_a_filled_submodule(true);
+        assert!(!filter_ran, "the submodule's filter never ran");
+        assert_eq!(result["ok"], true, "{result}");
+    }
+
+    // SANDBOX-SOCKETS-01: an unconfined session's read-only check is exactly v1's (`git status --porcelain`, no
+    // `--ignore-submodules=dirty`): the change it made inside the submodule's work tree is seen and the stage rejected,
+    // as v1 rejects it. Before, the confined session's flag was added for every session.
+    #[cfg(unix)]
+    #[test]
+    fn an_unconfined_read_only_stage_keeps_v1s_check_of_a_filled_submodule() {
+        let (result, _) = read_only_check_with_a_filled_submodule(false);
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["error"], "readonly_modified", "{result}");
+    }
+
+    /// A review whose session fills a submodule the base records with a repository whose clean filter leaves a
+    /// marker, and changes a file in it: the stage's result, and whether the filter ran.
+    #[cfg(unix)]
+    fn read_only_check_with_a_filled_submodule(confined_host: bool) -> (Value, bool) {
         use std::os::unix::fs::PermissionsExt;
         let outside = tempfile::tempdir().unwrap();
         let marker = outside.path().join("filter-ran");
@@ -5647,7 +5677,11 @@ pub(crate) mod tests {
                 text: "{\"approved\": true, \"summary\": \"ok\"}".into(),
                 ..Script::default()
             },
-            |_| {},
+            |host| {
+                if confined_host {
+                    confined(host);
+                }
+            },
         );
         let root = rig.repo.path();
         git(
@@ -5657,8 +5691,7 @@ pub(crate) mod tests {
         git(root, &["commit", "-q", "-m", "submodule"]);
         let head = git(root, &["rev-parse", "HEAD"]);
         let result = rig.run(rig.job("review", json!({"workspace": {"base_commit": head}})));
-        assert!(!marker.exists(), "the submodule's filter never ran");
-        assert_eq!(result["ok"], true, "{result}");
+        (result, marker.exists())
     }
 
     #[test]

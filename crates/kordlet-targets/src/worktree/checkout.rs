@@ -402,8 +402,8 @@ pub struct Git {
     /// whose Git commands run hardened ([`Git::harden`]).
     hardened: Arc<Mutex<BTreeMap<String, bool>>>,
     /// Worktrees whose Git commands name their Git directory, common directory and work tree outright
-    /// ([`Git::pin`]), whatever their `.git` file says.
-    pins: Arc<Mutex<BTreeMap<String, EnvPin>>>,
+    /// ([`Git::pin`]), whatever their `.git` file says: per worktree the pins held, the latest one in force.
+    pins: Arc<Mutex<BTreeMap<String, Vec<EnvPin>>>>,
     cancel: CancelToken,
     redact: Redactor,
 }
@@ -429,11 +429,13 @@ struct EnvPin {
     token: u64,
 }
 
-/// Holds a worktree's Git commands to the Git directory the worker checked ([`Git::pin`]) until it is dropped; a
-/// later pin of the same worktree is never removed by an earlier guard.
+/// Holds a worktree's Git commands to the Git directory the worker checked ([`Git::pin`]) until it is dropped. The
+/// latest pin held is in force; dropping a guard removes its own pin only, so a later pin is never removed by an
+/// earlier guard, and an earlier one (the checkout's own, held for the whole job) is in force again once a later one
+/// (a confined session's) goes.
 #[derive(Debug)]
 pub struct PinGuard {
-    pins: Arc<Mutex<BTreeMap<String, EnvPin>>>,
+    pins: Arc<Mutex<BTreeMap<String, Vec<EnvPin>>>>,
     key: String,
     token: u64,
 }
@@ -441,9 +443,12 @@ pub struct PinGuard {
 impl Drop for PinGuard {
     fn drop(&mut self) {
         if let Ok(mut pins) = self.pins.lock()
-            && pins.get(&self.key).is_some_and(|p| p.token == self.token)
+            && let Some(held) = pins.get_mut(&self.key)
         {
-            pins.remove(&self.key);
+            held.retain(|p| p.token != self.token);
+            if held.is_empty() {
+                pins.remove(&self.key);
+            }
         }
     }
 }
@@ -520,15 +525,12 @@ impl Git {
         let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let key = work_tree.to_string_lossy().into_owned();
         if let Ok(mut pins) = self.pins.lock() {
-            pins.insert(
-                key.clone(),
-                EnvPin {
-                    git_dir: git_dir.to_path_buf(),
-                    common_dir: common_dir.to_path_buf(),
-                    confined,
-                    token,
-                },
-            );
+            pins.entry(key.clone()).or_default().push(EnvPin {
+                git_dir: git_dir.to_path_buf(),
+                common_dir: common_dir.to_path_buf(),
+                confined,
+                token,
+            });
         }
         PinGuard {
             pins: self.pins.clone(),
@@ -537,13 +539,13 @@ impl Git {
         }
     }
 
-    /// The pinned worktree `root` lies in, with its pin.
+    /// The pinned worktree `root` lies in, with the pin in force there (the latest one held).
     fn pinned(&self, root: &Path) -> Option<(String, EnvPin)> {
         let text = root.to_string_lossy();
         self.pins.lock().ok().and_then(|pins| {
             pins.iter()
-                .find(|(dir, _)| within(&text, dir))
-                .map(|(dir, pin)| (dir.clone(), pin.clone()))
+                .filter(|(dir, _)| within(&text, dir))
+                .find_map(|(dir, held)| held.last().map(|pin| (dir.clone(), pin.clone())))
         })
     }
 
@@ -1054,6 +1056,10 @@ pub struct Checkout {
     pub(crate) owner: Option<PathBuf>,
     /// Whether this worktree was placed in the owner's checkout (v1 `_is_owner_worktree`).
     pub(crate) owner_worktree: bool,
+    /// The worktree as the worker checked it when it was made or taken ([`PinnedGit::check`]).
+    pub(crate) pinned: PinnedGit,
+    /// Holds every Git command of the job in the worktree to [`Checkout::pinned`] ([`Git::pin`]).
+    pub(crate) _pin: PinGuard,
     pub(crate) _guard: Guard,
     /// The lock of a warm worktree (`WarmWorktrees`), held while the attempt runs in it.
     pub(crate) _warm_guard: Option<Guard>,
@@ -1071,6 +1077,21 @@ impl Checkout {
     /// The worktree directory.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+    /// The worktree's Git directory (`<common>/worktrees/<name>`) as the worker checked it when it made or took the
+    /// worktree; the job's Git commands there are pinned to it.
+    pub fn git_dir(&self) -> &Path {
+        &self.pinned.git_dir
+    }
+    /// The repository the worktree belongs to (its common Git directory), as checked with [`Checkout::git_dir`].
+    pub fn common_dir(&self) -> &Path {
+        &self.pinned.common
+    }
+    /// Whether `dotgit` (the worktree's `.git` file as read now) still names [`Checkout::git_dir`], with a `commondir`
+    /// and a `gitdir` that lead back: the worktree is still the one the worker made or took.
+    pub fn names_checked_git_dir(&self, dotgit: &[u8]) -> bool {
+        PinnedGit::inspect(&self.path, Some(dotgit), |common| common == self.pinned.common)
+            .is_ok_and(|now| now == self.pinned)
     }
     /// The run's base commit.
     pub fn base(&self) -> &str {
@@ -1418,9 +1439,13 @@ impl Workspace {
             _ if job.warm_worktrees => self.warm_worktree(job, &root, &base, &attempt, reuse)?,
             _ => None,
         };
-        let (path, branch, warm_guard) = match (warm, &owner, &placement) {
-            (Some(w), _, _) => (w.path, Some(w.branch), w.guard),
-            (None, Some(owner), Some(_)) => (self.owner_worktree(job, owner, &root, &base, &attempt)?, None, None),
+        let (path, branch, warm_guard, checked) = match (warm, &owner, &placement) {
+            (Some(w), _, _) => (w.path, Some(w.branch), w.guard, Some(w.pinned)),
+            (None, Some(owner), Some(_)) => {
+                let path = self.owner_worktree(job, owner, &root, &base, &attempt)?;
+                let checked = PinnedGit::check_in(&path, &[owner.join(".git")]);
+                (path, None, None, checked)
+            }
             _ => {
                 let branch = self.branch_of(&attempt);
                 // The repository the worktree is made in: the enrolled root's common Git directory, which is not
@@ -1453,9 +1478,23 @@ impl Workspace {
                     .map_err(|e| checkout_failed(&e.to_string()))?;
                 self.git
                     .git(&root, &["worktree", "add", "-b", &branch, &path_arg(&path), &base])?;
-                (path, Some(branch), None)
+                let checked = PinnedGit::check_in(&path, &[repo]);
+                (path, Some(branch), None, checked)
             }
         };
+        // From here on, for the whole job, every Git command of the worker's in the worktree names the Git directory
+        // checked now (from the repository's side, which no session writes), never what its `.git` file says: a
+        // process an earlier confined session left running in a reused worktree (a lead turn's, a warm card's) can
+        // rewrite that file, and the bundles' merge, the integration and the checks before the session would follow
+        // it to a repository of its own whose configuration runs a command. Pinned outright, nothing else changes.
+        let checked = checked.ok_or_else(|| {
+            fail(
+                FailureClass::Integrity,
+                "reference_mismatch",
+                "The job's new worktree does not lead back to its repository; nothing was run in it",
+            )
+        })?;
+        let pin = self.git.pin(&path, &checked.git_dir, &checked.common, false);
         let merge_resolution = self.import_bundles(job, &path, &base, artifacts)?;
         if let Some(expected) = &spec.expected_commit {
             let head = self.git.git(&path, &["rev-parse", "HEAD"])?;
@@ -1478,6 +1517,8 @@ impl Workspace {
             dependency_enabled: self.cfg.dependency_enabled,
             owner,
             owner_worktree,
+            pinned: checked,
+            _pin: pin,
             _guard: guard,
             _warm_guard: warm_guard,
         })
@@ -2936,6 +2977,112 @@ mod tests {
         let report = rig.ws.gc(&due, now);
         assert!(!report.retained.contains(&lead), "{report:?}");
         assert!(report.removed.contains(&lead), "{report:?}");
+    }
+
+    /// An artifact store that runs `race` once, on the first fetch: what a process an earlier session left running
+    /// does to the worktree while the job's bundles are fetched, before they are merged.
+    struct Racing<'a> {
+        inner: &'a MemoryArtifacts,
+        race: std::sync::Mutex<Option<Box<dyn FnOnce() + 'a>>>,
+    }
+
+    impl super::super::bundle::ArtifactSource for Racing<'_> {
+        fn fetch(&self, id: &str) -> Result<super::super::bundle::Artifact, FailureCode> {
+            if let Some(race) = self.race.lock().unwrap().take() {
+                race();
+            }
+            self.inner.fetch(id)
+        }
+        fn upload(
+            &self,
+            job: &JobSpec,
+            name: &str,
+            data: &[u8],
+        ) -> Result<super::super::bundle::UploadedArtifact, FailureCode> {
+            self.inner.upload(job, name, data)
+        }
+    }
+
+    // SANDBOX-SOCKETS-01: the worktree is pinned to the Git directory the worker checked as soon as it is made, for
+    // the whole job, so a process an earlier confined session left running that repoints its `.git` at a repository
+    // of its own (here while the job's bundles are fetched) steers neither the bundles' merge nor any later command:
+    // that repository's filesystem monitor never runs, the merge lands in the worktree's own Git directory, and the
+    // repointed `.git` no longer names the checked one. Before, the merge followed the `.git` file.
+    #[cfg(unix)]
+    #[test]
+    fn the_bundles_merge_runs_pinned_to_the_git_directory_checked_at_allocation() {
+        let rig = rig(false);
+        let step = rig
+            .ws
+            .prepare(&job("x1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        commit(&step, "README.md", "ONE\ntwo\nthree\n");
+        let tested = reference(&step.upload_bundle(&rig.art).unwrap());
+        drop(step);
+        let mut merge = job("y1", "implement", 1);
+        merge.workspace.base_commit = Some(rig.repo.head().to_string());
+        merge.workspace.bundles = vec![tested.clone()];
+        let path = rig.dir.path().join("worktrees/demo/run-1/y1-attempt-1");
+        let marker = rig.dir.path().join("monitor-ran");
+        let racing = Racing {
+            inner: &rig.art,
+            race: std::sync::Mutex::new(Some(Box::new(|| {
+                plant_monitor(&path, "codex/swarm-worker-1-y1-attempt-1", &marker);
+            }))),
+        };
+        let checkout = rig.ws.prepare(&merge, &project(&rig), &racing).unwrap();
+        assert_eq!(checkout.path(), path);
+        assert!(!marker.exists(), "the planted repository's monitor never ran");
+        assert_eq!(
+            checkout.head().unwrap(),
+            tested.head,
+            "merged in the worktree's own Git directory"
+        );
+        let admin = rig.repo.path().join(".git/worktrees").canonicalize().unwrap();
+        assert_eq!(
+            checkout.git_dir().parent(),
+            Some(admin.as_path()),
+            "checked from the repository's side"
+        );
+        let planted = std::fs::read(path.join(".git")).unwrap();
+        assert!(
+            !checkout.names_checked_git_dir(&planted),
+            "the repointed .git is not the checked one"
+        );
+        // A confined session's own pin comes and goes; the checkout's stays in force for the rest of the job.
+        let session = rig.ws.git.pin(&path, checkout.git_dir(), checkout.common_dir(), true);
+        drop(session);
+        let status = rig.ws.git.git(&path, &["status", "--porcelain"]).unwrap();
+        assert!(!status.text().contains("README.md"), "still pinned: {}", status.text());
+        assert!(!marker.exists(), "the planted repository's monitor never ran");
+        let honest = format!("gitdir: {}\n", checkout.git_dir().display());
+        assert!(checkout.names_checked_git_dir(honest.as_bytes()));
+    }
+
+    // SANDBOX-SOCKETS-01: a warm card worktree an earlier attempt left is pinned when it is taken again, so the job's
+    // own commands in it never follow its `.git`, whatever a leftover process writes there after the take.
+    #[cfg(unix)]
+    #[test]
+    fn a_warm_worktree_is_pinned_from_the_moment_it_is_taken() {
+        let rig = rig(false);
+        let first = rig
+            .ws
+            .prepare(&warm_job("w1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let path = first.path().to_path_buf();
+        assert!(
+            path.starts_with(rig.dir.path().join("worktrees").join(super::super::pool::WARM_DIR)),
+            "{}",
+            path.display()
+        );
+        let marker = rig.dir.path().join("monitor-ran");
+        plant_monitor(&path, "codex/swarm-worker-1-w1-attempt-1", &marker);
+        // Read through the planted repository, whose index holds only its own file, the worktree's tracked files would
+        // show as untracked.
+        let status = rig.ws.git.git(&path, &["status", "--porcelain"]).unwrap();
+        assert!(!status.text().contains("README.md"), "pinned: {}", status.text());
+        assert!(!marker.exists(), "pinned: {}", status.text());
+        assert!(!first.names_checked_git_dir(&std::fs::read(path.join(".git")).unwrap()));
     }
 
     #[test]
