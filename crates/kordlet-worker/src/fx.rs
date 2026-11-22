@@ -2,10 +2,11 @@
 //! P8-02).
 //!
 //! `kordlet fx --config <file>` reads the custody directory layout (intent records, receipts), the controller's
-//! permit public key and the epoch, opens the intent store (0700) and reports that it is ready. Effects are performed
-//! by `kordlet_targets::effects::executor::perform`, each on a permit checked here; the serving loop over the local IPC
-//! of `kordlet_net::ipc` (one peer: the worker) arrives with the drivers that use it. Target and publication
-//! credentials stay in slots only this process reads.
+//! permit public key and the epoch, opens the intent store (0700) and reports that it is ready. With a `[custody]`
+//! table it serves effects to the controller process ([`EffectHost`], ops `targets`, `effect` and `effect-status`):
+//! each is performed by `kordlet_targets::effects::executor::perform` through the driver of a target enrolled in
+//! `[[custody.targets]]`, on a permit checked here, and answered with a receipt signed by this process's receipt key.
+//! Target credentials stay with this process's OS user and its custody store; no target, no effect.
 //!
 //! The credential broker's sessions live here too ([`BrokerHost`]): `fx`, the controller and the eval role run as one
 //! dedicated OS user on the controller's host, and the controller opens, relays and ends brokered sessions through
@@ -59,6 +60,13 @@ pub struct FxCustody {
     pub key_slot: String,
     /// The providers `fx` sends to, by id: each one's model-provider settings and the slot its key comes from.
     pub providers: serde_json::Value,
+    /// The targets `fx` performs effects on (`[[custody.targets]]`, `kordlet_targets::driver::configured`), as JSON.
+    pub targets: Vec<serde_json::Value>,
+    /// The private directory hash-pinned artifacts are staged in; required with targets.
+    pub stage_dir: Option<PathBuf>,
+    /// The intent records and receipts of effects (the configuration's own `intent_dir` and `receipts_dir`).
+    pub intent_dir: PathBuf,
+    pub receipts_dir: PathBuf,
 }
 
 #[derive(serde::Deserialize)]
@@ -80,6 +88,10 @@ struct RawCustody {
     key_slot: String,
     #[serde(default)]
     providers: toml::Table,
+    #[serde(default)]
+    targets: Vec<toml::Table>,
+    #[serde(default)]
+    stage_dir: Option<PathBuf>,
 }
 
 /// Parses the configuration: absolute directories and a well-formed key, and with `[custody]` absolute paths, a slot
@@ -103,12 +115,33 @@ pub fn parse_config(text: &str) -> Result<FxConfig, String> {
                 .map_err(|_| "custody.key_slot is not a slot name".to_string())?;
             let providers = serde_json::to_value(&c.providers).map_err(|e| e.to_string())?;
             provider_routes(&providers)?;
+            let targets = c
+                .targets
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            let stage = match (&c.stage_dir, targets.is_empty()) {
+                (Some(dir), _) if dir.is_absolute() => dir.clone(),
+                (Some(_), _) => return Err("custody.stage_dir is an absolute path".into()),
+                (None, true) => c.store_dir.join("stage"),
+                (None, false) => return Err("custody.stage_dir names where fx stages artifacts for its targets".into()),
+            };
+            kordlet_targets::driver::configured(
+                &targets,
+                std::sync::Arc::new(kordlet_proc::run::SystemRunner),
+                &stage,
+            )?;
             Some(FxCustody {
                 socket: c.socket,
                 spent_dir: c.spent_dir,
                 store_dir: c.store_dir,
                 key_slot: c.key_slot,
                 providers,
+                targets,
+                stage_dir: c.stage_dir,
+                intent_dir: raw.intent_dir.clone(),
+                receipts_dir: raw.receipts_dir.clone(),
             })
         }
     };
@@ -225,6 +258,28 @@ pub fn custody_control(
             slot: slot.clone(),
         })
     });
+    let stage = custody
+        .stage_dir
+        .clone()
+        .unwrap_or_else(|| custody.store_dir.join("stage"));
+    if !custody.targets.is_empty() {
+        kordlet_proc::private_dir(&stage).map_err(|e| format!("the stage directory: {e}"))?;
+    }
+    let (targets, described) = kordlet_targets::driver::configured(
+        &custody.targets,
+        std::sync::Arc::new(kordlet_proc::run::SystemRunner),
+        &stage,
+    )?;
+    let effects = EffectHost::new(
+        targets,
+        described,
+        kordlet_targets::effects::intent::IntentStore::open(&custody.intent_dir)
+            .map_err(|e| format!("the intent store: {e}"))?,
+        custody.receipts_dir.clone(),
+        kordlet_secrets::file::FileStore::new(&custody.store_dir),
+        grant_keys.clone(),
+        epoch,
+    )?;
     let control = FxControl::new(
         BrokerHost::new(),
         Box::new(SealedLeases::new(key)),
@@ -232,7 +287,8 @@ pub fn custody_control(
         parent,
         spent,
     )
-    .with_keys(SigningKeys::new(store, grant_keys, epoch));
+    .with_keys(SigningKeys::new(store, grant_keys, epoch))
+    .with_effects(effects);
     Ok((control, seal_key))
 }
 
@@ -540,6 +596,8 @@ impl SpentFrames {
 ///   the sessions before it.
 /// - `{"op": "keys"}`, `{"op": "key-init", "key": "fleet"|"permit"}`, `{"op": "sign-permit", "permit"}` and
 ///   `{"op": "sign-release", "manifest", "permit", "signature"}` are the signing keys' ([`SigningKeys::handle`]).
+/// - `{"op": "targets"}`, `{"op": "effect", "permit", "signature", "payload", "fences"?}` and
+///   `{"op": "effect-status", "nonce"}` are the effect serving's ([`EffectHost`]).
 ///
 /// Every refusal is `{"ok": false, "error"}`; no answer or error carries the key.
 ///
@@ -558,6 +616,8 @@ pub struct FxControl {
     boot: String,
     /// The signing keys of the custody store; without them every signing op is refused.
     keys: Option<SigningKeys>,
+    /// The targets effects are performed on; without them every effect op is refused.
+    effects: Option<EffectHost>,
 }
 
 /// Tells apart two control services started in one process within the same microsecond.
@@ -590,12 +650,20 @@ impl FxControl {
                 BOOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ),
             keys: None,
+            effects: None,
         }
     }
 
     /// This service holding `keys`: it then answers `keys`, `key-init`, `sign-permit` and `sign-release`.
     pub fn with_keys(mut self, keys: SigningKeys) -> FxControl {
         self.keys = Some(keys);
+        self
+    }
+
+    /// This service performing effects on `effects`' targets: it then answers `targets`, `effect` and
+    /// `effect-status`.
+    pub fn with_effects(mut self, effects: EffectHost) -> FxControl {
+        self.effects = Some(effects);
         self
     }
 
@@ -649,6 +717,10 @@ impl FxControl {
                 Some(op @ ("keys" | "key-init" | "sign-permit" | "sign-release")) => match &self.keys {
                     Some(keys) => keys.handle(op, req),
                     None => Err("this fx holds no signing keys".to_string()),
+                },
+                Some(op @ ("targets" | "effect" | "effect-status")) => match &self.effects {
+                    Some(effects) => effects.handle(op, req, &self.boot),
+                    None => Err("this fx performs no effects".to_string()),
                 },
                 _ => Err("the request names no operation `fx` knows".to_string()),
             }
@@ -1036,6 +1108,351 @@ impl SigningKeys {
             }
             _ => Err("the request names no operation `fx` knows".into()),
         }
+    }
+}
+
+/// The custody store's slot of `fx`'s receipt key (`kordlet/receipt/v1`): made inside `fx` on its first start, read
+/// for each receipt, and never let out; only its public half is answered (`targets`).
+pub const RECEIPT_KEY_SLOT: &str = "fx/receipt";
+
+/// The effect type of a custody observation: the target's facts read and signed, against the payload's expect rules.
+pub const OBSERVE_EFFECT: &str = "probe.observe";
+
+/// The effect serving of `fx` (P8-02): the targets its configuration enrolls, each with its driver
+/// (`kordlet_targets::driver::configured`), the intent records, the receipts and the receipt key. The control service
+/// serves it to the controller process only, as every other op ([`FxControl::handle`]):
+///
+/// - `{"op": "targets"}`: `{"ok": true, "targets": [{uri, kind, effects, tiers?}], "receipt_key"}`, what the
+///   controller classifies effects by, and the receipt key's public half it verifies receipts with.
+/// - `{"op": "effect", "permit", "signature", "payload", "fences"?}` performs the payload under the permit through
+///   `kordlet_targets::effects::executor::perform`, which `fx` itself checks: the signature under the permit key of its
+///   own custody store, the payload's hash, the window, the epoch, the fences (the controller's current ones), the
+///   single use (the intent record, made with an exclusive create, named by the nonce), and the tier the target's own
+///   profile gives the effect against what the permit's source authorizes
+///   (`kordlet_targets::effects::executor::source_ceiling`). What runs is built from the payload alone (`effect_type`,
+///   its one target, `params` with an exec effect's `argv`, `expect` rules, `dry_run`), so it is exactly what the
+///   hash covers. Answers `{"ok": true, "receipt"}`, the receipt sealed under `kordlet/receipt/v1` with the receipt
+///   key (also when it could not be stored: `"stored": false`); `{"ok": false, "error", "performed": false}` when
+///   nothing was performed; `{"ok": false, "error", "inspect": true}` when the permit's intent exists (the effect may
+///   have happened: it is read back, never started again). [`OBSERVE_EFFECT`] reads the target's facts instead, under
+///   the same permit rules, and answers an `observation` receipt with each expect rule and whether it holds.
+/// - `{"op": "effect-status", "nonce"}`: `{"ok": true, "intent", "receipt"}`, whether the permit's intent exists and its
+///   outcome receipt when it finished: the read-back of an effect whose answer the controller did not get.
+///
+/// Target credentials stay with `fx`: an SSH host is reached with the custody user's own ssh configuration and keys,
+/// a hypervisor node and a device through their enrolled tools run as that user. Nothing an effect needs is sent by
+/// the controller but the permit and its payload.
+pub struct EffectHost {
+    targets: kordlet_targets::driver::Targets,
+    described: Vec<serde_json::Value>,
+    intents: kordlet_targets::effects::intent::IntentStore,
+    receipts_dir: PathBuf,
+    store: kordlet_secrets::file::FileStore,
+    grant: LiveGrant,
+    epoch: u64,
+    now_us: Box<dyn Fn() -> i64 + Send + Sync>,
+}
+
+/// An effect answer of `fx` that performed nothing, with why.
+fn not_performed(error: impl std::fmt::Display) -> serde_json::Value {
+    serde_json::json!({"ok": false, "error": error.to_string(), "performed": false})
+}
+
+impl EffectHost {
+    /// The effect serving of `targets` (described by `described`), keeping intents in `intents` and receipts in
+    /// `receipts_dir`, with the keys of `store` (the receipt key made there now when it holds none), for permits of
+    /// `epoch`, on the wall clock.
+    pub fn new(
+        targets: kordlet_targets::driver::Targets,
+        described: Vec<serde_json::Value>,
+        intents: kordlet_targets::effects::intent::IntentStore,
+        receipts_dir: PathBuf,
+        store: kordlet_secrets::file::FileStore,
+        grant: LiveGrant,
+        epoch: u64,
+    ) -> Result<EffectHost, String> {
+        let host = EffectHost {
+            targets,
+            described,
+            intents,
+            receipts_dir,
+            store,
+            grant,
+            epoch,
+            now_us: Box::new(|| kordlet_proc::clock::wall_us().0),
+        };
+        if host.receipt_signer()?.is_none() {
+            use kordlet_secrets::SecretStore as _;
+            let signer = kordlet_secrets::Signer::generate(&mut kordlet_secrets::sign::OsEntropy);
+            host.store
+                .write(&host.grant, &Self::slot(RECEIPT_KEY_SLOT), &signer.to_secret())
+                .map_err(|e| format!("the receipt key cannot be stored: {e}"))?;
+        }
+        Ok(host)
+    }
+
+    /// This host on the clock `now_us` (microseconds since the epoch).
+    pub fn with_clock(mut self, now_us: Box<dyn Fn() -> i64 + Send + Sync>) -> EffectHost {
+        self.now_us = now_us;
+        self
+    }
+
+    fn slot(name: &str) -> kordlet_secrets::Slot {
+        name.parse().expect("the key slots are valid slot names")
+    }
+
+    fn read_key(&self, slot: &str) -> Result<Option<kordlet_secrets::Signer>, String> {
+        use kordlet_secrets::SecretStore as _;
+        match self.store.read(&self.grant, &Self::slot(slot)) {
+            Ok(secret) => kordlet_secrets::Signer::from_secret(&secret)
+                .map(Some)
+                .map_err(|_| format!("the key in {slot} is not a key")),
+            Err(kordlet_secrets::SecretError::NotFound) => Ok(None),
+            Err(e) => Err(format!("the key in {slot} cannot be read: {e}")),
+        }
+    }
+
+    fn receipt_signer(&self) -> Result<Option<kordlet_secrets::Signer>, String> {
+        self.read_key(RECEIPT_KEY_SLOT)
+    }
+
+    /// The receipt key's public half.
+    pub fn receipt_key(&self) -> Result<kordlet_secrets::PublicKey, String> {
+        self.receipt_signer()?
+            .map(|s| s.public_key())
+            .ok_or_else(|| "the custody store holds no receipt key".to_string())
+    }
+
+    /// Answers one effect op ([`EffectHost`]) for the start `boot` of `fx`.
+    pub fn handle(&self, op: &str, req: &serde_json::Value, boot: &str) -> Result<serde_json::Value, String> {
+        match op {
+            "targets" => Ok(serde_json::json!({"ok": true, "targets": self.described,
+                "receipt_key": self.receipt_key()?.to_hex()})),
+            "effect" => Ok(self.effect(req, boot)),
+            "effect-status" => self.status(req),
+            _ => Err("the request names no operation `fx` knows".into()),
+        }
+    }
+
+    fn effect(&self, req: &serde_json::Value, boot: &str) -> serde_json::Value {
+        use kordlet_targets::effects::executor::{Custody, PerformError, perform};
+        use serde_json::Value;
+        let Some(permit) = req
+            .get("permit")
+            .cloned()
+            .and_then(|p| serde_json::from_value::<kordlet_types::receipt::Permit>(p).ok())
+        else {
+            return not_performed("the request carries no permit");
+        };
+        let Some(signature) = req.get("signature").and_then(Value::as_str) else {
+            return not_performed("the request carries no permit signature");
+        };
+        let payload = req.get("payload").cloned().unwrap_or(Value::Null);
+        let fences: std::collections::BTreeMap<String, u64> = match req.get("fences") {
+            None | Some(Value::Null) => Default::default(),
+            Some(f) => match serde_json::from_value(f.clone()) {
+                Ok(f) => f,
+                Err(_) => return not_performed("the fences are not resource fences"),
+            },
+        };
+        let effect_type = payload.get("effect_type").and_then(Value::as_str).unwrap_or_default();
+        let targets: Vec<&str> = payload
+            .get("targets")
+            .and_then(Value::as_array)
+            .map(|t| t.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let [target] = targets.as_slice() else {
+            return not_performed("a custody effect names exactly one target");
+        };
+        let params = payload.get("params").cloned().unwrap_or(Value::Null);
+        let rules: Vec<kordlet_targets::facts::Expect> = match payload.get("expect") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(e) => match serde_json::from_value(e.clone()) {
+                Ok(rules) => rules,
+                Err(_) => return not_performed("the expect rules are not `{key, equals}` rules"),
+            },
+        };
+        let permit_key = match self.read_key(PERMIT_KEY_SLOT) {
+            Ok(Some(key)) => key.public_key(),
+            Ok(None) => {
+                return not_performed(
+                    "the custody store holds no permit key; the owner makes it with `kordlet admin custody permit-key \
+                     init`",
+                );
+            }
+            Err(e) => return not_performed(e),
+        };
+        let signer = match self.receipt_signer() {
+            Ok(Some(s)) => s,
+            Ok(None) => return not_performed("the custody store holds no receipt key"),
+            Err(e) => return not_performed(e),
+        };
+        let now = (self.now_us)();
+        let custody = Custody {
+            permit_key,
+            signer,
+            intents: self.intents.clone(),
+            receipts_dir: self.receipts_dir.clone(),
+            fences,
+            epoch: self.epoch,
+            produced_by: serde_json::Map::from_iter([
+                ("worker".to_string(), serde_json::json!("fx")),
+                ("boot_id".to_string(), serde_json::json!(boot)),
+            ]),
+        };
+        let runtime = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+            Ok(rt) => rt,
+            Err(e) => return not_performed(format!("fx could not run the effect: {e}")),
+        };
+        if effect_type == OBSERVE_EFFECT {
+            return runtime.block_on(self.observe(&custody, &permit, signature, &payload, target, &rules, now));
+        }
+        let (driver, spec) = match self.targets.resolve(target, effect_type) {
+            Ok(found) => found,
+            Err(r) => return not_performed(r.reason),
+        };
+        let request = kordlet_targets::driver::EffectRequest {
+            effect_type: effect_type.to_string(),
+            target: target.to_string(),
+            argv: params
+                .get("argv")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default(),
+            params: params.clone(),
+            expect: rules,
+            protected_baseline: Default::default(),
+            now_us: now,
+            boot_id: String::new(),
+            dry_run: payload.get("dry_run").and_then(Value::as_bool).unwrap_or(false),
+        };
+        let done = runtime.block_on(perform(
+            &custody,
+            &self.grant,
+            driver,
+            spec,
+            &permit,
+            signature,
+            &payload,
+            &request,
+            now,
+        ));
+        match done {
+            Ok(receipt) => serde_json::json!({"ok": true, "receipt": receipt}),
+            // The effect ran: its sealed receipt is the answer, whatever happened to the copy on disk.
+            Err(PerformError::AfterEffect(receipt)) => {
+                serde_json::json!({"ok": true, "receipt": receipt, "stored": false})
+            }
+            Err(PerformError::InspectExisting) => serde_json::json!({"ok": false, "inspect": true,
+                "error": PerformError::InspectExisting.to_string()}),
+            Err(e) => not_performed(e),
+        }
+    }
+
+    /// A custody observation: the permit checked as for any effect (its source authorizes tier 0 at least), its
+    /// intent made once, the target's facts read, each expect rule held against them, and the receipt sealed.
+    #[allow(clippy::too_many_arguments)]
+    async fn observe(
+        &self,
+        custody: &kordlet_targets::effects::executor::Custody,
+        permit: &kordlet_types::receipt::Permit,
+        signature: &str,
+        payload: &serde_json::Value,
+        target: &str,
+        rules: &[kordlet_targets::facts::Expect],
+        now: i64,
+    ) -> serde_json::Value {
+        use kordlet_targets::effects::{catalogue, executor, intent::IntentError, permit as permits, receipt};
+        let params = payload.get("params").cloned().unwrap_or(serde_json::Value::Null);
+        if let Err(e) = catalogue::check_params(&permit.effect, &params) {
+            return not_performed(e);
+        }
+        if let Err(e) = permits::check(
+            permit,
+            signature,
+            &custody.permit_key,
+            payload,
+            now,
+            &custody.fences,
+            custody.epoch,
+        ) {
+            return not_performed(e);
+        }
+        if executor::source_ceiling(&permit.source).is_none() {
+            return not_performed(format!("a permit from {} authorizes no observation", permit.source));
+        }
+        let (driver, spec) = match self.targets.observer(target) {
+            Ok(found) => found,
+            Err(r) => return not_performed(r.reason),
+        };
+        match custody.intents.create(
+            &permit.nonce,
+            &serde_json::json!({"payload_sha256": permit.payload_sha256, "effect": permit.effect, "target": target,
+                "at_us": now}),
+        ) {
+            Ok(()) => {}
+            Err(IntentError::Exists) => {
+                return serde_json::json!({"ok": false, "inspect": true, "error": IntentError::Exists.to_string()});
+            }
+            Err(e) => return not_performed(e),
+        }
+        let facts = driver.observe(&self.grant, spec).await;
+        let (status, observed) = match &facts {
+            Ok(facts) => {
+                let held: Vec<serde_json::Value> = rules
+                    .iter()
+                    .map(|r| serde_json::json!({"key": r.key, "equals": r.equals, "holds": r.holds(facts)}))
+                    .collect();
+                let all = held.iter().all(|h| h["holds"] == true);
+                (
+                    if all { "observed" } else { "not_matched" },
+                    serde_json::json!({"facts": facts.values, "read_at_us": facts.read_at_us,
+                        "boot_id": facts.boot_id, "expect": held}),
+                )
+            }
+            Err(_) => ("unknown", serde_json::json!({"facts": null, "expect": []})),
+        };
+        let sealed = receipt::seal(
+            &custody.signer,
+            kordlet_types::receipt::EvidenceReceipt {
+                id: String::new(),
+                kind: "observation".into(),
+                schema_ver: 1,
+                subject: format!("effect:{}", permit.nonce),
+                target: Some(target.to_string()),
+                inputs: vec![permit.payload_sha256.clone()],
+                observed,
+                artifacts: vec![],
+                status: status.into(),
+                not_established: "anything not among the facts read; a fact holds only as of when it was read".into(),
+                scope: serde_json::Map::new(),
+                produced_by: custody.produced_by.clone(),
+                at_us: now,
+                signature: None,
+            },
+        );
+        if receipt::store(&custody.receipts_dir, &sealed).is_err()
+            || custody.intents.finish(&permit.nonce, &sealed.id).is_err()
+        {
+            return serde_json::json!({"ok": true, "receipt": sealed, "stored": false});
+        }
+        serde_json::json!({"ok": true, "receipt": sealed})
+    }
+
+    fn status(&self, req: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let nonce = req
+            .get("nonce")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("the request names no nonce")?;
+        let intent = self.intents.exists(nonce);
+        let receipt = self
+            .intents
+            .outcome(nonce)
+            .map(|id| id.trim().to_string())
+            .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|id| std::fs::read(self.receipts_dir.join(format!("{id}.json"))).ok())
+            .and_then(|bytes| serde_json::from_slice::<kordlet_types::receipt::EvidenceReceipt>(&bytes).ok());
+        Ok(serde_json::json!({"ok": true, "intent": intent, "receipt": receipt}))
     }
 }
 
@@ -2010,5 +2427,373 @@ except OSError as e:
         };
         let other = with_keys.handle(&stranger, &serde_json::json!({"op": "keys"}));
         assert_eq!(other["ok"], false, "{other}");
+    }
+
+    // --- effects (P8-02) ------------------------------------------------------------------------------------------
+
+    use kordlet_targets::driver::{TargetSpec, Targets};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    const HOST: &str = "ssh:lab:host-a";
+    const NODE: &str = "hv:lab:node:n1";
+    const BOARD: &str = "device:lab:board:SN42";
+
+    fn ssh_host(runner: Arc<kordlet_testkit::fake_ssh::FakeSsh>) -> kordlet_targets::ssh::SshHost {
+        kordlet_targets::ssh::SshHost::new(
+            kordlet_targets::ssh::SshProfile {
+                host: "host-a".into(),
+                uri: HOST.into(),
+                read_only: vec![vec!["uptime".into()]],
+                mutating: vec![vec!["systemctl".into(), "restart".into()]],
+                mutating_tier: 2,
+                highest_tier: 3,
+                protected_children: vec![],
+                blast_radius: "host".into(),
+                observe: vec![("boot_id".into(), vec!["cat".into(), "/proc/boot_id".into()])],
+                facts_ttl_s: 300,
+            },
+            runner,
+        )
+    }
+
+    /// The control service of `dir` serving effects on `targets`, with the permit key made in its store.
+    fn effects_control(dir: &Path, targets: Targets) -> FxControl {
+        let host = EffectHost::new(
+            targets,
+            vec![json!({"uri": HOST, "kind": "ssh"})],
+            kordlet_targets::effects::intent::IntentStore::open(&dir.join("intents")).unwrap(),
+            dir.join("receipts"),
+            kordlet_secrets::file::FileStore::new(dir.join("store")),
+            kordlet_testkit::sut::test_grant(),
+            3,
+        )
+        .unwrap();
+        let keys = signing_keys(dir);
+        keys.init(KeyKind::Permit).unwrap();
+        FxControl::new(
+            BrokerHost::new(),
+            Box::new(TestSeal),
+            Box::new(|_| None),
+            me(),
+            SpentFrames::open(&dir.join("spent")).unwrap(),
+        )
+        .with_keys(keys)
+        .with_effects(host)
+    }
+
+    fn controller() -> kordlet_proc::PeerCred {
+        kordlet_proc::PeerCred {
+            uid: kordlet_proc::peer::current_uid(),
+            pid: me().pid,
+        }
+    }
+
+    /// An effect request for `payload` under a permit from `source` that fx's own permit key signed.
+    fn effect_req(dir: &Path, payload: &Value, source: &str, nonce: &str, fences: &[(&str, u64)]) -> Value {
+        let now = kordlet_proc::clock::wall_us().0;
+        let fences: std::collections::BTreeMap<String, u64> = fences.iter().map(|(r, f)| (r.to_string(), *f)).collect();
+        let permit = kordlet_types::receipt::Permit {
+            effect: payload["effect_type"].as_str().unwrap().into(),
+            payload_sha256: kordlet_targets::effects::permit::payload_sha256(payload),
+            attempt: 1,
+            fences: fences.clone(),
+            source: source.into(),
+            not_before_us: now - 1_000_000,
+            expires_at_us: now + 600_000_000,
+            nonce: nonce.into(),
+            epoch: 3,
+        };
+        let signature = signing_keys(dir).sign_permit(&permit).unwrap();
+        json!({"op": "effect", "permit": permit, "signature": signature, "payload": payload, "fences": fences})
+    }
+
+    fn receipt_key(ctl: &FxControl) -> kordlet_secrets::PublicKey {
+        let listed = ctl.handle(&controller(), &json!({"op": "targets"}));
+        kordlet_secrets::PublicKey::from_hex(listed["receipt_key"].as_str().unwrap()).unwrap()
+    }
+
+    fn receipt_of(answer: &Value) -> kordlet_types::receipt::EvidenceReceipt {
+        serde_json::from_value(answer["receipt"].clone()).unwrap()
+    }
+
+    // An SSH effect runs once, under a permit fx checks itself, and answers a receipt sealed with fx's receipt key: a
+    // replay finds its intent and is never started again; a forged permit, one for another payload, one whose source
+    // does not authorize the target's tier, an unknown target and a stale fence perform nothing; the read-back of a
+    // nonce answers its intent and its receipt; and only the controller process is served.
+    #[test]
+    fn an_ssh_effect_runs_once_under_a_permit_fx_checks_and_answers_a_signed_receipt() {
+        use kordlet_testkit::fake_ssh::{Answer, FakeSsh};
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(FakeSsh::new([
+            ("/proc/boot_id", Answer::Exit(0, "b1".into())),
+            ("'cache'", Answer::Lost),
+            ("'systemctl' 'restart'", Answer::Exit(0, String::new())),
+        ]));
+        let mut targets = Targets::new();
+        targets
+            .add(Arc::new(ssh_host(host.clone())), TargetSpec { uri: HOST.into() })
+            .unwrap();
+        let ctl = effects_control(dir.path(), targets);
+        let key = receipt_key(&ctl);
+        let payload = json!({"effect_type": "ssh.exec", "targets": [HOST],
+            "params": {"argv": ["systemctl", "restart", "app"]}, "run": "run-1", "phase": "apply"});
+        let req = effect_req(dir.path(), &payload, "grant:g-1", "n-ssh-1", &[(HOST, 3)]);
+        let done = ctl.handle(&controller(), &req);
+        assert_eq!(done["ok"], true, "{done}");
+        let receipt = receipt_of(&done);
+        assert_eq!((receipt.kind.as_str(), receipt.status.as_str()), ("effect", "passed"));
+        assert_eq!(receipt.subject, "effect:n-ssh-1");
+        assert!(
+            receipt
+                .inputs
+                .contains(&kordlet_targets::effects::permit::payload_sha256(&payload))
+        );
+        assert!(kordlet_targets::effects::receipt::intact(&key, &receipt));
+        assert_eq!(receipt.produced_by["boot_id"], ctl.boot());
+        let restarts = || host.sent().iter().filter(|s| s.contains("'systemctl'")).count();
+        assert_eq!(restarts(), 1);
+        let again = ctl.handle(&controller(), &req);
+        assert_eq!(
+            (&again["ok"], &again["inspect"]),
+            (&json!(false), &json!(true)),
+            "{again}"
+        );
+        let status = ctl.handle(&controller(), &json!({"op": "effect-status", "nonce": "n-ssh-1"}));
+        assert_eq!(status["intent"], true);
+        assert_eq!(receipt_of(&status), receipt);
+        let none = ctl.handle(&controller(), &json!({"op": "effect-status", "nonce": "n-never"}));
+        assert_eq!((&none["intent"], &none["receipt"]), (&json!(false), &Value::Null));
+        // A step whose answer is lost is unknown: kept unknown in the receipt and its read-back, never sent again.
+        let cache = json!({"effect_type": "ssh.exec", "targets": [HOST],
+            "params": {"argv": ["systemctl", "restart", "cache"]}});
+        let lost = ctl.handle(
+            &controller(),
+            &effect_req(dir.path(), &cache, "grant:g-1", "n-ssh-lost", &[(HOST, 3)]),
+        );
+        assert_eq!(receipt_of(&lost).status, "unknown", "{lost}");
+        assert_eq!(receipt_of(&lost).observed["steps"][0]["exit_code"], Value::Null);
+        let status = ctl.handle(&controller(), &json!({"op": "effect-status", "nonce": "n-ssh-lost"}));
+        assert_eq!(receipt_of(&status).status, "unknown");
+        assert_eq!(restarts(), 2);
+
+        let mut forged = effect_req(dir.path(), &payload, "grant:g-1", "n-ssh-2", &[(HOST, 3)]);
+        forged["signature"] = json!("00".repeat(64));
+        let mut other = effect_req(dir.path(), &payload, "grant:g-1", "n-ssh-3", &[(HOST, 3)]);
+        other["payload"]["params"]["argv"] = json!(["systemctl", "restart", "db"]);
+        let automatic = effect_req(dir.path(), &payload, "enrollment", "n-ssh-4", &[(HOST, 3)]);
+        let mut stale = effect_req(dir.path(), &payload, "grant:g-1", "n-ssh-5", &[(HOST, 3)]);
+        stale["fences"] = json!({HOST: 4});
+        let elsewhere = json!({"effect_type": "ssh.exec", "targets": ["ssh:lab:host-b"],
+            "params": {"argv": ["uptime"]}});
+        let unknown = effect_req(dir.path(), &elsewhere, "enrollment", "n-ssh-6", &[]);
+        for (refused, why) in [
+            (forged, "signature"),
+            (other, "hash"),
+            (automatic, "tier 2"),
+            (stale, "fence"),
+            (unknown, "no target"),
+        ] {
+            let answer = ctl.handle(&controller(), &refused);
+            assert_eq!(
+                (&answer["ok"], &answer["performed"]),
+                (&json!(false), &json!(false)),
+                "{answer}"
+            );
+            assert!(answer["error"].as_str().unwrap().contains(why), "{why}: {answer}");
+        }
+        assert_eq!(restarts(), 2, "nothing else was sent");
+        let stranger = kordlet_proc::PeerCred {
+            uid: kordlet_proc::peer::current_uid(),
+            pid: std::process::id().wrapping_add(1_000_000),
+        };
+        let req = effect_req(dir.path(), &payload, "grant:g-1", "n-ssh-7", &[(HOST, 3)]);
+        assert_eq!(ctl.handle(&stranger, &req)["ok"], false);
+        assert_eq!(restarts(), 2);
+    }
+
+    // A hypervisor effect runs once and is confirmed by its postcondition; a synced shutdown whose guest agent is dead
+    // is never sent; a custody observation of the node under its own permit answers each expect rule as it holds and
+    // sends nothing; and a guarded reset of a VM outside the profile's is refused before anything is sent.
+    #[test]
+    fn a_lost_hypervisor_answer_is_unknown_and_is_read_back_by_a_signed_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let hv = Arc::new(kordlet_testkit::fake_hv::FakeHv::new(&[
+            (101, "running", "ok"),
+            (102, "stopped", "none"),
+        ]));
+        hv.kill_agent(101);
+        let node = kordlet_targets::hv::node::HvNode::new(
+            kordlet_targets::hv::node::HvProfile {
+                uri: NODE.into(),
+                resettable: vec![102],
+                controller_host: false,
+            },
+            hv.clone(),
+            dir.path().join("stage"),
+        );
+        let mut targets = Targets::new();
+        targets.add(Arc::new(node), TargetSpec { uri: NODE.into() }).unwrap();
+        let ctl = effects_control(dir.path(), targets);
+        let key = receipt_key(&ctl);
+        let stop = json!({"effect_type": "vm.shutdown_synced", "targets": [NODE], "params": {"vmid": 101},
+            "expect": [{"key": "vm:101", "equals": "stopped"}]});
+        let refused = ctl.handle(
+            &controller(),
+            &effect_req(dir.path(), &stop, "approval:ap-1", "n-hv-1", &[(NODE, 1)]),
+        );
+        assert!(
+            refused["error"].as_str().unwrap().contains("precondition"),
+            "a dead guest agent stops a synced shutdown before it is sent: {refused}"
+        );
+        let shutdowns = || hv.calls().iter().filter(|c| c.starts_with("shutdown_synced")).count();
+        assert_eq!(shutdowns(), 0);
+        let start = json!({"effect_type": "vm.start", "targets": [NODE], "params": {"vmid": 102}});
+        let done = ctl.handle(
+            &controller(),
+            &effect_req(dir.path(), &start, "grant:g-1", "n-hv-0", &[(NODE, 1)]),
+        );
+        let receipt = receipt_of(&done);
+        assert_eq!(receipt.status, "passed", "{done}");
+        assert_eq!(receipt.observed["postconditions"][0]["key"], "vm:102");
+        assert!(kordlet_targets::effects::receipt::intact(&key, &receipt));
+        let read_back = json!({"effect_type": OBSERVE_EFFECT, "targets": [NODE], "params": {"reads_back": "n-hv-1"},
+            "expect": [{"key": "vm:101", "equals": "stopped"}, {"key": "agent:101"}]});
+        let seen = ctl.handle(
+            &controller(),
+            &effect_req(dir.path(), &read_back, "enrollment", "n-hv-2", &[]),
+        );
+        let observation = receipt_of(&seen);
+        assert_eq!(
+            (observation.kind.as_str(), observation.status.as_str()),
+            ("observation", "not_matched")
+        );
+        assert_eq!(observation.observed["expect"][0]["holds"], false);
+        assert_eq!(observation.observed["expect"][1]["holds"], true);
+        assert_eq!(observation.observed["facts"]["vm:101"], "running");
+        assert!(kordlet_targets::effects::receipt::intact(&key, &observation));
+        assert_eq!(shutdowns(), 0, "the read-back sent nothing");
+        let reset = json!({"effect_type": "vm.reset_guarded", "targets": [NODE], "params": {"vmid": 101}});
+        let refused = ctl.handle(
+            &controller(),
+            &effect_req(dir.path(), &reset, "grant:g-1", "n-hv-3", &[(NODE, 1)]),
+        );
+        assert_eq!(refused["performed"], false, "{refused}");
+        assert!(!hv.calls().iter().any(|c| c.starts_with("reset")));
+    }
+
+    // A device flash under a grant runs the enrolled tool once on the board whose serial the port reports, and is
+    // confirmed by the firmware hash read back; a board that reports another serial is refused before anything is
+    // written; and a dispatch (always tier 3) under a grant is refused.
+    #[test]
+    fn a_device_flash_is_confirmed_by_read_back_and_a_wrong_board_is_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("fw.bin");
+        std::fs::write(&image, b"firmware v2").unwrap();
+        let sha = kordlet_types::hash::sha256_hex(b"firmware v2");
+        let board = |serial: &str, device: Arc<kordlet_testkit::fake_device::FakeDevice>| {
+            kordlet_targets::device::serial::DeviceTarget::new(
+                kordlet_targets::device::profile::DeviceProfile {
+                    uri: format!("device:lab:board:{serial}"),
+                    port: "/dev/ttyUSB0".into(),
+                    serial: serial.into(),
+                    blast_radius: "bench".into(),
+                    read_identity: vec!["devtool".into(), "id".into(), "{port}".into()],
+                    flash: vec!["devtool".into(), "flash".into(), "{port}".into(), "{file}".into()],
+                    dispatch: vec!["devtool".into(), "print".into(), "{port}".into(), "{file}".into()],
+                    read_firmware: vec!["devtool".into(), "fw".into(), "{port}".into()],
+                },
+                device,
+                dir.path().join("stage"),
+            )
+        };
+        let right = Arc::new(kordlet_testkit::fake_device::FakeDevice::new("SN42"));
+        let wrong = Arc::new(kordlet_testkit::fake_device::FakeDevice::new("SN99"));
+        let mut targets = Targets::new();
+        targets
+            .add(Arc::new(board("SN42", right.clone())), TargetSpec { uri: BOARD.into() })
+            .unwrap();
+        targets
+            .add(
+                Arc::new(board("SN43", wrong.clone())),
+                TargetSpec {
+                    uri: "device:lab:board:SN43".into(),
+                },
+            )
+            .unwrap();
+        let ctl = effects_control(dir.path(), targets);
+        let flash = |target: &str| {
+            json!({"effect_type": "device.flash", "targets": [target],
+                "params": {"file": image.display().to_string(), "sha256": sha}})
+        };
+        let done = ctl.handle(
+            &controller(),
+            &effect_req(dir.path(), &flash(BOARD), "grant:g-1", "n-dev-1", &[(BOARD, 2)]),
+        );
+        let receipt = receipt_of(&done);
+        assert_eq!(receipt.status, "passed", "{done}");
+        assert_eq!(receipt.observed["postconditions"][0]["holds"], true);
+        let flashes =
+            |d: &kordlet_testkit::fake_device::FakeDevice| d.runs().iter().filter(|r| r[1] == "flash").count();
+        assert_eq!(flashes(&right), 1);
+        let refused = ctl.handle(
+            &controller(),
+            &effect_req(
+                dir.path(),
+                &flash("device:lab:board:SN43"),
+                "grant:g-1",
+                "n-dev-2",
+                &[("device:lab:board:SN43", 1)],
+            ),
+        );
+        assert_eq!(refused["performed"], false, "{refused}");
+        assert_eq!(flashes(&wrong), 0, "a board with another serial is never written");
+        let job = json!({"effect_type": "device.dispatch", "targets": [BOARD],
+            "params": {"file": image.display().to_string(), "sha256": sha}});
+        let dispatch = ctl.handle(
+            &controller(),
+            &effect_req(dir.path(), &job, "grant:g-1", "n-dev-3", &[(BOARD, 2)]),
+        );
+        assert!(dispatch["error"].as_str().unwrap().contains("tier 3"), "{dispatch}");
+        assert!(!right.runs().iter().any(|r| r[1] == "print"));
+    }
+
+    // `[[custody.targets]]` is checked when the configuration is read: a target needs the stage directory, and an
+    // unsound target refuses the whole configuration; fx with no targets refuses every effect, naming the target.
+    #[test]
+    fn the_custody_targets_are_checked_with_the_configuration() {
+        let key = kordlet_secrets::sign::Signer::from_seed(&[3; 32]).public_key().to_hex();
+        let head = format!(
+            "intent_dir = \"/var/kordlet/fx/intents\"\nreceipts_dir = \"/var/kordlet/fx/receipts\"\npermit_key = \"{key}\"\nepoch = 1\n"
+        );
+        let custody = custody_table("/var/kordlet/fx", "http://127.0.0.1:9");
+        let target = "[[custody.targets]]\nkind = \"hv_node\"\nuri = \"hv:lab:node:n1\"\n\
+                      [custody.targets.ops]\ninventory = [\"nodetool\", \"list\"]\n";
+        let with_stage = custody.replace(
+            "key_slot = \"fx/lease-seal\"\n",
+            "key_slot = \"fx/lease-seal\"\nstage_dir = \"/var/kordlet/fx/stage\"\n",
+        );
+        let parsed = parse_config(&format!("{head}{with_stage}{target}")).unwrap();
+        let c = parsed.custody.unwrap();
+        assert_eq!((c.targets.len(), c.targets[0]["kind"].as_str()), (1, Some("hv_node")));
+        assert_eq!(c.intent_dir, PathBuf::from("/var/kordlet/fx/intents"));
+        assert!(
+            parse_config(&format!("{head}{custody}{target}"))
+                .unwrap_err()
+                .contains("stage_dir")
+        );
+        let unsound = target.replace("inventory", "format");
+        assert!(parse_config(&format!("{head}{with_stage}{unsound}")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let ctl = effects_control(dir.path(), Targets::new());
+        let payload = json!({"effect_type": "vm.start", "targets": [NODE], "params": {"vmid": 101}});
+        let answer = ctl.handle(
+            &controller(),
+            &effect_req(dir.path(), &payload, "grant:g-1", "n-none", &[(NODE, 1)]),
+        );
+        assert!(
+            answer["error"].as_str().unwrap().contains("no target hv:lab:node:n1"),
+            "{answer}"
+        );
     }
 }

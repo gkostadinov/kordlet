@@ -456,7 +456,10 @@ mod tests {
             with(node.clone(), "ops", serde_json::json!({"start": ["nodetool"]})),
             with(device.clone(), "uri", serde_json::json!("device:lab:board:SN43")),
         ] {
-            assert!(configured(&[bad.clone()], runner.clone(), stage).is_err(), "{bad}");
+            assert!(
+                configured(std::slice::from_ref(&bad), runner.clone(), stage).is_err(),
+                "{bad}"
+            );
         }
         assert!(
             configured(&[ssh.clone(), ssh], runner, stage).is_err(),
