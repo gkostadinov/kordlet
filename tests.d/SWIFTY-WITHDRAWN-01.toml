@@ -1,0 +1,5 @@
+# Rust tests added by work package SWIFTY-WITHDRAWN-01 (the withdrawn external stage kind is refused with its reason, since Swifty runs as an omp agent with external approvals), per crate; counted on every Unix platform.
+package = "SWIFTY-WITHDRAWN-01"
+
+[added]
+kordlet-worker = 1
