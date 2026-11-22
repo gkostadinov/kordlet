@@ -3,8 +3,8 @@
 //! v1 did not filter: it gave an implement agent the worker's whole environment plus the job metadata, so any provider
 //! key in a worker's environment reached the agent. Kordlet builds the environment instead:
 //!
-//! * [`EnvSpec::Allowlist`] starts from nothing: a small base set (`PATH`, `HOME`, locale, temporary directory and the
-//!   variables Windows needs to start a program) plus the named variables.
+//! * [`EnvSpec::Allowlist`] starts from nothing: a small base set (`PATH`, `HOME`, locale, temporary directory, the
+//!   variables Windows needs to start a program, and where the CLIs keep their login) plus the named variables.
 //! * [`EnvSpec::InheritStripped`] and [`EnvSpec::InheritStrippedWith`] take the worker's environment minus the loader
 //!   and package-manager variables v1's preflight drops, minus every variable whose name matches v1's secret-name
 //!   pattern (`KEY|TOKEN|PASSWORD|SECRET`), and minus every variable whose value has a token shape. Provider-key names
@@ -99,6 +99,16 @@ const BASE_NAMES: &[&str] = &[
     "PROGRAMFILES(X86)",
     "NUMBER_OF_PROCESSORS",
     "PROCESSOR_ARCHITECTURE",
+    // Where the CLIs keep their own login and settings. Not secrets but paths: without them an agent started on a
+    // worker that relocated a CLI's home would look for its subscription login in the default place and fail to
+    // authenticate, while the worker itself reads the relocated one (its effective defaults and quota readers).
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
 ];
 
 /// Names of model-provider credentials that never reach an agent, whatever the profile says.
@@ -470,6 +480,29 @@ mod tests {
         let spec = EnvSpec::Allowlist(vec!["KORDLET_TEST_INHERITED".into(), "ANTHROPIC_API_KEY".into()]);
         let env = build_env(&spec, service(), &JobVars::default());
         assert_eq!(names(&env), ["PATH", "HOME", "LC_ALL", "KORDLET_TEST_INHERITED"]);
+    }
+
+    // An allowlisted session must still find its CLI's subscription login when the worker relocated the CLI's home
+    // (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, the XDG directories): those are paths, not secrets, and the worker reads the
+    // same variables itself. A token-shaped value is still removed, whatever the name.
+    #[test]
+    fn allowlist_keeps_where_the_clis_keep_their_login() {
+        let mut service = service();
+        service.extend([
+            ("CODEX_HOME".to_string(), "/srv/agent/codex".to_string()),
+            ("CLAUDE_CONFIG_DIR".to_string(), "/srv/agent/claude".to_string()),
+            ("XDG_CONFIG_HOME".to_string(), "/srv/agent/config".to_string()),
+            ("XDG_RUNTIME_DIR".to_string(), format!("sk-ant-{}", "b".repeat(24))),
+        ]);
+        let env = build_env(&EnvSpec::Allowlist(Vec::new()), service, &JobVars::default());
+        assert_eq!(value(&env, "CODEX_HOME").as_deref(), Some("/srv/agent/codex"));
+        assert_eq!(value(&env, "CLAUDE_CONFIG_DIR").as_deref(), Some("/srv/agent/claude"));
+        assert_eq!(value(&env, "XDG_CONFIG_HOME").as_deref(), Some("/srv/agent/config"));
+        assert!(
+            value(&env, "XDG_RUNTIME_DIR").is_none(),
+            "a provider-key value never passes"
+        );
+        assert!(value(&env, "DEPLOY_TOKEN").is_none());
     }
 
     #[test]
