@@ -6,10 +6,14 @@
 //!    equal the payload's (the payload is what the hash covers), the target must be the driver's, and the catalogue
 //!    must accept both the parameters and the argv (a tier 3 type never takes a raw command);
 //! 2. the permit's signature, payload hash, time window, fences and epoch;
-//! 3. a dry run stops here with a `not_sent` receipt: the plan only, no observation, no traffic, no nonce spent;
+//! 3. the plan's tier (the target profile's, never the caller's) must be within what the permit's source authorizes
+//!    ([`source_ceiling`]: the domain's automatic authority tier 1, a standing grant tier 2, an approval tier 3, any
+//!    other source nothing); a dry run stops here with a `not_sent` receipt: the plan only, no observation, no
+//!    traffic, no nonce spent;
 //! 4. the preconditions are re-observed on the target and must hold (a `lease:<target>` fact is the custody process's
-//!    own: `held` when the permit's fence for that target is the current one, never the target's word); a tier 2+
-//!    effect needs a fence for every target;
+//!    own: `held` when the permit's fence for that target is the current one, never the target's word); the plan is
+//!    made on those facts, read just now under the target's current boot, and its tier checked again as in step 3; a
+//!    tier 2+ effect needs a fence for every target;
 //! 5. the intent record is created with an exclusive create, named by the nonce: an existing one means "inspect, do
 //!    not start again" and nothing is performed (a crash at any later point leaves that record);
 //! 6. each step is sent once through the driver; any step that does not exit 0 stops the remaining ones;
@@ -67,8 +71,35 @@ pub enum PerformError {
     Mismatch(&'static str),
     #[error("a tier 2 or higher effect needs a lease fence for every target")]
     NoFence,
+    #[error("the effect is tier {tier} on this target, above what a permit from {from} authorizes")]
+    Tier { tier: u8, from: String },
     #[error("the effect ran but its receipt could not be stored")]
     AfterEffect(Box<EvidenceReceipt>),
+}
+
+/// The highest tier a permit's source authorizes: the domain's automatic authority (`enrollment`) tier 1, a standing
+/// grant (`grant:<id>`) tier 2, an approval (`approval:<id>`; a tier 3 one carries the owner's passkey assertion)
+/// tier 3. Any other source (a fleet release permit under build mode) authorizes no target effect.
+pub fn source_ceiling(source: &str) -> Option<u8> {
+    if source == "enrollment" {
+        Some(1)
+    } else if source.starts_with("grant:") {
+        Some(2)
+    } else if source.starts_with("approval:") {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+fn within_source(tier: u8, permit: &Permit) -> Result<(), PerformError> {
+    match source_ceiling(&permit.source) {
+        Some(ceiling) if tier <= ceiling => Ok(()),
+        _ => Err(PerformError::Tier {
+            tier,
+            from: permit.source.clone(),
+        }),
+    }
 }
 
 /// Performs one permitted effect. `payload` is what the permit's hash covers; `request` is the driver's view of it.
@@ -147,6 +178,7 @@ pub async fn perform(
         let plan = driver
             .plan(request, &crate::facts::Facts::default())
             .map_err(|r| PerformError::Refused(r.reason))?;
+        within_source(plan.tier, permit)?;
         let steps: Vec<Value> = plan.steps.iter().map(|s| json!({"argv": s.argv})).collect();
         return Ok(super::receipt::seal(
             &c.signer,
@@ -164,9 +196,16 @@ pub async fn perform(
             before.values.insert(format!("lease:{t}"), "held".into());
         }
     }
+    // The facts were read just now, under the target's current boot: the plan is made on them as such.
+    let planned = EffectRequest {
+        now_us: now_us.max(before.read_at_us),
+        boot_id: before.boot_id.clone(),
+        ..request.clone()
+    };
     let plan = driver
-        .plan(request, &before)
+        .plan(&planned, &before)
         .map_err(|r| PerformError::Refused(r.reason))?;
+    within_source(plan.tier, permit)?;
     if let Some(p) = plan.preconditions.iter().find(|p| !p.holds(&before)) {
         return Err(PerformError::Precondition(p.key.clone()));
     }
@@ -502,5 +541,39 @@ mod tests {
         let r = block(perform(&c, &g, &lost, &t, &p, &sig, &payload(), &request(false), 10)).unwrap();
         assert_eq!(r.status, "unknown", "unknown is not success");
         assert_eq!(r.observed["steps"][0]["exit_code"], Value::Null);
+    }
+
+    // The tier is the target's plan's, and the permit's source bounds it: the domain's automatic authority covers
+    // tier 1, a grant tier 2, an approval tier 3, a build-mode release permit no target effect. A refusal spends no
+    // nonce and sends nothing, also for a dry run.
+    #[test]
+    fn a_permit_never_reaches_above_what_its_source_authorizes() {
+        assert_eq!(
+            ["enrollment", "grant:g", "approval:a", "build_mode", "approvalx", ""].map(source_ceiling),
+            [Some(1), Some(2), Some(3), None, None, None]
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let (c, controller) = setup(tmp.path());
+        let g = kordlet_testkit::sut::test_grant();
+        let t = TargetSpec { uri: "vm:lab/1".into() };
+        let d = fake(false);
+        let dry_payload = json!({"effect_type": "vm.start", "targets": ["vm:lab/1"], "params": {}, "dry_run": true});
+        for (source, dry) in [("enrollment", false), ("build_mode", false), ("enrollment", true)] {
+            let mut p = permit(&format!("n-{}-{dry}", source.replace('_', "-")));
+            p.source = source.into();
+            let body = if dry { dry_payload.clone() } else { payload() };
+            p.payload_sha256 = super::super::permit::payload_sha256(&body);
+            let sig = controller.sign(PERMIT, &permit_signing_bytes(&p)).to_hex();
+            assert_eq!(
+                block(perform(&c, &g, &d, &t, &p, &sig, &body, &request(dry), 10)),
+                Err(PerformError::Tier {
+                    tier: 2,
+                    from: source.into()
+                }),
+                "{source}"
+            );
+            assert!(!c.intents.exists(&p.nonce));
+        }
+        assert_eq!(d.performed.load(Ordering::SeqCst), 0, "nothing was sent");
     }
 }

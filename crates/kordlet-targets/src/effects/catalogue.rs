@@ -17,6 +17,7 @@ pub const EFFECT_TYPES: &[&str] = &[
     "file.push",
     "service.validate_config",
     "service.reload",
+    "vm.snapshot",
     "vm.start",
     "vm.shutdown_synced",
     "vm.reset_guarded",

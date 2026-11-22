@@ -162,6 +162,156 @@ impl Targets {
         }
         Ok((driver.as_ref(), target))
     }
+
+    /// The driver and target an observation of `uri` reads through: any configured target can be observed.
+    pub fn observer(&self, uri: &str) -> Result<(&dyn TargetDriver, &TargetSpec), Refusal> {
+        self.by_uri
+            .get(uri)
+            .map(|(driver, target)| (driver.as_ref(), target))
+            .ok_or_else(|| Refusal::new(format!("no target {uri} is configured here")))
+    }
+}
+
+/// The target kinds a custody process's configuration may enroll.
+pub const TARGET_KINDS: &[&str] = &["ssh", "hv_node", "device"];
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSsh {
+    uri: String,
+    host: String,
+    #[serde(default)]
+    read_only: Vec<Vec<String>>,
+    #[serde(default)]
+    mutating: Vec<Vec<String>>,
+    mutating_tier: u8,
+    highest_tier: u8,
+    #[serde(default)]
+    protected_children: Vec<String>,
+    blast_radius: String,
+    #[serde(default)]
+    observe: BTreeMap<String, Vec<String>>,
+    facts_ttl_s: i64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHvNode {
+    uri: String,
+    #[serde(default)]
+    resettable: Vec<u32>,
+    #[serde(default)]
+    controller_host: bool,
+    ops: BTreeMap<String, Vec<String>>,
+}
+
+/// Builds the targets a custody process's configuration enrolls (`[[custody.targets]]`, private configuration): each
+/// entry names its `kind` (one of [`TARGET_KINDS`]) and its profile, with unknown fields refused.
+///
+/// - `ssh`: `uri`, `host` (an alias of the custody user's ssh configuration, whose keys only that user reads),
+///   `read_only` and `mutating` argv prefixes, `mutating_tier` and `highest_tier` (0 to 4, the first not above the
+///   second), `protected_children`, `blast_radius`, `observe` (fact name to the argv that prints it; a tier 2 or higher
+///   command needs a `boot_id` fact) and `facts_ttl_s`;
+/// - `hv_node`: `uri`, `resettable` VM ids, `controller_host`, and the node tool's enrolled argv per operation (`ops`,
+///   [`crate::hv::node::CommandHvApi`]);
+/// - `device`: the device profile ([`crate::device::profile::DeviceProfile`]).
+///
+/// Every command runs through `runner`; `stage` is the custody process's private directory hash-pinned artifacts are
+/// staged in. Answers the targets and, per target, what the controller classifies its effects by: `{uri, kind,
+/// effects}`, and for an SSH host its tier profile (`read_only`, `mutating`, `mutating_tier`, `highest_tier`).
+pub fn configured(
+    entries: &[serde_json::Value],
+    runner: std::sync::Arc<dyn kordlet_proc::run::Runner>,
+    stage: &std::path::Path,
+) -> Result<(Targets, Vec<serde_json::Value>), String> {
+    use serde_json::json;
+    let mut targets = Targets::new();
+    let mut described = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let mut fields = entry
+            .as_object()
+            .cloned()
+            .ok_or_else(|| format!("custody target {i} is not a table"))?;
+        let kind = fields
+            .remove("kind")
+            .and_then(|k| k.as_str().map(str::to_string))
+            .filter(|k| TARGET_KINDS.contains(&k.as_str()))
+            .ok_or_else(|| format!("custody target {i} names no kind of {}", TARGET_KINDS.join(", ")))?;
+        let body = serde_json::Value::Object(fields);
+        let bad = |e: serde_json::Error| format!("custody target {i} ({kind}): {e}");
+        let (driver, uri, tiers): (std::sync::Arc<dyn TargetDriver>, String, serde_json::Value) = match kind.as_str() {
+            "ssh" => {
+                let raw: RawSsh = serde_json::from_value(body).map_err(bad)?;
+                if raw.highest_tier > 4 || raw.mutating_tier > raw.highest_tier || raw.facts_ttl_s <= 0 {
+                    return Err(format!(
+                        "custody target {i}: the tiers are 0 to 4, the mutating one not above the highest, and \
+                         facts_ttl_s is positive"
+                    ));
+                }
+                let tiers = json!({"read_only": raw.read_only, "mutating": raw.mutating,
+                    "mutating_tier": raw.mutating_tier, "highest_tier": raw.highest_tier});
+                let profile = crate::ssh::SshProfile {
+                    host: raw.host,
+                    uri: raw.uri.clone(),
+                    read_only: raw.read_only,
+                    mutating: raw.mutating,
+                    mutating_tier: raw.mutating_tier,
+                    highest_tier: raw.highest_tier,
+                    protected_children: raw.protected_children,
+                    blast_radius: raw.blast_radius,
+                    observe: raw.observe.into_iter().collect(),
+                    facts_ttl_s: raw.facts_ttl_s,
+                };
+                (
+                    std::sync::Arc::new(crate::ssh::SshHost::new(profile, runner.clone())),
+                    raw.uri,
+                    tiers,
+                )
+            }
+            "hv_node" => {
+                let raw: RawHvNode = serde_json::from_value(body).map_err(bad)?;
+                let api = crate::hv::node::CommandHvApi::new(runner.clone(), raw.ops)
+                    .map_err(|e| format!("custody target {i}: {e}"))?;
+                let profile = crate::hv::node::HvProfile {
+                    uri: raw.uri.clone(),
+                    resettable: raw.resettable,
+                    controller_host: raw.controller_host,
+                };
+                (
+                    std::sync::Arc::new(crate::hv::node::HvNode::new(
+                        profile,
+                        std::sync::Arc::new(api),
+                        stage.to_path_buf(),
+                    )),
+                    raw.uri,
+                    serde_json::Value::Null,
+                )
+            }
+            _ => {
+                let profile: crate::device::profile::DeviceProfile = serde_json::from_value(body).map_err(bad)?;
+                let uri = profile.uri.clone();
+                (
+                    std::sync::Arc::new(crate::device::serial::DeviceTarget::new(
+                        profile,
+                        runner.clone(),
+                        stage.to_path_buf(),
+                    )),
+                    uri,
+                    serde_json::Value::Null,
+                )
+            }
+        };
+        let effects = driver.manifest().effects.clone();
+        targets
+            .add(driver, TargetSpec { uri: uri.clone() })
+            .map_err(|r| format!("custody target {i}: {}", r.reason))?;
+        let mut d = json!({"uri": uri, "kind": kind, "effects": effects});
+        if !tiers.is_null() {
+            d["tiers"] = tiers;
+        }
+        described.push(d);
+    }
+    Ok((targets, described))
 }
 
 impl Outcome {
@@ -262,5 +412,55 @@ mod tests {
         assert!(!Outcome::NotSent.needs_observation());
         assert!(!Outcome::Exited(0).needs_observation());
         assert!(!Outcome::Exited(255).needs_observation());
+    }
+
+    // The custody configuration's targets build their drivers: an SSH host (with the tier profile the controller
+    // classifies by), a hypervisor node over its enrolled tool, a device; an unknown kind, an unknown field, unsound
+    // tiers, a node tool without an inventory and a device whose URI does not name its serial are refused; any target
+    // is observable, while an effect resolves only where its driver plans it.
+    #[test]
+    fn the_custody_configuration_builds_each_targets_driver() {
+        let runner: Arc<dyn kordlet_proc::run::Runner> = Arc::new(kordlet_proc::run::SystemRunner);
+        let stage = std::path::Path::new("/var/kordlet/fx/stage");
+        let ssh = serde_json::json!({"kind": "ssh", "uri": "ssh:lab:host-a", "host": "host-a",
+            "read_only": [["uptime"]], "mutating": [["systemctl", "restart"]], "mutating_tier": 2, "highest_tier": 3,
+            "blast_radius": "host", "observe": {"boot_id": ["cat", "/proc/sys/kernel/random/boot_id"]},
+            "facts_ttl_s": 300});
+        let node = serde_json::json!({"kind": "hv_node", "uri": "hv:lab:node:n1", "resettable": [101],
+            "ops": {"inventory": ["nodetool", "list"], "start": ["nodetool", "start", "{vmid}"]}});
+        let device = serde_json::json!({"kind": "device", "uri": "device:lab:board:SN42", "port": "/dev/ttyUSB0",
+            "serial": "SN42", "blast_radius": "bench", "read_identity": ["devtool", "id", "{port}"],
+            "flash": ["devtool", "flash", "{port}", "{file}"], "dispatch": [], "read_firmware": ["devtool", "fw"]});
+        let (targets, described) =
+            configured(&[ssh.clone(), node.clone(), device.clone()], runner.clone(), stage).unwrap();
+        assert_eq!(
+            targets.uris(),
+            ["device:lab:board:SN42", "hv:lab:node:n1", "ssh:lab:host-a"]
+        );
+        assert_eq!(described[0]["tiers"]["mutating_tier"], 2);
+        assert_eq!(described[0]["effects"], serde_json::json!(["ssh.exec", "probe.read"]));
+        assert!(described[1].get("tiers").is_none());
+        assert!(targets.resolve("hv:lab:node:n1", "vm.start").is_ok());
+        assert!(targets.resolve("hv:lab:node:n1", "ssh.exec").is_err());
+        assert!(targets.observer("device:lab:board:SN42").is_ok());
+        assert!(targets.observer("ssh:lab:host-b").is_err());
+        let with = |mut v: serde_json::Value, k: &str, x: serde_json::Value| {
+            v[k] = x;
+            v
+        };
+        for bad in [
+            with(ssh.clone(), "kind", serde_json::json!("ftp")),
+            with(ssh.clone(), "extra", serde_json::json!(1)),
+            with(ssh.clone(), "mutating_tier", serde_json::json!(4)),
+            with(ssh.clone(), "host", serde_json::json!("-oProxyCommand=x")),
+            with(node.clone(), "ops", serde_json::json!({"start": ["nodetool"]})),
+            with(device.clone(), "uri", serde_json::json!("device:lab:board:SN43")),
+        ] {
+            assert!(configured(&[bad.clone()], runner.clone(), stage).is_err(), "{bad}");
+        }
+        assert!(
+            configured(&[ssh.clone(), ssh], runner, stage).is_err(),
+            "a target is configured once"
+        );
     }
 }
