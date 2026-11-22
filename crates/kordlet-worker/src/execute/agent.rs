@@ -478,8 +478,10 @@ impl WorkerHost {
         let cfg =
             kordlet_targets::worktree::checkout::WorkspaceConfig::new(&parts.worker_id, &parts.state, &parts.worktrees);
         let hub_locks = HubLocks::new(&parts.state);
+        let workspace = Workspace::new(cfg);
+        workspace.set_enrolled_roots(enrolled_roots(&parts.projects));
         WorkerHost {
-            workspace: Workspace::new(cfg),
+            workspace,
             worker_id: parts.worker_id,
             machine: parts.machine,
             state: parts.state,
@@ -547,8 +549,10 @@ impl WorkerHost {
         self.projects.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// Replaces the enrolled projects (the managed ones come and go with the owner's selection).
+    /// Replaces the enrolled projects (the managed ones come and go with the owner's selection). The workspace learns
+    /// their roots too ([`Workspace::set_enrolled_roots`]); call it again after replacing the workspace.
     pub fn set_projects(&self, projects: BTreeMap<String, Value>) {
+        self.workspace.set_enrolled_roots(enrolled_roots(&projects));
         *self.projects.write().unwrap_or_else(|p| p.into_inner()) = projects;
     }
 
@@ -866,8 +870,10 @@ impl WorkerHost {
             }
             checkout.check_merge_resolution(true).map_err(|e| self.failure(&e))?;
         } else if matches!(stage, "plan" | "review" | "answer" | "brainstorm") {
+            // `--ignore-submodules=dirty`: nothing runs inside a nested repository or submodule the session filled (its
+            // own configuration could name a filter); a submodule moved to another commit still shows.
             let dirty = git
-                .git(&cwd, &["status", "--porcelain"])
+                .git(&cwd, &["status", "--porcelain", "--ignore-submodules=dirty"])
                 .map(|o| !o.text().trim().is_empty())
                 .map_err(|e| self.failure(&e))?;
             let moved = match &brainstorm_head {
@@ -3438,6 +3444,18 @@ pub(crate) fn failure_result(code: &FailureCode, secrets: &[&str]) -> JobResult 
     out
 }
 
+/// Each enrolled project's root, by project id: what the workspace checks a job worktree against when its entry records
+/// no repository.
+pub fn enrolled_roots(projects: &BTreeMap<String, Value>) -> BTreeMap<String, PathBuf> {
+    projects
+        .iter()
+        .filter_map(|(id, p)| {
+            let root = p.get("root").and_then(Value::as_str).filter(|r| !r.is_empty())?;
+            Some((id.clone(), PathBuf::from(root)))
+        })
+        .collect()
+}
+
 fn marker_changed(text: &str, reason: &str) -> JobResult {
     StageError::integrity(text, reason).to_result(None, &[])
 }
@@ -4013,6 +4031,7 @@ pub(crate) mod tests {
         let cfg = host.workspace.config().clone();
         let patient = kordlet_targets::worktree::checkout::Git::with_runner(&cfg.state, Arc::new(PatientRunner));
         host.workspace = Workspace::with_git(cfg, patient);
+        host.set_projects(host.projects());
         std::fs::create_dir_all(&host.state).unwrap();
         tune(&mut host);
         Rig {
@@ -4649,6 +4668,66 @@ pub(crate) mod tests {
         let seen = rig.drivers.seen.lock().unwrap();
         assert_eq!(seen[0].sandbox, kordlet_exec::contract::SandboxMode::ReadOnly);
         assert!(seen[0].schema.is_some(), "the review verdict schema is passed");
+    }
+
+    // A read-only stage's check of its checkout never runs anything inside a submodule the session filled: there the
+    // submodule's own configuration names a clean filter, which would run as the worker.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_stage_check_runs_nothing_inside_a_submodule_the_session_filled() {
+        use std::os::unix::fs::PermissionsExt;
+        let outside = tempfile::tempdir().unwrap();
+        let marker = outside.path().join("filter-ran");
+        let filled = outside.path().join("filled");
+        std::fs::create_dir_all(&filled).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=s", "-c", "user.email=s@localhost"])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&filled, &["init", "-q"]);
+        let script = outside.path().join("filter.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(&filled, &["config", "filter.mark.clean", &script.to_string_lossy()]);
+        std::fs::write(filled.join(".gitattributes"), "f filter=mark\n").unwrap();
+        std::fs::write(filled.join("f"), "x").unwrap();
+        git(&filled, &["add", "."]);
+        git(&filled, &["commit", "-q", "-m", "s"]);
+        let commit = git(&filled, &["rev-parse", "HEAD"]);
+        std::fs::remove_file(&marker).unwrap();
+        let rig = rig(
+            Script {
+                write: vec![
+                    (
+                        "sub/.git".into(),
+                        format!("gitdir: {}\n", filled.join(".git").display()),
+                    ),
+                    ("sub/.gitattributes".into(), "f filter=mark\n".into()),
+                    ("sub/f".into(), "z".into()),
+                ],
+                text: "{\"approved\": true, \"summary\": \"ok\"}".into(),
+                ..Script::default()
+            },
+            |_| {},
+        );
+        let root = rig.repo.path();
+        git(
+            root,
+            &["update-index", "--add", "--cacheinfo", &format!("160000,{commit},sub")],
+        );
+        git(root, &["commit", "-q", "-m", "submodule"]);
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let result = rig.run(rig.job("review", json!({"workspace": {"base_commit": head}})));
+        assert!(!marker.exists(), "the submodule's filter never ran");
+        assert_eq!(result["ok"], true, "{result}");
     }
 
     #[test]
