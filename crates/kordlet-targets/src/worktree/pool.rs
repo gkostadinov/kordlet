@@ -512,6 +512,9 @@ impl Workspace {
         }
         // Retention.
         let mut kept: Vec<(PathBuf, Entry)> = Vec::new();
+        // Worktrees kept because a branch they hold is not yet in the enrolled repository: never the governor's to
+        // evict.
+        let mut owed: Vec<PathBuf> = Vec::new();
         for (path, entry) in live {
             let finished = entry.finished_at.is_some();
             let retention = if policy.pressure || !keeps_warm(entry.stage.as_deref()) {
@@ -530,6 +533,7 @@ impl Workspace {
                 let still = self.warm_publish_all(&path, &entry, false);
                 if !still.is_empty() {
                     report.unpublished.extend(still);
+                    owed.push(path.clone());
                     kept.push((path, entry));
                     continue;
                 }
@@ -562,11 +566,28 @@ impl Workspace {
                 floor_bytes: self.cfg.min_free_bytes,
                 protected_paths: protected,
             };
+            // A finished worktree whose branch (or an earlier attempt's at its path) is still owed to the enrolled
+            // repository is published before the governor may evict it; while it cannot be, it is kept like one in
+            // use, so its entry, the one record that retries the publish, is never forgotten with it.
+            for (path, entry) in &kept {
+                let unpublished = entry.extra.get("unpublished") == Some(&serde_json::Value::Bool(true));
+                if entry.finished_at.is_none()
+                    || owed.contains(path)
+                    || !(unpublished || !pending_branches(entry).is_empty())
+                {
+                    continue;
+                }
+                let still = self.warm_publish_all(path, entry, false);
+                if !still.is_empty() {
+                    report.unpublished.extend(still);
+                    owed.push(path.clone());
+                }
+            }
             let mut candidates: Vec<Candidate> = kept
                 .iter()
                 .map(|(path, entry)| Candidate {
                     path: path.clone(),
-                    kind: if entry.finished_at.is_some() {
+                    kind: if entry.finished_at.is_some() && !owed.contains(path) {
                         TreeKind::FinishedCard
                     } else {
                         TreeKind::InUse
