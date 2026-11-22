@@ -1,0 +1,10 @@
+# Rust tests added by work package HUB-H5-01 (hub stage H5: the local launcher that sends verbs to the controller
+# first and reaches the share only when that did nothing and the share is there; a sync pass that finds the share
+# unavailable backs off, journals the outage and releases nothing; the mirror never builds a tree where the share
+# was; the rehearsal on temporary trees and end to end with the binary), per crate. See docs/v2/README.md.
+package = "HUB-H5-01"
+
+[added]
+kordlet-hub = 8
+kordlet-controller = 3
+kordlet-cli = 2

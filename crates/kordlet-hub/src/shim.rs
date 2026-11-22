@@ -22,11 +22,85 @@
 //!   classify for certain (an unknown verb, an unknown machine id, options it cannot read) is treated as exclusive.
 //!
 //! Installing the shim on the share is the owner's H2 go-ahead; nothing here installs anything.
+//!
+//! **The local launcher (stage H5).** The shim lives on the share, so with the share down no machine can start a
+//! verb although the controller could answer it. [`render_launcher`] produces the standard-library Python file that
+//! replaces each machine's local launcher, from `packaging/hub/agent_hub_launcher.py.in`. It reads the machine's
+//! existing `agent-hub-config.json` unchanged and sends every verb first to `kordlet hub` in controller mode, on the
+//! machine itself or on its ssh gateway. Only when that call did nothing (exit 75, or kordlet cannot be started) does
+//! a read or append verb run the share's entry point, and only when the share is reachable (its entry point and its
+//! channel marker are files, probed in a child process so a hung mount cannot hang the caller); an exclusive verb,
+//! or one the launcher cannot classify, exits 3. Any other answer is the answer. The whole call keeps the 20-second
+//! bound and its exact message, the private `transcripts` verb is passed through as before, and the launcher writes
+//! nothing anywhere, so no verb can leave a local substitute queue. Installing it is the owner's step.
 
 use crate::fs::layout::{Json, identifier, obj, s};
 
 /// The template of the shim.
 pub const TEMPLATE: &str = include_str!("../../../packaging/hub/agent_hub_shim.py.in");
+
+/// The template of the local launcher.
+pub const LAUNCHER_TEMPLATE: &str = include_str!("../../../packaging/hub/agent_hub_launcher.py.in");
+
+/// Where the local launcher runs `kordlet hub`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    /// On the machine itself.
+    Local,
+    /// On the ssh gateway named in the machine's `agent-hub-config.json`.
+    Gateway,
+}
+
+/// What a rendered local launcher does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LauncherConfig {
+    /// The absolute path of `kordlet` where it runs (on the gateway for [`Via::Gateway`]).
+    pub kordlet: String,
+    pub via: Via,
+    /// The hub configuration that `kordlet hub` reads there (`KORDLET_HUB_CONFIG`); its default when `None`.
+    pub hub_config: Option<String>,
+    /// The whole-call bound in seconds: 20, the sessions' bound; shorter only for rehearsals.
+    pub bound_s: u64,
+}
+
+/// Why a launcher was not rendered.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LauncherError {
+    #[error("kordlet must be an absolute path without quotes")]
+    KordletPath,
+    #[error("hub_config must be an absolute path without quotes")]
+    HubConfigPath,
+    #[error("the bound is 1 to 20 seconds")]
+    Bound,
+}
+
+fn plain_absolute(path: &str) -> bool {
+    let absolute = path.starts_with('/') || path.get(1..3) == Some(":\\");
+    absolute && !path.contains(['\'', '"', '\n', '\r', '\0'])
+}
+
+/// Renders the local launcher.
+pub fn render_launcher(c: &LauncherConfig) -> Result<String, LauncherError> {
+    if !plain_absolute(&c.kordlet) {
+        return Err(LauncherError::KordletPath);
+    }
+    if c.hub_config.as_deref().is_some_and(|p| !plain_absolute(p)) {
+        return Err(LauncherError::HubConfigPath);
+    }
+    if !(1..=crate::cli::BOUND.as_secs()).contains(&c.bound_s) {
+        return Err(LauncherError::Bound);
+    }
+    let via = match c.via {
+        Via::Local => "local",
+        Via::Gateway => "gateway",
+    };
+    let hub_config = c.hub_config.as_deref().map_or(Json::Null, s);
+    Ok(LAUNCHER_TEMPLATE
+        .replace("@KORDLET@", &s(&c.kordlet).compact_ascii())
+        .replace("@VIA@", &s(via).compact_ascii())
+        .replace("@HUB_CONFIG@", &hub_config.compact_ascii())
+        .replace("@BOUND@", &c.bound_s.to_string()))
+}
 
 /// Where a verb class is served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,5 +502,347 @@ sys.exit(int(os.environ.get("KORDLET_TEST_EXIT", "0")))
         );
         assert_eq!(code, 2);
         assert!(!ran(&shim));
+    }
+
+    // The local launcher (stage H5).
+
+    /// A stand-in for `kordlet` where the launcher runs it: prints its arguments and environment, sleeps
+    /// `KORDLET_TEST_SLEEP` seconds, exits with `KORDLET_TEST_EXIT` (75 means it did nothing).
+    const KORDLET_HUB: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
+time.sleep(float(os.environ.get("KORDLET_TEST_SLEEP", "0")))
+print(json.dumps({"kordlet": sys.argv[1:], "backend": os.environ.get("KORDLET_HUB_BACKEND"),
+                  "config": os.environ.get("KORDLET_HUB_CONFIG")}))
+print("kordlet stderr", file=sys.stderr)
+sys.exit(int(os.environ.get("KORDLET_TEST_EXIT", "0")))
+"#;
+
+    /// A stand-in for `ssh`: runs the remote command with `sh` on this machine, or fails as an unreachable gateway
+    /// does when `FAKE_SSH_DOWN` is set.
+    const SSH: &str = r#"#!/usr/bin/env python3
+import os, subprocess, sys
+if os.environ.get("FAKE_SSH_DOWN"):
+    print("ssh: connect to host gateway port 22: Connection refused", file=sys.stderr)
+    sys.exit(255)
+assert sys.argv[-2] == "gateway", sys.argv
+sys.exit(subprocess.call(["/bin/sh", "-c", sys.argv[-1]]))
+"#;
+
+    const UNAVAILABLE_LINE: &str = "{\"error\": \"Agent channel unavailable after 20 seconds. Continue independent work; do not create a local queue.\"}\n";
+
+    /// A machine (`home/.codex/agent-hub.py` and its configuration), a share (`share/hub` with the legacy stand-in as
+    /// its entry point) and a `kordlet` stand-in.
+    struct Machine {
+        dir: tempfile::TempDir,
+    }
+
+    impl Machine {
+        fn new(via: Via, transport: &str, bound_s: u64, kordlet: Option<&str>) -> Machine {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path();
+            let root = p.join("share/hub");
+            std::fs::create_dir_all(root.join("bin")).unwrap();
+            std::fs::write(root.join("bin/agent_hub.py"), LEGACY).unwrap();
+            std::fs::write(root.join("channel.json"), "{\"channel_id\": \"example-v1\"}\n").unwrap();
+            executable(&p.join("kordlet"), KORDLET_HUB);
+            executable(&p.join("ssh"), SSH);
+            let codex = p.join("home/.codex");
+            std::fs::create_dir_all(&codex).unwrap();
+            let kordlet = kordlet.map_or_else(|| p.join("kordlet").to_string_lossy().into_owned(), str::to_string);
+            let launcher = render_launcher(&LauncherConfig {
+                kordlet,
+                via,
+                hub_config: Some("/etc/example/hub.toml".into()),
+                bound_s,
+            })
+            .unwrap();
+            executable(&codex.join("agent-hub.py"), &launcher);
+            let mut config = obj(vec![
+                ("machine", s("m1")),
+                ("transport", s(transport)),
+                ("root", s(&root.to_string_lossy())),
+            ]);
+            if transport == "ssh"
+                && let Some(o) = config.as_obj_mut()
+            {
+                o.set("gateway", s("gateway"));
+                o.set("ssh", s(&p.join("ssh").to_string_lossy()));
+            }
+            std::fs::write(codex.join("agent-hub-config.json"), config.compact_ascii()).unwrap();
+            Machine { dir }
+        }
+
+        fn root(&self) -> PathBuf {
+            self.dir.path().join("share/hub")
+        }
+
+        /// Runs the launcher as a session does; `(code, stdout, stderr)` with the share's root shown as `<root>`.
+        fn call(&self, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+            let mut cmd = Command::new("python3");
+            cmd.arg(self.dir.path().join("home/.codex/agent-hub.py"))
+                .args(args)
+                .env("HOME", self.dir.path().join("home"))
+                .env_remove("KORDLET_HUB_BACKEND")
+                .env_remove("KORDLET_HUB_CONFIG")
+                .env_remove("FAKE_SSH_DOWN");
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().unwrap();
+            let r = self.root().to_string_lossy().into_owned();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).replace(&r, "<root>");
+            (out.status.code().unwrap_or(-1), text(&out.stdout), text(&out.stderr))
+        }
+
+        fn legacy_ran(&self) -> bool {
+            self.root().join("legacy-ran").exists()
+        }
+
+        fn forget_legacy(&self) {
+            let _ = std::fs::remove_file(self.root().join("legacy-ran"));
+        }
+
+        /// Every entry of the machine's home, relative to it.
+        fn home(&self) -> Vec<String> {
+            fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+                for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                    out.push(e.path().strip_prefix(base).unwrap().to_string_lossy().into_owned());
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        walk(base, &e.path(), out);
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            let home = self.dir.path().join("home");
+            walk(&home, &home, &mut out);
+            out.sort();
+            out
+        }
+    }
+
+    const EXIT_75: &[(&str, &str)] = &[("KORDLET_TEST_EXIT", "75")];
+
+    #[test]
+    fn the_launcher_asks_the_controller_first_and_its_answer_is_the_answer() {
+        if !python() {
+            eprintln!("skipped: python3 not available");
+            return;
+        }
+        let m = Machine::new(Via::Local, "filesystem", 20, None);
+        let (code, out, err) = m.call(&["claim", "--agent", "a1", "--task", "t"], &[]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            out,
+            "{\"kordlet\": [\"hub\", \"--root\", \"<root>\", \"--machine\", \"m1\", \"claim\", \"--agent\", \"a1\", \"--task\", \"t\"], \"backend\": \"controller\", \"config\": \"/etc/example/hub.toml\"}\n"
+        );
+        assert_eq!(err, "kordlet stderr\n");
+        assert!(!m.legacy_ran());
+        // No verb is `protocol`, as before.
+        assert!(m.call(&[], &[]).1.contains("\"protocol\""));
+        // A refusal, the channel's "unavailable" or a crash of kordlet is the answer: never a second try on the share.
+        for exit in ["2", "3", "1"] {
+            let (code, _, _) = m.call(
+                &["send", "--agent", "a1", "--to", "all", "--text", "x"],
+                &[("KORDLET_TEST_EXIT", exit)],
+            );
+            assert_eq!(code.to_string(), exit);
+            assert!(!m.legacy_ran(), "exit {exit} reached the share");
+        }
+    }
+
+    #[test]
+    fn when_the_controller_path_did_nothing_only_reads_and_appends_reach_the_share_and_only_while_it_is_there() {
+        if !python() {
+            eprintln!("skipped: python3 not available");
+            return;
+        }
+        let m = Machine::new(Via::Local, "filesystem", 20, None);
+        let home = m.home();
+        for verb in [&["tasks"][..], &["send", "--agent", "a1", "--to", "all", "--text", "x"]] {
+            let (code, out, err) = m.call(verb, EXIT_75);
+            assert_eq!(code, 0, "{err}");
+            assert!(
+                out.contains("\"prog\": \"agent_hub.py\"") && out.contains("\"machine\": \"m1\""),
+                "{out}"
+            );
+            assert!(m.legacy_ran(), "{verb:?} ran the share's entry point");
+            m.forget_legacy();
+        }
+        for verb in [
+            &["claim", "--agent", "a1", "--task", "t"][..],
+            &["resource-acquire"],
+            &["task-delete"],
+            &["--weird"],
+        ] {
+            let (code, out, err) = m.call(verb, EXIT_75);
+            assert_eq!(
+                (code, out.as_str(), err.as_str()),
+                (3, "", UNAVAILABLE_LINE),
+                "{verb:?}"
+            );
+            assert!(!m.legacy_ran(), "{verb:?} reached the share");
+        }
+        // kordlet absent on this machine is the same as kordlet having done nothing.
+        let absent = Machine::new(Via::Local, "filesystem", 20, Some("/nonexistent/kordlet"));
+        assert_eq!(absent.call(&["agents"], &[]).0, 0);
+        assert!(absent.legacy_ran());
+        assert_eq!(absent.call(&["release"], &[]).0, 3);
+
+        // The share away (an unmount), then an empty mount point where it was: nothing reaches it or is made there.
+        let away = m.dir.path().join("away");
+        std::fs::rename(m.root(), &away).unwrap();
+        for verb in [
+            &["tasks"][..],
+            &["send", "--agent", "a1", "--to", "all", "--text", "x"],
+            &["claim"],
+        ] {
+            assert_eq!(
+                m.call(verb, EXIT_75),
+                (3, String::new(), UNAVAILABLE_LINE.to_string()),
+                "{verb:?}"
+            );
+        }
+        assert!(!m.root().exists(), "the share's root was not made again");
+        std::fs::create_dir(m.root()).unwrap();
+        assert_eq!(m.call(&["inbox", "--agent", "a1"], EXIT_75).0, 3);
+        assert_eq!(
+            std::fs::read_dir(m.root()).unwrap().count(),
+            0,
+            "the mount point is left empty"
+        );
+        // With the controller answering, the share being away changes nothing.
+        assert_eq!(m.call(&["claim", "--agent", "a1", "--task", "t"], &[]).0, 0);
+        assert_eq!(m.home(), home, "the launcher wrote nothing on the machine");
+    }
+
+    #[test]
+    fn the_launcher_keeps_its_bound_and_never_waits_for_a_child_past_it() {
+        if !python() {
+            eprintln!("skipped: python3 not available");
+            return;
+        }
+        let m = Machine::new(Via::Local, "filesystem", 2, None);
+        let started = std::time::Instant::now();
+        let (code, out, err) = m.call(&["tasks"], &[("KORDLET_TEST_SLEEP", "30")]);
+        assert_eq!((code, out.as_str(), err.as_str()), (3, "", UNAVAILABLE_LINE));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(!m.legacy_ran(), "a call that ran out of time is not tried on the share");
+    }
+
+    #[test]
+    fn the_transcripts_verb_goes_to_the_private_client_unchanged() {
+        if !python() {
+            eprintln!("skipped: python3 not available");
+            return;
+        }
+        let m = Machine::new(Via::Local, "filesystem", 20, None);
+        let support = m.dir.path().join("home/.codex/transcript-collector");
+        std::fs::create_dir_all(&support).unwrap();
+        std::fs::write(support.join("config.json"), "{\"python\": \"python3\"}").unwrap();
+        std::fs::write(
+            support.join("transcript_client.py"),
+            "import json, sys\nprint(json.dumps(sys.argv[1:]))\nsys.exit(4)\n",
+        )
+        .unwrap();
+        let (code, out, _) = m.call(&["transcripts", "list", "--limit", "25"], &[]);
+        assert_eq!((code, out.as_str()), (4, "[\"list\", \"--limit\", \"25\"]\n"));
+        assert!(!m.legacy_ran());
+    }
+
+    #[test]
+    fn through_a_gateway_kordlet_and_the_share_are_reached_there() {
+        if !python() {
+            eprintln!("skipped: python3 not available");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let kordlet = dir.path().join("kordlet-on-the-gateway");
+        executable(&kordlet, KORDLET_HUB);
+        let m = Machine::new(Via::Gateway, "ssh", 20, Some(&kordlet.to_string_lossy()));
+        let (code, out, err) = m.call(&["inbox", "--agent", "a 1"], &[]);
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains("\"inbox\", \"--agent\", \"a 1\"]") && out.contains("\"backend\": \"controller\""),
+            "the remote command keeps every argument whole: {out}"
+        );
+        assert!(out.contains("\"config\": \"/etc/example/hub.toml\""), "{out}");
+        let (code, out, _) = m.call(&["tasks"], EXIT_75);
+        assert_eq!(code, 0);
+        assert!(out.contains("\"prog\": \"agent_hub.py\"") && m.legacy_ran(), "{out}");
+        m.forget_legacy();
+        assert_eq!(m.call(&["complete"], EXIT_75).0, 3);
+        // The gateway down: the share is reached through it too.
+        assert_eq!(
+            m.call(&["tasks"], &[("FAKE_SSH_DOWN", "1")]),
+            (3, String::new(), UNAVAILABLE_LINE.to_string())
+        );
+        // The share away on the gateway.
+        std::fs::rename(m.root(), m.dir.path().join("away")).unwrap();
+        assert_eq!(
+            m.call(&["tasks"], EXIT_75),
+            (3, String::new(), UNAVAILABLE_LINE.to_string())
+        );
+        assert!(!m.legacy_ran() && !m.root().exists());
+    }
+
+    #[test]
+    fn a_launcher_that_breaks_a_rule_is_not_rendered() {
+        let ok = LauncherConfig {
+            kordlet: "/usr/local/bin/kordlet".into(),
+            via: Via::Local,
+            hub_config: None,
+            bound_s: 20,
+        };
+        assert!(render_launcher(&ok).is_ok());
+        assert!(
+            render_launcher(&LauncherConfig {
+                kordlet: "C:\\kordlet\\kordlet.exe".into(),
+                ..ok.clone()
+            })
+            .is_ok()
+        );
+        for (bad, why) in [
+            (
+                LauncherConfig {
+                    kordlet: "kordlet".into(),
+                    ..ok.clone()
+                },
+                LauncherError::KordletPath,
+            ),
+            (
+                LauncherConfig {
+                    kordlet: "/k'".into(),
+                    ..ok.clone()
+                },
+                LauncherError::KordletPath,
+            ),
+            (
+                LauncherConfig {
+                    hub_config: Some("hub.toml".into()),
+                    ..ok.clone()
+                },
+                LauncherError::HubConfigPath,
+            ),
+            (
+                LauncherConfig {
+                    bound_s: 21,
+                    ..ok.clone()
+                },
+                LauncherError::Bound,
+            ),
+            (
+                LauncherConfig {
+                    bound_s: 0,
+                    ..ok.clone()
+                },
+                LauncherError::Bound,
+            ),
+        ] {
+            assert_eq!(render_launcher(&bad), Err(why));
+        }
     }
 }

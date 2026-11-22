@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Local hub entry point that keeps answering while the share is down (Kordlet stage H5). Python standard library only.
+
+Installed on each machine as its local launcher, beside agent-hub-config.json ({machine, transport, root, gateway?,
+ssh?}), which it reads unchanged. A verb goes to the controller first: `kordlet hub` in controller mode, on this
+machine or, through the ssh gateway of the configuration, on the gateway. Only when that call did nothing (kordlet
+exited 75: no controller configured, the controller cannot be reached, or kordlet cannot be started) does a read or
+append verb run the share's bin/agent_hub.py as before, and only when the share is reachable; an exclusive verb, or
+one this file cannot classify, then exits 3, because a claim or lock made on the share would be made behind the
+controller's back. Any other answer of kordlet is the answer: a verb is never run twice. The whole call is bounded
+to 20 seconds, and a child still running at the bound is killed, never waited for. This file writes nothing: no
+queue, no cache, no log. The private `transcripts` verb is passed to the local transcript client as before.
+
+Rendered by `kordlet hub --launcher <config>`; do not edit the values below by hand. Restoring the previous launcher
+rolls the machine back.
+"""
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+KORDLET = json.loads(r'''@KORDLET@''')
+VIA = json.loads(r'''@VIA@''')
+HUB_CONFIG = json.loads(r'''@HUB_CONFIG@''')
+BOUND = json.loads(r'''@BOUND@''')
+CLASSES = {
+    "read": ["protocol", "agents", "tasks", "task-show", "inbox", "-h", "--help"],
+    "append": ["register", "heartbeat", "send", "ack", "task-create"],
+    "exclusive": ["claim", "task-update", "complete", "release", "resource-acquire", "resource-release"],
+}
+NOTHING_DONE = 75
+SSH_FAILED = 255
+UNAVAILABLE = "Agent channel unavailable after 20 seconds. Continue independent work; do not create a local queue."
+SSH_OPTIONS = ["-n", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no", "-o",
+               "ConnectTimeout=5", "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2"]
+# Whether the share is there: its entry point and its channel marker. Run as a child, so a hung mount cannot hang
+# this process.
+PROBE = "import os, sys; sys.exit(0 if all(os.path.isfile(p) for p in sys.argv[1:]) else 1)"
+
+
+def unavailable():
+    print(json.dumps({"error": UNAVAILABLE}), file=sys.stderr)
+    return 3
+
+
+def kind_of(args):
+    """The verb's class; anything unknown counts as exclusive."""
+    for kind, verbs in CLASSES.items():
+        if args[0] in verbs:
+            return kind
+    return "exclusive"
+
+
+def bounded(command, deadline, env=None):
+    """("done", code, stdout, stderr), ("late",) when the deadline passed (the child is killed and left), or
+    ("unstarted",) when it cannot be started."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return ("late",)
+    try:
+        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 env=env)
+    except OSError:
+        return ("unstarted",)
+    try:
+        out, err = child.communicate(timeout=left)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        try:
+            child.communicate(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+        return ("late",)
+    return ("done", child.returncode, out, err)
+
+
+def answer(result):
+    if result[0] != "done":
+        return unavailable()
+    sys.stdout.buffer.write(result[2])
+    sys.stdout.flush()
+    sys.stderr.buffer.write(result[3])
+    sys.stderr.flush()
+    return result[1]
+
+
+def ssh(config, remote):
+    return [config.get("ssh", "ssh")] + SSH_OPTIONS + [config["gateway"], remote]
+
+
+def controller(config, args, deadline):
+    """`kordlet hub` in controller mode, here or on the gateway."""
+    hub = [KORDLET, "hub", "--root", config["root"], "--machine", config["machine"]] + args
+    settings = {"KORDLET_HUB_BACKEND": "controller"}
+    if HUB_CONFIG:
+        settings["KORDLET_HUB_CONFIG"] = HUB_CONFIG
+    if VIA == "local":
+        return bounded(hub, deadline, dict(os.environ, **settings))
+    if not config.get("gateway"):
+        return ("unstarted",)
+    result = bounded(ssh(config, shlex.join(["env"] + [k + "=" + v for k, v in settings.items()] + hub)), deadline)
+    if result[0] == "done" and result[1] == SSH_FAILED:
+        # The gateway did not answer; the share is reached through it too.
+        return ("late",)
+    return result
+
+
+def share(config, args, deadline):
+    """The share's own entry point, as before stage H5, when the share is there."""
+    root = config["root"]
+    shim = root + "/bin/agent_hub.py"
+    marker = root + "/channel.json"
+    if config["transport"] == "filesystem":
+        shim, marker = str(Path(root) / "bin" / "agent_hub.py"), str(Path(root) / "channel.json")
+        probe = bounded([sys.executable, "-I", "-c", PROBE, shim, marker], deadline)
+        if probe[0] != "done" or probe[1] != 0:
+            return ("late",)
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        return bounded([sys.executable, "-u", shim, "--root", root, "--machine", config["machine"]] + args, deadline,
+                       env)
+    remote = ["python3", shim, "--root", root, "--machine", config["machine"]] + args
+    check = shlex.join(["test", "-f", shim]) + " && " + shlex.join(["test", "-f", marker])
+    result = bounded(ssh(config, check + " && exec " + shlex.join(remote) + " || exit " + str(NOTHING_DONE)), deadline)
+    if result[0] == "done" and result[1] in (NOTHING_DONE, SSH_FAILED):
+        return ("late",)
+    return result
+
+
+def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    config = json.loads(Path(__file__).with_name("agent-hub-config.json").read_text(encoding="utf-8"))
+    args = sys.argv[1:] or ["protocol"]
+    # PRIVATE_TRANSCRIPT_ENTRY_V1: private local interface, including Windows.
+    if args[0] == "transcripts":
+        support = Path.home() / ".codex/transcript-collector"
+        settings = json.loads((support / "config.json").read_text())
+        try:
+            return subprocess.call([settings["python"], str(support / "transcript_client.py")] + args[1:], timeout=20)
+        except subprocess.TimeoutExpired:
+            print(json.dumps({"error": "Private hub operation timed out after 20 seconds; retry later."}), file=sys.stderr)
+            return 3
+    deadline = time.monotonic() + BOUND
+    first = controller(config, args, deadline)
+    nothing_done = first[0] == "unstarted" or (first[0] == "done" and first[1] == NOTHING_DONE)
+    if not nothing_done:
+        return answer(first)
+    if kind_of(args) == "exclusive":
+        return unavailable()
+    return answer(share(config, args, deadline))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

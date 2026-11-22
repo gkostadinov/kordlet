@@ -1,11 +1,12 @@
-//! `kordlet hub`: the hub-v1 verb command line, and `kordlet hub --shim <CONFIG>`, which prints the shared entry-point
-//! shim (`kordlet_hub::shim`) the owner installs at stage H2 and switches between modes later
-//! (`docs/v2/hub-compat.md`). Rendering writes nothing: installing the shim on the share stays the owner's step.
+//! `kordlet hub`: the hub-v1 verb command line; `kordlet hub --shim <CONFIG>`, which prints the shared entry-point
+//! shim (`kordlet_hub::shim`) the owner installs at stage H2 and switches between modes later; and
+//! `kordlet hub --launcher <CONFIG>`, which prints the local launcher of stage H5 that keeps answering while the share
+//! is down (`docs/v2/hub-compat.md`). Rendering writes nothing: installing either file stays the owner's step.
 
 use std::process::ExitCode;
 
 use clap::{Arg, ArgMatches, Command};
-use kordlet_hub::shim::{Mode, ShimConfig};
+use kordlet_hub::shim::{LauncherConfig, Mode, ShimConfig, Via};
 use serde::Deserialize;
 
 /// The `hub` command.
@@ -34,6 +35,14 @@ pub fn command() -> Command {
                 .conflicts_with_all(["root", "machine", "verb"])
                 .help("Print the shared entry-point shim rendered from a TOML file; writes nothing"),
         )
+        // Nor does `--launcher`.
+        .arg(
+            Arg::new("launcher")
+                .long("launcher")
+                .value_name("CONFIG")
+                .conflicts_with_all(["root", "machine", "verb", "shim"])
+                .help("Print the local launcher (stage H5) rendered from a TOML file; writes nothing"),
+        )
         .arg(
             Arg::new("verb")
                 .value_name("VERB")
@@ -45,15 +54,22 @@ pub fn command() -> Command {
 }
 
 /// Runs the `hub` command: the configuration of this machine (`$KORDLET_HUB_CONFIG` or
-/// `~/.config/kordlet/hub.toml`), then the verb. With `--shim`, prints the rendered shim instead.
+/// `~/.config/kordlet/hub.toml`), then the verb. With `--shim` or `--launcher`, prints the rendered file instead.
 pub fn run(matches: &ArgMatches) -> ExitCode {
-    if let Some(path) = matches.get_one::<String>("shim") {
+    let rendered = if let Some(path) = matches.get_one::<String>("shim") {
+        Some((path, render_shim as fn(&str) -> Result<String, String>))
+    } else {
+        matches
+            .get_one::<String>("launcher")
+            .map(|path| (path, render_launcher as fn(&str) -> Result<String, String>))
+    };
+    if let Some((path, render)) = rendered {
         return match std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read {path}: {e}"))
-            .and_then(|text| render_shim(&text))
+            .and_then(|text| render(&text))
         {
-            Ok(shim) => {
-                print!("{shim}");
+            Ok(file) => {
+                print!("{file}");
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -155,6 +171,45 @@ fn render_shim(text: &str) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
+/// The local launcher's configuration file: the absolute path of `kordlet` where it runs, where that is (`local`, the
+/// default, or `gateway`: on the ssh gateway named in the machine's `agent-hub-config.json`), and optionally the hub
+/// configuration `kordlet hub` reads there. `bound_s` is for rehearsals only (sessions expect 20 seconds).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LauncherFile {
+    kordlet: String,
+    #[serde(default)]
+    via: LauncherVia,
+    #[serde(default)]
+    hub_config: Option<String>,
+    #[serde(default)]
+    bound_s: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LauncherVia {
+    #[default]
+    Local,
+    Gateway,
+}
+
+/// Renders the local launcher from the text of a configuration file, under every rule of
+/// [`kordlet_hub::shim::render_launcher`].
+fn render_launcher(text: &str) -> Result<String, String> {
+    let file: LauncherFile = toml::from_str(text).map_err(|e| format!("launcher configuration: {}", e.message()))?;
+    kordlet_hub::shim::render_launcher(&LauncherConfig {
+        kordlet: file.kordlet,
+        via: match file.via {
+            LauncherVia::Local => Via::Local,
+            LauncherVia::Gateway => Via::Gateway,
+        },
+        hub_config: file.hub_config,
+        bound_s: file.bound_s.unwrap_or(kordlet_hub::cli::BOUND.as_secs()),
+    })
+    .map_err(|e| e.to_string())
+}
+
 /// The hub's error line, in the verbs' shape and key order: `{"error": ..., "command": "hub"}`.
 fn error_line(message: &str) -> String {
     let text = serde_json::Value::from(message).to_string();
@@ -212,6 +267,46 @@ mod tests {
             "a relative path"
         );
         assert_eq!(error_line("a \"b\""), r#"{"error": "a \"b\"", "command": "hub"}"#);
+    }
+
+    #[test]
+    fn the_launcher_renders_from_a_configuration_file_and_refuses_what_breaks_a_rule() {
+        let local = render_launcher("kordlet = \"/usr/local/bin/kordlet\"\n").unwrap();
+        assert!(
+            local.contains(r#"VIA = json.loads(r'''"local"''')"#),
+            "local is the default"
+        );
+        assert!(local.contains(r#"HUB_CONFIG = json.loads(r'''null''')"#));
+        assert!(
+            local.contains(r#"BOUND = json.loads(r'''20''')"#),
+            "the sessions' bound"
+        );
+        assert!(!local.contains('@'), "every placeholder is filled");
+        let gateway = render_launcher(
+            "kordlet = \"/opt/kordlet/bin/kordlet\"\nvia = \"gateway\"\nhub_config = \"/srv/kordlet/hub.toml\"\n",
+        )
+        .unwrap();
+        assert!(gateway.contains(r#""gateway""#) && gateway.contains("/srv/kordlet/hub.toml"));
+        for bad in [
+            "kordlet = \"kordlet\"\n",
+            "kordlet = \"/k\"\nvia = \"elsewhere\"\n",
+            "kordlet = \"/k\"\nhub_config = \"hub.toml\"\n",
+            "kordlet = \"/k\"\nbound_s = 21\n",
+            "kordlet = \"/k\"\nbound_s = 0\n",
+            "kordlet = \"/k\"\nother = 1\n",
+        ] {
+            assert!(render_launcher(bad).is_err(), "{bad}");
+        }
+        let launcher = command().try_get_matches_from(["hub", "--launcher", "l.toml"]).unwrap();
+        assert_eq!(
+            launcher.get_one::<String>("launcher").map(String::as_str),
+            Some("l.toml")
+        );
+        assert!(
+            command()
+                .try_get_matches_from(["hub", "--launcher", "l.toml", "agents"])
+                .is_err()
+        );
     }
 
     #[test]
