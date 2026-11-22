@@ -59,9 +59,19 @@ pub const KNOWN_PREFIXES: &[&str] = &[
     "history_context:",
 ];
 
-/// Whether a setting key is in a namespace v1 writes.
+/// Setting keys the Rust controller writes outside v1's namespaces. v1 never writes them, but a handback mirrors every
+/// setting into v1's `settings` table, which v1 keeps as it is; typed here, a flip after a handback gives them back to
+/// the deciders. Kept as passthrough rows, `View::setting` did not answer them: the model calls' caps ledger and
+/// backoff, the bounded list of learning scopes and the owner's Paseo execution defaults were lost on the way back.
+pub const V2_KEYS: &[&str] = &[
+    kordlet_domain::model_call::STATE_SETTING,
+    kordlet_domain::command::kit::POWER_SCOPES_SETTING,
+    kordlet_domain::exec_settings::PASEO_DEFAULTS_KEY,
+];
+
+/// Whether a setting key is in a namespace v1 writes, or is one of the Rust controller's own ([`V2_KEYS`]).
 pub fn is_known(key: &str) -> bool {
-    KNOWN_KEYS.contains(&key) || KNOWN_PREFIXES.iter().any(|p| key.starts_with(p))
+    KNOWN_KEYS.contains(&key) || KNOWN_PREFIXES.iter().any(|p| key.starts_with(p)) || V2_KEYS.contains(&key)
 }
 
 /// The settings document of a row in a known namespace.

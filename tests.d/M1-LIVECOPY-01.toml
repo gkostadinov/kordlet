@@ -1,0 +1,5 @@
+# Rust tests added by work package M1-LIVECOPY-01 (the controller gate's handback and flip on a copy of a live journal: a handback refuses an artifact missing from the store before it releases anything, the mirror's event ids continue after the journal's cursor, and the Rust controller's own settings come back typed after a handback and a flip), per crate. See docs/v2/README.md.
+package = "M1-LIVECOPY-01"
+
+[added]
+kordlet-compat-v1 = 3

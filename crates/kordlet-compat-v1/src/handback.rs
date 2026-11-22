@@ -8,7 +8,8 @@
 //!    landing entry is in its critical section (push, pull request, checks, merge, proof: the handback waits for it
 //!    to end; an entry holding a v1 merge step only while that step runs, [`crate::mirror_map::landing::in_flight`]),
 //!    and while any merge or deploy step runs, under any policy and with no flag on (a publication or deploy critical
-//!    section; a queued one is carried, [`critical_running_in`]). An attempt's state is derived as the expiry derives it ([`kordlet_domain::lease::attempt_state`] at
+//!    section; a queued one is carried, [`critical_running_in`]), and while an artifact the journal names is missing from
+//!    the store, which the mirror would fail on only after the release ([`crate::mirror::missing_artifacts`]). An attempt's state is derived as the expiry derives it ([`kordlet_domain::lease::attempt_state`] at
 //!    the handback's time): a running step past its lease deadline but inside its partition grace (`PartitionGrace`)
 //!    or its suspension (`Slots`) is still live on its worker, and v1, which knows only its own lease, would expire it
 //!    and dispatch the step again while the worker still runs it;
@@ -132,6 +133,7 @@ pub fn handback(journal: &Journal, opts: &HandbackOpts) -> Result<HandbackReport
     refuse_open_attempts(journal, opts.now)?;
     refuse_landing_in_flight(journal)?;
     refuse_critical_running(journal)?;
+    refuse_missing_artifacts(journal)?;
     let (released_epoch, mapped_events, held_leases) = match release(journal, opts)? {
         Some((epoch, mapped, held)) => (Some(epoch), mapped, held),
         None => (None, 0, 0),
@@ -150,6 +152,18 @@ pub fn handback(journal: &Journal, opts: &HandbackOpts) -> Result<HandbackReport
         held_leases,
         mirror: report,
     })
+}
+
+/// Refuses while an artifact the journal names is not intact in the store. The mirror built after the release would
+/// fail on it, and by then the authority would be released with no mirror for v1 to start on; the mappings' events and
+/// the release add no artifact, so asking first is the same check.
+fn refuse_missing_artifacts(journal: &Journal) -> Result<(), HandbackError> {
+    let missing = mirror::missing_artifacts(journal)?;
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(HandbackError::Mirror(mirror::missing_error(&missing)))
+    }
 }
 
 /// The mappings whose flag is on, in the order of [`mirror::maps`].

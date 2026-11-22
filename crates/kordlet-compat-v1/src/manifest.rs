@@ -799,6 +799,8 @@ pub fn ops_for_row(row: &V1Row) -> RowOps {
     if row.table == "settings" {
         if let Some(op) = import::settings::typed_op(row) {
             out.ops.push(op);
+            // A key typed only by a later release (`import::settings::V2_KEYS`) may have been kept verbatim before.
+            out.ops.push(import::settings::clear_passthrough_op(row));
             return out;
         }
         out.ops.push(import::settings::passthrough_op(row, &form));

@@ -237,11 +237,7 @@ pub fn build_into(journal: &Journal, dir: &Path, opts: &MirrorOpts) -> Result<Mi
             c.query_row("SELECT COALESCE(MAX(v1_cursor), 0) FROM events", [], |r| r.get(0))
                 .map_err(Into::into)
         })?;
-        tx.execute(
-            "INSERT OR REPLACE INTO sqlite_sequence(name, seq) \
-             VALUES('events', MAX(?1, COALESCE((SELECT MAX(id) FROM events), 0)))",
-            [cursor],
-        )?;
+        continue_events_after(&tx, cursor)?;
         tx.pragma_update(None, "user_version", watermark)?;
         tx.commit()?;
         // From here on the rows are compared as written, in hash form, without a second copy of them.
@@ -274,6 +270,19 @@ pub fn build_into(journal: &Journal, dir: &Path, opts: &MirrorOpts) -> Result<Mi
         artifacts,
         node_credentials,
     })
+}
+
+/// Makes v1's `AUTOINCREMENT` of `events` continue after `cursor`, or after the highest row when that is later.
+/// `sqlite_sequence` has no unique key: SQLite adds its own `events` row with the first insert and its counter reads
+/// only that one, so the row must be replaced, never written beside it (an `INSERT OR REPLACE` added a second row that
+/// was never read, and v1 went on from its highest row, handing out again the cursors of the journal's last events).
+pub fn continue_events_after(conn: &Connection, cursor: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM sqlite_sequence WHERE name = 'events'", [])?;
+    conn.execute(
+        "INSERT INTO sqlite_sequence(name, seq) VALUES('events', MAX(?1, COALESCE((SELECT MAX(id) FROM events), 0)))",
+        [cursor],
+    )?;
+    Ok(())
 }
 
 /// Checks a mirror database against the journal's rows: every table's count and hash root. A v1 table the journal
@@ -584,12 +593,9 @@ enum Source {
     Text(String),
 }
 
-/// Hard-links (or copies) every artifact the journal names into `<dir>/artifacts/` under its v1 name.
-fn link_artifacts(journal: &Journal, dir: &Path) -> Result<usize, MirrorError> {
+/// The artifact files the mirror writes, by v1 name: the imported files and every artifact uploaded since.
+fn wanted_artifacts(journal: &Journal) -> Result<BTreeMap<String, Source>, MirrorError> {
     let read = journal.readers();
-    let cas = journal.cas();
-    let out = dir.join("artifacts");
-    kordlet_proc::private_dir(&out)?;
     let mut wanted: BTreeMap<String, Source> = BTreeMap::new();
     if let Some(Value::Object(map)) = read.setting(ARTIFACTS_KEY)? {
         for (name, entry) in map {
@@ -611,12 +617,50 @@ fn link_artifacts(journal: &Journal, dir: &Path) -> Result<usize, MirrorError> {
             .entry(format!("{}.json", doc.id))
             .or_insert_with(|| Source::Text(python_json(&Value::Object(meta.clone()))));
     }
+    wanted.retain(|name, _| {
+        crate::import::artifacts::artifact_name_ok(name) && !name.contains('/') && !name.contains('\\')
+    });
+    Ok(wanted)
+}
+
+/// The v1 names of the artifact files the journal names whose blob is not intact in the store, sorted. A mirror build
+/// fails on any of them; the handback asks first, so it refuses before it releases anything.
+pub fn missing_artifacts(journal: &Journal) -> Result<Vec<String>, MirrorError> {
+    let cas = journal.cas();
+    let mut missing = Vec::new();
+    for (name, source) in wanted_artifacts(journal)? {
+        if let Source::Blob(digest) = source {
+            match cas.contains(&digest) {
+                Ok(true) => {}
+                // A blob that does not match its name is as good as missing.
+                Ok(false) | Err(kordlet_journal::JournalError::Corrupt(_)) => missing.push(name),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(missing)
+}
+
+/// The error of missing artifacts: how many, and the first names.
+pub fn missing_error(missing: &[String]) -> MirrorError {
+    const SHOWN: usize = 10;
+    let mut text = format!("{} files: ", missing.len());
+    text.push_str(&missing.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", "));
+    if missing.len() > SHOWN {
+        text.push_str(&format!(", and {} more", missing.len() - SHOWN));
+    }
+    MirrorError::MissingArtifacts(text)
+}
+
+/// Hard-links (or copies) every artifact the journal names into `<dir>/artifacts/` under its v1 name.
+fn link_artifacts(journal: &Journal, dir: &Path) -> Result<usize, MirrorError> {
+    let cas = journal.cas();
+    let out = dir.join("artifacts");
+    kordlet_proc::private_dir(&out)?;
+    let wanted = wanted_artifacts(journal)?;
     let mut missing = Vec::new();
     let mut count = 0;
     for (name, source) in &wanted {
-        if !crate::import::artifacts::artifact_name_ok(name) || name.contains('/') || name.contains('\\') {
-            continue;
-        }
         let target = out.join(name);
         let _ = std::fs::remove_file(&target);
         match source {
@@ -637,7 +681,7 @@ fn link_artifacts(journal: &Journal, dir: &Path) -> Result<usize, MirrorError> {
     if missing.is_empty() {
         Ok(count)
     } else {
-        Err(MirrorError::MissingArtifacts(missing.join(", ")))
+        Err(missing_error(&missing))
     }
 }
 
