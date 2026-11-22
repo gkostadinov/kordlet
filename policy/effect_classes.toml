@@ -7,6 +7,10 @@ exec = ["ssh.exec", "host.exec"]
 
 [classes]
 "probe.read" = "T0"
+# A custody observation: the target's facts read and signed by the custody process (P8-02).
+"probe.observe" = "T0"
+"probe.inventory" = "T0"
+"probe.console" = "T0"
 "device.read_identity" = "T0"
 "git.push" = "T2"
 # A command an agent session asked to run that its project marks as needing a decision (RoutedPermissionPrompts).
@@ -17,6 +21,8 @@ exec = ["ssh.exec", "host.exec"]
 "file.push" = "T2"
 "service.validate_config" = "T0"
 "service.reload" = "T3"
+# A snapshot of a VM: a rollback point, reversible, made by the custody process.
+"vm.snapshot" = "T1"
 "vm.start" = "T2"
 "vm.shutdown_synced" = "T2"
 "vm.reset_guarded" = "T2"

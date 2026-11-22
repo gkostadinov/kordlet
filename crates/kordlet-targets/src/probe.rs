@@ -403,6 +403,10 @@ pub fn observe<'a>(g: &'a LiveGrant, expect: &'a Expect) -> BoxFut<'a, Result<Ob
                 };
                 probe.observe(g, expect).await
             }
+            // A custody effect is read back by the custody process, which holds the target's credentials.
+            Expect::Custody { .. } => Ok(unreachable_because(
+                "a custody effect is read back by the custody process",
+            )),
         }
     })
 }

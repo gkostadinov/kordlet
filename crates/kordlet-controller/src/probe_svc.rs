@@ -534,7 +534,7 @@ pub fn through_forge(expect: &Expect) -> bool {
     match expect {
         Expect::Pr { .. } => true,
         Expect::Ref { .. } => kordlet_targets::probe::branch_read(expect).is_some(),
-        Expect::Health { .. } => false,
+        Expect::Health { .. } | Expect::Custody { .. } => false,
     }
 }
 
@@ -578,7 +578,9 @@ pub async fn observe_through(api: &crate::github::GitHubApi, expect: &Expect) ->
                 Err(e) => unreachable(e.message),
             }
         }
-        Expect::Health { .. } => unreachable("a health address is not read through the forge"),
+        Expect::Health { .. } | Expect::Custody { .. } => {
+            unreachable("only a forge expectation is read through the forge")
+        }
     }
 }
 

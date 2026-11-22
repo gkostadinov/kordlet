@@ -155,6 +155,25 @@ pub enum Expect {
         revision: String,
         previous: Option<String>,
     },
+    /// An effect the custody process performs under the permit with `nonce` (P8-02): confirmed by its passed receipt,
+    /// or by an observation of `target` in which every one of `rules` holds; provably absent only when the permit
+    /// expired (at `expires_at_us`) without its intent record ever being made.
+    Custody {
+        nonce: String,
+        effect_type: String,
+        target: String,
+        #[serde(default)]
+        rules: Vec<CustodyRule>,
+        expires_at_us: i64,
+    },
+}
+
+/// A fact that proves a custody effect: `key` equals `equals`, or merely exists when `equals` is `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustodyRule {
+    pub key: String,
+    #[serde(default)]
+    pub equals: Option<String>,
 }
 
 /// What a probe saw.
@@ -201,11 +220,57 @@ pub enum Observation {
     OriginUnresolved {
         detail: String,
     },
+    /// What the custody process answered about a custody effect: whether its permit's intent record exists, whether
+    /// the permit has expired by now, its outcome receipt's status when it finished, and, when it was read back by a
+    /// custody observation, whether every expect rule held. `receipt` is the sealed receipt the verdict rests on (the
+    /// outcome receipt, or the observation's).
+    Custody {
+        intent: bool,
+        permit_expired: bool,
+        #[serde(default)]
+        receipt_status: Option<String>,
+        #[serde(default)]
+        rules_hold: Option<bool>,
+        #[serde(default)]
+        receipt: Option<Value>,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A custody effect's expectation and observation round-trip, and an observation without the optional fields
+    // still reads.
+    #[test]
+    fn a_custody_expectation_and_observation_round_trip() {
+        let expect = Expect::Custody {
+            nonce: "n1".into(),
+            effect_type: "vm.start".into(),
+            target: "hv:lab:node:n1".into(),
+            rules: vec![CustodyRule {
+                key: "vm:101".into(),
+                equals: Some("running".into()),
+            }],
+            expires_at_us: 9,
+        };
+        let text = serde_json::to_value(&expect).unwrap();
+        assert_eq!(text["kind"], "custody");
+        assert_eq!(serde_json::from_value::<Expect>(text).unwrap(), expect);
+        let seen: Observation =
+            serde_json::from_value(serde_json::json!({"kind": "custody", "intent": false, "permit_expired": true}))
+                .unwrap();
+        assert_eq!(
+            seen,
+            Observation::Custody {
+                intent: false,
+                permit_expired: true,
+                receipt_status: None,
+                rules_hold: None,
+                receipt: None
+            }
+        );
+    }
 
     #[test]
     fn every_effect_event_round_trips() {

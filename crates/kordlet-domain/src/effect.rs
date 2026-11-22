@@ -171,6 +171,29 @@ pub fn reconcile(expect: &Expect, seen: &Observation) -> Verdict {
                 _ => unverifiable("unexpected_revision"),
             }
         }
+        // A custody effect (P8-02): the custody process makes the intent record before anything is sent and never acts
+        // on an expired permit, so no intent once the permit expired is proof that nothing ran. A passed outcome
+        // receipt (or an observation's, whose rules all held) confirms; an unknown or missing outcome is confirmed
+        // only by an observation in which every expect rule holds.
+        (
+            Expect::Custody { .. },
+            Observation::Custody {
+                intent,
+                permit_expired,
+                receipt_status,
+                rules_hold,
+                ..
+            },
+        ) => match (intent, receipt_status.as_deref(), rules_hold) {
+            (false, _, _) if *permit_expired => Verdict::Absent,
+            (false, _, _) => unverifiable("permit_still_valid"),
+            (true, Some("passed" | "observed"), _) => Verdict::Confirmed,
+            (true, Some("failed"), _) => unverifiable("effect_failed"),
+            (true, Some("not_matched"), _) => unverifiable("postcondition_not_observed"),
+            (true, _, Some(true)) => Verdict::Confirmed,
+            (true, _, Some(false)) => unverifiable("postcondition_not_observed"),
+            (true, _, None) => unverifiable("outcome_unknown"),
+        },
         // The node that may ask was never reached: nothing is known of the address, and the cause says so.
         (_, Observation::NodeUnreachable { .. }) => unverifiable("node_unreachable"),
         // The node was reached and refused to ask; or no node may ask at all. Each has its own owner action.
@@ -280,6 +303,56 @@ mod tests {
         assert_eq!(
             reconcile(&ref_expect(), &seen(Some("h9"), None)),
             unverifiable("ref_moved_elsewhere")
+        );
+    }
+
+    // A custody effect is absent only once its permit expired with no intent made; confirmed by a passed receipt or an
+    // observation whose rules all hold; anything else is not provable, with a cause the owner can act on.
+    #[test]
+    fn a_custody_effect_is_absent_only_after_its_permit_expired_without_an_intent() {
+        let expect = Expect::Custody {
+            nonce: "n1".into(),
+            effect_type: "vm.start".into(),
+            target: "hv:lab:node:n1".into(),
+            rules: vec![],
+            expires_at_us: 10,
+        };
+        let seen = |intent: bool, expired: bool, status: Option<&str>, hold: Option<bool>| Observation::Custody {
+            intent,
+            permit_expired: expired,
+            receipt_status: status.map(str::to_string),
+            rules_hold: hold,
+            receipt: None,
+        };
+        assert_eq!(reconcile(&expect, &seen(false, true, None, None)), Verdict::Absent);
+        assert_eq!(
+            reconcile(&expect, &seen(false, false, None, None)),
+            unverifiable("permit_still_valid")
+        );
+        assert_eq!(
+            reconcile(&expect, &seen(true, true, Some("passed"), None)),
+            Verdict::Confirmed
+        );
+        assert_eq!(
+            reconcile(&expect, &seen(true, true, Some("failed"), Some(true))),
+            unverifiable("effect_failed"),
+            "a failed receipt is never confirmed by a fact"
+        );
+        assert_eq!(
+            reconcile(&expect, &seen(true, true, Some("unknown"), Some(true))),
+            Verdict::Confirmed
+        );
+        assert_eq!(
+            reconcile(&expect, &seen(true, true, None, Some(false))),
+            unverifiable("postcondition_not_observed")
+        );
+        assert_eq!(
+            reconcile(&expect, &seen(true, true, None, None)),
+            unverifiable("outcome_unknown")
+        );
+        assert_eq!(
+            reconcile(&ref_expect(), &seen(true, true, Some("passed"), None)),
+            unverifiable("probe_kind_mismatch")
         );
     }
 

@@ -40,6 +40,14 @@ pub enum Cmd {
         accepted: bool,
         actor: String,
     },
+    /// `WorkflowTemplates`: the controller's custody service records a custody phase's progress (an approval
+    /// requested, an effect sent, its receipt, or why it waits, blocks or failed: `workflow::engine::custody`).
+    /// Submitted only as the actor `custody` (`engine::decide` refuses any other).
+    WorkflowCustody {
+        run_id: String,
+        phase: String,
+        update: Value,
+    },
 }
 
 /// Replies of the `card` family.
@@ -69,6 +77,12 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             let run_id = crate::workflow::engine::run_of_target(ctx.view, card_id.as_deref(), run_id.as_deref())
                 .ok_or(Rejection::NotFound)?;
             crate::workflow::engine::accept(ctx, &run_id, &phase, accepted, &actor)
+        }
+        Cmd::WorkflowCustody { run_id, phase, update } => {
+            if !ctx.flags.on(kordlet_types::Flag::WorkflowTemplates) {
+                return Err(Rejection::Conflict("Workflow templates are off".into()));
+            }
+            crate::workflow::engine::custody(ctx, &run_id, &phase, &update)
         }
     }
 }

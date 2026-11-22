@@ -592,6 +592,9 @@ pub enum Launch {
     Approval,
     /// The owner's acceptance.
     Owner,
+    /// Effects (or observations) the controller's custody process performs under signed permits and answers with
+    /// signed receipts ([`launch_custody`], [`custody`]).
+    Custody,
     /// It cannot run in this release: why, for the owner ([`park_code`] names what it waits for).
     Park(String),
 }
@@ -623,17 +626,20 @@ pub fn launch_of(t: &Template, phase: &PhaseSpec) -> Launch {
         ("observe", Some("facts_fresh")) => Launch::Stage("observe"),
         ("gate.approval", Some("approval_record")) => Launch::Approval,
         ("human", Some("acceptance_record")) => Launch::Owner,
+        (kind, Some("receipt_signature" | "preservation_check")) if kind.starts_with("effect.") => Launch::Custody,
+        ("observe", Some("receipt_signature" | "expect_rules")) => Launch::Custody,
         (kind, verifier) => {
             let tier = phase.tier.as_deref().unwrap_or("unset");
             let why = match park_code(phase) {
                 "custody_effects" => format!(
                     "it changes something outside the workspace ({kind}, tier {tier}). Kordlet performs such an effect \
-                     only in its custody process, under a signed permit and with a signed receipt, and that process \
-                     does not serve workflow effects yet"
+                     only in its custody process, under a signed permit and with a signed receipt, and no custody \
+                     receipt answers its verifier ({})",
+                    verifier.unwrap_or("nothing")
                 ),
                 "custody_observations" => format!(
-                    "its evidence ({}) must be an observation signed by Kordlet's custody process, which does not \
-                     serve workflow observations yet",
+                    "its evidence ({}) must be an observation signed by Kordlet's custody process, and no custody \
+                     receipt answers that verifier",
                     verifier.unwrap_or("nothing")
                 ),
                 _ => format!(
@@ -802,6 +808,7 @@ fn launch(
             set_phase(run, &phase.id, json!({"status": "running", "owner": true}));
             Ok(Some(format!("Waiting for your acceptance of the {} phase", phase.id)))
         }
+        Launch::Custody => launch_custody(ctx, run, t, phase),
         Launch::Park(reason) => {
             set_phase(
                 run,
@@ -853,6 +860,23 @@ fn phase_inputs(ctx: &Ctx<'_>, state: &Map<String, Value>, phase: &PhaseSpec) ->
             continue;
         };
         let Some(step) = ctx.view.step(str_of(receipt, "ref")) else {
+            // A custody phase's receipts: what each one observed.
+            let observed: Vec<Value> = phase_record(state, str_of(receipt, "phase"))
+                .get(CUSTODY_FIELD)
+                .and_then(|c| c.get("effects"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.get("receipt"))
+                .map(|r| json!({"target": r.get("target"), "status": r.get("status"), "observed": r.get("observed")}))
+                .collect();
+            if !observed.is_empty() {
+                lines.push(format!(
+                    "- {name}, from the {} phase (receipts signed by the custody process):\n{}",
+                    str_of(receipt, "phase"),
+                    crate::plan::py::clip(&Value::Array(observed).to_string(), 6000)
+                ));
+            }
             continue;
         };
         let doc = step.to_v1();
@@ -899,6 +923,548 @@ pub fn agent_prompt(idea: &str, t: &Template, phase: &PhaseSpec, inputs: &str) -
          workflow by itself.{inputs}\n\nAnswer with exactly one JSON object and nothing else, of this shape:\n{shape}",
         phase.id, t.id, phase.role
     )
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Custody phases (P8-02).
+//
+// An `effect.*` phase verified by `receipt_signature` or `preservation_check`, and an `observe` phase verified by
+// `receipt_signature` or `expect_rules`, run in the controller's custody process. Launching one writes down what it
+// performs, in its phase record ([`CUSTODY_FIELD`]), and the run waits: each effect's payload (`{effect_type,
+// targets: [target], params, expect, run, phase, index}`, the bytes its permit's hash covers), the phase's tier as the
+// floor of the effect's tier, and the effect's progress. What it performs comes from the project's enrollment
+// ([`WORKFLOW_EFFECTS_KEY`], the owner's private configuration), never from an agent; only a phase that follows an
+// approval gate performs the run's effect plan, which that gate showed the owner, and each of its effects still needs
+// its own authority for its exact payload (a tier 3 effect: the owner's passkey). A read-back (`expect_rules`)
+// observes the targets of the run's earlier custody effects by their expect rules. With nothing enrolled the run
+// blocks naming the owner action.
+//
+// The controller's custody service moves each effect on ([`custody`], as the actor `custody` only, which
+// `engine::decide` enforces): an approval requested, the effect sent under its permit (with its effect ledger id and
+// the permit's nonce), and its receipt. A receipt counts only when it is intact, is the custody process's, is for that
+// permit and payload on that target, and shows what the verifier needs: a passed effect (with its protected children
+// unchanged), or an observation whose expect rules all held. An effect whose answer was lost waits for its read-back
+// through the effect ledger; it is confirmed only by the custody process's observation, never by a retry.
+
+/// The project key naming the effects of a template's custody phases: `{"<template>/<phase>": [{effect_type, target,
+/// params?, expect?: [{key, equals?}]}]}`.
+pub const WORKFLOW_EFFECTS_KEY: &str = "workflow_effects";
+/// The phase record field of a custody phase: `{"attempt", "effects": [{payload, tier_floor, state, approval_id?,
+/// effect_id?, nonce?, receipt?}]}`.
+pub const CUSTODY_FIELD: &str = "custody";
+/// The effect type of a custody observation (`kordlet_worker::fx::OBSERVE_EFFECT` holds the same literal).
+pub const OBSERVE_EFFECT: &str = "probe.observe";
+/// The most effects one custody phase performs.
+pub const MAX_CUSTODY_EFFECTS: usize = 16;
+
+/// The effects a list names, each `{effect_type, target, params?, expect?}` and nothing else.
+fn effect_entries(list: &Value) -> Result<Vec<Map<String, Value>>, String> {
+    let items = list.as_array().filter(|l| !l.is_empty()).ok_or("names no effect")?;
+    if items.len() > MAX_CUSTODY_EFFECTS {
+        return Err(format!("names more than {MAX_CUSTODY_EFFECTS} effects"));
+    }
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 256
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@'))
+    };
+    let rule = |r: &Value| {
+        r.as_object().is_some_and(|r| {
+            r.keys().all(|k| k == "key" || k == "equals")
+                && r.get("key").and_then(Value::as_str).is_some_and(|k| !k.is_empty())
+                && r.get("equals").is_none_or(|e| e.is_null() || e.is_string())
+        })
+    };
+    items
+        .iter()
+        .map(|item| {
+            let e = item.as_object().ok_or("names an effect that is not a table")?;
+            let sound = e
+                .keys()
+                .all(|k| ["effect_type", "target", "params", "expect"].contains(&k.as_str()))
+                && e.get("effect_type").and_then(Value::as_str).is_some_and(plain)
+                && e.get("target").and_then(Value::as_str).is_some_and(plain)
+                && e.get("params").is_none_or(Value::is_object)
+                && e.get("expect")
+                    .is_none_or(|x| x.as_array().is_some_and(|l| l.iter().all(rule)));
+            if sound {
+                Ok(e.clone())
+            } else {
+                Err(
+                    "names an effect without an effect type and a target, or with parameters or expect rules that \
+                     are not `{key, equals}` rules"
+                        .to_string(),
+                )
+            }
+        })
+        .collect()
+}
+
+/// The read-back of a run's earlier custody effects: one observation of each target an effect acted on, by that
+/// effect's expect rules (effects without rules are not read back).
+fn read_back_effects(state: &Map<String, Value>, t: &Template, phase: &PhaseSpec) -> Vec<Map<String, Value>> {
+    let mut out = Vec::new();
+    for earlier in t.phases.iter().take_while(|p| p.id != phase.id) {
+        if !earlier.kind.starts_with("effect.") || launch_of(t, earlier) != Launch::Custody {
+            continue;
+        }
+        let record = phase_record(state, &earlier.id);
+        let effects = record
+            .get(CUSTODY_FIELD)
+            .and_then(|c| c.get("effects"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for e in effects
+            .iter()
+            .filter(|e| e.get("state").and_then(Value::as_str) == Some("done"))
+        {
+            let payload = e.get("payload").cloned().unwrap_or(Value::Null);
+            let rules = payload.get("expect").cloned().unwrap_or(json!([]));
+            let Some(target) = payload.pointer("/targets/0").and_then(Value::as_str) else {
+                continue;
+            };
+            if rules.as_array().is_none_or(Vec::is_empty) {
+                continue;
+            }
+            let reads_back = e.get("nonce").and_then(Value::as_str).unwrap_or_default();
+            out.push(
+                json!({"effect_type": OBSERVE_EFFECT, "target": target, "params": {"reads_back": reads_back},
+                    "expect": rules})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            );
+        }
+    }
+    out
+}
+
+/// The run's effect plan, for a phase that follows an approval gate: the effects of the plan agent's answer, which the
+/// gate showed the owner.
+fn plan_effects(ctx: &Ctx<'_>, state: &Map<String, Value>, t: &Template, phase: &PhaseSpec) -> Option<Value> {
+    let gated = t
+        .phases
+        .iter()
+        .any(|p| p.kind == "gate.approval" && p.produces.iter().any(|r| phase.requires.contains(r)));
+    if !gated {
+        return None;
+    }
+    let plan = state.get("receipts")?.get("effect_plan")?.as_object()?;
+    let step = ctx.view.step(str_of(plan, "ref"))?;
+    let result = step.to_v1().get("result")?.as_object()?.clone();
+    crate::plan::structured(&result).ok()?.get("effects").cloned()
+}
+
+/// Launches a custody phase: what it performs is written down and the run waits for the custody service; with nothing
+/// enrolled the launch is refused naming the owner action, which blocks the run ([`proceed`]).
+fn launch_custody(
+    ctx: &mut Ctx<'_>,
+    run: &mut Row,
+    t: &Template,
+    phase: &PhaseSpec,
+) -> Result<Option<String>, Rejection> {
+    let state = state_of(&run.cur);
+    let project = pipeline::project_policy(ctx.view, ctx.config, run.str("project")).unwrap_or(Value::Null);
+    let key = format!("{}/{}", t.id, phase.id);
+    let observe = phase.kind == "observe";
+    let waits = |why: String| {
+        Rejection::Conflict(format!(
+            "The {} phase of the {} workflow waits for an owner action: {why}. Nothing was run in its place.",
+            phase.id, t.id
+        ))
+    };
+    let enroll = || {
+        waits(format!(
+            "enroll what it {} in the project's {WORKFLOW_EFFECTS_KEY} under \"{key}\" (each {{effect_type, target, \
+             params, expect}}) and its target in the custody process's [[custody.targets]], then retry the card",
+            if observe { "observes" } else { "performs" }
+        ))
+    };
+    let entries = match project.get(WORKFLOW_EFFECTS_KEY).and_then(|e| e.get(&key)) {
+        Some(list) => effect_entries(list).map_err(|why| {
+            waits(format!(
+                "the project's {WORKFLOW_EFFECTS_KEY} \"{key}\" {why}; correct it"
+            ))
+        })?,
+        None if observe && phase.verifier.as_deref() == Some("expect_rules") => {
+            let found = read_back_effects(&state, t, phase);
+            if found.is_empty() {
+                return Err(waits(format!(
+                    "it reads the run's effects back by their expect rules, and none names one; enroll the effects \
+                     with expect rules in the project's {WORKFLOW_EFFECTS_KEY}, or what it observes under \"{key}\""
+                )));
+            }
+            found
+        }
+        None if !observe => match plan_effects(ctx, &state, t, phase) {
+            Some(list) => effect_entries(&list).map_err(|why| waits(format!("the run's effect plan {why}")))?,
+            None => return Err(enroll()),
+        },
+        None => return Err(enroll()),
+    };
+    if observe
+        && entries
+            .iter()
+            .any(|e| e.get("effect_type").and_then(Value::as_str) != Some(OBSERVE_EFFECT))
+    {
+        return Err(waits(format!(
+            "an observation phase performs {OBSERVE_EFFECT} only; correct the project's {WORKFLOW_EFFECTS_KEY} \"{key}\""
+        )));
+    }
+    let floor = phase.tier.clone().unwrap_or_else(|| "T0".into());
+    // Each launch is a new attempt: a permit's nonce is derived from it, so an effect launched again never meets the
+    // intent record of an earlier launch.
+    let attempt = phase_record(&state, &phase.id)
+        .get(CUSTODY_FIELD)
+        .and_then(|c| c.get("attempt"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        + 1;
+    let effects: Vec<Value> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            json!({"payload": {"effect_type": e.get("effect_type"), "targets": [e.get("target")],
+                "params": e.get("params").cloned().unwrap_or_else(|| json!({})),
+                "expect": e.get("expect").cloned().unwrap_or_else(|| json!([])),
+                "run": run.id(), "phase": phase.id, "index": i},
+                "tier_floor": floor, "state": "pending"})
+        })
+        .collect();
+    let what = effects.iter().map(effect_label).collect::<Vec<_>>().join(", ");
+    set_phase(
+        run,
+        &phase.id,
+        json!({"status": "running", "waits_for": park_code(phase),
+            CUSTODY_FIELD: {"attempt": attempt, "effects": effects}}),
+    );
+    Ok(Some(format!(
+        "Waiting for the custody process to {} for the {} phase: {what}",
+        if observe { "observe" } else { "perform" },
+        phase.id
+    )))
+}
+
+/// `<effect_type> on <target>` of a custody effect record.
+fn effect_label(e: &Value) -> String {
+    format!(
+        "{} on {}",
+        e.pointer("/payload/effect_type").and_then(Value::as_str).unwrap_or("?"),
+        e.pointer("/payload/targets/0").and_then(Value::as_str).unwrap_or("?")
+    )
+}
+
+/// Whether `receipt` proves custody effect `effect` of `phase`: intact, the custody process's, for that target; for
+/// the effect's own permit and payload (or, `read_back`, the custody observation its confirmed effect ledger entry
+/// rests on), and showing what the phase's verifier needs.
+fn custody_receipt(
+    view: &dyn crate::view::View,
+    phase: &PhaseSpec,
+    effect: &Map<String, Value>,
+    receipt: &Value,
+    read_back: bool,
+) -> Result<(), String> {
+    let r: kordlet_types::receipt::EvidenceReceipt =
+        serde_json::from_value(receipt.clone()).map_err(|_| "the receipt is malformed".to_string())?;
+    if r.id != r.content_id() {
+        return Err("the receipt was altered".into());
+    }
+    if r.signature.as_deref().is_none_or(str::is_empty) {
+        return Err("the receipt is not signed".into());
+    }
+    if r.produced_by.get("worker").and_then(Value::as_str) != Some("fx") {
+        return Err("the receipt is not the custody process's".into());
+    }
+    let payload = effect.get("payload").cloned().unwrap_or(Value::Null);
+    let target = payload
+        .pointer("/targets/0")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if r.target.as_deref() != Some(target) {
+        return Err("the receipt is of another target".into());
+    }
+    let observation = |r: &kordlet_types::receipt::EvidenceReceipt, need_rules: bool| -> Result<(), String> {
+        let rules = r
+            .observed
+            .get("expect")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if r.kind != "observation" || r.status != "observed" {
+            return Err(format!("the observation is {}, not observed", r.status));
+        }
+        if need_rules && rules.is_empty() {
+            return Err("the observation checked no expect rule".into());
+        }
+        if !rules.iter().all(|h| h.get("holds") == Some(&Value::Bool(true))) {
+            return Err("an expect rule does not hold".into());
+        }
+        Ok(())
+    };
+    if read_back {
+        let id = str_of(effect, "effect_id");
+        let doc = view
+            .entity(crate::entities::effect::KIND, id)
+            .ok_or("the effect is not in the effect ledger")?;
+        let confirmed = doc.get("state").and_then(Value::as_str) == Some("confirmed")
+            && doc.pointer("/last_observation/kind").and_then(Value::as_str) == Some("custody")
+            && doc.pointer("/last_observation/receipt") == Some(receipt);
+        if !confirmed {
+            return Err("the effect ledger has not confirmed the effect by this read-back".into());
+        }
+        return observation(&r, true);
+    }
+    if r.subject != format!("effect:{}", str_of(effect, "nonce")) {
+        return Err("the receipt is for another permit".into());
+    }
+    if !r.inputs.contains(&crate::approval::payload_sha256(&payload)) {
+        return Err("the receipt is for another payload".into());
+    }
+    if phase.kind == "observe" {
+        return observation(&r, phase.verifier.as_deref() == Some("expect_rules"));
+    }
+    if r.kind != "effect" || r.status != "passed" {
+        return Err(format!("the effect's receipt is {}, not passed", r.status));
+    }
+    if phase.verifier.as_deref() == Some("preservation_check")
+        && r.observed
+            .pointer("/preservation/changed")
+            .and_then(Value::as_array)
+            .is_none_or(|c| !c.is_empty())
+    {
+        return Err("a protected child changed".into());
+    }
+    Ok(())
+}
+
+/// The custody service's record of a custody phase's progress (`card::Cmd::WorkflowCustody`, submitted only as the
+/// actor `custody`). `update` is one of:
+///
+/// - `{"kind": "approval", "index", "approval_id"}`: the effect waits for the owner's approval of its payload;
+/// - `{"kind": "sent", "index", "effect_id", "nonce"}`: the effect was sent under the permit with that nonce, written
+///   in the effect ledger as `effect_id`;
+/// - `{"kind": "receipt", "index", "receipt", "read_back"?}`: its receipt ([`custody_receipt`]): the effect is done,
+///   and once every effect of the phase is, the phase is recorded with its receipts and the run moves on; a receipt
+///   that does not prove the effect fails the run at the phase;
+/// - `{"kind": "waiting", "reason"}`: the run's summary says what the phase waits for;
+/// - `{"kind": "blocked", "reason"}`: the run blocks at the phase naming an owner action (nothing was performed);
+/// - `{"kind": "failed", "reason"}`: the run fails at the phase.
+pub fn custody(ctx: &mut Ctx<'_>, run_id: &str, phase_id: &str, update: &Value) -> Result<Decision, Rejection> {
+    let run = ctx.view.run(run_id).ok_or(Rejection::NotFound)?;
+    let doc = run.to_v1().as_object().cloned().unwrap_or_default();
+    let t = of_doc(&doc).ok_or(Rejection::NotFound)?;
+    let phase = t
+        .phases
+        .iter()
+        .find(|p| p.id == phase_id && launch_of(&t, p) == Launch::Custody)
+        .ok_or_else(|| Rejection::BadRequest("No such custody phase in this workflow".into()))?
+        .clone();
+    let mut row = Row::of_run(&run);
+    let mut current = phase_record(&state_of(&row.cur), phase_id);
+    if crate::entities::run::is_terminal_text(row.get("status").as_str()) || str_of(&current, "status") != "running" {
+        return Err(Rejection::Conflict(
+            "That phase is not waiting for the custody process".into(),
+        ));
+    }
+    let mut custody = current
+        .get(CUSTODY_FIELD)
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| Rejection::Conflict("That phase is not waiting for the custody process".into()))?;
+    let mut effects = custody
+        .get("effects")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let kind = update.get("kind").and_then(Value::as_str).unwrap_or_default();
+    let index = update.get("index").and_then(Value::as_u64).map(|i| i as usize);
+    let mut out = Vec::new();
+    let mut summary: Option<String> = None;
+    let mut unproven: Option<(String, String)> = None;
+    let text = |field: &str| {
+        update
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| Rejection::BadRequest(format!("The update names no {field}")))
+    };
+    match kind {
+        "approval" | "sent" | "receipt" => {
+            let i = index.ok_or_else(|| Rejection::BadRequest("The update names no effect".into()))?;
+            let label = effects.get(i).map(effect_label).unwrap_or_default();
+            let effect = effects
+                .get_mut(i)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| Rejection::BadRequest("No such effect in this phase".into()))?;
+            let state = str_of(effect, "state").to_string();
+            match kind {
+                "approval" if matches!(state.as_str(), "pending" | "approval") => {
+                    effect.insert("approval_id".into(), json!(text("approval_id")?));
+                    effect.insert("state".into(), json!("approval"));
+                    summary = Some(format!("Waiting for your approval of {label} for the {phase_id} phase"));
+                }
+                "sent" if matches!(state.as_str(), "pending" | "approval") => {
+                    effect.insert("effect_id".into(), json!(text("effect_id")?));
+                    effect.insert("nonce".into(), json!(text("nonce")?));
+                    effect.insert("state".into(), json!("sent"));
+                    summary = Some(format!(
+                        "The custody process is performing {label} for the {phase_id} phase"
+                    ));
+                }
+                "receipt" if state == "sent" => {
+                    let receipt = update.get("receipt").cloned().unwrap_or(Value::Null);
+                    let read_back = update.get("read_back").and_then(Value::as_bool).unwrap_or(false);
+                    match custody_receipt(ctx.view, &phase, effect, &receipt, read_back) {
+                        Ok(()) => effect.insert("state".into(), json!("done")),
+                        Err(why) => {
+                            unproven = Some((why, label));
+                            effect.insert("state".into(), json!("failed"))
+                        }
+                    };
+                    effect.insert("receipt".into(), receipt);
+                }
+                _ => {
+                    return Err(Rejection::Conflict(format!(
+                        "The effect is {state}: it does not take {kind}"
+                    )));
+                }
+            }
+        }
+        "waiting" => summary = Some(text("reason")?),
+        "blocked" | "failed" => {
+            let reason = text("reason")?;
+            let status = if kind == "blocked" { "blocked" } else { "failed" };
+            set_phase(
+                &mut row,
+                phase_id,
+                json!({"status": status, "reason": reason, "waits_for": park_code(&phase), CUSTODY_FIELD: custody}),
+            );
+            if kind == "failed" {
+                let text = format!("The {phase_id} phase of the {} workflow failed: {reason}", t.id);
+                fail(ctx, &mut out, &mut row, &t, &text);
+            } else {
+                set_lane(ctx, &mut out, &mut row, &t);
+                stop_steps(ctx, &mut out, &mut row);
+                pipeline::finish(ctx, &mut out, &mut row, RunStatus::Blocked, &reason, None);
+            }
+            return Ok(Decision::events(out));
+        }
+        _ => return Err(Rejection::BadRequest("Unknown custody update".into())),
+    }
+    if let Some((why, label)) = unproven {
+        custody.insert("effects".into(), Value::Array(effects));
+        set_phase(
+            &mut row,
+            phase_id,
+            json!({"status": "failed", "reason": why, CUSTODY_FIELD: custody}),
+        );
+        let text = format!(
+            "The {phase_id} phase of the {} workflow failed: {label} is not proven ({why}).",
+            t.id
+        );
+        fail(ctx, &mut out, &mut row, &t, &text);
+        return Ok(Decision::events(out));
+    }
+    let all_done = effects
+        .iter()
+        .all(|e| e.get("state").and_then(Value::as_str) == Some("done"));
+    custody.insert("effects".into(), Value::Array(effects.clone()));
+    if all_done {
+        let reference = effects
+            .iter()
+            .filter_map(|e| e.pointer("/receipt/id").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(",");
+        record(ctx, &mut row, &phase, &reference);
+        set_phase(
+            &mut row,
+            phase_id,
+            json!({"status": "done", "ref": reference, CUSTODY_FIELD: custody}),
+        );
+        proceed(ctx, &mut out, &mut row, &t)?;
+        return Ok(Decision::events(out));
+    }
+    current.insert(CUSTODY_FIELD.into(), Value::Object(custody));
+    set_phase(&mut row, phase_id, Value::Object(current));
+    if let Some(summary) = summary {
+        row.set("summary", json!(summary));
+    }
+    row.set("updated_at", json!(pipeline::v1_now(ctx.now)));
+    row.put(&mut out);
+    Ok(Decision::events(out))
+}
+
+/// The next custody effect of a running custody phase, for the controller's custody service: the first one not done.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustodyWork {
+    pub run_id: String,
+    pub project: String,
+    pub template: String,
+    pub phase: String,
+    pub index: usize,
+    /// What the permit's hash covers.
+    pub payload: Value,
+    /// The phase's tier: the effect's tier is never below it.
+    pub tier_floor: String,
+    /// The launch's attempt, which the permit names.
+    pub attempt: i64,
+    /// `pending`, `approval` or `sent`.
+    pub state: String,
+    pub approval_id: String,
+    pub effect_id: String,
+    pub nonce: String,
+}
+
+/// Every running custody phase's next effect.
+pub fn custody_work(view: &dyn crate::view::View) -> Vec<CustodyWork> {
+    let mut out = Vec::new();
+    for run in view.nonterminal_runs() {
+        let doc = run.to_v1().as_object().cloned().unwrap_or_default();
+        let Some(t) = of_doc(&doc) else {
+            continue;
+        };
+        let state = state_of(&doc);
+        for phase in t.phases.iter().filter(|p| launch_of(&t, p) == Launch::Custody) {
+            let record = phase_record(&state, &phase.id);
+            if str_of(&record, "status") != "running" {
+                continue;
+            }
+            let Some(custody) = record.get(CUSTODY_FIELD).and_then(Value::as_object) else {
+                continue;
+            };
+            let effects = custody
+                .get("effects")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let Some((index, e)) = effects
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.get("state").and_then(Value::as_str) != Some("done"))
+            else {
+                continue;
+            };
+            let e = e.as_object().cloned().unwrap_or_default();
+            out.push(CustodyWork {
+                run_id: run.id().to_string(),
+                project: str_of(&doc, "project").to_string(),
+                template: t.id.clone(),
+                phase: phase.id.clone(),
+                index,
+                payload: e.get("payload").cloned().unwrap_or(Value::Null),
+                tier_floor: str_of(&e, "tier_floor").to_string(),
+                attempt: custody.get("attempt").and_then(Value::as_i64).unwrap_or(1),
+                state: str_of(&e, "state").to_string(),
+                approval_id: str_of(&e, "approval_id").to_string(),
+                effect_id: str_of(&e, "effect_id").to_string(),
+                nonce: str_of(&e, "nonce").to_string(),
+            });
+        }
+    }
+    out
 }
 
 /// Moves a template run on from its receipts: done, stuck, or the phases that may start now are started. A phase that
@@ -948,7 +1514,9 @@ fn proceed(ctx: &mut Ctx<'_>, out: &mut Vec<NewEvent>, run: &mut Row, t: &Templa
                         *run = saved;
                         let launch = launch_of(t, phase);
                         let reason = match (refused, &launch) {
-                            (Rejection::Conflict(reason), Launch::Park(_) | Launch::Approval) => reason,
+                            (Rejection::Conflict(reason), Launch::Park(_) | Launch::Approval | Launch::Custody) => {
+                                reason
+                            }
                             (other, _) => format!(
                                 "The {} phase of the {} workflow could not start: {}. The run waits here; nothing was \
                                  run in its place.",
@@ -958,7 +1526,7 @@ fn proceed(ctx: &mut Ctx<'_>, out: &mut Vec<NewEvent>, run: &mut Row, t: &Templa
                             ),
                         };
                         let mut record = json!({"status": "blocked", "reason": reason});
-                        if matches!(launch, Launch::Park(_)) {
+                        if matches!(launch, Launch::Park(_) | Launch::Custody) {
                             record["waits_for"] = json!(park_code(phase));
                         }
                         set_phase(run, &phase.id, record);
@@ -2259,10 +2827,10 @@ produces = ["lint_receipt"]
         assert_eq!(run["status"], "blocked");
         let summary = run["summary"].as_str().unwrap();
         assert!(
-            summary.contains("The snapshot phase of the ops-change workflow cannot run yet")
-                && summary.contains("effect.ops, tier T1")
-                && summary.contains("custody process")
-                && summary.contains("nothing was run in its place"),
+            summary.contains("The snapshot phase of the ops-change workflow waits for an owner action")
+                && summary.contains("workflow_effects under \"ops-change/snapshot\"")
+                && summary.contains("[[custody.targets]]")
+                && summary.contains("Nothing was run in its place"),
             "{summary}"
         );
         let snapshot = phase_of(&w, &run_id, "snapshot");
@@ -2341,7 +2909,7 @@ produces = ["lint_receipt"]
             run["summary"]
                 .as_str()
                 .unwrap()
-                .contains("The deploy phase of the experiment workflow cannot run yet"),
+                .contains("The deploy phase of the experiment workflow waits for an owner action"),
             "{}",
             run["summary"]
         );
@@ -2350,14 +2918,326 @@ produces = ["lint_receipt"]
             receipts(&w, &run_id),
             ["artifact", "checkpoint", "hypothesis", "permit"]
         );
-        // An observation that must be signed by the custody process parks as well, naming it.
+        // An observation that must be signed by the custody process runs there too.
         let t = builtin("experiment").unwrap();
         let collect = t.phases.iter().find(|p| p.id == "collect").unwrap();
-        match launch_of(&t, collect) {
-            Launch::Park(why) => assert!(why.contains("signed by Kordlet's custody process"), "{why}"),
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(launch_of(&t, collect), Launch::Custody);
         assert_eq!(park_code(collect), "custody_observations");
+    }
+
+    // --- custody phases (P8-02) -----------------------------------------------------------------------------------
+
+    /// A receipt sealed as the custody process seals one (its signature is the controller's to verify, never here).
+    fn sealed(kind: &str, nonce: &str, target: &str, payload: &Value, status: &str, observed: Value) -> Value {
+        let mut r = kordlet_types::receipt::EvidenceReceipt {
+            id: String::new(),
+            kind: kind.into(),
+            schema_ver: 1,
+            subject: format!("effect:{nonce}"),
+            target: Some(target.into()),
+            inputs: vec![crate::approval::payload_sha256(payload)],
+            observed,
+            artifacts: vec![],
+            status: status.into(),
+            not_established: "anything beyond the listed postconditions".into(),
+            scope: Map::new(),
+            produced_by: Map::from_iter([("worker".to_string(), json!("fx"))]),
+            at_us: 1,
+            signature: None,
+        };
+        r.id = r.content_id();
+        r.signature = Some("ab".repeat(64));
+        serde_json::to_value(r).unwrap()
+    }
+
+    fn custody_cmd(run_id: &str, phase: &str, update: Value) -> Command {
+        Command::Card(crate::command::card::Cmd::WorkflowCustody {
+            run_id: run_id.into(),
+            phase: phase.into(),
+            update,
+        })
+    }
+
+    fn as_custody(w: &mut World, command: Command) -> Result<Decision, Rejection> {
+        let d = crate::engine::decide(
+            &mut w.ctx(),
+            crate::engine::Submission::new(command, crate::engine::Actor::new("custody")),
+        )?;
+        w.commit(&d);
+        Ok(d)
+    }
+
+    fn work_of(w: &World, run_id: &str, phase: &str) -> CustodyWork {
+        custody_work(&w.view)
+            .into_iter()
+            .find(|c| c.run_id == run_id && c.phase == phase)
+            .unwrap_or_else(|| panic!("{phase} waits for the custody process"))
+    }
+
+    /// The custody service's part for the next effect of `phase`: sent under `nonce`, answered by a receipt with
+    /// `status` and `observed`.
+    fn perform(w: &mut World, run_id: &str, phase: &str, nonce: &str, status: &str, observed: Value) -> CustodyWork {
+        let work = work_of(w, run_id, phase);
+        let sent = json!({"kind": "sent", "index": work.index, "effect_id": format!("effect-{nonce}"), "nonce": nonce});
+        as_custody(w, custody_cmd(run_id, phase, sent)).expect("sent");
+        let target = work.payload["targets"][0].as_str().unwrap();
+        let kind = if work.payload["effect_type"] == OBSERVE_EFFECT {
+            "observation"
+        } else {
+            "effect"
+        };
+        let receipt = sealed(kind, nonce, target, &work.payload, status, observed);
+        as_custody(
+            w,
+            custody_cmd(
+                run_id,
+                phase,
+                json!({"kind": "receipt", "index": work.index, "receipt": receipt}),
+            ),
+        )
+        .expect("recorded");
+        work
+    }
+
+    fn unchanged() -> Value {
+        json!({"steps": [{"exit_code": 0}], "postconditions": [], "preservation": {"changed": []}})
+    }
+
+    // An ops change runs its snapshot in the custody process: what it performs is the project's enrollment, written
+    // down with the phase's tier as its floor, and the run waits; only the custody service records its progress, and
+    // the receipt for that permit and payload records the rollback point and moves the run on to its approval gate.
+    #[test]
+    fn an_ops_change_snapshot_runs_in_custody_from_the_projects_enrollment() {
+        let mut w = observing();
+        w.project_mut().insert(
+            WORKFLOW_EFFECTS_KEY.into(),
+            json!({"ops-change/snapshot": [{"effect_type": "vm.snapshot", "target": "hv:lab:node:n1",
+                "params": {"vmid": 101, "name": "pre"}}]}),
+        );
+        let run_id = run_on(&mut w, "ops-change");
+        let observe = w.step_of(&run_id, "observe");
+        let fresh = observed(&w, 5);
+        w.finish(observe.id(), fresh);
+        let plan = w.step_of(&run_id, "answer");
+        let effects = json!({"summary": "Reload", "effects": [{"effect_type": "service.reload",
+            "target": "ssh:lab:h1", "params": {"unit": "app"}}], "rollback": "Reload the previous configuration"});
+        w.finish(plan.id(), json!({"ok": true, "summary": effects.to_string()}));
+        let run = doc(&w, &run_id);
+        assert_eq!(run["status"], "running");
+        assert!(
+            run["summary"]
+                .as_str()
+                .unwrap()
+                .contains("perform for the snapshot phase: vm.snapshot on hv:lab:node:n1"),
+            "{}",
+            run["summary"]
+        );
+        let work = work_of(&w, &run_id, "snapshot");
+        assert_eq!(
+            (work.tier_floor.as_str(), work.attempt, work.state.as_str(), work.index),
+            ("T1", 1, "pending", 0)
+        );
+        assert_eq!(
+            work.payload,
+            json!({"effect_type": "vm.snapshot", "targets": ["hv:lab:node:n1"], "params": {"vmid": 101, "name": "pre"},
+                "expect": [], "run": run_id, "phase": "snapshot", "index": 0})
+        );
+        assert_eq!(phase_of(&w, &run_id, "snapshot")["waits_for"], "custody_effects");
+        // Only the custody service records a custody phase's progress.
+        let sent = json!({"kind": "sent", "index": 0, "effect_id": "effect-1", "nonce": "n-1"});
+        assert!(matches!(
+            w.decide(custody_cmd(&run_id, "snapshot", sent)),
+            Err(Rejection::Forbidden(_))
+        ));
+        perform(&mut w, &run_id, "snapshot", "n-snap", "passed", unchanged());
+        assert_eq!(receipts(&w, &run_id), ["effect_plan", "facts", "rollback_point"]);
+        let snapshot = phase_of(&w, &run_id, "snapshot");
+        assert_eq!(snapshot["status"], "done");
+        assert_eq!(snapshot[CUSTODY_FIELD]["effects"][0]["state"], "done");
+        assert!(
+            !approval_of(&w, &run_id, "approve").is_empty(),
+            "the run moved on to its gate"
+        );
+        assert!(custody_work(&w.view).is_empty());
+    }
+
+    // An experiment deploys through the custody process once its permit gate passed, collects a signed observation,
+    // and its analyst reads what the custody receipts observed; the deploy's approval and sending are recorded on the
+    // way, each effect stays sequential, and the preserve phase is held to an unchanged protected set.
+    #[test]
+    fn an_experiment_deploys_and_collects_through_custody_receipts() {
+        let mut w = flagged();
+        w.project_mut().insert(
+            WORKFLOW_EFFECTS_KEY.into(),
+            json!({"experiment/deploy": [{"effect_type": "deploy.run", "target": "ssh:lab:h1",
+                    "params": {"argv": ["deploy", "now"]}}],
+                "experiment/collect": [{"effect_type": "probe.observe", "target": "ssh:lab:h1",
+                    "expect": [{"key": "cache"}]}],
+                "experiment/preserve": [{"effect_type": "vm.snapshot", "target": "hv:lab:node:n1",
+                    "params": {"vmid": 101, "name": "kept"}}]}),
+        );
+        let run_id = run_on(&mut w, "experiment");
+        let hypothesise = w.step_of(&run_id, "answer");
+        let hypothesis = json!({"hypothesis": "The cache is cold", "prediction": "Warm is faster",
+            "falsified_if": "Warm is as slow"});
+        w.finish(hypothesise.id(), json!({"ok": true, "summary": hypothesis.to_string()}));
+        let patch = w.step_of(&run_id, "implement");
+        w.finish(patch.id(), patched());
+        let build = w.step_of(&run_id, "test");
+        w.finish(build.id(), tests_ok());
+        decide_approval(&mut w, &run_id, "permit", true);
+        let deploy = work_of(&w, &run_id, "deploy");
+        assert_eq!(deploy.tier_floor, "T2");
+        let asked = json!({"kind": "approval", "index": 0, "approval_id": "ap-9"});
+        as_custody(&mut w, custody_cmd(&run_id, "deploy", asked)).unwrap();
+        assert_eq!(work_of(&w, &run_id, "deploy").approval_id, "ap-9");
+        assert!(
+            doc(&w, &run_id)["summary"]
+                .as_str()
+                .unwrap()
+                .contains("Waiting for your approval of deploy.run on ssh:lab:h1")
+        );
+        let early = json!({"kind": "receipt", "index": 0, "receipt": {}});
+        assert!(
+            matches!(
+                as_custody(&mut w, custody_cmd(&run_id, "deploy", early)),
+                Err(Rejection::Conflict(_))
+            ),
+            "no receipt before the effect was sent"
+        );
+        perform(&mut w, &run_id, "deploy", "n-deploy", "passed", unchanged());
+        perform(
+            &mut w,
+            &run_id,
+            "collect",
+            "n-collect",
+            "observed",
+            json!({"facts": {"cache": "warm"}, "expect": [{"key": "cache", "equals": null, "holds": true}]}),
+        );
+        assert_eq!(
+            receipts(&w, &run_id),
+            [
+                "artifact",
+                "capture",
+                "checkpoint",
+                "deploy_receipt",
+                "hypothesis",
+                "permit"
+            ]
+        );
+        let analyse = w.step_of(&run_id, "answer");
+        let prompt = analyse.prompt.as_deref().unwrap();
+        assert!(
+            prompt.contains("receipts signed by the custody process") && prompt.contains("warm"),
+            "{prompt}"
+        );
+    }
+
+    // A read-back observes the targets of the run's earlier custody effects by their expect rules and completes the
+    // run only when they all hold; a receipt for another permit, a failed effect, an observation whose rule does not
+    // hold and a read-back the effect ledger has not confirmed each fail the phase; a blocked update blocks the run.
+    #[test]
+    fn a_custody_receipt_counts_only_for_its_own_permit_and_what_its_verifier_needs() {
+        let t = parse(
+            r#"id = "change"
+version = 1
+lanes = ["inbox", "apply", "verify", "done"]
+done_requires = ["postcondition"]
+[[phase]]
+id = "apply"
+kind = "effect.ops"
+role = "custody"
+lane = "apply"
+tier = "T1"
+verifier = "receipt_signature"
+produces = ["effect_receipt"]
+[[phase]]
+id = "read_back"
+kind = "observe"
+role = "custody"
+lane = "verify"
+tier = "T0"
+verifier = "expect_rules"
+requires = ["effect_receipt"]
+produces = ["postcondition"]
+"#,
+        )
+        .unwrap();
+        registered::register(t);
+        let enrolled = json!({"change/apply": [{"effect_type": "vm.start", "target": "hv:lab:node:n1",
+            "params": {"vmid": 101}, "expect": [{"key": "vm:101", "equals": "running"}]}]});
+        let start = |w: &mut World| {
+            w.project_mut().insert(WORKFLOW_EFFECTS_KEY.into(), enrolled.clone());
+            run_on(w, "change")
+        };
+        let mut w = flagged();
+        let run_id = start(&mut w);
+        let apply = perform(&mut w, &run_id, "apply", "n-apply", "passed", unchanged());
+        let read = work_of(&w, &run_id, "read_back");
+        assert_eq!(
+            (
+                &read.payload["effect_type"],
+                &read.payload["targets"],
+                &read.payload["params"]["reads_back"]
+            ),
+            (&json!(OBSERVE_EFFECT), &json!(["hv:lab:node:n1"]), &json!("n-apply"))
+        );
+        assert_eq!(read.payload["expect"], apply.payload["expect"]);
+        perform(
+            &mut w,
+            &run_id,
+            "read_back",
+            "n-read",
+            "observed",
+            json!({"expect": [{"key": "vm:101", "equals": "running", "holds": true}]}),
+        );
+        assert_eq!(doc(&w, &run_id)["status"], "completed");
+
+        let failing = |status: &str, observed: Value, nonce_seen: &str, read_back: bool| {
+            let mut w = flagged();
+            let run_id = start(&mut w);
+            let work = work_of(&w, &run_id, "apply");
+            let sent = json!({"kind": "sent", "index": 0, "effect_id": "effect-x", "nonce": "n-own"});
+            as_custody(&mut w, custody_cmd(&run_id, "apply", sent)).unwrap();
+            let receipt = sealed("effect", nonce_seen, "hv:lab:node:n1", &work.payload, status, observed);
+            let update = json!({"kind": "receipt", "index": 0, "receipt": receipt, "read_back": read_back});
+            as_custody(&mut w, custody_cmd(&run_id, "apply", update)).unwrap();
+            let run = doc(&w, &run_id);
+            assert_eq!(run["status"], "failed", "{status} {nonce_seen}");
+            run["summary"].as_str().unwrap().to_string()
+        };
+        assert!(failing("passed", unchanged(), "n-other", false).contains("another permit"));
+        assert!(failing("failed", unchanged(), "n-own", false).contains("not passed"));
+        assert!(failing("passed", unchanged(), "n-own", true).contains("effect ledger"));
+        let mut w = flagged();
+        let run_id = start(&mut w);
+        perform(&mut w, &run_id, "apply", "n-apply", "passed", unchanged());
+        perform(
+            &mut w,
+            &run_id,
+            "read_back",
+            "n-read",
+            "not_matched",
+            json!({"expect": [{"key": "vm:101", "equals": "running", "holds": false}]}),
+        );
+        assert_eq!(doc(&w, &run_id)["status"], "failed");
+
+        let mut w = flagged();
+        let run_id = start(&mut w);
+        let why = "The apply phase waits for an owner action: enroll hv:lab:node:n1 in the custody process";
+        as_custody(
+            &mut w,
+            custody_cmd(&run_id, "apply", json!({"kind": "blocked", "reason": why})),
+        )
+        .unwrap();
+        let run = doc(&w, &run_id);
+        assert_eq!((&run["status"], &run["summary"]), (&json!("blocked"), &json!(why)));
+        let apply = phase_of(&w, &run_id, "apply");
+        assert_eq!(
+            (&apply["status"], &apply["waits_for"]),
+            (&json!("blocked"), &json!("custody_effects"))
+        );
+        assert!(custody_work(&w.view).is_empty());
     }
 
     #[test]
