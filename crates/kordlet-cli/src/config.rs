@@ -377,6 +377,7 @@ enum Kind {
     StringArray,
     Str,
     Number,
+    Integer,
     Any,
 }
 
@@ -388,6 +389,7 @@ impl Kind {
             Kind::StringArray => "an array of strings",
             Kind::Str => "a string",
             Kind::Number => "a number",
+            Kind::Integer => "a whole number",
             Kind::Any => "a value",
         }
     }
@@ -401,6 +403,7 @@ impl Kind {
                 .is_some_and(|items| items.iter().all(toml::Value::is_str)),
             Kind::Str => value.is_str(),
             Kind::Number => value.is_integer() || value.is_float(),
+            Kind::Integer => value.is_integer(),
             Kind::Any => true,
         }
     }
@@ -426,6 +429,8 @@ const POLICY: &[(&str, Kind)] = &[
     ("router", Kind::Table),
     ("runtime_preflight", Kind::Table),
     ("session_history", Kind::Table),
+    // `SteerLimit`: the steering cap per job (`kordlet_domain::config::steer_limit`, clamped to 1..=100); v1 had none.
+    ("steer_limit", Kind::Integer),
     ("usage", Kind::Table),
 ];
 
@@ -1892,6 +1897,27 @@ mod tests {
         }
     }
 
+    // `SteerLimit` reads its cap from `[policy] steer_limit`: before, the key was unknown, so the controller refused to
+    // start on the one configuration the flag exists for. A whole number reaches the deciders; anything else is refused.
+    #[test]
+    fn the_steer_limit_is_a_policy_key_the_deciders_read() {
+        let c = parse(&format!("{}[policy]\nsteer_limit = 25\n", minimal())).expect("parses");
+        let d = c.domain_config();
+        let on = kordlet_types::Flags::from_iter([kordlet_types::Flag::SteerLimit]);
+        assert_eq!(kordlet_domain::config::steer_limit(&on, &d), 25);
+        assert_eq!(
+            kordlet_domain::config::steer_limit(&kordlet_types::Flags::default(), &d),
+            kordlet_domain::config::V1_STEER_LIMIT
+        );
+        for bad in ["steer_limit = 2.5", "steer_limit = \"25\""] {
+            assert_eq!(
+                key_of(&rejected(&format!("{}[policy]\n{bad}\n", minimal()))),
+                "policy.steer_limit",
+                "{bad}"
+            );
+        }
+    }
+
     #[test]
     fn policy_values_are_checked_for_their_kind_and_kept_verbatim() {
         let c = parse(&format!(
@@ -2127,9 +2153,10 @@ mod tests {
     }
 
     /// The `[policy]` keys v1's `controller.json` never had, so its translator (`kordlet_compat_v1::config_v1`)
-    /// carries none of them: `model_providers` (the API-loop providers, `kordlet_exec::apiloop::transport`) and
-    /// `model_calls` (model calls on a worker's harness login, `kordlet_domain::model_call`).
-    const V2_POLICY: &[&str] = &["model_calls", "model_providers"];
+    /// carries none of them: `model_providers` (the API-loop providers, `kordlet_exec::apiloop::transport`),
+    /// `model_calls` (model calls on a worker's harness login, `kordlet_domain::model_call`), and
+    /// `steer_limit` (the steering cap `SteerLimit` makes configurable, `kordlet_domain::config::steer_limit`).
+    const V2_POLICY: &[&str] = &["model_calls", "model_providers", "steer_limit"];
 
     #[test]
     fn the_key_lists_agree_with_the_translator() {

@@ -1,0 +1,6 @@
+# Rust tests added by work package LATE-FLAGS-01 (readiness of role_routing, workflow_templates, routed_permission_prompts, env_allowlist and steer_limit for the live flag set), per crate. See docs/v2/README.md.
+package = "LATE-FLAGS-01"
+
+[added]
+kordlet-cli = 1
+kordlet-proc = 1
