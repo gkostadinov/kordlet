@@ -1,0 +1,5 @@
+# Rust tests added by work package FINISH-CLEAN-01 (a finished worktree's ignored files are cleaned only through the Git directory the worker made it with, never through a .git an agent repointed), per crate. See docs/v2/README.md.
+package = "FINISH-CLEAN-01"
+
+[added]
+kordlet-targets = 1

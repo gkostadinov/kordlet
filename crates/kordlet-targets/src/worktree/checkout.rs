@@ -978,6 +978,9 @@ impl Workspace {
                         e.stage = Some(job.stage.clone());
                         e.created_at = Some(now_s());
                         e.finished_at = None;
+                        // The repository it is made from, which finishing cleans it through.
+                        e.extra
+                            .insert("repo".into(), root.join(".git").to_string_lossy().into_owned().into());
                         // At an earlier attempt's path (`LeadSession`) the folder no longer names the branch: it is
                         // recorded. Elsewhere the entry stays v1's.
                         if path.file_name() == Some(std::ffi::OsStr::new(&attempt)) {
@@ -1251,6 +1254,68 @@ mod tests {
 
     // A checkout says whether it found the owner's own checkout (the app project's root) and placed its worktree
     // there; without an app project root it found none.
+    #[test]
+    fn finishing_cleans_a_worktree_only_through_the_git_directory_the_worker_made_it_with() {
+        // A finished worktree's ignored build output goes; but where an agent repointed `.git` at a repository of its
+        // own whose `core.worktree` names another directory, nothing is cleaned, there or anywhere.
+        let rig = rig(false);
+        let now = TsUs(1_000_000_000_000_000);
+        let first = rig
+            .ws
+            .prepare(&job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let path = first.path().to_path_buf();
+        drop(first);
+        std::fs::write(path.join(".gitignore"), "build/\n").unwrap();
+        std::fs::create_dir_all(path.join("build")).unwrap();
+        std::fs::write(path.join("build/out"), "x").unwrap();
+        rig.ws.finish("j1", now);
+        assert!(!path.join("build/out").exists(), "the ignored output was cleaned");
+
+        let second = rig
+            .ws
+            .prepare(&job("j2", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let path = second.path().to_path_buf();
+        drop(second);
+        let victim = rig.dir.path().join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join(".gitignore"), "*\n!.gitignore\n").unwrap();
+        std::fs::write(victim.join("precious"), "keep").unwrap();
+        let planted = rig.dir.path().join("planted");
+        std::fs::create_dir_all(&planted).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&planted)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let out = std::process::Command::new("git")
+            .args(["config", "core.worktree", &victim.to_string_lossy()])
+            .current_dir(&planted)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        std::fs::write(
+            path.join(".git"),
+            format!("gitdir: {}\n", planted.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::create_dir_all(path.join("build")).unwrap();
+        std::fs::write(path.join("build/out"), "x").unwrap();
+        rig.ws.finish("j2", now);
+        assert!(
+            victim.join("precious").exists(),
+            "nothing outside the worktree was cleaned"
+        );
+        assert!(
+            path.join("build/out").exists(),
+            "the repointed worktree was left as it is"
+        );
+    }
+
     #[test]
     fn a_checkout_names_the_owners_checkout_it_was_placed_in() {
         let rig = rig(false);

@@ -455,7 +455,7 @@ impl Workspace {
     /// regenerable, and the kept checkout holds the job's source for inspection.
     pub fn finish(&self, job_id: &str, now: TsUs) -> GcReport {
         let mut report = GcReport::default();
-        let mut cleanable: Vec<PathBuf> = Vec::new();
+        let mut cleanable: Vec<(PathBuf, Entry)> = Vec::new();
         for (name, retention_s) in [
             (APP_WORKTREES, self.cfg.owner_retention_hours * 3600.0),
             (JOB_WORKTREES, self.cfg.job_retention_hours * 3600.0),
@@ -469,7 +469,7 @@ impl Workspace {
                 report.merge(self.gc(&GcPolicy::from_config(&self.cfg, false), now));
             }
             if changed {
-                cleanable.extend(mine.into_iter().map(|(path, _)| path));
+                cleanable.extend(mine);
             }
         }
         // `WarmWorktrees`: an implementation's warm worktree starts its retention clock, and its ignored build output
@@ -486,16 +486,56 @@ impl Workspace {
                 report.merge(self.warm_gc(&GcPolicy::from_config(&self.cfg, false), seconds(now)));
             }
         }
-        for path in cleanable {
+        for (path, entry) in cleanable {
             let linked = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
                 && std::fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_file());
-            if linked {
-                let _ = self
-                    .git
-                    .run_unchecked(&path, &["clean", "-fdXq"], Duration::from_secs(300));
+            // Ignored files are cleaned only through the Git directory the worker made the worktree with, named
+            // outright: a `.git` an agent repointed (at a repository whose `core.worktree` names another directory)
+            // is never followed, and the worktree is then left as it is.
+            if linked && let Some(git_dir) = self.cleanable_git_dir(&path, &entry) {
+                let git_dir = format!("--git-dir={}", path_arg(&git_dir));
+                let work_tree = format!("--work-tree={}", path_arg(&path));
+                let _ = self.git.run_unchecked(
+                    &path,
+                    &[&git_dir, &work_tree, "clean", "-fdXq"],
+                    Duration::from_secs(300),
+                );
             }
         }
         report
+    }
+
+    /// The Git directory a finished worktree is cleaned through: its `.git` file must name `<repo>/worktrees/<name>`
+    /// of a repository the worker made it from (the repository or owner checkout its registry entry names, or a
+    /// project mirror under the state directory), whose `commondir` leads back to that repository and whose `gitdir`
+    /// back to the worktree. `None` otherwise: nothing is cleaned there.
+    fn cleanable_git_dir(&self, path: &Path, entry: &Entry) -> Option<PathBuf> {
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        let read = |p: &Path| -> Option<PathBuf> {
+            let bytes = kordlet_proc::fs::read_regular(p, 8192).ok()?;
+            Some(PathBuf::from(String::from_utf8_lossy(&bytes).trim().to_string()))
+        };
+        let named = read(&path.join(".git"))?;
+        let named = PathBuf::from(named.to_str()?.strip_prefix("gitdir:")?.trim());
+        let git_dir = real(&if named.is_absolute() { named } else { path.join(named) })?;
+        let parent = git_dir.parent()?;
+        if parent.file_name()? != "worktrees" {
+            return None;
+        }
+        let common = parent.parent()?.to_path_buf();
+        let resolve = |p: PathBuf| real(&if p.is_absolute() { p } else { git_dir.join(p) });
+        if resolve(read(&git_dir.join("commondir"))?)? != common {
+            return None;
+        }
+        if resolve(read(&git_dir.join("gitdir"))?)? != real(&path.join(".git"))? {
+            return None;
+        }
+        let mirror = common.file_name().is_some_and(|n| n == "mirror.git")
+            && common.parent().and_then(Path::parent).and_then(real) == real(&self.cfg.state.join("projects"));
+        let mut repos: Vec<PathBuf> = Vec::new();
+        repos.extend(entry.extra.get("repo").and_then(|v| v.as_str()).map(PathBuf::from));
+        repos.extend(entry.owner.as_deref().map(|o| Path::new(o).join(".git")));
+        (mirror || repos.iter().filter_map(|r| real(r)).any(|r| r == common)).then_some(git_dir)
     }
 }
 
