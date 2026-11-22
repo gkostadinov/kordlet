@@ -51,7 +51,7 @@ http-body-util = "=0.1.5"
 tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 bytes = "=1.12.1"
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
-url = "=2.5.8"
+url = "=2.5.9"
 
 # Storage.
 rusqlite = { version = "=0.41.1", features = ["bundled", "backup"] }
