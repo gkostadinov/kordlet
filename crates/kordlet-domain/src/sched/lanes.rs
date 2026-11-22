@@ -539,8 +539,26 @@ pub fn schedule(
                 });
                 continue;
             }
-            if let Admission::Defer { reason, .. } = ledger.admit(&step, worker, now) {
-                binding.get_or_insert_with(|| Explain::new(&step_id, "queued.quota", reason, "the window resets"));
+            // `QuotaDispatch`: a route that failed its attestation is the provider being unavailable on this node, and
+            // it lifts when the route attests again, not when a window resets.
+            if let Some(reason) = ledger.route_refusal(&step, worker, now) {
+                binding.get_or_insert_with(|| {
+                    Explain::new(
+                        &step_id,
+                        "queued.provider_unavailable",
+                        reason,
+                        "the route attests again",
+                    )
+                });
+                continue;
+            }
+            if let Admission::Defer { reason, until } = ledger.admit(&step, worker, now) {
+                let lifts = if until.is_some() {
+                    "the window resets"
+                } else {
+                    "an attempt on the account ends"
+                };
+                binding.get_or_insert_with(|| Explain::new(&step_id, "queued.quota", reason, lifts));
                 continue;
             }
             let l = NodeLoad {
@@ -563,7 +581,7 @@ pub fn schedule(
                 if let Some(worker) = candidates.iter().find(|w| w.id() == wid)
                     && let Ok(Some(account)) = ledger.account_for(&step, worker, now)
                 {
-                    ledger.reserve(&step, &account);
+                    ledger.reserve_on(&step, &account, worker);
                 }
                 if let Some(f) = free.get_mut(&wid).and_then(|f| f.get_mut(&class)) {
                     *f -= 1;
