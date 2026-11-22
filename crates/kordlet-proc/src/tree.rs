@@ -169,7 +169,6 @@ pub fn is_in_tree(pid: u32, root: &ProcIdentity) -> bool {
 /// the caller must not start. On Linux the kernel then sends this process `SIGTERM` when the thread that started it
 /// exits (`PR_SET_PDEATHSIG`; the caller's starting thread lives as long as it does), checked again after it is set
 /// so a parent that went in between is noticed. Elsewhere [`wait_exit`] is the caller's watch.
-#[cfg(unix)]
 pub fn tie_to_parent(parent: &ProcIdentity) -> io::Result<()> {
     let mismatch = || {
         io::Error::new(
@@ -177,7 +176,12 @@ pub fn tie_to_parent(parent: &ProcIdentity) -> io::Result<()> {
             "the parent process is not the one named",
         )
     };
-    if crate::posix::ppid() != parent.pid || !alive(parent) {
+    #[cfg(unix)]
+    let ppid = Some(crate::posix::ppid());
+    // Windows keeps no live parent link; the process table records the pid that created this one.
+    #[cfg(not(unix))]
+    let ppid = process(std::process::id()).map(|row| row.ppid);
+    if ppid != Some(parent.pid) || !alive(parent) {
         return Err(mismatch());
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -192,13 +196,11 @@ pub fn tie_to_parent(parent: &ProcIdentity) -> io::Result<()> {
 
 /// Blocks until the process `id` has exited: by a kqueue `NOTE_EXIT` event on macOS and the BSDs, by looking every
 /// second elsewhere (or when the event cannot be registered).
-#[cfg(unix)]
 pub fn wait_exit(id: &ProcIdentity) {
     watch_exit(id).wait();
 }
 
 /// How a process's exit is waited for ([`watch_exit`]).
-#[cfg(unix)]
 #[derive(Debug)]
 pub enum ExitWatch {
     /// A kernel event registered for it (kqueue `NOTE_EXIT`).
@@ -215,7 +217,6 @@ pub enum ExitWatch {
     Gone,
 }
 
-#[cfg(unix)]
 impl ExitWatch {
     /// `event`, `poll` or `gone`.
     pub fn kind(&self) -> &'static str {
@@ -275,7 +276,6 @@ impl ExitWatch {
 
 /// Starts watching for the exit of the process `id`, registering the kernel event where there is one (so a caller can
 /// tell how it will learn of the exit before it waits).
-#[cfg(unix)]
 pub fn watch_exit(id: &ProcIdentity) -> ExitWatch {
     #[cfg(any(
         target_os = "macos",

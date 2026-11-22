@@ -1300,6 +1300,7 @@ mod tests {
 
     // A `.git/info` that is a link is refused at the start; one the session swaps in for a link fails the patch, and
     // nothing is written through it.
+    #[cfg(unix)]
     #[test]
     fn a_linked_git_info_is_refused_and_never_written_through() {
         let outside = tempfile::tempdir().unwrap();

@@ -3867,7 +3867,8 @@ mod replay_root_tests {
     }
 }
 
-#[cfg(test)]
+// Its one test is Unix-only (the helper is a Unix sandbox).
+#[cfg(all(test, unix))]
 mod confined_commands_tests {
     use super::*;
     use kordlet_targets::worktree::deps::{CommandRequest, ExecError};

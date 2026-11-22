@@ -3076,11 +3076,13 @@ mod tests {
 
     /// An artifact store that runs `race` once, on the first fetch: what a process an earlier session left running
     /// does to the worktree while the job's bundles are fetched, before they are merged.
+    #[cfg(unix)]
     struct Racing<'a> {
         inner: &'a MemoryArtifacts,
         race: std::sync::Mutex<Option<Box<dyn FnOnce() + 'a>>>,
     }
 
+    #[cfg(unix)]
     impl super::super::bundle::ArtifactSource for Racing<'_> {
         fn fetch(&self, id: &str) -> Result<super::super::bundle::Artifact, FailureCode> {
             if let Some(race) = self.race.lock().unwrap().take() {

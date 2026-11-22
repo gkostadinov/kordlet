@@ -947,6 +947,7 @@ mod tests {
     /// the request given second. It prints the answer; `closed` when it connected and the server closed the connection
     /// without answering (a refused peer); `error: <errno name>` when it could not connect or send at all. It stands in
     /// for any other process of the same user (an agent, or a session process).
+    #[cfg(unix)]
     const CLIENT: &str = r#"
 import errno, json, socket, struct, sys
 def exact(s, n):
@@ -976,6 +977,7 @@ except OSError as e:
 "#;
 
     /// What another process of this user gets when it sends `req` to `endpoint`, as the client prints it.
+    #[cfg(unix)]
     fn from_another_process(endpoint: &kordlet_net::ipc::Endpoint, req: &serde_json::Value) -> String {
         let kordlet_net::ipc::Endpoint::Unix(path) = endpoint else {
             unreachable!()
@@ -1094,6 +1096,8 @@ except OSError as e:
         endpoint: kordlet_net::ipc::Endpoint,
         stopper: kordlet_net::ipc::Stopper,
         control: std::sync::Arc<FxControl>,
+        // Read by the Unix-only refused-peer test.
+        #[cfg_attr(not(unix), allow(dead_code))]
         stats: std::sync::Arc<kordlet_net::ipc::IpcStats>,
     }
 

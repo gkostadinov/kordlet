@@ -168,15 +168,20 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::path::PathBuf;
+    #[cfg(unix)]
     use std::sync::Arc;
 
+    #[cfg(unix)]
     use kordlet_controller::{Config, Extensions, Handle};
+    #[cfg(unix)]
     use kordlet_types::Clock;
 
     use super::*;
 
     /// A controller that serves the handover socket in `run_dir`, with `worker-1` enrolled and a fleet release.
+    #[cfg(unix)]
     fn start(dir: &Path, run_dir: &Path) -> Handle {
         let clock: Arc<dyn Clock> = Arc::new(kordlet_proc::clock::SystemClock);
         let journal = crate::controller::test_support::journal(dir, clock.clone());
@@ -224,6 +229,7 @@ mod tests {
             .expect("parsed")
     }
 
+    #[cfg(unix)]
     async fn ask(run_dir: &Path, args: &[&str]) -> Result<Value, Failure> {
         let request = request(&matches(args))?;
         let run_dir: PathBuf = run_dir.to_path_buf();
@@ -232,6 +238,7 @@ mod tests {
             .expect("joined")
     }
 
+    #[cfg(unix)]
     fn repo() -> String {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")

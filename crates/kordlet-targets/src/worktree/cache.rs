@@ -580,6 +580,7 @@ mod tests {
     }
 
     /// A tree as `npm ci` leaves it: packages, a `.bin` link and npm's hidden lockfile.
+    #[cfg(unix)]
     fn npm_tree(root: &Path) {
         tree(root);
         std::fs::write(root.join(".package-lock.json"), "{}\n").unwrap();
