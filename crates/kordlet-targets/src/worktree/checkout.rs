@@ -153,31 +153,70 @@ impl PinnedGit {
     /// and `<common>` one of the repositories `known` accepts (given resolved). `None` otherwise: nothing may run there
     /// through Git.
     pub(crate) fn check(path: &Path, known: impl Fn(&Path) -> bool) -> Option<PinnedGit> {
-        let real = |p: &Path| std::fs::canonicalize(p).ok();
-        let read = |p: &Path| -> Option<PathBuf> {
-            let bytes = kordlet_proc::fs::read_regular(p, 8192).ok()?;
-            Some(PathBuf::from(String::from_utf8_lossy(&bytes).trim().to_string()))
+        PinnedGit::inspect(path, None, known).ok()
+    }
+
+    /// [`PinnedGit::check`] with the reason a worktree is refused. `dotgit` is the worktree's `.git` file as the worker
+    /// made it, when it has it (else the file as it is now): the Git directory it names is the one checked.
+    pub(crate) fn inspect(
+        path: &Path,
+        dotgit: Option<&[u8]>,
+        known: impl Fn(&Path) -> bool,
+    ) -> Result<PinnedGit, &'static str> {
+        let real = |p: &Path| std::fs::canonicalize(p).map_err(|_| "a Git administration path is missing");
+        let read = |p: &Path, missing: &'static str| -> Result<PathBuf, &'static str> {
+            let bytes = kordlet_proc::fs::read_regular(p, 8192).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    missing
+                } else {
+                    "a Git administration file is not a plain file"
+                }
+            })?;
+            Ok(PathBuf::from(String::from_utf8_lossy(&bytes).trim().to_string()))
         };
         if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
-            return None;
+            return Err("the worktree is not a directory");
         }
         let marker = path.join(".git");
-        let named = read(&marker)?;
-        let named = PathBuf::from(named.to_str()?.strip_prefix("gitdir:")?.trim());
+        let named = match dotgit {
+            Some(bytes) => bytes.to_vec(),
+            None => {
+                kordlet_proc::fs::read_regular(&marker, 8192).map_err(|_| "the worktree's .git is not a plain file")?
+            }
+        };
+        let named = String::from_utf8(named).map_err(|_| "the worktree's .git is not text")?;
+        let named = PathBuf::from(
+            named
+                .trim()
+                .strip_prefix("gitdir:")
+                .ok_or("the worktree's .git names no Git directory")?
+                .trim(),
+        );
         let git_dir = real(&if named.is_absolute() { named } else { path.join(named) })?;
-        let parent = git_dir.parent()?;
-        if parent.file_name()? != "worktrees" {
-            return None;
+        let parent = git_dir.parent().ok_or("the Git directory has no parent")?;
+        if parent.file_name().is_none_or(|n| n != "worktrees") || git_dir.file_name().is_none() {
+            return Err("the Git directory is not <common>/worktrees/<name>");
         }
-        let common = parent.parent()?.to_path_buf();
+        let common = parent
+            .parent()
+            .ok_or("the Git directory has no common directory")?
+            .to_path_buf();
+        if !known(&common) {
+            return Err("the Git directory belongs to another repository");
+        }
+        // Relative links (`worktree.useRelativePaths`) are relative to the Git directory.
         let resolve = |p: PathBuf| real(&if p.is_absolute() { p } else { git_dir.join(p) });
-        if resolve(read(&git_dir.join("commondir"))?)? != common {
-            return None;
+        if resolve(read(
+            &git_dir.join("commondir"),
+            "the Git directory names no common directory",
+        )?)? != common
+        {
+            return Err("commondir leads to another repository");
         }
-        if resolve(read(&git_dir.join("gitdir"))?)? != real(&marker)? {
-            return None;
+        if resolve(read(&git_dir.join("gitdir"), "the Git directory names no worktree")?)? != real(&marker)? {
+            return Err("the Git directory names another worktree");
         }
-        known(&common).then(|| PinnedGit {
+        Ok(PinnedGit {
             git_dir,
             common,
             work_tree: path.to_path_buf(),
@@ -362,8 +401,51 @@ pub struct Git {
     /// `WarmWorktrees`: the warm mirrors (`true`: no global or system configuration either) and warm worktree roots
     /// whose Git commands run hardened ([`Git::harden`]).
     hardened: Arc<Mutex<BTreeMap<String, bool>>>,
+    /// Worktrees whose Git commands name their Git directory, common directory and work tree outright
+    /// ([`Git::pin`]), whatever their `.git` file says.
+    pins: Arc<Mutex<BTreeMap<String, EnvPin>>>,
     cancel: CancelToken,
     redact: Redactor,
+}
+
+/// The settings of every Git command in a confined session's worktree during its job ([`Git::pin`] with `confined`):
+/// never a filesystem monitor, and never a process inside a submodule (a nested repository a session left
+/// has a configuration of its own, whose filters and monitor `status` and `diff` would otherwise run there).
+/// `diff.ignoreSubmodules=dirty` still shows a moved submodule pointer; only what is changed inside a submodule's own
+/// work tree is not looked at. A worktree outside a confined session keeps v1's commands.
+pub const CONFINED_GIT: &[&str] = &[
+    "core.fsmonitor=false",
+    "diff.ignoreSubmodules=dirty",
+    "submodule.recurse=false",
+    "status.submoduleSummary=false",
+];
+
+/// One pinned worktree ([`Git::pin`]).
+#[derive(Debug, Clone)]
+struct EnvPin {
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+    confined: bool,
+    token: u64,
+}
+
+/// Holds a worktree's Git commands to the Git directory the worker checked ([`Git::pin`]) until it is dropped; a
+/// later pin of the same worktree is never removed by an earlier guard.
+#[derive(Debug)]
+pub struct PinGuard {
+    pins: Arc<Mutex<BTreeMap<String, EnvPin>>>,
+    key: String,
+    token: u64,
+}
+
+impl Drop for PinGuard {
+    fn drop(&mut self) {
+        if let Ok(mut pins) = self.pins.lock()
+            && pins.get(&self.key).is_some_and(|p| p.token == self.token)
+        {
+            pins.remove(&self.key);
+        }
+    }
 }
 
 impl std::fmt::Debug for Git {
@@ -387,6 +469,7 @@ impl Git {
             state: state.to_path_buf(),
             owner_roots: Arc::default(),
             hardened: Arc::default(),
+            pins: Arc::default(),
             cancel: CancelToken::new(),
             redact: Arc::new(|text| text.to_string()),
         }
@@ -426,6 +509,42 @@ impl Git {
             let entry = roots.entry(root.to_string_lossy().into_owned()).or_insert(false);
             *entry |= isolated;
         }
+    }
+
+    /// Until the guard drops, every Git command in `work_tree` (or below it) names `git_dir`, `common_dir` and
+    /// `work_tree` outright (`GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`): what the worker checked, never what a
+    /// `.git` file or a `commondir` a session (or a process it left running) may have rewritten says. For a `confined`
+    /// session's worktree they also run with [`CONFINED_GIT`].
+    pub fn pin(&self, work_tree: &Path, git_dir: &Path, common_dir: &Path, confined: bool) -> PinGuard {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let key = work_tree.to_string_lossy().into_owned();
+        if let Ok(mut pins) = self.pins.lock() {
+            pins.insert(
+                key.clone(),
+                EnvPin {
+                    git_dir: git_dir.to_path_buf(),
+                    common_dir: common_dir.to_path_buf(),
+                    confined,
+                    token,
+                },
+            );
+        }
+        PinGuard {
+            pins: self.pins.clone(),
+            key,
+            token,
+        }
+    }
+
+    /// The pinned worktree `root` lies in, with its pin.
+    fn pinned(&self, root: &Path) -> Option<(String, EnvPin)> {
+        let text = root.to_string_lossy();
+        self.pins.lock().ok().and_then(|pins| {
+            pins.iter()
+                .find(|(dir, _)| within(&text, dir))
+                .map(|(dir, pin)| (dir.clone(), pin.clone()))
+        })
     }
 
     /// `None` outside every hardened root; else whether the configuration outside Kordlet is off too.
@@ -515,6 +634,13 @@ impl Git {
         .iter()
         .map(OsString::from)
         .collect();
+        let pinned = self.pinned(root);
+        if pinned.as_ref().is_some_and(|(_, pin)| pin.confined) {
+            for setting in CONFINED_GIT {
+                argv.push("-c".into());
+                argv.push((*setting).into());
+            }
+        }
         argv.extend(self.owner_config(root).into_iter().map(OsString::from));
         if self.hardening(root) == Some(true) {
             // Without the global configuration its `safe.directory` is gone too: the mirror names itself, as given and
@@ -535,14 +661,21 @@ impl Git {
         argv.push(path_arg(root).into());
         argv.extend(args.iter().map(OsString::from));
         let mut command = BoundedCommand::new(argv, root, timeout);
+        // The variables are set on the worker's stripped environment, as a job's own variables are.
+        let mut vars: Vec<(String, String)> = Vec::new();
         if self.hardening(root) == Some(true) {
-            // The two variables are set on the worker's stripped environment, as a job's own variables are.
             let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+            vars.push(("GIT_CONFIG_GLOBAL".into(), null.into()));
+            vars.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
+        }
+        if let Some((work_tree, pin)) = pinned {
+            vars.push(("GIT_DIR".into(), path_arg(&pin.git_dir)));
+            vars.push(("GIT_COMMON_DIR".into(), path_arg(&pin.common_dir)));
+            vars.push(("GIT_WORK_TREE".into(), work_tree));
+        }
+        if !vars.is_empty() {
             command.env = kordlet_proc::EnvSpec::InheritStripped.with_job(kordlet_proc::env::JobVars {
-                metadata: vec![
-                    ("GIT_CONFIG_GLOBAL".into(), null.into()),
-                    ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-                ],
+                metadata: vars,
                 ..Default::default()
             });
         }
@@ -1456,12 +1589,17 @@ mod tests {
                 });
             }
             let mut hermetic = cmd.clone();
-            hermetic.env = EnvSpec::Allowlist(
+            let base = EnvSpec::Allowlist(
                 ["PATH", "SystemRoot", "TEMP", "TMP"]
                     .iter()
                     .map(|s| s.to_string())
                     .collect(),
             );
+            // The worker's own variables (a pinned Git directory, a hardened mirror's) stay.
+            hermetic.env = match &cmd.env {
+                EnvSpec::WithJob { job, .. } => base.with_job(job.clone()),
+                _ => base,
+            };
             SystemRunner.run(&hermetic, sink, cancel)
         }
     }
@@ -2404,6 +2542,159 @@ mod tests {
             "{argv:?}"
         );
         assert_eq!(argv.last().map(String::as_str), Some("checkout"));
+    }
+
+    #[test]
+    fn a_confined_sessions_worktree_stays_pinned_to_the_git_directory_the_worker_checked() {
+        // SANDBOX-CLI-HOME-01, review of d9cc525: after a confined session the worker's own Git commands in its
+        // worktree name the Git directory the worker checked (`Git::pin`), so a process the session left that repoints
+        // `.git` at a repository of its own (with back links that fit) steers none of them: the pinned `git status`
+        // sees the worktree clean, while the planted repository would see every file new. Retention refuses the
+        // repointed worktree and keeps it (`PinnedGit::check`).
+        let rig = rig(false);
+        let checkout = rig
+            .ws
+            .prepare(&job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let path = checkout.path().to_path_buf();
+        drop(checkout);
+        let admin = super::super::retention::admin_state(&path, None, &[rig.repo.path().join(".git")]).unwrap();
+        let _pinned = rig.ws.git.pin(&path, &admin.git_dir, &admin.common_dir, true);
+
+        let planted = rig.dir.path().join("planted");
+        let planted_admin = planted.join(".git/worktrees/x");
+        std::fs::create_dir_all(&planted_admin).unwrap();
+        session_git(&planted, &["init", "-q"]);
+        std::fs::write(planted_admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            planted_admin.join("gitdir"),
+            format!("{}\n", path.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(planted_admin.join("HEAD"), "ref: refs/heads/none\n").unwrap();
+        std::fs::write(path.join(".git"), format!("gitdir: {}\n", planted_admin.display())).unwrap();
+        assert!(
+            super::super::retention::admin_state(&path, None, &[]).is_ok(),
+            "the planted repository's links fit"
+        );
+        let status = rig.ws.git.git(&path, &["status", "--porcelain"]).unwrap();
+        assert_eq!(status.text(), "", "read through the Git directory the worker checked");
+        let entry = rig
+            .ws
+            .registry
+            .load(JOB_WORKTREES)
+            .get(&path.to_string_lossy().into_owned())
+            .cloned()
+            .unwrap();
+        assert!(matches!(
+            rig.ws.pin_worktree(&path, &entry),
+            super::super::retention::Pin::Refused
+        ));
+    }
+
+    #[test]
+    fn only_a_confined_worktrees_git_commands_skip_the_monitor_and_submodule_insides() {
+        // SANDBOX-CLI-HOME-01, reviews of d9cc525 and 0e72496: a confined session's worktree runs Git without a monitor
+        // and without a process inside a submodule; every other command keeps v1's argv.
+        let dir = tempfile::tempdir().unwrap();
+        let ok = || kordlet_proc::run::Scripted {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            result: RunResult {
+                exit_code: Some(0),
+                signal: None,
+                timed_out: false,
+                stdout_truncated: false,
+                stderr_truncated: false,
+            },
+        };
+        let runner = Arc::new(kordlet_proc::run::ScriptedRunner::new([ok(), ok(), ok(), ok()]));
+        let git = Git::with_runner(dir.path(), runner.clone());
+        let wt = dir.path().join("wt");
+        git.try_git(&wt, &["status", "--porcelain"]).unwrap();
+        let open = git.pin(&wt, &dir.path().join("g"), &dir.path().join("c"), false);
+        git.try_git(&wt, &["status", "--porcelain"]).unwrap();
+        drop(open);
+        let first = git.pin(&wt, &dir.path().join("g"), &dir.path().join("c"), true);
+        let second = git.pin(&wt, &dir.path().join("g"), &dir.path().join("c"), true);
+        drop(first);
+        git.try_git(&wt, &["status", "--porcelain"]).unwrap();
+        drop(second);
+        git.try_git(&wt, &["status", "--porcelain"]).unwrap();
+        let calls: Vec<Vec<String>> = runner
+            .calls()
+            .iter()
+            .map(|c| c.iter().map(|a| a.to_string_lossy().into_owned()).collect())
+            .collect();
+        let has = |argv: &[String], setting: &str| argv.windows(2).any(|w| w[0] == "-c" && w[1] == setting);
+        for setting in CONFINED_GIT {
+            assert!(!has(&calls[0], setting), "unpinned: v1's argv: {:?}", calls[0]);
+            assert!(!has(&calls[1], setting), "pinned, not confined: {:?}", calls[1]);
+            assert!(
+                has(&calls[2], setting),
+                "confined, the later pin outlives the earlier guard: {:?}",
+                calls[2]
+            );
+            assert!(!has(&calls[3], setting), "unpinned again: {:?}", calls[3]);
+        }
+        assert!(!calls.iter().flatten().any(|a| a == "diff.ignoreSubmodules=all"));
+    }
+
+    #[test]
+    fn a_submodule_is_seen_as_v1_saw_it_outside_a_confined_session_and_never_entered_in_one() {
+        // SANDBOX-CLI-HOME-01, review of 0e72496, with a real submodule: outside a confined session the worker's
+        // in-job Git commands are v1's, so an edit inside a checked-out submodule shows; during a confined session's
+        // job (`Git::pin` with `confined`) a moved submodule pointer still shows while the submodule's own work tree is
+        // never entered. Retention keeps the worktree while the submodule holds work, in either case.
+        let rig = rig(false);
+        let checkout = rig
+            .ws
+            .prepare(&job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        let path = checkout.path().to_path_buf();
+        let git = |dir: &Path, args: &[&str]| {
+            let mut all = vec!["-c", "user.name=t", "-c", "user.email=t@e.invalid"];
+            all.extend(args);
+            session_git(dir, &all);
+        };
+        let lib = rig.dir.path().join("lib");
+        std::fs::create_dir(&lib).unwrap();
+        git(&lib, &["init", "-q", "-b", "main"]);
+        std::fs::write(lib.join("x"), "1").unwrap();
+        git(&lib, &["add", "x"]);
+        git(&lib, &["commit", "-q", "-m", "lib"]);
+        git(&path, &["clone", "-q", lib.to_str().unwrap(), "sub"]);
+        git(&path, &["add", "sub"]);
+        git(&path, &["commit", "-q", "-m", "submodule"]);
+        drop(checkout);
+        let checked = pinned(&rig, &path);
+        let status = |confined: bool| {
+            let _pin = rig.ws.git.pin(&path, &checked.git_dir, &checked.common, confined);
+            rig.ws
+                .git
+                .git(&path, &["status", "--porcelain"])
+                .unwrap()
+                .text()
+                .to_string()
+        };
+
+        assert!(!rig.ws.holds_work(&checked, None).unwrap(), "clean, submodule and all");
+        std::fs::write(path.join("sub/x"), "2").unwrap();
+        assert!(
+            status(false).contains("sub"),
+            "outside a confined session: v1 sees the edit"
+        );
+        assert_eq!(status(true), "", "a confined session's: the submodule is not entered");
+        assert!(rig.ws.holds_work(&checked, None).unwrap(), "the edit is work");
+        git(&path.join("sub"), &["commit", "-q", "-am", "moved"]);
+        assert!(status(true).contains("sub"), "a moved pointer is seen");
+        git(&path.join("sub"), &["reset", "-q", "--hard", "HEAD~1"]);
+        assert_eq!(status(true), "");
+        assert_eq!(status(false), "");
+        assert!(
+            !rig.ws.holds_work(&checked, None).unwrap(),
+            "a submodule left as it was holds nothing"
+        );
     }
 
     #[test]

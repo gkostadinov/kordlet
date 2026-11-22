@@ -723,6 +723,9 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         tracing::info!(target: "kordlet::model_calls", swept, "removed leftover model-call directories");
     }
     host.secrets = secrets.clone();
+    // A confined session's private CLI home gets a copy of this worker's own CLI logins; its token file stays denied.
+    host.cli_logins = kordlet_worker::execute::modes::CliLogins::from_env();
+    host.private_files = vec![cfg.token_file.clone(), managed_sources_root(&cfg, &state, &worktrees)];
     host.runtime_preflight = cfg.runtime_preflight.clone();
     let upload_client = client.clone();
     host.upload_evidence = Arc::new(move |body| {

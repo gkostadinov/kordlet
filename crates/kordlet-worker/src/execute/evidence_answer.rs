@@ -293,6 +293,10 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
             // An evidence answer is never steered and installs no subagents.
             steer_cap: None,
             subagents: Default::default(),
+            // Nothing handed to it below the worker's denied places but what its confinement keeps.
+            inputs: Vec::new(),
+            git_roots: Vec::new(),
+            writes: Vec::new(),
         },
         ctx,
     );

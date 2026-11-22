@@ -15,7 +15,15 @@
 //! family, and `io_uring_setup` (whose rings can make sockets), with `EACCES`, and stops a process of another
 //! architecture's system call table; `socketpair` stays, since its two ends reach nothing outside. Such a session also
 //! starts programs only from the profile's toolchain ([`exec_roots`]), the workspace and its temporary directory: the
-//! read roots grant no `EXECUTE` right there, and the temporary directory is writable besides the workspace.
+//! read roots grant no `EXECUTE` right there.
+//!
+//! Every profile that limits writes also grants the session's own places, its temporary directory and (with network)
+//! its private CLI home ([`SandboxProfile::session_roots`]), also below a denied path: a provider's CLI that cannot
+//! write its temporary files and its own state does not start. Linking or renaming a file out of a denied directory
+//! into them needs the `REFER` right on the source's directory, which a denied directory never has, and removing or
+//! replacing an own place needs a right on its parent, which the session never gets. Below a denied path (the worker's
+//! state directory) a read-only workspace and the places the session reads again
+//! ([`SandboxProfile::reread_roots`]) are granted by rules of their own: Landlock rules add up.
 
 #[cfg(target_os = "linux")]
 pub use imp::*;
@@ -281,18 +289,30 @@ mod imp {
                 },
                 sockets: no_network.then(socket_filter),
             };
+            // The policy's own write roots and the session's own places (under every network policy: a CLI writes its
+            // temporary files wherever it runs).
             let mut writable = profile.writable().unwrap_or_else(|| vec![PathBuf::from("/")]);
+            writable.extend(profile.session_roots());
             // Without network, the read roots carry no right to start a program: only the toolchain does, besides
             // the writable directories.
             let read = if no_network { READ & !EXECUTE } else { READ };
             for root in read_roots(&profile.deny_paths) {
                 ruleset.add_path(&root, read & handled_fs)?;
             }
+            // Below a denied path (the worker's state directory): the read-only workspace and the places the session
+            // reads again. Landlock rules add up, so a rule beneath a directory granted nothing grants this alone.
+            let regranted = profile
+                .regranted_roots()
+                .into_iter()
+                .filter(|(_, write)| !write)
+                .map(|(r, _)| r);
+            for root in regranted.chain(profile.reread_roots()) {
+                ruleset.add_path(&real(&root), read & handled_fs)?;
+            }
             if no_network {
                 for root in exec_roots(&profile.toolchain, &profile.deny_paths) {
                     ruleset.add_path(&root, EXECUTE & handled_fs)?;
                 }
-                writable.extend(profile.temp.iter().cloned());
             }
             for dir in writable {
                 ruleset.add_path(&real(&dir), handled_fs)?;
@@ -622,6 +642,153 @@ mod imp {
             assert!(control.unwrap().status.success(), "the control");
             let write = sh(&replay, &format!("echo x > '{}'", tmp.join("f").display())).unwrap();
             assert!(write.status.success(), "the temporary directory is writable: {write:?}");
+        }
+
+        // SANDBOX-CLI-HOME-01: a provider's CLI reads and writes its temporary directory and private CLI home also in a
+        // read-only session, below the worker's denied state directory, and still writes neither its workspace, a
+        // sibling, the state directory nor another CLI's home; before, a read-only profile wrote nothing and the CLI
+        // died making its temporary root. A denied file linked or moved into its own places is refused.
+        #[test]
+        fn a_read_only_session_writes_only_its_places_below_the_denied_state() {
+            let dir = tempfile::tempdir().unwrap();
+            let [ws, state, other, sibling] = ["ws", "state", "other-codex", "sibling"].map(|d| dir.path().join(d));
+            for d in [&ws, &state, &other, &sibling] {
+                fs::create_dir(d).unwrap();
+            }
+            let tmp = state.join("session-tmp/1-0");
+            let home = state.join("cli-homes/claude/tmp-1-0");
+            fs::create_dir_all(&tmp).unwrap();
+            fs::create_dir_all(&home).unwrap();
+            fs::write(state.join("receipt"), "planted-canary-value").unwrap();
+            fs::write(other.join("auth.json"), "planted-canary-value").unwrap();
+            let profile = SandboxProfile::read_only(&ws)
+                .deny(&state)
+                .deny(&other)
+                .with_temp(&tmp)
+                .with_cli_home(&home);
+            let allowed = format!(
+                "mkdir '{t}/cli-1001' && echo x > '{t}/cli-1001/f' && cat '{t}/cli-1001/f' && mkdir '{h}/projects' \
+                 && echo x > '{h}/projects/s.jsonl' && cat '{h}/projects/s.jsonl'",
+                t = tmp.display(),
+                h = home.display()
+            );
+            let Some(out) = sh(&profile, &allowed) else {
+                eprintln!("skipped: this kernel has no Landlock");
+                return;
+            };
+            assert!(out.status.success(), "{out:?}");
+            for refused in [ws.join("f"), sibling.join("f"), state.join("f"), other.join("f")] {
+                let out = sh(&profile, &format!("echo x > '{}'", refused.display())).unwrap();
+                assert!(!out.status.success(), "{}: {out:?}", refused.display());
+                assert!(!refused.exists());
+            }
+            for secret in [state.join("receipt"), other.join("auth.json")] {
+                let link = home.join("linked");
+                let moved = tmp.join("moved");
+                let out = sh(
+                    &profile,
+                    &format!(
+                        "cat '{s}'; ln '{s}' '{l}'; mv '{s}' '{m}'; cat '{l}' '{m}'",
+                        s = secret.display(),
+                        l = link.display(),
+                        m = moved.display()
+                    ),
+                )
+                .unwrap();
+                assert!(
+                    !String::from_utf8_lossy(&out.stdout).contains("planted-canary-value"),
+                    "{out:?}"
+                );
+                assert!(!link.exists() && !moved.exists() && secret.exists());
+            }
+        }
+
+        // SANDBOX-CLI-HOME-01, review of 8a7966f: with the whole state directory denied, the session reads again only
+        // its own read-only worktree (still unwritable) and what it is given, never a sibling worktree or an entry made
+        // later; and it cannot remove or replace its own home, whose directory grants it no right.
+        #[test]
+        fn only_the_sessions_own_is_given_back_below_the_denied_state() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("state");
+            let ws = state.join("worktrees/cards/run-1");
+            let sibling = state.join("worktrees/cards/run-2");
+            let kit = state.join("kit-sessions");
+            let home = state.join("cli-homes/codex/lead-1");
+            let shared = dir.path().join("shared-codex");
+            for d in [&ws, &sibling, &kit, &home, &shared] {
+                fs::create_dir_all(d).unwrap();
+            }
+            fs::write(ws.join("a.txt"), "own").unwrap();
+            fs::write(sibling.join("b.txt"), "planted-canary-value").unwrap();
+            fs::write(kit.join("k.json"), "kit").unwrap();
+            let profile = SandboxProfile::read_only(&ws)
+                .deny(&state)
+                .deny(&shared)
+                .with_cli_home(&home)
+                .with_reads([kit.clone()])
+                .reread_within([state.clone()]);
+            fs::write(state.join("later.txt"), "planted-canary-value").unwrap();
+            let Some(out) = sh(
+                &profile,
+                &format!("cat '{}/a.txt' && cat '{}/k.json'", ws.display(), kit.display()),
+            ) else {
+                eprintln!("skipped: this kernel has no Landlock");
+                return;
+            };
+            assert!(out.status.success(), "{out:?}");
+            for refused in [
+                format!("cat '{}'", state.join("later.txt").display()),
+                format!("cat '{}'", sibling.join("b.txt").display()),
+                format!("echo x > '{}'", ws.join("new.txt").display()),
+                format!("rmdir '{}'", home.display()),
+                format!("mv '{h}' '{h}.x'", h = home.display()),
+            ] {
+                let out = sh(&profile, &refused).unwrap();
+                assert!(!out.status.success(), "{refused}: {out:?}");
+                assert!(!String::from_utf8_lossy(&out.stdout).contains("planted-canary-value"));
+            }
+            assert!(!ws.join("new.txt").exists() && home.is_dir());
+            // An instruction file a CLI looks for above its worktree reads as missing, as on macOS: Landlock checks
+            // the object opened, and a missing one is never reached.
+            let probe = sh(
+                &profile,
+                &format!("cat '{}/CLAUDE.md'", state.join("worktrees/cards").display()),
+            )
+            .unwrap();
+            assert!(
+                String::from_utf8_lossy(&probe.stderr).contains("No such file"),
+                "{probe:?}"
+            );
+        }
+
+        // A workspace-write session writes its workspace and its own places, and a replay's tools still get their
+        // temporary directory but never a CLI home.
+        #[test]
+        fn a_workspace_write_session_writes_its_places_and_a_replay_no_cli_home() {
+            let dir = tempfile::tempdir().unwrap();
+            let [ws, tmp, home] = ["ws", "tmp", "home"].map(|d| dir.path().join(d));
+            for d in [&ws, &tmp, &home] {
+                fs::create_dir(d).unwrap();
+            }
+            let profile = SandboxProfile::workspace_write(&ws, vec![])
+                .with_temp(&tmp)
+                .with_cli_home(&home);
+            let script = format!(
+                "echo x > '{}' && echo x > '{}' && echo x > '{}'",
+                ws.join("f").display(),
+                tmp.join("f").display(),
+                home.join("f").display()
+            );
+            let Some(out) = sh(&profile, &script) else {
+                eprintln!("skipped: this kernel has no Landlock");
+                return;
+            };
+            assert!(out.status.success(), "{out:?}");
+            let replay = SandboxProfile::replay(&ws).with_temp(&tmp).with_cli_home(&home);
+            let out = sh(&replay, &format!("echo y > '{}'", tmp.join("g").display())).unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let out = sh(&replay, &format!("echo y > '{}'", home.join("g").display())).unwrap();
+            assert!(!out.status.success() && !home.join("g").exists(), "{out:?}");
         }
 
         #[test]

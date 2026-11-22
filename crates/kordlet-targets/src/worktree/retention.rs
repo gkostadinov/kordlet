@@ -64,6 +64,65 @@ pub(crate) fn mark_holding(e: &mut Entry) {
 /// Stages whose work is kept for inspection; every other stage is a trusted command stage.
 pub const AGENT_STAGES: [&str; 5] = ["plan", "brainstorm", "implement", "review", "answer"];
 
+/// A linked worktree's Git administration (`<common>/worktrees/<name>`) as the worker reads it without trusting it:
+/// a session that could write it could point `commondir` at a repository of its own, whose configuration (a clean
+/// filter, a textconv, a merge driver) the worker's own Git commands would then run, or move `HEAD` and `MERGE_HEAD`
+/// so the worker commits elsewhere. [`admin_state`] checks it and reads what must not change behind the worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminState {
+    /// The worktree's own Git directory, `<common>/worktrees/<one name>`.
+    pub git_dir: PathBuf,
+    /// The common Git directory it belongs to.
+    pub common_dir: PathBuf,
+    pub head: Option<Vec<u8>>,
+    pub merge_head: Option<Vec<u8>>,
+    pub config_worktree: Option<Vec<u8>>,
+}
+
+/// The state of an operation no worker step leaves behind for an agent: a sequencer, a rebase, a cherry-pick, a
+/// revert or a bisection.
+pub const FOREIGN_GIT_STATE: &[&str] = &[
+    "sequencer",
+    "rebase-merge",
+    "rebase-apply",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+];
+
+/// A file of a Git directory, read without following a link, at most 64 KiB; `None` when it is missing.
+fn admin_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, &'static str> {
+    match kordlet_proc::fs::read_regular(&dir.join(name), 64 * 1024) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("a Git administration file is not a plain file"),
+    }
+}
+
+/// Checks a linked worktree's Git administration with the worker's one check ([`PinnedGit::check`]) and reads what a
+/// session must not change behind the worker: `dotgit` is the worktree's `.git` file as the worker made it (or, when
+/// `None`, as it is now), the common directory must be one of `commons` (when any is given), and no state of an
+/// operation the worker never starts for an agent may be there ([`FOREIGN_GIT_STATE`]). Why not, otherwise.
+pub fn admin_state(worktree: &Path, dotgit: Option<&[u8]>, commons: &[PathBuf]) -> Result<AdminState, &'static str> {
+    let commons: Vec<PathBuf> = commons.iter().filter_map(|c| std::fs::canonicalize(c).ok()).collect();
+    let pinned = PinnedGit::inspect(worktree, dotgit, |common| {
+        commons.is_empty() || commons.iter().any(|c| c == common)
+    })?;
+    if FOREIGN_GIT_STATE
+        .iter()
+        .any(|name| std::fs::symlink_metadata(pinned.git_dir.join(name)).is_ok())
+    {
+        return Err("an operation the worker did not start is in progress");
+    }
+    Ok(AdminState {
+        head: admin_file(&pinned.git_dir, "HEAD")?,
+        merge_head: admin_file(&pinned.git_dir, "MERGE_HEAD")?,
+        config_worktree: admin_file(&pinned.git_dir, "config.worktree")?,
+        git_dir: pinned.git_dir,
+        common_dir: pinned.common,
+    })
+}
+
 /// When a checkout is due for removal.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GcPolicy {
@@ -1004,4 +1063,108 @@ fn attempt_dirs(root: &Path) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod admin_tests {
+    use super::*;
+
+    fn run(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    /// A repository with one commit and a linked worktree of it.
+    fn linked() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a"), "x").unwrap();
+        run(&repo, &["add", "a"]);
+        run(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "m",
+            ],
+        );
+        let wt = dir.path().join("wt");
+        run(&repo, &["worktree", "add", "-q", "-b", "card", wt.to_str().unwrap()]);
+        (dir, repo, wt)
+    }
+
+    // SANDBOX-CLI-HOME-01, review of 18fb2ca: a worktree's Git administration is accepted only in the shape the worker
+    // makes, leading back to its own repository and worktree, with no operation in progress the worker never starts;
+    // a `commondir` or `gitdir` rewritten to point elsewhere, or a `.git` naming another directory, is refused.
+    #[test]
+    fn a_worktrees_git_administration_is_accepted_only_as_the_worker_made_it() {
+        let (dir, repo, wt) = linked();
+        let common = std::fs::canonicalize(repo.join(".git")).unwrap();
+        let ok = admin_state(&wt, None, &[repo.join(".git")]).unwrap();
+        assert_eq!(ok.common_dir, common);
+        assert!(ok.git_dir.starts_with(common.join("worktrees")));
+        assert!(ok.head.is_some() && ok.merge_head.is_none() && ok.config_worktree.is_none());
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        assert_eq!(
+            admin_state(&wt, None, std::slice::from_ref(&elsewhere)),
+            Err("the Git directory belongs to another repository")
+        );
+
+        let planted = dir.path().join("planted");
+        std::fs::create_dir(&planted).unwrap();
+        run(&planted, &["init", "-q", "--bare"]);
+        let commondir = ok.git_dir.join("commondir");
+        let saved = std::fs::read(&commondir).unwrap();
+        std::fs::write(&commondir, format!("{}\n", planted.display())).unwrap();
+        assert_eq!(
+            admin_state(&wt, None, &[]),
+            Err("commondir leads to another repository")
+        );
+        std::fs::write(&commondir, &saved).unwrap();
+
+        let back = ok.git_dir.join("gitdir");
+        let saved = std::fs::read(&back).unwrap();
+        std::fs::write(&back, format!("{}\n", repo.join(".git").display())).unwrap();
+        assert_eq!(
+            admin_state(&wt, None, &[]),
+            Err("the Git directory names another worktree")
+        );
+        std::fs::write(&back, &saved).unwrap();
+
+        std::fs::create_dir(ok.git_dir.join("rebase-merge")).unwrap();
+        assert_eq!(
+            admin_state(&wt, None, &[]),
+            Err("an operation the worker did not start is in progress")
+        );
+        std::fs::remove_dir(ok.git_dir.join("rebase-merge")).unwrap();
+
+        let other = format!("gitdir: {}\n", repo.join(".git").display());
+        assert_eq!(
+            admin_state(&wt, Some(other.as_bytes()), &[]),
+            Err("the Git directory is not <common>/worktrees/<name>")
+        );
+        assert_eq!(admin_state(&wt, None, &[]).unwrap(), ok, "as the worker made it again");
+
+        // A relative back link (`worktree.useRelativePaths`) is read relative to the Git directory.
+        std::fs::write(&back, "../../../../wt/.git\n").unwrap();
+        assert_eq!(
+            admin_state(&wt, None, &[]).unwrap(),
+            ok,
+            "relative to the Git directory"
+        );
+    }
 }

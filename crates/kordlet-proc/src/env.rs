@@ -14,7 +14,8 @@
 //!   shows it with [`EnvSpec::badge`].
 //!
 //! Every variant still removes provider keys except `InheritFull`. The job's own variables (the `KORDLET_*` metadata and
-//! the runtime path, validated by [`JobVars::validate`] with v1's limits) are applied last.
+//! the runtime path, validated by [`JobVars::validate`] with v1's limits, the egress proxy's variables, the session's
+//! temporary directory and its private CLI home) are applied last.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -255,6 +256,17 @@ fn apply_job(out: &mut Vec<(OsString, OsString)>, job: &JobVars) {
     for (name, value) in job.metadata.iter().chain(&job.proxy) {
         set(out, OsString::from(name), OsString::from(value));
     }
+    if let Some(temp) = &job.temp {
+        for name in TEMP_NAMES {
+            set(out, OsString::from(name), temp.as_os_str().to_os_string());
+        }
+        for (name, dir) in CACHE_NAMES {
+            set(out, OsString::from(name), temp.join(dir).into_os_string());
+        }
+    }
+    for (name, dir) in &job.cli_home {
+        set(out, OsString::from(name), dir.as_os_str().to_os_string());
+    }
     if !job.runtime_path.is_empty() {
         let current = get(out, "PATH").unwrap_or_default();
         let mut dirs: Vec<PathBuf> = Vec::new();
@@ -320,8 +332,9 @@ pub fn apply(spec: &EnvSpec, command: &mut std::process::Command) {
     command.envs(env);
 }
 
-/// The job's own variables: worker-owned `KORDLET_*` metadata and the runtime path, both implement-stage only, and the
-/// egress proxy's variables of a confined session ([`JobVars::with_proxy`]).
+/// The job's own variables: worker-owned `KORDLET_*` metadata and the runtime path, both implement-stage only, and of a
+/// confined session the egress proxy's variables ([`JobVars::with_proxy`]), its temporary directory
+/// ([`JobVars::with_temp`]) and its private CLI home ([`JobVars::with_cli_home`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobVars {
     pub metadata: Vec<(String, String)>,
@@ -329,7 +342,23 @@ pub struct JobVars {
     pub runtime_path: Vec<PathBuf>,
     /// The proxy variables of the session's egress proxy (`HTTPS_PROXY` and the like), set by the worker itself.
     pub proxy: Vec<(String, String)>,
+    /// The session's own temporary directory, set as every [`TEMP_NAMES`] variable.
+    pub temp: Option<PathBuf>,
+    /// The session's private CLI home, as the variables of [`CLI_HOME_NAMES`] that name it for its CLI.
+    pub cli_home: Vec<(String, PathBuf)>,
 }
+
+/// The variables that name a session's temporary directory: the POSIX and Windows ones, and Claude Code's own
+/// temporary root (it reads `CLAUDE_CODE_TMPDIR`, else `/tmp`, never `TMPDIR`).
+pub const TEMP_NAMES: &[&str] = &["TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR"];
+
+/// The cache variables a session with its own temporary directory gets, each naming a directory inside it: the XDG
+/// cache (where Claude Code's and most tools' caches go on Linux) and npm's cache, never the owner's.
+pub const CACHE_NAMES: &[(&str, &str)] = &[("XDG_CACHE_HOME", "cache"), ("npm_config_cache", "npm-cache")];
+
+/// The variables that name a CLI's home, which [`JobVars::with_cli_home`] takes: Claude Code's configuration directory
+/// (which holds its settings file `.claude.json` too) and the directory of its credential store, and Codex's home.
+pub const CLI_HOME_NAMES: &[&str] = &["CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CODEX_HOME"];
 
 /// The names [`JobVars::with_proxy`] takes: the proxy variables in both cases.
 pub const PROXY_NAMES: &[&str] = &[
@@ -358,6 +387,17 @@ pub enum JobEnvError {
     InvalidMetadata,
     #[error("invalid internal implementation runtime path")]
     InvalidRuntimePath,
+    #[error("invalid session directory")]
+    InvalidSessionDir,
+}
+
+/// A directory the worker made for the session: absolute, at most 4096 characters, free of control characters.
+fn session_dir(dir: &Path) -> Result<PathBuf, JobEnvError> {
+    let text = dir.to_string_lossy();
+    if !dir.is_absolute() || text.chars().count() > 4096 || has_control(&text) {
+        return Err(JobEnvError::InvalidSessionDir);
+    }
+    Ok(dir.to_path_buf())
 }
 
 fn has_control(value: &str) -> bool {
@@ -375,6 +415,27 @@ impl JobVars {
             return Err(JobEnvError::InvalidMetadata);
         }
         self.proxy = vars;
+        Ok(self)
+    }
+
+    /// These variables with the session's own temporary directory ([`TEMP_NAMES`]); a directory that is not absolute
+    /// or carries a control character is refused.
+    pub fn with_temp(mut self, temp: &Path) -> Result<Self, JobEnvError> {
+        self.temp = Some(session_dir(temp)?);
+        Ok(self)
+    }
+
+    /// These variables with the session's private CLI home, named by each of `names` (only [`CLI_HOME_NAMES`]); a name
+    /// outside them, or a directory that is not absolute or carries a control character, is refused.
+    pub fn with_cli_home(mut self, names: &[&str], home: &Path) -> Result<Self, JobEnvError> {
+        let home = session_dir(home)?;
+        if names.iter().any(|n| !CLI_HOME_NAMES.contains(n)) {
+            return Err(JobEnvError::InvalidSessionDir);
+        }
+        for name in names {
+            self.cli_home.retain(|(n, _)| n != name);
+            self.cli_home.push(((*name).to_string(), home.clone()));
+        }
         Ok(self)
     }
 
@@ -414,7 +475,7 @@ impl JobVars {
         Ok(JobVars {
             metadata,
             runtime_path,
-            proxy: Vec::new(),
+            ..JobVars::default()
         })
     }
 }
@@ -650,6 +711,72 @@ mod tests {
             JobVars::default()
                 .with_proxy(vec![("LD_PRELOAD".into(), "/x".into())])
                 .is_err()
+        );
+    }
+
+    // SANDBOX-CLI-HOME-01: a confined session's temporary directory replaces the worker's in every variable a CLI reads
+    // for it, Claude Code's own CLAUDE_CODE_TMPDIR included, and its private CLI home replaces a relocated one, on
+    // every base spec; anything else is refused.
+    #[test]
+    fn the_sessions_temp_and_cli_home_replace_the_workers_in_its_variables() {
+        let temp = PathBuf::from("/no/such/state/session-tmp/1-0");
+        let home = PathBuf::from("/no/such/state/cli-homes/claude/tmp-1-0");
+        let job = JobVars::default()
+            .with_temp(&temp)
+            .unwrap()
+            .with_cli_home(&["CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"], &home)
+            .unwrap();
+        let mut service = service();
+        service.push(("TMPDIR".into(), "/var/worker-tmp".into()));
+        service.push(("CLAUDE_CONFIG_DIR".into(), "/srv/agent/claude".into()));
+        for base in [
+            EnvSpec::InheritStripped,
+            EnvSpec::Allowlist(Vec::new()),
+            EnvSpec::InheritFull,
+        ] {
+            let built = build_env(
+                &base.clone().with_job(job.clone()),
+                service.clone(),
+                &JobVars::default(),
+            );
+            let all = |name: &str| -> Vec<OsString> {
+                built
+                    .iter()
+                    .filter(|(n, _)| n == name)
+                    .map(|(_, v)| v.clone())
+                    .collect()
+            };
+            for name in TEMP_NAMES {
+                assert_eq!(all(name), vec![temp.clone().into_os_string()], "{name} in {base:?}");
+            }
+            for (name, dir) in CACHE_NAMES {
+                assert_eq!(all(name), vec![temp.join(dir).into_os_string()], "{name} in {base:?}");
+            }
+            for name in ["CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"] {
+                assert_eq!(all(name), vec![home.clone().into_os_string()], "{name} in {base:?}");
+            }
+        }
+        assert_eq!(
+            JobVars::default().with_temp(Path::new("relative")),
+            Err(JobEnvError::InvalidSessionDir)
+        );
+        assert_eq!(
+            JobVars::default().with_temp(&temp.join(
+                "a
+b"
+            )),
+            Err(JobEnvError::InvalidSessionDir)
+        );
+        assert_eq!(
+            JobVars::default().with_cli_home(&["LD_PRELOAD"], &home),
+            Err(JobEnvError::InvalidSessionDir)
+        );
+        let plain = build_env(&EnvSpec::InheritFull, service, &JobVars::default());
+        let worker_tmp = plain.iter().find(|(n, _)| n == "TMPDIR").map(|(_, v)| v.clone());
+        assert_eq!(
+            worker_tmp,
+            Some(OsString::from("/var/worker-tmp")),
+            "no session places, no change"
         );
     }
 }

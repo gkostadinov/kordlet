@@ -44,9 +44,10 @@ use kordlet_proc::sandbox::profile::SandboxLayer;
 use kordlet_targets::deploy::HealthGet;
 use kordlet_targets::worktree::bundle::{Artifact, ArtifactSource, UploadedArtifact};
 use kordlet_targets::worktree::checkout::{
-    AppProjectRoot, Checkout, DEPENDENCY_EXCLUDES, Git, JobSpec, ProjectSpec, Workspace,
+    AppProjectRoot, Checkout, DEPENDENCY_EXCLUDES, Git, JobSpec, PinGuard, ProjectSpec, Workspace,
 };
 use kordlet_targets::worktree::deps::{CommandExec, CommandRequest};
+use kordlet_targets::worktree::retention::{AdminState, admin_state};
 use kordlet_targets::worktree::sync::SourceSyncSpec;
 use kordlet_types::failure::{FailureClass, FailureCode};
 use kordlet_types::time::{parse_rfc3339, rfc3339};
@@ -415,6 +416,12 @@ pub struct WorkerHost {
     /// The worker's own `runtime_preflight` settings (a bool or an object); `Null` when not configured.
     pub runtime_preflight: Value,
     pub node: NodeSandbox,
+    /// Where this worker's CLIs keep their logins and settings, copied into a confined session's private CLI home
+    /// (`modes::CliHome`); [`modes::CliLogins::none`] unless the worker's binary sets its own.
+    pub cli_logins: modes::CliLogins,
+    /// The worker's private places a confined session never reads (its token file, the managed projects' sources),
+    /// besides its state directory and worktree root.
+    pub private_files: Vec<PathBuf>,
     pub grant: LiveGrant,
     pub drivers: Arc<dyn DriverFactory>,
     pub artifacts: Arc<dyn ArtifactSource + Send + Sync>,
@@ -493,6 +500,8 @@ impl WorkerHost {
             model_calls: false,
             runtime_preflight: Value::Null,
             node: NodeSandbox::default(),
+            cli_logins: modes::CliLogins::none(),
+            private_files: Vec::new(),
             grant: parts.grant,
             drivers: parts.drivers,
             artifacts: parts.artifacts,
@@ -816,6 +825,8 @@ impl WorkerHost {
             return Ok(result);
         }
         let mut dependency_python = None;
+        // The pin of a confined session's worktree to its checked Git directory, held for the rest of the job.
+        let mut confined_pin: Option<PinGuard> = None;
         let mut result = match stage {
             "test" => self.test_stage(job, ctx, local, &cwd, runtime.as_ref()),
             "merge" => super::merge::execute(self, job, &emit),
@@ -827,9 +838,10 @@ impl WorkerHost {
                 }
                 _ => {
                     let integration = integration.as_ref().map(|i| json!(i));
-                    let (result, python) =
+                    let (result, python, pin) =
                         self.agent_stage(job, ctx, local, &checkout, integration, &marker, runtime.as_ref())?;
                     dependency_python = python;
+                    confined_pin = pin;
                     result
                 }
             },
@@ -856,7 +868,22 @@ impl WorkerHost {
             if dependencies_ready {
                 add.extend(DEPENDENCY_EXCLUDES);
             }
+            // A confined session's worktree runs pinned to its checked Git directory (`confined_pin`), and a nested
+            // repository it left is never recorded as a submodule entry the base did not have; an unconfined one keeps
+            // v1's commands.
             git.git(&cwd, &add).map_err(|e| self.failure(&e))?;
+            if confined_pin.is_some() {
+                let added = new_gitlinks(git, &cwd, &base).map_err(|e| self.failure(&e))?;
+                if !added.is_empty() {
+                    return Ok(marker_changed(
+                        &format!(
+                            "Agent left a nested repository that would be recorded as a submodule entry: {}",
+                            added.join(", ")
+                        ),
+                        "source_mismatch",
+                    ));
+                }
+            }
             let merging = git
                 .try_git(&cwd, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
                 .is_ok_and(|o| o.ok());
@@ -1250,6 +1277,10 @@ impl WorkerHost {
             }
             profile.deny_paths.extend(confine.deny.iter().cloned());
         }
+        // A session under Kordlet's OS profile gets places of its own, held until it ends: a private temporary
+        // directory and its CLI's private home (an implementation's kept per worktree, so a later turn of its lead
+        // session resumes there), and its profile denies the worker's own places and every relocated CLI home.
+        let places = self.session_places(&mut sandbox, &call)?;
         // P2-10: the app project's root for the Codex app-server, the egress proxy of a confined session (held until
         // the session ends), and the job's own variables (v1 `_job_environment`) carried with the child's environment.
         sandbox.app_root = call.app_root.clone();
@@ -1263,6 +1294,11 @@ impl WorkerHost {
         )
         .map_err(|e| StageError::new(&e, "sandbox", "sandbox"))?;
         let mut job_vars = call.job.clone();
+        if let Some(places) = &places {
+            job_vars = places
+                .job_vars(call.harness, job_vars)
+                .map_err(|e| StageError::new(&e.to_string(), "sandbox", "sandbox"))?;
+        }
         if let Some(handle) = &proxy {
             let vars = crate::egress::env(handle);
             job_vars = job_vars
@@ -1384,7 +1420,124 @@ impl WorkerHost {
         if let Some(dir) = session_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
+        // A refreshed login goes back to where it came from; the temporary directory and a throwaway home go.
+        drop(places);
         Ok(run)
+    }
+
+    /// The common Git directories a job's worktree may belong to: the project's mirror (`WarmWorktrees`), the enrolled
+    /// root's and the owner checkout's Git directory (and the common directory of either when it is itself a linked
+    /// worktree).
+    fn git_commons(&self, spec: &Value, local: &Value, owner: Option<&Path>) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = spec
+            .get("project")
+            .and_then(Value::as_str)
+            .map(|p| self.state.join("projects").join(p).join("mirror.git"))
+            .into_iter()
+            .collect();
+        let roots = local
+            .get("root")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(owner.map(Path::to_path_buf));
+        for root in roots {
+            let dotgit = root.join(".git");
+            if dotgit.is_dir() {
+                out.push(dotgit);
+                continue;
+            }
+            // A root that is itself a linked worktree (mid-rebase or not): its common directory, by its `.git` file
+            // and `commondir`, which the owner keeps.
+            let common = kordlet_proc::fs::read_regular(&dotgit, 8192)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|t| t.strip_prefix("gitdir:").map(|g| PathBuf::from(g.trim())))
+                .map(|g| if g.is_absolute() { g } else { root.join(g) })
+                .and_then(|g| {
+                    let named = kordlet_proc::fs::read_regular(&g.join("commondir"), 8192).ok()?;
+                    let named = PathBuf::from(String::from_utf8_lossy(&named).trim());
+                    std::fs::canonicalize(if named.is_absolute() { named } else { g.join(named) }).ok()
+                });
+            match common {
+                Some(common) => out.push(common),
+                None => {
+                    tracing::warn!(target: "kordlet::worktree", root = %root.display(), "the enrolled root's Git directory could not be read; its worktrees are not accepted as this project's")
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a session of this stage runs under Kordlet's OS profile, as [`WorkerHost::session`] decides it.
+    pub(crate) fn will_confine(&self, harness: &str, settings: &Value, local: &Value, stage: &str, cwd: &Path) -> bool {
+        let Ok(effective) = modes::effective_permission_mode(harness, settings.get("permission_mode"), stage) else {
+            return false;
+        };
+        modes::session_sandbox(
+            local,
+            self.imported,
+            stage,
+            modes::sandbox_mode(&effective),
+            cwd,
+            Vec::new(),
+            self.node,
+        )
+        .is_ok_and(|s| s.layer == SandboxLayer::KordletOs)
+    }
+
+    /// The places of a session under Kordlet's OS profile ([`modes::SessionPlaces`]), granted in its profile; `None`
+    /// for a session without one (bypass, the CLI's own tool sandbox), which is left as it is. An implementation's
+    /// CLI home is kept per worktree: the next turn of its lead session resumes the session the CLI saved there.
+    fn session_places(
+        &self,
+        sandbox: &mut SessionSandbox,
+        call: &SessionCall<'_>,
+    ) -> Result<Option<modes::SessionPlaces>, StageError> {
+        let Some(profile) = sandbox.profile.take() else {
+            return Ok(None);
+        };
+        let lead = (call.stage == "implement").then_some(call.cwd);
+        // When the session may still run: its deadline from now.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as f64)
+            .unwrap_or(0.0);
+        let need_until = now_ms + call.timeout.as_millis() as f64;
+        let places = modes::SessionPlaces::prepare(
+            &self.state,
+            call.harness,
+            lead,
+            call.resume.as_deref(),
+            &self.cli_logins,
+            need_until,
+        )
+        .map_err(|_| StageError::new("The session's own directories could not be made", "sandbox", "sandbox"))?;
+        let mut handed: Vec<PathBuf> = call.confine.as_ref().map(|c| c.keep.clone()).unwrap_or_default();
+        handed.extend(call.inputs.iter().cloned());
+        // The session's kit, installed for it alone under the name `install_kit` gives it.
+        if (call.kit.is_some() || !call.subagents.is_empty())
+            && let Some(attempt) = call.cwd.file_name()
+        {
+            handed.push(self.state.join("kit-sessions").join(attempt));
+        }
+        let worker = modes::WorkerPlaces {
+            state: &self.state,
+            worktrees: &self.worktrees,
+            private: &self.private_files,
+        };
+        let env = |name: &str| std::env::var_os(name);
+        sandbox.profile = Some(places.confine(
+            profile,
+            worker,
+            call.cwd,
+            call.app_root.as_deref(),
+            &handed,
+            &call.writes,
+            &call.git_roots,
+            &env,
+        ));
+        Ok(Some(places))
     }
 
     /// The session's kit (#17), fetched from the controller with [`WorkerHost::kit_get`] and installed under a private
@@ -1460,7 +1613,7 @@ impl WorkerHost {
         integration: Option<Value>,
         marker: &[u8],
         runtime: Option<&PreflightResult>,
-    ) -> Result<(JobResult, Option<String>), JobResult> {
+    ) -> Result<(JobResult, Option<String>, Option<PinGuard>), JobResult> {
         let spec = &job.spec;
         let stage = job.stage.as_str();
         let refs = self.secret_refs();
@@ -1473,6 +1626,22 @@ impl WorkerHost {
         let cwd = checkout.path();
         let base = checkout.base();
         let git = self.workspace.git();
+        // The worktree's Git administration as the worker made it, from the worker's own record of its `.git` file:
+        // checked again when the session has ended, before any Git command of the worker's runs there.
+        // Under Kordlet's OS profile only: an unconfined session keeps exactly v1's check of the `.git` file, and its
+        // own commits, branch switches and merges are its own.
+        let confined = self.will_confine(&harness, &settings, local, stage, cwd);
+        let commons = self.git_commons(spec, local, checkout.owner());
+        let admin_before = if confined {
+            Some(admin_state(cwd, Some(marker), &commons).map_err(|why| {
+                marker_changed(
+                    &format!("Job worktree's Git administration is not as the worker made it: {why}"),
+                    "reference_mismatch",
+                )
+            })?)
+        } else {
+            None
+        };
         let mut preamble = if stage == "brainstorm" {
             super::brainstorm::preamble(base)
         } else {
@@ -1496,6 +1665,11 @@ impl WorkerHost {
         if let Some(resolution) = checkout.merge_resolution() {
             let follow = if resolution.remaining.is_empty() {
                 "Leave the resolution uncommitted; the worker records the merge. ".to_string()
+            } else if confined {
+                // Its Git directories are read-only: the worker merges the other steps itself, a turn each.
+                "Leave the resolution uncommitted; the worker records the merge and then merges the other steps \
+                 itself, asking you to resolve any further conflict. "
+                    .to_string()
             } else {
                 format!(
                     "Then run git commit --no-edit, and for each of these commits run git merge --no-edit <commit> and \
@@ -1526,6 +1700,7 @@ impl WorkerHost {
         let cancel = ctx.cancel.clone();
         let cancelled_fn = move || cancel.is_cancelled();
         let mut dependency_receipt = None;
+        let mut dependency_ready = false;
         let mut dependency_python = None;
         if stage == "implement" {
             let env = self
@@ -1540,6 +1715,7 @@ impl WorkerHost {
             };
             match super::command_stage::prepare_dependencies(&input, &scope) {
                 Ok(Some((receipt, python))) => {
+                    dependency_ready = true;
                     dependency_receipt = Some(receipt);
                     dependency_python = python;
                 }
@@ -1578,6 +1754,8 @@ impl WorkerHost {
         }
         let context = spec.get("context").cloned().unwrap_or(json!([]));
         let mut context_text: String = context.to_string().chars().take(24_000).collect();
+        // What the worker hands this session below its denied state directory, and only this session's.
+        let mut session_inputs: Vec<PathBuf> = Vec::new();
         if stage == "review" {
             let head = git
                 .git(cwd, &["rev-parse", "HEAD"])
@@ -1587,6 +1765,7 @@ impl WorkerHost {
                 .state
                 .join("review-inputs")
                 .join(evidence::attempt_name(spec).map_err(|e| e.to_result(None, &refs))?);
+            session_inputs.push(output.clone());
             let fetch = self.fetch.clone();
             let inputs = evidence::download_review_inputs(spec, &head, &output, &mut |p| fetch(p)).map_err(|e| {
                 let mut out = JobResult::failure(&e.message, "review_evidence_unavailable");
@@ -1631,6 +1810,21 @@ impl WorkerHost {
         } else {
             None
         };
+        session_inputs.extend(evidence_dir.clone());
+        if integration.is_some()
+            && let Ok(attempt) = evidence::attempt_name(spec)
+        {
+            session_inputs.push(self.state.join("integration-inputs").join(attempt));
+        }
+        // The dependency environment the session is told to use: its interpreter's environment directory.
+        session_inputs.extend(
+            dependency_python
+                .as_deref()
+                .map(Path::new)
+                .and_then(|p| p.parent()?.parent())
+                .filter(|env| env.starts_with(self.state.join("dependency-cache")))
+                .map(Path::to_path_buf),
+        );
         let run_id = spec.get("run_id").and_then(Value::as_str).unwrap_or_default();
         let job_vars = implementation_vars(
             stage,
@@ -1696,7 +1890,19 @@ impl WorkerHost {
             env_allowlist: job_env_allowlist(spec),
             steer_cap: job_steer_limit(spec),
             subagents: crate::kit_surface::job_subagent_models(spec),
+            inputs: session_inputs,
+            writes: evidence_dir.iter().cloned().collect(),
+            git_roots: [
+                spec.get("project")
+                    .and_then(Value::as_str)
+                    .map(|p| self.state.join("projects").join(p).join("mirror.git")),
+                local.get("root").and_then(Value::as_str).map(PathBuf::from),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
         };
+        let template = call.clone();
         let (run, receipt) = match (&lead, resume) {
             (Some(turn), Some(session_id)) => {
                 let resumed = SessionCall {
@@ -1730,7 +1936,28 @@ impl WorkerHost {
                 Value::Null,
             ),
         };
+        // A confined session's worktree administration is checked as soon as it has ended, and every later Git
+        // command of the worker's in the worktree names the checked Git directory outright.
+        let pin = match &admin_before {
+            Some(before) => {
+                if let Err(why) = admin_unchanged(before, admin_state(cwd, Some(marker), &commons), &[]) {
+                    return Err(marker_changed(
+                        &format!("Agent changed Git worktree administration ({why}); no source operation was accepted"),
+                        "source_mismatch",
+                    ));
+                }
+                Some(git.pin(cwd, &before.git_dir, &before.common_dir, true))
+            }
+            None => None,
+        };
         let mut result = shape_result(&run, stage, &harness, &settings, &refs);
+        if let (Some(_), true) = (&admin_before, result.ok && stage == "implement")
+            && let Some(resolution) = checkout.merge_resolution().filter(|r| !r.remaining.is_empty())
+        {
+            let excludes = dependency_ready;
+            self.merge_remaining(&template, &run, ctx, checkout, resolution, excludes, marker, &commons)
+                .map_err(|e| e.into_result(runtime, &refs, self))?;
+        }
         if !receipt.is_null() {
             data(&mut result).insert(LEAD_SESSION_KEY.into(), receipt);
         }
@@ -1767,7 +1994,123 @@ impl WorkerHost {
                 "source_mismatch",
             ));
         }
-        Ok((result, dependency_python))
+        Ok((result, dependency_python, pin))
+    }
+
+    /// For a confined session, which cannot commit or merge: records the merge it resolved, then merges each other
+    /// step's head itself, and where that conflicts gives the session one more turn to resolve it (resuming it when
+    /// it can be), checks that turn's worktree administration and its conflict markers, and records the merge.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_remaining(
+        &self,
+        template: &SessionCall<'_>,
+        first: &AgentRun,
+        ctx: &JobCtx,
+        checkout: &Checkout,
+        resolution: &kordlet_targets::worktree::checkout::MergeResolution,
+        dependencies_ready: bool,
+        marker: &[u8],
+        commons: &[PathBuf],
+    ) -> Result<(), MergeStop> {
+        let git = self.workspace.git();
+        let cwd = checkout.path();
+        let job = template.job_id.clone();
+        // As the stage's own add: installed dependencies never go into a merge commit.
+        let mut add = vec!["add", "--all", "--", "."];
+        if dependencies_ready {
+            add.extend(DEPENDENCY_EXCLUDES);
+        }
+        let record = |what: &str| -> Result<(), MergeStop> {
+            checkout.check_merge_resolution(false).map_err(MergeStop::Code)?;
+            git.git(cwd, &add).map_err(MergeStop::Code)?;
+            let merging = git
+                .try_git(cwd, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+                .is_ok_and(|o| o.ok());
+            let staged = git
+                .try_git(cwd, &["diff", "--cached", "--quiet"])
+                .is_ok_and(|o| !o.ok());
+            if merging || staged {
+                git.git(cwd, &["commit", "--no-edit", "-m", &format!("Kordlet: {job} ({what})")])
+                    .map_err(MergeStop::Code)?;
+            }
+            Ok(())
+        };
+        record("merge of the parallel steps")?;
+        let mut session = first.persistent.then(|| first.session_id.clone()).flatten();
+        for head in &resolution.remaining {
+            let merged = git
+                .try_git(cwd, &["merge", "--no-edit", head])
+                .map_err(MergeStop::Code)?;
+            if merged.ok() {
+                continue;
+            }
+            let conflicts: Vec<String> = git
+                .try_git(cwd, &["diff", "--name-only", "--diff-filter=U"])
+                .map_err(MergeStop::Code)?
+                .lines();
+            let prompt = format!(
+                "The worker merged another step of this task ({head}) and left Git conflicts in: {}. Resolve every \
+                 conflict so each step's intended change is kept, and remove all conflict markers. Leave the \
+                 resolution uncommitted; the worker records the merge.",
+                json!(conflicts)
+            );
+            let turn_before = admin_state(cwd, Some(marker), commons).map_err(MergeStop::Admin)?;
+            let call = SessionCall {
+                prompt: prompt.clone(),
+                resume: session.clone(),
+                ..template.clone()
+            };
+            let mut run = self.session(call, ctx).map_err(MergeStop::Stage)?;
+            if session.is_some() && resume_unavailable(&run) {
+                let fresh = SessionCall {
+                    prompt,
+                    resume: None,
+                    ..template.clone()
+                };
+                run = self.session(fresh, ctx).map_err(MergeStop::Stage)?;
+            }
+            // A turn that ran out of time, or was stopped, is not taken as a resolution, whatever the files say.
+            if let Some(error) = run.error {
+                return Err(MergeStop::Stage(StageError::new(
+                    &format!("Dependency merge conflict; the turn resolving the merge of {head} ended: {error}"),
+                    "dependency_merge_conflict",
+                    "integration",
+                )));
+            }
+            if let Err(why) = admin_unchanged(&turn_before, admin_state(cwd, Some(marker), commons), &[]) {
+                return Err(MergeStop::Admin(why));
+            }
+            if run.start_failure.is_some() || run.text.is_empty() && run.session_id.is_none() {
+                return Err(MergeStop::Stage(StageError::new(
+                    &format!("Dependency merge conflict; the session could not resolve the merge of {head}"),
+                    "dependency_merge_conflict",
+                    "integration",
+                )));
+            }
+            session = run.persistent.then(|| run.session_id.clone()).flatten().or(session);
+            record(&format!("merge of {head}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Why the worker's own merge of a confined session's other steps stopped.
+enum MergeStop {
+    Code(FailureCode),
+    Stage(StageError),
+    Admin(&'static str),
+}
+
+impl MergeStop {
+    fn into_result(self, runtime: Option<&PreflightResult>, refs: &[&str], host: &WorkerHost) -> JobResult {
+        match self {
+            MergeStop::Code(code) => host.failure(&code),
+            MergeStop::Stage(e) => e.to_result(runtime, refs),
+            MergeStop::Admin(why) => marker_changed(
+                &format!("Agent changed Git worktree administration ({why}); no source operation was accepted"),
+                "source_mismatch",
+            ),
+        }
     }
 }
 
@@ -1825,6 +2168,16 @@ pub(crate) struct SessionCall<'a> {
     /// P5-07: the routing table's model per subagent role of the step's role record
     /// ([`crate::kit_surface::job_subagent_models`]), installed for the session; empty installs none.
     pub subagents: BTreeMap<String, String>,
+    /// What the worker made for this session below its denied state directory and hands it (its review or integration
+    /// inputs, evidence directory, dependency environment): read again by its OS profile, and nothing else of the
+    /// worker's shared input folders.
+    pub inputs: Vec<PathBuf>,
+    /// Where the Git directories of the session's worktree may be (the project's mirror and its enrolled root): a
+    /// `.git` file, common directory or alternates pointing anywhere else is not read again.
+    pub git_roots: Vec<PathBuf>,
+    /// What the worker made for this session to write below its denied state directory (an implementation's evidence
+    /// directory).
+    pub writes: Vec<PathBuf>,
 }
 
 /// Paths a session's OS profile denies besides its standard ones, and denied ones it may read after all (the
@@ -1833,6 +2186,8 @@ pub(crate) struct SessionCall<'a> {
 pub(crate) struct Confinement {
     pub deny: Vec<PathBuf>,
     pub allow: Vec<PathBuf>,
+    /// What the session reads besides its workspace (a replay's kit), read again below the worker's denied places.
+    pub keep: Vec<PathBuf>,
 }
 
 /// The hosts a provider's CLI reaches by default, when its enrollment names none (`api_hosts`): its model API and the
@@ -3461,6 +3816,56 @@ fn marker_changed(text: &str, reason: &str) -> JobResult {
 }
 
 /// The worktree's `.git` file: a regular file of at most 8 KiB, never a link.
+/// The submodule entries (mode 160000) the index holds that `base` does not: read from the index and the tree, which no
+/// submodule setting hides.
+pub(crate) fn new_gitlinks(git: &Git, cwd: &Path, base: &str) -> Result<Vec<String>, FailureCode> {
+    let links = |text: &str| -> std::collections::BTreeSet<String> {
+        text.lines()
+            .filter(|l| l.starts_with("160000 "))
+            .filter_map(|l| l.split_once('\t').map(|(_, path)| path.to_string()))
+            .collect()
+    };
+    let index = git.git(cwd, &["ls-files", "--stage"])?;
+    let tree = git.git(cwd, &["ls-tree", "-r", base])?;
+    let before = links(tree.text());
+    Ok(links(index.text())
+        .into_iter()
+        .filter(|p| !before.contains(p))
+        .collect())
+}
+
+/// Whether the worktree's Git administration after the session is the one before it: still as the worker made it,
+/// the same `HEAD` and `config.worktree`, and a `MERGE_HEAD` that is gone, unchanged, or one of the heads the worker
+/// left for the agent to merge. Why not, otherwise.
+pub(crate) fn admin_unchanged(
+    before: &AdminState,
+    after: Result<AdminState, &'static str>,
+    remaining: &[String],
+) -> Result<(), &'static str> {
+    let after = after?;
+    if after.git_dir != before.git_dir || after.common_dir != before.common_dir {
+        return Err("its Git directory moved");
+    }
+    if after.head != before.head {
+        return Err("HEAD changed");
+    }
+    if after.config_worktree != before.config_worktree {
+        return Err("config.worktree changed");
+    }
+    let merge_ok = match &after.merge_head {
+        None => true,
+        Some(m) if Some(m) == before.merge_head.as_ref() => true,
+        Some(m) => {
+            let text = String::from_utf8_lossy(m);
+            remaining.iter().any(|r| r == text.trim())
+        }
+    };
+    if !merge_ok {
+        return Err("MERGE_HEAD names a head the worker did not leave to merge");
+    }
+    Ok(())
+}
+
 fn git_marker(cwd: &Path) -> Option<Vec<u8>> {
     let marker = cwd.join(".git");
     let meta = std::fs::symlink_metadata(&marker).ok()?;
@@ -3649,9 +4054,54 @@ pub(crate) mod tests {
     pub const TOKEN: &str = "worker-token-secret-value";
 
     /// A provider session id (built here so no literal id sits in the source).
+    // The administration of a worktree may change in the session only as the worker's own merge steps change it.
+    #[test]
+    fn the_git_administration_may_change_only_by_the_merges_the_worker_left() {
+        let before = AdminState {
+            git_dir: PathBuf::from("/no/such/mirror.git/worktrees/run-1"),
+            common_dir: PathBuf::from("/no/such/mirror.git"),
+            head: Some(b"ref: refs/heads/card\n".to_vec()),
+            merge_head: Some(b"aaaa\n".to_vec()),
+            config_worktree: None,
+        };
+        let remaining = vec!["bbbb".to_string()];
+        let with = |f: &dyn Fn(&mut AdminState)| {
+            let mut a = before.clone();
+            f(&mut a);
+            admin_unchanged(&before, Ok(a), &remaining)
+        };
+        assert_eq!(with(&|_| {}), Ok(()));
+        assert_eq!(with(&|a| a.merge_head = None), Ok(()), "the merge was committed");
+        assert_eq!(
+            with(&|a| a.merge_head = Some(b"bbbb\n".to_vec())),
+            Ok(()),
+            "a merge it was left"
+        );
+        assert!(with(&|a| a.merge_head = Some(b"cccc\n".to_vec())).is_err());
+        assert_eq!(
+            with(&|a| a.head = Some(b"ref: refs/heads/main\n".to_vec())),
+            Err("HEAD changed")
+        );
+        assert_eq!(
+            with(&|a| a.config_worktree = Some(b"x".to_vec())),
+            Err("config.worktree changed")
+        );
+        assert_eq!(
+            with(&|a| a.common_dir = PathBuf::from("/no/such/planted.git")),
+            Err("its Git directory moved")
+        );
+        assert_eq!(
+            admin_unchanged(&before, Err("commondir leads to another repository"), &remaining),
+            Err("commondir leads to another repository")
+        );
+    }
+
     pub fn session_id() -> String {
         ["0a1b2c3d", "0000", "4000", "8000", "00000000abcd"].join("-")
     }
+
+    /// Something a fake session does in its directory.
+    pub type Act = Arc<dyn Fn(&Path) + Send + Sync>;
 
     /// What the fake session does once started.
     #[derive(Clone, Default)]
@@ -3665,6 +4115,8 @@ pub(crate) mod tests {
         pub entry: Option<String>,
         /// Never answer (for timeouts).
         pub hang: bool,
+        /// Never answer from this session of the rig on (1-based), as a later turn that runs out of time.
+        pub hang_from: Option<usize>,
         /// Token deltas (entry id, text) sent before the entry.
         pub deltas: Vec<(String, String)>,
         /// The session can be steered (`SessionHandle::steerable`).
@@ -3682,6 +4134,10 @@ pub(crate) mod tests {
         pub stream_session: Option<String>,
         /// The leader of a process tree the driver reports it started (`ExecutorConfig::on_spawn`).
         pub leader: Option<kordlet_proc::tree::ProcIdentity>,
+        /// Files the CLI writes into its private home while it runs (a saved session, a refreshed login).
+        pub home_write: Vec<(String, String)>,
+        /// What else the session does in its directory once started.
+        pub act: Option<Act>,
     }
 
     /// A provider stand-in: no process, no binary, nothing outside the session's directory.
@@ -3708,6 +4164,10 @@ pub(crate) mod tests {
         pub token_deltas: Mutex<Vec<bool>>,
         /// What was asked of every session after it started ([`FakeExec::calls`]).
         pub calls: Arc<Mutex<Vec<String>>>,
+        /// Each session's private CLI home, as its environment names it, and what it held when the session started.
+        pub homes: Mutex<Vec<(Option<PathBuf>, Vec<String>)>>,
+        /// Each session's OS profile.
+        pub profiles: Mutex<Vec<Option<kordlet_proc::sandbox::profile::SandboxProfile>>>,
     }
 
     impl FakeDrivers {
@@ -3720,6 +4180,8 @@ pub(crate) mod tests {
                 kit_args: Mutex::default(),
                 token_deltas: Mutex::default(),
                 calls: Arc::default(),
+                homes: Mutex::default(),
+                profiles: Mutex::default(),
             })
         }
     }
@@ -3742,6 +4204,34 @@ pub(crate) mod tests {
             let _ = harness;
             self.made.fetch_add(1, Ordering::SeqCst);
             self.envs.lock().unwrap().push(sandbox.env.clone());
+            self.profiles.lock().unwrap().push(sandbox.profile.clone());
+            let home = match &sandbox.env {
+                kordlet_proc::EnvSpec::WithJob { job, .. } => job.cli_home.first().map(|(_, p)| p.clone()),
+                _ => None,
+            };
+            let held = home.as_ref().map(|h| {
+                let mut names: Vec<String> = std::fs::read_dir(h)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names
+            });
+            let project = match sandbox.profile.as_ref().map(|p| &p.fs) {
+                Some(
+                    kordlet_proc::sandbox::profile::FsPolicy::ReadOnly { workspace }
+                    | kordlet_proc::sandbox::profile::FsPolicy::WorkspaceWrite { workspace, .. },
+                ) => modes::claude_project_names(workspace).pop().unwrap_or_default(),
+                _ => String::new(),
+            };
+            if let Some(h) = &home {
+                for (name, text) in &self.script.lock().unwrap().home_write {
+                    let name = name.replace("{project}", &project).replace("{session}", &session_id());
+                    std::fs::create_dir_all(h.join(&name).parent().unwrap()).unwrap();
+                    std::fs::write(h.join(&name), text).unwrap();
+                }
+            }
+            self.homes.lock().unwrap().push((home, held.unwrap_or_default()));
             let settings_present = config
                 .kit_args
                 .windows(2)
@@ -3807,8 +4297,16 @@ pub(crate) mod tests {
                 for (name, text) in &self.script.write {
                     std::fs::write(spec.cwd.join(name), text).unwrap();
                 }
-                self.seen.lock().unwrap().push(spec.clone());
+                if let Some(act) = &self.script.act {
+                    act(&spec.cwd);
+                }
+                let nth = {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.push(spec.clone());
+                    seen.len()
+                };
                 let s = self.script.clone();
+                let hang = s.hang || s.hang_from.is_some_and(|from| nth >= from);
                 self.named = s.stream_session.clone();
                 if let Some(slot) = &s.sender {
                     *slot.lock().unwrap() = Some(self.tx.clone());
@@ -3822,7 +4320,7 @@ pub(crate) mod tests {
                         steerable: false,
                     });
                 }
-                if !s.hang {
+                if !hang {
                     if s.stream_session.is_some() {
                         // A driver that names its session in the stream sends its start fields first.
                         let start = kordlet_exec::contract::unknown_start();
@@ -4386,6 +4884,439 @@ pub(crate) mod tests {
                     "findings": {"failures": ["tests/test_csv.py::test_quotes"], "findings": [],
                                  "test_summary": "1 failed", "review_summary": "Escape quotes"}}}),
         )
+    }
+
+    // SANDBOX-CLI-HOME-01: under Kordlet's OS profile every session signs in from a private CLI home that holds only a
+    // copy of the login and the worker's settings, never the CLI's shared home. A read-only review's home and temporary
+    // directory are its own and go when it ends; its profile writes nothing else and denies the worker's places. An
+    // implementation's home is kept for its worktree: the CLI's saved session stays there and a refreshed login goes
+    // back to the owner's login, nothing else does, and the repair turn of the lead session resumes in the same home.
+    #[test]
+    fn a_confined_session_signs_in_from_a_private_home_and_a_lead_turn_resumes_in_it() {
+        use super::super::modes::cli_home_tests::{login, owner_home};
+        let owner = owner_home();
+        let token = owner.path().join("worker-token");
+        std::fs::write(&token, TOKEN).unwrap();
+        let owner_settings = std::fs::read(owner.path().join(".claude/settings.json")).unwrap();
+        let rig = rig(
+            Script {
+                text: "{\"approved\": true, \"summary\": \"ok\"}".into(),
+                session_id: Some(session_id()),
+                persistent: true,
+                ..Script::default()
+            },
+            |host| {
+                host.imported = false;
+                host.node.kordlet_os_supported = true;
+                host.cli_logins = modes::CliLogins::at(owner.path(), &[]);
+                host.private_files = vec![token.clone()];
+            },
+        );
+        let state = std::fs::canonicalize(&rig.host.state).unwrap();
+        let review = rig.run(rig.job("review", json!({"id": "job-0"})));
+        assert_eq!(review["ok"], true, "{review}");
+        let (home, held) = rig.drivers.homes.lock().unwrap()[0].clone();
+        let home = home.expect("the review's private home");
+        assert!(home.starts_with(rig.host.state.join("cli-homes/claude")), "{home:?}");
+        assert_eq!(held, [".credentials.json", "settings.json"]);
+        assert!(!home.exists(), "a read-only session's home goes when it ends");
+        let profile = rig.drivers.profiles.lock().unwrap()[0].clone().unwrap();
+        assert_eq!(profile.writable(), Some(vec![]), "the review writes no workspace");
+        let temp = profile.temp_root().expect("the temporary directory");
+        assert!(temp.starts_with(rig.host.state.join("session-tmp")) && !temp.exists());
+        assert_eq!(profile.session_roots(), vec![temp.clone(), home.clone()]);
+        let worktrees = std::fs::canonicalize(&rig.host.worktrees).unwrap();
+        for denied in [state.clone(), worktrees, std::fs::canonicalize(&token).unwrap()] {
+            assert!(profile.deny_paths.contains(&denied), "{denied:?}");
+        }
+        let env = rig.drivers.envs.lock().unwrap()[0].clone();
+        let kordlet_proc::EnvSpec::WithJob { job, .. } = env else {
+            panic!("the session's own variables")
+        };
+        assert_eq!(job.temp.as_ref(), Some(&temp));
+
+        // The implementation saves its session and refreshes the login while it runs.
+        rig.drivers.script.lock().unwrap().write = vec![("feature.txt".into(), "done\n".into())];
+        rig.drivers.script.lock().unwrap().home_write = vec![
+            ("projects/{project}/{session}.jsonl".into(), "saved session".into()),
+            ("projects/{project}/another.jsonl".into(), "another session".into()),
+            ("projects/{project}/memory/MEMORY.md".into(), "planted".into()),
+            (".credentials.json".into(), login("claude", 2000)),
+            ("CLAUDE.md".into(), "planted".into()),
+        ];
+        let cwd = lead_implemented(&rig);
+        let (lead_home, held) = rig.drivers.homes.lock().unwrap()[1].clone();
+        let lead_home = lead_home.unwrap();
+        assert_eq!(held, [".credentials.json", "settings.json"]);
+        let project = super::modes::claude_project_names(Path::new(&cwd)).pop().unwrap();
+        assert!(
+            lead_home
+                .join(format!("projects/{project}/{}.jsonl", session_id()))
+                .is_file(),
+            "kept for the next turn"
+        );
+        assert!(
+            !lead_home.join(".credentials.json").exists(),
+            "without a copy of the login"
+        );
+        let merged: Value =
+            serde_json::from_slice(&std::fs::read(owner.path().join(".claude/.credentials.json")).unwrap()).unwrap();
+        assert_eq!(
+            merged["claudeAiOauth"]["refreshToken"], "sk-ant-ort01-refresh-2000",
+            "the refreshed login went back"
+        );
+        assert!(merged.get("mcpOAuth").is_some(), "with the owner's other keys");
+        assert_eq!(
+            std::fs::read(owner.path().join(".claude/settings.json")).unwrap(),
+            owner_settings
+        );
+        assert_eq!(
+            std::fs::read_to_string(owner.path().join(".claude/CLAUDE.md")).unwrap(),
+            "owner rules"
+        );
+
+        rig.drivers.script.lock().unwrap().home_write = Vec::new();
+        let repaired = rig.run(repair_claim(&rig, "worker-1", &cwd));
+        assert_eq!(repaired["ok"], true, "{repaired}");
+        assert_eq!(
+            repaired["data"][LEAD_SESSION_KEY],
+            json!({"turn": "repair", "resumed": true, "resume_failed": false})
+        );
+        let (again, held) = rig.drivers.homes.lock().unwrap()[2].clone();
+        let again = again.unwrap();
+        assert_ne!(again, lead_home, "a home of a new name each turn");
+        assert!(!lead_home.exists(), "the earlier turn's home went");
+        assert_eq!(held, [".credentials.json", "projects", "settings.json"]);
+        assert_eq!(
+            std::fs::read_to_string(again.join(format!("projects/{project}/{}.jsonl", session_id()))).unwrap(),
+            "saved session",
+            "the resumed session was carried over"
+        );
+        assert!(
+            !again.join(format!("projects/{project}/another.jsonl")).exists(),
+            "only the resumed one"
+        );
+        assert!(
+            !again.join(format!("projects/{project}/memory")).exists(),
+            "no auto-memory carried"
+        );
+        assert_eq!(
+            rig.drivers.seen.lock().unwrap()[2].resume.as_deref(),
+            Some(session_id().as_str())
+        );
+        rig.scan(TOKEN);
+    }
+
+    // SANDBOX-CLI-HOME-01, review of 18fb2ca: the worktree's Git administration is checked when the session has
+    // ended, from the worker's own record of its `.git` file, before any Git command of the worker's runs there: a
+    // session that planted a `config.worktree`, pointed `commondir` at a repository of its own or moved `MERGE_HEAD`
+    // gets its stage refused with the reason, and the worker stages and commits nothing.
+    #[test]
+    fn a_session_that_changed_the_worktrees_git_administration_is_refused() {
+        let git = |dir: &Path, args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap()
+        };
+        for file in ["config.worktree", "commondir", "MERGE_HEAD"] {
+            // A fresh card each time, confined by Kordlet's profile: its lead implemented, then a repair turn resuming
+            // in the same worktree tampers.
+            let rig = rig(
+                Script {
+                    write: vec![("feature.txt".into(), "done\n".into())],
+                    text: "Implemented.".into(),
+                    session_id: Some(session_id()),
+                    persistent: true,
+                    ..Script::default()
+                },
+                confined,
+            );
+            let cwd = lead_implemented(&rig);
+            let admin = admin_state(Path::new(&cwd), None, &[]).unwrap();
+            let planted = rig.dir.path().join("planted.git");
+            std::fs::create_dir_all(&planted).unwrap();
+            assert!(git(&planted, &["init", "-q", "--bare"]).status.success());
+            let head = git(Path::new(&cwd), &["rev-parse", "HEAD"]);
+            let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+            let (text, why) = match file {
+                "config.worktree" => (
+                    "[filter \"x\"]\n\tclean = /bin/planted\n".to_string(),
+                    "config.worktree changed",
+                ),
+                "commondir" => (
+                    format!("{}\n", planted.display()),
+                    "commondir leads to another repository",
+                ),
+                _ => (format!("{head}\n"), "MERGE_HEAD names a head"),
+            };
+            rig.drivers.script.lock().unwrap().write = vec![
+                ("feature.txt".into(), format!("{file}\n")),
+                (admin.git_dir.join(file).to_string_lossy().into_owned(), text),
+            ];
+            let repaired = rig.run(repair_claim(&rig, "worker-1", &cwd));
+            assert_eq!(repaired["ok"], false, "{file}: {repaired}");
+            assert_eq!(repaired["error"], "source_mismatch", "{file}: {repaired}");
+            assert!(
+                repaired["summary"].as_str().unwrap_or_default().contains(why),
+                "{file}: {repaired}"
+            );
+            let log = git(
+                Path::new(&cwd),
+                &[
+                    "--git-dir",
+                    &admin.git_dir.to_string_lossy(),
+                    "log",
+                    "-1",
+                    "--format=%s",
+                ],
+            );
+            assert!(
+                !String::from_utf8_lossy(&log.stdout).contains("job-2"),
+                "{file}: the worker committed nothing"
+            );
+        }
+    }
+
+    /// A host whose native enrollments run under Kordlet's OS profile.
+    fn confined(host: &mut WorkerHost) {
+        host.imported = false;
+        host.node.kordlet_os_supported = true;
+    }
+
+    // SANDBOX-CLI-HOME-01, review of d9cc525: an unconfined session (bypass, as the owner's own machines run) keeps
+    // v1's check of the `.git` file alone: its own commits, branch switches and worktree settings are its own, and its
+    // stage is not refused for them.
+    #[test]
+    fn an_unconfined_session_keeps_v1s_check_of_the_git_file_alone() {
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented.".into(),
+                session_id: Some(session_id()),
+                persistent: true,
+                ..Script::default()
+            },
+            |_| {},
+        );
+        let cwd = lead_implemented(&rig);
+        let admin = admin_state(Path::new(&cwd), None, &[]).unwrap();
+        rig.drivers.script.lock().unwrap().write = vec![
+            ("feature.txt".into(), "more\n".into()),
+            (
+                admin.git_dir.join("config.worktree").to_string_lossy().into_owned(),
+                "[core]\n\tbare = false\n".into(),
+            ),
+        ];
+        let repaired = rig.run(repair_claim(&rig, "worker-1", &cwd));
+        assert_eq!(repaired["ok"], true, "{repaired}");
+    }
+
+    // SANDBOX-CLI-HOME-01, review of d9cc525: a nested repository a confined session leaves in its worktree is never
+    // recorded as a submodule entry the base did not have: the stage is refused with the reason.
+    #[test]
+    fn a_confined_sessions_nested_repository_is_never_recorded_as_a_submodule() {
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented.".into(),
+                session_id: Some(session_id()),
+                persistent: true,
+                ..Script::default()
+            },
+            confined,
+        );
+        // The session leaves a nested repository of its own in the worktree.
+        rig.drivers.script.lock().unwrap().act = Some(Arc::new(|cwd: &Path| {
+            let nested = cwd.join("vendor/tool");
+            std::fs::create_dir_all(&nested).unwrap();
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@e.invalid"])
+                    .args(args)
+                    .current_dir(&nested)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+            };
+            git(&["init", "-q"]);
+            std::fs::write(nested.join("x"), "x").unwrap();
+            git(&["add", "x"]);
+            git(&["commit", "-q", "-m", "nested"]);
+        }));
+        let result = rig.run(rig.job("implement", json!({})));
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(
+            result["summary"].as_str().unwrap_or_default().contains("vendor/tool"),
+            "{result}"
+        );
+    }
+
+    /// Serves dependency bundles of the run, as the controller would.
+    struct Bundles(Mutex<BTreeMap<String, Vec<u8>>>);
+
+    impl ArtifactSource for Bundles {
+        fn fetch(&self, id: &str) -> Result<Artifact, FailureCode> {
+            let data = self
+                .0
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .ok_or_else(FailureCode::unclassified)?;
+            Ok(Artifact {
+                id: id.to_string(),
+                run_id: "run-1".into(),
+                project: "demo".into(),
+                sha256: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&data)),
+                suffix: ".bundle".into(),
+                data,
+            })
+        }
+        fn upload(&self, job: &JobSpec, _name: &str, data: &[u8]) -> Result<UploadedArtifact, FailureCode> {
+            Ok(UploadedArtifact {
+                id: "art-1".into(),
+                run_id: job.run_id.clone(),
+                sha256: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data)),
+            })
+        }
+    }
+
+    /// Git in the rig's origin repository; its output.
+    fn repo_git(rig: &Rig, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@e.invalid"])
+            .args(args)
+            .current_dir(rig.repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Three steps that each change `shared.txt` from the rig's head, as bundles in `bundles`; their references.
+    fn conflicting_steps(rig: &Rig, bundles: &Bundles) -> Vec<Value> {
+        let base = rig.repo.head();
+        let repo = rig.repo.path();
+        let git = |args: &[&str]| repo_git(rig, args);
+        let mut refs = Vec::new();
+        for step in ["a", "b", "c"] {
+            git(&["checkout", "-q", "-b", &format!("step-{step}"), base]);
+            std::fs::write(repo.join("shared.txt"), format!("{step}\n")).unwrap();
+            git(&["add", "shared.txt"]);
+            git(&["commit", "-q", "-m", step]);
+            let head = git(&["rev-parse", "HEAD"]);
+            let file = rig.dir.path().join(format!("{step}.bundle"));
+            git(&[
+                "bundle",
+                "create",
+                "-q",
+                file.to_str().unwrap(),
+                &format!("step-{step}"),
+                &format!("^{base}"),
+            ]);
+            let data = std::fs::read(&file).unwrap();
+            let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&data));
+            bundles.0.lock().unwrap().insert(format!("bundle-{step}"), data);
+            refs.push(json!({"id": format!("bundle-{step}"), "head": head, "base_commit": base, "sha256": sha}));
+            git(&["checkout", "-q", "main"]);
+        }
+        refs
+    }
+
+    // SANDBOX-CLI-HOME-01, review of 0e72496: a resolution turn that runs out of time is not taken as a resolution,
+    // whatever it left in the files: the job stops on the merge conflict.
+    #[test]
+    fn a_resolution_turn_that_runs_out_of_time_is_not_taken_as_a_resolution() {
+        let bundles = Arc::new(Bundles(Mutex::new(BTreeMap::new())));
+        let store = bundles.clone();
+        let rig = rig(
+            Script {
+                write: vec![("shared.txt".into(), "resolved\n".into())],
+                text: "Resolved.".into(),
+                session_id: Some(session_id()),
+                hang_from: Some(2),
+                ..Script::default()
+            },
+            move |host| {
+                confined(host);
+                host.artifacts = store;
+            },
+        );
+        let base = rig.repo.head();
+        let refs = conflicting_steps(&rig, &bundles);
+        let job = rig.job(
+            "implement",
+            json!({"workspace": {"base_commit": base, "bundles": refs}, "limits": {"timeout_s": 1}}),
+        );
+        let result = rig.run(job);
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(
+            rig.drivers.seen.lock().unwrap().len(),
+            2,
+            "the session and the resolution turn"
+        );
+        assert!(result.to_string().contains("dependency_merge_conflict"), "{result}");
+    }
+
+    // SANDBOX-CLI-HOME-01, review of d9cc525: three parallel steps whose changes conflict. A confined session cannot
+    // commit or merge (its Git directories are read-only), so it is never asked to: it resolves the first conflict,
+    // the worker records that merge, merges the last step itself and gives the session one more turn for the conflict
+    // that leaves, then records it. The result holds every step.
+    #[test]
+    fn the_worker_merges_the_other_steps_for_a_confined_session_a_turn_each() {
+        let bundles = Arc::new(Bundles(Mutex::new(BTreeMap::new())));
+        let store = bundles.clone();
+        let rig = rig(
+            Script {
+                write: vec![("shared.txt".into(), "resolved\n".into())],
+                text: "Resolved.".into(),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            move |host| {
+                confined(host);
+                host.artifacts = store;
+            },
+        );
+        let base = rig.repo.head();
+        let refs = conflicting_steps(&rig, &bundles);
+        let git = |args: &[&str]| repo_git(&rig, args);
+        let job = rig.job(
+            "implement",
+            json!({"workspace": {"base_commit": base, "bundles": refs}}),
+        );
+        let result = rig.run(job);
+        assert_eq!(result["ok"], true, "{result}");
+        let seen = rig.drivers.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "the session and one resolution turn");
+        assert!(
+            !seen[0].prompt.contains("git commit") && !seen[0].prompt.contains("git merge"),
+            "{}",
+            seen[0].prompt
+        );
+        assert!(seen[0].prompt.contains("merges the other steps"), "{}", seen[0].prompt);
+        assert!(
+            seen[1].prompt.contains("The worker merged another step"),
+            "{}",
+            seen[1].prompt
+        );
+        let head = result["data"]["git"]["head"].as_str().unwrap().to_string();
+        let cwd = PathBuf::from(result["data"]["session"]["cwd"].as_str().unwrap());
+        for step in ["a", "b", "c"] {
+            let tip = git(&["rev-parse", &format!("step-{step}")]);
+            let contains = std::process::Command::new("git")
+                .args(["merge-base", "--is-ancestor", &tip, &head])
+                .current_dir(&cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(contains.success(), "the result holds step {step}");
+        }
     }
 
     // A repair on the worker its lead session lives on resumes that session in the same directory, with the merged

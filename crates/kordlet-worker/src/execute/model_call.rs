@@ -15,9 +15,10 @@
 //! * `workspace`: the files are written read-only under `input/`, `out/` is the one writable directory, and the
 //!   session runs with its tools in Kordlet's `model_call` stage: workspace-write whatever the enrollment's mode, no
 //!   saved session, no rules and no user configuration (`--ephemeral`, `--ignore-rules`, `--ignore-user-config`), and
-//!   only under Kordlet's OS profile ([`confinement`]): it writes its directory and nothing else (no `/tmp`), and reads
-//!   the system but nothing under the home directory except its directory, the CLI's own login store and the CLI's
-//!   installation, nor the worker's state, the other calls' and worktrees' directories or a project. A worker that
+//!   only under Kordlet's OS profile ([`confinement`]): it writes its directory and nothing else but its own private
+//!   temporary directory and CLI home (`super::modes::SessionPlaces`; no `/tmp`), and reads the system but nothing
+//!   under the home directory except its directory and the CLI's installation (it signs in from the copy of the login
+//!   in its private CLI home, never the CLI's shared login store), nor the worker's state, the other calls' and worktrees' directories or a project. A worker that
 //!   cannot apply that profile runs no workspace call. Only `out/result.json` comes back, at most 64 KiB of JSON, read
 //!   without following a link; a session that changed, added or removed anything outside `out/` is refused.
 //!
@@ -242,28 +243,23 @@ pub fn deny_all_but(root: &Path, keep: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-/// What a workspace call's OS profile denies besides its standard denies, and the login store it gives back: under the
-/// home directory everything but the call's directory, the CLI's login store and the CLI's and its runtime's
-/// installations; under the worktree directory everything but the call's directory; the worker's state directory and
+/// What a workspace call's OS profile denies besides its standard denies: under the home directory everything but the
+/// call's directory and the CLI's and its runtime's installations (the CLI's shared login store too: the session signs
+/// in from its private CLI home); under the worktree directory everything but the call's directory; the worker's state directory and
 /// every project root unless the call's directory is inside it.
 pub(crate) fn confinement(host: &WorkerHost, settings: &Value, dir: &Path) -> Confinement {
     confinement_keeping(host, settings, &[dir.to_path_buf()])
 }
 
 /// [`confinement`] for a session that reads (and writes the first of) `dirs`: under the home directory everything but
-/// them, the CLI's login store and installations; under the worktree directory everything but them; the worker's
+/// them and the CLI's installations; under the worktree directory everything but them; the worker's
 /// state directory and every project root unless one of `dirs` is inside it.
 pub(crate) fn confinement_keeping(host: &WorkerHost, settings: &Value, dirs: &[PathBuf]) -> Confinement {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut keep = dirs.to_vec();
-    let mut allow = Vec::new();
-    if let Some(home) = &home {
-        let login = codex_home(home);
-        keep.push(login.clone());
-        // The standard denies name the login store by `$HOME/.codex`; the CLI reads its own login.
-        allow.push(home.join(".codex"));
-        allow.push(login);
-    }
+    // The CLI's shared login store stays denied: the session signs in from its private CLI home, which holds a copy
+    // of the login (`super::modes::CliHome`).
+    let allow = Vec::new();
     keep.extend(program_roots(settings.get("binary").and_then(Value::as_str), "codex"));
     keep.extend(program_roots(None, "node"));
     let mut deny = Vec::new();
@@ -290,7 +286,11 @@ pub(crate) fn confinement_keeping(host: &WorkerHost, settings: &Value, dirs: &[P
     }
     deny.sort();
     deny.dedup();
-    Confinement { deny, allow }
+    Confinement {
+        deny,
+        allow,
+        keep: dirs.to_vec(),
+    }
 }
 
 fn failure(summary: &str, error: &str, category: &str) -> JobResult {
@@ -459,6 +459,10 @@ fn run_in(
             env_allowlist: super::agent::job_env_allowlist(spec),
             steer_cap: None,
             subagents: Default::default(),
+            // Nothing handed to it below the worker's denied places but what its confinement keeps.
+            inputs: Vec::new(),
+            git_roots: Vec::new(),
+            writes: Vec::new(),
         },
         ctx,
     );
@@ -631,7 +635,7 @@ pub fn run_replay_session(call: &LoginReplay, ctx: &JobCtx) -> LoginOutcome {
 /// egress proxy to the provider's hosts only), with the model pinned to the replay's and the replay's kit installed
 /// for this session alone in `kit_dir` (checked against its hash as any session's kit; a kit with hooks or arguments
 /// this provider cannot apply refuses the session). The profile reads nothing under the home directory but the
-/// workspace, the kit, the CLI's login and installation, nor the worker's state, worktrees or project roots, and
+/// workspace, the kit and the CLI's installation (it signs in from its private CLI home), nor the worker's state, worktrees or project roots, and
 /// denies everything in `call.deny`. The session is private: no transcript, delta or text of it is emitted, only its
 /// start record. The brief goes into its prompt and nowhere else.
 pub fn replay_session(host: &WorkerHost, call: &LoginReplay, ctx: &JobCtx) -> LoginOutcome {
@@ -740,6 +744,10 @@ fn run_login(host: &WorkerHost, call: &LoginReplay, ctx: &JobCtx) -> LoginOutcom
             env_allowlist: false,
             steer_cap: None,
             subagents: Default::default(),
+            // Nothing handed to it below the worker's denied places but what its confinement keeps.
+            inputs: Vec::new(),
+            git_roots: Vec::new(),
+            writes: Vec::new(),
         },
         ctx,
     );

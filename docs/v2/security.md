@@ -26,6 +26,95 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   Linux), and the attestation records which. Bypass (no sandbox) is opted into per project and machine, at tier 3,
   shown as a badge on every card that uses it, and recorded on every attempt. Windows runs no phase that requires a
   sandbox until its hardening lands.
+- **A private CLI home per confined session.** Under Kordlet's OS profile a session never runs its CLI in the
+  CLI's shared home (`~/.claude`, `~/.claude.json`, `~/.codex`): what a session could write there (hooks, settings,
+  MCP servers, a notify command, instructions) a later unconfined session, or the owner's own sessions, would run,
+  and the shared home holds every project's transcripts. Each session instead gets a temporary directory of its own
+  (named by `TMPDIR`, `TMP`, `TEMP` and `CLAUDE_CODE_TMPDIR`, with private caches in it named by `XDG_CACHE_HOME` and
+  `npm_config_cache`) and a private CLI home (`CLAUDE_CONFIG_DIR` and `CLAUDE_SECURESTORAGE_CONFIG_DIR`, or
+  `CODEX_HOME`), both 0700 under the worker's state directory. With its workspace and an implementation's evidence
+  directory, they are the only places a session writes (a read-only session: only the first two). The session can change what is inside them but never remove, rename or replace the
+  directories themselves (nor a workspace-write session its workspace), and the worker reaches what is inside a home
+  only without following a link and only while it is the directory made for the session.
+- **The login a confined session gets.** The worker puts in the home only the login part of the CLI's credential
+  (Claude Code's `claudeAiOauth`, read on macOS from the keychain item the CLI keeps, never the tokens of its MCP
+  servers; Codex's tokens or API key) and its own minimal settings (the model and reasoning effort the CLI's settings
+  name, nothing else). The refresh token stays out whenever the access token outlives the session's deadline with ten
+  minutes to spare (Claude Code refreshes five minutes before `expiresAt`, in milliseconds; Codex when its access
+  token's `exp` passes or its `last_refresh` is eight days old): the CLI then treats the login as one it cannot
+  refresh, a session can neither rotate the owner's login nor sign it into another account, and nothing is copied
+  back at all. Neither CLI has a command that refreshes a login without a model request, and the providers document
+  no endpoint to check a token's account, so a session that would outlive its access token (a short-lived token, a
+  four-hour stage) still gets the refresh token. For that session alone, when it ends, only the refresh fields of its
+  login (Claude Code's access and refresh token, `expiresAt` and `refreshTokenExpiresAt`; Codex's tokens and refresh
+  time) are merged into the owner's login as it is then, keeping its other keys (`rateLimitTier`,
+  `subscriptionTypeSource`, ...), under a lock shared by the worker's sessions. The owner wins: the merge happens only
+  while the owner's refresh token is still the one the session got, and only for the same login (Claude Code: the same
+  plan and at least the same scopes in any order, OAuth tokens by their prefixes, an access token expiry between an
+  hour ago and 30 days ahead and a refresh token expiry within 400 days; Codex: the same ChatGPT account and user as its
+  ID and access tokens name them, the same API key, a refresh time no earlier than the one it started from). A new
+  refresh token without its own expiry drops the old token's. A refused merge of a refresh token the session rotated
+  is logged as an error with its reason (never a token), since the owner's CLI may then have to sign in again. That
+  session could still hand back another account's login that passes these checks (Claude Code's tokens are opaque,
+  Codex's are not signature-checked); it is the residual risk of a session that outlives its access token.
+- **What a confined session keeps between turns.** A read-only session's home goes when it ends. An implementation's
+  is kept for its worktree, without the copy of the login between turns, and each turn of the card's lead session gets
+  a home of a new name (so a process an earlier turn left running keeps no grant on it) into which only the resumed
+  session's saved transcript is carried (Claude Code's `projects/<worktree>/<id>.jsonl`, Codex's rollout naming the
+  thread; at most 16 files and 256 MiB), never settings, instructions, memory or environment. A home's name is taken
+  under a lock; a home goes when its worktree does, and the worker's start removes what a stopped worker left.
+- **What a confined session reads and starts.** Besides the standard denies, the profile denies every relocated CLI
+  home and Kordlet place (`$CODEX_HOME`, `$CLAUDE_CONFIG_DIR`, `$CLAUDE_SECURESTORAGE_CONFIG_DIR`, `gh`, `gcloud` and
+  `kordlet` under `$XDG_CONFIG_HOME`, `kordlet` under `$XDG_DATA_HOME`), the worker's token file and managed projects'
+  sources, the worker's whole state directory and its whole worktree root (also outside the state directory). Below
+  them the session gets back only its own worktree, the Git directories that worktree uses when they lie inside the
+  project's mirror or enrolled root (a rewritten `.git` file pointing anywhere else is not followed), the empty hooks
+  directory and what the worker made for this session alone (its kit, its review or integration inputs, its evidence
+  directory, the dependency environment it is told to use): never another card's worktree, inputs or evidence,
+  another project's mirror, a model call's or a private answer's directory, the worker's receipts, spool or locks, or
+  another session's places. Nothing comes back below a denied path unless one of the worker's own roots lies between
+  them, so the worker's state directory may sit below a standard deny (`~/.config/kordlet/worker-state`). Every Git
+  directory stays read-only, the worktree's own included: a session can inspect, but neither stage nor commit, merge
+  or stash inside the sandbox, and a step whose instructions ask for that (several parallel steps merged with
+  conflicts) is asked only to resolve them: the worker records that merge, merges each other step's head itself and
+  gives the session one more turn for each conflict that leaves (a session without Kordlet's profile keeps v1's
+  instructions to commit and merge itself). A session that could write the worktree's Git directory could point
+  `commondir` at a repository of its own, whose configuration (a clean filter, a textconv, a merge driver) the
+  worker's own Git commands would run after it, or move `HEAD` and `MERGE_HEAD`. So for a session under Kordlet's
+  profile, when it ends and before any Git command of the worker's runs in the worktree, the worker checks the
+  worktree's Git directory from its own record of the `.git` file it made: the shape `<common>/worktrees/<name>`, a
+  `commondir` and a `gitdir` that lead back to the project's repository and the worktree, no sequencer, rebase,
+  cherry-pick, revert or bisection state, and the same `HEAD` and `config.worktree` and no `MERGE_HEAD` it did not
+  leave; otherwise the stage is refused with the reason and nothing is staged or committed (a timed-out stage too:
+  its unfinished work stays in the kept worktree, uncommitted). From then on every Git command of the worker's in
+  that worktree names the checked Git directory, common directory and work tree outright (`GIT_DIR`,
+  `GIT_COMMON_DIR`, `GIT_WORK_TREE`), and a nested repository the session left is never recorded as a submodule entry
+  the base did not have. A session without Kordlet's profile (bypass, the CLI's own tool sandbox) keeps exactly v1's
+  check of the `.git` file, and its own commits, branch switches and merges stay its own. Every worker Git command
+  in a job, owner-checkout or warm worktree after a session (retention, reclaiming, a warm card's reuse, finishing's
+  clean of ignored files) runs only through one check of the worktree (`PinnedGit::check`): its `.git` must name
+  `<repository>/worktrees/<name>` of a repository the worker made it from (the one its registry entry records, the
+  owner checkout it names, a project mirror), with a `commondir` and a `gitdir` that lead back; that Git directory and
+  the worktree are then named outright, with no hook and no filesystem monitor, and a worktree that fails the check
+  is kept with no Git command run in it. The check before and after a confined session is the same one, with the
+  snapshot above added. During a confined session's job the worker's own Git commands in its worktree also run
+  without a process inside a submodule (`core.fsmonitor=false`, `diff.ignoreSubmodules=dirty`,
+  `submodule.recurse=false`, `status.submoduleSummary=false`), so a nested repository's own configuration never runs
+  there while a moved submodule pointer still shows; retention's status runs with `--ignore-submodules=dirty` for every
+  worktree and checks a filled submodule's own work without its configuration. Every other in-job Git command keeps
+  v1's submodule handling. On Linux the sandbox does
+  not contain a process that leaves the session's process group (`setsid`): such a survivor keeps writing the
+  workspace after the session ends, under the same profile, though never a Git directory; the pinned commands and the
+  submodule settings are what keep its later changes from steering the worker's Git. The instruction files a CLI looks for
+  above its worktree (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`) read as missing in those
+  denied directories; on macOS any other file there reads as refused (`EPERM`, not `ENOENT`), which a tool that
+  searches upward for its own configuration may report, while on Linux a missing one reads as missing. On macOS no
+  confined session reaches the keychain's services, so a tool that keeps a secret there does not find it:
+  `git-credential-osxkeychain`, `gh` with its token in the keychain, `docker` and `npm` credential helpers, and the
+  `security` command all fail inside the sandbox. Nor can a confined session start anything outside it: Launch
+  Services' opening (`open`, an application, a `.command` file), its registering of applications and default handlers
+  (`com.apple.lsd.modifydb`) and Apple events are denied, while its database stays readable for developer tools. On macOS Claude Code's own cache (`~/Library/Caches/claude-cli-nodejs`) stays
+  unwritable; the CLI runs without it. Bypass and the CLI's own tool sandbox are unchanged.
 - **Constructed environment.** Agent processes start from an empty environment plus an allowlist (`PATH`, locale,
   the project's declared variables, `KORDLET_*` metadata). Provider keys and other key-shaped variables are removed.
 - **Egress.** Each phase gets a host allowlist enforced by a loopback CONNECT proxy, because OS sandboxes cannot
@@ -140,7 +229,11 @@ system's credential and Kordlet places, or the worker's own token, state and oth
 - **Subscription logins.** An agent CLI on a subscription login keeps its token where a process running as the
   same OS user can read it. Kordlet's OS profile cannot close this, because the CLI must read its own login and its
   tool children inherit the same profile. Only a separate OS user, or the CLI's own tool sandbox, protects the
-  login. Under Kordlet's OS profile, the egress proxy limits where a stolen token could be sent.
+  login. Under Kordlet's OS profile, the egress proxy limits where a stolen token could be sent. A confined session
+  reads only the copy in its private CLI home, and on macOS that copy is a plaintext file (0600, in a 0700 directory
+  under the worker's state) while the session runs, since the profile keeps the session away from the keychain.
+  Concurrent sessions on one login each start from the login as it was when they started; a refresh by one does not
+  reach a session already running.
 - **Egress proxy credentials between sessions of one OS user.** A process can read the environment of another
   process of the same OS user (`ps eww`, `KERN_PROCARGS2` on macOS, `/proc/<pid>/environ` on Linux), so a confined
   session can read a concurrent session's proxy credential and reach that session's allowlisted hosts through it.

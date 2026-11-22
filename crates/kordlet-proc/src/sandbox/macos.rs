@@ -2,9 +2,19 @@
 //!
 //! The policy allows by default and then denies, because later rules win in SBPL: every write except the writable
 //! directories and the terminal devices, every read and write under the denied paths, and every network operation
-//! except to and from loopback. Under [`NetPolicy::None`] (a candidate replay's tools) the policy instead denies by
-//! default ([`deny_default_policy`]): no network, no Mach service and no program outside the toolchain, the workspace
-//! and the session's temporary directory. The policy text is built on every platform so it can be checked anywhere.
+//! except to and from loopback, the keychain's Mach services ([`KEYCHAIN_SERVICES`]), and starting anything outside the
+//! sandbox through Launch Services or Apple events ([`LAUNCH_SERVICES`]). After the denies the session
+//! gets back what sits below a denied path (the worker's state directory and worktree root are denied whole): its own
+//! workspace ([`SandboxProfile::regranted_roots`]), the places it reads again ([`SandboxProfile::reread_roots`]) and its
+//! own places, its temporary directory and private CLI home ([`SandboxProfile::session_roots`]). Of the denied
+//! directories on the way to them only the metadata is readable (a CLI resolves a real path), never a listing or a
+//! file, except the instruction files a CLI looks for above its worktree ([`INSTRUCTION_FILES`]), which read as missing.
+//! The own places themselves, and a workspace-write session's workspace, can never be removed, renamed or made again,
+//! so a session cannot put a link to a CLI's shared home in their place. A hard link or a move of a denied file, or of one the session may only read, into
+//! them is refused: Seatbelt checks the source. Under [`NetPolicy::None`] (a candidate replay's tools) the policy
+//! instead denies by default ([`deny_default_policy`]): no network, no Mach service and no program outside the
+//! toolchain, the workspace and the session's temporary directory. The policy text is built on every platform so it can
+//! be checked anywhere.
 
 use std::path::Path;
 
@@ -54,6 +64,78 @@ pub fn policy(profile: &SandboxProfile) -> String {
             q = quote(&path)
         ));
     }
+    // What the session is given back below a denied path, after the denies (the last matching rule wins): its own
+    // workspace (written by a workspace-write session), the places it reads again, and its own places.
+    let denied: Vec<_> = profile.deny_paths.iter().map(|d| real(d)).collect();
+    let mut regrants: Vec<(std::path::PathBuf, &str)> = profile
+        .regranted_roots()
+        .into_iter()
+        .map(|(root, write)| (root, if write { "file-read* file-write*" } else { "file-read*" }))
+        .collect();
+    regrants.extend(profile.reread_roots().into_iter().map(|r| (r, "file-read*")));
+    let own_places: Vec<_> = profile.session_roots().iter().map(|o| real(o)).collect();
+    regrants.extend(own_places.iter().map(|o| (o.clone(), "file-read* file-write*")));
+    for (place, rights) in regrants {
+        let place = real(&place);
+        // The metadata of each denied directory on the way to it (no listing, no content), else a CLI that resolves
+        // a real path there, or changes into it, fails.
+        let ancestors: Vec<String> = place
+            .ancestors()
+            .skip(1)
+            .filter(|a| denied.iter().any(|d| a.starts_with(d)))
+            .map(|a| format!("(literal {})", quote(a)))
+            .collect();
+        if !ancestors.is_empty() {
+            p.push_str(&format!("(allow file-read-metadata {})\n", ancestors.join(" ")));
+        }
+        p.push_str(&format!("(allow {rights} (subpath {}))\n", quote(&place)));
+    }
+    // A session's own place itself is never removed, renamed or made again (as a link to a CLI's shared home): only
+    // what is inside it changes.
+    // A CLI looks for its instruction files in every directory above its worktree: in the denied ones on the way they
+    // read as missing, not as refused.
+    for (root, _) in profile.regranted_roots() {
+        let root = real(&root);
+        let names: Vec<String> = root
+            .ancestors()
+            .skip(1)
+            .filter(|a| denied.iter().any(|d| a.starts_with(d)))
+            .flat_map(|a| {
+                INSTRUCTION_FILES
+                    .iter()
+                    .map(move |n| format!("(literal {})", quote(&a.join(n))))
+            })
+            .collect();
+        if !names.is_empty() {
+            p.push_str(&format!("(allow file-read* {})\n", names.join(" ")));
+        }
+    }
+    // The workspace itself of a workspace-write session is never removed or made again either.
+    let workspace = match &profile.fs {
+        FsPolicy::WorkspaceWrite { workspace, .. } => Some(real(workspace)),
+        _ => None,
+    };
+    for own in own_places.iter().chain(workspace.as_ref()) {
+        p.push_str(&format!(
+            "(deny file-write-unlink file-write-create (literal {}))\n",
+            quote(own)
+        ));
+    }
+    if !profile.is_bypass() {
+        // No keychain: the security daemon answers a sandboxed `security` (or any Security framework call) for the
+        // user's keychains whatever the file denies say. The trust daemon stays, so TLS still verifies.
+        p.push_str(&format!(
+            "(deny mach-lookup {})\n",
+            KEYCHAIN_SERVICES.map(|n| format!("(global-name \"{n}\")")).join(" ")
+        ));
+        // Nothing started outside the sandbox: Launch Services would open an application (or a `.command` file in a
+        // terminal) as the user, and Apple events would drive one that runs already.
+        p.push_str("(deny lsopen appleevent-send)\n");
+        p.push_str(&format!(
+            "(deny mach-lookup {})\n",
+            LAUNCH_SERVICES.map(|n| format!("(global-name \"{n}\")")).join(" ")
+        ));
+    }
     if profile.net == NetPolicy::LoopbackOnly {
         p.push_str("(deny network*)\n");
         // Not `network* (local ip ...)`: an outbound socket's unbound local end matches it and lets every connection
@@ -64,6 +146,24 @@ pub fn policy(profile: &SandboxProfile) -> String {
     }
     p
 }
+
+/// The Mach services of the keychain an allow-by-default profile denies: the security server of the file keychains
+/// and the data-protection keychain's daemon (`trustd`, which verifies certificates, stays reachable).
+pub const KEYCHAIN_SERVICES: [&str; 3] = ["com.apple.SecurityServer", "com.apple.securityd.xpc", "com.apple.secd"];
+
+/// The Mach services an allow-by-default profile denies so that nothing is started outside the sandbox: Launch
+/// Services' daemon, the writing side of its database (which registers application bundles and default handlers that
+/// the owner's unconfined sessions would later open) and the Apple event server. The reading side
+/// (`com.apple.lsd.mapdb`) stays, which developer tools look things up in; with `lsopen` and `appleevent-send` denied as
+/// well, nothing is opened through it.
+pub const LAUNCH_SERVICES: [&str; 3] = [
+    "com.apple.coreservices.launchservicesd",
+    "com.apple.lsd.modifydb",
+    "com.apple.coreservices.appleevents",
+];
+
+/// The instruction files a CLI looks for in each directory above its worktree, which read as missing in a denied one.
+pub const INSTRUCTION_FILES: [&str; 4] = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md"];
 
 /// The system places a deny-by-default profile reads besides its toolchain: the root's own entries (path walking), the
 /// dynamic loader's cache, the system's configuration and the devices a toolchain opens.
@@ -222,6 +322,151 @@ mod tests {
         assert!(!none.contains("kern.proc"));
         // The controlling terminal only, no other terminal device.
         assert!(!none.contains("ttys") && none.contains("(allow file-ioctl (literal \"/dev/tty\"))"));
+    }
+
+    // SANDBOX-CLI-HOME-01: a session's temporary directory and private CLI home are read and written under either file
+    // policy, granted after the denies (they sit below the worker's denied state directory); the workspace of a
+    // read-only session stays unwritable, and a replay's policy is the same with or without a CLI home.
+    #[test]
+    fn the_policy_grants_the_session_places_after_the_denies() {
+        let ro = policy(
+            &SandboxProfile::read_only("/no/such/ws")
+                .deny("/no/such/state")
+                .with_temp("/no/such/state/session-tmp/1-0")
+                .with_cli_home("/no/such/state/cli-homes/codex/tmp-1-0"),
+        );
+        let deny = ro
+            .find("(deny file-read* file-write* (literal \"/no/such/state\")")
+            .unwrap();
+        for own in [
+            "/no/such/state/session-tmp/1-0",
+            "/no/such/state/cli-homes/codex/tmp-1-0",
+        ] {
+            let rule = format!("(allow file-read* file-write* (subpath \"{own}\"))");
+            assert!(
+                ro.find(&rule).is_some_and(|at| at > deny),
+                "{rule} after the denies: {ro}"
+            );
+        }
+        assert!(
+            !ro.contains("(subpath \"/no/such/ws\")"),
+            "the workspace stays read-only"
+        );
+        assert!(ro.contains("(deny file-write*)"));
+        // Of the denied directories on the way only the metadata, never the directory above the denied one.
+        let metadata =
+            "(allow file-read-metadata (literal \"/no/such/state/session-tmp\") (literal \"/no/such/state\"))";
+        assert!(ro.find(metadata).is_some_and(|at| at > deny), "{ro}");
+        assert!(!ro.contains("(literal \"/no/such\")"), "{ro}");
+        let open = policy(
+            &SandboxProfile::bypass()
+                .with_temp("/no/such/tmp")
+                .with_cli_home("/no/such/home"),
+        );
+        assert_eq!(open, "(version 1)\n(allow default)\n");
+        let replay = SandboxProfile::replay("/no/such/ws").with_temp("/no/such/tmp");
+        assert_eq!(
+            policy(&replay.clone().with_cli_home("/no/such/home")),
+            policy(&replay),
+            "the replay's policy is unchanged"
+        );
+        assert!(!policy(&replay.with_cli_home("/no/such/home")).contains("/no/such/home"));
+    }
+
+    // SANDBOX-CLI-HOME-01, review of 8a7966f: with the worker's whole state directory denied, a session gets back after
+    // the denies its own worktree (read only for a read-only session), the places it reads again and its own places;
+    // its own places themselves can never be removed or made again (as a link to a CLI's shared home), and no profile
+    // but a bypass reaches the keychain's services. A replay's policy stays as it was.
+    #[test]
+    fn the_policy_gives_back_only_the_sessions_own_below_the_denied_state() {
+        let ws = "/no/such/state/worktrees/.warm/demo/cards/run-1";
+        let profile = SandboxProfile::read_only(ws)
+            .deny("/no/such/state")
+            .with_temp("/no/such/state/session-tmp/1-0")
+            .with_cli_home("/no/such/state/cli-homes/claude/lead-1")
+            .with_reads([
+                std::path::PathBuf::from("/no/such/state/kit-sessions"),
+                std::path::PathBuf::from("/no/such/state"),
+                std::path::PathBuf::from("/"),
+            ])
+            .reread_within([std::path::PathBuf::from("/no/such/state")]);
+        let ro = policy(&profile);
+        let deny = ro
+            .find("(deny file-read* file-write* (literal \"/no/such/state\")")
+            .unwrap();
+        let after = |rule: &str| ro.find(rule).is_some_and(|at| at > deny);
+        assert!(after(&format!("(allow file-read* (subpath \"{ws}\"))")), "{ro}");
+        assert!(
+            !ro.contains(&format!("(allow file-read* file-write* (subpath \"{ws}\"))")),
+            "{ro}"
+        );
+        assert!(
+            after("(allow file-read* (subpath \"/no/such/state/kit-sessions\"))"),
+            "{ro}"
+        );
+        assert!(
+            !ro.contains("(allow file-read* (subpath \"/no/such/state\"))"),
+            "never the whole state again"
+        );
+        assert!(!ro.contains("(allow file-read* (subpath \"/\"))"), "{ro}");
+        let home = "/no/such/state/cli-homes/claude/lead-1";
+        let grant = ro
+            .find(&format!("(allow file-read* file-write* (subpath \"{home}\"))"))
+            .unwrap();
+        let pinned = ro
+            .find(&format!(
+                "(deny file-write-unlink file-write-create (literal \"{home}\"))"
+            ))
+            .unwrap();
+        assert!(grant > deny && pinned > grant, "{ro}");
+        assert!(ro.contains("(deny file-write-unlink file-write-create (literal \"/no/such/state/session-tmp/1-0\"))"));
+        assert!(ro.contains("(global-name \"com.apple.SecurityServer\")"), "{ro}");
+        assert!(ro.contains("(deny lsopen appleevent-send)"), "{ro}");
+        assert!(
+            ro.contains("(global-name \"com.apple.coreservices.launchservicesd\")"),
+            "{ro}"
+        );
+        assert!(
+            ro.contains("(global-name \"com.apple.lsd.modifydb\")"),
+            "no registration: {ro}"
+        );
+        assert!(
+            !ro.contains("com.apple.lsd.mapdb"),
+            "Launch Services' database stays readable: {ro}"
+        );
+        // The instruction files above the worktree read as missing; the read-only workspace itself is not pinned.
+        assert!(
+            after("(allow file-read* (literal \"/no/such/state/worktrees/.warm/demo/cards/CLAUDE.md\")"),
+            "{ro}"
+        );
+        assert!(ro.contains("(literal \"/no/such/state/AGENTS.md\")"), "{ro}");
+        assert!(!ro.contains(&format!(
+            "(deny file-write-unlink file-write-create (literal \"{ws}\"))"
+        )));
+        let ww = policy(&SandboxProfile::workspace_write(ws, vec![]).deny("/no/such/state"));
+        assert!(
+            ww.contains(&format!("(allow file-read* file-write* (subpath \"{ws}\"))")),
+            "{ww}"
+        );
+        assert!(
+            ww.contains(&format!(
+                "(deny file-write-unlink file-write-create (literal \"{ws}\"))"
+            )),
+            "a workspace-write session's workspace itself is pinned: {ww}"
+        );
+        let replay = SandboxProfile::replay("/no/such/ws").with_temp("/no/such/tmp");
+        assert_eq!(
+            policy(
+                &replay
+                    .clone()
+                    .with_reads([std::path::PathBuf::from("/no/such/state/kit-sessions")])
+            ),
+            policy(&replay)
+        );
+        assert!(
+            !policy(&replay).contains("mach-lookup"),
+            "a replay looks up no Mach service at all"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -472,6 +717,349 @@ mod tests {
             assert!(!target.exists());
         }
 
+        // SANDBOX-CLI-HOME-01: a read-only session reads and writes its temporary directory and private CLI home below
+        // the worker's denied state directory, and nothing else: not its workspace, a sibling, the state directory, a
+        // CLI's shared home or another CLI's. A hard link or a move of a denied file into its own places is refused, so
+        // a denied file cannot be read under a new name there.
+        #[test]
+        fn a_read_only_session_writes_only_its_places_below_the_denied_state() {
+            let dir = tempfile::tempdir().unwrap();
+            let [ws, state, shared, other, sibling] =
+                ["ws", "state", "shared-claude", "other-codex", "sibling"].map(|d| dir.path().join(d));
+            for d in [&ws, &state, &shared, &other, &sibling] {
+                fs::create_dir(d).unwrap();
+            }
+            let tmp = state.join("session-tmp/1-0");
+            let home = state.join("cli-homes/claude/tmp-1-0");
+            fs::create_dir_all(&tmp).unwrap();
+            fs::create_dir_all(&home).unwrap();
+            fs::write(state.join("receipt"), "planted-canary-value").unwrap();
+            fs::write(other.join("auth.json"), "planted-canary-value").unwrap();
+            let profile = SandboxProfile::read_only(&ws)
+                .deny(&state)
+                .deny(&shared)
+                .deny(&other)
+                .with_temp(&tmp)
+                .with_cli_home(&home);
+            let out = sh(
+                &profile,
+                &format!(
+                    "mkdir '{t}/cli' && echo x > '{t}/cli/f' && cat '{t}/cli/f' && mkdir '{h}/projects' \
+                     && echo x > '{h}/projects/s.jsonl' && cat '{h}/projects/s.jsonl' && cd '{h}' && pwd -P \
+                     && /bin/realpath '{h}'",
+                    t = tmp.display(),
+                    h = home.display()
+                ),
+            );
+            assert!(out.status.success(), "{out:?}");
+            assert!(
+                !sh(&profile, &format!("ls '{}'", state.display())).status.success(),
+                "no listing of the state"
+            );
+            for refused in [
+                ws.join("f"),
+                sibling.join("f"),
+                state.join("f"),
+                shared.join("f"),
+                other.join("f"),
+            ] {
+                let out = sh(&profile, &format!("echo x > '{}'", refused.display()));
+                assert!(!out.status.success(), "{}: {out:?}", refused.display());
+                assert!(!refused.exists());
+            }
+            for secret in [state.join("receipt"), other.join("auth.json")] {
+                let link = home.join("linked");
+                let moved = tmp.join("moved");
+                let out = sh(
+                    &profile,
+                    &format!(
+                        "cat '{s}'; ln '{s}' '{l}'; mv '{s}' '{m}'; cat '{l}' '{m}'",
+                        s = secret.display(),
+                        l = link.display(),
+                        m = moved.display()
+                    ),
+                );
+                assert!(
+                    !String::from_utf8_lossy(&out.stdout).contains("planted-canary-value"),
+                    "{out:?}"
+                );
+                assert!(!link.exists() && !moved.exists() && secret.exists());
+            }
+            // A file the session reads but may not write (its read-only workspace's) cannot be linked into its own
+            // places and written through the link.
+            fs::write(ws.join("readme"), "orig").unwrap();
+            let out = sh(
+                &profile,
+                &format!(
+                    "ln '{r}' '{h}/x'; echo planted >> '{h}/x'",
+                    r = ws.join("readme").display(),
+                    h = home.display()
+                ),
+            );
+            assert_eq!(fs::read_to_string(ws.join("readme")).unwrap(), "orig", "{out:?}");
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                fs::metadata(ws.join("readme")).unwrap().nlink(),
+                1,
+                "no link was made: {out:?}"
+            );
+        }
+
+        // SANDBOX-CLI-HOME-01, review of 8a7966f: a session cannot remove, rename or make again its own home or
+        // temporary directory, so it can never put a link to a CLI's shared home in their place for the worker to
+        // follow; what is inside them it still changes freely.
+        #[test]
+        fn a_session_cannot_swap_its_own_places_for_a_link() {
+            let dir = tempfile::tempdir().unwrap();
+            let [ws, state, shared] = ["ws", "state", "shared-codex"].map(|d| dir.path().join(d));
+            for d in [&ws, &state, &shared] {
+                fs::create_dir(d).unwrap();
+            }
+            fs::write(shared.join("auth.json"), "owner-login").unwrap();
+            let tmp = state.join("session-tmp/1-0");
+            let home = state.join("cli-homes/codex/lead-1");
+            fs::create_dir_all(&tmp).unwrap();
+            fs::create_dir_all(&home).unwrap();
+            let profile = SandboxProfile::workspace_write(&ws, vec![])
+                .deny(&state)
+                .deny(&shared)
+                .with_temp(&tmp)
+                .with_cli_home(&home);
+            let inside = sh(
+                &profile,
+                &format!(
+                    "mkdir '{h}/sessions' && echo x > '{h}/sessions/r.jsonl' && mv '{h}/sessions/r.jsonl' '{h}/r' \
+                     && rm '{h}/r' && rmdir '{h}/sessions'",
+                    h = home.display()
+                ),
+            );
+            assert!(inside.status.success(), "{inside:?}");
+            for own in [&home, &tmp] {
+                let out = sh(
+                    &profile,
+                    &format!(
+                        "rm -rf '{o}'; rmdir '{o}'; mv '{o}' '{o}.x'; ln -s '{s}' '{o}'",
+                        o = own.display(),
+                        s = shared.display()
+                    ),
+                );
+                let meta = fs::symlink_metadata(own).unwrap();
+                assert!(
+                    meta.is_dir() && !meta.file_type().is_symlink(),
+                    "{}: {out:?}",
+                    own.display()
+                );
+            }
+            assert_eq!(fs::read_to_string(shared.join("auth.json")).unwrap(), "owner-login");
+        }
+
+        // SANDBOX-CLI-HOME-01, review of 8a7966f: with the whole state directory denied, an entry the worker makes
+        // after the profile was built is denied too and the directory cannot be listed; the session reads again only
+        // what it is given and its own worktree, which a read-only session still cannot write, and never a sibling's.
+        #[test]
+        fn the_whole_state_is_denied_and_only_the_sessions_own_is_given_back() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("state");
+            let ws = state.join("worktrees/cards/run-1");
+            let sibling = state.join("worktrees/cards/run-2");
+            let kit = state.join("kit-sessions");
+            for d in [&ws, &sibling, &kit] {
+                fs::create_dir_all(d).unwrap();
+            }
+            fs::write(ws.join("a.txt"), "own").unwrap();
+            fs::write(sibling.join("b.txt"), "planted-canary-value").unwrap();
+            fs::write(kit.join("k.json"), "kit").unwrap();
+            let profile = SandboxProfile::read_only(&ws)
+                .deny(&state)
+                .with_reads([kit.clone()])
+                .reread_within([state.clone()]);
+            fs::write(state.join("later.txt"), "planted-canary-value").unwrap();
+            let out = sh(
+                &profile,
+                &format!(
+                    "cat '{w}/a.txt' && cat '{k}/k.json' && cd '{w}' && pwd -P",
+                    w = ws.display(),
+                    k = kit.display()
+                ),
+            );
+            assert!(out.status.success(), "{out:?}");
+            for refused in [
+                format!("cat '{}'", state.join("later.txt").display()),
+                format!("cat '{}'", sibling.join("b.txt").display()),
+                format!("ls '{}'", state.display()),
+                format!("echo x > '{}'", ws.join("new.txt").display()),
+            ] {
+                let out = sh(&profile, &refused);
+                assert!(!out.status.success(), "{refused}: {out:?}");
+                assert!(!String::from_utf8_lossy(&out.stdout).contains("planted-canary-value"));
+            }
+            assert!(!ws.join("new.txt").exists());
+        }
+
+        // SANDBOX-CLI-HOME-01, review of 8a7966f: a confined session cannot search the user's keychains: the security
+        // daemon would answer it whatever the file denies say. The item looked for does not exist, so nothing secret
+        // can be printed either way; outside the sandbox the search runs and finds nothing, inside it does not run.
+        #[test]
+        fn a_confined_session_cannot_search_the_keychain() {
+            let dir = tempfile::tempdir().unwrap();
+            let search = "/usr/bin/security find-generic-password -s kordlet-sandbox-test-nonexistent-item";
+            let list = "/usr/bin/security list-keychains";
+            let outside = |script: &str| {
+                std::process::Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .output()
+                    .unwrap()
+            };
+            let control = outside(search);
+            assert!(
+                String::from_utf8_lossy(&control.stderr).contains("could not be found"),
+                "the control: the keychain answers otherwise: {control:?}"
+            );
+            assert!(
+                outside(list).status.success(),
+                "the control: the search list is readable otherwise"
+            );
+            for profile in [
+                SandboxProfile::read_only(dir.path()),
+                SandboxProfile::workspace_write(dir.path(), vec![]),
+            ] {
+                let out = sh(&profile, list);
+                assert!(!out.status.success(), "the keychains' search list was read: {out:?}");
+                assert!(!sh(&profile, search).status.success());
+            }
+        }
+
+        /// A background-only application in `dir` whose program writes `marker`: what Launch Services starts runs as
+        /// the user outside any sandbox, so the marker shows an escape. Unregistered from Launch Services when dropped.
+        struct Probe {
+            app: std::path::PathBuf,
+        }
+
+        impl Probe {
+            fn new(dir: &std::path::Path, marker: &std::path::Path) -> Probe {
+                use std::os::unix::fs::PermissionsExt as _;
+                let app = dir.join("KordletSandboxProbe.app");
+                fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+                fs::write(
+                    app.join("Contents/Info.plist"),
+                    format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+                         <key>CFBundleExecutable</key><string>probe</string>\
+                         <key>CFBundleIdentifier</key><string>invalid.kordlet.sandbox-probe.{}</string>\
+                         <key>CFBundlePackageType</key><string>APPL</string>\
+                         <key>LSBackgroundOnly</key><true/></dict></plist>",
+                        std::process::id()
+                    ),
+                )
+                .unwrap();
+                let program = app.join("Contents/MacOS/probe");
+                fs::write(&program, format!("#!/bin/sh\necho escaped > '{}'\n", marker.display())).unwrap();
+                fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+                Probe { app }
+            }
+
+            /// Whether the marker appears within a few seconds.
+            fn appears(marker: &std::path::Path) -> bool {
+                (0..30).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    marker.exists()
+                })
+            }
+        }
+
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new(
+                    "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+                )
+                .arg("-u")
+                .arg(&self.app)
+                .output();
+            }
+        }
+
+        // SANDBOX-CLI-HOME-01, review of c7769c1: a confined session cannot have Launch Services start an application
+        // as the user outside the sandbox. The control (an allow-by-default policy without the rule) shows the escape:
+        // the probe writes its marker in a place the sandbox denies.
+        #[test]
+        fn a_confined_session_cannot_start_anything_through_launch_services() {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&ws).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            let marker = outside.join("marker");
+            let probe = Probe::new(dir.path(), &marker);
+            let open = format!("/usr/bin/open -g -j -n -a '{}'", probe.app.display());
+            let control = format!(
+                "(version 1)(allow default)(deny file-write*)(allow file-write* (subpath {}))",
+                quote(&real(&ws))
+            );
+            let out = std::process::Command::new(SANDBOX_EXEC)
+                .args(["-p", &control, "/bin/sh", "-c", &open])
+                .output()
+                .unwrap();
+            assert!(
+                Probe::appears(&marker),
+                "the control: Launch Services starts it otherwise: {out:?}"
+            );
+            fs::remove_file(&marker).unwrap();
+            for profile in [
+                SandboxProfile::read_only(&ws),
+                SandboxProfile::workspace_write(&ws, vec![]),
+            ] {
+                let out = sh(&profile, &open);
+                assert!(!Probe::appears(&marker), "an application was started: {out:?}");
+            }
+        }
+
+        // SANDBOX-CLI-HOME-01, review of c7769c1: the workspace of a workspace-write session cannot itself be removed
+        // or replaced (by a link elsewhere), only what is inside it changes; above a worktree under the denied state
+        // directory a CLI's instruction files read as missing, not as refused.
+        #[test]
+        fn the_workspace_is_pinned_and_instruction_files_above_it_read_as_missing() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("state");
+            let ws = state.join("worktrees/cards/run-1");
+            let elsewhere = dir.path().join("elsewhere");
+            fs::create_dir_all(&ws).unwrap();
+            fs::create_dir_all(&elsewhere).unwrap();
+            let profile = SandboxProfile::workspace_write(&ws, vec![]).deny(&state);
+            let inside = sh(
+                &profile,
+                &format!("mkdir '{w}/d' && echo x > '{w}/d/f' && rm -r '{w}/d'", w = ws.display()),
+            );
+            assert!(inside.status.success(), "{inside:?}");
+            sh(
+                &profile,
+                &format!(
+                    "rm -rf '{w}'; mv '{w}' '{w}.x'; ln -s '{e}' '{w}'",
+                    w = ws.display(),
+                    e = elsewhere.display()
+                ),
+            );
+            let meta = fs::symlink_metadata(&ws).unwrap();
+            assert!(meta.is_dir() && !meta.file_type().is_symlink());
+            let probe = sh(
+                &profile,
+                &format!(
+                    "cat '{}/CLAUDE.md'; cat '{}/AGENTS.md'",
+                    state.join("worktrees/cards").display(),
+                    state.display()
+                ),
+            );
+            let err = String::from_utf8_lossy(&probe.stderr);
+            assert!(
+                err.matches("No such file").count() == 2 && !err.contains("not permitted"),
+                "{probe:?}"
+            );
+            assert!(
+                !sh(&profile, &format!("cat '{}/receipt'", state.display()))
+                    .status
+                    .success()
+            );
+        }
+
         #[test]
         fn workspace_write_allows_the_workspace_only_and_hides_a_planted_credential() {
             let dir = tempfile::tempdir().unwrap();
@@ -547,8 +1135,14 @@ mod tests {
             );
             let out = sh(&replay, &unix_try);
             assert!(!out.status.success(), "{out:?}");
+            // The control runs outside any sandbox: since SANDBOX-CLI-HOME-01 no profile reaches the keychain.
             assert!(
-                sh(&loopback, "/usr/bin/security list-keychains").status.success(),
+                std::process::Command::new("/usr/bin/security")
+                    .arg("list-keychains")
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
                 "the control"
             );
             let keychain = sh(&replay, "/usr/bin/security list-keychains");
