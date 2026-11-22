@@ -137,6 +137,7 @@ export const AREAS = [
   ["learning", "Learning"],
   ["campaigns", "Campaigns"],
   ["machines", "Machines"],
+  ["settings", "Settings"],
 ];
 
 /** @param {import("../../app.js").App} app */
