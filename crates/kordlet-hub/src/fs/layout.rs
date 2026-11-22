@@ -10,7 +10,8 @@
 //! * [`HubError`] prints what `str(error)` prints for the exceptions the reference reports (`[Errno 17] File exists:
 //!   '<path>'`, `'key'`, the `ValueError` texts);
 //! * [`write_json`] publishes a file the reference's way: an exclusive `.NAME.<hex>.tmp` beside it, flushed and
-//!   synced, then renamed over the target, and the temp file removed whatever happens;
+//!   synced, then renamed over the target (tried again when a concurrent replace of the same file on an SMB mount
+//!   got in the way), and the temp file removed whatever happens;
 //! * ids are `YYYYMMDDTHHMMSSffffffZ-<32 hex>` ([`event_id`]) and times `datetime.isoformat()` in UTC ([`now_iso`]).
 
 use std::fmt;
@@ -899,12 +900,45 @@ pub fn write_json(path: &Path, value: &Json) -> Result<(), HubError> {
             .and_then(|()| kordlet_proc::fs::sync_file(&f))
             .map_err(|e| HubError::io(&e, &temp))?;
         drop(f);
-        std::fs::rename(&temp, path).map_err(|e| HubError::io(&e, &temp))
+        rename_over(&temp, path, |from, to| std::fs::rename(from, to))
     })();
     if temp.exists() {
         let _ = std::fs::remove_file(&temp);
     }
     result
+}
+
+/// How often [`rename_over`] tries; the waits between tries add up to 450 ms.
+const RENAME_TRIES: u64 = 10;
+
+/// Renames the temp file over `path`, trying again when a concurrent replace of the same file got in the way.
+///
+/// A rename over an existing file is atomic on a local disk and on a Linux CIFS mount, but the macOS SMB client
+/// replaces in steps, so while other writers replace the same file (sessions of one agent refreshing its
+/// registration at once) its rename fails now and then with `EEXIST`, `EBUSY` or `ENOENT`, although the temp file
+/// is still there. The reference fails the verb then, before it publishes anything. Trying again is safe: every
+/// file written this way is replaced whole and the last writer wins, and exclusion never relies on it (that is
+/// `mkdir`). Any other error, or the temp file gone, ends at once.
+fn rename_over(
+    temp: &Path,
+    path: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), HubError> {
+    let mut attempt = 0;
+    loop {
+        match rename(temp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let raced = matches!(e.raw_os_error(), Some(17 | 16 | 2)) && temp.exists();
+                attempt += 1;
+                if !raced || attempt >= RENAME_TRIES {
+                    return Err(HubError::io(&e, temp));
+                }
+                check_cancel()?;
+                std::thread::sleep(Duration::from_millis(10 * attempt));
+            }
+        }
+    }
 }
 
 /// `Path.mkdir()` (no parents): `FileExistsError` when it exists.
@@ -1070,5 +1104,53 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert!(mkdir(&tmp.path().join("deep")).unwrap_err().exists());
         assert!(read_json(&tmp.path().join("missing.json")).unwrap_err().not_found());
+    }
+
+    #[test]
+    fn a_rename_that_raced_another_replace_is_tried_again_and_any_other_failure_is_reported_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let temp = tmp.path().join(".a.json.1.tmp");
+        let path = tmp.path().join("a.json");
+        std::fs::write(&temp, "{}\n").unwrap();
+        // EEXIST, EBUSY and ENOENT while the temp file is still there: tried again until the rename goes through.
+        let mut failures = vec![17, 16, 2];
+        let mut calls = 0;
+        rename_over(&temp, &path, |from, to| {
+            calls += 1;
+            match failures.pop() {
+                Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+                None => std::fs::rename(from, to),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 4);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}\n");
+        // A race that never ends: a bounded number of tries, then the reference's error on the temp file.
+        std::fs::write(&temp, "{}\n").unwrap();
+        let mut calls = 0;
+        let err = rename_over(&temp, &path, |_, _| {
+            calls += 1;
+            Err(std::io::Error::from_raw_os_error(17))
+        })
+        .unwrap_err();
+        assert_eq!(calls, RENAME_TRIES);
+        assert!(err.exists());
+        assert!(err.to_string().ends_with(&py_repr(&temp.to_string_lossy())));
+        // Another error, or the temp file gone: reported at once.
+        let mut calls = 0;
+        let err = rename_over(&temp, &path, |_, _| {
+            calls += 1;
+            Err(std::io::Error::from_raw_os_error(13))
+        })
+        .unwrap_err();
+        assert_eq!((calls, err.to_string().starts_with("[Errno 13]")), (1, true));
+        std::fs::remove_file(&temp).unwrap();
+        let mut calls = 0;
+        let err = rename_over(&temp, &path, |from, to| {
+            calls += 1;
+            std::fs::rename(from, to)
+        })
+        .unwrap_err();
+        assert_eq!((calls, err.not_found()), (1, true));
     }
 }

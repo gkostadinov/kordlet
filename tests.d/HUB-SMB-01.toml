@@ -1,0 +1,5 @@
+# Rust tests added by work package HUB-SMB-01 (a hub file written by temp file and rename is renamed again when a concurrent replace of the same file on a macOS SMB mount got in the way: EEXIST, EBUSY or ENOENT with the temp file still there, bounded to ten tries; any other failure is reported at once), per crate. See docs/v2/README.md.
+package = "HUB-SMB-01"
+
+[added]
+kordlet-hub = 1

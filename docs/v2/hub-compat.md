@@ -18,7 +18,9 @@ contract.
 2. **File backend.** A Rust implementation over the same tree with the same primitives (a directory created for
    exclusion, a temporary file renamed into place). It reads through a local advisory index, skips terminal tasks
    on heartbeat, and orders a release so a crash cannot leave an unclaimable task. Files are synced before they
-   are renamed into place; on shares that do not support a full sync, a plain sync is used.
+   are renamed into place; on shares that do not support a full sync, a plain sync is used. A rename into place
+   that a concurrent replace of the same file got in the way of (the macOS SMB client replaces in steps) is tried
+   again, a bounded number of times.
 3. **Controller backend.** Verbs become calls to the controller's hub service: registrations, tasks, messages and
    locks are journaled, and locks are leases.
 
