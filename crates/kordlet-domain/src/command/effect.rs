@@ -183,6 +183,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
                     run_id,
                     step_id: None,
                     attempt: None,
+                    worker_checks_health: None,
                 })),
             )]);
             d.reply = crate::Reply::Effect(Reply::Intended { effect_id });
@@ -272,6 +273,9 @@ pub(crate) fn apply(doc: &mut EntityDoc, event: &EffectEvent) {
             }
             if let Some(attempt) = i.attempt {
                 map.insert("attempt".into(), json!(attempt));
+            }
+            if let Some(checks) = i.worker_checks_health {
+                map.insert("worker_checks_health".into(), json!(checks));
             }
             map.insert("state".into(), json!("intended"));
             map.insert("reads".into(), json!(0));
@@ -512,6 +516,7 @@ pub fn record_claim(
                 run_id: Some(run.id().to_string()),
                 step_id: Some(step_id),
                 attempt: Some(attempt),
+                worker_checks_health: Some(runs_health_checks(ctx.view, worker_id)),
             })),
         ),
         changed(EffectState::Permitted, permitted.into()),
@@ -600,9 +605,9 @@ pub fn uncertain_deploy(view: &dyn View, step: &Step) -> Option<EntityDoc> {
 }
 
 /// The effect a deploy attempt that is no longer running settles, and to what: confirmed by a receipt that reports
-/// exactly the expected revision at the expected address, `failed` when the attempt was refused before any deploy
-/// command ran (its result names no command), and `unknown` otherwise (the commands failed, the health check did not
-/// confirm, the lease was lost). A health-only check settles nothing here ([`health_check_ended`]).
+/// exactly the expected revision at the expected address, `failed` when the worker proved it refused the attempt
+/// before any deploy command ran ([`refused_before_running`]), and `unknown` otherwise (the commands failed, the
+/// health check did not confirm, the lease was lost, the worker was cancelled or failed during the stage). A health-only check settles nothing here ([`health_check_ended`]).
 fn deploy_attempt_ended(view: &dyn View, step: &Step) -> Option<(String, EffectState, String)> {
     let job = step.to_v1();
     if job.get(HEALTH_CHECK_KEY).is_some_and(Value::is_object) {
@@ -649,17 +654,40 @@ const REFUSED_BEFORE_ACTING: [&str; 5] = [
     "Merge destination is not authorized in local enrollment",
 ];
 
+/// The Rust worker's other merge refusals raised before it publishes or runs a merge command
+/// (`execute::merge::run_checked`, and its registration point when the stage is not installed). Its merge stage also
+/// refuses with the category `configuration` after the enrolled merge commands ran (a missing or mismatched merge
+/// receipt), so a merge refusal is taken only when it is one of these or one of [`REFUSED_BEFORE_ACTING`].
+const RUST_MERGE_REFUSED_BEFORE_ACTING: [&str; 2] = [
+    "The verified source is not available on this worker",
+    "The merge stage needs the worker's enrollment and checkout, which are not installed",
+];
+
+/// The Rust deploy stage's registration point when the stage is not installed: nothing ran.
+const RUST_DEPLOY_NOT_INSTALLED: &str = "The deploy stage needs the worker's enrollment, which is not installed";
+
+/// The one cancel both workers answer before a job starts. Every other cancel (`error: cancelled`), and a worker that
+/// failed while running the job (`error: runtime`), can end an attempt after its commands ran, with answers that do
+/// not carry the stage's commands: they prove nothing.
+const CANCELLED_BEFORE_EXECUTION: &str = "Job cancelled before execution.";
+
 /// Whether an ended merge or deploy attempt that has an effect proves nothing ran: the worker answered (no lost
 /// lease) that it refused the attempt before acting, with no command and no receipt in its result. Then its effect
-/// ends as `failed` (nothing happened, as a merge that merged nothing), the run is never read back, and the failure
-/// takes v1's own routing with the worker's summary as the cause.
+/// ends as `failed` (this attempt changed nothing, as a merge that merged nothing), the run is never read back, and
+/// the failure takes v1's own routing with the worker's summary as the cause.
 ///
-/// The refusal is decided from the result and the worker that answered:
+/// Only positive evidence counts, never the absence of a command: a cancel or a crash of the worker during the stage
+/// drops the stage's data, so a result that names no command is not by itself one in which none ran. The refusal is
+/// decided from the result and the worker the attempt was leased to, as its effect recorded it at claim
+/// (`worker_checks_health`; an effect recorded before that field is judged by the rules for any worker):
 ///
 /// - **Rust worker** (it registers [`HEALTH_CHECK_CAPABILITY`]): its deploy stage reports every command it ran, so a
-///   deploy that failed with no command ran none (an enrollment, checkout or preflight refusal, a cancel before
-///   execution). Its merge stage refuses with the category `configuration` only before it publishes; what it refuses
-///   after publishing (re-reading GitHub) is an `integrity` failure, which stays uncertain.
+///   deploy whose result lists none (`data.commands` empty), that it refused with the category `configuration` (its
+///   one such refusal after the commands, the health check's, repeats the address check `enforce` already passed), or
+///   that it cancelled before execution ran none. Its merge stage refuses with the category `configuration` also
+///   after its merge commands ran, so only the refusals it raises before acting are taken
+///   ([`RUST_MERGE_REFUSED_BEFORE_ACTING`]); what it refuses after publishing (re-reading GitHub) is an `integrity`
+///   failure, which stays uncertain.
 /// - **Any worker**: a `configuration` refusal whose summary is one of [`REFUSED_BEFORE_ACTING`] or names a deploy
 ///   environment that is not enrolled.
 ///
@@ -671,20 +699,20 @@ pub fn refused_before_running(view: &dyn View, step: &Step) -> bool {
         || job.get(HEALTH_CHECK_KEY).is_some_and(Value::is_object)
         || !matches!(job.get("status").and_then(Value::as_str), Some("failed" | "blocked"))
         || lease_lost(&job)
-        || effect_of_attempt(view, step.id(), step.attempt()).is_none()
     {
         return false;
     }
+    let Some(effect) = effect_of_attempt(view, step.id(), step.attempt()) else {
+        return false;
+    };
     // The worker's own answer: a step that ended with none (a lease the expiry fenced) proves nothing.
     let result = job.get("result").cloned().unwrap_or(Value::Null);
     if result.get("ok") != Some(&Value::Bool(false)) {
         return false;
     }
     let data = result.get("data").cloned().unwrap_or(Value::Null);
-    let ran = data
-        .get("commands")
-        .and_then(Value::as_array)
-        .is_some_and(|c| !c.is_empty());
+    let commands = data.get("commands").and_then(Value::as_array);
+    let ran = commands.is_some_and(|c| !c.is_empty());
     let receipt = [
         "merge",
         "health",
@@ -698,17 +726,28 @@ pub fn refused_before_running(view: &dyn View, step: &Step) -> bool {
     if ran || receipt {
         return false;
     }
+    let summary = result.get("summary").and_then(Value::as_str).unwrap_or_default();
+    let error = result.get("error").and_then(Value::as_str);
+    let cancelled_early = error == Some("cancelled") && summary == CANCELLED_BEFORE_EXECUTION;
+    if matches!(error, Some("cancelled" | "runtime")) && !cancelled_early {
+        return false;
+    }
     let category = data.pointer("/failure/category").and_then(Value::as_str);
-    let configuration = category == Some("configuration")
-        || (category.is_none() && result.get("error").and_then(Value::as_str) == Some("authority_required"));
-    let rust = job
-        .get("worker_id")
-        .and_then(Value::as_str)
-        .is_some_and(|w| runs_health_checks(view, w));
-    if rust && (stage == "deploy" || configuration) {
+    let authority = error == Some("authority_required");
+    let configuration = category == Some("configuration") || (category.is_none() && authority);
+    let rust = effect.doc.get("worker_checks_health") == Some(&Value::Bool(true));
+    let rust_refused = match stage {
+        "deploy" => {
+            commands.is_some()
+                || (category == Some("configuration") && authority)
+                || cancelled_early
+                || (category.is_none() && authority && summary == RUST_DEPLOY_NOT_INSTALLED)
+        }
+        _ => configuration && RUST_MERGE_REFUSED_BEFORE_ACTING.contains(&summary),
+    };
+    if rust && rust_refused {
         return true;
     }
-    let summary = result.get("summary").and_then(Value::as_str).unwrap_or_default();
     let environment = summary.starts_with("Deployment environment ")
         && summary.ends_with(" is not enrolled on this worker")
         && stage == "deploy";
@@ -2032,8 +2071,14 @@ mod tests {
             ended(json!({"status": "succeeded", "result": receipt(served(A40, 200))})),
             Some((EffectState::Unknown, WORKER_REPORTED.into()))
         );
-        assert!(matches!(
+        // A result that only lacks a command proves nothing: a cancel or a crash during the stage drops it too
+        // (EFFECT-REFUSAL-01 review). The worker's refusal is the evidence.
+        assert_eq!(
             ended(json!({"status": "failed", "result": {"ok": false, "summary": "not enrolled"}})),
+            Some((EffectState::Unknown, WORKER_REPORTED.into()))
+        );
+        assert!(matches!(
+            ended(json!({"status": "failed", "result": refusal("Deployment is not enrolled on this worker")})),
             Some((EffectState::Failed, _))
         ));
         // The Rust worker reports every deploy command it ran: an empty list ran none (EFFECT-REFUSAL-01).
@@ -2435,7 +2480,11 @@ mod tests {
             assert_eq!(waits[0]["stop"]["primary"]["id"], "retry");
             let because = waits[0]["stop"]["because"].as_str().unwrap();
             assert!(because.starts_with(MISMATCH), "{because}");
-            assert!(because.contains("Nothing was deployed"), "{because}");
+            assert!(because.contains("This attempt changed nothing"), "{because}");
+            assert!(
+                !because.contains("Nothing was deployed"),
+                "only this attempt is proven: {because}"
+            );
             assert!(!because.contains("did not confirm"), "{because}");
             let run = world.view.run("run-1").unwrap();
             assert_eq!(run.status(), Some(RunStatus::Parked));
@@ -2541,22 +2590,26 @@ mod tests {
     // effect as merged nothing, and the failure routing stops for the owner with the worker's cause, never the
     // read-back; a Rust worker's integrity refusal after it published (re-reading GitHub) stays uncertain and is read
     // back.
+    /// A merge under a pull-request policy claimed by `worker-1` (a Rust worker when `capable`), failed with `result`
+    /// and routed by the failure routing.
+    fn route_merge(capable: bool, result: Value) -> World {
+        let mut world = merge_world(true);
+        put_node(&mut world, "worker-1", capable);
+        claim(&mut world, 1);
+        let mut step = world.view.step("job-m").unwrap().to_v1();
+        step["status"] = json!("failed");
+        step["result"] = result;
+        world.view.put(&Step::from_v1(&step).unwrap());
+        let run = world.view.run("run-1").unwrap();
+        let step = world.view.step("job-m").unwrap();
+        let events = crate::failure_routing::on_failure(&mut world.ctx(), &run, &step);
+        world.apply(&events);
+        world
+    }
+
     #[test]
     fn a_merge_refused_before_running_stops_with_the_workers_cause_and_is_never_read_back() {
-        let route = |capable: bool, result: Value| {
-            let mut world = merge_world(true);
-            put_node(&mut world, "worker-1", capable);
-            claim(&mut world, 1);
-            let mut step = world.view.step("job-m").unwrap().to_v1();
-            step["status"] = json!("failed");
-            step["result"] = result;
-            world.view.put(&Step::from_v1(&step).unwrap());
-            let run = world.view.run("run-1").unwrap();
-            let step = world.view.step("job-m").unwrap();
-            let events = crate::failure_routing::on_failure(&mut world.ctx(), &run, &step);
-            world.apply(&events);
-            world
-        };
+        let route = route_merge;
         for capable in [true, false] {
             let mut world = route(
                 capable,
@@ -2567,9 +2620,15 @@ mod tests {
             assert_ne!(waits[0]["cause"], crate::wait::READ_BACK);
             let because = waits[0]["stop"]["because"].as_str().unwrap();
             assert!(
-                because.starts_with("Merge destination is not authorized in local enrollment. Nothing was merged"),
+                because.starts_with(
+                    "Merge destination is not authorized in local enrollment. This attempt changed nothing"
+                ),
                 "{because}"
             );
+            // The owner decides: a refusal is no unverifiable outcome to check again (EFFECT-REFUSAL-01 review).
+            assert_eq!(waits[0]["stop"]["code"], "workspace_policy");
+            assert_eq!(waits[0]["stop"]["class"], "owner.decision");
+            assert_eq!(waits[0]["stop"]["primary"]["id"], "retry");
             let (_, to, reason) = settle_attempt(&mut world, "job-m");
             assert_eq!((to, reason.as_str()), (EffectState::Failed, NOTHING_RAN));
         }
@@ -2580,5 +2639,101 @@ mod tests {
         assert_eq!(open_waits(&world)[0]["cause"], crate::wait::READ_BACK);
         let (_, to, _) = settle_attempt(&mut world, "job-m");
         assert_eq!(to, EffectState::Unknown);
+    }
+
+    // EFFECT-REFUSAL-01 (review): a Rust worker cancelled while or after its deploy commands ran answers the bare
+    // cancel ("Job cancelled; any local changes are retained for inspection.", no command), and one whose job
+    // panicked answers "The worker failed while running the job." (`runtime`). Neither proves nothing ran, so the
+    // deploy is read back and its effect is unknown, never "this attempt changed nothing", and the owner is never told
+    // to retry on top of a deploy that may be complete. A result that only lacks a command proves nothing either.
+    #[test]
+    fn a_deploy_cancelled_or_crashed_during_its_stage_is_read_back_never_settled_as_nothing_ran() {
+        let cancelled = json!({"ok": false, "error": "cancelled",
+            "summary": "Job cancelled; any local changes are retained for inspection."});
+        let mut cancelled_with_commands = cancelled.clone();
+        cancelled_with_commands["data"] = json!({"commands": [{"argv": ["deploy.sh"], "returncode": 0}]});
+        let crashed = json!({"ok": false, "summary": "The worker failed while running the job.", "error": "runtime"});
+        let no_command = json!({"ok": false, "summary": "The job's checkout is not prepared",
+            "error": "workspace_missing"});
+        for result in [cancelled, cancelled_with_commands, crashed, no_command] {
+            let mut world = queued_deploy(true);
+            let step = claim_and_complete(&mut world, result.clone());
+            let job = step.to_v1();
+            assert_eq!(job["status"], "failed", "{result}: {}", job["result"]);
+            assert!(!refused_before_running(&world.view, &step), "{result}");
+            let waits = open_waits(&world);
+            assert_eq!(waits.len(), 1, "{result}: {waits:?}");
+            assert_eq!(waits[0]["cause"], crate::wait::READ_BACK, "{result}");
+            let (_, to, reason) = settle_attempt(&mut world, "job-d");
+            assert_eq!(
+                (to, reason.as_str()),
+                (EffectState::Unknown, WORKER_REPORTED),
+                "{result}"
+            );
+        }
+        // A cancel the worker answered before the job started is still taken as nothing ran.
+        let mut world = queued_deploy(true);
+        let early = json!({"ok": false, "summary": "Job cancelled before execution.", "error": "cancelled"});
+        let step = claim_and_complete(&mut world, early);
+        assert!(refused_before_running(&world.view, &step));
+        assert_ne!(open_waits(&world)[0]["cause"], crate::wait::READ_BACK);
+    }
+
+    // EFFECT-REFUSAL-01 (review): which worker answered is the one recorded on the attempt's effect at claim, not the
+    // worker's registration when the answer is judged: a worker that re-registered in between (a Rust worker rolled
+    // back to Python, or the other way) is judged as the worker that took the attempt.
+    #[test]
+    fn the_worker_that_took_the_attempt_is_recorded_at_claim_and_decides_the_refusal() {
+        let no_command = json!({"status": "failed",
+            "result": {"ok": false, "summary": "Deploy command 1 could not start.", "error": "command_failed",
+                "data": {"commands": []}}});
+        // Claimed by a Rust worker that then registers without the health-only check.
+        let mut world = deploy_world(true);
+        let events = claim_deploy(&mut world);
+        world.apply(&events);
+        let effect = effect_of_attempt(&world.view, "job-d", 1).unwrap();
+        assert_eq!(effect.doc["worker_checks_health"], true);
+        put_node(&mut world, NODE, false);
+        patch_step(&mut world, no_command.clone());
+        assert!(refused_before_running(&world.view, &world.view.step("job-d").unwrap()));
+
+        // Claimed by a Python worker (its health read on a Rust node) that then registers the health-only check.
+        let mut world = deploy_world(false);
+        world.project_mut().insert("health_from".into(), json!("node:worker-2"));
+        put_node(&mut world, "worker-2", true);
+        let events = claim_deploy(&mut world);
+        world.apply(&events);
+        let effect = effect_of_attempt(&world.view, "job-d", 1).unwrap();
+        assert_eq!(effect.doc["worker_checks_health"], false);
+        put_node(&mut world, NODE, true);
+        patch_step(&mut world, no_command);
+        assert!(
+            !refused_before_running(&world.view, &world.view.step("job-d").unwrap()),
+            "a Python worker reports no command after its deploy commands ran too"
+        );
+    }
+
+    // EFFECT-REFUSAL-01 (review): a Rust worker's merge stage also refuses with the category `configuration` after its
+    // enrolled merge commands ran (a project without a GitHub repository whose merge receipt is missing or does not
+    // match). Only the refusals it raises before acting settle the attempt; these are read back.
+    #[test]
+    fn a_rust_merge_refusal_after_its_commands_ran_is_read_back() {
+        for summary in [
+            "Trusted merge adapter did not provide a bounded merge receipt",
+            "Merge receipt does not match exact verified source and destination",
+        ] {
+            let mut world = route_merge(true, refusal(summary));
+            assert_eq!(open_waits(&world)[0]["cause"], crate::wait::READ_BACK, "{summary}");
+            let (_, to, _) = settle_attempt(&mut world, "job-m");
+            assert_eq!(to, EffectState::Unknown, "{summary}");
+        }
+        let before = "The verified source is not available on this worker";
+        let mut world = route_merge(true, refusal(before));
+        assert_ne!(open_waits(&world)[0]["cause"], crate::wait::READ_BACK);
+        let (_, to, _) = settle_attempt(&mut world, "job-m");
+        assert_eq!(to, EffectState::Failed);
+        // A Python worker is believed only for the refusals both workers raise before acting.
+        let world = route_merge(false, refusal(before));
+        assert_eq!(open_waits(&world)[0]["cause"], crate::wait::READ_BACK);
     }
 }

@@ -361,15 +361,17 @@ pub fn try_on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<N
         pipeline::project_policy(ctx.view, ctx.config, run_row.str("project"))?
     };
     // `EffectReconcile`: an attempt the worker refused before running anything changed nothing outside, so there is
-    // nothing to reconcile: the owner is told the worker's refusal, and a refused deploy is v1's "cannot go ahead".
+    // nothing to reconcile: the owner is told the worker's refusal and decides (retry), never "check again". A refused
+    // deploy is v1's "cannot go ahead"; a refused merge takes the dispatch policy's refusal, the decision nearest to
+    // an enrollment the worker would not act on. Only this attempt is proven: an earlier one may have acted.
     if matches!(stage.as_str(), "merge" | "deploy")
         && ctx.flags.on(kordlet_types::Flag::EffectReconcile)
         && crate::command::effect::refused_before_running(ctx.view, step)
     {
-        let (cause, done) = if stage == "deploy" {
-            (BlockCause::DeployCannotProceed, "deployed")
+        let cause = if stage == "deploy" {
+            BlockCause::DeployCannotProceed
         } else {
-            (BlockCause::OutcomeUnconfirmed, "merged")
+            BlockCause::WorkspacePolicy
         };
         let why = summary.trim_end().trim_end_matches('.');
         let why = if why.is_empty() {
@@ -378,7 +380,7 @@ pub fn try_on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<N
             why
         };
         let text = format!(
-            "{why}. Nothing was {done}: the worker refused the {stage} before running anything. Fix that and retry."
+            "{why}. This attempt changed nothing: the worker refused the {stage} before running anything. Fix that and retry."
         );
         finish(ctx, &mut out, &mut run_row, RunStatus::Blocked, &text, Some(cause));
         return Ok(out);

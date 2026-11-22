@@ -835,9 +835,7 @@ impl WorkerHost {
             data(&mut result).insert("runtime".into(), rt.public());
         }
         if ctx.cancelled() {
-            return Ok(cancelled(
-                "Job cancelled; any local changes are retained for inspection.",
-            ));
+            return Ok(cancelled_after_stage(stage, result));
         }
         if stage == "implement" && result.extra.get("error") == Some(&json!("timeout")) {
             match checkout.keep_unfinished(&self.patient(ctx)) {
@@ -3363,6 +3361,19 @@ pub(crate) fn truthy(value: Option<&Value>) -> bool {
 
 pub(crate) fn cancelled(summary: &str) -> JobResult {
     JobResult::failure(summary, "cancelled")
+}
+
+/// The answer of a job cancelled while or after its stage ran. A merge or deploy keeps what its stage reported (the
+/// commands it ran, the health and merge receipts): the controller must see that something ran, and never read the
+/// cancel as an attempt that changed nothing. Other stages answer v1's bare cancel.
+fn cancelled_after_stage(stage: &str, mut result: JobResult) -> JobResult {
+    let mut out = cancelled("Job cancelled; any local changes are retained for inspection.");
+    if matches!(stage, "merge" | "deploy")
+        && let Some(data) = result.extra.remove("data")
+    {
+        out.extra.insert("data".into(), data);
+    }
+    out
 }
 
 pub(crate) fn stage_timeout(job: &Value, default: f64) -> Duration {
@@ -5900,6 +5911,74 @@ pub(crate) mod tests {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("and runs once the first ends");
         waiter.join().unwrap();
+    }
+
+    /// Cancels the running job from inside each command it runs, as a controller cancel arriving while a deploy's
+    /// commands run.
+    struct CancelDuringCommand(Arc<Mutex<Option<std::sync::Weak<WorkerHost>>>>);
+
+    impl CommandExec for CancelDuringCommand {
+        fn run(
+            &self,
+            _req: &CommandRequest,
+            _on_line: &mut dyn FnMut(Channel, &str),
+            _cancelled: &(dyn Fn() -> bool + Sync),
+        ) -> Result<CommandOutcome, ExecError> {
+            let host = self.0.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade);
+            if let Some(host) = host {
+                for (_, cancel) in host.current_ctx.lock().unwrap().values() {
+                    cancel.cancel(crate::lease::CancelCause::Controller);
+                }
+            }
+            Ok(CommandOutcome {
+                returncode: Some(0),
+                error: None,
+                duration_s: 0.0,
+            })
+        }
+    }
+
+    // EFFECT-REFUSAL-01 (review): a deploy cancelled while its commands ran answers the cancel with what its stage
+    // reported, the commands and the health receipt, so the controller sees that the deploy ran and never settles the
+    // attempt as one that changed nothing. Before, the cancel replaced the whole result and dropped them.
+    #[test]
+    fn a_deploy_cancelled_while_its_commands_ran_keeps_what_ran_in_its_answer() {
+        let slot = Arc::new(Mutex::new(None));
+        let exec = CancelDuringCommand(slot.clone());
+        let health = "https://staging.example.com/health";
+        let enrollment = json!({"deploy_commands": [["deploy.sh"]], "auto_deploy": true, "health_url": health,
+            "health_commit_field": "revision"});
+        let rig = rig(Script::default(), move |host| {
+            host.exec = Arc::new(exec);
+            let mut projects = host.projects.write().unwrap();
+            let demo = projects.get_mut("demo").unwrap();
+            for (k, v) in enrollment.as_object().unwrap() {
+                demo[k] = v.clone();
+            }
+        });
+        slot.lock().unwrap().replace(Arc::downgrade(&rig.host));
+        let head = rig.repo.head();
+        let result = rig.run(rig.job(
+            "deploy",
+            json!({"project_config": {"deploy_commands": [["deploy.sh"]], "auto_deploy": true,
+                "health_url": health, "health_commit_field": "revision"},
+                "workspace": {"base_commit": head, "expected_commit": head}}),
+        ));
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["error"], "cancelled", "{result}");
+        assert_eq!(
+            result["summary"], "Job cancelled; any local changes are retained for inspection.",
+            "{result}"
+        );
+        let commands = result["data"]["commands"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{result}"));
+        assert_eq!(commands.len(), 1, "{result}");
+        assert_eq!(commands[0]["argv"], json!(["deploy.sh"]));
+        assert_eq!(result["data"]["health"]["url"], health, "{result}");
+        // Another stage still answers v1's bare cancel.
+        let other = cancelled_after_stage("test", JobResult::failure("x", "command_failed"));
+        assert!(other.extra.get("data").is_none());
     }
 
     #[test]

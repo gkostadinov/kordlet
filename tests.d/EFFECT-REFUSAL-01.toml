@@ -2,4 +2,5 @@
 package = "EFFECT-REFUSAL-01"
 
 [added]
-kordlet-domain = 4
+kordlet-domain = 7
+kordlet-worker = 1
