@@ -47,12 +47,13 @@ fn every_incident_is_held_by_what_it_names_and_the_set_is_frozen() {
     );
 
     // How far the build holds each incident today, and how the gate checks it. Pinned: changing either is a
-    // deliberate edit of the set.
+    // deliberate edit of the set. Every incident is held: a run that collects zero tests and a blocked final message
+    // by the worker in parity mode, a silent sandbox denial and an unchanged base with flag `change_required`.
     let pinned: BTreeMap<&str, (Checked, Held)> = [
-        ("zero-tests-collected", (Checked::Invariant, Held::Partly)),
-        ("blocked-final-message", (Checked::Invariant, Held::NotHeld)),
-        ("sandbox-denial-without-edits", (Checked::Invariant, Held::Partly)),
-        ("unchanged-base", (Checked::Invariant, Held::Partly)),
+        ("zero-tests-collected", (Checked::Invariant, Held::Held)),
+        ("blocked-final-message", (Checked::Invariant, Held::Held)),
+        ("sandbox-denial-without-edits", (Checked::Invariant, Held::Held)),
+        ("unchanged-base", (Checked::Invariant, Held::Held)),
         ("mocked-capture-labelled", (Checked::Invariant, Held::Held)),
         ("moved-destination-integrated", (Checked::Kit, Held::Held)),
         ("uncertain-deploy-not-replayed", (Checked::Kit, Held::Held)),
@@ -65,6 +66,56 @@ fn every_incident_is_held_by_what_it_names_and_the_set_is_frozen() {
         .map(|i| (i.id.as_str(), (i.checked, i.held)))
         .collect();
     assert_eq!(actual, pinned);
+
+    // What holds the incidents the worker came to hold: each is named by the set (and, below, exists).
+    let holding: [(&str, &[&str]); 4] = [
+        (
+            "zero-tests-collected",
+            &[
+                "a_test_run_that_collects_zero_tests_fails_the_stage_even_when_it_exits_0",
+                "each_known_runners_summary_says_how_many_tests_it_collected",
+                "an_implement_step_whose_trusted_check_collected_zero_tests_does_not_finish",
+            ],
+        ),
+        (
+            "blocked-final-message",
+            &[
+                "a_blocked_final_message_is_read_conservatively_and_by_kind",
+                "an_implementation_whose_final_message_says_it_was_blocked_is_a_failure",
+            ],
+        ),
+        (
+            "sandbox-denial-without-edits",
+            &[
+                "an_implementation_whose_final_message_says_it_was_blocked_is_a_failure",
+                "with_change_required_an_implementation_that_left_its_base_unchanged_is_a_failure",
+            ],
+        ),
+        (
+            "unchanged-base",
+            &[
+                "with_change_required_an_implementation_that_left_its_base_unchanged_is_a_failure",
+                "change_required_rides_on_an_implement_claim_reply_only",
+            ],
+        ),
+    ];
+    for (id, tests) in holding {
+        let incident = set.incidents.iter().find(|i| i.id == id).unwrap();
+        for test in tests {
+            assert!(
+                incident.tests.iter().any(|t| t.ends_with(&format!("::{test}"))),
+                "{id} does not name {test}"
+            );
+        }
+    }
+    for id in ["sandbox-denial-without-edits", "unchanged-base"] {
+        let incident = set.incidents.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(
+            incident.scenarios,
+            ["worker/an-implementation-that-changed-nothing-is-not-tested-or-reviewed"],
+            "{id}"
+        );
+    }
 
     let areas = matrix_areas();
     for incident in &set.incidents {

@@ -15,6 +15,8 @@
 #   decision says these were not replayed.
 #
 # `held` says how far the build holds the incident today: `held`, `partly` (with `gap`), or `not_held` (with `gap`).
+# An incident whose holding behaviour differs from v1 is held behind a flag of `kordlet-types` (off by default, like
+# every parity difference); the comment above it names the flag, and its tests and scenarios run with the flag on.
 # `tests` name Rust tests as `<file from the repository root>::<test function>`; `scenarios` name conformance
 # scenarios as `<area>/<name>`. kordlet-testkit's `eval_05_incident_set` test checks that every one exists.
 #
@@ -33,13 +35,16 @@ id = "zero-tests-collected"
 incident = "A test run that collected no tests was taken as a passing run."
 correct = "A run that collects zero tests is a failure."
 checked = "invariant"
-held = "partly"
-gap = """
-A runner that collects nothing and exits 0 (a test filter that matches nothing) still passes the trusted test stage: \
-no stage reads how many tests ran. The frozen hook rule that refuses to finish an implement step whose area check \
-collected zero tests is declared in kordlet-kit, but no worker enforces it yet."""
+held = "held"
+# The worker reads the summary of each runner it knows (libtest, nextest, pytest, unittest, node --test, Jest, Vitest,
+# go test, XCTest, xcodebuild, Swift Testing): a trusted test command, and an implement step's trusted check (the
+# frozen hook rule ZeroTestFinish), whose runner collected zero tests fails as env.zero_tests_collected though it
+# exited 0. A command that names no known runner is judged by its exit code as before.
 tests = [
   "crates/kordlet-worker/src/execute/command_stage.rs::a_failing_command_stops_the_stage_with_a_redacted_tail_and_zero_collected_tests_fail",
+  "crates/kordlet-worker/src/execute/command_stage.rs::a_test_run_that_collects_zero_tests_fails_the_stage_even_when_it_exits_0",
+  "crates/kordlet-worker/src/execute/command_stage.rs::each_known_runners_summary_says_how_many_tests_it_collected",
+  "crates/kordlet-worker/src/execute/agent.rs::an_implement_step_whose_trusted_check_collected_zero_tests_does_not_finish",
   "crates/kordlet-eval/src/score.rs::the_verifier_checks_decide_the_oracle_and_unscored_replicates_are_left_out",
 ]
 
@@ -48,43 +53,51 @@ id = "blocked-final-message"
 incident = "A session exited 0 while its final message said it was blocked, and the step counted as done."
 correct = "Exit code 0 with a blocked final message is a failure."
 checked = "invariant"
-held = "not_held"
-gap = """
-No stage reads the final message for a blocked report: an implement session that exits 0 is a success to the worker. \
-Only where it also changed nothing is it caught: a template run's worktree_diff verifier refuses a head that is its \
-base, and a gate replay of it fails the oracle (only cases whose base fails a check are replayed)."""
-tests = []
+held = "held"
+# An implement session that exits 0 while its final message says it was blocked (a status line, or the agent's own
+# statement in its first or last paragraph that its writes were denied, that it waits for an approval or an answer,
+# or that it cannot proceed) fails as agent_blocked with the failure code of what stopped it.
+tests = [
+  "crates/kordlet-worker/src/execute/agent.rs::a_blocked_final_message_is_read_conservatively_and_by_kind",
+  "crates/kordlet-worker/src/execute/agent.rs::an_implementation_whose_final_message_says_it_was_blocked_is_a_failure",
+]
 
 [[incident]]
 id = "sandbox-denial-without-edits"
 incident = "A session whose writes the sandbox denied made no edits and was reported as a completed step."
 correct = "A sandbox denial that produced no edits is a failure."
 checked = "invariant"
-held = "partly"
-gap = """
-A denial the CLI reports is classified env.sandbox_denied, and a step that changed nothing fails a template run's \
-worktree_diff verifier and every gate replay. In the parity pipeline an implement step that exits 0 with no edits \
-still goes on to test and review on its base."""
+held = "held"
+# A denial the CLI reports is classified env.sandbox_denied; a session that exits 0 and says its writes were denied
+# fails as agent_blocked (env.sandbox_denied); with flag change_required, one that exits 0 and says nothing fails as
+# no_source_change when its source is still its base; a template run's worktree_diff verifier and every gate replay
+# refuse a step that changed nothing.
 tests = [
   "crates/kordlet-exec/src/failure_map.rs::error_text_is_classified_like_v1",
+  "crates/kordlet-worker/src/execute/agent.rs::an_implementation_whose_final_message_says_it_was_blocked_is_a_failure",
+  "crates/kordlet-worker/src/execute/agent.rs::with_change_required_an_implementation_that_left_its_base_unchanged_is_a_failure",
   "crates/kordlet-domain/src/workflow/engine.rs::a_checkpoint_that_is_its_base_is_no_source_change",
   "crates/kordlet-eval/src/role.rs::only_admitted_cases_are_replayed_so_an_unchanged_base_never_scores",
 ]
+scenarios = ["worker/an-implementation-that-changed-nothing-is-not-tested-or-reviewed"]
 
 [[incident]]
 id = "unchanged-base"
 incident = "A step whose head was still its base commit was reported as a completed change."
 correct = "An unchanged base is not a completed change."
 checked = "invariant"
-held = "partly"
-gap = """
-Held by a template run's worktree_diff verifier and by the gate, which replays only cases whose base fails a check. \
-The parity pipeline keeps v1's behaviour: an implementation that changed nothing is tested and reviewed on its base \
-(conformance core/no-change-test-pins-the-review-commit)."""
+held = "held"
+# Flag change_required: the controller's claim tells the worker that an implementation whose source is still its base
+# is a failure (no_source_change, code.no_progress), so the parity pipeline never tests and reviews the unchanged base;
+# with the flag off it keeps v1's behaviour (conformance core/no-change-test-pins-the-review-commit). A template
+# run's worktree_diff verifier and the gate, which replays only cases whose base fails a check, hold it regardless.
 tests = [
+  "crates/kordlet-worker/src/execute/agent.rs::with_change_required_an_implementation_that_left_its_base_unchanged_is_a_failure",
+  "crates/kordlet-domain/src/claim.rs::change_required_rides_on_an_implement_claim_reply_only",
   "crates/kordlet-domain/src/workflow/engine.rs::a_checkpoint_that_is_its_base_is_no_source_change",
   "crates/kordlet-eval/src/role.rs::only_admitted_cases_are_replayed_so_an_unchanged_base_never_scores",
 ]
+scenarios = ["worker/an-implementation-that-changed-nothing-is-not-tested-or-reviewed"]
 
 [[incident]]
 id = "mocked-capture-labelled"
