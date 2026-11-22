@@ -2319,7 +2319,7 @@ mod tests {
         for id in ids {
             let c = rig
                 .ws
-                .prepare(&job(id, "implement", 1), &project(&rig), &rig.art)
+                .prepare(&job(id, "implement", 1), &project(rig), &rig.art)
                 .unwrap();
             made.push(c.path().to_path_buf());
             drop(c);
