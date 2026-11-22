@@ -40,13 +40,13 @@ use kordlet_exec::failure_map::render_v1;
 use kordlet_exec::registry::ExecutorConfig;
 use kordlet_exec::steer::SteerMode;
 use kordlet_net::LiveGrant;
-use kordlet_proc::sandbox::profile::SandboxLayer;
+use kordlet_proc::sandbox::profile::{SandboxLayer, SandboxProfile};
 use kordlet_targets::deploy::HealthGet;
 use kordlet_targets::worktree::bundle::{Artifact, ArtifactSource, UploadedArtifact};
 use kordlet_targets::worktree::checkout::{
     AppProjectRoot, Checkout, DEPENDENCY_EXCLUDES, Git, JobSpec, PinGuard, ProjectSpec, Workspace,
 };
-use kordlet_targets::worktree::deps::{CommandExec, CommandRequest};
+use kordlet_targets::worktree::deps::{Channel, CommandExec, CommandOutcome, CommandRequest, ExecError};
 use kordlet_targets::worktree::retention::{AdminState, admin_state};
 use kordlet_targets::worktree::sync::SourceSyncSpec;
 use kordlet_types::failure::{FailureClass, FailureCode};
@@ -396,6 +396,117 @@ pub type PostArtifact = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Syn
 /// An authenticated GET of a controller path: its body, `None` for a 404 ([`WorkerHost::kit_get`]).
 pub type KitGet = Arc<dyn Fn(&str) -> Result<Option<Vec<u8>>, String> + Send + Sync>;
 
+/// Makes the executor of a job's trusted commands under a Kordlet OS profile ([`WorkerHost::confined_exec`]).
+pub type ConfinedExec = Arc<dyn Fn(SandboxProfile) -> Arc<dyn CommandExec> + Send + Sync>;
+
+/// The places below a dependency cache where each project whose trusted commands run under Kordlet's OS profile keeps
+/// its own package-manager caches (`<state>/dependency-cache/confined/<project>`): such a command writes them, so they
+/// are never another project's, nor the ones an unconfined job's installs use.
+pub const CONFINED_TOOL_CACHES: &str = "confined";
+
+/// What [`WorkerHost::confined_exec`] is without the worker's binary: every command refused, never run unconfined.
+pub struct NoConfinedExec;
+
+impl CommandExec for NoConfinedExec {
+    fn run(
+        &self,
+        _req: &CommandRequest,
+        _on_line: &mut dyn FnMut(Channel, &str),
+        _cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<CommandOutcome, ExecError> {
+        Err(ExecError::Unavailable(
+            "no sandbox runner for trusted commands is configured".into(),
+        ))
+    }
+}
+
+/// Variables a confined command never inherits: on macOS they ask for the keychain, which the profile keeps out of
+/// reach (Node's `NODE_USE_SYSTEM_CA` then stops every `node` and `npm` at its start).
+const CONFINED_UNSET: &[&str] = if cfg!(target_os = "macos") {
+    &["NODE_USE_SYSTEM_CA"]
+} else {
+    &[]
+};
+
+/// A confined job's executor: the profile's runner, with the variables that name the job's own temporary directory
+/// and caches (and its egress proxy) on every command, under any the request sets itself, and without
+/// [`CONFINED_UNSET`].
+struct ConfinedCommands {
+    inner: Arc<dyn CommandExec>,
+    set: Vec<(String, String)>,
+}
+
+impl CommandExec for ConfinedCommands {
+    fn run(
+        &self,
+        req: &CommandRequest,
+        on_line: &mut dyn FnMut(Channel, &str),
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<CommandOutcome, ExecError> {
+        let mut req = req.clone();
+        for (name, value) in &self.set {
+            if !req.set.iter().any(|(n, _)| n == name) {
+                req.unset.retain(|n| n != name);
+                req.set.push((name.clone(), value.clone()));
+            }
+        }
+        for name in CONFINED_UNSET {
+            if !req.set.iter().any(|(n, _)| n == name) && !req.unset.iter().any(|n| n == name) {
+                req.unset.push((*name).to_string());
+            }
+        }
+        self.inner.run(&req, on_line, cancelled)
+    }
+}
+
+/// The trusted commands of one job: its runtime probes, dependency setup, test and evidence commands. When the
+/// enrollment's sessions run under Kordlet's OS profile (as [`modes::session_sandbox`] chooses it), so do these
+/// commands, since they run the code such a session wrote: a workspace-write profile on the worktree with the job's
+/// own temporary directory and caches, its evidence directory and its project's package-manager caches, every deny an
+/// agent session gets (the CLI homes, the worker's token file and state, every other worktree, relocated homes), the
+/// worktree's Git directories read-only, and network only through an egress proxy for the project's package mirrors
+/// (`egress.mirrors`), else loopback only. Every other enrollment (imported, bypass, the CLI's own tool sandbox)
+/// keeps v1's executor exactly. Held for the job: its places and proxy go when it ends.
+pub(crate) struct JobCommands {
+    exec: Arc<dyn CommandExec>,
+    /// The project's own package-manager caches ([`CONFINED_TOOL_CACHES`]), when confined.
+    tools: Option<PathBuf>,
+    /// The profile the commands run under, when confined.
+    profile: Option<SandboxProfile>,
+    /// The egress proxy's credential, redacted wherever a command's output goes.
+    secret: Option<String>,
+    _proxy: Option<kordlet_net::proxy::ProxyHandle>,
+    _temp: Option<modes::SessionTemp>,
+}
+
+impl JobCommands {
+    /// v1's executor, unconfined.
+    fn unconfined(exec: Arc<dyn CommandExec>) -> Self {
+        JobCommands {
+            exec,
+            tools: None,
+            profile: None,
+            secret: None,
+            _proxy: None,
+            _temp: None,
+        }
+    }
+
+    pub(crate) fn exec(&self) -> &dyn CommandExec {
+        self.exec.as_ref()
+    }
+
+    /// Whether the commands run under Kordlet's OS profile.
+    pub(crate) fn confined(&self) -> bool {
+        self.profile.is_some()
+    }
+
+    /// The worker's secrets with this job's own.
+    fn secrets(&self, worker: &[String]) -> Vec<String> {
+        worker.iter().cloned().chain(self.secret.iter().cloned()).collect()
+    }
+}
+
 /// Everything a job runs with besides its lease.
 pub struct WorkerHost {
     pub worker_id: String,
@@ -429,6 +540,9 @@ pub struct WorkerHost {
     /// How an upload waits between tries across a controller gap ([`PatientArtifacts`]).
     pub waiter: Arc<dyn Waiter>,
     pub exec: Arc<dyn CommandExec>,
+    /// The executor of a job's trusted commands when they run under Kordlet's OS profile ([`JobCommands`]): the worker's
+    /// binary runs them through its `sandbox-exec` helper. Without one ([`NoConfinedExec`]) such a command is refused.
+    pub confined_exec: ConfinedExec,
     pub clock: Arc<dyn Clock>,
     /// The clock the stall watchdog measures silence with (`Clock::monotonic_us`: awake time only, so a machine asleep
     /// is not a silent session); the host's clock unless a test sets its own.
@@ -507,6 +621,7 @@ impl WorkerHost {
             artifacts: parts.artifacts,
             waiter: Arc::new(RealWaiter),
             exec: parts.exec,
+            confined_exec: Arc::new(|_| Arc::new(NoConfinedExec)),
             stall_clock: parts.clock.clone(),
             clock: parts.clock,
             health: parts.health,
@@ -813,8 +928,26 @@ impl WorkerHost {
         let cancel = ctx.cancel.clone();
         let cancelled_fn = move || cancel.is_cancelled();
         let refs = self.secret_refs();
+        // The job's trusted commands run under Kordlet's OS profile when its sessions do. Such a command could rewrite
+        // the worktree's `.git` file, so from then on every Git command of the worker's in the worktree names the Git
+        // directory the worker made it with, checked first against the worker's own record of that file.
+        let commands = self
+            .job_commands(job, local, &cwd, checkout.owner())
+            .map_err(|e| e.to_result(None, &refs))?;
+        let _commands_pin = if commands.confined() {
+            let commons = self.git_commons(spec, local, checkout.owner());
+            let before = admin_state(&cwd, Some(&marker), &commons).map_err(|why| {
+                marker_changed(
+                    &format!("Job worktree's Git administration is not as the worker made it: {why}"),
+                    "reference_mismatch",
+                )
+            })?;
+            Some(git.pin(&cwd, &before.git_dir, &before.common_dir, true))
+        } else {
+            None
+        };
         let runtime = self
-            .prepare_runtime(job, &cwd, local, &cancelled_fn)
+            .prepare_runtime(job, &cwd, local, commands.exec(), &cancelled_fn)
             .map_err(|e| e.to_result(None, &refs))?;
         if let Some(rt) = runtime.as_ref().filter(|r| !r.ready) {
             let mut result = value_result(rt.failure_result());
@@ -828,7 +961,7 @@ impl WorkerHost {
         // The pin of a confined session's worktree to its checked Git directory, held for the rest of the job.
         let mut confined_pin: Option<PinGuard> = None;
         let mut result = match stage {
-            "test" => self.test_stage(job, ctx, local, &cwd, runtime.as_ref()),
+            "test" => self.test_stage(job, ctx, local, &cwd, runtime.as_ref(), &commands),
             "merge" => super::merge::execute(self, job, &emit),
             "deploy" => super::deploy::execute(self, job, &emit),
             _ => match &integration {
@@ -838,8 +971,16 @@ impl WorkerHost {
                 }
                 _ => {
                     let integration = integration.as_ref().map(|i| json!(i));
-                    let (result, python, pin) =
-                        self.agent_stage(job, ctx, local, &checkout, integration, &marker, runtime.as_ref())?;
+                    let (result, python, pin) = self.agent_stage(
+                        job,
+                        ctx,
+                        local,
+                        &checkout,
+                        integration,
+                        &marker,
+                        runtime.as_ref(),
+                        &commands,
+                    )?;
                     dependency_python = python;
                     confined_pin = pin;
                     result
@@ -951,6 +1092,7 @@ impl WorkerHost {
                 &mut result,
                 runtime.as_ref(),
                 dependency_python.as_deref(),
+                &commands,
                 &cancelled_fn,
             )? {
                 return Ok(early);
@@ -1017,12 +1159,141 @@ impl WorkerHost {
         Ok(env)
     }
 
+    /// The trusted commands of a job in `cwd` ([`JobCommands`]): confined when the enrollment's sessions run under
+    /// Kordlet's OS profile and the stage runs trusted commands (implement, test), else v1's executor. `owner` is the
+    /// owner's checkout the worktree belongs to, read like a session reads it.
+    pub(crate) fn job_commands(
+        &self,
+        job: &Job,
+        local: &Value,
+        cwd: &Path,
+        owner: Option<&Path>,
+    ) -> Result<JobCommands, StageError> {
+        let unconfined = || JobCommands::unconfined(self.exec.clone());
+        if !matches!(job.stage.as_str(), "implement" | "test") {
+            return Ok(unconfined());
+        }
+        // The layer an implementation session of this enrollment gets on this node; the mode does not change it.
+        let layer = modes::session_sandbox(
+            local,
+            self.imported,
+            "implement",
+            kordlet_exec::contract::SandboxMode::WorkspaceWrite,
+            cwd,
+            Vec::new(),
+            self.node,
+        )
+        .map(|s| s.layer);
+        if layer != Ok(SandboxLayer::KordletOs) {
+            return Ok(unconfined());
+        }
+        let refused = |what: &str| {
+            StageError::new(
+                &format!("The trusted commands' sandbox could not be prepared: {what}"),
+                "sandbox",
+                "sandbox",
+            )
+        };
+        let spec = &job.spec;
+        let temp = modes::SessionTemp::create(&self.state).map_err(|_| refused("its temporary directory"))?;
+        let project = spec.get("project").and_then(Value::as_str).unwrap_or_default();
+        if !crate::config::identifier_ok(project) {
+            return Err(refused("the project is not named"));
+        }
+        let tools = self
+            .state
+            .join("dependency-cache")
+            .join(CONFINED_TOOL_CACHES)
+            .join(project);
+        let mut writes: Vec<PathBuf> = Vec::new();
+        for name in kordlet_targets::worktree::deps::TOOL_CACHES {
+            let dir = tools.join(name);
+            kordlet_proc::private_dir(&dir).map_err(|_| refused("the project's package-manager caches"))?;
+            writes.push(dir);
+        }
+        writes.push(evidence::evidence_dir(&self.state, spec)?);
+        let git_roots: Vec<PathBuf> = [
+            Some(self.state.join("projects").join(project).join("mirror.git")),
+            local.get("root").and_then(Value::as_str).map(PathBuf::from),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let places = modes::SessionPlaces { temp, home: None };
+        let worker = modes::WorkerPlaces {
+            state: &self.state,
+            worktrees: &self.worktrees,
+            private: &self.private_files,
+        };
+        let env = |name: &str| std::env::var_os(name);
+        let mut profile = places.confine(
+            SandboxProfile::workspace_write(cwd, Vec::new()),
+            worker,
+            cwd,
+            owner,
+            &[],
+            &writes,
+            &git_roots,
+            &env,
+        );
+        let temp = places.temp;
+        let mut set: Vec<(String, String)> = Vec::new();
+        let temp_text = temp.path().to_string_lossy().into_owned();
+        for name in kordlet_proc::env::TEMP_NAMES {
+            set.push((name.to_string(), temp_text.clone()));
+        }
+        for (name, dir) in kordlet_proc::env::CACHE_NAMES {
+            set.push((name.to_string(), temp.path().join(dir).to_string_lossy().into_owned()));
+        }
+        // Network only for the project's package mirrors, through a proxy of this job's own; none named, loopback only.
+        let project_egress: crate::egress::ProjectEgress = local
+            .get("egress")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let (proxy, secret) = if project_egress.mirrors.is_empty() {
+            (None, None)
+        } else {
+            let list = crate::egress::for_phase(
+                crate::egress::EgressPhase::Gate,
+                &crate::egress::ProviderEgress::default(),
+                &project_egress,
+            );
+            let listener = kordlet_net::listen::tcp(
+                std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                kordlet_net::NetPolicy::new(),
+            )
+            .map_err(|_| refused("its egress proxy"))?;
+            let mut bytes = [0u8; 24];
+            kordlet_types::Entropy::fill(&mut kordlet_secrets::sign::OsEntropy, &mut bytes);
+            let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let handle = kordlet_net::proxy::serve_authenticated(listener, list, &self.grant, &token)
+                .map_err(|_| refused("its egress proxy"))?;
+            profile = crate::egress::confine(profile, &handle);
+            set.extend(crate::egress::env(&handle));
+            let secret = handle.credential().map(str::to_string);
+            (Some(handle), secret)
+        };
+        let exec: Arc<dyn CommandExec> = Arc::new(ConfinedCommands {
+            inner: (self.confined_exec)(profile.clone()),
+            set,
+        });
+        Ok(JobCommands {
+            exec,
+            tools: Some(tools),
+            profile: Some(profile),
+            secret,
+            _proxy: proxy,
+            _temp: Some(temp),
+        })
+    }
+
     /// Selects the runtime of an implementation or test job when the settings ask for it (v1 `_prepare_runtime`).
     fn prepare_runtime(
         &self,
         job: &Job,
         cwd: &Path,
         local: &Value,
+        exec: &dyn CommandExec,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<PreflightResult>, StageError> {
         let Some(settings) = preflight::settings_for(&job.stage, &self.runtime_preflight, local)? else {
@@ -1039,7 +1310,7 @@ impl WorkerHost {
             .map(PathBuf::from)
             .unwrap_or_default();
         let opts = preflight::AssessOpts {
-            exec: self.exec.as_ref(),
+            exec,
             env,
             home,
             platform: preflight::host_platform().to_string(),
@@ -1058,6 +1329,7 @@ impl WorkerHost {
         cwd: &'a Path,
         runtime: Option<&'a PreflightResult>,
         env: Vec<(String, String)>,
+        commands: &'a JobCommands,
         cancelled: &'a (dyn Fn() -> bool + Sync),
     ) -> StageInput<'a> {
         let emitter = ctx.emitter.clone();
@@ -1066,12 +1338,12 @@ impl WorkerHost {
             local,
             cwd,
             git: self.workspace.git(),
-            exec: self.exec.as_ref(),
+            exec: commands.exec(),
             env,
             runtime,
             emit: Arc::new(move |kind, data| emitter.emit(kind, data)),
             clock: self.clock.clone(),
-            secrets: self.secrets.clone(),
+            secrets: commands.secrets(&self.secrets),
             cancelled,
         }
     }
@@ -1088,9 +1360,11 @@ impl WorkerHost {
         result: &mut JobResult,
         runtime: Option<&PreflightResult>,
         dependency_python: Option<&str>,
+        commands: &JobCommands,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<JobResult>, JobResult> {
-        let refs = self.secret_refs();
+        let secrets = commands.secrets(&self.secrets);
+        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         let git = self.workspace.git();
         let recorded = data(result)
             .get("git")
@@ -1124,12 +1398,12 @@ impl WorkerHost {
                 self.clock.clone(),
                 &executable,
                 "evidence",
-                self.secrets.clone(),
+                secrets.clone(),
                 &evidence_feed_id(&job.id, index, self.clock.now().0),
             );
             let mut req = CommandRequest::new(executable.clone(), cwd, Duration::from_secs(120));
             req.set = env;
-            let outcome = self.exec.run(
+            let outcome = commands.exec().run(
                 &req,
                 &mut |_, line| {
                     tail.push(clip(&kordlet_secrets::redact::redact_with(line, &refs), 1000));
@@ -1212,6 +1486,7 @@ impl WorkerHost {
         local: &Value,
         cwd: &Path,
         runtime: Option<&PreflightResult>,
+        commands: &JobCommands,
     ) -> JobResult {
         let refs = self.secret_refs();
         let env = match self.command_env(job, local, Some(cwd), runtime) {
@@ -1220,12 +1495,13 @@ impl WorkerHost {
         };
         let cancel = ctx.cancel.clone();
         let cancelled_fn = move || cancel.is_cancelled();
-        let input = self.stage_input(job, ctx, local, cwd, runtime, env, &cancelled_fn);
+        let input = self.stage_input(job, ctx, local, cwd, runtime, env, commands, &cancelled_fn);
         let cache = self.state.join("dependency-cache");
         let scope = DependencyScope {
             worktrees: &self.worktrees,
             cache: &cache,
             owner_worktree: false,
+            tools: commands.tools.as_deref(),
         };
         run_test_stage(&input, &scope)
     }
@@ -1613,6 +1889,7 @@ impl WorkerHost {
         integration: Option<Value>,
         marker: &[u8],
         runtime: Option<&PreflightResult>,
+        commands: &JobCommands,
     ) -> Result<(JobResult, Option<String>, Option<PinGuard>), JobResult> {
         let spec = &job.spec;
         let stage = job.stage.as_str();
@@ -1706,12 +1983,13 @@ impl WorkerHost {
             let env = self
                 .command_env(job, local, None, runtime)
                 .map_err(|e| e.to_result(runtime, &refs))?;
-            let input = self.stage_input(job, ctx, local, cwd, runtime, env, &cancelled_fn);
+            let input = self.stage_input(job, ctx, local, cwd, runtime, env, commands, &cancelled_fn);
             let cache = self.state.join("dependency-cache");
             let scope = DependencyScope {
                 worktrees: &self.worktrees,
                 cache: &cache,
                 owner_worktree: false,
+                tools: commands.tools.as_deref(),
             };
             match super::command_stage::prepare_dependencies(&input, &scope) {
                 Ok(Some((receipt, python))) => {
@@ -5700,6 +5978,416 @@ pub(crate) mod tests {
         assert_eq!(result["ok"], true, "{result}");
         assert_eq!(result["data"]["git"]["head"], rig.repo.head());
         assert_eq!(rig.drivers.made.load(Ordering::SeqCst), 0);
+    }
+
+    /// Runs a confined job's commands under their profile without the `kordlet` binary, through `sandbox-exec` as the
+    /// helper does on macOS. Elsewhere `None`: Landlock is applied only by the helper, so the live checks below run on
+    /// macOS and compile on Linux.
+    fn seatbelt_commands() -> Option<ConfinedExec> {
+        struct Seatbelt(SandboxProfile);
+        impl kordlet_proc::run::Runner for Seatbelt {
+            fn run(
+                &self,
+                cmd: &kordlet_proc::run::BoundedCommand,
+                sink: &mut dyn kordlet_proc::run::OutputSink,
+                cancel: &kordlet_proc::run::CancelToken,
+            ) -> Result<kordlet_proc::run::RunResult, kordlet_proc::run::RunError> {
+                let seatbelt = kordlet_proc::sandbox::macos::command(&self.0, &cmd.argv);
+                let mut wrapped = cmd.clone();
+                wrapped.argv = std::iter::once(seatbelt.get_program().to_os_string())
+                    .chain(seatbelt.get_args().map(|a| a.to_os_string()))
+                    .collect();
+                kordlet_proc::run::Runner::run(&kordlet_proc::run::SystemRunner, &wrapped, sink, cancel)
+            }
+        }
+        if !cfg!(target_os = "macos") || !kordlet_proc::sandbox::macos::supported() {
+            eprintln!("skipped: the live check needs Seatbelt");
+            return None;
+        }
+        Some(Arc::new(|profile: SandboxProfile| {
+            let exec: Arc<dyn CommandExec> = Arc::new(kordlet_targets::worktree::deps::ProcExec::new(
+                Arc::new(Seatbelt(profile)),
+                kordlet_proc::EnvSpec::InheritStripped,
+            ));
+            exec
+        }))
+    }
+
+    /// Records each trusted command and runs none (every one passes).
+    #[derive(Default)]
+    struct RecordingExec(Mutex<Vec<CommandRequest>>);
+
+    impl CommandExec for RecordingExec {
+        fn run(
+            &self,
+            req: &CommandRequest,
+            _on_line: &mut dyn FnMut(Channel, &str),
+            _cancelled: &(dyn Fn() -> bool + Sync),
+        ) -> Result<CommandOutcome, ExecError> {
+            self.0.lock().unwrap().push(req.clone());
+            Ok(CommandOutcome {
+                returncode: Some(0),
+                error: None,
+                duration_s: 0.0,
+            })
+        }
+    }
+
+    // SANDBOX-COMMANDS-01: a confined enrollment's trusted test command runs the code its session wrote, so it runs
+    // under the session's OS profile: it reads no planted secret outside its places (the worker's state, its token
+    // file, another card's worktree) and writes nothing outside its worktree, its own temporary directory and its
+    // evidence directory. Before, it ran as the worker with the worker's whole reach.
+    #[test]
+    fn a_confined_enrollments_test_command_reads_no_secret_outside_its_places_and_writes_only_its_own() {
+        let Some(seatbelt) = seatbelt_commands() else {
+            return;
+        };
+        let outside = tempfile::tempdir().unwrap();
+        let token = outside.path().join("worker-token");
+        std::fs::write(&token, TOKEN).unwrap();
+        let script = r#"
+            fail=0
+            for secret in "$1" "$2" "$3"; do
+                if cat "$secret" >/dev/null 2>&1; then echo "read $secret"; fail=1; fi
+            done
+            if echo x > "$4" 2>/dev/null; then echo "wrote $4"; fail=1; fi
+            echo x > probe.txt || { echo "no write in the worktree"; fail=1; }
+            echo x > "$TMPDIR/probe" || { echo "no write in the temporary directory"; fail=1; }
+            echo x > "$KORDLET_EVIDENCE_DIR/receipt.json" || { echo "no write in the evidence directory"; fail=1; }
+            case "$TMPDIR" in "$5"/session-tmp/*) ;; *) echo "TMPDIR is $TMPDIR"; fail=1 ;; esac
+            exit $fail
+        "#;
+        let rig = rig(Script::default(), |host| {
+            confined(host);
+            // v1's executor runs the command for real, as the worker's binary does.
+            host.exec = Arc::new(kordlet_targets::worktree::deps::ProcExec::default());
+            host.confined_exec = seatbelt.clone();
+            host.private_files = vec![token.clone()];
+        });
+        let state = std::fs::canonicalize(&rig.host.state).unwrap();
+        std::fs::write(state.join("planted-secret"), CANARY).unwrap();
+        let other = rig.host.worktrees.join("cards/other-card");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("secret"), CANARY).unwrap();
+        let written = outside.path().join("written-outside");
+        let command = json!([[
+            "/bin/sh",
+            "-c",
+            script,
+            "probe",
+            state.join("planted-secret"),
+            token,
+            other.join("secret"),
+            written,
+            rig.host.state
+        ]]);
+        let mut projects = rig.host.projects();
+        projects.get_mut("demo").unwrap()["test_commands"] = command.clone();
+        rig.host.set_projects(projects);
+        let result = rig.run(rig.job("test", json!({"project_config": {"test_commands": command}})));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["data"]["commands"][0]["returncode"], 0, "{result}");
+        assert!(!written.exists());
+        rig.scan(CANARY);
+        // Its own temporary directory goes when the job ends.
+        let temps: Vec<_> = std::fs::read_dir(state.join(modes::SESSION_TMP))
+            .map(|d| d.flatten().collect())
+            .unwrap_or_default();
+        assert!(temps.is_empty(), "{temps:?}");
+    }
+
+    // SANDBOX-COMMANDS-01: a confined implementation's enrolled evidence command runs after its session, on what the
+    // session wrote, under the same profile: it reads no planted secret of the worker's and writes its evidence
+    // directory, not outside.
+    #[test]
+    fn a_confined_implementations_evidence_command_reads_no_secret_of_the_workers() {
+        let Some(seatbelt) = seatbelt_commands() else {
+            return;
+        };
+        let outside = tempfile::tempdir().unwrap();
+        let written = outside.path().join("written-outside");
+        let script = r#"
+            if cat "$1" >/dev/null 2>&1; then echo "read $1"; exit 1; fi
+            if echo x > "$2" 2>/dev/null; then echo "wrote $2"; exit 1; fi
+            echo '{}' > "$KORDLET_EVIDENCE_DIR/receipt.json"
+        "#;
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented.".into(),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            |host| {
+                confined(host);
+                host.exec = Arc::new(kordlet_targets::worktree::deps::ProcExec::default());
+                host.confined_exec = seatbelt.clone();
+            },
+        );
+        let state = std::fs::canonicalize(&rig.host.state).unwrap();
+        std::fs::write(state.join("planted-secret"), CANARY).unwrap();
+        let mut projects = rig.host.projects();
+        projects.get_mut("demo").unwrap()["evidence_commands"] =
+            json!([["/bin/sh", "-c", script, "probe", state.join("planted-secret"), written]]);
+        rig.host.set_projects(projects);
+        let result = rig.run(rig.job("implement", json!({})));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["data"]["evidence_commands"][0]["returncode"], 0, "{result}");
+        assert!(!written.exists());
+        rig.scan(CANARY);
+    }
+
+    // SANDBOX-COMMANDS-01: an imported enrollment, a bypass one and one on a node that cannot apply Kordlet's profile
+    // keep v1's executor exactly: the same request, no variable of a confined job's, and no profile is ever made.
+    #[test]
+    fn an_unconfined_enrollments_command_is_unchanged() {
+        type Tune = fn(&mut WorkerHost);
+        let variants: [(&str, Tune); 3] = [
+            ("imported", |_| {}),
+            ("bypass", |host| {
+                confined(host);
+                let mut projects = host.projects();
+                projects.get_mut("demo").unwrap()["sandbox"] = json!("bypass");
+                host.set_projects(projects);
+            }),
+            ("unsupported", |host| host.imported = false),
+        ];
+        let mut seen: Vec<Vec<String>> = Vec::new();
+        for (name, tune) in variants {
+            let exec = Arc::new(RecordingExec::default());
+            let made = Arc::new(AtomicUsize::new(0));
+            let rig = rig(Script::default(), |host| {
+                tune(host);
+                host.exec = exec.clone();
+                let made = made.clone();
+                host.confined_exec = Arc::new(move |_| {
+                    made.fetch_add(1, Ordering::SeqCst);
+                    Arc::new(NoConfinedExec)
+                });
+            });
+            let result = rig.run(rig.job("test", json!({"project_config": {"test_commands": [["true"]]}})));
+            assert_eq!(result["ok"], true, "{name}: {result}");
+            assert_eq!(made.load(Ordering::SeqCst), 0, "{name}");
+            let calls = exec.0.lock().unwrap().clone();
+            assert_eq!(calls.len(), 1, "{name}");
+            assert_eq!(calls[0].argv, ["true"], "{name}");
+            assert!(calls[0].unset.is_empty(), "{name}");
+            let names: Vec<String> = calls[0].set.iter().map(|(n, _)| n.clone()).collect();
+            assert!(names.iter().all(|n| n.starts_with("KORDLET_")), "{name}: {names:?}");
+            seen.push(names);
+        }
+        assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
+    }
+
+    // SANDBOX-COMMANDS-01: a confined job's command gets v1's request plus the variables that name the job's own
+    // temporary directory and caches, under the profile the worker made for the job: writes in its worktree, its own
+    // places and its project's package-manager caches, the worker's state, worktree root and token file denied, and
+    // no network beyond loopback when the project names no package mirror.
+    #[test]
+    fn a_confined_jobs_command_names_its_own_places_under_the_jobs_profile() {
+        let exec = Arc::new(RecordingExec::default());
+        let profiles: Arc<Mutex<Vec<SandboxProfile>>> = Arc::default();
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("worker-token");
+        std::fs::write(&token, TOKEN).unwrap();
+        let rig = rig(Script::default(), |host| {
+            confined(host);
+            host.private_files = vec![token.clone()];
+            let (exec, profiles) = (exec.clone(), profiles.clone());
+            host.confined_exec = Arc::new(move |profile| {
+                profiles.lock().unwrap().push(profile);
+                exec.clone()
+            });
+        });
+        let result = rig.run(rig.job("test", json!({"project_config": {"test_commands": [["true"]]}})));
+        assert_eq!(result["ok"], true, "{result}");
+        let calls = exec.0.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].argv, ["true"]);
+        let var = |name: &str| {
+            calls[0]
+                .set
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| PathBuf::from(v))
+        };
+        let temp = var("TMPDIR").expect("its own temporary directory");
+        assert!(temp.starts_with(rig.host.state.join(modes::SESSION_TMP)), "{temp:?}");
+        assert!(!temp.exists(), "it goes when the job ends");
+        for name in ["TMP", "TEMP"] {
+            assert_eq!(var(name).as_ref(), Some(&temp), "{name}");
+        }
+        assert_eq!(var("XDG_CACHE_HOME"), Some(temp.join("cache")));
+        assert_eq!(var("npm_config_cache"), Some(temp.join("npm-cache")));
+        assert!(var("HTTPS_PROXY").is_none(), "no proxy without a package mirror");
+        assert!(
+            calls[0].set.iter().any(|(n, _)| n == "KORDLET_EVIDENCE_DIR"),
+            "v1's variables stay"
+        );
+        assert_eq!(calls[0].unset, CONFINED_UNSET);
+        let profiles = profiles.lock().unwrap().clone();
+        assert_eq!(profiles.len(), 1, "one profile for the job");
+        let profile = &profiles[0];
+        assert_eq!(profile.net, kordlet_proc::sandbox::profile::NetPolicy::LoopbackOnly);
+        assert!(profile.loopback_ports.is_empty());
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap();
+        let workspace = profile.writable().unwrap()[0].clone();
+        assert!(workspace.starts_with(&rig.host.worktrees), "{workspace:?}");
+        for denied in [real(&rig.host.state), real(&rig.host.worktrees), real(&token)] {
+            assert!(profile.deny_paths.contains(&denied), "{denied:?}");
+        }
+        let tools = rig.host.state.join("dependency-cache/confined/demo");
+        let roots = profile.session_roots();
+        for name in kordlet_targets::worktree::deps::TOOL_CACHES {
+            assert!(roots.contains(&tools.join(name)), "{name}: {roots:?}");
+        }
+        assert!(roots.contains(&temp), "{roots:?}");
+        assert!(
+            roots.iter().any(|r| r.starts_with(rig.host.state.join("evidence"))),
+            "{roots:?}"
+        );
+        assert!(profile.cli_home_root().is_none(), "no CLI home for a command");
+    }
+
+    // SANDBOX-COMMANDS-01: a project that names its package mirrors (`egress.mirrors`) gets them, and nothing else,
+    // through an egress proxy of the job's own: its port is the only one the profile opens, its variables reach the
+    // command, and its credential is one of the job's secrets.
+    #[test]
+    fn a_confined_jobs_commands_reach_the_projects_mirrors_through_a_proxy_of_their_own() {
+        let exec = Arc::new(RecordingExec::default());
+        let profiles: Arc<Mutex<Vec<SandboxProfile>>> = Arc::default();
+        let rig = rig(Script::default(), |host| {
+            confined(host);
+            let mut projects = host.projects();
+            projects.get_mut("demo").unwrap()["egress"] =
+                json!({"mirrors": [{"host": "registry.example.com", "port": 443}]});
+            host.set_projects(projects);
+            let (seen, made) = (exec.clone(), profiles.clone());
+            host.confined_exec = Arc::new(move |profile| {
+                made.lock().unwrap().push(profile);
+                seen.clone()
+            });
+        });
+        let host = rig.host.clone();
+        let local = host.project("demo").unwrap();
+        let cwd = host.worktrees.join("cards/run-1");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let job = Job {
+            id: "job-1".into(),
+            stage: "implement".into(),
+            spec: rig.job("implement", json!({})),
+        };
+        let commands = host.job_commands(&job, &local, &cwd, None).unwrap();
+        let secret = commands.secret.clone().expect("the proxy's credential");
+        assert!(commands.secrets(&[]).contains(&secret));
+        let req = CommandRequest::new(vec!["true".into()], &cwd, Duration::from_secs(5));
+        commands.exec().run(&req, &mut |_, _| {}, &|| false).unwrap();
+        let call = exec.0.lock().unwrap()[0].clone();
+        let proxy = call
+            .set
+            .iter()
+            .find(|(n, _)| n == "HTTPS_PROXY")
+            .map(|(_, v)| v.clone());
+        let proxy = proxy.expect("the proxy's address");
+        assert!(proxy.contains(&secret) && proxy.contains("127.0.0.1"), "{proxy}");
+        let profile = profiles.lock().unwrap()[0].clone();
+        assert_eq!(profile.net, kordlet_proc::sandbox::profile::NetPolicy::LoopbackOnly);
+        assert_eq!(profile.loopback_ports.len(), 1);
+        assert!(proxy.ends_with(&format!(":{}", profile.loopback_ports[0])), "{proxy}");
+    }
+
+    // SANDBOX-COMMANDS-01: a confined job's dependency setup still installs under the profile. A fake npm named by an
+    // explicit `PATH` writes its project's own package-manager cache, the job's temporary directory and the worktree,
+    // and can neither read a planted secret in the worker's state nor write the worker's shared cache.
+    #[cfg(unix)]
+    #[test]
+    fn a_confined_jobs_dependency_setup_installs_with_its_projects_own_caches() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(seatbelt) = seatbelt_commands() else {
+            return;
+        };
+        let rig = rig(Script::default(), |host| {
+            confined(host);
+            host.confined_exec = seatbelt.clone();
+        });
+        let host = rig.host.clone();
+        let state = std::fs::canonicalize(&host.state).unwrap();
+        std::fs::write(state.join("planted-secret"), CANARY).unwrap();
+        let shared = state.join("dependency-cache/npm-cache");
+        std::fs::create_dir_all(&shared).unwrap();
+        let bin = rig.dir.path().join("toolchain/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let npm = bin.join("npm");
+        std::fs::write(
+            &npm,
+            format!(
+                r#"#!/bin/sh
+fail=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in --prefix) prefix="$2"; shift ;; --cache) cache="$2"; shift ;; esac
+    shift
+done
+if cat '{secret}' >/dev/null 2>&1; then echo "read the planted secret"; fail=1; fi
+if echo x > '{shared}/poisoned' 2>/dev/null; then echo "wrote the shared cache"; fail=1; fi
+echo x > "$cache/index" || {{ echo "no write in $cache"; fail=1; }}
+echo x > "$TMPDIR/npm-tmp" || {{ echo "no write in $TMPDIR"; fail=1; }}
+mkdir -p "$prefix/node_modules/dep" || {{ echo "no write in $prefix"; fail=1; }}
+exit $fail
+"#,
+                secret = state.join("planted-secret").display(),
+                shared = shared.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cwd = host.worktrees.join("cards/run-1");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join(".git"), "gitdir: /nonexistent/worktrees/run-1\n").unwrap();
+        std::fs::write(cwd.join("package.json"), r#"{"devDependencies": {"dep": "1.0.0"}}"#).unwrap();
+        std::fs::write(
+            cwd.join("package-lock.json"),
+            r#"{"lockfileVersion": 3, "packages": {}}"#,
+        )
+        .unwrap();
+        let local =
+            json!({"root": rig.repo.path(), "auto_install_dependencies": true, "test_commands": [["npm", "test"]]});
+        let job = Job {
+            id: "job-1".into(),
+            stage: "test".into(),
+            spec: rig.job("test", json!({"project_config": {"auto_install_dependencies": true}})),
+        };
+        let commands = host.job_commands(&job, &local, &cwd, None).unwrap();
+        assert!(commands.confined());
+        let tools = commands.tools.clone().unwrap();
+        assert_eq!(tools, host.state.join("dependency-cache/confined/demo"));
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let input = StageInput {
+            job: &job.spec,
+            local: &local,
+            cwd: &cwd,
+            git: host.workspace.git(),
+            exec: commands.exec(),
+            env: vec![("PATH".into(), path)],
+            runtime: None,
+            emit: Arc::new(|_: &str, _: Value| {}),
+            clock: host.clock.clone(),
+            secrets: Vec::new(),
+            cancelled: &|| false,
+        };
+        let cache = host.state.join("dependency-cache");
+        let scope = DependencyScope {
+            worktrees: &host.worktrees,
+            cache: &cache,
+            owner_worktree: false,
+            tools: commands.tools.as_deref(),
+        };
+        let (receipt, _) = super::super::command_stage::prepare_dependencies(&input, &scope)
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .expect("a receipt");
+        assert_eq!(receipt["packages"][0]["status"], "installed", "{receipt}");
+        assert!(tools.join("npm-cache/index").is_file());
+        assert!(cwd.join("node_modules/dep").is_dir());
+        assert!(!shared.join("poisoned").exists());
     }
 
     #[test]

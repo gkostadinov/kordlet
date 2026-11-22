@@ -872,7 +872,14 @@ pub struct Prepare<'a> {
     /// The runtime preflight's resolver for JavaScript tools, when a runtime is ready.
     pub command_resolver: Option<&'a Resolver<'a>>,
     pub python_executable: Option<String>,
+    /// Where the package managers keep their caches (`npm-cache`, `corepack-cache`, `yarn-cache`, `pnpm-store`):
+    /// `None` keeps v1's, the dependency cache itself. A job whose trusted commands run under Kordlet's OS profile
+    /// names its project's own directory, the only one of them its installs may write.
+    pub tools: Option<PathBuf>,
 }
+
+/// The package managers' cache directories below [`Prepare::tools`].
+pub const TOOL_CACHES: &[&str] = &["npm-cache", "corepack-cache", "yarn-cache", "pnpm-store"];
 
 fn digest_files(files: &[PathBuf], root: &Path) -> Result<std::collections::BTreeMap<String, String>, DependencyError> {
     let mut out = std::collections::BTreeMap::new();
@@ -1025,7 +1032,8 @@ fn prepare_inner(root: &Path, trusted: &[Vec<String>], state: &Path, opts: &Prep
     } else {
         Map::new()
     };
-    let st = |name: &str| state.join(name).to_string_lossy().into_owned();
+    let tools = opts.tools.as_deref().unwrap_or(state);
+    let st = |name: &str| tools.join(name).to_string_lossy().into_owned();
     let mut set: Vec<(String, String)> = opts.env.clone();
     let unset: Vec<String> = ["PIP_TARGET", "PIP_PREFIX", "PIP_USER", "PYTHONHOME", "PYTHONPATH"]
         .iter()
@@ -1343,6 +1351,7 @@ mod tests {
             secrets: vec![],
             command_resolver: Some(&|argv: &[String]| Ok(argv.to_vec())),
             python_executable: None,
+            tools: None,
         };
         prepare(root, &[vec!["npm".into(), "test".into()]], state, &opts)
     }
@@ -1376,6 +1385,62 @@ mod tests {
         let second = run(&root, &state, &exec).unwrap();
         assert_eq!(second["packages"][0]["status"], "cached");
         assert_eq!(exec.calls.lock().unwrap().len(), 1);
+    }
+
+    // SANDBOX-COMMANDS-01: a job whose commands run under Kordlet's OS profile names its project's own package-manager
+    // caches; the record of what was installed stays in the worker's dependency cache, and without them v1's paths stay.
+    #[test]
+    fn the_package_managers_caches_move_only_when_named() {
+        let (dir, root) = worktree();
+        npm_project(&root);
+        let exec = installer();
+        let state = dir.path().join("state");
+        let tools = dir.path().join("project-tools");
+        let opts = Prepare {
+            warm_npm: None,
+            exec: &exec,
+            cancelled: &|| false,
+            emit: &|_, _| {},
+            env: vec![],
+            secrets: vec![],
+            command_resolver: Some(&|argv: &[String]| Ok(argv.to_vec())),
+            python_executable: None,
+            tools: Some(tools.clone()),
+        };
+        prepare(&root, &[vec!["npm".into(), "test".into()]], &state, &opts).unwrap();
+        let call = exec.calls.lock().unwrap()[0].clone();
+        let at = |name: &str| tools.join(name).to_string_lossy().into_owned();
+        assert!(
+            call.argv.ends_with(&["--cache".to_string(), at("npm-cache")]),
+            "{:?}",
+            call.argv
+        );
+        for (name, dir) in [
+            ("npm_config_cache", "npm-cache"),
+            ("COREPACK_HOME", "corepack-cache"),
+            ("YARN_CACHE_FOLDER", "yarn-cache"),
+        ] {
+            assert!(
+                call.set.contains(&(name.to_string(), at(dir))),
+                "{name}: {:?}",
+                call.set
+            );
+        }
+        assert!(
+            std::fs::read_dir(&state)
+                .unwrap()
+                .any(|e| e.unwrap().path().extension().is_some_and(|x| x == "json")),
+            "the install record stays in the dependency cache"
+        );
+        let (dir, root) = worktree();
+        npm_project(&root);
+        let exec = installer();
+        let state = dir.path().join("state");
+        run(&root, &state, &exec).unwrap();
+        let call = exec.calls.lock().unwrap()[0].clone();
+        let v1 = state.join("npm-cache").to_string_lossy().into_owned();
+        assert!(call.argv.ends_with(&["--cache".to_string(), v1.clone()]));
+        assert!(call.set.contains(&("npm_config_cache".to_string(), v1)));
     }
 
     #[test]
@@ -1504,6 +1569,7 @@ mod tests {
             secrets: vec![],
             command_resolver: None,
             python_executable: None,
+            tools: None,
         };
         let err = prepare(
             &root,

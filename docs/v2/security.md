@@ -115,6 +115,21 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   Services' opening (`open`, an application, a `.command` file), its registering of applications and default handlers
   (`com.apple.lsd.modifydb`) and Apple events are denied, while its database stays readable for developer tools. On macOS Claude Code's own cache (`~/Library/Caches/claude-cli-nodejs`) stays
   unwritable; the CLI runs without it. Bypass and the CLI's own tool sandbox are unchanged.
+- **Trusted commands run under the same profile.** A project's test commands, evidence commands, dependency setup
+  and runtime probes run the code a session wrote (a `conftest.py`, a test script, a planted `node_modules/.bin`),
+  so on an enrollment whose sessions run under Kordlet's OS profile they run under it too: writes only in the job's
+  worktree, a temporary directory of the job's own (named by `TMPDIR`, `TMP`, `TEMP`, with private caches named by
+  `XDG_CACHE_HOME` and `npm_config_cache`), its evidence directory and its project's own package-manager caches
+  (`dependency-cache/confined/<project>`, never another project's, nor the ones an unconfined job's installs use);
+  every deny a session gets (the CLI homes, the worker's token file, state directory and other worktrees, relocated
+  homes); the worktree's Git directories read-only; and network only through an egress proxy of the job's own for
+  the project's package mirrors (`egress.mirrors`), else loopback only, so an install that needs the registry needs
+  its mirror listed. From the job's start every Git command of the worker's in that worktree names the Git directory
+  it made it with, checked against its own record of the `.git` file first, since such a command could rewrite that
+  file. The command's environment, argv and receipts are v1's, except that on macOS it does not inherit
+  `NODE_USE_SYSTEM_CA` (Node would ask the keychain, which the profile keeps out of reach, and stop). Imported and bypass enrollments, and one whose
+  sessions run under the CLI's own tool sandbox, keep v1's unconfined commands. Merge and deploy commands are never
+  confined: they need the owner's credentials and network.
 - **Constructed environment.** Agent processes start from an empty environment plus an allowlist (`PATH`, locale,
   the project's declared variables, `KORDLET_*` metadata). Provider keys and other key-shaped variables are removed.
 - **Egress.** Each phase gets a host allowlist enforced by a loopback CONNECT proxy, because OS sandboxes cannot
