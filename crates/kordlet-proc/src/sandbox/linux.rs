@@ -21,7 +21,11 @@
 //! never a Unix socket: Landlock does not govern `connect` to a socket bound to a path, and every such socket of the
 //! worker's user (its systemd user manager and D-Bus session bus, so `systemd-run --user`; a tmux or screen server; an
 //! SSH or GPG agent; a container engine) would run code outside the sandbox. Its seccomp filter
-//! ([`unix_socket_filter`]) refuses `socket(AF_UNIX, …)` and `io_uring_setup` with `EACCES`; `socketpair` stays. Where
+//! ([`unix_socket_filter`]) lets `socket` make only a TCP stream (IPv4 or IPv6) or a netlink socket, so no Unix socket,
+//! no UDP (Landlock does not filter it: DNS or any datagram to any host), no ICMP and no raw socket, and refuses
+//! `io_uring_setup`, with `EACCES`; `socketpair` stays. What remains: Landlock filters TCP by port, not by address, so
+//! a TCP stream may connect to any host on the egress proxy's (random, per session) port; seccomp cannot read the
+//! address `connect` is given. Where
 //! the kernel has Landlock ABI 6, every profile also scopes abstract Unix sockets and signals to the session's own
 //! domain ([`scopes`]): no abstract socket of a process outside it, no signal to one. Every profile makes the session's
 //! first process a child subreaper (`PR_SET_CHILD_SUBREAPER`, kept across `exec`), so a process its tools orphan or
@@ -66,6 +70,8 @@ pub const BPF_JEQ_K: u16 = 0x15;
 pub const BPF_JGE_K: u16 = 0x35;
 /// `BPF_RET | BPF_K`.
 pub const BPF_RET_K: u16 = 0x06;
+/// `BPF_ALU | BPF_AND | BPF_K`.
+pub const BPF_AND_K: u16 = 0x54;
 /// `SECCOMP_RET_KILL_PROCESS`.
 pub const RET_KILL_PROCESS: u32 = 0x8000_0000;
 /// `SECCOMP_RET_ERRNO`, the errno in the low bits.
@@ -76,6 +82,17 @@ pub const RET_ALLOW: u32 = 0x7fff_0000;
 pub const EACCES: u32 = 13;
 /// `AF_UNIX`.
 pub const AF_UNIX: u32 = 1;
+/// `AF_INET`.
+pub const AF_INET: u32 = 2;
+/// `AF_INET6`.
+pub const AF_INET6: u32 = 10;
+/// `AF_NETLINK`.
+pub const AF_NETLINK: u32 = 16;
+/// `SOCK_STREAM`.
+pub const SOCK_STREAM: u32 = 1;
+/// The flag bits `socket` takes in its type argument (`SOCK_NONBLOCK`, `SOCK_CLOEXEC`), masked off before the type is
+/// compared.
+pub const SOCK_FLAGS: u32 = 0o4000 | 0o2_000_000;
 /// `io_uring_setup`, the same number on x86-64 and arm64.
 pub const SYS_IO_URING_SETUP: u32 = 425;
 /// x32 system calls carry this bit; none is allowed through.
@@ -85,34 +102,51 @@ pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 pub const SECCOMP_NR: u32 = 0;
 pub const SECCOMP_ARCH: u32 = 4;
 pub const SECCOMP_ARG0_LOW: u32 = 16;
+/// The low half of the second argument.
+pub const SECCOMP_ARG1_LOW: u32 = 24;
 
 fn insn(code: u16, jt: u8, jf: u8, k: u32) -> Insn {
     Insn { code, jt, jf, k }
 }
 
 /// The seccomp program of a session with network, for the architecture `arch` (its `AUDIT_ARCH_*`) whose `socket`
-/// call is `socket_nr`: another architecture is stopped; `socket` of the `AF_UNIX` family, `io_uring_setup` (whose
-/// rings can make a socket without the `socket` call) and any x32 call answer `EACCES`; every other call is allowed,
-/// `socket` of the other families and `socketpair` (whose two ends reach nothing outside) among them.
+/// call is `socket_nr`: another architecture is stopped; `io_uring_setup` (whose rings can make a socket without the
+/// `socket` call) and any x32 call answer `EACCES`; `socket` is allowed only for a TCP stream (`AF_INET` or
+/// `AF_INET6` with `SOCK_STREAM`, its flag bits masked off), which Landlock then lets connect to the egress proxy's
+/// port only, and for `AF_NETLINK` (the kernel's own routing and device tables, which reach nothing off the host and
+/// which the C library reads for the interface list); every other family and type (a Unix socket, UDP, ICMP, a raw or
+/// packet socket) answers `EACCES`. Every other call is allowed, `socketpair` (whose two ends reach nothing outside)
+/// among them.
 pub fn unix_socket_program(arch: u32, socket_nr: u32) -> Vec<Insn> {
     vec![
-        insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARCH),
-        insn(BPF_JEQ_K, 1, 0, arch),
-        insn(BPF_RET_K, 0, 0, RET_KILL_PROCESS),
-        insn(BPF_LD_W_ABS, 0, 0, SECCOMP_NR),
-        insn(BPF_JGE_K, 5, 0, X32_SYSCALL_BIT),
-        insn(BPF_JEQ_K, 4, 0, SYS_IO_URING_SETUP),
-        insn(BPF_JEQ_K, 0, 2, socket_nr),
-        insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG0_LOW),
-        insn(BPF_JEQ_K, 1, 0, AF_UNIX),
-        insn(BPF_RET_K, 0, 0, RET_ALLOW),
-        insn(BPF_RET_K, 0, 0, RET_ERRNO | EACCES),
+        /* 0 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARCH),
+        /* 1 */ insn(BPF_JEQ_K, 1, 0, arch),
+        /* 2 */ insn(BPF_RET_K, 0, 0, RET_KILL_PROCESS),
+        /* 3 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_NR),
+        /* 4 */ insn(BPF_JGE_K, 10, 0, X32_SYSCALL_BIT),
+        /* 5 */ insn(BPF_JEQ_K, 9, 0, SYS_IO_URING_SETUP),
+        /* 6 */ insn(BPF_JEQ_K, 0, 7, socket_nr),
+        /* 7 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG0_LOW),
+        /* 8 */ insn(BPF_JEQ_K, 5, 0, AF_NETLINK),
+        /* 9 */ insn(BPF_JEQ_K, 1, 0, AF_INET),
+        /* 10 */ insn(BPF_JEQ_K, 0, 4, AF_INET6),
+        /* 11 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG1_LOW),
+        /* 12 */ insn(BPF_AND_K, 0, 0, !SOCK_FLAGS),
+        /* 13 */ insn(BPF_JEQ_K, 0, 1, SOCK_STREAM),
+        /* 14 */ insn(BPF_RET_K, 0, 0, RET_ALLOW),
+        /* 15 */ insn(BPF_RET_K, 0, 0, RET_ERRNO | EACCES),
     ]
 }
 
-/// Runs a seccomp program over one call (`arch`, `nr`, the first argument), as the kernel would: what it returns.
-/// Only the instructions the programs here use; anything else, or a jump out of the program, kills.
+/// Runs a seccomp program over one call (`arch`, `nr`, the first argument, the second zero), as the kernel would:
+/// what it returns ([`evaluate_args`]).
 pub fn evaluate(program: &[Insn], arch: u32, nr: u32, arg0: u64) -> u32 {
+    evaluate_args(program, arch, nr, arg0, 0)
+}
+
+/// Runs a seccomp program over one call (`arch`, `nr`, its first two arguments), as the kernel would: what it
+/// returns. Only the instructions the programs here use; anything else, or a jump out of the program, kills.
+pub fn evaluate_args(program: &[Insn], arch: u32, nr: u32, arg0: u64, arg1: u64) -> u32 {
     let mut acc: u32 = 0;
     let mut pc = 0usize;
     while let Some(i) = program.get(pc) {
@@ -123,9 +157,11 @@ pub fn evaluate(program: &[Insn], arch: u32, nr: u32, arg0: u64) -> u32 {
                     SECCOMP_NR => nr,
                     SECCOMP_ARCH => arch,
                     SECCOMP_ARG0_LOW => arg0 as u32,
+                    SECCOMP_ARG1_LOW => arg1 as u32,
                     _ => return RET_KILL_PROCESS,
                 }
             }
+            BPF_AND_K => acc &= i.k,
             BPF_JEQ_K => pc += usize::from(if acc == i.k { i.jt } else { i.jf }),
             BPF_JGE_K => pc += usize::from(if acc >= i.k { i.jt } else { i.jf }),
             BPF_RET_K => return i.k,
@@ -311,11 +347,13 @@ mod imp {
         sockets: Option<Vec<libc::sock_filter>>,
     }
 
+    /// Opens the path itself for a rule, never what a symbolic link there points at (`O_NOFOLLOW`): a link placed
+    /// beside a denied path must not grant its target.
     fn open_path(path: &Path) -> io::Result<OwnedFd> {
         let mut bytes = path.as_os_str().as_bytes().to_vec();
         bytes.push(0);
         // SAFETY: `bytes` is a NUL-terminated path that outlives the call.
-        let fd = unsafe { libc::open(bytes.as_ptr().cast(), libc::O_PATH | libc::O_CLOEXEC) };
+        let fd = unsafe { libc::open(bytes.as_ptr().cast(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -323,7 +361,9 @@ mod imp {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    /// The directories beneath which reading is granted: `/` split around every denied path.
+    /// The directories beneath which reading is granted: `/` split around every denied path. A symbolic link beside
+    /// a denied path is never one: granted, it would grant its target (a denied directory, or one above it). What it
+    /// points at is granted, or not, in its own place; resolving the link needs no right.
     pub fn read_roots(denied: &[PathBuf]) -> Vec<PathBuf> {
         let denied: Vec<PathBuf> = denied.iter().map(|d| real(d)).filter(|d| d.is_absolute()).collect();
         if denied.is_empty() {
@@ -343,7 +383,10 @@ mod imp {
             let Ok(entries) = std::fs::read_dir(a) else { continue };
             for entry in entries.flatten() {
                 let child = entry.path();
-                if ancestors.contains(&child) || denied.iter().any(|d| d == &child) {
+                if ancestors.contains(&child)
+                    || denied.iter().any(|d| d == &child)
+                    || !entry.file_type().is_ok_and(|t| !t.is_symlink())
+                {
                     continue;
                 }
                 roots.push(child);
@@ -460,7 +503,7 @@ mod imp {
             let Ok(fd) = open_path(path) else {
                 return Ok(()); // a path that does not exist grants nothing
             };
-            let is_dir = std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
+            let is_dir = std::fs::symlink_metadata(path).map(|m| m.is_dir()).unwrap_or(false);
             // File rules may hold file rights only.
             let access = if is_dir {
                 access
@@ -617,6 +660,27 @@ mod imp {
             }
         }
 
+        // SANDBOX-REVIEW-02 (LOW): a symbolic link beside a denied path is no read root, so it never grants the denied
+        // directory it points at; and a rule never follows a link (`O_NOFOLLOW`): under the profile the denied file
+        // is unreadable through the link.
+        #[test]
+        fn a_link_beside_a_denied_path_grants_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = real(dir.path());
+            fs::create_dir(root.join("secret")).unwrap();
+            fs::write(root.join("secret/key"), "planted").unwrap();
+            std::os::unix::fs::symlink(root.join("secret"), root.join("link")).unwrap();
+            fs::create_dir(root.join("ws")).unwrap();
+            let roots = read_roots(&[root.join("secret")]);
+            assert!(!roots.contains(&root.join("link")), "{roots:?}");
+            assert!(roots.contains(&root.join("ws")), "{roots:?}");
+            let profile = SandboxProfile::workspace_write(root.join("ws"), vec![]).deny(root.join("secret"));
+            let Some(out) = sh(&profile, &format!("cat '{}'", root.join("link/key").display())) else {
+                return;
+            };
+            assert!(!out.status.success(), "read through the link: {out:?}");
+        }
+
         #[test]
         fn read_roots_skip_denied_paths_and_their_ancestors() {
             let dir = tempfile::tempdir().unwrap();
@@ -722,6 +786,59 @@ mod imp {
             );
             let _ = held.kill();
             let _ = held.wait();
+        }
+
+        // SANDBOX-REVIEW-02 (HIGH): a session with network opens no UDP, ICMP or raw socket (Landlock does not filter
+        // them): a datagram to a loopback receiver outside the sandbox arrives from outside it, never from inside,
+        // while a TCP stream to its loopback port still connects.
+        #[test]
+        fn a_networked_session_opens_no_datagram_socket() {
+            use std::io::BufRead as _;
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws");
+            fs::create_dir(&ws).unwrap();
+            let script = "import socket, time\n\
+                          t = socket.socket(); t.bind(('127.0.0.1', 0)); t.listen()\n\
+                          u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(('127.0.0.1', 0))\n\
+                          print(t.getsockname()[1], u.getsockname()[1], flush=True)\n\
+                          time.sleep(120)\n";
+            let mut held = Command::new("python3")
+                .args(["-I", "-c", script])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(held.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let ports: Vec<u16> = line.split_whitespace().map(|p| p.parse().unwrap()).collect();
+            let (tcp, udp) = (ports[0], ports[1]);
+            let send = format!(
+                "python3 -I -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b\"x\", (\"127.0.0.1\", {udp}))'"
+            );
+            let icmp =
+                "python3 -I -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)'";
+            let tcp_try = format!("python3 -I -c 'import socket; socket.create_connection((\"127.0.0.1\", {tcp}))'");
+            let outside = Command::new("/bin/sh").args(["-c", &send]).output().unwrap();
+            assert!(outside.status.success(), "the control: {outside:?}");
+            let mut profile = SandboxProfile::workspace_write(&ws, vec![]);
+            profile.loopback_ports.push(tcp);
+            let control = sh(&profile, &tcp_try);
+            let inside: Vec<_> = [send.as_str(), icmp]
+                .into_iter()
+                .filter_map(|script| sh(&profile, script).map(|out| (script, out)))
+                .collect();
+            let _ = held.kill();
+            let _ = held.wait();
+            let Some(control) = control else {
+                eprintln!("skipped: this kernel has no Landlock");
+                return;
+            };
+            assert!(control.status.success(), "a TCP stream to its port: {control:?}");
+            assert_eq!(inside.len(), 2);
+            for (script, out) in inside {
+                assert!(!out.status.success(), "{script}: {out:?}");
+            }
         }
 
         // SANDBOX-SOCKETS-01: a session with network (a provider's CLI) reaches its loopback port and makes a socket
@@ -1066,14 +1183,14 @@ mod tests {
     }
 
     // SANDBOX-SOCKETS-01: the seccomp program of a session with network refuses a Unix socket and an io_uring ring,
-    // and lets every other socket family, a socket pair and other calls through; another architecture or an x32 call
-    // never passes. Checked for x86-64 and arm64 on every platform.
+    // and lets a socket pair and other calls through; another architecture or an x32 call never passes. Checked for
+    // x86-64 and arm64 on every platform. SANDBOX-REVIEW-02: of the other families only a TCP stream and netlink pass.
     #[test]
     fn the_networked_program_refuses_only_unix_sockets_and_rings() {
         // (AUDIT_ARCH_*, socket, socketpair, connect)
         for (arch, socket, socketpair, connect) in [(0xc000_003e_u32, 41, 53, 42), (0xc000_00b7, 198, 199, 203)] {
             let program = unix_socket_program(arch, socket);
-            let run = |nr: u32, arg0: u64| evaluate(&program, arch, nr, arg0);
+            let run = |nr: u32, arg0: u64| evaluate_args(&program, arch, nr, arg0, u64::from(SOCK_STREAM));
             let refused = RET_ERRNO | EACCES;
             assert_eq!(run(socket, u64::from(AF_UNIX)), refused, "AF_UNIX");
             assert_eq!(
@@ -1083,12 +1200,46 @@ mod tests {
             );
             assert_eq!(run(SYS_IO_URING_SETUP, 0), refused, "io_uring_setup");
             assert_eq!(run(X32_SYSCALL_BIT | socket, 2), refused, "x32");
-            for family in [2, 10, 16, 17] {
-                assert_eq!(run(socket, family), RET_ALLOW, "family {family}");
+            for family in [AF_INET, AF_INET6, AF_NETLINK] {
+                assert_eq!(run(socket, u64::from(family)), RET_ALLOW, "family {family}");
             }
             assert_eq!(run(socketpair, u64::from(AF_UNIX)), RET_ALLOW, "socketpair");
             assert_eq!(run(connect, 3), RET_ALLOW, "connect");
             assert_eq!(evaluate(&program, 0x4000_0003, socket, 2), RET_KILL_PROCESS);
+        }
+    }
+
+    // SANDBOX-REVIEW-02 (HIGH): Landlock filters TCP by port only and UDP not at all, so with network a session could
+    // send UDP (a DNS tunnel, a datagram to any host), ICMP or raw packets anywhere. The program now lets `socket`
+    // through only for a TCP stream over IPv4 or IPv6, whatever flag bits the type carries, and for netlink; a UDP,
+    // ICMP, raw, packet or sequenced socket, and any other family, answers `EACCES`.
+    #[test]
+    fn the_networked_program_allows_only_tcp_streams_and_netlink() {
+        const SOCK_DGRAM: u64 = 2;
+        const SOCK_RAW: u64 = 3;
+        const SOCK_SEQPACKET: u64 = 5;
+        const AF_PACKET: u64 = 17;
+        for (arch, socket) in [(0xc000_003e_u32, 41), (0xc000_00b7, 198)] {
+            let program = unix_socket_program(arch, socket);
+            let run = |family: u64, kind: u64| evaluate_args(&program, arch, socket, family, kind);
+            let refused = RET_ERRNO | EACCES;
+            let flags = u64::from(SOCK_FLAGS);
+            for family in [u64::from(AF_INET), u64::from(AF_INET6)] {
+                assert_eq!(run(family, u64::from(SOCK_STREAM)), RET_ALLOW, "{family} stream");
+                assert_eq!(
+                    run(family, u64::from(SOCK_STREAM) | flags),
+                    RET_ALLOW,
+                    "{family} with flags"
+                );
+                for kind in [SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET, SOCK_DGRAM | flags, 0] {
+                    assert_eq!(run(family, kind), refused, "{family} type {kind:#x}");
+                }
+            }
+            assert_eq!(run(u64::from(AF_NETLINK), SOCK_RAW), RET_ALLOW, "netlink");
+            for family in [AF_PACKET, 0, 38] {
+                assert_eq!(run(family, u64::from(SOCK_STREAM)), refused, "family {family}");
+            }
+            assert_eq!(run(u64::from(AF_UNIX), u64::from(SOCK_STREAM)), refused, "AF_UNIX");
         }
     }
 

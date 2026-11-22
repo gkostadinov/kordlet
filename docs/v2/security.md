@@ -130,9 +130,11 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   Nor does it reach a Unix socket but those in its own places, since every such socket of the worker's user (the
   systemd user manager and the D-Bus session bus, so `systemd-run --user`; a tmux or screen server; an SSH or GPG
   agent; Docker's socket; launchd's listeners) would run code outside the sandbox or speak for the user. On Linux, where
-  Landlock does not govern a connection to a socket bound to a path, a seccomp filter refuses every
-  `socket(AF_UNIX, …)` and `io_uring_setup` (a socket pair stays), so a tool there cannot use a Unix socket of its own
-  either; where the kernel has Landlock ABI 6 abstract Unix sockets and signals are scoped to the session too. On
+  Landlock does not govern a connection to a socket bound to a path, a seccomp filter lets `socket` make only a TCP
+  stream (IPv4 or IPv6) or a netlink socket (the kernel's routing and device tables, which the C library reads for
+  the interface list and which reach nothing off the host) and refuses `io_uring_setup` (a socket pair stays), so a
+  tool there cannot use a Unix socket of its own either, nor UDP (Landlock does not filter it: a DNS query or any
+  datagram to any host), ICMP or a raw socket; where the kernel has Landlock ABI 6 abstract Unix sockets and signals are scoped to the session too. On
   macOS the profile denies every Unix socket but those in the session's temporary directory, private CLI home and
   evidence directory and a workspace-write session's workspace, and every signal to a process outside the sandbox;
   neither CLI needs another (they reach their provider through the egress proxy on loopback TCP, which resolves the
@@ -170,7 +172,17 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   filter by host name. Each confined session gets its own proxy, which asks for a random credential that only that
   session's environment carries (the proxy URL's userinfo), so another session on the same host, which on macOS can
   reach every loopback port, cannot use it by connecting alone. The credential is in the session's redaction set.
-  Replays and gates run only on machines that passed the egress canary.
+  Replays and gates run only on machines that passed the egress canary. The session canary passes only when, under
+  the profile, a direct HTTPS request, a UDP datagram (a DNS query to a public resolver) and a TCP connection to a
+  public host on a port the profile lets the session connect to, as it lets it connect to its proxy's, are all blocked
+  while each answers outside the sandbox, and the proxy answers and refuses a host off its list; a check that cannot
+  be made (an offline node) is no pass. On macOS Seatbelt filters by address, so all of these are blocked (a
+  connection to one of the machine's own addresses counts as loopback there). On Linux they are not all: Landlock filters TCP by port,
+  not by address, and seccomp cannot read the address `connect` is given, so a confined session there can still open
+  a TCP connection to any host on its proxy's port (a random port, new for every session and named in its
+  environment). That is what remains of direct egress on Linux, and why a Linux node does not pass the session canary;
+  closing it needs a network namespace with only loopback and a forwarder to the proxy, which Kordlet does not set up
+  yet. The candidate replays' canary is a separate one: replays run with no socket at all, which Linux enforces.
 - **Evidence-only work** runs in an empty ephemeral directory with no Git and no tools.
 - **Structural dry run.** Every side effect, including reading a credential, needs a `LiveGrant`; the test suites
   run with trap listeners that fail on any non-loopback socket.
