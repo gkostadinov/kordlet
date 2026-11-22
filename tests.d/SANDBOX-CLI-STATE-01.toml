@@ -1,0 +1,6 @@
+# Rust tests added by work package SANDBOX-CLI-STATE-01 (a session under Kordlet's OS profile writes its own temporary directory and its CLI's own state under either file policy, so a provider's CLI starts there), per crate; counted on every platform (the Landlock and live Seatbelt tests come on top where they run). See docs/v2/README.md.
+package = "SANDBOX-CLI-STATE-01"
+
+[added]
+kordlet-proc = 5
+kordlet-worker = 3

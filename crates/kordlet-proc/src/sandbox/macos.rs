@@ -1,8 +1,9 @@
 //! macOS: a Seatbelt profile run through `/usr/bin/sandbox-exec`.
 //!
 //! The policy allows by default and then denies, because later rules win in SBPL: every write except the writable
-//! directories and the terminal devices, every read and write under the denied paths, and every network operation
-//! except to and from loopback. Under [`NetPolicy::None`] (a candidate replay's tools) the policy instead denies by
+//! directories (the policy's own, the session's CLI state and its temporary directory) and the terminal devices, every
+//! read and write under the denied paths but the temporary directory, and every network operation except to and from
+//! loopback. Under [`NetPolicy::None`] (a candidate replay's tools) the policy instead denies by
 //! default ([`deny_default_policy`]): no network, no Mach service and no program outside the toolchain, the workspace
 //! and the session's temporary directory. The policy text is built on every platform so it can be checked anywhere.
 
@@ -41,7 +42,7 @@ pub fn policy(profile: &SandboxProfile) -> String {
             "(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") \
              (literal \"/dev/dtracehelper\") (regex #\"^/dev/fd/\") (regex #\"^/dev/ttys[0-9]+$\"))\n",
         );
-        for dir in writable {
+        for dir in writable.into_iter().chain(profile.state_roots()) {
             p.push_str(&format!("(allow file-write* (subpath {}))\n", quote(&real(&dir))));
         }
     } else {
@@ -52,6 +53,14 @@ pub fn policy(profile: &SandboxProfile) -> String {
         p.push_str(&format!(
             "(deny file-read* file-write* (literal {q}) (subpath {q}))\n",
             q = quote(&path)
+        ));
+    }
+    // The session's temporary directory, created empty for it, after the denies: it may sit below a denied path (the
+    // worker's state directory), and it holds none.
+    if let Some(temp) = profile.temp_root() {
+        p.push_str(&format!(
+            "(allow file-read* file-write* (subpath {}))\n",
+            quote(&real(&temp))
         ));
     }
     if profile.net == NetPolicy::LoopbackOnly {
@@ -222,6 +231,68 @@ mod tests {
         assert!(!none.contains("kern.proc"));
         // The controlling terminal only, no other terminal device.
         assert!(!none.contains("ttys") && none.contains("(allow file-ioctl (literal \"/dev/tty\"))"));
+    }
+
+    // SANDBOX-CLI-STATE-01: the same allowances as on Linux. A read-only or workspace-write session writes its CLI's
+    // state and its temporary directory, the latter granted after the denies (it may sit below the worker's denied
+    // state directory); the workspace of a read-only session stays unwritable, and a replay gets no state.
+    #[test]
+    fn the_policy_lets_a_session_write_its_temp_and_cli_state() {
+        let state = vec![
+            std::path::PathBuf::from("/no/such/state"),
+            std::path::PathBuf::from("/no/such/settings.json"),
+        ];
+        let ro = policy(
+            &SandboxProfile::read_only("/no/such/ws")
+                .deny("/no/such/worker")
+                .with_temp("/no/such/worker/session-tmp/1")
+                .with_state(state.clone()),
+        );
+        assert!(ro.contains("(allow file-write* (subpath \"/no/such/state\"))"), "{ro}");
+        assert!(
+            ro.contains("(allow file-write* (subpath \"/no/such/settings.json\"))"),
+            "{ro}"
+        );
+        assert!(
+            !ro.contains("(subpath \"/no/such/ws\")"),
+            "the workspace stays read-only"
+        );
+        let temp_rule = "(allow file-read* file-write* (subpath \"/no/such/worker/session-tmp/1\"))";
+        let deny_rule = "(deny file-read* file-write* (literal \"/no/such/worker\")";
+        assert!(
+            ro.find(temp_rule).unwrap() > ro.find(deny_rule).unwrap(),
+            "the temporary directory comes after the denies: {ro}"
+        );
+        let ww = policy(
+            &SandboxProfile::workspace_write("/no/such/ws", vec![])
+                .deny("/no/such/other-cli")
+                .with_temp("/no/such/tmp")
+                .with_state(vec![
+                    std::path::PathBuf::from("/no/such/state"),
+                    std::path::PathBuf::from("/no/such/other-cli"),
+                ]),
+        );
+        assert!(ww.contains("(allow file-write* (subpath \"/no/such/ws\"))"));
+        assert!(ww.contains("(allow file-write* (subpath \"/no/such/state\"))"));
+        assert!(ww.contains("(allow file-read* file-write* (subpath \"/no/such/tmp\"))"));
+        assert!(
+            !ww.contains("(allow file-write* (subpath \"/no/such/other-cli\"))"),
+            "{ww}"
+        );
+        let replay = policy(
+            &SandboxProfile::replay("/no/such/ws")
+                .with_temp("/no/such/tmp")
+                .with_state(state),
+        );
+        assert!(
+            !replay.contains("/no/such/state") && !replay.contains("settings.json"),
+            "{replay}"
+        );
+        assert_eq!(
+            replay,
+            policy(&SandboxProfile::replay("/no/such/ws").with_temp("/no/such/tmp")),
+            "the replay's policy is unchanged"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -470,6 +541,44 @@ mod tests {
             );
             assert!(!out.status.success());
             assert!(!target.exists());
+        }
+
+        // SANDBOX-CLI-STATE-01: a read-only session writes its temporary directory (also below a denied directory)
+        // and its CLI's state, never its workspace, a sibling or another CLI's denied state.
+        #[test]
+        fn a_read_only_session_writes_its_temp_and_cli_state_but_not_the_workspace_or_a_sibling() {
+            let dir = tempfile::tempdir().unwrap();
+            let [ws, worker, state, sibling, other] =
+                ["ws", "worker", "state", "sibling", "other"].map(|d| dir.path().join(d));
+            for d in [&ws, &worker, &state, &sibling, &other] {
+                fs::create_dir(d).unwrap();
+            }
+            let tmp = worker.join("session-tmp");
+            fs::create_dir(&tmp).unwrap();
+            let settings = dir.path().join("settings.json");
+            fs::write(&settings, "{}").unwrap();
+            let profile = SandboxProfile::read_only(&ws)
+                .deny(&worker)
+                .deny(&other)
+                .with_temp(&tmp)
+                .with_state(vec![state.clone(), settings.clone(), other.clone()]);
+            let out = sh(
+                &profile,
+                &format!(
+                    "mkdir '{t}/cli-501' && echo x > '{t}/cli-501/f' && cat '{t}/cli-501/f' && mkdir -p '{s}/sessions' \
+                     && echo x > '{s}/sessions/f' && echo y > '{j}'",
+                    t = tmp.display(),
+                    s = state.display(),
+                    j = settings.display()
+                ),
+            );
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(fs::read_to_string(&settings).unwrap(), "y\n");
+            for refused in [ws.join("f"), sibling.join("f"), other.join("f"), worker.join("f")] {
+                let out = sh(&profile, &format!("echo x > '{}'", refused.display()));
+                assert!(!out.status.success(), "{}: {out:?}", refused.display());
+                assert!(!refused.exists());
+            }
         }
 
         #[test]
