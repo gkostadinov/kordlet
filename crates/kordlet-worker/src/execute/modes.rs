@@ -978,19 +978,26 @@ fn seed_of(harness: &str, login: &Value) -> Value {
 }
 
 /// Whether a session that may run until `need_until` (milliseconds since the epoch) needs the login's refresh token:
-/// only when its access token would expire before then. Claude Code refreshes five minutes before `expiresAt`
-/// (milliseconds); Codex when its access token's `exp` (seconds) passes or its `last_refresh` is eight days old. Ten
-/// minutes more are kept in hand. A login that says neither is given its refresh token.
+/// only when its access token would expire before then ([`usable_until`]). A login that says neither is given its
+/// refresh token.
 fn refresh_needed(harness: &str, seed: &Value, need_until: f64) -> bool {
+    usable_until(harness, seed).is_none_or(|until| until <= need_until)
+}
+
+/// Until when (milliseconds since the epoch) the login's access token serves a session without a refresh: Claude Code
+/// refreshes five minutes before `expiresAt` (milliseconds); Codex when its access token's `exp` (seconds) passes or
+/// its `last_refresh` is eight days old. Ten minutes more are kept in hand. `None` when the login says neither; a
+/// Codex login without tokens (an API key) serves without end.
+fn usable_until(harness: &str, seed: &Value) -> Option<f64> {
     const MARGIN_MS: f64 = 10.0 * 60_000.0;
     match harness {
-        "claude" => match seed.pointer("/claudeAiOauth/expiresAt").and_then(Value::as_f64) {
-            Some(expires) => expires <= need_until + 5.0 * 60_000.0 + MARGIN_MS,
-            None => true,
-        },
+        "claude" => seed
+            .pointer("/claudeAiOauth/expiresAt")
+            .and_then(Value::as_f64)
+            .map(|expires| expires - 5.0 * 60_000.0 - MARGIN_MS),
         _ => {
             let Some(tokens) = seed.get("tokens").filter(|t| t.is_object()) else {
-                return false;
+                return Some(f64::INFINITY);
             };
             let exp = tokens
                 .get("access_token")
@@ -1005,14 +1012,16 @@ fn refresh_needed(harness: &str, seed: &Value, need_until: f64) -> bool {
                 .and_then(rfc3339_secs)
                 .map(|s| s as f64 * 1000.0);
             match (exp, refreshed) {
-                (Some(exp), Some(at)) => {
-                    exp * 1000.0 <= need_until + MARGIN_MS || at + 8.0 * 86_400_000.0 <= need_until + MARGIN_MS
-                }
-                _ => true,
+                (Some(exp), Some(at)) => Some((exp * 1000.0).min(at + 8.0 * 86_400_000.0) - MARGIN_MS),
+                _ => None,
             }
         }
     }
 }
+
+/// The file under a harness's homes that names the one live session holding the login's refresh token (its home's
+/// key), read and written under the login lock ([`CliHome::claim_refresh`]).
+const REFRESH_HOLDER: &str = "refresh.holder";
 
 /// A seed without its refresh token: Claude Code's `claudeAiOauth` without `refreshToken` and
 /// `refreshTokenExpiresAt` (the CLI then treats the login as inference-only and never refreshes it); Codex's tokens
@@ -1451,8 +1460,11 @@ pub struct CliHome {
     seeded: Option<Vec<u8>>,
     seed: Value,
     /// The session got the refresh token (its access token would expire before the session could end); without it,
-    /// nothing is ever copied back.
+    /// nothing is ever copied back. At most one live session per login holds it ([`CliHome::claim_refresh`]).
     refresh_handed: bool,
+    /// When the session needed the refresh token but another live session held it: until when its access token alone
+    /// serves it, which caps its deadline ([`CliHome::usable_until`]).
+    capped_until: Option<f64>,
     /// When the home was made, in milliseconds since the epoch.
     started: f64,
     logins: CliLogins,
@@ -1639,6 +1651,7 @@ impl CliHome {
             seeded: None,
             seed: Value::Null,
             refresh_handed: false,
+            capped_until: None,
             started,
             logins: logins.clone(),
         };
@@ -1648,8 +1661,15 @@ impl CliHome {
         for source in logins.sources(harness) {
             if let Some(login) = logins.read(&source).and_then(|b| credential(harness, &b)) {
                 let mut seed = seed_of(harness, &login);
-                home.refresh_handed = refresh_needed(harness, &seed, need_until);
+                // Two sessions with one refresh token race to refresh it, and the one that rotates it second holds a
+                // spent token: only one live session holds it; another runs on the access token alone, its deadline
+                // capped at when that stops serving.
+                let needed = refresh_needed(harness, &seed, need_until);
+                home.refresh_handed = needed && home.claim_refresh();
                 if !home.refresh_handed {
+                    if needed {
+                        home.capped_until = usable_until(harness, &seed);
+                    }
                     seed = without_refresh(harness, &seed);
                 }
                 home.seeded = Some(serde_json::to_vec(&seed).unwrap_or_default());
@@ -1672,6 +1692,49 @@ impl CliHome {
     /// Where the login came from, if the worker found one.
     pub fn source(&self) -> Option<&LoginSource> {
         self.source.as_ref()
+    }
+
+    /// When the session needed the login's refresh token while another live session held it: until when (milliseconds
+    /// since the epoch) its access token alone serves it. The caller ends the session by then.
+    pub fn usable_until(&self) -> Option<f64> {
+        self.capped_until
+    }
+
+    /// Takes the login's refresh token for this session, under the login lock: only when no other live session holds
+    /// it (the holder named in [`REFRESH_HOLDER`] has gone, or there is none). A lock that cannot be taken is no claim.
+    fn claim_refresh(&self) -> bool {
+        let lock_dir = self.dir.join("login.lock");
+        let held = kordlet_proc::private_dir(&lock_dir).ok().and_then(|_| {
+            kordlet_proc::StateLock::acquire_wait(&lock_dir, std::time::Duration::from_secs(5), &|| false).ok()
+        });
+        let Some(_held) = held else {
+            return false;
+        };
+        let holder = kordlet_proc::fs::read_beneath(&self.dir, Path::new(REFRESH_HOLDER), 256)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .filter(|k| !k.is_empty() && k != &self.key && !k.contains('/') && !k.contains(".."));
+        if holder.is_some_and(|k| self.dir.join(k).exists()) {
+            return false;
+        }
+        kordlet_proc::fs::write_beneath(&self.dir, Path::new(REFRESH_HOLDER), self.key.as_bytes(), 256, true).is_ok()
+    }
+
+    /// Gives the refresh token back when this session holds it, under the login lock.
+    fn release_refresh(&self) {
+        if !self.refresh_handed {
+            return;
+        }
+        let lock_dir = self.dir.join("login.lock");
+        let Ok(_held) = kordlet_proc::StateLock::acquire_wait(&lock_dir, std::time::Duration::from_secs(5), &|| false)
+        else {
+            return;
+        };
+        let mine = kordlet_proc::fs::read_beneath(&self.dir, Path::new(REFRESH_HOLDER), 256)
+            .is_ok_and(|b| b == self.key.as_bytes());
+        if mine {
+            let _ = kordlet_proc::fs::remove_beneath(&self.dir, Path::new(REFRESH_HOLDER));
+        }
     }
 
     /// Whether the home is still the directory made for the session: not a link, the same device and inode.
@@ -1748,9 +1811,11 @@ impl Drop for CliHome {
         if !self.intact() {
             // A link swapped in for the home (or another directory) goes; nothing is read or removed through it.
             remove_entry(&self.path);
+            self.release_refresh();
             return;
         }
         self.sync_back();
+        self.release_refresh();
         if !self.persistent {
             remove_entry(&self.path);
         } else if let Some(file) = credential_file(self.harness) {
@@ -1848,6 +1913,8 @@ pub fn sweep_session_places(state: &Path) -> usize {
     }
     for harness in std::fs::read_dir(state.join(CLI_HOMES)).into_iter().flatten().flatten() {
         let dir = harness.path();
+        // No session runs: none holds a login's refresh token.
+        let _ = std::fs::remove_file(dir.join(REFRESH_HOLDER));
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             if entry.file_name().to_string_lossy().starts_with("tmp-") {
                 remove_entry(&entry.path());
@@ -2600,11 +2667,10 @@ pub(crate) mod cli_home_tests {
             assert!(!s.sync_back(), "never through a link");
         }
 
-        // Two sessions refresh: the first to end wins, and the other never replaces it, later expiry or not.
+        // A session refreshes while the owner refreshed too: the owner wins, later expiry or not. (Two sessions never
+        // both hold the refresh token: `one_live_session_per_login_holds_the_refresh_token`.)
         let mut first = prep(state.path(), "claude", None, None, &logins).unwrap().unwrap();
-        let mut second = prep(state.path(), "claude", None, None, &logins).unwrap().unwrap();
-        std::fs::write(second.path().join(".credentials.json"), login("claude", 45)).unwrap();
-        assert!(second.sync_back());
+        std::fs::write(&real, stored("claude", 45)).unwrap();
         std::fs::write(first.path().join(".credentials.json"), login("claude", 50)).unwrap();
         assert!(
             !first.sync_back(),
@@ -2614,7 +2680,7 @@ pub(crate) mod cli_home_tests {
             json_at(&real)["claudeAiOauth"]["refreshToken"],
             "sk-ant-ort01-refresh-45"
         );
-        drop((first, second));
+        drop(first);
 
         // The owner logged out while the session ran: nothing signs them in again.
         let mut out = prep(state.path(), "claude", None, None, &logins).unwrap().unwrap();
@@ -2654,6 +2720,7 @@ pub(crate) mod cli_home_tests {
         assert_eq!(now["rateLimitTier"], "owner-tier");
         assert_eq!(now["subscriptionTypeSource"], "owner-source");
 
+        drop(session);
         let mut next = prep(state.path(), "claude", None, None, &logins).unwrap().unwrap();
         std::fs::write(next.path().join(".credentials.json"), login("claude", 25)).unwrap();
         assert!(next.sync_back());
@@ -2691,6 +2758,7 @@ pub(crate) mod cli_home_tests {
             std::fs::read(home.path().join(".codex/config.toml")).unwrap(),
             real_config
         );
+        drop(codex);
         for edit in [
             (|v: &mut Value| v["tokens"]["account_id"] = json!("acct-2")) as fn(&mut Value),
             |v: &mut Value| v["OPENAI_API_KEY"] = json!("sk-planted-key"),
@@ -2709,9 +2777,7 @@ pub(crate) mod cli_home_tests {
         }
         assert_eq!(json_at(&auth)["tokens"]["refresh_token"], "refresh-9");
         let mut first = prep(state.path(), "codex", None, None, &logins).unwrap().unwrap();
-        let mut second = prep(state.path(), "codex", None, None, &logins).unwrap().unwrap();
-        std::fs::write(second.path().join("auth.json"), login("codex", 20)).unwrap();
-        assert!(second.sync_back());
+        std::fs::write(&auth, stored("codex", 20)).unwrap();
         std::fs::write(first.path().join("auth.json"), login("codex", 25)).unwrap();
         assert!(
             !first.sync_back(),
@@ -2834,6 +2900,62 @@ pub(crate) mod cli_home_tests {
         assert!(session.sync_back());
     }
 
+    // SANDBOX-REVIEW-02 (MEDIUM): two live sessions holding one refresh token race to refresh it, and the one that
+    // rotates it second holds a spent token. Only one live session per login holds it: another that would outlive the
+    // access token gets none, nothing of it goes back, and its deadline is capped at when the access token stops
+    // serving; once the holder ends, the next session holds it. A session the access token outlives needs none anyway.
+    #[test]
+    fn one_live_session_per_login_holds_the_refresh_token() {
+        let home = owner_home();
+        let state = tempfile::tempdir().unwrap();
+        let logins = CliLogins::at(home.path(), &[]);
+        let real = home.path().join(".claude/.credentials.json");
+        let hour = 3_600_000.0;
+        let long = || {
+            CliHome::prepare(state.path(), "claude", None, None, &logins, now_ms() + 9.0 * hour)
+                .unwrap()
+                .unwrap()
+        };
+        std::fs::write(&real, stored("claude", 8 * 60)).unwrap();
+        let mut holder = long();
+        assert_eq!(
+            json_at(&holder.path().join(".credentials.json"))["claudeAiOauth"]["refreshToken"],
+            "sk-ant-ort01-refresh-480"
+        );
+        assert_eq!(holder.usable_until(), None);
+        let mut other = long();
+        let copy = json_at(&other.path().join(".credentials.json"));
+        assert!(copy["claudeAiOauth"].get("refreshToken").is_none(), "{copy}");
+        let expires = copy["claudeAiOauth"]["expiresAt"].as_f64().unwrap();
+        assert_eq!(
+            other.usable_until(),
+            Some(expires - 15.0 * 60_000.0),
+            "capped by the access token"
+        );
+        std::fs::write(other.path().join(".credentials.json"), login("claude", 9 * 60)).unwrap();
+        assert!(!other.sync_back(), "nothing of it goes back");
+        let short = CliHome::prepare(state.path(), "claude", None, None, &logins, now_ms() + hour)
+            .unwrap()
+            .unwrap();
+        assert_eq!(short.usable_until(), None, "the access token outlives it: no cap");
+        drop(short);
+        std::fs::write(holder.path().join(".credentials.json"), login("claude", 9 * 60)).unwrap();
+        assert!(holder.sync_back());
+        drop(holder);
+        drop(other);
+        let next = long();
+        assert_eq!(
+            json_at(&next.path().join(".credentials.json"))["claudeAiOauth"]["refreshToken"],
+            "sk-ant-ort01-refresh-540",
+            "the next session holds it"
+        );
+        // A worker that stopped with a holder recorded: its start clears it.
+        std::mem::forget(next);
+        sweep_session_places(state.path());
+        let after = long();
+        assert_eq!(after.usable_until(), None);
+    }
+
     // SANDBOX-CLI-HOME-01: each turn of an implementation's lead session gets a home of a new name; only the resumed
     // session's saved transcript is carried over (Claude Code's projects/<worktree>/<id>.jsonl, Codex's rollout that
     // names the thread), never another transcript, auto-memory, `.env`, memories, settings or instructions, and the
@@ -2953,7 +3075,10 @@ pub(crate) mod cli_home_tests {
         assert_eq!(sweep_session_places(state.path()), 4);
         assert!(!other_home.exists());
         assert_eq!(names(&state.path().join("session-tmp")), Vec::<String>::new());
-        assert_eq!(names(&state.path().join("cli-homes/codex")), ["homes.lock"]);
+        assert_eq!(
+            names(&state.path().join("cli-homes/codex")),
+            ["homes.lock", "login.lock"]
+        );
     }
 
     // SANDBOX-CLI-HOME-01: sessions of one worktree's lead and of others prepare their homes at once without one

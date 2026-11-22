@@ -45,7 +45,11 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   refresh, a session can neither rotate the owner's login nor sign it into another account, and nothing is copied
   back at all. Neither CLI has a command that refreshes a login without a model request, and the providers document
   no endpoint to check a token's account, so a session that would outlive its access token (a short-lived token, a
-  four-hour stage) still gets the refresh token. For that session alone, when it ends, only the refresh fields of its
+  four-hour stage) still gets the refresh token, but only one live session per login holds it at a time (recorded
+  under a lock shared by the worker's sessions): two sessions with the same refresh token would race to refresh it,
+  and the one that rotated it second would hold a spent token. Another session that would outlive its access token
+  then runs without the refresh token, its deadline cut to when the access token stops serving it (it ends as a
+  timeout and is retried). For that session alone, when it ends, only the refresh fields of its
   login (Claude Code's access and refresh token, `expiresAt` and `refreshTokenExpiresAt`; Codex's tokens and refresh
   time) are merged into the owner's login as it is then, keeping its other keys (`rateLimitTier`,
   `subscriptionTypeSource`, ...), under a lock shared by the worker's sessions. The owner wins: the merge happens only

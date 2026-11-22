@@ -1640,7 +1640,14 @@ impl WorkerHost {
             .chain(call.extra_secrets.iter().cloned())
             .chain(proxy_secret.iter().cloned())
             .collect();
-        spec.deadline = Some(call.timeout);
+        spec.deadline = Some(session_deadline(
+            call.timeout,
+            places
+                .as_ref()
+                .and_then(|p| p.home.as_ref())
+                .and_then(|h| h.usable_until()),
+            now_ms(),
+        ));
         spec.resume = call.resume.clone();
         // `SteerLimit`: the cap the controller's steer command checks; without it, v1's 10.
         if let Some(cap) = call.steer_cap {
@@ -2542,6 +2549,27 @@ pub fn session_allowlist(harness: &str, settings: &Value, local: &Value, stage: 
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
     crate::egress::for_phase(egress_phase(stage), &provider_egress(harness, settings), &project)
+}
+
+/// A session's deadline: its stage's `timeout`, capped at `usable_until` (milliseconds since the epoch) when it runs on
+/// its login's access token alone because another live session holds the refresh token
+/// (`modes::CliHome::usable_until`): it ends, as a timeout, before the access token stops serving it. At least a
+/// second, so the session starts and ends with a reason.
+pub(crate) fn session_deadline(timeout: Duration, usable_until: Option<f64>, now_ms: f64) -> Duration {
+    match usable_until {
+        Some(until) if until.is_finite() => {
+            let left = Duration::from_millis((until - now_ms).max(1000.0) as u64);
+            timeout.min(left)
+        }
+        _ => timeout,
+    }
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
 }
 
 /// The egress proxy of a confined session: a session under Kordlet's own OS profile reaches loopback only, so its
@@ -6060,6 +6088,22 @@ pub(crate) mod tests {
                 duration_s: 0.0,
             })
         }
+    }
+
+    // SANDBOX-REVIEW-02 (MEDIUM): a session that runs on its login's access token alone, because another live session
+    // holds the refresh token, ends before the access token stops serving it; any other keeps its stage's timeout.
+    #[test]
+    fn a_session_without_the_refresh_token_ends_before_its_access_token() {
+        let hour = Duration::from_secs(3600);
+        let now = 1.0e12;
+        assert_eq!(session_deadline(hour, None, now), hour);
+        assert_eq!(session_deadline(hour, Some(f64::INFINITY), now), hour);
+        assert_eq!(
+            session_deadline(hour, Some(now + 600_000.0), now),
+            Duration::from_secs(600)
+        );
+        assert_eq!(session_deadline(hour, Some(now + 7_200_000.0), now), hour);
+        assert_eq!(session_deadline(hour, Some(now - 5.0), now), Duration::from_secs(1));
     }
 
     // SANDBOX-COMMANDS-01: a confined enrollment's trusted test command runs the code its session wrote, so it runs
