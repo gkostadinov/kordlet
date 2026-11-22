@@ -2356,12 +2356,14 @@ mod tests {
 
     // SANDBOX-REVIEW-02 (LOW): a submodule Git filled, checked out at the commit the superproject records, with no
     // branch at another commit, has no commit of its own: it never keeps its worktree, also without a remote-tracking
-    // ref. One whose branch holds a commit no remote-tracking ref reaches still does.
+    // ref. One whose branch holds a commit no remote-tracking ref reaches still does. SANDBOX-REVIEW-03: and so does one
+    // moved to a new commit of its own that the worktree's index (here a commit of the session's) records, since the
+    // commit compared with is the one the repository's published head records.
     #[test]
     fn a_filled_submodule_at_its_recorded_commit_without_remote_refs_is_no_work() {
         let rig = rig(false);
         let now = TsUs(1_000_000_000_000_000);
-        let made = filled_submodules(&rig, &["j1", "j2"]);
+        let made = filled_submodules(&rig, &["j1", "j2", "j3"]);
         let drop_refs = |lib: &Path, keep_branch: bool| {
             let refs = rig.ws.git.git(lib, &["for-each-ref", "--format=%(refname)"]).unwrap();
             for name in refs.text().lines() {
@@ -2378,11 +2380,23 @@ mod tests {
         session_commit(&lib, "more");
         session_git(&lib, &["checkout", "-q", "--detach", &recorded]);
         drop_refs(&lib, true);
-        rig.ws.finish("j1", now);
-        rig.ws.finish("j2", now);
+        // A new commit only the submodule holds, detached, no branch, recorded by the session's own commit.
+        let lib = made[2].join("lib");
+        std::fs::write(lib.join("new.txt"), "new\n").unwrap();
+        session_commit(&lib, "new");
+        drop_refs(&lib, false);
+        rig.ws.git.git(&made[2], &["add", "lib"]).unwrap();
+        rig.ws.git.git(&made[2], &["commit", "-q", "-m", "moved"]).unwrap();
+        for id in ["j1", "j2", "j3"] {
+            rig.ws.finish(id, now);
+        }
         let report = rig.ws.gc(&due(), now);
         assert!(report.removed.contains(&made[0]) && !made[0].exists(), "{report:?}");
         assert!(report.retained.contains(&made[1]), "{report:?}");
+        assert!(
+            report.retained.contains(&made[2]) && made[2].join("lib/new.txt").exists(),
+            "{report:?}"
+        );
     }
 
     /// Commits everything in `dir` as a session would.

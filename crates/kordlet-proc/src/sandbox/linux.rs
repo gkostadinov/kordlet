@@ -92,6 +92,8 @@ pub const AF_INET6: u32 = 10;
 pub const AF_NETLINK: u32 = 16;
 /// `SOCK_STREAM`.
 pub const SOCK_STREAM: u32 = 1;
+/// `IPPROTO_TCP`.
+pub const IPPROTO_TCP: u32 = 6;
 /// The flag bits `socket` takes in its type argument (`SOCK_NONBLOCK`, `SOCK_CLOEXEC`), masked off before the type is
 /// compared.
 pub const SOCK_FLAGS: u32 = 0o4000 | 0o2_000_000;
@@ -106,6 +108,8 @@ pub const SECCOMP_ARCH: u32 = 4;
 pub const SECCOMP_ARG0_LOW: u32 = 16;
 /// The low half of the second argument.
 pub const SECCOMP_ARG1_LOW: u32 = 24;
+/// The low half of the third argument.
+pub const SECCOMP_ARG2_LOW: u32 = 32;
 
 fn insn(code: u16, jt: u8, jf: u8, k: u32) -> Insn {
     Insn { code, jt, jf, k }
@@ -114,29 +118,35 @@ fn insn(code: u16, jt: u8, jf: u8, k: u32) -> Insn {
 /// The seccomp program of a session with network, for the architecture `arch` (its `AUDIT_ARCH_*`) whose `socket`
 /// call is `socket_nr`: another architecture is stopped; `io_uring_setup` (whose rings can make a socket without the
 /// `socket` call) and any x32 call answer `EACCES`; `socket` is allowed only for a TCP stream (`AF_INET` or
-/// `AF_INET6` with `SOCK_STREAM`, its flag bits masked off), which Landlock then lets connect to the egress proxy's
-/// port only, and for `AF_NETLINK` (the kernel's own routing and device tables, which reach nothing off the host and
-/// which the C library reads for the interface list); every other family and type (a Unix socket, UDP, ICMP, a raw or
-/// packet socket) answers `EACCES`. Every other call is allowed, `socketpair` (whose two ends reach nothing outside)
-/// among them.
+/// `AF_INET6` with `SOCK_STREAM`, its flag bits masked off, and protocol 0 or `IPPROTO_TCP`: not SCTP or MPTCP, which
+/// Landlock's TCP port rules do not cover), which Landlock then lets connect to the egress proxy's port only, and for
+/// `AF_NETLINK` with protocol 0 (`NETLINK_ROUTE`: the kernel's routing and device tables, which reach nothing off the
+/// host and which the C library reads for the interface list); every other family, type and protocol (a Unix socket,
+/// UDP, ICMP, a raw or packet socket) answers `EACCES`. Every other call is allowed, `socketpair` (whose two ends reach
+/// nothing outside) among them.
 pub fn unix_socket_program(arch: u32, socket_nr: u32) -> Vec<Insn> {
     vec![
         /* 0 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARCH),
         /* 1 */ insn(BPF_JEQ_K, 1, 0, arch),
         /* 2 */ insn(BPF_RET_K, 0, 0, RET_KILL_PROCESS),
         /* 3 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_NR),
-        /* 4 */ insn(BPF_JGE_K, 10, 0, X32_SYSCALL_BIT),
-        /* 5 */ insn(BPF_JEQ_K, 9, 0, SYS_IO_URING_SETUP),
-        /* 6 */ insn(BPF_JEQ_K, 0, 7, socket_nr),
+        /* 4 */ insn(BPF_JGE_K, 15, 0, X32_SYSCALL_BIT),
+        /* 5 */ insn(BPF_JEQ_K, 14, 0, SYS_IO_URING_SETUP),
+        /* 6 */ insn(BPF_JEQ_K, 0, 12, socket_nr),
         /* 7 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG0_LOW),
-        /* 8 */ insn(BPF_JEQ_K, 5, 0, AF_NETLINK),
+        /* 8 */ insn(BPF_JEQ_K, 8, 0, AF_NETLINK),
         /* 9 */ insn(BPF_JEQ_K, 1, 0, AF_INET),
-        /* 10 */ insn(BPF_JEQ_K, 0, 4, AF_INET6),
+        /* 10 */ insn(BPF_JEQ_K, 0, 9, AF_INET6),
         /* 11 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG1_LOW),
         /* 12 */ insn(BPF_AND_K, 0, 0, !SOCK_FLAGS),
-        /* 13 */ insn(BPF_JEQ_K, 0, 1, SOCK_STREAM),
-        /* 14 */ insn(BPF_RET_K, 0, 0, RET_ALLOW),
-        /* 15 */ insn(BPF_RET_K, 0, 0, RET_ERRNO | EACCES),
+        /* 13 */ insn(BPF_JEQ_K, 0, 6, SOCK_STREAM),
+        /* 14 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG2_LOW),
+        /* 15 */ insn(BPF_JEQ_K, 3, 0, 0),
+        /* 16 */ insn(BPF_JEQ_K, 2, 3, IPPROTO_TCP),
+        /* 17 */ insn(BPF_LD_W_ABS, 0, 0, SECCOMP_ARG2_LOW),
+        /* 18 */ insn(BPF_JEQ_K, 0, 1, 0),
+        /* 19 */ insn(BPF_RET_K, 0, 0, RET_ALLOW),
+        /* 20 */ insn(BPF_RET_K, 0, 0, RET_ERRNO | EACCES),
     ]
 }
 
@@ -149,6 +159,13 @@ pub fn evaluate(program: &[Insn], arch: u32, nr: u32, arg0: u64) -> u32 {
 /// Runs a seccomp program over one call (`arch`, `nr`, its first two arguments), as the kernel would: what it
 /// returns. Only the instructions the programs here use; anything else, or a jump out of the program, kills.
 pub fn evaluate_args(program: &[Insn], arch: u32, nr: u32, arg0: u64, arg1: u64) -> u32 {
+    evaluate_call(program, arch, nr, [arg0, arg1, 0])
+}
+
+/// Runs a seccomp program over one call (`arch`, `nr`, its first three arguments), as the kernel would: what it
+/// returns. Only the instructions the programs here use; anything else, or a jump out of the program, kills.
+pub fn evaluate_call(program: &[Insn], arch: u32, nr: u32, args: [u64; 3]) -> u32 {
+    let [arg0, arg1, arg2] = args;
     let mut acc: u32 = 0;
     let mut pc = 0usize;
     while let Some(i) = program.get(pc) {
@@ -160,6 +177,7 @@ pub fn evaluate_args(program: &[Insn], arch: u32, nr: u32, arg0: u64, arg1: u64)
                     SECCOMP_ARCH => arch,
                     SECCOMP_ARG0_LOW => arg0 as u32,
                     SECCOMP_ARG1_LOW => arg1 as u32,
+                    SECCOMP_ARG2_LOW => arg2 as u32,
                     _ => return RET_KILL_PROCESS,
                 }
             }
@@ -616,6 +634,24 @@ mod imp {
         libc::SIGTSTP,
     ];
 
+    /// In the reaper's child before it execs the program: every signal back to its default action (the Rust runtime of
+    /// the helper ignores `SIGPIPE`, which an exec would keep, and a shell pipeline would then report "Broken pipe" or
+    /// run on) and none blocked, as `Command::exec` leaves them.
+    ///
+    /// SAFETY: plain system calls, made in a single-threaded child.
+    unsafe fn reset_signals_for_exec() {
+        unsafe {
+            for signal in 1..32 {
+                if signal != libc::SIGKILL && signal != libc::SIGSTOP {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+            }
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+        }
+    }
+
     extern "C" fn forward(signal: libc::c_int) {
         let child = REAPED_CHILD.load(std::sync::atomic::Ordering::SeqCst);
         if child > 0 {
@@ -646,16 +682,30 @@ mod imp {
             let mut pointers: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
             pointers.push(std::ptr::null());
             // SAFETY: plain system calls; the helper is single-threaded, so the child may run any code before it
-            // execs; the argument vector outlives the exec.
+            // execs; the argument vector and the signal sets outlive their use.
             unsafe {
                 if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
                     return Err(io::Error::last_os_error().into());
                 }
-                let child = libc::fork();
-                if child < 0 {
+                // The forwarded signals are held from before the fork until the handlers are in place, so one sent in
+                // between reaches the program instead of ending the helper.
+                let mut held: libc::sigset_t = std::mem::zeroed();
+                let mut before: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut held);
+                for signal in FORWARDED {
+                    libc::sigaddset(&mut held, signal);
+                }
+                if libc::sigprocmask(libc::SIG_BLOCK, &held, &mut before) != 0 {
                     return Err(io::Error::last_os_error().into());
                 }
+                let child = libc::fork();
+                if child < 0 {
+                    let error = io::Error::last_os_error();
+                    libc::sigprocmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
+                    return Err(error.into());
+                }
                 if child == 0 {
+                    reset_signals_for_exec();
                     if let Err(e) = self.restrict(false) {
                         eprintln!("kordlet sandbox-exec: sandbox setup failed: {e}");
                         libc::_exit(125);
@@ -672,6 +722,7 @@ mod imp {
                 for signal in FORWARDED {
                     libc::signal(signal, handler as libc::sighandler_t);
                 }
+                libc::sigprocmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
                 loop {
                     let mut status: libc::c_int = 0;
                     let ended = libc::waitpid(-1, &mut status, 0);
@@ -689,7 +740,17 @@ mod imp {
                     }
                     if libc::WIFSIGNALED(status) {
                         let signal = libc::WTERMSIG(status);
+                        // Ended the same way, without a core of the helper's own (the program wrote its own, if any).
+                        let none = libc::rlimit {
+                            rlim_cur: 0,
+                            rlim_max: 0,
+                        };
+                        libc::setrlimit(libc::RLIMIT_CORE, &none);
                         libc::signal(signal, libc::SIG_DFL);
+                        let mut only: libc::sigset_t = std::mem::zeroed();
+                        libc::sigemptyset(&mut only);
+                        libc::sigaddset(&mut only, signal);
+                        libc::sigprocmask(libc::SIG_UNBLOCK, &only, std::ptr::null_mut());
                         libc::kill(libc::getpid(), signal);
                         return Ok(128 + signal);
                     }
@@ -1346,6 +1407,33 @@ mod tests {
                 assert_eq!(run(family, u64::from(SOCK_STREAM)), refused, "family {family}");
             }
             assert_eq!(run(u64::from(AF_UNIX), u64::from(SOCK_STREAM)), refused, "AF_UNIX");
+        }
+    }
+
+    // SANDBOX-REVIEW-03 (MEDIUM): a stream socket of another protocol over IPv4 or IPv6 (SCTP, MPTCP), which
+    // Landlock's TCP port rules do not cover, answers `EACCES`; a TCP stream (protocol 0 or `IPPROTO_TCP`) passes;
+    // netlink passes only as `NETLINK_ROUTE` (protocol 0).
+    #[test]
+    fn the_networked_program_checks_the_protocol_too() {
+        const IPPROTO_SCTP: u64 = 132;
+        const IPPROTO_MPTCP: u64 = 262;
+        const NETLINK_AUDIT: u64 = 9;
+        for (arch, socket) in [(0xc000_003e_u32, 41), (0xc000_00b7, 198)] {
+            let program = unix_socket_program(arch, socket);
+            let run = |family: u32, kind: u64, protocol: u64| {
+                evaluate_call(&program, arch, socket, [u64::from(family), kind, protocol])
+            };
+            let refused = RET_ERRNO | EACCES;
+            let stream = u64::from(SOCK_STREAM);
+            for family in [AF_INET, AF_INET6] {
+                assert_eq!(run(family, stream, 0), RET_ALLOW, "{family} default");
+                assert_eq!(run(family, stream, u64::from(IPPROTO_TCP)), RET_ALLOW, "{family} TCP");
+                for protocol in [IPPROTO_SCTP, IPPROTO_MPTCP, 17] {
+                    assert_eq!(run(family, stream, protocol), refused, "{family} protocol {protocol}");
+                }
+            }
+            assert_eq!(run(AF_NETLINK, 3, 0), RET_ALLOW, "NETLINK_ROUTE");
+            assert_eq!(run(AF_NETLINK, 3, NETLINK_AUDIT), refused, "another netlink family");
         }
     }
 

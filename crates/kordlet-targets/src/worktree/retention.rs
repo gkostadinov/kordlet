@@ -336,11 +336,30 @@ impl Workspace {
             return Ok(true);
         };
         for (dir, recorded) in found {
-            if self.nested_holds_work(&dir, &recorded, 0)? {
+            let published = self.published_gitlink(pinned, &dir);
+            if self.nested_holds_work(&dir, &recorded, published.as_deref(), 0)? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// The commit the repository's own default head (the mirror's or the enrolled root's `HEAD`, which no session
+    /// writes) records for the gitlink at `dir`, if any: a commit the project's published history points at.
+    fn published_gitlink(&self, pinned: &PinnedGit, dir: &Path) -> Option<String> {
+        let rel = dir.strip_prefix(&pinned.work_tree).ok()?.to_str()?.to_string();
+        let git_dir = format!("--git-dir={}", path_arg(&pinned.common));
+        let out = self
+            .git
+            .run_unchecked(&pinned.common, &[&git_dir, "ls-tree", "HEAD", "--", &rel], GIT_TIMEOUT)
+            .ok()
+            .filter(|o| o.ok())?;
+        let line = out.text().lines().next()?.to_string();
+        let (meta, path) = line.split_once('\t')?;
+        let mut fields = meta.split_whitespace();
+        (fields.next() == Some("160000") && path == rel)
+            .then(|| fields.nth(1).map(str::to_string))
+            .flatten()
     }
 
     /// Whether a filled submodule or nested repository at `dir`, recorded at commit `recorded`, holds work: its HEAD is
@@ -352,7 +371,13 @@ impl Workspace {
     /// configuration nor the user's or the system's: nothing it configures (a filter, a filesystem monitor, a hook) can
     /// run. Refs or files that cannot be read hold work; a Git command that could not run (a timeout, a cancel) or a
     /// private directory that could not be written is an error, so the caller defers the worktree.
-    fn nested_holds_work(&self, dir: &Path, recorded: &str, depth: usize) -> Result<bool, FailureCode> {
+    fn nested_holds_work(
+        &self,
+        dir: &Path,
+        recorded: &str,
+        published: Option<&str>,
+        depth: usize,
+    ) -> Result<bool, FailureCode> {
         if depth > NESTED_DEPTH {
             return Ok(true);
         }
@@ -390,15 +415,16 @@ impl Workspace {
                 .map(|(_, sha)| sha.as_str()),
         );
         // A submodule Git filled (its Git directory under the superproject's `modules`), checked out at the commit
-        // the superproject records, with no branch at another commit, has no commit of its own: the recorded one came
-        // from where the superproject's history points. Without a remote-tracking ref nothing else is needed to know
-        // that; a repository a session made (its own `.git` directory) still needs one.
+        // the repository's published head records for it (`published`, never what the worktree's own index says), with
+        // no branch at another commit, has no commit of its own. Without a remote-tracking ref nothing else is needed to
+        // know that; a repository a session made (its own `.git` directory), or one moved to another commit, still
+        // needs one.
         let filled_by_git = std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_file())
             && !std::fs::canonicalize(&git_dir)
                 .is_ok_and(|g| g.starts_with(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())))
             && git_dir.components().any(|c| c.as_os_str() == "modules");
         let own_commits = tips.iter().any(|t| *t != recorded);
-        let reach_needed = !(remotes.is_empty() && filled_by_git && !own_commits);
+        let reach_needed = !(remotes.is_empty() && filled_by_git && !own_commits && published == Some(recorded));
         if (reach_needed && remotes.is_empty()) || remotes.len() + tips.len() > NESTED_REFS {
             return Ok(true);
         }
@@ -490,7 +516,7 @@ impl Workspace {
             return Ok(true);
         };
         for (sub, commit) in inner {
-            if self.nested_holds_work(&sub, &commit, depth + 1)? {
+            if self.nested_holds_work(&sub, &commit, None, depth + 1)? {
                 return Ok(true);
             }
         }
@@ -1012,9 +1038,13 @@ fn excludes_file(text: &str) -> Option<String> {
     found
 }
 
-/// The first `max` bytes of a regular file, following a link (the owner's dotfiles), or `None`.
+/// The first `max` bytes of a regular file, following a link (the owner's dotfiles), or `None`: anything else (a FIFO,
+/// which would block the open, a device, a directory) is not opened.
 fn read_bounded(path: &Path, max: u64) -> Option<Vec<u8>> {
     use std::io::Read as _;
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
@@ -1172,6 +1202,32 @@ mod admin_tests {
 
     // SANDBOX-REVIEW-02: the owner's global ignore file is read from the `[core]` section's `excludesFile`, the last one
     // winning, quoted or not, keys without case; another section's, a comment's or an empty value is not one.
+    // SANDBOX-REVIEW-03 (LOW): an excludes file that is a FIFO (or anything but a regular file) is not opened, so the
+    // check never blocks on it; a regular one is read.
+    #[cfg(unix)]
+    #[test]
+    fn an_excludes_file_that_is_no_regular_file_is_never_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("ignore");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_bounded(&path, 1024));
+        });
+        let read = rx.recv_timeout(Duration::from_secs(5));
+        if read.is_err() {
+            // Unblock the reader so the test process can end.
+            let _ = std::fs::write(&fifo, b"");
+        }
+        assert_eq!(read, Ok(None), "a FIFO is never opened");
+        assert_eq!(read_bounded(dir.path(), 1024), None, "nor a directory");
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, ".DS_Store\n").unwrap();
+        assert_eq!(read_bounded(&plain, 1024).as_deref(), Some(&b".DS_Store\n"[..]));
+    }
+
     #[test]
     fn the_global_ignore_file_is_read_from_the_core_section() {
         let text = "[user]\n\texcludesFile = /no/user\n[core]\n\t# excludesFile = /no/comment\n\tExcludesFile = /first\n\

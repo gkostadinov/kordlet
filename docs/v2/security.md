@@ -49,7 +49,10 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   under a lock shared by the worker's sessions): two sessions with the same refresh token would race to refresh it,
   and the one that rotated it second would hold a spent token. Another session that would outlive its access token
   then runs without the refresh token, its deadline cut to when the access token stops serving it (it ends as a
-  timeout and is retried). For that session alone, when it ends, only the refresh fields of its
+  timeout and is retried); one the access token would serve for less than five minutes does not start, but waits up to
+  ten for the holder to end (it then takes the refresh token, or the fresher login the holder merged back) and
+  otherwise fails as a transient login problem (`login_busy`) that recovery retries without a code repair. The holder
+  is known to the worker process itself, so a holder whose record could not be removed when it ended holds nothing. For that session alone, when it ends, only the refresh fields of its
   login (Claude Code's access and refresh token, `expiresAt` and `refreshTokenExpiresAt`; Codex's tokens and refresh
   time) are merged into the owner's login as it is then, keeping its other keys (`rateLimitTier`,
   `subscriptionTypeSource`, ...), under a lock shared by the worker's sessions. The owner wins: the merge happens only
@@ -135,8 +138,9 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   systemd user manager and the D-Bus session bus, so `systemd-run --user`; a tmux or screen server; an SSH or GPG
   agent; Docker's socket; launchd's listeners) would run code outside the sandbox or speak for the user. On Linux, where
   Landlock does not govern a connection to a socket bound to a path, a seccomp filter lets `socket` make only a TCP
-  stream (IPv4 or IPv6) or a netlink socket (the kernel's routing and device tables, which the C library reads for
-  the interface list and which reach nothing off the host) and refuses `io_uring_setup` (a socket pair stays), so a
+  stream (IPv4 or IPv6, protocol TCP: not SCTP or MPTCP, which Landlock's TCP rules do not cover) or a netlink routing
+  socket (the kernel's routing and device tables, which the C library reads for the interface list and which reach
+  nothing off the host) and refuses `io_uring_setup` (a socket pair stays), so a
   tool there cannot use a Unix socket of its own either, nor UDP (Landlock does not filter it: a DNS query or any
   datagram to any host), ICMP or a raw socket; where the kernel has Landlock ABI 6 abstract Unix sockets and signals are scoped to the session too. On
   macOS the profile denies every Unix socket but those in the session's temporary directory, private CLI home and
