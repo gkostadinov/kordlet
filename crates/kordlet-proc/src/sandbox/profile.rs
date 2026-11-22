@@ -12,9 +12,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum FsPolicy {
-    /// No writes at all, also not in the workspace (plan, review, evidence work).
+    /// No writes in the workspace or anywhere else (plan, review, evidence work), but the session's own temporary
+    /// directory and its CLI's state ([`SandboxProfile::temp`], [`SandboxProfile::state`]).
     ReadOnly { workspace: PathBuf },
-    /// Writes in the workspace and the listed cache directories only.
+    /// Writes in the workspace and the listed cache directories only, besides the session's temporary directory and
+    /// its CLI's state.
     WorkspaceWrite { workspace: PathBuf, caches: Vec<PathBuf> },
     /// No file restriction.
     Unrestricted,
@@ -52,10 +54,22 @@ pub struct SandboxProfile {
     /// is started from. On macOS such a profile denies by default.
     #[serde(default)]
     pub toolchain: Vec<PathBuf>,
-    /// Under [`NetPolicy::None`]: the session's own temporary directory, writable besides the workspace.
+    /// The session's own temporary directory, created empty for it by the worker: writable under every file policy
+    /// that limits writes, read-only included, and under every network policy. It may sit below a denied path (the
+    /// worker's state directory), never above one ([`SandboxProfile::temp_root`]).
     #[serde(default)]
     pub temp: Option<PathBuf>,
+    /// The session's CLI's own state (its configuration directory and settings file, its caches): writable under every
+    /// file policy that limits writes, read-only included, for a session with network (a provider's CLI). A replay's
+    /// tools ([`NetPolicy::None`]) never get any. An entry that is, holds or sits inside a denied path, the root or an
+    /// ancestor of the home directory is left out ([`SandboxProfile::state_roots`]).
+    #[serde(default)]
+    pub state: Vec<PathBuf>,
 }
+
+/// The standard denies [`SandboxProfile::with_state`] may lift, relative to the home directory: the provider CLIs' own
+/// state, of which a session gets its own CLI's back. No other denied path is ever lifted by it.
+pub const CLI_STATE_DENIES: &[&str] = &[".claude", ".claude.json", ".codex", ".gemini"];
 
 /// The toolchain directories a replay reads and runs programs from by default: the system's own binaries and
 /// libraries, the developer tools (the one `xcode-select` chose on macOS, read from its link), and Homebrew's and
@@ -201,7 +215,8 @@ pub fn replay_denies() -> Vec<PathBuf> {
 }
 
 impl SandboxProfile {
-    /// Reads anywhere but the denied paths, writes nowhere, loopback only.
+    /// Reads anywhere but the denied paths, writes nowhere but the temporary directory and CLI state it is given,
+    /// loopback only.
     pub fn read_only(workspace: impl Into<PathBuf>) -> Self {
         SandboxProfile {
             fs: FsPolicy::ReadOnly {
@@ -212,10 +227,11 @@ impl SandboxProfile {
             loopback_ports: Vec::new(),
             toolchain: Vec::new(),
             temp: None,
+            state: Vec::new(),
         }
     }
 
-    /// Writes in the workspace and the caches only, loopback only.
+    /// Writes in the workspace and the caches (and the temporary directory and CLI state it is given), loopback only.
     pub fn workspace_write(workspace: impl Into<PathBuf>, caches: Vec<PathBuf>) -> Self {
         SandboxProfile {
             fs: FsPolicy::WorkspaceWrite {
@@ -227,6 +243,7 @@ impl SandboxProfile {
             loopback_ports: Vec::new(),
             toolchain: Vec::new(),
             temp: None,
+            state: Vec::new(),
         }
     }
 
@@ -247,6 +264,68 @@ impl SandboxProfile {
         self
     }
 
+    /// The session's CLI's own state ([`SandboxProfile::state`]). A standard deny of exactly one of these paths is
+    /// lifted when it names a CLI's state under the home directory ([`CLI_STATE_DENIES`]): the CLI reads its own login
+    /// and writes its own settings. Every other denied path stays denied, and a state path it covers is left out.
+    pub fn with_state(mut self, paths: Vec<PathBuf>) -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        for path in paths {
+            let liftable = home
+                .as_ref()
+                .is_some_and(|h| CLI_STATE_DENIES.iter().any(|d| h.join(d) == path));
+            if liftable {
+                self.deny_paths.retain(|p| p != &path);
+            }
+            if !self.state.contains(&path) {
+                self.state.push(path);
+            }
+        }
+        self
+    }
+
+    /// Whether `path` may be granted to the session as a write root besides its policy's own: an absolute path that is
+    /// neither the root nor an ancestor of the home directory, holds no denied path, and (unless `below_denied`) sits
+    /// inside none. Compared as real paths.
+    fn grantable(&self, path: &Path, below_denied: bool) -> bool {
+        if !path.is_absolute() {
+            return false;
+        }
+        let path = real(path);
+        if path.parent().is_none() {
+            return false;
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+            && real(Path::new(&home)).starts_with(&path)
+        {
+            return false;
+        }
+        self.deny_paths
+            .iter()
+            .map(|d| real(d))
+            .all(|d| !d.starts_with(&path) && (below_denied || !path.starts_with(&d)))
+    }
+
+    /// The CLI state the session may write: none under [`NetPolicy::None`] or without a write limit, else every
+    /// [`SandboxProfile::state`] entry that is grantable.
+    pub fn state_roots(&self) -> Vec<PathBuf> {
+        if self.net == NetPolicy::None || self.fs == FsPolicy::Unrestricted {
+            return Vec::new();
+        }
+        self.state
+            .iter()
+            .filter(|p| self.grantable(p, false))
+            .cloned()
+            .collect()
+    }
+
+    /// The session's temporary directory, when the profile limits writes and the directory holds no denied path.
+    pub fn temp_root(&self) -> Option<PathBuf> {
+        if self.fs == FsPolicy::Unrestricted {
+            return None;
+        }
+        self.temp.clone().filter(|t| self.grantable(t, true))
+    }
+
     /// No sandbox. Only for an enrollment the owner marked so.
     pub fn bypass() -> Self {
         SandboxProfile {
@@ -256,6 +335,7 @@ impl SandboxProfile {
             loopback_ports: Vec::new(),
             toolchain: Vec::new(),
             temp: None,
+            state: Vec::new(),
         }
     }
 
@@ -282,7 +362,8 @@ impl SandboxProfile {
         self
     }
 
-    /// The directories the session may write, if the profile limits writes.
+    /// The policy's own write roots (the workspace and caches), if the profile limits writes. The session's temporary
+    /// directory and CLI state come on top ([`SandboxProfile::temp_root`], [`SandboxProfile::state_roots`]).
     pub fn writable(&self) -> Option<Vec<PathBuf>> {
         match &self.fs {
             FsPolicy::ReadOnly { .. } => Some(Vec::new()),
@@ -410,6 +491,105 @@ mod tests {
             "the standard denies too"
         );
         assert_eq!(SandboxProfile::from_json(&replay.to_json()).unwrap(), replay);
+    }
+
+    // SANDBOX-CLI-STATE-01: a provider's CLI under Kordlet's OS profile writes its temporary directory and its own
+    // state under either file policy; a read-only session still writes neither its workspace nor a sibling.
+    #[test]
+    fn a_read_only_session_writes_its_temp_and_cli_state_and_nothing_else() {
+        let ro = SandboxProfile::read_only("/no/such/ws")
+            .with_temp("/no/such/tmp")
+            .with_state(vec![
+                PathBuf::from("/no/such/state"),
+                PathBuf::from("/no/such/settings.json"),
+            ]);
+        assert_eq!(ro.writable(), Some(vec![]), "the workspace stays read-only");
+        assert_eq!(ro.temp_root(), Some(PathBuf::from("/no/such/tmp")));
+        assert_eq!(
+            ro.state_roots(),
+            vec![PathBuf::from("/no/such/state"), PathBuf::from("/no/such/settings.json")]
+        );
+        assert_eq!(SandboxProfile::from_json(&ro.to_json()).unwrap(), ro);
+        let ww = SandboxProfile::workspace_write("/no/such/ws", vec![])
+            .with_temp("/no/such/tmp")
+            .with_state(vec![PathBuf::from("/no/such/state")]);
+        assert_eq!(ww.writable(), Some(vec![PathBuf::from("/no/such/ws")]));
+        assert_eq!(ww.state_roots(), vec![PathBuf::from("/no/such/state")]);
+        assert_eq!(ww.temp_root(), Some(PathBuf::from("/no/such/tmp")));
+        // A profile written before the field existed reads as one without state.
+        let mut old: serde_json::Value = serde_json::from_slice(&ww.to_json()).unwrap();
+        old.as_object_mut().unwrap().remove("state");
+        assert!(
+            SandboxProfile::from_json(&serde_json::to_vec(&old).unwrap())
+                .unwrap()
+                .state
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn state_never_covers_a_denied_path_the_root_or_the_home_directory() {
+        let profile = SandboxProfile::workspace_write("/no/such/ws", vec![])
+            .deny("/no/such/secrets")
+            .with_temp("/no/such/secrets/session-tmp")
+            .with_state(vec![
+                PathBuf::from("/"),
+                PathBuf::from("/no/such"),
+                PathBuf::from("/no/such/secrets"),
+                PathBuf::from("/no/such/secrets/inner"),
+                PathBuf::from("relative"),
+                PathBuf::from("/no/such/state"),
+            ]);
+        assert_eq!(profile.state_roots(), vec![PathBuf::from("/no/such/state")]);
+        assert!(
+            profile.deny_paths.contains(&PathBuf::from("/no/such/secrets")),
+            "only a CLI's state deny is lifted"
+        );
+        // The temporary directory may sit below a denied place (the worker's state), never above one.
+        assert_eq!(profile.temp_root(), Some(PathBuf::from("/no/such/secrets/session-tmp")));
+        assert_eq!(profile.clone().with_temp("/no/such").temp_root(), None);
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let home_profile = SandboxProfile::read_only("/no/such/ws").with_state(vec![
+                home.clone(),
+                home.join(".ssh"),
+                home.join(".config/kordlet"),
+                home.join(".claude"),
+                home.join(".claude.json"),
+            ]);
+            assert_eq!(
+                home_profile.state_roots(),
+                vec![home.join(".claude"), home.join(".claude.json")]
+            );
+            for kept in [".ssh", ".config/kordlet", ".codex", ".gemini"] {
+                assert!(
+                    home_profile.deny_paths.contains(&home.join(kept)),
+                    "{kept} stays denied"
+                );
+            }
+            assert!(!home_profile.deny_paths.contains(&home.join(".claude")));
+            assert_eq!(
+                home_profile.with_temp(&home).temp_root(),
+                None,
+                "never the home directory"
+            );
+        }
+    }
+
+    #[test]
+    fn a_replay_and_a_bypass_get_no_cli_state() {
+        let replay = SandboxProfile::replay("/no/such/ws")
+            .with_temp("/no/such/tmp")
+            .with_state(vec![PathBuf::from("/no/such/state")]);
+        assert!(
+            replay.state_roots().is_empty(),
+            "a replay's tools never write a CLI's state"
+        );
+        assert_eq!(replay.writable(), Some(vec![PathBuf::from("/no/such/ws")]));
+        assert_eq!(replay.temp_root(), Some(PathBuf::from("/no/such/tmp")));
+        let open = SandboxProfile::bypass()
+            .with_temp("/no/such/tmp")
+            .with_state(vec![PathBuf::from("/no/such/state")]);
+        assert!(open.state_roots().is_empty() && open.temp_root().is_none());
     }
 
     #[test]

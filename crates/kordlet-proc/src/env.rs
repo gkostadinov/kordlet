@@ -14,7 +14,8 @@
 //!   shows it with [`EnvSpec::badge`].
 //!
 //! Every variant still removes provider keys except `InheritFull`. The job's own variables (the `KORDLET_*` metadata and
-//! the runtime path, validated by [`JobVars::validate`] with v1's limits) are applied last.
+//! the runtime path, validated by [`JobVars::validate`] with v1's limits, the egress proxy's variables and the session's
+//! temporary directory) are applied last.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -245,6 +246,11 @@ fn apply_job(out: &mut Vec<(OsString, OsString)>, job: &JobVars) {
     for (name, value) in job.metadata.iter().chain(&job.proxy) {
         set(out, OsString::from(name), OsString::from(value));
     }
+    if let Some(temp) = &job.temp {
+        for name in TEMP_NAMES {
+            set(out, OsString::from(name), temp.as_os_str().to_os_string());
+        }
+    }
     if !job.runtime_path.is_empty() {
         let current = get(out, "PATH").unwrap_or_default();
         let mut dirs: Vec<PathBuf> = Vec::new();
@@ -310,8 +316,9 @@ pub fn apply(spec: &EnvSpec, command: &mut std::process::Command) {
     command.envs(env);
 }
 
-/// The job's own variables: worker-owned `KORDLET_*` metadata and the runtime path, both implement-stage only, and the
-/// egress proxy's variables of a confined session ([`JobVars::with_proxy`]).
+/// The job's own variables: worker-owned `KORDLET_*` metadata and the runtime path, both implement-stage only, the
+/// egress proxy's variables of a confined session ([`JobVars::with_proxy`]) and its temporary directory
+/// ([`JobVars::with_temp`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobVars {
     pub metadata: Vec<(String, String)>,
@@ -319,7 +326,13 @@ pub struct JobVars {
     pub runtime_path: Vec<PathBuf>,
     /// The proxy variables of the session's egress proxy (`HTTPS_PROXY` and the like), set by the worker itself.
     pub proxy: Vec<(String, String)>,
+    /// The session's own temporary directory ([`JobVars::with_temp`]), set as every [`TEMP_NAMES`] variable.
+    pub temp: Option<PathBuf>,
 }
+
+/// The variables that name a session's temporary directory: the POSIX and Windows ones, and Claude Code's own temporary
+/// root (it reads `CLAUDE_CODE_TMPDIR`, else `/tmp`, never `TMPDIR`).
+pub const TEMP_NAMES: &[&str] = &["TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR"];
 
 /// The names [`JobVars::with_proxy`] takes: the proxy variables in both cases.
 pub const PROXY_NAMES: &[&str] = &[
@@ -348,6 +361,8 @@ pub enum JobEnvError {
     InvalidMetadata,
     #[error("invalid internal implementation runtime path")]
     InvalidRuntimePath,
+    #[error("invalid session temporary directory")]
+    InvalidTemp,
 }
 
 fn has_control(value: &str) -> bool {
@@ -365,6 +380,17 @@ impl JobVars {
             return Err(JobEnvError::InvalidMetadata);
         }
         self.proxy = vars;
+        Ok(self)
+    }
+
+    /// These variables with the session's own temporary directory: an absolute path free of control characters, else
+    /// refused.
+    pub fn with_temp(mut self, temp: &Path) -> Result<Self, JobEnvError> {
+        let text = temp.to_string_lossy();
+        if !temp.is_absolute() || text.chars().count() > 4096 || has_control(&text) {
+            return Err(JobEnvError::InvalidTemp);
+        }
+        self.temp = Some(temp.to_path_buf());
         Ok(self)
     }
 
@@ -405,6 +431,7 @@ impl JobVars {
             metadata,
             runtime_path,
             proxy: Vec::new(),
+            temp: None,
         })
     }
 }
@@ -617,6 +644,47 @@ mod tests {
             JobVars::default()
                 .with_proxy(vec![("LD_PRELOAD".into(), "/x".into())])
                 .is_err()
+        );
+    }
+
+    // SANDBOX-CLI-STATE-01: a session's temporary directory replaces the worker's in every variable a CLI reads for it,
+    // Claude Code's own `CLAUDE_CODE_TMPDIR` included, on every base spec.
+    #[test]
+    fn the_sessions_temporary_directory_is_set_in_every_temp_variable() {
+        let temp = std::env::temp_dir().join("kordlet-session-tmp-test");
+        let job = JobVars::default().with_temp(&temp).unwrap();
+        let mut service = service();
+        service.push(("TMPDIR".into(), "/var/worker-tmp".into()));
+        for base in [
+            EnvSpec::InheritStripped,
+            EnvSpec::Allowlist(Vec::new()),
+            EnvSpec::InheritFull,
+        ] {
+            let built = build_env(
+                &base.clone().with_job(job.clone()),
+                service.clone(),
+                &JobVars::default(),
+            );
+            for name in TEMP_NAMES {
+                let found: Vec<_> = built.iter().filter(|(n, _)| n == name).collect();
+                assert_eq!(found.len(), 1, "{name} once in {base:?}");
+                assert_eq!(found[0].1.as_os_str(), temp.as_os_str(), "{name} in {base:?}");
+            }
+        }
+        assert_eq!(
+            JobVars::default().with_temp(Path::new("relative")),
+            Err(JobEnvError::InvalidTemp)
+        );
+        assert_eq!(
+            JobVars::default().with_temp(&temp.join("a\nb")),
+            Err(JobEnvError::InvalidTemp)
+        );
+        let plain = build_env(&EnvSpec::InheritFull, service.clone(), &JobVars::default());
+        let worker_tmp = plain.iter().find(|(n, _)| n == "TMPDIR").map(|(_, v)| v.clone());
+        assert_eq!(
+            worker_tmp,
+            Some(OsString::from("/var/worker-tmp")),
+            "no session temp, no change"
         );
     }
 }

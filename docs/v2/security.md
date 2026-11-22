@@ -25,7 +25,11 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   used per session, either the agent CLI's own tool sandbox or Kordlet's OS profile (Seatbelt on macOS, Landlock on
   Linux), and the attestation records which. Bypass (no sandbox) is opted into per project and machine, at tier 3,
   shown as a badge on every card that uses it, and recorded on every attempt. Windows runs no phase that requires a
-  sandbox until its hardening lands.
+  sandbox until its hardening lands. Under Kordlet's OS profile, read-only and workspace-write sessions alike also
+  write a private temporary directory of their own (under the worker's state, named by `TMPDIR`, `TMP`, `TEMP` and
+  `CLAUDE_CODE_TMPDIR`, removed when the session ends) and their own CLI's state (Claude Code's configuration
+  directory, `~/.claude.json` and caches, Codex's home): never the home directory as a whole, another CLI's state or the
+  worker's own files. A settings file is granted as a file, so on Linux the CLI writes it in place.
 - **Constructed environment.** Agent processes start from an empty environment plus an allowlist (`PATH`, locale,
   the project's declared variables, `KORDLET_*` metadata). Provider keys and other key-shaped variables are removed.
 - **Egress.** Each phase gets a host allowlist enforced by a loopback CONNECT proxy, because OS sandboxes cannot
