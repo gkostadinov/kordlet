@@ -305,6 +305,9 @@ pub(crate) struct WarmCheckout {
     pub(crate) branch: String,
     /// The worktree lock of a card's or a gate's worktree.
     pub(crate) guard: Option<Guard>,
+    /// The worktree as checked against the project's mirror ([`Pool::pin`]): the attempt's Git commands run pinned to
+    /// it from here on, whatever a process an earlier session left writes into its `.git`.
+    pub(crate) pinned: PinnedGit,
 }
 
 impl Workspace {
@@ -523,7 +526,12 @@ impl Workspace {
                 e.extra.insert("run_id".into(), card.clone().into());
             })
             .map_err(|e| checkout_failed(&e.to_string()))?;
-        Ok(Some(WarmCheckout { path, branch, guard }))
+        Ok(Some(WarmCheckout {
+            path,
+            branch,
+            guard,
+            pinned,
+        }))
     }
 
     /// `LeadSession`: the card worktree a lead turn is built in so that it resumes its session where the session ran, as

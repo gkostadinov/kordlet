@@ -420,17 +420,21 @@ impl CommandExec for NoConfinedExec {
     }
 }
 
-/// Variables a confined command never inherits: on macOS they ask for the keychain, which the profile keeps out of
-/// reach (Node's `NODE_USE_SYSTEM_CA` then stops every `node` and `npm` at its start).
-const CONFINED_UNSET: &[&str] = if cfg!(target_os = "macos") {
-    &["NODE_USE_SYSTEM_CA"]
-} else {
-    &[]
-};
+/// Variables a confined command never inherits: those naming the user's Unix sockets and their runtime directory
+/// (`kordlet_proc::env::SOCKET_NAMES`, as a confined session), which its sandbox refuses; and on macOS those that ask
+/// for the keychain, which the profile keeps out of reach (Node's `NODE_USE_SYSTEM_CA` then stops every `node` and
+/// `npm` at its start).
+fn confined_unset() -> Vec<&'static str> {
+    let mut out = kordlet_proc::env::SOCKET_NAMES.to_vec();
+    if cfg!(target_os = "macos") {
+        out.push("NODE_USE_SYSTEM_CA");
+    }
+    out
+}
 
 /// A confined job's executor: the profile's runner, with the variables that name the job's own temporary directory
 /// and caches (and its egress proxy) on every command, under any the request sets itself, and without
-/// [`CONFINED_UNSET`].
+/// [`confined_unset`].
 struct ConfinedCommands {
     inner: Arc<dyn CommandExec>,
     set: Vec<(String, String)>,
@@ -450,9 +454,9 @@ impl CommandExec for ConfinedCommands {
                 req.set.push((name.clone(), value.clone()));
             }
         }
-        for name in CONFINED_UNSET {
+        for name in confined_unset() {
             if !req.set.iter().any(|(n, _)| n == name) && !req.unset.iter().any(|n| n == name) {
-                req.unset.push((*name).to_string());
+                req.unset.push(name.to_string());
             }
         }
         self.inner.run(&req, on_line, cancelled)
@@ -892,12 +896,16 @@ impl WorkerHost {
         let cwd = checkout.path().to_path_buf();
         let base = checkout.base().to_string();
         let git = self.workspace.git();
-        let marker = git_marker(&cwd).ok_or_else(|| {
-            marker_changed(
-                "Job must use its worker-created Git worktree metadata",
-                "reference_mismatch",
-            )
-        })?;
+        // The `.git` file must still name the Git directory the worker checked when it made or took the worktree (its
+        // Git commands are pinned to that one anyway): it is the record a confined session's check compares with.
+        let marker = git_marker(&cwd)
+            .filter(|m| checkout.names_checked_git_dir(m))
+            .ok_or_else(|| {
+                marker_changed(
+                    "Job must use its worker-created Git worktree metadata",
+                    "reference_mismatch",
+                )
+            })?;
         let head = |c: &Path| git.git(c, &["rev-parse", "HEAD"]).map(|o| o.text().trim().to_string());
         let brainstorm_head = if stage == "brainstorm" {
             Some(head(&cwd).map_err(|e| self.failure(&e))?)
@@ -928,24 +936,16 @@ impl WorkerHost {
         let cancel = ctx.cancel.clone();
         let cancelled_fn = move || cancel.is_cancelled();
         let refs = self.secret_refs();
-        // The job's trusted commands run under Kordlet's OS profile when its sessions do. Such a command could rewrite
-        // the worktree's `.git` file, so from then on every Git command of the worker's in the worktree names the Git
-        // directory the worker made it with, checked first against the worker's own record of that file.
+        // The job's trusted commands run under Kordlet's OS profile when its sessions do. The checkout's own pin already
+        // holds the worker's Git to the Git directory checked at allocation, whatever such a command writes to `.git`;
+        // since such a command could also fill a nested repository, the worker's Git in the worktree runs from now on
+        // as after a confined session (no monitor, no process inside a submodule), pinned on top of it.
         let commands = self
             .job_commands(job, local, &cwd, checkout.owner())
             .map_err(|e| e.to_result(None, &refs))?;
-        let _commands_pin = if commands.confined() {
-            let commons = self.git_commons(spec, local, checkout.owner());
-            let before = admin_state(&cwd, Some(&marker), &commons).map_err(|why| {
-                marker_changed(
-                    &format!("Job worktree's Git administration is not as the worker made it: {why}"),
-                    "reference_mismatch",
-                )
-            })?;
-            Some(git.pin(&cwd, &before.git_dir, &before.common_dir, true))
-        } else {
-            None
-        };
+        let _commands_pin = commands
+            .confined()
+            .then(|| git.pin(&cwd, checkout.git_dir(), checkout.common_dir(), true));
         let runtime = self
             .prepare_runtime(job, &cwd, local, commands.exec(), &cancelled_fn)
             .map_err(|e| e.to_result(None, &refs))?;
@@ -1038,10 +1038,16 @@ impl WorkerHost {
             }
             checkout.check_merge_resolution(true).map_err(|e| self.failure(&e))?;
         } else if matches!(stage, "plan" | "review" | "answer" | "brainstorm") {
-            // `--ignore-submodules=dirty`: nothing runs inside a nested repository or submodule the session filled (its
-            // own configuration could name a filter); a submodule moved to another commit still shows.
+            // After a confined session, `--ignore-submodules=dirty`: nothing runs inside a nested repository or
+            // submodule the session filled (its own configuration could name a filter); a submodule moved to another
+            // commit still shows. An unconfined session's check is exactly v1's.
+            let status: &[&str] = if confined_pin.is_some() {
+                &["status", "--porcelain", "--ignore-submodules=dirty"]
+            } else {
+                &["status", "--porcelain"]
+            };
             let dirty = git
-                .git(&cwd, &["status", "--porcelain", "--ignore-submodules=dirty"])
+                .git(&cwd, status)
                 .map(|o| !o.text().trim().is_empty())
                 .map_err(|e| self.failure(&e))?;
             let moved = match &brainstorm_head {
@@ -5879,11 +5885,31 @@ pub(crate) mod tests {
         assert!(seen[0].schema.is_some(), "the review verdict schema is passed");
     }
 
-    // A read-only stage's check of its checkout never runs anything inside a submodule the session filled: there the
-    // submodule's own configuration names a clean filter, which would run as the worker.
+    // After a confined session a read-only stage's check of its checkout never runs anything inside a submodule the
+    // session filled: there the submodule's own configuration names a clean filter, which would run as the worker.
     #[cfg(unix)]
     #[test]
-    fn a_read_only_stage_check_runs_nothing_inside_a_submodule_the_session_filled() {
+    fn a_read_only_stage_check_runs_nothing_inside_a_submodule_a_confined_session_filled() {
+        let (result, filter_ran) = read_only_check_with_a_filled_submodule(true);
+        assert!(!filter_ran, "the submodule's filter never ran");
+        assert_eq!(result["ok"], true, "{result}");
+    }
+
+    // SANDBOX-SOCKETS-01: an unconfined session's read-only check is exactly v1's (`git status --porcelain`, no
+    // `--ignore-submodules=dirty`): the change it made inside the submodule's work tree is seen and the stage rejected,
+    // as v1 rejects it. Before, the confined session's flag was added for every session.
+    #[cfg(unix)]
+    #[test]
+    fn an_unconfined_read_only_stage_keeps_v1s_check_of_a_filled_submodule() {
+        let (result, _) = read_only_check_with_a_filled_submodule(false);
+        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["error"], "readonly_modified", "{result}");
+    }
+
+    /// A review whose session fills a submodule the base records with a repository whose clean filter leaves a
+    /// marker, and changes a file in it: the stage's result, and whether the filter ran.
+    #[cfg(unix)]
+    fn read_only_check_with_a_filled_submodule(confined_host: bool) -> (Value, bool) {
         use std::os::unix::fs::PermissionsExt;
         let outside = tempfile::tempdir().unwrap();
         let marker = outside.path().join("filter-ran");
@@ -5925,7 +5951,11 @@ pub(crate) mod tests {
                 text: "{\"approved\": true, \"summary\": \"ok\"}".into(),
                 ..Script::default()
             },
-            |_| {},
+            |host| {
+                if confined_host {
+                    confined(host);
+                }
+            },
         );
         let root = rig.repo.path();
         git(
@@ -5935,8 +5965,7 @@ pub(crate) mod tests {
         git(root, &["commit", "-q", "-m", "submodule"]);
         let head = git(root, &["rev-parse", "HEAD"]);
         let result = rig.run(rig.job("review", json!({"workspace": {"base_commit": head}})));
-        assert!(!marker.exists(), "the submodule's filter never ran");
-        assert_eq!(result["ok"], true, "{result}");
+        (result, marker.exists())
     }
 
     #[test]
@@ -6224,7 +6253,13 @@ pub(crate) mod tests {
             calls[0].set.iter().any(|(n, _)| n == "KORDLET_EVIDENCE_DIR"),
             "v1's variables stay"
         );
-        assert_eq!(calls[0].unset, CONFINED_UNSET);
+        assert_eq!(calls[0].unset, confined_unset());
+        assert!(
+            calls[0]
+                .unset
+                .iter()
+                .any(|n| n == "SSH_AUTH_SOCK" || n == "DBUS_SESSION_BUS_ADDRESS")
+        );
         let profiles = profiles.lock().unwrap().clone();
         assert_eq!(profiles.len(), 1, "one profile for the job");
         let profile = &profiles[0];
@@ -6247,6 +6282,11 @@ pub(crate) mod tests {
             "{roots:?}"
         );
         assert!(profile.cli_home_root().is_none(), "no CLI home for a command");
+        // Unix sockets (macOS) only in its worktree and its own places; on Linux none at all (the seccomp filter of
+        // every profile with network).
+        let mut sockets = vec![workspace.clone()];
+        sockets.extend(roots.iter().cloned());
+        assert_eq!(profile.unix_socket_roots(), sockets);
     }
 
     // SANDBOX-COMMANDS-01: a project that names its package mirrors (`egress.mirrors`) gets them, and nothing else,

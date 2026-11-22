@@ -197,11 +197,29 @@ fn standard_denies() -> Vec<PathBuf> {
     out
 }
 
+/// The variables that relocate another tool's credentials, which [`relocated_denies`] denies where they point: the
+/// GitHub CLI's configuration, Docker's, the AWS shared credentials and configuration files, the Kubernetes
+/// configuration (a list of files), GnuPG's home, the Google Cloud CLI's and the Azure CLI's configuration, and the
+/// `.netrc` file curl and Git read.
+pub const RELOCATED_CREDENTIALS: &[&str] = &[
+    "GH_CONFIG_DIR",
+    "DOCKER_CONFIG",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "KUBECONFIG",
+    "GNUPGHOME",
+    "CLOUDSDK_CONFIG",
+    "AZURE_CONFIG_DIR",
+    "NETRC",
+];
+
 /// The CLI homes and Kordlet places a worker's environment relocates (`$CODEX_HOME`, `$CLAUDE_CONFIG_DIR`, and under
-/// `$XDG_CONFIG_HOME` and `$XDG_DATA_HOME` the places [`HOME_DENIES`] names under `~/.config` and `~/.local/share`):
+/// `$XDG_CONFIG_HOME` and `$XDG_DATA_HOME` the places [`HOME_DENIES`] names under `~/.config` and `~/.local/share`),
+/// and the credentials of other tools it relocates ([`RELOCATED_CREDENTIALS`]; `KUBECONFIG` may list several files):
 /// the standard denies name only the default places, so without these one CLI's session could read another CLI's
-/// relocated login, or the worker's own relocated configuration. Only absolute values count. `env` reads the
-/// worker's environment.
+/// relocated login, a relocated cloud or registry credential, or the worker's own relocated configuration. Only
+/// absolute values count, and of the relocated credentials never the root, the home directory or a directory above
+/// it (a value that would deny the whole home). `env` reads the worker's environment.
 pub fn relocated_denies(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
     let var = |name: &str| {
         env(name)
@@ -213,6 +231,23 @@ pub fn relocated_denies(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec
         .iter()
         .filter_map(|n| var(n))
         .collect();
+    let home = env("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    let whole = |p: &Path| p.parent().is_none() || home.as_ref().is_some_and(|h| h.starts_with(p));
+    for name in RELOCATED_CREDENTIALS {
+        let Some(value) = env(name).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let values: Vec<PathBuf> = if *name == "KUBECONFIG" {
+            std::env::split_paths(&value).collect()
+        } else {
+            vec![PathBuf::from(value)]
+        };
+        for path in values {
+            if path.is_absolute() && !whole(&path) && !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
     for (name, default) in [("XDG_CONFIG_HOME", ".config/"), ("XDG_DATA_HOME", ".local/share/")] {
         if let Some(dir) = var(name) {
             out.extend(
@@ -476,6 +511,21 @@ impl SandboxProfile {
             .chain(self.cli_home_root())
             .chain(writes)
             .collect()
+    }
+
+    /// The places a session with network binds and reaches Unix sockets in on macOS: its own places
+    /// ([`SandboxProfile::session_roots`]) and a workspace-write session's workspace, never a cache directory, and none
+    /// for a bypass or without network. Every other Unix socket (the user's agents and servers, a container engine,
+    /// launchd's listeners, the system's daemons) is out of reach. Linux refuses every Unix socket but a pair.
+    pub fn unix_socket_roots(&self) -> Vec<PathBuf> {
+        if self.is_bypass() || self.net == NetPolicy::None {
+            return Vec::new();
+        }
+        let workspace = match &self.fs {
+            FsPolicy::WorkspaceWrite { workspace, .. } => Some(workspace.clone()),
+            _ => None,
+        };
+        workspace.into_iter().chain(self.session_roots()).collect()
     }
 
     /// No sandbox. Only for an enrollment the owner marked so.
@@ -817,6 +867,44 @@ mod tests {
         }
         assert!(!denied.iter().any(|d| d.ends_with("relative")), "{denied:?}");
         assert!(relocated_denies(&|_| None).is_empty());
+    }
+
+    // SANDBOX-SOCKETS-01: the credentials of other tools a worker's environment relocates are denied where they point
+    // (each file of a `KUBECONFIG` list), never a relative value, the root, the home directory or a directory above it.
+    #[test]
+    fn relocated_tool_credentials_are_denied() {
+        let env = |name: &str| {
+            let v = match name {
+                "HOME" => "/srv/agent",
+                "GH_CONFIG_DIR" => "/srv/agent/gh",
+                "DOCKER_CONFIG" => "/srv/creds/docker",
+                "AWS_SHARED_CREDENTIALS_FILE" => "/srv/creds/aws/credentials",
+                "AWS_CONFIG_FILE" => "/srv/creds/aws/config",
+                "KUBECONFIG" => "/srv/creds/kube/a:/srv/creds/kube/b:relative",
+                "GNUPGHOME" => "/srv/agent",
+                "CLOUDSDK_CONFIG" => "/",
+                "AZURE_CONFIG_DIR" => "/srv",
+                "NETRC" => "/srv/creds/netrc",
+                _ => return None,
+            };
+            Some(std::ffi::OsString::from(v))
+        };
+        let denied = relocated_denies(&env);
+        for want in [
+            "/srv/agent/gh",
+            "/srv/creds/docker",
+            "/srv/creds/aws/credentials",
+            "/srv/creds/aws/config",
+            "/srv/creds/kube/a",
+            "/srv/creds/kube/b",
+            "/srv/creds/netrc",
+        ] {
+            assert!(denied.contains(&PathBuf::from(want)), "{want}: {denied:?}");
+        }
+        for never in ["/srv/agent", "/", "/srv"] {
+            assert!(!denied.contains(&PathBuf::from(never)), "{never}: {denied:?}");
+        }
+        assert!(!denied.iter().any(|d| d.ends_with("relative")), "{denied:?}");
     }
 
     #[test]
