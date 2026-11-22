@@ -997,6 +997,9 @@ pub struct WorkspaceConfig {
     /// `WarmWorktrees`: the bytes the warm trees may take on this node ([`super::governor::DiskGovernor`]); the floor is
     /// `min_free_bytes`.
     pub warm_budget_bytes: u64,
+    /// The owner's global ignore file (Git's `core.excludesFile`) that a nested repository's check applies, since it
+    /// runs without the user's configuration; `None` finds it as Git would ([`super::retention::global_excludes`]).
+    pub git_excludes: Option<PathBuf>,
 }
 
 impl WorkspaceConfig {
@@ -1015,6 +1018,7 @@ impl WorkspaceConfig {
             dependency_enabled: true,
             warm_pool_size: 2,
             warm_budget_bytes: u64::MAX,
+            git_excludes: None,
         }
     }
 }
@@ -2302,6 +2306,83 @@ mod tests {
         );
         assert!(report.retained.contains(&changed), "{report:?}");
         assert!(!marker.exists(), "the submodule's filter never ran");
+    }
+
+    /// A rig whose project records a submodule at `lib` (from an upstream with `lib.txt`), and the worktrees of `ids`,
+    /// each with the submodule filled by `git submodule update --init`.
+    fn filled_submodules(rig: &Rig, ids: &[&str]) -> Vec<PathBuf> {
+        let lib = upstream(&rig.dir.path().join("lib-upstream"));
+        let root = rig.repo.path().to_path_buf();
+        submodule(&root, &["add", "-q", &path_arg(&lib), "lib"]);
+        session_commit(&root, "lib");
+        let mut made = Vec::new();
+        for id in ids {
+            let c = rig
+                .ws
+                .prepare(&job(id, "implement", 1), &project(&rig), &rig.art)
+                .unwrap();
+            made.push(c.path().to_path_buf());
+            drop(c);
+        }
+        for path in &made {
+            submodule(path, &["update", "--init", "-q"]);
+            assert!(path.join("lib/file.txt").is_file(), "filled");
+        }
+        made
+    }
+
+    // SANDBOX-REVIEW-02 (LOW): a nested repository's check runs without the user's configuration, so the owner's global
+    // ignore file was not applied and a `.DS_Store` Finder left in a filled submodule counted as work, keeping the
+    // worktree. The check now applies the owner's global ignore file (`core.excludesFile`) as data; a file it does not
+    // ignore still keeps the worktree.
+    #[test]
+    fn a_globally_ignored_file_in_a_filled_submodule_is_no_work() {
+        let mut rig = rig(false);
+        let now = TsUs(1_000_000_000_000_000);
+        let ignore = rig.dir.path().join("global-ignore");
+        std::fs::write(&ignore, "# the owner's\n.DS_Store\n").unwrap();
+        let mut cfg = rig.ws.config().clone();
+        cfg.git_excludes = Some(ignore);
+        rig.ws = Workspace::with_git(cfg, rig.ws.git.clone());
+        let made = filled_submodules(&rig, &["j1", "j2"]);
+        std::fs::write(made[0].join("lib/.DS_Store"), "finder").unwrap();
+        std::fs::write(made[1].join("lib/notes.txt"), "work").unwrap();
+        rig.ws.finish("j1", now);
+        rig.ws.finish("j2", now);
+        let report = rig.ws.gc(&due(), now);
+        assert!(report.removed.contains(&made[0]) && !made[0].exists(), "{report:?}");
+        assert!(report.retained.contains(&made[1]), "{report:?}");
+    }
+
+    // SANDBOX-REVIEW-02 (LOW): a submodule Git filled, checked out at the commit the superproject records, with no
+    // branch at another commit, has no commit of its own: it never keeps its worktree, also without a remote-tracking
+    // ref. One whose branch holds a commit no remote-tracking ref reaches still does.
+    #[test]
+    fn a_filled_submodule_at_its_recorded_commit_without_remote_refs_is_no_work() {
+        let rig = rig(false);
+        let now = TsUs(1_000_000_000_000_000);
+        let made = filled_submodules(&rig, &["j1", "j2"]);
+        let drop_refs = |lib: &Path, keep_branch: bool| {
+            let refs = rig.ws.git.git(lib, &["for-each-ref", "--format=%(refname)"]).unwrap();
+            for name in refs.text().lines() {
+                if !(keep_branch && name.starts_with("refs/heads/")) {
+                    session_git(lib, &["update-ref", "-d", name]);
+                }
+            }
+        };
+        drop_refs(&made[0].join("lib"), false);
+        let lib = made[1].join("lib");
+        let recorded = rig.ws.git.git(&lib, &["rev-parse", "HEAD"]).unwrap().text().to_string();
+        session_git(&lib, &["checkout", "-q", "-b", "extra"]);
+        std::fs::write(lib.join("more.txt"), "more\n").unwrap();
+        session_commit(&lib, "more");
+        session_git(&lib, &["checkout", "-q", "--detach", &recorded]);
+        drop_refs(&lib, true);
+        rig.ws.finish("j1", now);
+        rig.ws.finish("j2", now);
+        let report = rig.ws.gc(&due(), now);
+        assert!(report.removed.contains(&made[0]) && !made[0].exists(), "{report:?}");
+        assert!(report.retained.contains(&made[1]), "{report:?}");
     }
 
     /// Commits everything in `dir` as a session would.

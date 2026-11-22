@@ -314,6 +314,13 @@ system's credential and Kordlet places, or the worker's own token, state and oth
 - **Bypass enrollments** run agents without a sandbox. A prompt-injected session there can do anything the OS user
   can. Use a dedicated unprivileged user, or a VM, for untrusted repositories.
 - **Worktrees are not a security boundary.** They keep changes attributable, not contained.
+- **A project is one trust domain.** A confined session (and a confined job's trusted commands) reads its worktree's
+  Git directories, which lie in the project's mirror (or the enrolled root): every branch, every earlier attempt's
+  commits and every object of that project, other cards' unpublished work included, though never another project's
+  mirror, another card's worktree, inputs or evidence, or the worker's own places. What one card's session writes
+  can also reach the next card of the same project through the commits the worker records and merges. Projects whose
+  work must stay apart are separate enrollments; parts of one project that must not see each other belong to
+  separate projects (or machines).
 - **The hub-v1 file layout carries no signatures.** It assumes one trusted user on a private share.
 - **An effect whose outcome cannot be proven** (a deploy that lost its connection) stays uncertain until it is
   reconciled; Kordlet does not retry it blindly.

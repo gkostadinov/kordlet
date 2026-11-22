@@ -838,10 +838,11 @@ impl CliLogins {
         out
     }
 
-    /// The credential at `source`, if it can be read; never through a link.
+    /// The credential at `source`, if it can be read: a regular file, or the file a symbolic link there names when it
+    /// is one of the owner's ([`owner_file`]).
     pub fn read(&self, source: &LoginSource) -> Option<Vec<u8>> {
         match source {
-            LoginSource::File(path) => kordlet_proc::fs::read_regular(path, MAX_CREDENTIAL).ok(),
+            LoginSource::File(path) => kordlet_proc::fs::read_regular(&owner_file(path)?, MAX_CREDENTIAL).ok(),
             LoginSource::Keychain(service) => {
                 let keychain = self.keychain.as_ref()?;
                 let argv: Vec<std::ffi::OsString> = vec![
@@ -861,11 +862,15 @@ impl CliLogins {
         }
     }
 
-    /// Writes a refreshed credential to `source`: a file atomically and private to the worker's user, a keychain item
-    /// through `security -i` with the login in its standard input, hex-encoded, as the CLI writes it.
+    /// Writes a refreshed credential to `source`: a file atomically and private to the worker's user (through a
+    /// symbolic link there to the owner's file it names, which stays a link: [`owner_file`]), a keychain item through
+    /// `security -i` with the login in its standard input, hex-encoded, as the CLI writes it.
     pub fn write(&self, source: &LoginSource, bytes: &[u8]) -> Result<(), String> {
         match source {
-            LoginSource::File(path) => kordlet_proc::atomic_write(path, bytes, true).map_err(|e| e.to_string()),
+            LoginSource::File(path) => {
+                let target = owner_file(path).ok_or("the credential is not the owner's file")?;
+                kordlet_proc::atomic_write(&target, bytes, true).map_err(|e| e.to_string())
+            }
             LoginSource::Keychain(service) => {
                 let keychain = self.keychain.as_ref().ok_or("no keychain")?;
                 let input = format!(
@@ -1017,6 +1022,32 @@ fn usable_until(harness: &str, seed: &Value) -> Option<f64> {
             }
         }
     }
+}
+
+/// The file a credential at `path` is kept in: `path` itself unless it is a symbolic link (or missing); for a link
+/// (an owner who keeps the CLI's login in a dotfiles or secrets directory), the regular file it names, when that file
+/// belongs to the link's owner and has no other hard link. `None` for anything else: the link is then neither read
+/// through nor replaced by a regular file.
+fn owner_file(path: &Path) -> Option<PathBuf> {
+    let Ok(link) = std::fs::symlink_metadata(path) else {
+        return Some(path.to_path_buf());
+    };
+    if !link.file_type().is_symlink() {
+        return Some(path.to_path_buf());
+    }
+    let target = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::symlink_metadata(&target).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.uid() != link.uid() || meta.nlink() != 1 {
+            return None;
+        }
+    }
+    Some(target)
 }
 
 /// The file under a harness's homes that names the one live session holding the login's refresh token (its home's
@@ -2898,6 +2929,50 @@ pub(crate) mod cli_home_tests {
         assert!(!session.sync_back(), "the lock is held");
         drop(held);
         assert!(session.sync_back());
+    }
+
+    // SANDBOX-REVIEW-02 (LOW): an owner who keeps the CLI's login behind a symbolic link (a dotfiles or secrets
+    // directory) gets it read through the link, and a refreshed login written to the file it names: the link stays a
+    // link. Before, the login was not read at all, and a write would have replaced the link with a regular file. A
+    // link to a directory, or to a file with another hard link, is neither read nor written.
+    #[cfg(unix)]
+    #[test]
+    fn a_login_kept_behind_a_link_is_read_and_written_through_it() {
+        let home = owner_home();
+        let state = tempfile::tempdir().unwrap();
+        let logins = CliLogins::at(home.path(), &[]);
+        let real = home.path().join(".claude/.credentials.json");
+        let secrets = home.path().join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let target = secrets.join("claude.json");
+        std::fs::write(&target, stored("claude", 20)).unwrap();
+        std::fs::remove_file(&real).unwrap();
+        std::os::unix::fs::symlink(&target, &real).unwrap();
+        let mut session = prep(state.path(), "claude", None, None, &logins).unwrap().unwrap();
+        let copy = json_at(&session.path().join(".credentials.json"));
+        assert_eq!(copy["claudeAiOauth"]["accessToken"], "sk-ant-oat01-access-20", "{copy}");
+        std::fs::write(session.path().join(".credentials.json"), login("claude", 25)).unwrap();
+        assert!(session.sync_back());
+        assert!(
+            std::fs::symlink_metadata(&real).unwrap().file_type().is_symlink(),
+            "still a link"
+        );
+        assert_eq!(
+            json_at(&target)["claudeAiOauth"]["refreshToken"],
+            "sk-ant-ort01-refresh-25"
+        );
+        assert_eq!(json_at(&target)["ownerField"], "kept");
+        drop(session);
+        // A target with a second hard link is no owner's file of its own.
+        std::fs::hard_link(&target, secrets.join("second")).unwrap();
+        assert_eq!(owner_file(&real), None);
+        assert!(logins.read(&LoginSource::File(real.clone())).is_none());
+        assert!(logins.write(&LoginSource::File(real.clone()), b"{}").is_err());
+        assert!(std::fs::symlink_metadata(&real).unwrap().file_type().is_symlink());
+        std::fs::remove_file(secrets.join("second")).unwrap();
+        std::fs::remove_file(&real).unwrap();
+        std::os::unix::fs::symlink(&secrets, &real).unwrap();
+        assert_eq!(owner_file(&real), None, "a link to a directory");
     }
 
     // SANDBOX-REVIEW-02 (MEDIUM): two live sessions holding one refresh token race to refresh it, and the one that

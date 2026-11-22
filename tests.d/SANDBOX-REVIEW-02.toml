@@ -1,0 +1,9 @@
+# Rust tests added by work package SANDBOX-REVIEW-02 (the final review of sandbox-v2: no preference written through the preferences daemon and no pasteboard on macOS; a networked Linux session makes only TCP streams and netlink sockets, and the egress canary checks a datagram and a public host on an allowed port; a Linux session's program runs below a reaper; one live session per login holds the refresh token, another's deadline capped at its access token; a login kept behind a link is read and written through it; retention applies the owner's global ignore file and keeps no filled submodule at its recorded commit without commits of its own; a link beside a denied path grants nothing on Linux), per crate; counted on every platform (the live Seatbelt, Landlock and reaper tests come on top where they run). See docs/v2/README.md.
+package = "SANDBOX-REVIEW-02"
+
+[added]
+kordlet-cli = 1
+kordlet-net = 1
+kordlet-proc = 1
+kordlet-targets = 3
+kordlet-worker = 4

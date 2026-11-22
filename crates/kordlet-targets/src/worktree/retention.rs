@@ -389,7 +389,17 @@ impl Workspace {
                 .filter(|(name, _)| name.starts_with("refs/heads/"))
                 .map(|(_, sha)| sha.as_str()),
         );
-        if remotes.is_empty() || remotes.len() + tips.len() > NESTED_REFS {
+        // A submodule Git filled (its Git directory under the superproject's `modules`), checked out at the commit
+        // the superproject records, with no branch at another commit, has no commit of its own: the recorded one came
+        // from where the superproject's history points. Without a remote-tracking ref nothing else is needed to know
+        // that; a repository a session made (its own `.git` directory) still needs one.
+        let filled_by_git = std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_file())
+            && !std::fs::canonicalize(&git_dir)
+                .is_ok_and(|g| g.starts_with(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())))
+            && git_dir.components().any(|c| c.as_os_str() == "modules");
+        let own_commits = tips.iter().any(|t| *t != recorded);
+        let reach_needed = !(remotes.is_empty() && filled_by_git && !own_commits);
+        if (reach_needed && remotes.is_empty()) || remotes.len() + tips.len() > NESTED_REFS {
             return Ok(true);
         }
         let Some(index) = kordlet_proc::fs::read_regular(&git_dir.join("index"), 512 << 20).ok() else {
@@ -422,12 +432,19 @@ impl Workspace {
                 )
             })
             .and_then(|()| std::fs::write(private.0.join("index"), &index))
-            .and_then(
-                |()| match kordlet_proc::fs::read_regular(&common.join("info/exclude"), 1 << 20) {
-                    Ok(exclude) => std::fs::write(private.0.join("info/exclude"), exclude),
-                    Err(_) => Ok(()),
-                },
-            )
+            .and_then(|()| {
+                // The nested repository's own ignore rules and the owner's global ones (`core.excludesFile`), which
+                // the check, run without the user's configuration, would otherwise miss: a `.DS_Store` ignored
+                // everywhere is no work. Both are plain lists of patterns.
+                let mut exclude =
+                    kordlet_proc::fs::read_regular(&common.join("info/exclude"), 1 << 20).unwrap_or_default();
+                let global = self.cfg.git_excludes.clone().or_else(global_excludes);
+                if let Some(global) = global.and_then(|g| read_bounded(&g, 1 << 20)) {
+                    exclude.push(b'\n');
+                    exclude.extend(global);
+                }
+                std::fs::write(private.0.join("info/exclude"), exclude)
+            })
             .map_err(|e| {
                 checkout_failed(&format!(
                     "A nested repository's check could not write its private directory: {e}"
@@ -454,9 +471,11 @@ impl Workspace {
         reach.extend(tips.iter().copied());
         reach.push("--not");
         reach.extend(remotes.iter().copied());
-        let beyond = run(&reach)?;
-        if !beyond.ok() || beyond.text() != "0" {
-            return Ok(true);
+        if reach_needed {
+            let beyond = run(&reach)?;
+            if !beyond.ok() || beyond.text() != "0" {
+                return Ok(true);
+            }
         }
         let listed = {
             let argv = argv(&["ls-files", "-s"]);
@@ -923,6 +942,88 @@ pub(crate) enum Removal {
     Locked(Option<String>),
 }
 
+/// The owner's global ignore file as Git finds it: `core.excludesFile` from the global configuration
+/// (`$GIT_CONFIG_GLOBAL`, else `$XDG_CONFIG_HOME/git/config` and `~/.gitconfig`), else `$XDG_CONFIG_HOME/git/ignore`
+/// (`~/.config/git/ignore`). The configuration is read as text, nothing of it is run: only a plain `excludesFile` line
+/// of the `[core]` section counts, `~/` expanded.
+pub fn global_excludes() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
+    let configs: Vec<PathBuf> = match std::env::var_os("GIT_CONFIG_GLOBAL") {
+        Some(file) => vec![PathBuf::from(file)],
+        None => xdg
+            .iter()
+            .map(|x| x.join("git/config"))
+            .chain(home.iter().map(|h| h.join(".gitconfig")))
+            .collect(),
+    };
+    let mut found = None;
+    for config in configs {
+        if let Some(text) = read_bounded(&config, 1 << 20).and_then(|b| String::from_utf8(b).ok())
+            && let Some(value) = excludes_file(&text)
+        {
+            found = Some(value);
+        }
+    }
+    let expand = |v: String| match v.strip_prefix("~/") {
+        Some(rest) => home.as_ref().map(|h| h.join(rest)),
+        None => Some(PathBuf::from(v)).filter(|p| p.is_absolute()),
+    };
+    match found {
+        Some(value) => expand(value),
+        None => xdg.map(|x| x.join("git/ignore")),
+    }
+}
+
+/// The last `excludesFile` value of the `[core]` section of a Git configuration text (keys compare without case; a
+/// quoted value is unquoted). Includes and conditional sections are not followed.
+fn excludes_file(text: &str) -> Option<String> {
+    let mut core = false;
+    let mut found = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            core = line
+                .trim_start_matches('[')
+                .split(']')
+                .next()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("core"));
+            continue;
+        }
+        if !core || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("excludesfile")
+        {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
+            if !value.is_empty() {
+                found = Some(value.to_string());
+            }
+        }
+    }
+    found
+}
+
+/// The first `max` bytes of a regular file, following a link (the owner's dotfiles), or `None`.
+fn read_bounded(path: &Path, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut out = Vec::new();
+    file.take(max).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
 /// Where nested-repository checks write their private Git directories, under the worker's state.
 const NESTED_CHECKS: &str = "nested-check";
 /// How deep submodules of submodules are checked; deeper ones hold work.
@@ -1068,6 +1169,17 @@ fn attempt_dirs(root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod admin_tests {
     use super::*;
+
+    // SANDBOX-REVIEW-02: the owner's global ignore file is read from the `[core]` section's `excludesFile`, the last one
+    // winning, quoted or not, keys without case; another section's, a comment's or an empty value is not one.
+    #[test]
+    fn the_global_ignore_file_is_read_from_the_core_section() {
+        let text = "[user]\n\texcludesFile = /no/user\n[core]\n\t# excludesFile = /no/comment\n\tExcludesFile = /first\n\
+                    [Core]\n\texcludesfile = \"~/.gitignore_global\"\n[alias]\n\texcludesFile = /no/alias\n";
+        assert_eq!(excludes_file(text).as_deref(), Some("~/.gitignore_global"));
+        assert_eq!(excludes_file("[core]\n\texcludesFile =\n"), None);
+        assert_eq!(excludes_file("[user]\n\tname = x\n"), None);
+    }
 
     fn run(dir: &Path, args: &[&str]) {
         let out = std::process::Command::new("git")
