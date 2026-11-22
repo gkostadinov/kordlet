@@ -38,6 +38,11 @@ pub struct EffectIntended {
     /// That step's attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<i64>,
+    /// Whether the worker the attempt was leased to had registered [`HEALTH_CHECK_CAPABILITY`] when it was claimed:
+    /// the worker that answers the attempt, recorded then rather than read from its registration later. Added later:
+    /// an older effect has none, and an effect without one leaves its payload as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_checks_health: Option<bool>,
 }
 
 /// An effect moved to another state.
@@ -220,6 +225,7 @@ mod tests {
                 run_id: Some("run-1".into()),
                 step_id: Some("job-1".into()),
                 attempt: Some(2),
+                worker_checks_health: Some(true),
             })),
             EffectEvent::StateChanged(EffectStateChanged {
                 effect_id: "effect-1".into(),
@@ -275,9 +281,22 @@ mod tests {
         let intended: EffectIntended = serde_json::from_value(serde_json::json!({"effect_id": "e", "kind": "merge",
             "target": "t", "payload_sha256": "00", "idem_key": "k", "expect": serde_json::to_value(&old).unwrap()}))
         .unwrap();
+        // EFFECT-REFUSAL-01 (R13): the worker's kind recorded at claim is left out when unknown, so an older effect's
+        // payload keeps its bytes.
+        assert!(
+            serde_json::to_value(&intended)
+                .unwrap()
+                .get("worker_checks_health")
+                .is_none()
+        );
         assert_eq!(
-            (intended.step_id, intended.attempt, intended.run_id),
-            (None, None, None)
+            (
+                intended.step_id,
+                intended.attempt,
+                intended.run_id,
+                intended.worker_checks_health
+            ),
+            (None, None, None, None)
         );
     }
 }
