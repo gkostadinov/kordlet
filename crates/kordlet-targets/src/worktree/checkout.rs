@@ -1602,7 +1602,7 @@ mod tests {
         // While the first attempt holds the card, another gets a worktree of its own.
         let beside = rig
             .ws
-            .prepare(&warm_job("j2", "review", 1), &project(&rig), &rig.art)
+            .prepare(&warm_job("j2", "implement", 1), &project(&rig), &rig.art)
             .unwrap();
         assert_eq!(beside.path(), warm.join("cards/j2-attempt-1"));
         drop(beside);
@@ -1658,8 +1658,76 @@ mod tests {
         assert!(card.join("unsaved.txt").is_file(), "the card's work is never touched");
     }
 
-    // `LeadSession` with `WarmWorktrees`: the lead's attempt got a warm worktree beside the card's (the card's was held),
-    // so its session lives there; the repair is built in that same directory once the lead finished, on its own branch
+    // `LeadSession` with `WarmWorktrees` and `ParallelGates`, the live sequence: the implementation runs in the card's
+    // worktree; its test and review start side by side; the test fails and the repair is claimed while the review still
+    // runs (a failed test never waits for its review). The review has a worktree of its own, so the repair is built in
+    // the card's worktree, where the lead session lives, on its own branch at the tested head. Before, the review took
+    // the card's worktree (free once the implementation finished) and the repair, finding it held, got one of its own
+    // and started a new session.
+    #[test]
+    fn a_review_beside_the_test_never_holds_the_card_worktree_the_lead_repair_resumes_in() {
+        let rig = rig(false);
+        let warm = rig.dir.path().join("worktrees/.warm/demo");
+        let card = warm.join("cards/run-1");
+        let implement = rig
+            .ws
+            .prepare(&warm_job("j1", "implement", 1), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(implement.path(), card);
+        commit(&implement, "feature.txt", "done\n");
+        let tested = reference(&implement.upload_bundle(&rig.art).unwrap());
+        drop(implement);
+        let now = kordlet_proc::clock::wall_us();
+        rig.ws.finish("j1", now);
+        let at_checkpoint = |id: &str, stage: &str| {
+            let mut job = warm_job(id, stage, 1);
+            job.workspace.base_commit = Some(rig.repo.head().to_string());
+            job.workspace.bundles = vec![tested.clone()];
+            job
+        };
+        // The gates side by side: the review keeps running, the test fails and finishes.
+        let review = rig
+            .ws
+            .prepare(&at_checkpoint("r1", "review"), &project(&rig), &rig.art)
+            .unwrap();
+        assert_eq!(
+            review.path(),
+            warm.join("cards/r1-attempt-1"),
+            "a review's own worktree"
+        );
+        assert_eq!(review.head().unwrap(), tested.head);
+        let test = rig
+            .ws
+            .prepare(&at_checkpoint("t1", "test"), &project(&rig), &rig.art)
+            .unwrap();
+        assert!(test.path().starts_with(warm.join("gates")));
+        drop(test);
+        rig.ws.finish("t1", now);
+        // The repair, claimed while the review runs, is built where the lead session ran.
+        let repair = rig
+            .ws
+            .prepare_reusing(&at_checkpoint("j2", "implement"), &project(&rig), &rig.art, Some(&card))
+            .unwrap();
+        assert_eq!(repair.path(), card);
+        assert_eq!(repair.branch(), Some("codex/swarm-worker-1-j2-attempt-1"));
+        assert_eq!(repair.head().unwrap(), tested.head);
+        assert_eq!(
+            review.head().unwrap(),
+            tested.head,
+            "the review's checkout is untouched"
+        );
+        let entries = rig.ws.registry().load(WARM_WORKTREES);
+        assert_eq!(
+            entries[&card.to_string_lossy().into_owned()].job_id.as_deref(),
+            Some("j2"),
+            "the card's worktree is recorded for the repair"
+        );
+        drop(review);
+        drop(repair);
+    }
+
+    // `LeadSession` with `WarmWorktrees`: the lead's attempt got a warm worktree beside the card's (another
+    // implementation of the card held it), so its session lives there; the repair is built in that same directory once the lead finished, on its own branch
     // at the tested head, instead of in the card's worktree that is free by then. A running holder, uncommitted work or
     // an unfinished lead keep the directory as it is and the repair goes where any attempt would; a directory that is
     // not one of the project's card worktrees is never looked at; one retention removed is made afresh in place.
@@ -1670,7 +1738,7 @@ mod tests {
         let card = warm.join("cards/run-1");
         let holder = rig
             .ws
-            .prepare(&warm_job("j0", "review", 1), &project(&rig), &rig.art)
+            .prepare(&warm_job("j0", "implement", 1), &project(&rig), &rig.art)
             .unwrap();
         assert_eq!(holder.path(), card);
         let first = rig
