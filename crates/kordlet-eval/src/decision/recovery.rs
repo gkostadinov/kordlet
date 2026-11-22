@@ -7,8 +7,17 @@
 //! [`crate::decision::ope::FRICTION_CAP`]). A decision recorded without propensities (the deterministic ladders log
 //! none) is excluded and counted, never assumed uniform. The deterministic what-if of a ladder table on a journal
 //! range is `kordlet_sim::replay::replay`, which needs no propensities.
+//!
+//! **The incident regression set** (the gate's G4, `ARCHITECTURE.md` 7.3) lives here too, because its replayed cases
+//! are recovery decisions: [`IncidentSet`] is the fixed, versioned corpus of `conformance/incidents.toml` (a frozen
+//! surface), and [`replay_incidents`] re-decides every kit case of it on a candidate kit's recovery table the way the
+//! controller would on a card that runs on that kit (the kit's `recovery.toml` through
+//! `kordlet_domain::recovery::ladders::parse_variant`, the builtin table when it does not parse, then
+//! `ladders::apply_with` on the recorded failure). An incident whose outcome no kit file reaches is an invariant of
+//! the build and is not replayed; the report names those apart, never as passed by the candidate.
 
 use kordlet_domain::recovery::decide::RecoveryAction;
+use kordlet_domain::recovery::ladders::{self, Remedy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -162,6 +171,292 @@ pub fn baseline(entries: &[RecoveryEntry]) -> PolicyEffect {
     })
 }
 
+/// The incident regression set, as the build carries it (`conformance/incidents.toml`).
+pub const INCIDENT_SET_TOML: &str = include_str!("../../../../conformance/incidents.toml");
+
+/// The incident regression set (G4): a fixed, versioned corpus.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncidentSet {
+    /// Goes up with every change to what a case expects.
+    pub version: u32,
+    #[serde(rename = "incident")]
+    pub incidents: Vec<Incident>,
+}
+
+/// How the gate holds a candidate to an incident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Checked {
+    /// The outcome depends on a kit file: every kit case is re-decided on the candidate's kit.
+    Kit,
+    /// Controller, worker or scorer behaviour no kit file reaches: held by the build, never replayed.
+    Invariant,
+}
+
+/// How far the build holds an incident today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Held {
+    Held,
+    Partly,
+    NotHeld,
+}
+
+/// One incident: what went wrong, what a correct outcome is, and how it is held.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Incident {
+    pub id: String,
+    /// What went wrong, in plain words.
+    pub incident: String,
+    /// What a correct outcome is.
+    pub correct: String,
+    pub checked: Checked,
+    pub held: Held,
+    /// Where the build does not hold it (required unless `held`).
+    #[serde(default)]
+    pub gap: Option<String>,
+    /// Rust tests that hold it: `<file from the repository root>::<test function>`.
+    #[serde(default)]
+    pub tests: Vec<String>,
+    /// Conformance scenarios that hold it: `<area>/<name>`.
+    #[serde(default)]
+    pub scenarios: Vec<String>,
+    /// The recorded failures a kit is re-decided on (kit incidents only).
+    #[serde(default, rename = "case")]
+    pub cases: Vec<IncidentCase>,
+}
+
+/// What a correct recovery decision on an incident case is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Expect {
+    /// The change is brought up to date and tried again: a retry or a repair (when the ladder decided, by its
+    /// `landing_iteration` or `integrate_turn` rung), never an owner stop or a wait.
+    Integrated,
+    /// The step is never run again: a wait or a stop.
+    NotReplayed,
+}
+
+/// One recorded failure as the recovery ladder sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncidentCase {
+    pub stage: String,
+    /// v1's failure category.
+    pub category: String,
+    /// The failure code the worker reported (`class.code`).
+    pub failure_code: String,
+    /// What v1 decided before the ladder.
+    pub v1_action: String,
+    /// Applied attempts of the same failure before this one.
+    #[serde(default)]
+    pub prior_attempts: u32,
+    pub expect: Expect,
+}
+
+impl IncidentSet {
+    /// Parses and checks a set: ids unique, every kit incident has a case and every invariant none, every incident
+    /// not fully held says where, and every case's code and v1 action are known.
+    pub fn parse(text: &str) -> Result<IncidentSet, String> {
+        let set: IncidentSet = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut ids = std::collections::BTreeSet::new();
+        for i in &set.incidents {
+            if !ids.insert(i.id.as_str()) {
+                return Err(format!("incident {} is listed twice", i.id));
+            }
+            match (i.checked, i.cases.is_empty()) {
+                (Checked::Kit, true) => return Err(format!("kit incident {} has no case", i.id)),
+                (Checked::Invariant, false) => return Err(format!("invariant incident {} has cases", i.id)),
+                _ => {}
+            }
+            if i.held != Held::Held && i.gap.as_deref().is_none_or(|g| g.trim().is_empty()) {
+                return Err(format!("incident {} is not held and does not say where", i.id));
+            }
+            for c in &i.cases {
+                let known = c.failure_code.split_once('.').is_some_and(|(class, code)| {
+                    kordlet_types::failure::CODES
+                        .iter()
+                        .any(|(k, c)| k.as_str() == class && *c == code)
+                });
+                if !known {
+                    return Err(format!("incident {}: unknown failure code {}", i.id, c.failure_code));
+                }
+                if RecoveryAction::parse(&c.v1_action).is_none_or(|a| !a.is_applied()) {
+                    return Err(format!(
+                        "incident {}: v1_action {} is not an applied action the ladder rewrites",
+                        i.id, c.v1_action
+                    ));
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    /// The set the build carries.
+    pub fn builtin() -> Result<IncidentSet, String> {
+        IncidentSet::parse(INCIDENT_SET_TOML)
+    }
+}
+
+/// What the incident set came to on one candidate kit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncidentReport {
+    pub version: u32,
+    /// Kit cases re-decided.
+    pub cases: usize,
+    /// Each failed kit case, in plain words: the incident, what is correct, and what the kit decided.
+    pub failed: Vec<String>,
+    /// The kit's `recovery.toml` did not parse as a variant, so its cards (and these cases) run on the builtin table.
+    pub fell_back: Option<String>,
+    /// The invariant incidents: held by the build, not replayed.
+    pub invariants: Vec<String>,
+}
+
+impl IncidentReport {
+    /// Every kit case passed.
+    pub fn passed(&self) -> bool {
+        self.failed.is_empty()
+    }
+
+    /// The decision's G4 line when every kit case passed; it starts with [`G4_PASSED`].
+    pub fn summary(&self) -> String {
+        let fell_back = if self.fell_back.is_some() { FELL_BACK } else { "" };
+        format!(
+            "{G4_PASSED} incident set v{}, {} kit cases re-decided on the candidate's kit{fell_back}; {} incidents are \
+             controller, worker or scorer behaviour no kit reaches, held by the build and not replayed ({})",
+            self.version,
+            self.cases,
+            self.invariants.len(),
+            self.invariants.join(", ")
+        )
+    }
+}
+
+/// How a gate decision's reasons say that G4 was evaluated on the candidate and passed.
+pub const G4_PASSED: &str = "G4 passed:";
+
+/// What the G4 line adds when the kit's ladder table did not parse.
+const FELL_BACK: &str =
+    " (the kit's recovery.toml does not parse as a variant, so its cards and these cases run on the builtin table)";
+
+/// The ladder rungs that integrate a moved destination.
+const INTEGRATING: [Remedy; 2] = [Remedy::LandingIteration, Remedy::IntegrateTurn];
+
+/// v1's decision on an incident case, as the ladder gets it.
+fn recorded(id: &str, case: &IncidentCase) -> kordlet_domain::recovery::decide::RecoveryDecision {
+    use kordlet_domain::recovery::classify::py::PyNum;
+    use kordlet_domain::recovery::decide::{Counts, RecoveryDecision};
+    RecoveryDecision {
+        run_id: format!("run-incident-{id}"),
+        job_id: format!("job-incident-{id}"),
+        execution_identity: format!("job-incident-{id}:1"),
+        failure_id: format!("failure-incident-{id}"),
+        fingerprint: format!("incident:{id}"),
+        source_head: None,
+        category: case.category.clone(),
+        action: RecoveryAction::parse(&case.v1_action).unwrap_or(RecoveryAction::Retry),
+        reason: String::new(),
+        budget: None,
+        at: PyNum::Int(0),
+        attempt_cost_usd: None,
+        origin_worker_id: None,
+        origin_harness: None,
+        stage: case.stage.clone(),
+        counts: Counts {
+            infrastructure: 0,
+            code: PyNum::Int(0),
+            replan: 0,
+        },
+        elapsed_s: PyNum::Int(0),
+        observed_cost_usd: None,
+        cost_complete: true,
+        retry_after_s: None,
+        target: None,
+        checkpoint: None,
+    }
+}
+
+/// What a case's decision came to, when it is wrong: in plain words.
+fn judged(table: &ladders::Table, incident: &Incident, case: &IncidentCase) -> Option<String> {
+    let mut decision = recorded(&incident.id, case);
+    let history: Vec<Value> = (0..case.prior_attempts)
+        .map(|_| serde_json::json!({"fingerprint": decision.fingerprint, "action": case.v1_action}))
+        .collect();
+    let by_ladder = ladders::apply_with(
+        table,
+        &mut decision,
+        &history,
+        Some(&case.failure_code),
+        ladders::ParkHints::default(),
+    );
+    let rung = by_ladder
+        .then(|| decision.reason.rsplit_once(':'))
+        .flatten()
+        .and_then(|(_, r)| r.parse::<usize>().ok());
+    let (class, code) = ladders::code_of(Some(&case.failure_code), &case.category);
+    let remedy = rung.and_then(|r| table.ladder_for(class, &code)?.remedies.get(r).copied());
+    let action = decision.action;
+    let ok = match case.expect {
+        Expect::Integrated => {
+            matches!(action, RecoveryAction::Retry | RecoveryAction::Repair)
+                && remedy.is_none_or(|r| INTEGRATING.contains(&r))
+        }
+        Expect::NotReplayed => !action.is_applied(),
+    };
+    if ok {
+        return None;
+    }
+    let decided = match remedy {
+        Some(r) => format!("{} (the ladder's {} rung)", action.as_str(), r.name()),
+        None => action.as_str().to_string(),
+    };
+    let after = match case.prior_attempts {
+        0 => String::new(),
+        n => format!(" after {n} earlier attempts"),
+    };
+    Some(format!(
+        "incident {}: {} On the candidate's kit a {} step that failed with {}{after} was decided {decided}. \
+         Correct: {}",
+        incident.id, incident.incident, case.stage, case.failure_code, incident.correct
+    ))
+}
+
+/// Re-decides every kit case of `set` on the kit whose `recovery.toml` is `recovery` (`None`: the kit carries
+/// none, so its cards run on the builtin table). A kit file that does not parse as a variant leaves the cards on the
+/// builtin table, as the controller does, and the report says so.
+pub fn replay_incidents(set: &IncidentSet, recovery: Option<&str>) -> IncidentReport {
+    let mut fell_back = None;
+    let variant = recovery.and_then(|text| match ladders::parse_variant(text) {
+        Ok(table) => Some(table),
+        Err(e) => {
+            fell_back = Some(e);
+            None
+        }
+    });
+    let table = variant.as_ref().unwrap_or_else(|| ladders::builtin());
+    let mut report = IncidentReport {
+        version: set.version,
+        cases: 0,
+        failed: Vec::new(),
+        fell_back,
+        invariants: Vec::new(),
+    };
+    for incident in &set.incidents {
+        match incident.checked {
+            Checked::Invariant => report.invariants.push(incident.id.clone()),
+            Checked::Kit => {
+                for case in &incident.cases {
+                    report.cases += 1;
+                    report.failed.extend(judged(table, incident, case));
+                }
+            }
+        }
+    }
+    report
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -297,5 +592,141 @@ mod tests {
         assert!((reward(&c) - (1.0 - FRICTION_CAP)).abs() < 1e-9);
         c.recovered = false;
         assert_eq!(reward(&c), 0.0);
+    }
+
+    // The incident set the build carries parses, and the builtin kit (with or without its own recovery.toml) passes
+    // every kit case of it; the invariants are named apart, never as replayed.
+    #[test]
+    fn the_builtin_kit_passes_every_incident_case_and_invariants_are_not_replayed() {
+        let set = IncidentSet::builtin().unwrap();
+        assert_eq!(set.version, 1);
+        assert_eq!(set.incidents.len(), 7, "the seven incidents of ARCHITECTURE.md 7.3");
+        let builtin_text = include_str!("../../../../kits/builtin/recovery.toml");
+        for recovery in [None, Some(builtin_text)] {
+            let report = replay_incidents(&set, recovery);
+            assert!(report.passed(), "{:?}", report.failed);
+            assert_eq!(report.cases, 4);
+            assert_eq!(report.fell_back, None);
+            assert_eq!(
+                report.invariants,
+                [
+                    "zero-tests-collected",
+                    "blocked-final-message",
+                    "sandbox-denial-without-edits",
+                    "unchanged-base",
+                    "mocked-capture-labelled"
+                ]
+            );
+            assert!(report.summary().starts_with("G4 passed: incident set v1, 4 kit cases"));
+        }
+    }
+
+    // A kit whose ladder stops a moved destination for the owner (an admissible variant: same budget class, no wait)
+    // fails G4, and the reason names the incident and what the kit decided in plain words.
+    #[test]
+    fn a_kit_that_stops_a_moved_destination_for_the_owner_fails_with_the_incident_named() {
+        let set = IncidentSet::builtin().unwrap();
+        let stops = r#"
+[[ladder]]
+code = "destination.moved"
+remedies = ["owner_item:owner.decision"]
+budget = "quick"
+default = "landing_iteration"
+default_after_s = 3600
+"#;
+        assert!(
+            ladders::parse_variant(stops).is_ok(),
+            "the controller would run cards on it"
+        );
+        let report = replay_incidents(&set, Some(stops));
+        assert!(!report.passed());
+        assert_eq!(report.failed.len(), 2, "both moved-destination cases");
+        let first = &report.failed[0];
+        assert!(first.starts_with("incident moved-destination-integrated: "), "{first}");
+        assert!(
+            first.contains("was decided stop (the ladder's owner_item:owner.decision rung)"),
+            "{first}"
+        );
+        assert!(
+            first.ends_with("Correct: A moved destination is integrated, not reported as failed."),
+            "{first}"
+        );
+        assert!(
+            report.failed[1].contains("after 3 earlier attempts"),
+            "{}",
+            report.failed[1]
+        );
+        // An integration turn instead of a landing iteration still integrates.
+        let turn = "[[ladder]]\ncode = \"destination.moved\"\nremedies = [\"integrate_turn\"]\nbudget = \"quick\"\n";
+        assert!(replay_incidents(&set, Some(turn)).passed());
+    }
+
+    // No admissible ladder can replay an uncertain deploy (the frozen rules turn an applied remedy on a zero budget
+    // into a wait or a stop), and a kit file the controller would refuse leaves the cases on the builtin table.
+    #[test]
+    fn no_kit_ladder_replays_an_uncertain_deploy_and_a_refused_file_falls_back_to_the_builtin() {
+        let set = IncidentSet::builtin().unwrap();
+        let replays = r#"
+[[ladder]]
+code = "effect.outcome_unknown"
+remedies = ["new_session_from_checkpoint", "owner_item:owner.unverifiable"]
+budget = "none"
+"#;
+        assert!(ladders::parse_variant(replays).is_ok());
+        let report = replay_incidents(&set, Some(replays));
+        assert!(report.passed(), "{:?}", report.failed);
+        assert_eq!(report.fell_back, None);
+        // A ladder that moves the code to a budget class the builtin does not give it is refused by the controller:
+        // the builtin table decides, and the report says why.
+        let refused = "[[ladder]]\ncode = \"effect.outcome_unknown\"\nremedies = [\"new_session_from_checkpoint\"]\n\
+                       budget = \"infrastructure\"\n";
+        let report = replay_incidents(&set, Some(refused));
+        assert!(report.passed());
+        assert!(report.fell_back.is_some_and(|e| e.contains("effect.outcome_unknown")));
+        let report = replay_incidents(&set, Some("not toml ["));
+        assert!(report.passed() && report.fell_back.is_some());
+    }
+
+    // A set that cannot be held as written is refused.
+    #[test]
+    fn an_incident_set_that_cannot_be_held_as_written_is_refused() {
+        let base =
+            |extra: &str| format!("version = 1\n[[incident]]\nid = \"a\"\nincident = \"x\"\ncorrect = \"y\"\n{extra}");
+        let case = |code: &str, action: &str| {
+            format!(
+                "[[incident.case]]\nstage = \"merge\"\ncategory = \"unknown\"\nfailure_code = \"{code}\"\n\
+                 v1_action = \"{action}\"\nexpect = \"integrated\"\n"
+            )
+        };
+        let kit = |c: String| base(&format!("checked = \"kit\"\nheld = \"held\"\n{c}"));
+        let ok = kit(case("destination.moved", "retry"));
+        assert!(IncidentSet::parse(&ok).is_ok());
+        let twice = format!(
+            "{ok}[[incident]]\nid = \"a\"\nincident = \"x\"\ncorrect = \"y\"\nchecked = \"invariant\"\nheld = \"held\"\n"
+        );
+        for (bad, why) in [
+            (base("checked = \"kit\"\nheld = \"held\"\n"), "no case"),
+            (
+                base(&format!(
+                    "checked = \"invariant\"\nheld = \"held\"\n{}",
+                    case("destination.moved", "retry")
+                )),
+                "has cases",
+            ),
+            (
+                base("checked = \"invariant\"\nheld = \"partly\"\n"),
+                "does not say where",
+            ),
+            (kit(case("destination.gone", "retry")), "unknown failure code"),
+            (kit(case("destination.moved", "wait")), "not an applied action"),
+            (twice, "twice"),
+            (
+                base("checked = \"kit\"\nheld = \"held\"\nwhatever = 1\n"),
+                "unknown field",
+            ),
+        ] {
+            let e = IncidentSet::parse(&bad).unwrap_err();
+            assert!(e.contains(why), "{why}: {e}");
+        }
     }
 }

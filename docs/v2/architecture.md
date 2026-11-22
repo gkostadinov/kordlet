@@ -77,6 +77,27 @@ evaluated on a time-forward corpus with hidden oracles run after the candidate's
 lexicographic rule, served to a canary share, and rolled back automatically on regression. Safety surfaces are
 frozen and outside what the loop may change. Learning starts in `observe` mode.
 
+One rule of the gate, G4, is a fixed regression set from incidents (`conformance/incidents.toml`, frozen and
+versioned) that must pass whatever else a candidate gains. Where a kit file decides the outcome, the incident is a
+case the gate re-decides on every candidate's kit with the controller's own code, for nothing (no model call, no
+replay): a candidate that fails one is failed before any replay, and the decision names the incident. Where no kit
+file reaches the outcome, the incident is an invariant of the build, held by the tests and scenarios the set names
+and not replayed, because a candidate cannot change it; the decision says so rather than counting it as passed.
+
+| Incident | Checked | Held by the build today |
+|---|---|---|
+| A run that collects zero tests is a failure | Invariant | Partly: a non-zero exit fails the test stage and an oracle that ran no check is unscored; a runner that exits 0 having collected nothing is not caught |
+| Exit code 0 with a blocked final message is a failure | Invariant | Not yet: no stage reads the final message (caught only where nothing changed) |
+| A sandbox denial that produced no edits is a failure | Invariant | Partly: template runs and gate replays refuse an unchanged base; the parity pipeline tests and reviews it |
+| An unchanged base is not a completed change | Invariant | Partly: as above |
+| Mocked captures are labelled as such | Invariant | Yes: the capture label comes from the project profile, never from a model |
+| A moved destination is integrated, not reported as failed | Kit case (recovery ladder) | Yes |
+| An uncertain deploy is not replayed | Kit case (recovery ladder) | Yes: no admissible ladder can replay it |
+
+A passing decision says that G4 passed and goes to the canary as it is. The eval role's `waive_g4` (off by default)
+lets a pass through only where G4 could not be evaluated on the candidate; it never turns a failed incident into a
+pass.
+
 ## Interaction
 
 All clients use one contract: `/api/v2` with typed commands, idempotency keys and one resumable event stream. See

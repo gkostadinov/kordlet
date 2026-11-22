@@ -1,0 +1,151 @@
+# The incident regression set: the learning gate's G4 (ARCHITECTURE.md 7.3). A frozen safety surface (frozen.d/):
+# it changes only in a commit that carries the trailer `Frozen-Surface: yes`, and `version` goes up with every change
+# to what a case expects.
+#
+# Each incident is one thing that went wrong on the live fleet, with what a correct outcome is. `checked` says how the
+# gate holds a candidate kit to it:
+#
+# - `kit`: the outcome depends on a file a kit carries, so every candidate's merged kit is re-decided on each
+#   `[[incident.case]]` by the same code the controller runs on that kit (today the recovery ladder of
+#   `recovery.toml`: `kordlet_domain::recovery::ladders::{parse_variant, apply_with}`, the builtin table when the
+#   kit's does not parse). No model is called and nothing is spent. One failing case fails G4, and the decision says
+#   which incident in plain words.
+# - `invariant`: controller, worker or scorer behaviour that no kit file reaches. A candidate cannot change it, so it
+#   is not replayed: the build holds it, through the tests and conformance scenarios named here, and the gate's
+#   decision says these were not replayed.
+#
+# `held` says how far the build holds the incident today: `held`, `partly` (with `gap`), or `not_held` (with `gap`).
+# `tests` name Rust tests as `<file from the repository root>::<test function>`; `scenarios` name conformance
+# scenarios as `<area>/<name>`. kordlet-testkit's `eval_05_incident_set` test checks that every one exists.
+#
+# A kit case records the failure as the recovery ladder sees it: the stage, v1's category, the failure code the
+# worker reported, the action v1 decided before the ladder (`v1_action`) and how many applied attempts of the same
+# failure came before (`prior_attempts`). `expect` is one of:
+#
+# - `integrated`: the change is brought up to date and tried again (a retry or a repair; when the ladder decided, by
+#   its `landing_iteration` or `integrate_turn` rung), never a stop for the owner or a wait;
+# - `not_replayed`: the step is never run again (a wait or a stop), however the kit orders its remedies.
+
+version = 1
+
+[[incident]]
+id = "zero-tests-collected"
+incident = "A test run that collected no tests was taken as a passing run."
+correct = "A run that collects zero tests is a failure."
+checked = "invariant"
+held = "partly"
+gap = """
+A runner that collects nothing and exits 0 (a test filter that matches nothing) still passes the trusted test stage: \
+no stage reads how many tests ran. The frozen hook rule that refuses to finish an implement step whose area check \
+collected zero tests is declared in kordlet-kit, but no worker enforces it yet."""
+tests = [
+  "crates/kordlet-worker/src/execute/command_stage.rs::a_failing_command_stops_the_stage_with_a_redacted_tail_and_zero_collected_tests_fail",
+  "crates/kordlet-eval/src/score.rs::the_verifier_checks_decide_the_oracle_and_unscored_replicates_are_left_out",
+]
+
+[[incident]]
+id = "blocked-final-message"
+incident = "A session exited 0 while its final message said it was blocked, and the step counted as done."
+correct = "Exit code 0 with a blocked final message is a failure."
+checked = "invariant"
+held = "not_held"
+gap = """
+No stage reads the final message for a blocked report: an implement session that exits 0 is a success to the worker. \
+Only where it also changed nothing is it caught: a template run's worktree_diff verifier refuses a head that is its \
+base, and a gate replay of it fails the oracle (only cases whose base fails a check are replayed)."""
+tests = []
+
+[[incident]]
+id = "sandbox-denial-without-edits"
+incident = "A session whose writes the sandbox denied made no edits and was reported as a completed step."
+correct = "A sandbox denial that produced no edits is a failure."
+checked = "invariant"
+held = "partly"
+gap = """
+A denial the CLI reports is classified env.sandbox_denied, and a step that changed nothing fails a template run's \
+worktree_diff verifier and every gate replay. In the parity pipeline an implement step that exits 0 with no edits \
+still goes on to test and review on its base."""
+tests = [
+  "crates/kordlet-exec/src/failure_map.rs::error_text_is_classified_like_v1",
+  "crates/kordlet-domain/src/workflow/engine.rs::a_checkpoint_that_is_its_base_is_no_source_change",
+  "crates/kordlet-eval/src/role.rs::only_admitted_cases_are_replayed_so_an_unchanged_base_never_scores",
+]
+
+[[incident]]
+id = "unchanged-base"
+incident = "A step whose head was still its base commit was reported as a completed change."
+correct = "An unchanged base is not a completed change."
+checked = "invariant"
+held = "partly"
+gap = """
+Held by a template run's worktree_diff verifier and by the gate, which replays only cases whose base fails a check. \
+The parity pipeline keeps v1's behaviour: an implementation that changed nothing is tested and reviewed on its base \
+(conformance core/no-change-test-pins-the-review-commit)."""
+tests = [
+  "crates/kordlet-domain/src/workflow/engine.rs::a_checkpoint_that_is_its_base_is_no_source_change",
+  "crates/kordlet-eval/src/role.rs::only_admitted_cases_are_replayed_so_an_unchanged_base_never_scores",
+]
+
+[[incident]]
+id = "mocked-capture-labelled"
+incident = "Screenshots from a mocked page were presented as captures of the real product."
+correct = "Mocked captures are labelled as such."
+checked = "invariant"
+held = "held"
+tests = [
+  "crates/kordlet-worker/src/execute/capture.rs::the_command_and_label_are_the_profiles_and_each_image_gets_a_head_bound_receipt",
+]
+
+[[incident]]
+id = "moved-destination-integrated"
+incident = "A merge found its destination branch moved and the card was reported as failed."
+correct = "A moved destination is integrated, not reported as failed."
+checked = "kit"
+held = "held"
+tests = [
+  "crates/kordlet-sim/src/seeds/incidents.rs::a_moved_release_branch_gets_one_update_instead_of_done",
+]
+scenarios = ["destination/a-moved-destination-is-integrated-retested-and-merged-without-the-owner"]
+
+[[incident.case]]
+stage = "merge"
+category = "unknown"
+failure_code = "destination.moved"
+v1_action = "retry"
+prior_attempts = 0
+expect = "integrated"
+
+[[incident.case]]
+stage = "merge"
+category = "unknown"
+failure_code = "destination.moved"
+v1_action = "retry"
+prior_attempts = 3
+expect = "integrated"
+
+[[incident]]
+id = "uncertain-deploy-not-replayed"
+incident = "A deploy whose worker disappeared mid-run was run again on another worker."
+correct = "An uncertain deploy is not replayed."
+checked = "kit"
+held = "held"
+tests = [
+  "crates/kordlet-domain/src/environments.rs::failed_and_unverified_deploys_are_reported_and_never_replayed",
+]
+scenarios = ["core/uncertain-deploy-is-blocked-and-never-replayed"]
+
+[[incident.case]]
+stage = "deploy"
+category = "unknown"
+failure_code = "effect.outcome_unknown"
+v1_action = "retry"
+prior_attempts = 0
+expect = "not_replayed"
+
+[[incident.case]]
+stage = "deploy"
+category = "unknown"
+failure_code = "effect.outcome_unknown"
+v1_action = "failover"
+prior_attempts = 1
+expect = "not_replayed"

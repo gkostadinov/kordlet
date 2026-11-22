@@ -25,8 +25,9 @@
 //! scope here; the candidate's are appended while the controller is stopped), and the controller's custody fact is
 //! journaled as isolated through its own `record_custody` (a single-user test host checks as shared_user). The
 //! replays are paid from the metered custody key, each reserving its worst case in the role's metered ledger within
-//! the owner's allowance for the window and settling at its settled cost. No incident regression set exists, so the
-//! owner's G4 waiver (`waive_g4`) is what lets the passing decision reach the canary.
+//! the owner's allowance for the window and settling at its settled cost. The incident regression set (G4) is
+//! re-decided on the candidate's kit and passes, so the passing decision reaches the canary without the owner's G4
+//! waiver (`waive_g4` stays off).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -510,7 +511,6 @@ fn role(w: &World, forge: &str, fail_next: &Arc<std::sync::atomic::AtomicBool>, 
         }))
         .with_replays(replay_settings(), Box::new(FixedOracle))
         .with_metered_eval_usd(METERED_EVAL_USD)
-        .with_g4_waiver(true)
 }
 
 /// Steps 1 and 2 of the loop: the role observes, the owner sets `auto`, and the improver proposes a variant. Answers
@@ -648,7 +648,9 @@ async fn learning_loop(timed: bool) {
     );
     let reasons = gate["reasons"].to_string();
     assert!(
-        reasons.contains(kordlet_eval::role::G4_NOT_EVALUATED) && reasons.contains(kordlet_eval::role::G4_WAIVED),
+        reasons.contains(kordlet_eval::decision::recovery::G4_PASSED)
+            && !reasons.contains(kordlet_eval::role::G4_NOT_EVALUATED)
+            && !reasons.contains(kordlet_eval::role::G4_WAIVED),
         "{gate}"
     );
     // Every replay reserved its worst case ($1) before it was queued and settled at what it settled ($0.20).
@@ -981,7 +983,8 @@ async fn a_candidate_that_fails_its_replays_is_rejected_and_recorded() {
 /// MC-02: the same loop with `[replay] route = "codex-login"` and no metered allowance at all: the improver proposes,
 /// every replay of both arms goes to an allowlisted worker's own Codex login (the fake lane checks each request: the
 /// route, the same pinned model, the kit's scope, no lease terms), the gate passes the candidate on the records, the
-/// owner's G4 waiver lets the decision through, and the canary starts in `auto`; the metered ledger is never written.
+/// incident regression set passes on the candidate's kit (G4, no waiver), and the canary starts in `auto`; the
+/// metered ledger is never written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_learning_loop_gates_on_replays_on_a_workers_login_end_to_end() {
     let (w, journal) = world(true);
@@ -1030,7 +1033,9 @@ async fn the_learning_loop_gates_on_replays_on_a_workers_login_end_to_end() {
     assert_eq!(proposals(&o, "pass").len(), 1);
     let gate = fact(&o, &format!("{}{SCOPE}", kordlet_eval::role::GATE_FACT));
     assert!(
-        gate["reasons"].to_string().contains(kordlet_eval::role::G4_WAIVED),
+        gate["reasons"]
+            .to_string()
+            .contains(kordlet_eval::decision::recovery::G4_PASSED),
         "{gate}"
     );
     assert_eq!(

@@ -81,9 +81,19 @@
 //! decision in an `auto` scope is offered once: the candidate's files go to the controller's
 //! content store first ([`crate::kit_channel::KitChannel::put_kit`]), then [`crate::canary::drive`] proposes the
 //! promotion; a decision in a scope that is not `auto`, older than a day, gated against a champion that has since
-//! moved, or for a kit the scope rolled back before is dropped, never kept for later. No incident regression set
-//! exists yet, so a pass records that G4 was not evaluated ([`G4_NOT_EVALUATED`]) and is dropped too unless the owner
-//! set `waive_g4 = true` in the role's configuration (false by default). With a
+//! moved, or for a kit the scope rolled back before is dropped, never kept for later.
+//!
+//! **G4, the incident regression set** (`conformance/incidents.toml`, `crate::decision::recovery::IncidentSet`).
+//! Its kit cases are re-decided on the candidate's kit (the candidate's layer over the builtin kit, as G5 and the
+//! gateability check take it) by the controller's own recovery ladder code, for nothing: no model call, no replay,
+//! no metered spend. A candidate that fails one is failed before any replay is queued, without its shot or the
+//! scope's query, and the decision names each failed incident in plain words; at the end of a gate run the set is
+//! re-decided again and sets the gate's `incidents_passed`. The set's other incidents are controller, worker or
+//! scorer behaviour no kit reaches: they are held by the build's tests, not replayed, and the decision says so. A
+//! pass that says G4 passed ([`crate::decision::recovery::G4_PASSED`]) is offered to the canary as it is. A pass
+//! on which G4 could not be evaluated (the store does not hold the candidate's files, or a decision made before the
+//! set existed) records [`G4_NOT_EVALUATED`] and is dropped unless the owner set `waive_g4 = true` in the role's
+//! configuration (false by default); the waiver never turns a failed incident into a pass. With a
 //! verifier
 //! lane ([`Observer::with_oracle_lane`], built by the binary from the `[[oracle]]` sources of the configuration) the
 //! loop measures each pending replay case's oracle against its accepted commit, with no candidate session, and moves
@@ -133,8 +143,9 @@ pub struct EvalConfig {
     /// Zero unless the owner raises it, and at zero no replay is queued. Subscriptions are spent from their surplus
     /// only (`crate::budget`).
     pub metered_eval_usd: f64,
-    /// The owner's waiver of the gate's G4 (`waive_g4`, false by default). No incident regression set exists yet, so
-    /// a passing gate decision says G4 was not evaluated and is not offered to the canary unless the owner set this.
+    /// The owner's waiver of the gate's G4 (`waive_g4`, false by default): a passing gate decision on which the
+    /// incident regression set could not be evaluated is offered to the canary only when the owner set this. A pass
+    /// on which G4 was evaluated needs no waiver, and a failed incident is never waived.
     pub waive_g4: bool,
     /// The controller's run directory, where its eval endpoint takes the loop's kit commands
     /// (`crate::kit_channel`). Without it the role journals nothing and drives no canary.
@@ -973,7 +984,8 @@ pub struct Observer {
     /// Dollars the eval plane may spend on metered keys per window (improver sessions and replays together, kept in
     /// [`METERED_LEDGER_FACT`]); zero unless the owner raised it.
     metered_eval_usd: f64,
-    /// The owner waived the gate's G4 (`waive_g4`): a passing decision is offered though no incident set exists.
+    /// The owner waived the gate's G4 (`waive_g4`): a passing decision on which the incident set could not be
+    /// evaluated is offered all the same.
     waive_g4: bool,
     /// Per account, what improver sessions spent in its current window (`crate::budget::WindowSpend`).
     eval_spent: std::sync::Mutex<BTreeMap<String, crate::budget::WindowSpend>>,
@@ -2598,8 +2610,9 @@ impl Observer {
 
     /// Why a pending gate decision is not offered to the canary: its scope is not in `auto`; it is older than
     /// [`GATE_MAX_AGE_US`]; the scope's champion is no longer the one it was gated against; its candidate was rolled
-    /// back in the scope before; it passed while no incident regression set exists (G4) and the owner has not waived
-    /// G4 (`waive_g4`); or it passed and the controller could not be given the candidate's content. `None`: offer it.
+    /// back in the scope before; it passed without saying that G4 passed ([`crate::decision::recovery::G4_PASSED`]:
+    /// the incident set could not be evaluated, or the decision predates it) and the owner has not waived G4
+    /// (`waive_g4`); or it passed and the controller could not be given the candidate's content. `None`: offer it.
     fn offer_refused(
         &self,
         kits: &mut dyn crate::kit_channel::KitChannel,
@@ -2631,11 +2644,15 @@ impl Observer {
         if rolled_back_before(doc.as_ref(), candidate) {
             return dropped("the scope rolled that kit back before".into());
         }
-        if !matches!(gate.decision, crate::gate::GateDecision::Pass { .. }) {
+        let crate::gate::GateDecision::Pass { reasons } = &gate.decision else {
             return None;
-        }
-        // Fail closed until an incident regression set exists: no pass is promoted without the owner's G4 waiver.
-        if !self.waive_g4 {
+        };
+        // Fail closed: a pass is promoted as it is only when it says the incident regression set was evaluated on the
+        // candidate and passed; any other pass needs the owner's G4 waiver.
+        let g4_passed = reasons
+            .iter()
+            .any(|r| r.starts_with(crate::decision::recovery::G4_PASSED));
+        if !g4_passed && !self.waive_g4 {
             return dropped(format!(
                 "{G4_NOT_EVALUATED}, and the owner has not waived it (waive_g4)"
             ));
@@ -2845,10 +2862,19 @@ pub const METERED_LEDGER_FACT: &str = "loop:metered_ledger";
 const SOURCE_CARDS_FACT: &str = "loop:source_cards_filed:";
 /// The most filed weakness keys a project remembers.
 const SOURCE_CARDS_KEPT: usize = 2_000;
-/// What a passing gate decision says while no incident regression set exists: G4 was not evaluated.
-pub const G4_NOT_EVALUATED: &str = "G4 not evaluated: no incident regression set exists yet";
+/// What a passing gate decision says when the incident regression set could not be evaluated on the candidate.
+pub const G4_NOT_EVALUATED: &str =
+    "G4 not evaluated: the incident regression set could not be run on the candidate's kit";
 /// What a passing gate decision says when the owner waived G4 (`waive_g4`).
 pub const G4_WAIVED: &str = "G4 waived by the owner (waive_g4)";
+
+/// A gate decision's reasons when the incident regression set failed on the candidate: G4 (in the gate's words),
+/// then each failed incident in plain words.
+fn incident_reasons(report: &crate::decision::recovery::IncidentReport) -> Vec<String> {
+    let mut reasons = vec!["G4: the incident regression set did not pass".to_string()];
+    reasons.extend(report.failed.iter().cloned());
+    reasons
+}
 /// How long a run may take: past it, a replay not queued or not finished is counted as unscored, and the run ends.
 pub const REPLAY_RUN_MAX_US: i64 = 7 * DAY_US;
 /// How long a sealed scoring that scored nothing waits before the same kit is tried again.
@@ -3288,10 +3314,30 @@ impl Observer {
         let champion = kits
             .doc(scope)
             .and_then(|d| d.get("champion").and_then(Value::as_str).map(str::to_string));
+        let incidents = self.incidents(candidate);
         if crate::gate::shot_taken(&self.store, candidate, now_us) {
-            let input = self.gate_input(scope, candidate, champion.as_deref(), BTreeMap::new(), now_us);
+            let input = self.gate_input(
+                scope,
+                candidate,
+                champion.as_deref(),
+                BTreeMap::new(),
+                incidents.as_ref(),
+                now_us,
+            );
             let decision =
                 crate::gate::decide(&self.store, scope, &[], &[], &input, now_us).map_err(|e| e.to_string())?;
+            return self
+                .conclude(scope, &proposal.id, candidate, champion.as_deref(), &decision, now_us)
+                .map(Planned::Decided);
+        }
+        // G4 first: re-deciding the incident set on the candidate's kit costs nothing, so a candidate that fails it is
+        // failed before anything is replayed, without its shot or the scope's query. The set is public: nothing about
+        // the gate cases is learned from it.
+        if let Some(report) = incidents.as_ref().filter(|r| !r.passed()) {
+            let decision = crate::gate::GateDecision::Fail {
+                reasons: incident_reasons(report),
+                quarantine: false,
+            };
             return self
                 .conclude(scope, &proposal.id, candidate, champion.as_deref(), &decision, now_us)
                 .map(Planned::Decided);
@@ -3387,21 +3433,36 @@ impl Observer {
         }))
     }
 
-    /// The gate's input for `candidate` against `champion` on cases of `strata`.
+    /// The incident regression set (G4) re-decided on `candidate`'s kit: the candidate's layer over the builtin kit,
+    /// whose `recovery.toml` the set's kit cases run on (`crate::decision::recovery::replay_incidents`). `None` when
+    /// G4 cannot be evaluated: the store does not hold the candidate's files, or the set the build carries does not
+    /// parse.
+    fn incidents(&self, candidate: &str) -> Option<crate::decision::recovery::IncidentReport> {
+        let set = crate::decision::recovery::IncidentSet::builtin().ok()?;
+        let kit = merged_kit(&self.store, candidate)?;
+        let recovery = kit
+            .tree
+            .get(kordlet_domain::recovery::ladders::KIT_FILE)
+            .and_then(|f| f.as_str());
+        Some(crate::decision::recovery::replay_incidents(&set, recovery))
+    }
+
+    /// The gate's input for `candidate` against `champion` on cases of `strata`, with what the incident set came to on
+    /// the candidate (`None`: G4 could not be evaluated, so it cannot fail here; a pass then records
+    /// [`G4_NOT_EVALUATED`] and is offered to the canary only under the owner's waiver).
     fn gate_input(
         &self,
         scope: &str,
         candidate: &str,
         champion: Option<&str>,
         strata: BTreeMap<String, String>,
+        incidents: Option<&crate::decision::recovery::IncidentReport>,
         planned_at_us: i64,
     ) -> crate::gate::GateInput {
         crate::gate::GateInput {
             min_cases: min_cases(scope) as usize,
             strata,
-            // The incident regression set is not built, so G4 cannot fail here: a pass records [`G4_NOT_EVALUATED`]
-            // instead, and is never offered to the canary without the owner's waiver (`waive_g4`).
-            incidents_passed: true,
+            incidents_passed: incidents.is_none_or(|r| r.passed()),
             context: (
                 always_on_chars(&self.store, champion),
                 always_on_chars(&self.store, Some(candidate)),
@@ -3788,18 +3849,41 @@ impl Observer {
                 )],
             },
             (None, None) => {
-                let input = self.gate_input(scope, &candidate, run.champion.as_deref(), strata, run.planned_at_us);
+                let incidents = self.incidents(&candidate);
+                let input = self.gate_input(
+                    scope,
+                    &candidate,
+                    run.champion.as_deref(),
+                    strata,
+                    incidents.as_ref(),
+                    run.planned_at_us,
+                );
                 match crate::gate::decide(&self.store, scope, &champion, &challenger, &input, now_us)
                     .map_err(|e| e.to_string())?
                 {
-                    // No incident regression set exists yet: a pass says G4 was not evaluated, and is offered to the
-                    // canary only under the owner's waiver (`Observer::offer_refused`).
+                    // A pass says what G4 came to: passed on the candidate's kit (offered as it is), or not evaluated
+                    // (offered to the canary only under the owner's waiver, `Observer::offer_refused`).
                     crate::gate::GateDecision::Pass { mut reasons } => {
-                        reasons.push(G4_NOT_EVALUATED.into());
-                        if self.waive_g4 {
-                            reasons.push(G4_WAIVED.into());
+                        match &incidents {
+                            Some(report) => reasons.push(report.summary()),
+                            None => {
+                                reasons.push(G4_NOT_EVALUATED.into());
+                                if self.waive_g4 {
+                                    reasons.push(G4_WAIVED.into());
+                                }
+                            }
                         }
                         crate::gate::GateDecision::Pass { reasons }
+                    }
+                    // A failed incident is named in plain words, whatever rule failed first.
+                    crate::gate::GateDecision::Fail {
+                        mut reasons,
+                        quarantine,
+                    } => {
+                        if let Some(report) = incidents.as_ref().filter(|r| !r.passed()) {
+                            reasons.extend(report.failed.iter().cloned());
+                        }
+                        crate::gate::GateDecision::Fail { reasons, quarantine }
                     }
                     other => other,
                 }
@@ -4526,7 +4610,7 @@ mod tests {
         let pass = crate::gate::GateDecision::Pass {
             reasons: vec!["G2a".into(), G4_NOT_EVALUATED.into()],
         };
-        // No incident regression set exists: without the owner's G4 waiver a pass is dropped, nothing put or promoted.
+        // A pass on which G4 was not evaluated: without the owner's G4 waiver it is dropped, nothing put or promoted.
         let unwaived = stored_candidate(o.store(), "Name the failing test.");
         assert!(record_gate_decision(o.store(), scope, &unwaived, &pass, None, now).unwrap());
         o.pass(&mut rows, now + 1).unwrap();
@@ -7157,6 +7241,15 @@ mod tests {
         );
         let passed = o.store().proposals(scope, "pass").unwrap();
         assert_eq!(passed.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["p1"]);
+        // G4 was evaluated on the candidate's kit: the pass says so, and needs no waiver.
+        assert!(
+            run["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r.as_str().unwrap().starts_with(crate::decision::recovery::G4_PASSED)),
+            "{run}"
+        );
         let gate: Value = serde_json::from_str(&o.store().meta(&format!("{GATE_FACT}{scope}")).unwrap()).unwrap();
         assert_eq!(gate["verdict"], "pass");
         assert!(gate["outcome"].as_str().unwrap().contains("not auto"), "{gate}");
@@ -7766,6 +7859,153 @@ mod tests {
         o.pass(&mut rows, now + 2 * MINUTE).unwrap();
         let run = gate_run(&o, scope);
         assert_eq!(run["queued"], 24, "{run}");
+    }
+
+    // G4: a candidate whose kit breaks an incident (its recovery ladder stops a moved destination for the owner) is
+    // failed before anything is replayed, without its shot or a query, and the decision names the incident in plain
+    // words; the gate fact the canary reads says fail. The next proposal is gated as before.
+    #[test]
+    fn a_candidate_that_breaks_an_incident_fails_g4_before_any_replay_with_the_incident_named() {
+        let now = 1_800_000_000_000_000;
+        let scope = "project:demo";
+        let stops = "[[ladder]]\ncode = \"destination.moved\"\nremedies = [\"owner_item:owner.decision\"]\n\
+                     budget = \"quick\"\ndefault = \"landing_iteration\"\ndefault_after_s = 3600\n";
+        let guardrail = "- [G-1] Run the tests before finishing.\n";
+        let (w, mut o) = gate_world_of(scope, now, unit_settings(), |store| {
+            vec![
+                stored_variant(store, &[("guardrails.md", guardrail), ("recovery.toml", stops)]),
+                stored_variant(store, &[("guardrails.md", guardrail)]),
+            ]
+        });
+        let queries = crate::gate::queries_left(o.store(), scope, now);
+        let mut rows = Rows(vec![
+            mode_row(1, scope, "shadow"),
+            fields(2, "account", "lab", lab_account(now), None),
+        ]);
+        o.pass(&mut rows, now).unwrap();
+        let run = gate_run(&o, scope);
+        assert_eq!(
+            (run["proposal"].clone(), run["verdict"].clone()),
+            (json!("p1"), json!("fail")),
+            "{run}"
+        );
+        let reasons: Vec<&str> = run["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        assert_eq!(reasons[0], "G4: the incident regression set did not pass");
+        assert!(
+            reasons[1].starts_with(
+                "incident moved-destination-integrated: A merge found its destination branch moved and the card was \
+                 reported as failed."
+            ),
+            "{run}"
+        );
+        assert_eq!(reasons.len(), 3, "both moved-destination cases: {run}");
+        assert!(w.lane.lock().unwrap().jobs.is_empty(), "nothing was replayed");
+        assert!(!crate::gate::shot_taken(o.store(), &w.candidates[0], now));
+        assert_eq!(crate::gate::queries_left(o.store(), scope, now), queries);
+        assert_eq!(o.store().proposals(scope, "fail").unwrap().len(), 1);
+        let gate: Value = serde_json::from_str(&o.store().meta(&format!("{GATE_FACT}{scope}")).unwrap()).unwrap();
+        assert_eq!(gate["verdict"], "fail");
+        // The next proposal keeps the builtin ladder: it is gated on replays, and its pass says G4 passed.
+        o.pass(&mut rows, now + MINUTE).unwrap();
+        assert_eq!(gate_run(&o, scope)["queued"], 24);
+        o.pass(&mut rows, now + 2 * MINUTE).unwrap();
+        let run = gate_run(&o, scope);
+        assert_eq!(
+            (run["proposal"].clone(), run["verdict"].clone()),
+            (json!("p2"), json!("pass")),
+            "{run}"
+        );
+        let reasons = run["reasons"].as_array().unwrap();
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.as_str().unwrap().starts_with(crate::decision::recovery::G4_PASSED)),
+            "{run}"
+        );
+        assert!(!reasons.iter().any(|r| r == G4_NOT_EVALUATED), "{run}");
+    }
+
+    // A pass that says G4 passed on the candidate's kit is offered to the canary without the owner's waiver; G4
+    // cannot be evaluated for a candidate whose files the store does not hold.
+    #[test]
+    fn a_pass_on_which_g4_passed_is_promoted_without_the_waiver() {
+        let now = 1_800_000_000_000_000;
+        let scope = "project:demo";
+        let tmp = tempfile::tempdir().unwrap();
+        let store = auto_store(&tmp.path().join("eval"), scope);
+        let cas = kordlet_journal::Cas::open(&tmp.path().join("cas")).unwrap();
+        let candidate = stored_candidate(&store, "Check the tests twice.");
+        let kits = Arc::new(std::sync::Mutex::new(crate::rollback::journal::Kits::new()));
+        let mut o = Observer::new(store, Custody::Isolated).with_kit_channel(Box::new(FakeKits {
+            kits: kits.clone(),
+            now,
+            down: false,
+            cas: Some(cas),
+            refuse: false,
+        }));
+        let mut rows = Rows(vec![mode_row(1, scope, "auto")]);
+        o.pass(&mut rows, now).unwrap();
+        serve_auto(o.store(), scope);
+        assert!(o.incidents(&"e".repeat(64)).is_none(), "files not held: not evaluated");
+        let report = o.incidents(&candidate).expect("the store holds the candidate's files");
+        assert!(report.passed(), "{:?}", report.failed);
+        let pass = crate::gate::GateDecision::Pass {
+            reasons: vec!["G2a".into(), report.summary()],
+        };
+        assert!(record_gate_decision(o.store(), scope, &candidate, &pass, None, now).unwrap());
+        o.pass(&mut rows, now + 1).unwrap();
+        assert_eq!(
+            kits.lock().unwrap().pointer(scope).champion.as_deref(),
+            Some(candidate.as_str()),
+            "promoted without waive_g4"
+        );
+    }
+
+    // The gate replays only admitted cases, whose base fails at least one of their checks: a session that hands back
+    // its base unchanged (a sandbox denial with no edits, a blocked session) fails the oracle, never scores. A
+    // regression-only case, whose base passes, is never replayed.
+    #[test]
+    fn only_admitted_cases_are_replayed_so_an_unchanged_base_never_scores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scope = "project:demo";
+        let store = EvalStore::open(&tmp.path().join("eval"), Custody::Isolated, IsolationLevel::OsUser).unwrap();
+        plant_gate_cases(&store, scope, 2);
+        for (id, state) in [
+            ("case90", "regression_only"),
+            ("case91", "pending"),
+            ("case92", "flaky"),
+        ] {
+            let row = CaseRow {
+                id: id.into(),
+                scope: scope.into(),
+                card: format!("card-{id}"),
+                kind: "replay.implement".into(),
+                split: "gate".into(),
+                state: state.into(),
+                reason: None,
+                kit: "k".into(),
+                closed_us: 1,
+                doc: json!({}),
+            };
+            store.record_case(&row, 1).unwrap();
+            let case = json!({"case_id": id, "card_id": format!("card-{id}"), "project": "demo",
+                "base_commit": "b".repeat(40), "accepted_commit": "d".repeat(40), "brief": "Do it.",
+                "base_time_us": 5, "stratum": "codex"});
+            assert!(store.hide_oracle("gate", &case_material_id(id), &case).unwrap());
+        }
+        let o = Observer::new(store, Custody::Isolated);
+        let ids: Vec<String> = o
+            .replay_cases(scope, "gate", 100)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(ids, ["case00", "case01"]);
     }
 
     // On the login the run keeps at most `max_in_flight` replays queued and unfinished: the next is queued once one
