@@ -44,7 +44,7 @@ optimistically.
 | `GET /api/v2/cards/<id>/runs`, `GET /api/v2/runs/<id>` | Runs with their steps. |
 | `POST /api/v2/cards/<id>/steers` | Guidance for the running step: `{text, mode: queue | interrupt | redirect}`, answered with its delivery. |
 | `POST /api/v2/cards/<id>/move` | Move a card to a lane. |
-| `GET /api/v2/ask?q=` | A question answered from live state. |
+| `GET /api/v2/ask?q=` | A question answered from live state (the T0 card). `deeper` names the tier that answers more, its route and why. With `Accept: text/event-stream` the card comes first, then the concierge's read-only session (`t1.started`, `t1.tool`, `t1.answer` with chips, never executed) or `t2` with the reason, then `done`. |
 | `GET /api/v2/stops`, `POST /api/v2/stops/<id>/act` | What is stopped, one cause each, and its action. |
 | `GET /api/v2/approvals`, `POST .../decide`, `.../passkey/begin`, `.../passkey/complete` | Approvals; a tier 3 acceptance goes only through the passkey ceremony, and nothing makes a tier 4 action executable. |
 | `GET /api/v2/time?card=|week=` | Where the time went. |

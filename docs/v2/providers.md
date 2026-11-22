@@ -333,6 +333,40 @@ effort = "medium"
 replicates = 2
 ```
 
+## The concierge (T1 answers)
+
+`GET /api/v2/ask` answers every question at once with the T0 card, a projection of live state. The card's `deeper`
+says which tier answers what the card cannot, on which route, and why. A client that asks with
+`Accept: text/event-stream` gets the card as the first event and then the concierge's session under it.
+
+The concierge is a short tool loop (at most 8 turns on a provider, 3 on a worker's login). It starts from a live digest
+of at most 3,000 tokens, ordered from stable to volatile: projects, machines, cards in flight, running steps, waits.
+Its tools are read-only and form a closed list: `state_query`, `card_timeline`, `explain_wait` and
+`transcript_search`. A call to any other name ends the session and nothing runs. Tool output is redacted. Actions it
+proposes come back as chips the owner may tap (`open_card`, `retry_step`, `steer_card` and a few others). Each chip
+says `executed: false`, and the concierge never acts. At most two sessions run at once.
+
+The route, in this order:
+
+1. A `model_providers` entry with the `concierge` role, local before metered, on a key the controller holds. This route
+   is used only when the controller's custody check says `isolated`. On a `shared_user` host, or before the first
+   check, it is skipped and the reason says so.
+2. Model calls on a worker's login (`[policy.model_calls]`). Each turn is one `answer` call: a fresh, empty directory,
+   no repository, no tools. The controller runs the read-only tools between calls. A project whose privacy list does
+   not allow the harness is withheld from the digest and the tools.
+3. Neither: T1 is skipped. A question that needs more goes to an evidence-only answer in the project's workspace
+   conversation (`POST /api/v1/ask`, v1's isolation), which `deeper.t2` names.
+
+```toml
+# kordlet.toml: T1 on a provider key, used only where custody is isolated
+[policy.model_providers.hosted]
+preset = "anthropic-api"
+endpoint = "https://api.example.com"
+model = "example-small-model"
+key_file = "keys/provider.key"
+roles_allowed = ["concierge"]
+```
+
 ## Accounts and quota
 
 Each account has quota windows (five-hour, seven-day, requests or tokens per minute, credits). Headroom is read

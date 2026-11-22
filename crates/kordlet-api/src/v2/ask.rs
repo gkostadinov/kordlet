@@ -4,16 +4,24 @@
 //! the time ledger, built in memory. It says what is running, what waits and why, what is next, what needs the owner,
 //! how the machines are, and how long steps usually take. It ports v1's instant replies (`swarmhub/live.py:377-565`):
 //! the same facts (tasks in flight, agents working, machines online, dispatch paused, what needs the owner, what
-//! finished in the last day), as data first and a markdown rendering second. There is no T1 or T2 here: a question
-//! the card does not answer is reported as such (`deeper`).
+//! finished in the last day), as data first and a markdown rendering second.
+//!
+//! **Deeper answers.** The card's `deeper` says which tier answers what the card cannot, on which route and why
+//! (`kordlet_controller::concierge::choose`): T1, the concierge's read-only tool loop on a controller-held key where
+//! custody is isolated or through model calls on a worker's login; else T2, an evidence-only answer in the project's
+//! workspace conversation (`POST /api/v1/ask`, v1's isolation), which `deeper.t2` names. A client that asks with
+//! `Accept: text/event-stream` (or `stream=1`) gets the same card as the first event (`card`), then the T1 session
+//! streamed under it (`t1.started`, `t1.tool` for each read-only call, `t1.answer` with chips the owner may tap,
+//! never executed), or `t2` with the reason T1 did not answer, then `done`. The JSON answer never runs a model.
 //!
 //! The helpers at the top (`require_owner`, document accessors, `headline`) are shared with `stops.rs` and `time.rs`.
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::response::Response;
 use axum::routing::get;
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use kordlet_controller::concierge;
 use kordlet_domain::View;
 use kordlet_domain::config::FRESH_SECONDS;
@@ -557,14 +565,63 @@ pub fn render(card: &Value, intent: Intent) -> String {
 pub struct AskQuery {
     pub q: Option<String>,
     pub project: Option<String>,
+    /// `1` or `true`: stream the answer as server-sent events, as `Accept: text/event-stream` does.
+    pub stream: Option<String>,
 }
+
+/// Whether the caller asked for the streamed answer.
+fn wants_stream(headers: &HeaderMap, query: &AskQuery) -> bool {
+    let accepts = headers
+        .get_all(http::header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.contains("text/event-stream"));
+    accepts || matches!(query.stream.as_deref(), Some("1" | "true"))
+}
+
+/// Where a question that needs more than T0 and T1 goes: an evidence-only answer in the project's workspace
+/// conversation, with v1's isolation (an empty directory, no repository, no tools).
+pub fn t2_route(question: &str, project: Option<&str>) -> Value {
+    let mut body = json!({"text": question});
+    if let Some(p) = project {
+        body["project"] = json!(p);
+    }
+    json!({"tier": "T2", "method": "POST", "path": "/api/v1/ask", "body": body,
+        "isolation": "evidence-only: an empty directory, no repository, no tools"})
+}
+
+/// The card's `deeper`: the concierge's choice, how to stream it, and the T2 route.
+pub fn deeper(choice: &concierge::Choice, question: &str, project: Option<&str>) -> Value {
+    let mut out = choice.to_json();
+    out["stream"] = json!("GET /api/v2/ask with Accept: text/event-stream");
+    out["t2"] = t2_route(question, project);
+    out
+}
+
+/// One server-sent event.
+pub fn sse(event: &str, data: &Value) -> String {
+    format!("event: {event}\ndata: {data}\n\n")
+}
+
+/// The concierge service, when the controller runs it.
+fn concierge_of(state: &AppState) -> Option<std::sync::Arc<concierge::Concierge>> {
+    state
+        .controller
+        .service_state(concierge::SERVICE)
+        .and_then(|s| s.downcast::<concierge::Concierge>().ok())
+}
+
+/// How long a stream stays quiet before it sends a keep-alive comment.
+const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
 
 async fn get_ask(
     State(state): State<AppState>,
     caller: Identity,
+    headers: HeaderMap,
     Query(query): Query<AskQuery>,
 ) -> Result<Response, ApiError> {
     require_owner(&caller)?;
+    let stream = wants_stream(&headers, &query);
     let question = query.q.unwrap_or_default();
     let length = question.trim().chars().count();
     if !(1..=4000).contains(&length) {
@@ -576,21 +633,75 @@ async fn get_ask(
     let live = state.controller.live();
     let journal = state.journal.clone();
     let project = query.project;
-    let card = tokio::task::spawn_blocking(move || {
-        let estimates = crate::v2::time::with_index(&journal, |index| index.estimates()).unwrap_or_default();
-        answer(
-            &*live,
-            &Inputs {
-                question: &question,
-                project: project.as_deref(),
-                now,
-                estimates: &estimates,
-            },
-        )
-    })
-    .await
-    .map_err(|_| ApiError::Internal)?;
-    Ok(json_reply(StatusCode::OK, &card))
+    let concierge = concierge_of(&state);
+    let (card, choice) = {
+        let (question, project, concierge) = (question.clone(), project.clone(), concierge.clone());
+        tokio::task::spawn_blocking(move || {
+            let estimates = crate::v2::time::with_index(&journal, |index| index.estimates()).unwrap_or_default();
+            let mut card = answer(
+                &*live,
+                &Inputs {
+                    question: &question,
+                    project: project.as_deref(),
+                    now,
+                    estimates: &estimates,
+                },
+            );
+            let choice = concierge.as_ref().map_or_else(
+                || concierge::Choice::t2("The concierge service is not running, so T1 is skipped."),
+                |c| c.choice(),
+            );
+            card["deeper"] = deeper(&choice, &question, project.as_deref());
+            (card, choice)
+        })
+        .await
+        .map_err(|_| ApiError::Internal)?
+    };
+    if !stream {
+        return Ok(json_reply(StatusCode::OK, &card));
+    }
+    // The card first, at once; then the T1 session under it, or the T2 route with the reason T1 did not answer.
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let _ = tx.send(sse("card", &card));
+    let to_t2 = move |tx: &tokio::sync::mpsc::UnboundedSender<String>, reason: &str| {
+        let mut route = t2_route(&question, project.as_deref());
+        route["reason"] = json!(reason);
+        let _ = tx.send(sse("t2", &route));
+    };
+    match concierge.filter(|_| choice.route.is_some()) {
+        Some(c) => {
+            let asked = card["question"].as_str().unwrap_or_default().to_string();
+            let about = card
+                .pointer("/deeper/t2/body/project")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            tokio::task::spawn_blocking(move || {
+                let mut emit = |frame: concierge::Frame| tx.send(sse(frame.event(), &frame.data())).is_ok();
+                if let Err(why) = c.run(&choice, &asked, about.as_deref(), &mut emit) {
+                    let _ = tx.send(sse("t1.failed", &json!({"reason": why})));
+                    to_t2(&tx, &why);
+                }
+                let _ = tx.send(sse("done", &json!({})));
+            });
+        }
+        None => {
+            to_t2(&tx, &choice.reason);
+            let _ = tx.send(sse("done", &json!({})));
+        }
+    }
+    let body = futures_util::stream::unfold(rx, |mut rx| async move {
+        match tokio::time::timeout(KEEP_ALIVE, rx.recv()).await {
+            Err(_) => Some((Ok::<_, std::io::Error>(": keep-alive\n\n".to_string()), rx)),
+            Ok(Some(text)) => Some((Ok(text), rx)),
+            Ok(None) => None,
+        }
+    });
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-store")
+        .body(Body::from_stream(body))
+        .unwrap_or_else(|_| Response::new(Body::empty())))
 }
 
 /// Registration point: the projections this module contributes.
@@ -833,6 +944,28 @@ mod tests {
         assert_eq!(estimate["median_s"], 600.0);
         assert_eq!(estimate["remaining_s"], 475.0, "job-1 started 125 s ago");
         assert!(card["text"].as_str().unwrap().contains("about 7m left"));
+    }
+
+    #[test]
+    fn a_stream_is_asked_for_by_the_accept_header_or_the_query_and_deeper_names_the_t2_route() {
+        let query = |stream: Option<&str>| AskQuery {
+            q: Some("x".into()),
+            project: None,
+            stream: stream.map(str::to_string),
+        };
+        let mut sse_accept = HeaderMap::new();
+        sse_accept.insert(http::header::ACCEPT, "text/event-stream".parse().unwrap());
+        assert!(wants_stream(&sse_accept, &query(None)));
+        assert!(wants_stream(&HeaderMap::new(), &query(Some("1"))));
+        assert!(!wants_stream(&HeaderMap::new(), &query(Some("no"))));
+        assert!(!wants_stream(&HeaderMap::new(), &query(None)));
+        let d = deeper(&concierge::Choice::t2("because"), "why?", None);
+        assert_eq!(
+            (d["tier"].as_str(), d["reason"].as_str()),
+            (Some("T2"), Some("because"))
+        );
+        assert_eq!(d["t2"]["body"], json!({"text": "why?"}));
+        assert_eq!(sse("done", &json!({})), "event: done\ndata: {}\n\n");
     }
 
     #[test]
