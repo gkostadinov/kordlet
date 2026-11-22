@@ -1,0 +1,6 @@
+# Rust tests added by work package LEAD-WARM-01 (LeadSession with WarmWorktrees: a lead turn is built in the warm card worktree its session ran in, so the CLI session resumes there), per crate. See docs/v2/README.md.
+package = "LEAD-WARM-01"
+
+[added]
+kordlet-targets = 1
+kordlet-worker = 1

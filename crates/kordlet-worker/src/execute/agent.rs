@@ -4402,6 +4402,59 @@ pub(crate) mod tests {
         assert!(!prompt.contains("Handoff brief"), "a resumed session needs no brief");
     }
 
+    // `LeadSession` with `WarmWorktrees`: the implementation got a warm worktree beside the card's (the card's was held
+    // at the time), so its session lives there. The repair is prepared in that same directory and resumes the lead's
+    // session id there, for either CLI (fake binaries named by explicit path); it reports the same directory, which is
+    // where the controller's resume point then says the next turn resumes.
+    #[test]
+    fn a_warm_lead_turn_resumes_its_session_in_the_warm_worktree_it_ran_in() {
+        use kordlet_targets::worktree::wtlock::{Holder, WorktreeLock};
+        for harness in ["claude", "codex"] {
+            let rig = rig(
+                Script {
+                    write: vec![("feature.txt".into(), "done\n".into())],
+                    text: "Implemented.".into(),
+                    session_id: Some(session_id()),
+                    persistent: true,
+                    ..Script::default()
+                },
+                |_| {},
+            );
+            let card = rig.dir.path().join("worktrees/.warm/demo/cards/run-1");
+            let held = WorktreeLock::acquire(&card, Holder::current("job-0", 1, 1)).unwrap();
+            let first = rig.run(rig.job("implement", json!({"harness": harness, "warm_worktrees": true})));
+            assert_eq!(first["ok"], true, "{harness}: {first}");
+            let cwd = first["data"]["session"]["cwd"].as_str().unwrap().to_string();
+            assert_eq!(
+                PathBuf::from(&cwd),
+                rig.dir.path().join("worktrees/.warm/demo/cards/job-1-attempt-1"),
+                "{harness}: beside the held card worktree"
+            );
+            drop(held);
+            let mut claim = repair_claim(&rig, "worker-1", &cwd);
+            claim["harness"] = json!(harness);
+            claim["warm_worktrees"] = json!(true);
+            claim[LEAD_SESSION_KEY]["resume"]["harness"] = json!(harness);
+            let repaired = rig.run(claim);
+            assert_eq!(repaired["ok"], true, "{harness}: {repaired}");
+            assert_eq!(
+                repaired["data"][LEAD_SESSION_KEY],
+                json!({"turn": "repair", "resumed": true, "resume_failed": false}),
+                "{harness}"
+            );
+            assert_eq!(repaired["data"]["session"]["cwd"], json!(cwd), "{harness}");
+            let seen = rig.drivers.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "{harness}");
+            assert_eq!(
+                seen[1].cwd,
+                PathBuf::from(&cwd),
+                "{harness}: prepared at the lead's warm path"
+            );
+            assert_eq!(seen[1].resume.as_deref(), Some(session_id().as_str()), "{harness}");
+            assert!(!seen[1].prompt.contains("Handoff brief"), "{harness}");
+        }
+    }
+
     // The saved session is gone: the resumed session fails before its turn runs, and the same job starts a fresh one
     // with the handoff brief (the controller's facts and Git's changed paths) instead of failing.
     #[test]

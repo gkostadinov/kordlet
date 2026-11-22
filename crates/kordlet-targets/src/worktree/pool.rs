@@ -23,6 +23,13 @@
 //! worktrees is in use, and made afresh on its next use. A card worktree that is not
 //! the mirror's (its mirror was moved aside) is kept, never cleaned, and the attempt gets a worktree of its own.
 //!
+//! `LeadSession`: a CLI keys its saved sessions to the working directory, so a lead turn (a repair or an integration
+//! that resumes the run's lead session) is built in the directory the session ran in: the card's worktree, which it
+//! takes by the rules above anyway, or the worktree of its own the lead's attempt got beside it when the card's was
+//! held, once that attempt finished, its lock is free and it is clean (`Workspace::warm_lead_dir`). The attempt still
+//! runs on its own branch from its own base. When neither can be had the turn runs elsewhere and starts a fresh session
+//! with the handoff brief.
+//!
 //! The worktree lock of a card's worktree names the attempt's own process tree once its session starts
 //! (`Checkout::tree_recorder`); the card's next attempt stops what is left of that tree before it reuses the worktree
 //! ([`warm_lock`]). Every warm worktree is recorded (`warm-worktrees.json`); retention, the disk governor
@@ -239,16 +246,19 @@ impl Workspace {
 
     /// The warm worktree of one attempt at `base`, or `None` when the mirror cannot get the base or any mirror
     /// command fails (the caller makes v1's checkout). A mirror Git can no longer read is moved aside then, so its next
-    /// use makes it afresh. See the module's wiring.
+    /// use makes it afresh. `lead` is the directory a lead turn's session ran in (`LeadSession`): the attempt is built
+    /// there when that is one of the project's finished card worktrees (`Workspace::warm_lead_dir`). See the module's
+    /// wiring.
     pub(crate) fn warm_worktree(
         &self,
         job: &JobSpec,
         root: &Path,
         base: &str,
         attempt: &str,
+        lead: Option<&Path>,
     ) -> Result<Option<WarmCheckout>, FailureCode> {
         let project = identifier(&job.project, "project")?;
-        match self.try_warm_worktree(job, root, base, attempt, &project) {
+        match self.try_warm_worktree(job, root, base, attempt, &project, lead) {
             Ok(warm) => Ok(warm),
             Err(failure) => {
                 let code = failure.full_code();
@@ -305,6 +315,7 @@ impl Workspace {
         base: &str,
         attempt: &str,
         project: &str,
+        lead: Option<&Path>,
     ) -> Result<Option<WarmCheckout>, FailureCode> {
         let project = project.to_string();
         let card = identifier(&job.run_id, "run id")?;
@@ -324,7 +335,13 @@ impl Workspace {
         let pool = Pool::new(mirror.clone(), &warm_root, self.cfg.warm_pool_size);
         let holder = Holder::current(&job.id, job.attempt, job.fence);
         let lock = |dir: &Path| warm_lock(dir, &holder);
-        let (path, guard) = if is_agent_stage(Some(&job.stage)) {
+        let lead = lead
+            .filter(|_| is_agent_stage(Some(&job.stage)))
+            .and_then(|dir| self.warm_lead_dir(&pool, &card, dir, attempt, &holder));
+        let (path, guard) = if let Some((name, guard)) = lead {
+            // `LeadSession`: the lead's own worktree, so its CLI session resumes in the directory it ran in.
+            (pool.allocate(&name, base)?, Some(guard))
+        } else if is_agent_stage(Some(&job.stage)) {
             let card_dir = pool.card_dir(&card);
             match lock(&card_dir) {
                 Some(guard)
@@ -369,6 +386,57 @@ impl Workspace {
             })
             .map_err(|e| checkout_failed(&e.to_string()))?;
         Ok(Some(WarmCheckout { path, branch, guard }))
+    }
+
+    /// `LeadSession`: the card worktree a lead turn is built in so that it resumes its session where the session ran, as
+    /// its name under the project's `cards` directory, with its lock taken for `holder`. Only for a directory the
+    /// lead's attempt got beside the card's own (`cards/<job>-attempt-N`, when the card's worktree was held at the
+    /// time): the card's own worktree (`cards/<run>`) is what an agent stage takes anyway, by the same rules. The
+    /// directory must be one of this project's card worktrees; its job finished (its entry says so and it is not
+    /// retained), or the directory is gone (retention removed it: it is made afresh at the same path); its lock free (a
+    /// live holder is never stolen from; only a finished attempt's leftover tree is stopped, as [`warm_lock`] does);
+    /// a worktree of this mirror; and clean on the branch its entry records. Otherwise `None`, and the attempt takes a
+    /// worktree as any other does.
+    fn warm_lead_dir(
+        &self,
+        pool: &Pool,
+        card: &str,
+        dir: &Path,
+        attempt: &str,
+        holder: &Holder,
+    ) -> Option<(String, Guard)> {
+        let name = dir.file_name()?.to_str()?.to_string();
+        // An attempt's own directory (`<job>-attempt-N`), never another card's worktree.
+        let attempt_dir = name
+            .rsplit_once("-attempt-")
+            .is_some_and(|(job, n)| !job.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if pool.card_dir(&name) != dir || !is_identifier(&name) || !attempt_dir || name == card || name == attempt {
+            return None;
+        }
+        let entry = self
+            .registry
+            .load(WARM_WORKTREES)
+            .get(&dir.to_string_lossy().into_owned())
+            .cloned();
+        let present = std::fs::symlink_metadata(dir).is_ok();
+        if present
+            && entry
+                .as_ref()
+                .is_none_or(|e| e.finished_at.is_none() || e.retained == Some(true))
+        {
+            return None;
+        }
+        let guard = warm_lock(dir, holder)?;
+        if present {
+            let branch = entry
+                .as_ref()
+                .and_then(|e| e.extra.get("branch"))
+                .and_then(serde_json::Value::as_str);
+            if !pool.mirror.owns(dir) || !matches!(self.holds_work(dir, branch), Ok(false)) {
+                return None;
+            }
+        }
+        Some((name, guard))
     }
 
     /// Retention, the disk governor and the pools' refill of the warm trees; nothing at all while no warm worktree was
