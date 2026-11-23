@@ -34,13 +34,15 @@
 //!   `api-loop` harness) the worker holds names `provider` instead, the custody provider its enrollment names. The
 //!   controller's custody sessions open the attempt's session through that provider's production terms
 //!   (`kordlet_controller::fx_sessions::ProductionTerms`: off unless the owner configures them) only while custody is
-//!   isolated, with the lowest of what is left of the step's, the card run's and the account's caps, count the
-//!   attempt's turns, and relay it the same way. A refusal before the custody process (no custody process, shared
+//!   isolated, with a lease of the model the attempt's first turn names (the attempt keeps that provider and model) and
+//!   the lowest of what is left of the step's, the card run's and the account's caps, count the attempt's turns, and
+//!   relay it the same way; a turn whose session took the route's whole wait to open is not sent. A refusal before
+//!   the custody process (no custody process, shared
 //!   custody, no production terms, a cap spent, the turn budget used) is answered as `{ok: false, error}` with the
 //!   owner action, so the session ends with that reason.
 //! * `POST .../broker-ready` `{provider, model}`: whether production turns of `model` through `provider` could be
 //!   brokered now (`{ok: true}` or `{ok: false, error}`), checked without a model turn; a worker attests its brokered
-//!   `api-loop` route with it.
+//!   `api-loop` route with it, at most `kordlet_api::state::READY_CHECKS_PER_WINDOW` times a minute (429 beyond).
 //! * `POST .../attempts/<step>/replay-case` `{attempt, lease_token}`: what the attempt's session needs of the replay's
 //!   hidden case (its brief, base commit, base time, and the accepted commit the runner checks the candidate's
 //!   repository does not hold), to the worker that holds the attempt's live lease. The case lives in the controller's
@@ -684,6 +686,9 @@ async fn post_production_turn(
         return Ok(broker_refusal(kordlet_controller::fx_sessions::NO_CUSTODY_REFUSAL));
     };
     let (live, now, wait) = (state.controller.live(), state.auth.now(), turns.wait);
+    // The whole turn, its session's open included, fits in the wait counted from here: a turn the route stopped
+    // waiting for is not sent to the custody process afterwards.
+    let started = Instant::now();
     let relayed = tokio::task::spawn_blocking(move || -> Result<Result<Value, String>, ApiError> {
         let held = kordlet_domain::lease::check(&*live, &id, &step, &token, now, false)?;
         if !kordlet_domain::command::system::brokered_step(&held.to_v1()) {
@@ -705,7 +710,7 @@ async fn post_production_turn(
             Busy::Worker => ApiError::RateLimited("The worker has as many model turns in flight as it may".into()),
         })?;
         let at = kordlet_types::link::AttemptRef { step_id: step, attempt };
-        Ok(sessions.production_turn(&at, &provider, &turn, wait))
+        Ok(sessions.production_turn(&at, &provider, &turn, wait.saturating_sub(started.elapsed())))
     });
     let answer = tokio::time::timeout(wait + Duration::from_secs(5), relayed)
         .await
@@ -738,9 +743,15 @@ async fn post_broker_ready(
             .ok_or_else(|| ApiError::BadRequest(format!("{k} is required")))
     };
     let (provider, model) = (text("provider")?, text("model")?);
-    let (Some(_), Some(sessions)) = (state.services.model_turns.as_ref(), fx_sessions(&state)) else {
+    let (Some(turns), Some(sessions)) = (state.services.model_turns.as_ref(), fx_sessions(&state)) else {
         return Ok(broker_refusal(kordlet_controller::fx_sessions::NO_CUSTODY_REFUSAL));
     };
+    // An answer says which providers and models this controller brokers: a worker asks a few times a minute at most.
+    if !turns.ready_check(&id, Instant::now()) {
+        return Err(ApiError::RateLimited(
+            "The worker checked its brokered route too often; try again in a minute".into(),
+        ));
+    }
     let ready = tokio::task::spawn_blocking(move || sessions.production_ready(&provider, &model))
         .await
         .map_err(|_| ApiError::Internal)?;

@@ -413,7 +413,16 @@ account's day and month caps (each also the account's own `spend_caps` when they
 per-attempt `max_spend_cap_usd`; the custody process enforces it per turn, with every turn's worst case reserved before
 it is sent. An attempt relays at most `max_turns` turns. Each spend record names the controller account and is
 journaled before its lease opens (at its whole cap) and when it settles; the same decision moves the account's ledger
-(`custody_account_spend`), so a restart neither forgets a spend nor lends a cap twice. The key stays in the controller's
+(`custody_account_spend`, which no other decision may write), so a restart neither forgets a spend nor lends a cap
+twice. A record keeps what it charged in the current day and month, so a refund after midnight never lowers the new
+day's count below what is charged in it; an open record names the caps its lease was computed within, and the writer
+refuses one that would pass them or the account's own `spend_caps`, behind a per-account lock in the controller that
+spans reading the caps through journaling the record. An attempt is bound to its first turn's model, its turns are
+journaled as they are relayed (the budget survives a restart), and a turn whose session took the route's whole wait to
+open is not sent. A restarted controller takes an open session back only from the custody process start that opened
+it (the record names the boot id); any other open record is ended at the custody process and settled at what it
+reports, or at its whole cap when it holds no such session, including records of steps that stopped while the
+controller was down. The key stays in the controller's
 custody store and the custody process: the worker sees only the turn's content, and the session's commands never see
 the key or the provider's address.
 

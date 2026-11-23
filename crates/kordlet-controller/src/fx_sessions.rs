@@ -26,10 +26,12 @@
 //!
 //! Each attempt's account is journaled on its step (`Cmd::RecordReplaySpend` as the actor `custody`): before a lease
 //! is opened, with the new session at its whole cap, and whenever a session settles. A restarted controller reads it
-//! back when it first meets the attempt: a session the record holds open is gone with the custody process (its child),
-//! so it counts its whole cap, and the attempt is never leased its whole cap again; the settled usage survives for the
-//! eval role (`crate::admin_sock`). The open names the boot id checked just before, and a custody process of another
-//! start refuses it. When the worker reports that a replicate's session ended ([`FxSessions::end_replicate`]), its
+//! back when it first meets the attempt: a session the record holds open is taken back as it is while the custody
+//! process that opened it still runs (the record names its boot id); otherwise it is ended there and settled at the
+//! usage it reports, or at its whole cap when the custody process (its child, restarted with it) lost it, and the
+//! attempt is never leased its whole cap again; the settled usage survives for the eval role (`crate::admin_sock`).
+//! The open names the boot id checked just before, and a custody process of another start refuses it. Records are
+//! journaled one at a time, each the account as it is when written. When the worker reports that a replicate's session ended ([`FxSessions::end_replicate`]), its
 //! custody session is ended at once and what it settled at is kept as that replicate's usage. When custody
 //! is not isolated, nothing is opened and every open session is ended. No lock is held while the custody process is
 //! called.
@@ -41,8 +43,13 @@
 //! isolated; the lease names the provider's model allowlist and the lowest of what is left of the step's, the card
 //! run's, and the account's day and month caps ([`production_cap`]). Each record names the controller account, and the
 //! domain moves that account's ledger by it (`kordlet_domain::command::system::CUSTODY_ACCOUNT_SPEND_SETTING`). The
-//! session stays open while the step runs at that attempt and is ended and settled by the sweep after; an attempt
-//! relays at most its provider's `max_turns`.
+//! session stays open while the step runs at that attempt and is ended and settled by the sweep after (also one whose
+//! step stopped while the controller was down: the ledger lists the open records); an attempt relays at most its
+//! provider's `max_turns`, each turn journaled. The lease allows only the model of the attempt's first turn. A lease is
+//! computed under its account's lock, held through journaling its open record, and the record writer refuses an open
+//! record past the caps it names. A session the custody process lost counts its whole cap against the step's, the card
+//! run's and the account's caps, but not against the attempt's own, so a custody restart never fails a step that has
+//! budget.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -140,13 +147,17 @@ pub struct ProductionFacts {
     pub account_caps: BTreeMap<String, f64>,
 }
 
-/// The cap of a new production lease of an attempt that has spent `attempt_spent` already: the lowest of what is left
-/// of each cap ([`ProductionTerms`]), or the cap that is spent, named.
+/// The cap of a new production lease of an attempt that has spent `attempt_spent` already, `attempt_lost` of it the
+/// whole caps of sessions the custody process lost (a restart of it: their usage is unknown): the lowest of what is
+/// left of each cap ([`ProductionTerms`]), or the cap that is spent, named. A lost session counts its whole cap against
+/// the step's, the card run's and the account's caps, but not against the attempt's own: a restart of the custody
+/// process never fails a step that still has budget.
 pub fn production_cap(
     provider: &ProviderTerms,
     terms: &ProductionTerms,
     facts: &ProductionFacts,
     attempt_spent: f64,
+    attempt_lost: f64,
 ) -> Result<f64, String> {
     let lower = |own: Option<f64>, name: &str| -> Option<f64> {
         match (
@@ -171,7 +182,7 @@ pub fn production_cap(
         (
             "the attempt's spend cap",
             provider.max_spend_cap_usd,
-            provider.max_spend_cap_usd - attempt_spent,
+            provider.max_spend_cap_usd - (attempt_spent - attempt_lost).max(0.0),
         ),
     ];
     if let Some(card) = lower(Some(terms.card_cap_usd), "card") {
@@ -387,8 +398,18 @@ pub struct AttemptAccount {
     /// A production attempt's custody provider and controller account (`None` for a replay): an attempt keeps both.
     pub provider: Option<String>,
     pub account: Option<String>,
-    /// The turns a production attempt has relayed.
+    /// The turns a production attempt has relayed, journaled as each is relayed so a restart never refills the budget.
     pub turns: u64,
+    /// The model a production attempt's turns use: its first turn names it, and its leases allow only it.
+    pub model: Option<String>,
+    /// The caps a production attempt's open session was leased within (`kordlet_domain::command::system::
+    /// SPEND_CAPS_FIELD`): the record writer refuses an open record past them.
+    pub caps: Option<Value>,
+    /// The boot id of the custody process the open session was opened in: a restarted controller takes the session
+    /// back while that start still runs, and settles it otherwise.
+    pub boot: Option<String>,
+    /// The part of `spent_usd` that is whole caps of sessions whose usage is unknown (the custody process lost them).
+    pub lost_usd: f64,
 }
 
 impl AttemptAccount {
@@ -419,6 +440,7 @@ impl AttemptAccount {
             }
             None => {
                 self.spent_usd += cap;
+                self.lost_usd += cap;
                 self.capped = true;
                 Value::Null
             }
@@ -441,13 +463,23 @@ impl AttemptAccount {
         let mut out = json!({"open_cap_usd": self.open_cap_usd, "spent_usd": self.spent_usd, "requests": self.requests,
             "input_tokens": self.input_tokens, "output_tokens": self.output_tokens, "capped": self.capped,
             "sessions": self.sessions, "ended_at_us": self.ended_at_us, "replicates": replicates});
-        // A production attempt names its provider and account (the domain moves the account's ledger by the record)
-        // and how many turns it relayed.
+        if let Some(boot) = &self.boot {
+            out["boot"] = json!(boot);
+        }
+        if self.lost_usd > 0.0 {
+            out["lost_usd"] = json!(self.lost_usd);
+        }
+        // A production attempt names its provider, model and account (the domain moves the account's ledger by the
+        // record), the caps its open session was leased within, and how many turns it relayed.
         if let Some(account) = &self.account {
             out["kind"] = json!("production");
             out["provider"] = json!(self.provider);
             out["account"] = json!(account);
             out["turns"] = json!(self.turns);
+            out["model"] = json!(self.model);
+            if let Some(caps) = &self.caps {
+                out[kordlet_domain::command::system::SPEND_CAPS_FIELD] = caps.clone();
+            }
         }
         out
     }
@@ -488,6 +520,13 @@ impl AttemptAccount {
             provider: a.get("provider").and_then(Value::as_str).map(str::to_string),
             account: a.get("account").and_then(Value::as_str).map(str::to_string),
             turns: count("turns"),
+            model: a.get("model").and_then(Value::as_str).map(str::to_string),
+            caps: a
+                .get(kordlet_domain::command::system::SPEND_CAPS_FIELD)
+                .filter(|c| c.is_object())
+                .cloned(),
+            boot: a.get("boot").and_then(Value::as_str).map(str::to_string),
+            lost_usd: money("lost_usd").unwrap_or(0.0),
         })
     }
 }
@@ -559,6 +598,12 @@ pub trait ReplaySource: Send + Sync {
     fn production_facts(&self, attempt: &AttemptRef, account: &str) -> Option<ProductionFacts> {
         let _ = (attempt, account);
         None
+    }
+    /// The production attempts whose journaled record holds a session open
+    /// (`kordlet_domain::command::system::open_production`), running or not: a restarted controller ends and settles
+    /// the ones whose step stopped while it was down. None by default.
+    fn open_production(&self) -> Vec<AttemptRef> {
+        Vec::new()
     }
 }
 
@@ -700,6 +745,22 @@ impl ReplaySource for Live {
             kordlet_types::TsUs(self.now_us()),
         )
     }
+
+    fn open_production(&self) -> Vec<AttemptRef> {
+        kordlet_domain::command::system::open_production(&*self.handle.live())
+            .into_iter()
+            .map(|(_, step_id, attempt)| AttemptRef { step_id, attempt })
+            .collect()
+    }
+}
+
+/// What a production attempt's account takes when its session opens: its custody provider, controller account and
+/// model, and the caps its lease was computed within (the record writer refuses an open record past them).
+struct ProductionOpen<'a> {
+    provider: &'a str,
+    account: &'a str,
+    model: &'a str,
+    caps: Value,
 }
 
 /// The controller's custody sessions: the ones it opened, and the settled usage of the ones it ended.
@@ -708,6 +769,12 @@ pub struct FxSessions {
     grant: LiveGrant,
     source: Box<dyn ReplaySource>,
     accounts: Mutex<Accounts>,
+    /// Held while a spend record is journaled: each record is the attempt's account as it is when written, so a record
+    /// taken earlier never lands after a later one.
+    records: Mutex<()>,
+    /// One lock per controller account, held by a production lease from reading the journal's caps through journaling
+    /// its open record, so two first turns of one account never both get the whole cap left.
+    account_locks: Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl FxSessions {
@@ -718,7 +785,19 @@ impl FxSessions {
             grant,
             source,
             accounts: Default::default(),
+            records: Mutex::new(()),
+            account_locks: Default::default(),
         }
+    }
+
+    /// The lock of controller account `name`.
+    fn account_lock(&self, name: &str) -> Arc<Mutex<()>> {
+        self.account_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(name.to_string())
+            .or_default()
+            .clone()
     }
 
     fn isolation(&self) -> kordlet_secrets::custody::CustodyIsolation {
@@ -733,18 +812,26 @@ impl FxSessions {
         self.accounts.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Journals `account`, logging a failure: the journal then still holds the earlier record, which counts the open
-    /// session at its whole cap, never less.
-    fn journal(&self, attempt: &AttemptRef, account: &AttemptAccount) {
-        if let Err(why) = self.source.record(attempt, account) {
+    /// Journals `attempt`'s account as it is now, logging a failure: the journal then still holds the earlier record,
+    /// which counts the open session at its whole cap, never less. The account is read under the records' lock, so
+    /// records land in the order the account changed.
+    fn journal(&self, attempt: &AttemptRef) {
+        let _writing = self.records.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(account) = self.accounts().attempts.get(attempt).cloned() else {
+            return;
+        };
+        if let Err(why) = self.source.record(attempt, &account) {
             tracing::warn!(target: "kordlet::custody", step = %attempt.step_id, attempt = attempt.attempt, %why,
                 "the replay's spending could not be journaled");
         }
     }
 
     /// Takes in what the journal holds of `attempt` when this process has not met it yet (it started since). A session
-    /// the journal holds open was opened by an earlier start: the custody process is this controller's child, so that
-    /// session is gone with it, its usage unknown, and it counts its whole cap.
+    /// the journal holds open was opened by an earlier start of this controller: while the custody process it was
+    /// opened in still runs (the same boot id), it is taken back as it is, open, with its turns; otherwise it is ended
+    /// at the custody process, settled at the usage it reports or, when it holds no such session (it restarted and lost
+    /// it), at its whole cap. When the custody process does not answer, the session is marked to be ended, which the
+    /// sweep retries.
     fn load(&self, attempt: &AttemptRef) {
         if self.accounts().attempts.contains_key(attempt) {
             return;
@@ -752,19 +839,34 @@ impl FxSessions {
         let Some(mut account) = self.source.journaled(attempt) else {
             return;
         };
-        let was_open = account.open_cap_usd.is_some();
-        if was_open {
-            account.settle(None, self.now_us());
+        let mut settled = false;
+        if account.open_cap_usd.is_some() {
+            let known = self.accounts().boot.clone();
+            let current = known.or_else(|| self.check_boot());
+            let same = account.boot.is_some() && account.boot == current;
+            if !same {
+                match end(&self.config, attempt) {
+                    Ended::Usage(usage) => {
+                        account.settle(Some(&usage), self.now_us());
+                        settled = true;
+                    }
+                    Ended::NotOpen => {
+                        account.settle(None, self.now_us());
+                        settled = true;
+                    }
+                    Ended::Unreachable => account.ending = true,
+                }
+            }
         }
         {
             let mut accounts = self.accounts();
             if accounts.attempts.contains_key(attempt) {
                 return;
             }
-            accounts.attempts.insert(attempt.clone(), account.clone());
+            accounts.attempts.insert(attempt.clone(), account);
         }
-        if was_open {
-            self.journal(attempt, &account);
+        if settled {
+            self.journal(attempt);
         }
     }
 
@@ -774,8 +876,8 @@ impl FxSessions {
         let id = boot(&self.config)?;
         let now = self.now_us();
         let settled = self.accounts().observe_boot(&id, now);
-        for (attempt, account) in settled {
-            self.journal(&attempt, &account);
+        for (attempt, _) in settled {
+            self.journal(&attempt);
         }
         Some(id)
     }
@@ -823,24 +925,27 @@ impl FxSessions {
         if terms.spend_cap_usd <= 0.0 {
             return Err("the attempt's spend cap is spent".into());
         }
-        self.open_session(attempt, &terms, &boot_id, None, &ended)
+        self.open_session(attempt, &terms, &boot_id, None, &ended, None)
     }
 
     /// Opens `attempt`'s session with a lease of `terms` (clamped already) in the custody process of start `boot_id`,
-    /// unless it is open; `production` names a production attempt's provider and account, which its account takes
-    /// before the record is journaled. `ended` refuses an attempt (or replicate) that ended meanwhile, checked under
-    /// the lock before the open and again after it.
+    /// unless it is open; `production` names a production attempt's provider, account, model and the caps its lease
+    /// was computed within, which its account takes before the record is journaled. `ended` refuses an attempt (or
+    /// replicate) that ended meanwhile, checked under the lock before the open and again after it. `hold` (a production
+    /// lease's account lock) is let go once the open record is journaled, before the custody process is called.
     fn open_session(
         &self,
         attempt: &AttemptRef,
         terms: &Terms,
         boot_id: &str,
-        production: Option<(&str, &str)>,
+        production: Option<ProductionOpen<'_>>,
         ended: &dyn Fn(&AttemptAccount) -> bool,
+        hold: Option<std::sync::MutexGuard<'_, ()>>,
     ) -> Result<(), String> {
         // Counted at its whole cap, and journaled so, before it is opened: a session fx opened but did not report,
         // or one a restart forgot, is never free.
         let cap = terms.spend_cap_usd;
+        let writing = self.records.lock().unwrap_or_else(|p| p.into_inner());
         let opening = {
             let mut accounts = self.accounts();
             let account = accounts.attempts.entry(attempt.clone()).or_default();
@@ -850,21 +955,28 @@ impl FxSessions {
             if account.open_cap_usd.is_some() {
                 return Ok(());
             }
-            if let Some((provider, name)) = production {
-                account.provider = Some(provider.to_string());
-                account.account = Some(name.to_string());
+            if let Some(open) = &production {
+                account.provider = Some(open.provider.to_string());
+                account.account = Some(open.account.to_string());
+                account.model = Some(open.model.to_string());
+                account.caps = Some(open.caps.clone());
             }
             account.open_cap_usd = Some(cap);
+            account.boot = Some(boot_id.to_string());
             account.sessions += 1;
             account.clone()
         };
-        if let Err(why) = self.source.record(attempt, &opening) {
+        let recorded = self.source.record(attempt, &opening);
+        drop(writing);
+        drop(hold);
+        if let Err(why) = recorded {
             let mut accounts = self.accounts();
             if let Some(account) = accounts.attempts.get_mut(attempt) {
                 account.open_cap_usd = None;
                 account.sessions -= 1;
             }
-            return Err(format!("the replay's spending could not be journaled: {why}"));
+            // A cap the record writer found spent (another lease took it first) names that spend cap.
+            return Err(format!("the custody spending could not be journaled: {why}"));
         }
         let opened = open(
             &self.config,
@@ -898,8 +1010,8 @@ impl FxSessions {
                     Some(account.clone())
                 })
             };
-            if let Some(account) = settled {
-                self.journal(attempt, &account);
+            if settled.is_some() {
+                self.journal(attempt);
             }
             return Err(why);
         }
@@ -946,7 +1058,7 @@ impl FxSessions {
             account.replicates.insert(replicate, usage);
             account.clone()
         };
-        self.journal(attempt, &account);
+        self.journal(attempt);
         account.replicates[&replicate].clone()
     }
 
@@ -990,8 +1102,8 @@ impl FxSessions {
                 Some(account.clone())
             })
         };
-        if let Some(account) = settled {
-            self.journal(attempt, &account);
+        if settled.is_some() {
+            self.journal(attempt);
         }
     }
 
@@ -1051,53 +1163,92 @@ impl FxSessions {
             .ok_or_else(|| "the custody process could not be reached".to_string())
     }
 
-    /// Opens `attempt`'s production session through custody provider `provider_id` unless it is open: only for a
-    /// running API-loop production step at that attempt, only while custody is isolated, with a lease of the
-    /// provider's whole model allowlist and the lowest of what is left of the caps ([`production_cap`]). An attempt
-    /// keeps the provider its first session named.
-    pub fn ensure_production(&self, attempt: &AttemptRef, provider_id: &str) -> Result<(), String> {
+    /// Opens `attempt`'s production session through custody provider `provider_id` for `model` unless it is open: only
+    /// for a running API-loop production step at that attempt, only while custody is isolated, only for a model on the
+    /// provider's allowlist, with a lease of that model alone and the lowest of what is left of the caps
+    /// ([`production_cap`]). An attempt keeps the provider and the model its first turn named. The account's lock is
+    /// held from reading the journal's caps through journaling the open record, and the record writer refuses an open
+    /// record past the caps it names, so two first turns of one account never both get the whole cap left.
+    pub fn ensure_production(&self, attempt: &AttemptRef, provider_id: &str, model: &str) -> Result<(), String> {
         if self.isolation() != kordlet_secrets::custody::CustodyIsolation::Isolated {
             return Err(SHARED_CUSTODY_REFUSAL.into());
         }
         let (provider, production) = self.production_terms(provider_id)?;
+        if !provider.models.iter().any(|m| m == model) {
+            return Err(format!(
+                "custody provider `{provider_id}` does not allow model `{model}`. Owner action: add it to \
+                 [custody.providers.{provider_id}] models, or enroll an allowed model"
+            ));
+        }
         let boot_id = self.check_boot().ok_or("the custody process could not be reached")?;
         self.load(attempt);
-        let spent = {
+        // A session a restart could not settle (the custody process did not answer then) is ended before another
+        // opens.
+        let ending = self.accounts().attempts.get(attempt).is_some_and(|a| a.ending);
+        if ending {
+            self.end_open(attempt);
+        }
+        let bound = |a: &AttemptAccount| -> Result<bool, String> {
+            if a.provider.as_deref().is_some_and(|p| p != provider_id) {
+                return Err("the attempt's turns go through another custody provider".into());
+            }
+            if a.model.as_deref().is_some_and(|m| m != model) {
+                return Err(format!(
+                    "the attempt's turns use model `{}`: a turn of it names no other model",
+                    a.model.as_deref().unwrap_or_default()
+                ));
+            }
+            if a.ending {
+                return Err("the custody process could not be reached".into());
+            }
+            Ok(a.open_cap_usd.is_some())
+        };
+        if self.accounts().attempts.get(attempt).map(bound).transpose()? == Some(true) {
+            return Ok(());
+        }
+        let lock = self.account_lock(&production.account);
+        let hold = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let (spent, lost) = {
             let accounts = self.accounts();
             match accounts.attempts.get(attempt) {
-                Some(a) if a.provider.as_deref().is_some_and(|p| p != provider_id) => {
-                    return Err("the attempt's turns go through another custody provider".into());
-                }
-                Some(a) if a.open_cap_usd.is_some() => return Ok(()),
-                Some(a) => a.spent_usd,
-                None => 0.0,
+                Some(a) if bound(a)? => return Ok(()),
+                Some(a) => (a.spent_usd, a.lost_usd),
+                None => (0.0, 0.0),
             }
         };
         let facts = self
             .source
             .production_facts(attempt, &production.account)
             .ok_or("no API-loop production step is running at this attempt")?;
-        let cap = production_cap(provider, production, &facts, spent)?;
+        let cap = production_cap(provider, production, &facts, spent, lost)?;
         let terms = Terms {
             provider: provider_id.to_string(),
-            models: provider.models.clone(),
+            models: vec![model.to_string()],
             spend_cap_usd: cap,
         };
+        let mut caps = json!({"step": production.step_cap_usd, "card": production.card_cap_usd});
+        if let Some(day) = production.day_cap_usd {
+            caps["day"] = json!(day);
+        }
+        if let Some(month) = production.month_cap_usd {
+            caps["month"] = json!(month);
+        }
         let never = |_: &AttemptAccount| false;
-        self.open_session(
-            attempt,
-            &terms,
-            &boot_id,
-            Some((provider_id, &production.account)),
-            &never,
-        )
+        let open = ProductionOpen {
+            provider: provider_id,
+            account: &production.account,
+            model,
+            caps,
+        };
+        self.open_session(attempt, &terms, &boot_id, Some(open), &never, Some(hold))
     }
 
     /// Relays one turn of a production attempt through custody provider `provider`: its session opened first
-    /// ([`FxSessions::ensure_production`]), the attempt's turn budget counted (at most the provider's `max_turns`),
-    /// and the turn's body (no key) handed to the custody process, which attaches the key, checks the model and the
-    /// spend cap, calls the provider and answers (`{ok, response, usage}` or `{ok: false, error}`), waiting at most
-    /// `wait`. `Err` is a refusal before anything reached the custody process, in plain words.
+    /// ([`FxSessions::ensure_production`], for the model the turn's body names), the attempt's turn budget counted (at
+    /// most the provider's `max_turns`, journaled with each turn) and the turn's body (no key) handed to the custody
+    /// process, which attaches the key, checks the model and the spend cap, calls the provider and answers (`{ok,
+    /// response, usage}` or `{ok: false, error}`). The whole of it takes at most `wait`: a turn whose session took that
+    /// long to open is not sent. `Err` is a refusal before anything reached the custody process, in plain words.
     pub fn production_turn(
         &self,
         attempt: &AttemptRef,
@@ -1105,7 +1256,17 @@ impl FxSessions {
         body: &Value,
         wait: Duration,
     ) -> Result<Value, String> {
-        self.ensure_production(attempt, provider)?;
+        let started = std::time::Instant::now();
+        let model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .ok_or("the turn names no model")?;
+        self.ensure_production(attempt, provider, model)?;
+        let wait = wait.saturating_sub(started.elapsed());
+        if wait.is_zero() {
+            return Err("the model turn took longer than its timeout before it was sent".into());
+        }
         let (_, production) = self.production_terms(provider)?;
         let max = u64::from(production.max_turns);
         {
@@ -1119,6 +1280,12 @@ impl FxSessions {
             }
             account.turns += 1;
         }
+        // Journaled before it is sent: a restart counts the turn, never refills the budget.
+        self.journal(attempt);
+        let wait = wait.saturating_sub(started.elapsed());
+        if wait.is_zero() {
+            return Err("the model turn took longer than its timeout before it was sent".into());
+        }
         use kordlet_exec::apiloop::transport::TurnRelay as _;
         kordlet_exec::apiloop::transport::FxTurns {
             endpoint: kordlet_net::ipc::Endpoint::Unix(self.config.fx_socket.clone()),
@@ -1130,12 +1297,17 @@ impl FxSessions {
 
     /// One sweep: ends the open sessions that are no longer running (all of them when custody is not isolated) and
     /// those whose `end` was not answered before, then opens the running replay attempts' sessions. A production
-    /// attempt's session stays open while its step runs at that attempt; it is opened by its first turn only.
+    /// attempt's session stays open while its step runs at that attempt; it is opened by its first turn only. The
+    /// production attempts whose journaled record holds a session open are taken in too, so one whose step stopped
+    /// while the controller was down is ended and settled.
     pub fn sweep(&self) {
         self.check_boot();
         let running = self.source.running();
         for (attempt, _) in &running {
             self.load(attempt);
+        }
+        for attempt in self.source.open_production() {
+            self.load(&attempt);
         }
         let production = self.source.running_production();
         let isolated = self.isolation() == kordlet_secrets::custody::CustodyIsolation::Isolated;
@@ -1174,8 +1346,8 @@ impl FxSessions {
                     }
                 }
             };
-            if let Some(account) = settled {
-                self.journal(&attempt, &account);
+            if settled.is_some() {
+                self.journal(&attempt);
             }
         }
         let now = self.now_us();
@@ -1487,9 +1659,23 @@ mod tests {
         /// The running API-loop production attempts, and what their caps read.
         production: Mutex<Vec<AttemptRef>>,
         facts: Mutex<ProductionFacts>,
+        /// Whether the account's day count is read from the journal's production records (as the domain's ledger
+        /// counts them), and how long reading the facts takes.
+        ledger_facts: std::sync::atomic::AtomicBool,
+        facts_delay: Mutex<Duration>,
     }
 
     impl ReplaySource for Arc<Source> {
+        fn open_production(&self) -> Vec<AttemptRef> {
+            self.journal
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, r)| r["kind"] == "production" && r["open_cap_usd"].is_number())
+                .map(|(a, _)| a.clone())
+                .collect()
+        }
+
         fn journaled(&self, attempt: &AttemptRef) -> Option<AttemptAccount> {
             let record = self.journal.lock().unwrap().get(attempt).cloned()?;
             let doc =
@@ -1527,11 +1713,24 @@ mod tests {
 
         fn production_facts(&self, attempt: &AttemptRef, account: &str) -> Option<ProductionFacts> {
             assert_eq!(account, "metered-p", "the provider's account");
-            self.production
+            let mut facts = self
+                .production
                 .lock()
                 .unwrap()
                 .contains(attempt)
-                .then(|| self.facts.lock().unwrap().clone())
+                .then(|| self.facts.lock().unwrap().clone())?;
+            if self.ledger_facts.load(std::sync::atomic::Ordering::SeqCst) {
+                facts.account.day_usd = self
+                    .journal
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|r| r["kind"] == "production")
+                    .map(kordlet_domain::command::system::charged_of)
+                    .sum();
+            }
+            std::thread::sleep(*self.facts_delay.lock().unwrap());
+            Some(facts)
         }
     }
 
@@ -1567,6 +1766,8 @@ mod tests {
                 refuse_records: false.into(),
                 production: Mutex::new(Vec::new()),
                 facts: Mutex::new(ProductionFacts::default()),
+                ledger_facts: false.into(),
+                facts_delay: Mutex::new(Duration::ZERO),
             });
             let sessions = FxSessions::new(
                 config.clone(),
@@ -1814,12 +2015,19 @@ mod tests {
         /// The controller restarted: a new process meets the same journal, and its custody process (its child) is a
         /// new start holding no session.
         fn restart(&mut self) {
+            self.restart_controller();
+            *self.fx.boot.lock().unwrap() = "boot-after-restart".into();
+            *self.fx.end.lock().unwrap() = json!({"ok": false, "error": "the session is not open"});
+        }
+
+        /// The controller restarted on its own: a new process meets the same journal, and the custody process (one in
+        /// the same process, or one that outlived it) is the same start, holding its sessions.
+        fn restart_controller(&mut self) {
             self.sessions = FxSessions::new(
                 self.config.clone(),
                 kordlet_testkit::sut::test_grant(),
                 Box::new(self.source.clone()),
             );
-            *self.fx.boot.lock().unwrap() = "boot-after-restart".into();
         }
     }
 
@@ -1932,21 +2140,25 @@ mod tests {
         let provider = rig.config.providers["p"].clone();
         let terms = production();
         let none = ProductionFacts::default();
-        assert_eq!(production_cap(&provider, &terms, &none, 0.0).unwrap(), 0.8, "the day's");
+        assert_eq!(
+            production_cap(&provider, &terms, &none, 0.0, 0.0).unwrap(),
+            0.8,
+            "the day's"
+        );
         let caps = ProductionFacts {
             account_caps: BTreeMap::from([("day".to_string(), 0.6), ("card".to_string(), 0.4)]),
             ..ProductionFacts::default()
         };
         assert!(
-            (production_cap(&provider, &terms, &caps, 0.0).unwrap() - 0.4).abs() < 1e-9,
+            (production_cap(&provider, &terms, &caps, 0.0, 0.0).unwrap() - 0.4).abs() < 1e-9,
             "the account's card cap"
         );
         let spent = ProductionFacts {
             step_other_usd: 1.7,
             ..ProductionFacts::default()
         };
-        assert!((production_cap(&provider, &terms, &spent, 0.1).unwrap() - 0.2).abs() < 1e-9);
-        let why = production_cap(&provider, &terms, &spent, 0.3).unwrap_err();
+        assert!((production_cap(&provider, &terms, &spent, 0.1, 0.0).unwrap() - 0.2).abs() < 1e-9);
+        let why = production_cap(&provider, &terms, &spent, 0.3, 0.0).unwrap_err();
         assert!(
             why.contains("the step's spend cap of $2.00 is spent") && why.contains("Owner action"),
             "{why}"
@@ -1960,7 +2172,7 @@ mod tests {
             ..ProductionFacts::default()
         };
         assert!(
-            production_cap(&provider, &terms, &day, 0.0)
+            production_cap(&provider, &terms, &day, 0.0, 0.0)
                 .unwrap_err()
                 .contains("day spend cap")
         );
@@ -1969,14 +2181,14 @@ mod tests {
             ..ProductionFacts::default()
         };
         assert!(
-            production_cap(&provider, &terms, &run, 0.0)
+            production_cap(&provider, &terms, &run, 0.0, 0.0)
                 .unwrap_err()
                 .contains("card run's spend cap")
         );
     }
 
     // A production attempt's session is opened by its first turn, not by the sweep, through the provider the worker
-    // names: journaled at its whole cap with its account first, leased the provider's model allowlist and the lowest
+    // names: journaled at its whole cap with its account first, leased the turn's model alone and the lowest
     // cap left; each turn goes to fx for that attempt's session with no key, at most `max_turns` of them. It stays open
     // while the step runs, and once it stops the sweep ends it and settles it at what fx counted, turns included.
     #[test]
@@ -1992,7 +2204,7 @@ mod tests {
         assert_eq!(answer["ok"], true, "{answer}");
         let lease = rig.lease(0);
         assert_eq!(lease.spend_cap_usd, 0.8);
-        assert_eq!(lease.models, vec!["small".to_string(), "large".to_string()]);
+        assert_eq!(lease.models, vec!["small".to_string()], "the turn's model alone");
         assert_eq!(lease.session_id, kordlet_exec::broker::session_for(&attempt()));
         let turn = &rig.fx.ops("turn")[0];
         assert_eq!(turn["session"], kordlet_exec::broker::session_for(&attempt()));
@@ -2140,5 +2352,237 @@ mod tests {
             production_facts(&view, &stale, "metered-p", now).is_none(),
             "not its current attempt"
         );
+    }
+
+    /// A rig whose provider `p` carries production turns on `terms` (also after a restart of its controller), with
+    /// the attempt running as an API-loop production step and no replay.
+    fn production_rig(terms: ProductionTerms) -> Rig {
+        let mut rig = Rig::new();
+        rig.config.providers.get_mut("p").unwrap().production = Some(terms);
+        rig.source.running.lock().unwrap().clear();
+        rig.source.production.lock().unwrap().push(attempt());
+        rig.restart_controller();
+        rig
+    }
+
+    fn turn_body(model: &str) -> Value {
+        json!({"model": model, "messages": []})
+    }
+
+    fn record(rig: &Rig) -> Value {
+        rig.source.journal.lock().unwrap()[&attempt()].clone()
+    }
+
+    /// Production terms whose lowest cap is the provider's per-attempt `max_spend_cap_usd` ($1): no day cap.
+    fn attempt_capped() -> ProductionTerms {
+        ProductionTerms {
+            day_cap_usd: None,
+            max_turns: 10,
+            ..production()
+        }
+    }
+
+    // BROKER-PROD-01: two first turns of two steps of one account at once share the account's day cap: the account's
+    // lock spans reading the journal's caps through journaling the open record, so the second reads the first's open
+    // record and is refused, and only one session is opened.
+    #[test]
+    fn two_first_turns_of_one_account_at_once_never_both_get_the_whole_cap() {
+        let rig = production_rig(production());
+        let second = AttemptRef {
+            step_id: "job-2".into(),
+            attempt: 1,
+        };
+        rig.source.production.lock().unwrap().push(second.clone());
+        rig.source.ledger_facts.store(true, std::sync::atomic::Ordering::SeqCst);
+        *rig.source.facts_delay.lock().unwrap() = Duration::from_millis(300);
+        let rig = Arc::new(rig);
+        let turns: Vec<_> = [attempt(), second]
+            .into_iter()
+            .map(|a| {
+                let rig = rig.clone();
+                std::thread::spawn(move || {
+                    rig.sessions
+                        .production_turn(&a, "p", &turn_body("small"), Duration::from_secs(10))
+                })
+            })
+            .collect();
+        let results: Vec<_> = turns.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+        let refused = results.iter().find_map(|r| r.clone().err()).unwrap();
+        assert!(refused.contains("day spend cap of $0.80 is spent"), "{refused}");
+        assert_eq!(rig.fx.ops("open").len(), 1, "one session opened");
+    }
+
+    // BROKER-PROD-01: a controller restart mid-step while the custody process keeps running (the same boot id) takes
+    // the open session back as it is: the next turn is relayed on it, no new lease is issued even though the first
+    // lease took the attempt's whole cap, and once the step stops the sweep settles it at what fx counted.
+    #[test]
+    fn a_controller_restart_mid_step_takes_back_the_session_fx_still_holds() {
+        let mut rig = production_rig(attempt_capped());
+        let wait = Duration::from_secs(5);
+        rig.sessions
+            .production_turn(&attempt(), "p", &turn_body("small"), wait)
+            .unwrap();
+        assert_eq!(rig.lease(0).spend_cap_usd, 1.0, "the attempt's whole cap");
+        assert_eq!(record(&rig)["boot"], "boot-1", "the open record names fx's start");
+        rig.restart_controller();
+        let answer = rig
+            .sessions
+            .production_turn(&attempt(), "p", &turn_body("small"), wait)
+            .unwrap();
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!((rig.fx.ops("open").len(), rig.fx.ops("turn").len()), (1, 2));
+        assert!(rig.fx.ops("end").is_empty(), "the session was not ended");
+        let open = record(&rig);
+        assert_eq!(
+            (
+                open["open_cap_usd"].clone(),
+                open["spent_usd"].clone(),
+                open["turns"].clone()
+            ),
+            (json!(1.0), json!(0.0), json!(2))
+        );
+        rig.source.production.lock().unwrap().clear();
+        rig.sessions.sweep();
+        let settled = record(&rig);
+        assert_eq!(
+            (settled["open_cap_usd"].clone(), settled["spent_usd"].clone()),
+            (Value::Null, json!(0.1))
+        );
+    }
+
+    // BROKER-PROD-01: when the custody process restarted too, the session it lost counts its whole cap (its usage is
+    // unknown) against the step's, the card run's and the account's caps, but the step still has budget, so the next
+    // turn opens a new session rather than failing on the attempt's own cap.
+    #[test]
+    fn a_session_lost_with_an_fx_restart_counts_its_cap_but_does_not_fail_a_step_with_budget() {
+        let mut rig = production_rig(attempt_capped());
+        let wait = Duration::from_secs(5);
+        rig.sessions
+            .production_turn(&attempt(), "p", &turn_body("small"), wait)
+            .unwrap();
+        rig.restart();
+        let answer = rig
+            .sessions
+            .production_turn(&attempt(), "p", &turn_body("small"), wait)
+            .unwrap();
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!(rig.fx.ops("open").len(), 2, "a new session");
+        assert_eq!(rig.lease(1).spend_cap_usd, 1.0, "the step's $2 less the lost $1");
+        let now = record(&rig);
+        assert_eq!(
+            (
+                now["spent_usd"].clone(),
+                now["lost_usd"].clone(),
+                now["capped"].clone(),
+                now["open_cap_usd"].clone()
+            ),
+            (json!(1.0), json!(1.0), json!(true), json!(1.0))
+        );
+        assert_eq!(now["boot"], "boot-after-restart");
+        // With the step's cap spent by the lost session and the new one, nothing more is leased.
+        *rig.fx.end.lock().unwrap() = json!({"ok": true, "usage": {"requests": 1, "cost_usd": 0.05}});
+        rig.source.production.lock().unwrap().clear();
+        rig.sessions.sweep();
+        rig.source.production.lock().unwrap().push(attempt());
+        rig.source.facts.lock().unwrap().step_other_usd = 0.95;
+        let why = rig
+            .sessions
+            .production_turn(&attempt(), "p", &turn_body("small"), wait)
+            .unwrap_err();
+        assert!(why.contains("the step's spend cap of $2.00 is spent"), "{why}");
+    }
+
+    // BROKER-PROD-01: a step that stopped while the controller was down is ended and settled by the first sweep after
+    // the restart, from the journal's list of open production records: at what fx counted while fx kept running, at
+    // the whole cap when fx restarted and lost it.
+    #[test]
+    fn the_sweep_after_a_restart_settles_an_open_session_whose_step_stopped() {
+        for fx_restarted in [false, true] {
+            let mut rig = production_rig(attempt_capped());
+            rig.sessions
+                .production_turn(&attempt(), "p", &turn_body("small"), Duration::from_secs(5))
+                .unwrap();
+            if fx_restarted {
+                rig.restart();
+            } else {
+                rig.restart_controller();
+            }
+            rig.source.production.lock().unwrap().clear();
+            rig.sessions.sweep();
+            let settled = record(&rig);
+            assert_eq!(settled["open_cap_usd"], Value::Null, "{fx_restarted}: {settled}");
+            let (spent, capped) = if fx_restarted { (1.0, true) } else { (0.1, false) };
+            assert_eq!(
+                (settled["spent_usd"].clone(), settled["capped"].clone()),
+                (json!(spent), json!(capped)),
+                "{fx_restarted}"
+            );
+            assert_eq!(rig.fx.ops("end").len(), 1, "{fx_restarted}");
+        }
+    }
+
+    // BROKER-PROD-01: each relayed turn is journaled, so a controller restart does not refill the attempt's turn
+    // budget.
+    #[test]
+    fn the_turn_budget_survives_a_controller_restart() {
+        let mut rig = production_rig(production());
+        let wait = Duration::from_secs(5);
+        for _ in 0..2 {
+            rig.sessions
+                .production_turn(&attempt(), "p", &turn_body("small"), wait)
+                .unwrap();
+        }
+        assert_eq!(record(&rig)["turns"], 2);
+        rig.restart_controller();
+        let why = rig
+            .sessions
+            .production_turn(&attempt(), "p", &turn_body("small"), wait)
+            .unwrap_err();
+        assert!(why.contains("turn budget of 2"), "{why}");
+        assert_eq!(rig.fx.ops("turn").len(), 2);
+    }
+
+    // BROKER-PROD-01: a turn whose session took longer than its wait to open is not sent to fx at all (the route has
+    // stopped waiting for it); the next turn is relayed on the session that opened.
+    #[test]
+    fn a_turn_that_timed_out_while_its_session_opened_is_not_sent() {
+        let rig = production_rig(production());
+        *rig.fx.open_delay.lock().unwrap() = Duration::from_millis(400);
+        let why = rig
+            .sessions
+            .production_turn(&attempt(), "p", &turn_body("small"), Duration::from_millis(200))
+            .unwrap_err();
+        assert!(why.contains("longer than its timeout"), "{why}");
+        assert!(rig.fx.ops("turn").is_empty(), "nothing reached the provider");
+        rig.sessions
+            .production_turn(&attempt(), "p", &turn_body("small"), Duration::from_secs(5))
+            .unwrap();
+        assert_eq!((rig.fx.ops("open").len(), rig.fx.ops("turn").len()), (1, 1));
+    }
+
+    // BROKER-PROD-01: a production attempt is bound to the model its first turn names (its lease allows only that
+    // one) and to its provider; a model off the provider's allowlist opens nothing.
+    #[test]
+    fn a_production_attempt_is_bound_to_its_first_turns_model() {
+        let rig = production_rig(attempt_capped());
+        let wait = Duration::from_secs(5);
+        let why = rig
+            .sessions
+            .production_turn(&attempt(), "p", &turn_body("huge"), wait)
+            .unwrap_err();
+        assert!(why.contains("does not allow model `huge`"), "{why}");
+        assert!(rig.fx.ops("open").is_empty());
+        rig.sessions
+            .production_turn(&attempt(), "p", &turn_body("small"), wait)
+            .unwrap();
+        assert_eq!(rig.lease(0).models, vec!["small".to_string()]);
+        let why = rig
+            .sessions
+            .production_turn(&attempt(), "p", &turn_body("large"), wait)
+            .unwrap_err();
+        assert!(why.contains("use model `small`"), "{why}");
+        assert_eq!(record(&rig)["model"], "small");
+        assert_eq!(rig.fx.ops("turn").len(), 1);
     }
 }

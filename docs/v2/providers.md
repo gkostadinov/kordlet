@@ -140,7 +140,14 @@ max_turns = 60                              # optional (1 to 60): turns one atte
 Each attempt's lease gets the lowest of what is left of these caps (the account's own `card`, `day` and `month`
 `spend_caps` apply too when they are lower) and of `max_spend_cap_usd`; a spent cap ends the session with
 `quota.spend_cap_reached`, a used turn budget with `policy.budget_exhausted`. What each attempt spent is journaled on
-its step with its account, and the account's day, month and total move with it.
+its step with its account, and the account's day, month and total move with it; a session settled after midnight (or
+the month's end) gives back only what it charged in the new day (or month). Leases of one account are computed one at
+a time, and the journal's writer refuses a lease past a cap, so two steps starting at once never both get what was
+left. An attempt keeps the provider and the model its first turn names (its lease allows that model only), and each
+relayed turn is journaled, so a controller restart neither refills its turn budget nor ends the step: the restarted
+controller takes the open session back while the custody process still holds it, and when the custody process
+restarted too, the lost session counts its whole cap against the step and the account and the next turn opens a new
+one with what is left. A worker checks its brokered route at most six times a minute.
 
 A project takes it like omp and Paseo: name `api-loop` in its allowed agents or as its lead.
 

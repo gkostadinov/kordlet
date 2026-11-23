@@ -1,0 +1,8 @@
+# Rust tests added by work package BROKER-PROD-REVIEW-01 (review of BROKER-PROD-01: a settle after midnight or the month's end gives back only what its record charged in the new period; the record writer refuses an open record past the caps it was leased within and the account's own caps, and a per-account lock spans reading the caps through journaling the open record; a restarted controller takes back a session the custody process still holds, settles one it lost at its cap without failing a step that has budget, and the sweep settles open records whose step stopped; the turn budget is journaled per turn; a production attempt is bound to its first turn's model; a turn whose session took its wait to open is not sent; readiness checks are limited per worker; only the custody record writes the accounts' ledger), per crate. See docs/v2/providers.md and docs/v2/security.md.
+package = "BROKER-PROD-REVIEW-01"
+
+[added]
+kordlet-domain = 2
+kordlet-controller = 7
+kordlet-api = 1
+kordlet-cli = 1

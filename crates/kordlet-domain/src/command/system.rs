@@ -1006,10 +1006,26 @@ pub fn brokered_step(doc: &Value) -> bool {
 
 /// The setting that holds what each controller account spent on brokered production turns
 /// ([`Cmd::RecordReplaySpend`] of an API-loop step whose record names its `account`): `{"<account>": {"day":
-/// "YYYY-MM-DD", "day_usd", "month": "YYYY-MM", "month_usd", "total_usd"}}`, in UTC, each attempt counted at what its
-/// record charges ([`charged_of`]: an open session at its whole cap). Only the custody record writes it, in the same
-/// decision as the step's record, so the two never disagree.
+/// "YYYY-MM-DD", "day_usd", "month": "YYYY-MM", "month_usd", "total_usd", "open": [{"step_id", "attempt"}]}}`, in UTC,
+/// each attempt counted at what its record charges ([`charged_of`]: an open session at its whole cap), and `open` the
+/// attempts whose record holds a session open ([`open_production`]: a restarted controller ends and settles the ones
+/// whose step stopped). Only the custody record writes it, in the same decision as the step's record, so the two never
+/// disagree; any other decision that sets it is refused (`crate::engine`).
 pub const CUSTODY_ACCOUNT_SPEND_SETTING: &str = "custody_account_spend";
+
+/// The field of a production spend record that holds what the record charged in the current UTC day and month
+/// (`{"day", "day_usd", "month", "month_usd"}`). The record writer keeps it, never the controller: a session settled
+/// after midnight (or the month's end) gives back only what its record charged in the new period, never the new
+/// period's other spending.
+pub const SPEND_PERIODS_FIELD: &str = "periods";
+
+/// The field of a production spend record that names the caps its new session was leased within (`{"step", "card",
+/// "day", "month"}`, dollars, each optional). The record writer refuses a record that opens a session past one of them
+/// or past the account's own journaled `spend_caps`, so two leases computed at once never both get the whole cap left.
+pub const SPEND_CAPS_FIELD: &str = "caps";
+
+/// How far over a cap a record may land from rounding alone.
+const CAP_EPSILON: f64 = 1e-9;
 
 /// What a spend record charges: what its ended sessions spent and the whole cap of an open one. A value that is not a
 /// finite non-negative number counts as nothing; the controller writes only well-formed ones.
@@ -1022,6 +1038,49 @@ pub fn charged_of(record: &Value) -> f64 {
             .unwrap_or(0.0)
     };
     money("spent_usd") + money("open_cap_usd")
+}
+
+/// What all the spend records of a step's document charge.
+pub fn charged_by_step(doc: &Value) -> f64 {
+    doc.get(CUSTODY_SPEND_FIELD)
+        .and_then(Value::as_object)
+        .map(|records| records.values().map(charged_of).sum())
+        .unwrap_or(0.0)
+}
+
+/// Whether a spend record holds a session open.
+fn holds_open(record: &Value) -> bool {
+    record.get("open_cap_usd").is_some_and(Value::is_number)
+}
+
+/// The production attempts whose spend record holds a session open, as [`CUSTODY_ACCOUNT_SPEND_SETTING`]'s `open`
+/// lists them: `(account, step_id, attempt)`.
+pub fn open_production(view: &dyn View) -> Vec<(String, String, i64)> {
+    let Some(Value::Object(accounts)) = view.setting(CUSTODY_ACCOUNT_SPEND_SETTING) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (account, entry) in &accounts {
+        for item in entry.get("open").and_then(Value::as_array).into_iter().flatten() {
+            let step = item.get("step_id").and_then(Value::as_str);
+            if let (Some(step), Some(attempt)) = (step, item.get("attempt").and_then(Value::as_i64)) {
+                out.push((account.clone(), step.to_string(), attempt));
+            }
+        }
+    }
+    out
+}
+
+/// Moves a period's count by `delta`, given what the record charged in that period already (`own`): a charge counts
+/// whole, a refund gives back at most what the record charged in the period. Answers the period's count and the
+/// record's share of it.
+fn shift(count: f64, own: f64, delta: f64) -> (f64, f64) {
+    if delta >= 0.0 {
+        (count + delta, own + delta)
+    } else {
+        let back = (-delta).min(own);
+        ((count - back).max(0.0), own - back)
+    }
 }
 
 /// What one account has charged to brokered production turns as of `now`: today's (UTC), this month's and in all.
@@ -1098,7 +1157,80 @@ pub fn record_replay_spend(
         .cloned()
         .unwrap_or_default();
     let before = spend.get(&attempt.to_string()).cloned();
-    spend.insert(attempt.to_string(), account.clone());
+    let named = account.get("account").and_then(Value::as_str).filter(|a| !a.is_empty());
+    let earlier = before.as_ref().and_then(|b| b.get("account")).and_then(Value::as_str);
+    // The earlier record charged its own account: an attempt never moves between accounts (nor leaves its account),
+    // so a record naming another one, or none, is refused rather than charged twice or not at all.
+    if production && earlier.is_some_and(|e| named != Some(e)) {
+        return Err(bad("An attempt's spend record keeps its account"));
+    }
+    let mut record = account.clone();
+    let mut ledger_event = None;
+    if let (true, Some(name)) = (production, named) {
+        let delta = charged_of(account) - before.as_ref().map_or(0.0, charged_of);
+        let now = account_spend(ctx.view, name, ctx.now);
+        let (day, month) = day_and_month(ctx.now);
+        // What the attempt's record charged in this day and month already: a refund gives back no more than that.
+        let periods = before.as_ref().and_then(|b| b.get(SPEND_PERIODS_FIELD));
+        let own = |period: &str, amount: &str, current: &str| -> f64 {
+            periods
+                .filter(|p| p.get(period).and_then(Value::as_str) == Some(current))
+                .and_then(|p| p.get(amount).and_then(Value::as_f64))
+                .filter(|c| c.is_finite() && *c >= 0.0)
+                .unwrap_or(0.0)
+        };
+        let (day_usd, own_day) = shift(now.day_usd, own("day", "day_usd", &day), delta);
+        let (month_usd, own_month) = shift(now.month_usd, own("month", "month_usd", &month), delta);
+        let total_usd = (now.total_usd + delta).max(0.0);
+        let opens = holds_open(account) && !before.as_ref().is_some_and(holds_open);
+        if opens && delta > 0.0 {
+            let mut others = spend.clone();
+            others.remove(&attempt.to_string());
+            let step_total = others.values().map(charged_of).sum::<f64>() + charged_of(account);
+            let run_other: f64 = ctx
+                .view
+                .steps_of_run(step.run_id())
+                .iter()
+                .filter(|s| s.id() != step_id)
+                .map(|s| charged_by_step(&s.to_v1()))
+                .sum();
+            refuse_past_caps(ctx.view, name, account, step_total, run_other, day_usd, month_usd)?;
+        }
+        if let Some(obj) = record.as_object_mut() {
+            obj.insert(
+                SPEND_PERIODS_FIELD.into(),
+                serde_json::json!({"day": day, "day_usd": own_day, "month": month, "month_usd": own_month}),
+            );
+        }
+        let mut ledger = ctx
+            .view
+            .setting(CUSTODY_ACCOUNT_SPEND_SETTING)
+            .and_then(|s| s.as_object().cloned())
+            .unwrap_or_default();
+        let entry_before = ledger.get(name).cloned();
+        let mut open: Vec<Value> = entry_before
+            .as_ref()
+            .and_then(|e| e.get("open"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let this = serde_json::json!({"step_id": step_id, "attempt": attempt});
+        open.retain(|o| *o != this);
+        if holds_open(account) {
+            open.push(this);
+        }
+        let entry = serde_json::json!({"day": day, "day_usd": day_usd, "month": month, "month_usd": month_usd,
+            "total_usd": total_usd, "open": open});
+        // A record that changes nothing the ledger holds (a turn count, say) leaves the setting alone.
+        if entry_before.as_ref() != Some(&entry) {
+            ledger.insert(name.to_string(), entry);
+            ledger_event = Some(crate::entities::settings::put(
+                CUSTODY_ACCOUNT_SPEND_SETTING,
+                Value::Object(ledger),
+            ));
+        }
+    }
+    spend.insert(attempt.to_string(), record);
     let mut set = Map::new();
     set.insert(CUSTODY_SPEND_FIELD.into(), Value::Object(spend));
     let mut events = vec![crate::view::fields_set(
@@ -1107,34 +1239,54 @@ pub fn record_replay_spend(
         set,
         vec![],
     )];
-    let named = account.get("account").and_then(Value::as_str).filter(|a| !a.is_empty());
-    if let (true, Some(name)) = (production, named) {
-        // The earlier record charged its own account: an attempt never moves between accounts, so a record naming
-        // another one is refused rather than charged twice or not at all.
-        let earlier = before.as_ref().and_then(|b| b.get("account")).and_then(Value::as_str);
-        if earlier.is_some_and(|e| e != name) {
-            return Err(bad("An attempt's spend record keeps its account"));
-        }
-        let delta = charged_of(account) - before.as_ref().map_or(0.0, charged_of);
-        let now = account_spend(ctx.view, name, ctx.now);
-        let (day, month) = day_and_month(ctx.now);
-        let moved = |v: f64| (v + delta).max(0.0);
-        let mut ledger = ctx
-            .view
-            .setting(CUSTODY_ACCOUNT_SPEND_SETTING)
-            .and_then(|s| s.as_object().cloned())
-            .unwrap_or_default();
-        ledger.insert(
-            name.to_string(),
-            serde_json::json!({"day": day, "day_usd": moved(now.day_usd), "month": month,
-                "month_usd": moved(now.month_usd), "total_usd": moved(now.total_usd)}),
-        );
-        events.push(crate::entities::settings::put(
-            CUSTODY_ACCOUNT_SPEND_SETTING,
-            Value::Object(ledger),
-        ));
-    }
+    events.extend(ledger_event);
     Ok(Decision::events(events))
+}
+
+/// Refuses a production record that opens a session past a cap it was leased within ([`SPEND_CAPS_FIELD`]) or past
+/// the account's own journaled `spend_caps` (`card`, `day`, `month`): the step's records charging `step_total`, the
+/// run's other steps `run_other`, and the account's day and month counts as they would be after it. The writer
+/// decides one record at a time, so of two leases computed from the same journal only the first fits.
+fn refuse_past_caps(
+    view: &dyn View,
+    name: &str,
+    record: &Value,
+    step_total: f64,
+    run_other: f64,
+    day_usd: f64,
+    month_usd: f64,
+) -> Result<(), Rejection> {
+    let caps = record.get(SPEND_CAPS_FIELD);
+    let account_caps = view
+        .entity(crate::entities::account::KIND, name)
+        .and_then(|a| a.get("spend_caps").cloned());
+    let cap = |key: &str| -> Option<f64> {
+        let read = |from: Option<&Value>| {
+            from.and_then(|c| c.get(key))
+                .and_then(Value::as_f64)
+                .filter(|c| c.is_finite() && *c >= 0.0)
+        };
+        match (read(caps), read(account_caps.as_ref())) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    };
+    for (key, what, count) in [
+        ("step", "the step's spend cap", step_total),
+        ("card", "the card run's spend cap", run_other + step_total),
+        ("day", "the account's day spend cap", day_usd),
+        ("month", "the account's month spend cap", month_usd),
+    ] {
+        if let Some(cap) = cap(key)
+            && count > cap + CAP_EPSILON
+        {
+            return Err(Rejection::Conflict(format!(
+                "{what} of ${cap:.2} is spent: another lease took what was left. Owner action: raise it under \
+                 [custody.providers.<id>.production] or the account's spend caps, or wait for the next day or month"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The field of a replay step that holds its replicates' marks per attempt ([`Cmd::RecordReplayGate`]):
@@ -1824,6 +1976,92 @@ mod tests {
         let now = read(&w);
         assert_eq!((now.day_usd, now.total_usd), (1.0, 1.25));
         assert_eq!(charged_of(&json!({"spent_usd": 0.5, "open_cap_usd": f64::NAN})), 0.5);
+    }
+
+    // BROKER-PROD-01: a refund after midnight (or the month's end) gives back only what the attempt's record charged in
+    // the new period. Attempt A opens on day D at $2, B opens on D+1 at $0.80, A settles on D+1 at $0.25: D+1 still
+    // counts B's $0.80, so the writer refuses C's lease of another $0.80 past the day cap of $0.80. The same holds
+    // across a month's end. The ledger lists the attempts whose record holds a session open.
+    #[test]
+    fn a_refund_after_midnight_keeps_the_new_periods_count_and_a_lease_past_a_cap_is_refused() {
+        use crate::engine::{Actor, Command, Submission, decide};
+        use crate::lease::testing::World;
+        let mut w = World::new();
+        w.run_1();
+        w.running("job-1", "worker-1", "token-a");
+        let mut doc = w.view.step("job-1").unwrap().to_v1();
+        doc["harness"] = json!(API_LOOP_HARNESS);
+        w.put_step(doc.clone());
+        for id in ["job-2", "job-3", "job-4", "job-5"] {
+            let mut other = doc.clone();
+            other["id"] = json!(id);
+            w.put_step(other);
+        }
+        let spend = |w: &mut World, step: &str, account: Value| {
+            let cmd = Cmd::RecordReplaySpend {
+                step_id: step.into(),
+                attempt: 1,
+                account,
+            };
+            decide(
+                &mut w.ctx(),
+                Submission::new(Command::System(cmd), Actor::new(CUSTODY_ACTOR)),
+            )
+        };
+        let open = |name: &str, cap: f64, caps: Value| json!({"account": name, "provider": "p", "open_cap_usd": cap, "spent_usd": 0.0, "caps": caps});
+        let settled = |name: &str, cost: f64| {
+            json!({"account": name, "provider": "p", "open_cap_usd": null,
+            "spent_usd": cost})
+        };
+        // T0 is 22:13 UTC: A opens on day D, then two hours later it is D+1.
+        let d = spend(&mut w, "job-1", open("metered-a", 2.0, json!({"day": 5.0}))).unwrap();
+        w.commit(&d);
+        w.advance(7_200.0);
+        let d = spend(&mut w, "job-2", open("metered-a", 0.8, json!({"day": 0.8}))).unwrap();
+        w.commit(&d);
+        let d = spend(&mut w, "job-1", settled("metered-a", 0.25)).unwrap();
+        w.commit(&d);
+        let now = account_spend(&w.view, "metered-a", w.now);
+        assert!(
+            (now.day_usd - 0.8).abs() < 1e-9,
+            "B's lease still counts on D+1: {now:?}"
+        );
+        assert!((now.month_usd - 1.05).abs() < 1e-9, "{now:?}");
+        assert!((now.total_usd - 1.05).abs() < 1e-9, "{now:?}");
+        assert_eq!(
+            open_production(&w.view),
+            vec![("metered-a".to_string(), "job-2".to_string(), 1)]
+        );
+        let why = spend(&mut w, "job-3", open("metered-a", 0.8, json!({"day": 0.8}))).unwrap_err();
+        assert!(
+            matches!(&why, Rejection::Conflict(m) if m.contains("day spend cap of $0.80")),
+            "{why:?}"
+        );
+        // The account's own journaled caps hold at the writer too.
+        w.view.put_doc(EntityDoc {
+            kind: crate::entities::account::KIND,
+            id: "metered-a".into(),
+            rev: 1,
+            status: None,
+            doc: json!({"account_id": "metered-a", "spend_caps": {"month": 1.5}}),
+        });
+        let why = spend(&mut w, "job-3", open("metered-a", 0.5, json!({"day": 5.0}))).unwrap_err();
+        assert!(
+            matches!(&why, Rejection::Conflict(m) if m.contains("month spend cap")),
+            "{why:?}"
+        );
+        // Across a month's end: opened on 30 November at $3, settled on 1 December at $0.50 after another lease of $1.
+        w.now = TsUs(1_701_385_200_000_000);
+        let d = spend(&mut w, "job-4", open("metered-b", 3.0, json!({}))).unwrap();
+        w.commit(&d);
+        w.advance(7_200.0);
+        let d = spend(&mut w, "job-5", open("metered-b", 1.0, json!({}))).unwrap();
+        w.commit(&d);
+        let d = spend(&mut w, "job-4", settled("metered-b", 0.5)).unwrap();
+        w.commit(&d);
+        let now = account_spend(&w.view, "metered-b", w.now);
+        assert_eq!((now.day_usd, now.month_usd), (1.0, 1.0), "{now:?}");
+        assert!((now.total_usd - 1.5).abs() < 1e-9, "{now:?}");
     }
 
     // The custody process's receipt key is pinned in the journal by the custody service only, once: the same key again

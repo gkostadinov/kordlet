@@ -95,7 +95,15 @@ pub struct ModelTurns {
 struct InFlight {
     attempts: std::collections::BTreeSet<(String, String, i64)>,
     workers: std::collections::BTreeMap<String, usize>,
+    /// When each worker last asked whether its brokered route is ready, within [`READY_CHECK_WINDOW`].
+    ready_checks: std::collections::BTreeMap<String, std::collections::VecDeque<std::time::Instant>>,
 }
+
+/// The most brokered-route readiness checks one worker makes within [`READY_CHECK_WINDOW`].
+pub const READY_CHECKS_PER_WINDOW: usize = 6;
+
+/// The window [`READY_CHECKS_PER_WINDOW`] counts in.
+pub const READY_CHECK_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Why a turn was not started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +180,29 @@ impl ModelTurns {
         let f = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
         f.attempts.iter().any(|(_, s, a)| s == step && *a == attempt)
     }
+
+    /// Counts one brokered-route readiness check of `worker` at `now`: `false` once it made
+    /// [`READY_CHECKS_PER_WINDOW`] within the last [`READY_CHECK_WINDOW`] (a check answers which providers and models
+    /// the controller brokers, so a worker does not get to probe them quickly).
+    pub fn ready_check(&self, worker: &str, now: std::time::Instant) -> bool {
+        let mut f = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        f.ready_checks.retain(|_, at| {
+            at.back()
+                .is_some_and(|t| now.saturating_duration_since(*t) < READY_CHECK_WINDOW)
+        });
+        let at = f.ready_checks.entry(worker.to_string()).or_default();
+        while at
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= READY_CHECK_WINDOW)
+        {
+            at.pop_front();
+        }
+        if at.len() >= READY_CHECKS_PER_WINDOW {
+            return false;
+        }
+        at.push_back(now);
+        true
+    }
 }
 
 /// The memory store, one connection behind a lock, used off the async threads.
@@ -224,5 +255,24 @@ mod tests {
         let cfg = ApiConfig::default();
         assert_eq!(cfg.max_json, 262_144);
         assert_eq!(cfg.max_artifact_json, 30_408_704);
+    }
+
+    // BROKER-PROD-01: a worker's brokered-route readiness checks are limited per window, each worker on its own.
+    #[test]
+    fn readiness_checks_are_limited_per_worker() {
+        let turns = ModelTurns::new(
+            Arc::new(|_: &AttemptRef, _: u32, _: &serde_json::Value, _: std::time::Duration| Err("unused".into())),
+            std::time::Duration::from_secs(1),
+        );
+        let start = std::time::Instant::now();
+        for _ in 0..READY_CHECKS_PER_WINDOW {
+            assert!(turns.ready_check("worker-1", start));
+        }
+        assert!(!turns.ready_check("worker-1", start), "one more within the window");
+        assert!(turns.ready_check("worker-2", start), "another worker counts on its own");
+        assert!(
+            turns.ready_check("worker-1", start + READY_CHECK_WINDOW),
+            "a new window"
+        );
     }
 }

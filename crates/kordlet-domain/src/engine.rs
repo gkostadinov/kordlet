@@ -544,6 +544,18 @@ fn refuse_custody_fields(allowed: Option<&str>, events: &[NewEvent]) -> Result<(
             "only the controller's custody records write a replay's spending and its replicates' marks".to_string(),
         ));
     }
+    // The accounts' ledger of brokered production spending moves only with a spend record, in the same decision: no
+    // other path (an operator's setting, a v1 passthrough) lowers what an account counts as spent.
+    let ledger = events.iter().any(|e| {
+        subject(&e.stream, &e.event).is_some_and(|(kind, id)| {
+            kind == entities::settings::KIND && id == command::system::CUSTODY_ACCOUNT_SPEND_SETTING
+        })
+    });
+    if ledger && allowed != Some(command::system::CUSTODY_SPEND_FIELD) {
+        return Err(Rejection::BadRequest(
+            "only the controller's custody records write the accounts' custody spending".to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -1120,6 +1132,26 @@ mod tests {
             crate::entities::settings::put("other", json!({"replay_terms": "not a step"})),
         ];
         assert_eq!(refuse_replay_fields(false, &other), Ok(()));
+    }
+
+    // BROKER-PROD-01: the accounts' ledger of brokered production spending is written only with a spend record: any
+    // other decision that sets the setting (the gate command, an operator's setting) is refused.
+    #[test]
+    fn only_a_spend_record_writes_the_accounts_custody_ledger() {
+        use crate::command::system::{CUSTODY_ACCOUNT_SPEND_SETTING, CUSTODY_SPEND_FIELD, REPLAY_GATES_FIELD};
+        let ledger = vec![crate::entities::settings::put(
+            CUSTODY_ACCOUNT_SPEND_SETTING,
+            json!({"metered-a": {"day_usd": 0.0, "total_usd": 0.0}}),
+        )];
+        assert_eq!(refuse_custody_fields(Some(CUSTODY_SPEND_FIELD), &ledger), Ok(()));
+        for allowed in [Some(REPLAY_GATES_FIELD), None] {
+            assert!(
+                matches!(refuse_custody_fields(allowed, &ledger), Err(Rejection::BadRequest(_))),
+                "{allowed:?}"
+            );
+        }
+        let other = vec![crate::entities::settings::put("paused", json!(true))];
+        assert_eq!(refuse_custody_fields(None, &other), Ok(()));
     }
 
     // A replay's spend record and its replicates' marks are written only by their own command: any other decision,
