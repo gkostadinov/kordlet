@@ -1,0 +1,6 @@
+# Rust tests added by work package DENY-SCOPE-01 (no deny rule covers a session's own worktree, session directory or granted directories: a credential directory that holds one, `~/.config/kordlet` with the worker's state below it, is denied entry by entry; a path inside the envelope is judged by its own part), per crate. See docs/v2/security.md.
+package = "DENY-SCOPE-01"
+
+[added]
+kordlet-exec = 2
+kordlet-kit = 1

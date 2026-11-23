@@ -11,7 +11,7 @@
 //! session is byte-identical to one before kits reached sessions.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use kordlet_kit::format::{KitFile, KitTree, Layer, Manifest};
 use kordlet_kit::{InstallReceipt, KitSurface, ResolvedKit};
@@ -132,10 +132,35 @@ pub fn from_answer(hash: &str, answer: &Value) -> Result<ResolvedKit, String> {
 /// about to get: a kit whose effective policy is not a subset of the frozen policy without it is refused and nothing
 /// is written.
 pub fn install(harness: &str, worktree: &Path, session_dir: &Path, kit: &ResolvedKit) -> Result<Installed, String> {
+    install_scoped(harness, worktree, session_dir, kit, &Scope::default())
+}
+
+/// What one session is granted besides its worktree and session directory, and whether its machine runs in bypass
+/// mode: the provider's surface writes no deny rule that covers a granted directory, and none of Kordlet's own on a
+/// bypass machine (`kordlet_exec::claude::surface::ClaudeSurface`).
+#[derive(Debug, Clone, Default)]
+pub struct Scope {
+    pub grants: Vec<PathBuf>,
+    pub bypass: bool,
+}
+
+/// [`install`] for a session granted `scope`.
+pub fn install_scoped(
+    harness: &str,
+    worktree: &Path,
+    session_dir: &Path,
+    kit: &ResolvedKit,
+    scope: &Scope,
+) -> Result<Installed, String> {
     kordlet_kit::policy_check::is_narrowing(&kordlet_kit::policy_check::Policy::frozen(), kit)
         .map_err(|w| format!("the kit widens the frozen policy: {w}"))?;
     let surface: Box<dyn KitSurface + Send + Sync> = match harness {
-        "claude" => Box::new(kordlet_exec::claude::surface::ClaudeSurface::new(worktree)),
+        "claude" => {
+            let mut surface = kordlet_exec::claude::surface::ClaudeSurface::new(worktree);
+            surface.grants = scope.grants.clone();
+            surface.bypass = scope.bypass;
+            Box::new(surface)
+        }
         "codex" => Box::new(kordlet_exec::codex::surface::CodexSurface::new(worktree)),
         other => return Err(format!("{other} sessions take no kit surface")),
     };
@@ -204,6 +229,30 @@ pub fn for_job_with(
     get: &Get<'_>,
     models: &BTreeMap<String, String>,
 ) -> Result<Option<Installed>, String> {
+    for_job_scoped(
+        job,
+        harness,
+        worktree,
+        session_dir,
+        worker_id,
+        get,
+        models,
+        &Scope::default(),
+    )
+}
+
+/// [`for_job_with`] for a session granted `scope` ([`install_scoped`]).
+#[allow(clippy::too_many_arguments)]
+pub fn for_job_scoped(
+    job: &Value,
+    harness: &str,
+    worktree: &Path,
+    session_dir: &Path,
+    worker_id: &str,
+    get: &Get<'_>,
+    models: &BTreeMap<String, String>,
+    scope: &Scope,
+) -> Result<Option<Installed>, String> {
     let mut kit = match job_kit_hash(job) {
         Some(hash) => {
             let body = get(&format!("/api/v2/workers/{worker_id}/kits/{hash}"))?
@@ -217,7 +266,7 @@ pub fn for_job_with(
         None => kordlet_kit::layers::merge(&[(Layer::L0, String::new(), &KitTree::new())]),
     };
     add_role_subagents(&mut kit, models, harness, worktree);
-    install(harness, worktree, session_dir, &kit).map(Some)
+    install_scoped(harness, worktree, session_dir, &kit, scope).map(Some)
 }
 
 /// The key of a routed step's role record (`role_route`) that carries the table's model per subagent role

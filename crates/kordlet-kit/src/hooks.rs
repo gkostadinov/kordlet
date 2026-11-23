@@ -317,6 +317,34 @@ pub fn is_credential_path(path: &str) -> bool {
     })
 }
 
+/// [`is_credential_path`] for a path a session names inside its envelope: a path inside one of `roots` (absolute,
+/// lexically or as resolved) is judged by its part below that root alone, so a workspace that itself lies below a
+/// credential directory (a worker whose state directory is `~/.config/kordlet/worker-state`) does not make its own
+/// files credentials, while a credential location inside the workspace still is one. An option's value
+/// (`--flag=<path>`) is judged as the path it names. Any other path is judged whole.
+pub fn is_credential_path_within(path: &str, roots: &[String]) -> bool {
+    let value = match path.split_once('=') {
+        Some((name, value)) if name.starts_with('-') => value,
+        _ => path,
+    };
+    let p = value.replace('\\', "/");
+    if p.starts_with('/') && !p.split('/').any(|seg| seg == "..") {
+        let real = resolved(&p);
+        for r in roots {
+            let lexical = r.replace('\\', "/").trim_end_matches('/').to_string();
+            let canon = resolved(&lexical);
+            for base in [&lexical, &canon] {
+                for candidate in [&p, &real] {
+                    if !base.is_empty() && (candidate == base || candidate.starts_with(&format!("{base}/"))) {
+                        return is_credential_path(&candidate[base.len()..]);
+                    }
+                }
+            }
+        }
+    }
+    is_credential_path(value)
+}
+
 /// A permission prompt from a CLI, as declared data (`ARCHITECTURE.md` 4.11, P8-08). Flag `RoutedPermissionPrompts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionAsk {
@@ -474,14 +502,21 @@ pub fn classify_permission(ask: &PermissionAsk, env: &Envelope) -> PermissionAns
     let decline = || PermissionAnswer::Decline(OUTSIDE_ENVELOPE.into());
     match ask {
         PermissionAsk::FileChange { paths } => {
-            if !paths.is_empty() && paths.iter().all(|p| inside(p, &env.roots) && !is_credential_path(p)) {
+            if !paths.is_empty()
+                && paths
+                    .iter()
+                    .all(|p| inside(p, &env.roots) && !is_credential_path_within(p, &env.roots))
+            {
                 PermissionAnswer::Allow
             } else {
                 decline()
             }
         }
         PermissionAsk::Command { argv, cwd } => {
-            if argv.is_empty() || !argv.iter().all(|a| plain_arg(a)) || argv.iter().any(|a| is_credential_path(a)) {
+            if argv.is_empty()
+                || !argv.iter().all(|a| plain_arg(a))
+                || argv.iter().any(|a| is_credential_path_within(a, &env.roots))
+            {
                 return decline();
             }
             let in_roots = cwd.as_deref().is_some_and(|c| inside(c, &env.roots));
@@ -774,5 +809,46 @@ text = "Prefer small commits."
         assert!(is_credential_path("/Users/example/.SSH/id_rsa"), "case is ignored");
         assert!(!is_credential_path("/home/user/.netrcfoo"), "whole segments only");
         assert_eq!(frozen().len(), 4);
+    }
+
+    // A worker whose state directory is `~/.config/kordlet/worker-state`: the session's own worktree lies below the
+    // frozen `.config/kordlet/`, and its files are still the session's to change and name; a credential location
+    // inside the worktree, and the worker's own files beside it, still are credentials.
+    #[test]
+    fn a_workspace_below_a_credential_directory_is_judged_by_its_own_part() {
+        let root = "/home/user/.config/kordlet/worker-state/worktrees/.warm/demo/cards/job-1-attempt-1";
+        let env = Envelope {
+            roots: vec![root.into()],
+            commands: vec![vec!["cargo".into(), "test".into()]],
+            decisions: vec![],
+            hosts: vec![],
+            granted: vec![],
+        };
+        let roots = env.roots.clone();
+        assert!(!is_credential_path_within(&format!("{root}/src/lib.rs"), &roots));
+        assert!(!is_credential_path_within(&format!("--path={root}/Cargo.toml"), &roots));
+        assert!(is_credential_path_within(&format!("{root}/.ssh/id_ed25519"), &roots));
+        assert!(is_credential_path_within(
+            "/home/user/.config/kordlet/keys/release.key",
+            &roots
+        ));
+        assert!(is_credential_path_within(
+            "/home/user/.config/kordlet/worker.toml",
+            &roots
+        ));
+        let change = PermissionAsk::FileChange {
+            paths: vec![format!("{root}/src/lib.rs")],
+        };
+        assert_eq!(classify_permission(&change, &env), PermissionAnswer::Allow);
+        let test = PermissionAsk::Command {
+            argv: vec!["cargo".into(), "test".into(), format!("{root}/tests/smoke.rs")],
+            cwd: Some(root.into()),
+        };
+        assert_eq!(classify_permission(&test, &env), PermissionAnswer::Allow);
+        let keys = PermissionAsk::Command {
+            argv: vec!["cargo".into(), "test".into(), "/home/user/.config/kordlet/keys".into()],
+            cwd: Some(root.into()),
+        };
+        assert!(matches!(classify_permission(&keys, &env), PermissionAnswer::Decline(_)));
     }
 }

@@ -2350,7 +2350,7 @@ impl WorkerHost {
         // #17: the kit the claim recorded, installed for this session alone and removed when it ends (`kit_install`
         // is held until then). A job on the builtin kit alone installs nothing: its session is unchanged.
         let stage_settings = kordlet_exec::claude::argv::stage_settings(call.stage, sandbox.mode, sandbox.layer);
-        let kit_install = self.install_kit(&call, stage_settings.as_ref())?;
+        let kit_install = self.install_kit(&call, stage_settings.as_ref(), false)?;
         let mut prompt = call.prompt.clone();
         if let Some(installed) = &kit_install {
             config.kit_args = installed.receipt.flags.clone();
@@ -2582,6 +2582,7 @@ impl WorkerHost {
         &self,
         call: &SessionCall<'_>,
         stage_settings: Option<&Value>,
+        bypass: bool,
     ) -> Result<Option<crate::kit_surface::Installed>, StageError> {
         // P5-07: the routing table's subagent models of the step's role record are installed for the session too; a
         // job on the builtin kit with none installs nothing, as before.
@@ -2604,7 +2605,16 @@ impl WorkerHost {
             Some(kit) => json!({"kit_hash": kit.hash}),
             None => json!({}),
         };
-        let installed = crate::kit_surface::for_job_with(
+        // Every directory the session is granted, so no deny rule of the surface covers one (a worker whose state
+        // directory lies below a credential directory, `~/.config/kordlet/worker-state`); on a bypass machine none of
+        // Kordlet's own deny rules at all.
+        let mut grants: Vec<PathBuf> = call.inputs.clone();
+        grants.extend(call.writes.iter().cloned());
+        grants.extend(call.confine.iter().flat_map(|c| c.keep.iter().cloned()));
+        grants.extend(call.app_root.iter().cloned());
+        grants.extend(modes::worktree_git_dirs(call.cwd, &call.git_roots));
+        let scope = crate::kit_surface::Scope { grants, bypass };
+        let installed = crate::kit_surface::for_job_scoped(
             &job,
             call.harness,
             call.cwd,
@@ -2612,6 +2622,7 @@ impl WorkerHost {
             &self.worker_id,
             &get,
             &call.subagents,
+            &scope,
         )
         .map_err(|e| refused(&e))?;
         if let Some(installed) = &installed {

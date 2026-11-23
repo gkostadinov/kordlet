@@ -150,6 +150,16 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   the user's sockets (`DBUS_SESSION_BUS_ADDRESS`, `DBUS_SYSTEM_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `SSH_AUTH_SOCK`,
   `SSH_AGENT_PID`, `GPG_AGENT_INFO`, `TMUX`, `TMUX_PANE`, `STY`). On macOS Claude Code's own cache (`~/Library/Caches/claude-cli-nodejs`) stays
   unwritable; the CLI runs without it. Bypass and the CLI's own tool sandbox are unchanged.
+- **The CLI's own deny rules never cover a session's own places.** A Claude Code session on a kit gets the frozen
+  credential rule as `permissions.deny` in its kit's settings. No rule covers the session's worktree, its session
+  directory (the kit) or anything else the worker hands it (its inputs, evidence directory, the Git directories its
+  worktree uses, its checkout's root): a credential directory that holds one of them, such as `~/.config/kordlet`
+  with a worker's `state_dir = "~/.config/kordlet/worker-state"` below it, is denied entry by entry as it is when the
+  kit is installed (`keys/`, the token files, `worker.toml`, `hub.toml`, another card's worktree, the CLI homes),
+  and only the directories on the way to the granted ones stay readable. An entry made there after the install is
+  not covered by a rule; under Kordlet's OS profile the profile still denies it. A permission prompt routed to
+  Kordlet judges a path inside the session's envelope by its part below the envelope's root, so the session's own
+  files are never taken for credentials. Codex has no deny rules of its own; its sessions rely on the OS profile.
 - **Trusted commands run under the same profile.** A project's test commands, evidence commands, dependency setup
   and runtime probes run the code a session wrote (a `conftest.py`, a test script, a planted `node_modules/.bin`),
   so on an enrollment whose sessions run under Kordlet's OS profile they run under it too: writes only in the job's
