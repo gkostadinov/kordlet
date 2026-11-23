@@ -405,10 +405,16 @@ impl CommandHvApi {
         if let Some(argv) = ops.get("guest_exec") {
             let whole = argv.iter().filter(|a| a.as_str() == GUEST_ARGV).count();
             let partial = argv.iter().any(|a| a.contains(GUEST_ARGV) && a != GUEST_ARGV);
-            if whole != 1 || partial || !argv.iter().any(|a| a.contains("{vmid}")) || argv[0] == GUEST_ARGV {
+            // The guest command's arguments come right after `--`, so none of them (a guest argument starting with
+            // `-`) can be read as an option of the node's tool.
+            let after_dashes = argv
+                .iter()
+                .position(|a| a == GUEST_ARGV)
+                .is_some_and(|at| at >= 2 && argv[at - 1] == "--");
+            if whole != 1 || partial || !after_dashes || !argv.iter().any(|a| a.contains("{vmid}")) {
                 return Err(format!(
                     "the hypervisor tool's guest_exec names {{vmid}} and holds {GUEST_ARGV} once, as a whole argument \
-                     after the command"
+                     right after `--`, after the command"
                 ));
             }
         }
@@ -701,5 +707,39 @@ mod tests {
         let without = CommandHvApi::new(tool, ops(&[("inventory", &["t"])])).unwrap();
         assert!(!without.runs_guest_commands());
         assert!(without.guest_exec(101, &v(&["uptime"])).is_err());
+    }
+
+    // The guest command's arguments follow `--` directly in the enrolled guest_exec, so a guest argument that starts
+    // with `-` is never an option of the node's tool.
+    #[test]
+    fn the_guest_arguments_come_right_after_a_double_dash() {
+        let tool = Arc::new(Guest {
+            runs: Mutex::new(Vec::new()),
+        });
+        for bad in [
+            &["nodetool", "guest", "{vmid}", "{argv}"][..],
+            &["nodetool", "guest", "--", "{vmid}", "{argv}"],
+            &["nodetool", "--", "guest", "{vmid}", "{argv}"],
+            &["--", "{argv}", "{vmid}"],
+        ] {
+            assert!(
+                CommandHvApi::new(tool.clone(), ops(&[("inventory", &["t"]), ("guest_exec", bad)])).is_err(),
+                "{bad:?}"
+            );
+        }
+        let api = CommandHvApi::new(
+            tool.clone(),
+            ops(&[
+                ("inventory", &["t"]),
+                ("guest_exec", &["nodetool", "guest", "{vmid}", "--", "{argv}"]),
+            ]),
+        )
+        .unwrap();
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let _ = api.guest_exec(101, &v(&["--help"]));
+        assert_eq!(
+            tool.runs.lock().unwrap()[0],
+            v(&["nodetool", "guest", "101", "--", "--help"])
+        );
     }
 }

@@ -494,7 +494,12 @@ pub fn configured(
             }
             "deploy" => {
                 let raw: RawDeploy = serde_json::from_value(body).map_err(bad)?;
-                let health = crate::deploy::HttpRevision::new(&raw.health_url, raw.health_field).map_err(invalid)?;
+                let health = if raw.production {
+                    crate::deploy::HttpRevision::production(&raw.health_url, raw.health_field)
+                } else {
+                    crate::deploy::HttpRevision::new(&raw.health_url, raw.health_field)
+                }
+                .map_err(invalid)?;
                 let profile = crate::deploy::DeployProfile {
                     uri: raw.uri.clone(),
                     environment: raw.environment,
@@ -748,6 +753,42 @@ pub(crate) fn not_sent() -> Ack {
     }
 }
 
+/// A private, empty working directory for one child the custody process runs: made fresh below the system's
+/// temporary directory (never one that already exists, so nobody else's), for the custody user alone (0700, a
+/// protected DACL on Windows), and removed with whatever the child left in it when dropped.
+pub(crate) struct PrivateCwd(std::path::PathBuf);
+
+impl PrivateCwd {
+    pub(crate) fn new() -> std::io::Result<PrivateCwd> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut last = None;
+        for _ in 0..8 {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("kordlet-fx-{}-{}-{n}", std::process::id(), now_us()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    let dir = PrivateCwd(path);
+                    kordlet_proc::fs::private_dir(&dir.0)?;
+                    return Ok(dir);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| std::io::Error::other("no fresh directory name")))
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateCwd {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// How long the facts of a publication or deploy target are good for.
 pub const PUBLICATION_FACTS_TTL_S: i64 = 60;
 
@@ -755,7 +796,9 @@ pub const PUBLICATION_FACTS_TTL_S: i64 = 60;
 #[derive(Debug, Clone, PartialEq)]
 pub struct GitRemoteProfile {
     pub uri: String,
-    /// The remote: an `https://`, `ssh://` or `file://` URL or an absolute path, with no credential in it.
+    /// The remote: an `https://` or `ssh://` URL, with no credential in it. Never a local repository (`file://` or a
+    /// path): git starts a local remote's `receive-pack` itself, without the push's own configuration, so that
+    /// repository's hooks and configuration would run as the custody user.
     pub remote: String,
     /// The local repository the revisions are pushed from (absolute): one only the custody user writes.
     pub source: std::path::PathBuf,
@@ -771,21 +814,21 @@ pub struct GitRemoteProfile {
 }
 
 impl GitRemoteProfile {
-    /// Checks the profile: a remote of an allowed transport with no user information in an HTTPS URL, an absolute
-    /// source, branch prefixes, and a token only for an HTTPS remote.
+    /// Checks the profile: a remote of an allowed transport (HTTPS or SSH, never a local repository) with no user
+    /// information in an HTTPS URL, an absolute source, branch prefixes, and a token only for an HTTPS remote.
     pub fn check(&self) -> Result<(), String> {
         let r = &self.remote;
         let https = r
             .strip_prefix("https://")
             .is_some_and(|rest| !rest.is_empty() && !rest.split('/').next().unwrap_or_default().contains('@'));
-        let other = ["ssh://", "file://"]
-            .iter()
-            .any(|s| r.strip_prefix(s).is_some_and(|rest| !rest.is_empty()))
-            || r.starts_with('/');
-        if !(https || other) || r.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        let ssh = r
+            .strip_prefix("ssh://")
+            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'));
+        if !(https || ssh) || r.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(
-                "a git remote is an https://, ssh:// or file:// URL or an absolute path, with no user name or \
-                        password in an HTTPS URL"
+                "a git remote is an https:// or ssh:// URL, with no user name or password in an HTTPS URL; never a \
+                 local repository (file:// or a path), whose hooks and configuration git would run as the custody \
+                 user"
                     .into(),
             );
         }
@@ -841,7 +884,9 @@ impl GitRemote {
     }
 
     /// The git options every command runs with: no credential helper or prompt of the custody user's, no redirect,
-    /// no `ext::` transport, no hook.
+    /// no `ext::` transport, no local transport (a `file://` URL or a path, which an `insteadOf` rule of the custody
+    /// user's configuration could still rewrite the remote to: git starts a local remote's `receive-pack` without
+    /// these options, so its hooks would run here), no hook.
     fn git(&self, args: &[&str]) -> Vec<String> {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let mut argv: Vec<String> = [
@@ -856,6 +901,8 @@ impl GitRemote {
             "http.followRedirects=false",
             "-c",
             "protocol.ext.allow=never",
+            "-c",
+            "protocol.file.allow=never",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -1176,10 +1223,13 @@ impl ForgeRepo {
         } else {
             PUBLISH_DEADLINE
         };
+        // A private working directory of its own, never the shared temporary directory, where any user could leave
+        // files the command would pick up (a `.git` or a configuration it reads from its working directory).
+        let cwd = PrivateCwd::new().map_err(|e| format!("gh's private working directory cannot be made: {e}"))?;
         Ok(run_child(
             &*self.runner,
             argv,
-            &std::env::temp_dir(),
+            cwd.path(),
             child_env(vars),
             body,
             deadline,
@@ -1342,10 +1392,12 @@ impl TargetDriver for ForgeRepo {
                 (Some(0), Ok(serde_json::Value::Array(rows))) => rows,
                 _ => return Err(read_failed("the forge's pull requests could not be read")),
             };
+            // A side is the repository's own only when it names the repository: a pull request whose head repository
+            // was deleted (`"repo": null`, a removed fork) is never taken for one of its own branches.
             let own = |row: &serde_json::Value, side: &str| {
                 row.pointer(&format!("/{side}/repo/full_name"))
                     .and_then(serde_json::Value::as_str)
-                    .is_none_or(|n| n.eq_ignore_ascii_case(&self.profile.repo))
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&self.profile.repo))
             };
             // The newest pull request per base and head of this repository's own branches.
             let mut newest: BTreeMap<String, (u64, String)> = BTreeMap::new();
@@ -1624,7 +1676,7 @@ mod tests {
         let forge = serde_json::json!({"kind": "forge", "uri": "forge:lab:project", "repo": "owner/repo",
             "token_slot": "forge/token", "bases": ["main"], "heads": ["kordlet/"]});
         let deploy = serde_json::json!({"kind": "deploy", "uri": "deploy:lab:staging", "environment": "staging",
-            "command": ["deploytool", "--rev={revision}", "{environment}"], "health_url": "https://app.example/health"});
+            "command": ["/opt/deploy/deploytool", "--rev={revision}", "{environment}"], "health_url": "https://app.example/health"});
         let all = [
             node.clone(),
             guest.clone(),
@@ -1689,7 +1741,7 @@ mod tests {
             vec![with(
                 deploy.clone(),
                 "command",
-                serde_json::json!(["deploytool", "now"]),
+                serde_json::json!(["/opt/deploy/deploytool", "now"]),
             )],
             vec![with(
                 deploy.clone(),
@@ -1717,10 +1769,22 @@ mod tests {
     /// A child's argv and the environment it was given.
     type Child = (Vec<String>, Vec<(std::ffi::OsString, std::ffi::OsString)>);
 
-    /// Records each child's argv and environment, and answers `ls-remote` with one branch.
+    /// Records each child's argv and environment, and its working directory with that directory's mode while it ran;
+    /// answers `ls-remote` with one branch and `gh api` with [`PULLS`].
     struct Recording {
         children: std::sync::Mutex<Vec<Child>>,
+        cwds: std::sync::Mutex<Vec<(std::path::PathBuf, Option<u32>)>>,
     }
+
+    /// A forge's pull requests: one of its own, one whose head repository was deleted, one from a fork.
+    const PULLS: &str = r#"[
+        {"number": 3, "state": "open", "head": {"sha": "cccccccccccccccccccccccccccccccccccccccc", "ref": "kordlet/c",
+         "repo": {"full_name": "fork/repo"}}, "base": {"ref": "main", "repo": {"full_name": "owner/repo"}}},
+        {"number": 2, "state": "open", "head": {"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "ref": "kordlet/b",
+         "repo": null}, "base": {"ref": "main", "repo": {"full_name": "owner/repo"}}},
+        {"number": 1, "state": "open", "head": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ref": "kordlet/a",
+         "repo": {"full_name": "Owner/Repo"}}, "base": {"ref": "main", "repo": {"full_name": "owner/repo"}}}
+    ]"#;
 
     impl kordlet_proc::run::Runner for Recording {
         fn run(
@@ -1734,6 +1798,17 @@ mod tests {
             if argv.iter().any(|a| a == "ls-remote") {
                 sink.stdout(format!("{}\trefs/heads/kordlet/x\n", "ab".repeat(20)).as_bytes());
             }
+            if argv.get(1).is_some_and(|a| a == "api") {
+                sink.stdout(PULLS.as_bytes());
+            }
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::metadata(&cmd.cwd).ok().map(|m| m.permissions().mode() & 0o777)
+            };
+            #[cfg(not(unix))]
+            let mode = std::fs::metadata(&cmd.cwd).ok().map(|_| 0o700);
+            self.cwds.lock().unwrap().push((cmd.cwd.clone(), mode));
             self.children.lock().unwrap().push((argv, env));
             Ok(kordlet_proc::run::RunResult {
                 exit_code: Some(0),
@@ -1764,6 +1839,7 @@ mod tests {
             .unwrap();
         let runner = Arc::new(Recording {
             children: Default::default(),
+            cwds: Default::default(),
         });
         let remote = GitRemote::new(
             GitRemoteProfile {
@@ -1808,6 +1884,170 @@ mod tests {
         assert_eq!(base64(b"ab"), "YWI=");
         assert_eq!(base64(b"abc"), "YWJj");
         assert_eq!(base64(b"a"), "YQ==");
+    }
+
+    /// Asserts the children ran in fresh private directories of their own, gone after them.
+    fn private_cwds(runner: &Recording) {
+        let cwds = runner.cwds.lock().unwrap();
+        assert!(!cwds.is_empty());
+        for (cwd, mode) in cwds.iter() {
+            assert_ne!(cwd, &std::env::temp_dir(), "never the shared temporary directory");
+            assert!(cwd.starts_with(std::env::temp_dir()), "{}", cwd.display());
+            assert_eq!(*mode, Some(0o700), "{}", cwd.display());
+            assert!(!cwd.exists(), "removed after the child: {}", cwd.display());
+        }
+    }
+
+    // The forge's facts are its own pull requests only: one whose head repository was deleted (`"repo": null`) or
+    // lives in a fork is never taken for one of the repository's branches. `gh` runs in a private directory of its
+    // own, never the shared temporary directory.
+    #[test]
+    fn a_forge_reads_only_its_own_pull_requests_and_gh_runs_in_a_private_directory() {
+        use kordlet_secrets::SecretStore as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let g = kordlet_testkit::sut::test_grant();
+        let store = kordlet_secrets::file::FileStore::new(tmp.path().join("store"));
+        store
+            .write(
+                &g,
+                &"forge/token".parse().unwrap(),
+                &kordlet_secrets::Secret::from_string("forge-token-0123456789".into()),
+            )
+            .unwrap();
+        let runner = Arc::new(Recording {
+            children: Default::default(),
+            cwds: Default::default(),
+        });
+        let forge = ForgeRepo::new(
+            ForgeProfile {
+                uri: "forge:lab:project".into(),
+                repo: "owner/repo".into(),
+                host: "github.com".into(),
+                program: "gh".into(),
+                token_slot: "forge/token".parse().unwrap(),
+                bases: vec!["main".into()],
+                heads: vec!["kordlet/".into()],
+                merge_methods: vec!["merge".into()],
+            },
+            runner.clone(),
+            Arc::new(store),
+        )
+        .unwrap();
+        let facts = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(forge.observe(&g, &spec("forge:lab:project")))
+            .unwrap();
+        assert_eq!(
+            facts.get("pr:main:kordlet/a"),
+            Some(format!("open@{}", "a".repeat(40)).as_str())
+        );
+        assert_eq!(
+            facts.get("pr:main:kordlet/b"),
+            None,
+            "a deleted head repository is not the repository's own"
+        );
+        assert_eq!(
+            facts.get("pr:main:kordlet/c"),
+            None,
+            "a fork's branch is not the repository's own"
+        );
+        private_cwds(&runner);
+    }
+
+    /// A health address that reports nothing.
+    struct Silent;
+
+    impl crate::deploy::RevisionRead for Silent {
+        fn read<'a>(&'a self, _: &'a LiveGrant) -> BoxFut<'a, Result<(u16, Option<String>), String>> {
+            Box::pin(async { Ok((503, None)) })
+        }
+    }
+
+    // A deploy command's program is an absolute path (never looked up on the custody process's PATH) and, with no
+    // directory enrolled, runs in a private directory of its own; a production deploy's health address, which proves a
+    // tier 3 deploy, is HTTPS unless it is on this machine.
+    #[test]
+    fn a_deploy_command_is_absolute_in_a_private_directory_and_a_production_health_address_is_https_or_local() {
+        let profile = |command: &[&str], production: bool| crate::deploy::DeployProfile {
+            uri: "deploy:lab:prod".into(),
+            environment: "prod".into(),
+            command: command.iter().map(|s| s.to_string()).collect(),
+            cwd: None,
+            deadline_s: 5,
+            settle_s: 0,
+            production,
+            token_slot: None,
+            token_env: None,
+        };
+        for relative in [
+            &["deploytool", "{revision}"][..],
+            &["./deploy.sh", "{revision}"],
+            &["bin/deploy", "{revision}"],
+        ] {
+            assert!(profile(relative, false).check().is_err(), "{relative:?}");
+        }
+        assert!(profile(&["/opt/deploy/deploytool", "{revision}"], true).check().is_ok());
+        for bad in [
+            "http://app.example/health",
+            "http://intranet.example:8080/health",
+            "http://127.0.0.1.example/health",
+        ] {
+            assert!(crate::deploy::HttpRevision::production(bad, None).is_err(), "{bad}");
+            assert!(
+                crate::deploy::HttpRevision::new(bad, None).is_ok(),
+                "{bad} is fine for a non-production target"
+            );
+        }
+        for good in [
+            "https://app.example/health",
+            "http://127.0.0.1:8080/health",
+            "http://localhost/health",
+            "http://[::1]:9/health",
+        ] {
+            assert!(crate::deploy::HttpRevision::production(good, None).is_ok(), "{good}");
+        }
+        let deploy = |production: bool, url: &str| {
+            serde_json::json!({"kind": "deploy", "uri": "deploy:lab:prod", "environment": "prod",
+                "command": ["/opt/deploy/deploytool", "{revision}"], "health_url": url, "production": production})
+        };
+        let runner: Arc<dyn kordlet_proc::run::Runner> = Arc::new(kordlet_proc::run::SystemRunner);
+        let secrets: Arc<dyn kordlet_secrets::SecretStore> =
+            Arc::new(kordlet_secrets::file::FileStore::new("/var/kordlet/fx/store"));
+        let stage = std::path::Path::new("/var/kordlet/fx/stage");
+        let build = |v| configured(&[v], runner.clone(), stage, secrets.clone()).map(|_| ());
+        assert!(build(deploy(true, "http://app.example/health")).is_err());
+        assert!(build(deploy(false, "http://app.example/health")).is_ok());
+        assert!(build(deploy(true, "https://app.example/health")).is_ok());
+
+        let recording = Arc::new(Recording {
+            children: Default::default(),
+            cwds: Default::default(),
+        });
+        let target = crate::deploy::DeployTarget::new(
+            profile(&["/opt/deploy/deploytool", "{revision}"], false),
+            recording.clone(),
+            Arc::new(Silent),
+            secrets,
+        )
+        .unwrap();
+        let revision = "d".repeat(40);
+        let step = PlanStep {
+            effect_type: "deploy.run".into(),
+            target: "deploy:lab:prod".into(),
+            argv: target.profile.argv(&revision),
+            stdin: None,
+            dry_run: false,
+        };
+        let g = kordlet_testkit::sut::test_grant();
+        let ack = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(target.perform(&g, &step))
+            .unwrap();
+        assert_eq!(ack.outcome, Outcome::Exited(0));
+        private_cwds(&recording);
     }
 
     // The read-back rule each driver requires is the one `policy/effect_classes.toml` names for its effect type, filled

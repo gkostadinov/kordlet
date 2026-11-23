@@ -293,18 +293,26 @@ An effect on a host, a hypervisor or an attached device is performed only by the
 never by an agent or a worker, and only on a target its own configuration enrolls (`[[custody.targets]]`: an SSH host
 reached with the custody user's own ssh configuration and keys, a hypervisor node or a device through its enrolled
 tool, a hypervisor guest whose commands run through its node's enrolled `guest_exec` (an argv, each argument its own,
-never a shell string, rated by the guest's own prefixes), a git remote, a code forge repository, a deploy target with
+right after the template's `--`, never a shell string, rated by the guest's own prefixes), a git remote, a code forge repository, a deploy target with
 its enrolled deploy command). With no target enrolled nothing is performed. What a workflow phase performs comes from
 the project's enrollment (`workflow_effects`, keyed `<template>/<phase>`) or, after an approval gate, from the plan
 that gate showed; never from an agent's own say.
 
-- A push (`git.push`, tier 2) goes to an enrolled, unprotected branch, never forced, with no hook run; a pull request
+- A push (`git.push`, tier 2) goes to an enrolled, unprotected branch of an `https://` or `ssh://` remote, never
+  forced, with no hook run. A local remote (`file://` or a path) is refused at enrollment and git's local transport is
+  off for every custody git command (`protocol.file.allow=never`, so an `insteadOf` rule cannot reach one either):
+  git starts a local remote's `receive-pack` without the push's own configuration, so that repository's hooks and
+  configuration would run as the custody user. A pull request
   is opened or merged (`forge.pr_open`, `forge.pr_merge`, tier 2) only between enrolled branches, a merge only of the
-  exact head revision it names. Their tokens are in the custody process's own store, read for the one child that
-  uses them and set only in its environment (an `Authorization` header in git's environment configuration, `GH_TOKEN`
-  for `gh`): never in an argv, a URL, a receipt or a log, and never a worker's. A deploy (`deploy.run` tier 2,
-  `deploy.production` tier 3) runs the target's enrolled argv for a full revision, with its credential, if any, the
-  same way. The v1 publication path of code-change cards is unchanged.
+  exact head revision it names; the forge's facts count a pull request only when both its base and its head name
+  the enrolled repository (a deleted head repository or a fork is not its own). Their tokens are in the custody
+  process's own store, read for the one child that uses them and set only in its environment (an `Authorization`
+  header in git's environment configuration, `GH_TOKEN` for `gh`): never in an argv, a URL, a receipt or a log, and
+  never a worker's. A deploy (`deploy.run` tier 2, `deploy.production` tier 3) runs the target's enrolled argv, whose
+  program is an absolute path, for a full revision, with its credential, if any, the same way; a production target's
+  health address is `https://` unless it is on the custody machine. `gh` and a deploy without an enrolled directory
+  run in a fresh private directory of their own (0700, removed after), never the shared temporary directory. The v1
+  publication path of code-change cards is unchanged.
 - Each of these effects carries a read-back rule (`policy/effect_classes.toml`, `[read_back]`) among its expect
   rules: the remote branch's head, the pull request's state and head, the revision the deploy target's health
   address reports. A workflow phase adds it to the payload, so the permit covers it, and the custody process plans

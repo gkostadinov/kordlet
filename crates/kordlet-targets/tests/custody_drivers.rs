@@ -146,10 +146,13 @@ fn commit(work: &Path, file: &str) -> String {
 /// A child the runner started: its argv and the environment it was given.
 type Child = (Vec<String>, Vec<(OsString, OsString)>);
 
-/// The system runner, recording each child; with `lose` set, a push runs and its answer is lost.
+/// The system runner, recording each child; with `lose` set, a push runs and its answer is lost. `redirect` is git
+/// configuration (`insteadOf` rules) added to each child's environment: the custody user's own configuration standing
+/// in for a real remote's address.
 struct Recording {
     children: Mutex<Vec<Child>>,
     lose: AtomicBool,
+    redirect: Mutex<Vec<(String, String)>>,
 }
 
 impl Recording {
@@ -157,7 +160,17 @@ impl Recording {
         Arc::new(Recording {
             children: Mutex::new(Vec::new()),
             lose: AtomicBool::new(false),
+            redirect: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Sends `url` to `to` in every later child's git (`url.<to>.insteadOf=<url>`).
+    fn redirect(&self, url: &str, to: &str) {
+        *self.redirect.lock().unwrap() = vec![
+            ("GIT_CONFIG_COUNT".into(), "1".into()),
+            ("GIT_CONFIG_KEY_0".into(), format!("url.{to}.insteadOf")),
+            ("GIT_CONFIG_VALUE_0".into(), url.into()),
+        ];
     }
 
     fn pushes(&self) -> usize {
@@ -178,9 +191,20 @@ impl Runner for Recording {
         cancel: &kordlet_proc::CancelToken,
     ) -> Result<RunResult, RunError> {
         let argv: Vec<String> = cmd.argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let mut cmd = cmd.clone();
+        let redirect = self.redirect.lock().unwrap().clone();
+        if !redirect.is_empty() {
+            cmd.env = kordlet_proc::EnvSpec::WithJob {
+                base: Box::new(cmd.env.clone()),
+                job: kordlet_proc::env::JobVars {
+                    metadata: redirect,
+                    ..Default::default()
+                },
+            };
+        }
         let env = kordlet_proc::env::build_env(&cmd.env, std::env::vars_os(), &Default::default());
         self.children.lock().unwrap().push((argv.clone(), env));
-        let result = SystemRunner.run(cmd, sink, cancel);
+        let result = SystemRunner.run(&cmd, sink, cancel);
         if self.lose.load(Ordering::SeqCst) && argv.iter().any(|a| a == "push") {
             return Err(RunError::Cancelled { clean: false });
         }
@@ -209,7 +233,11 @@ fn interpreter_runs() {
     );
 }
 
-// A revision is pushed to an enrolled branch of a bare repository standing in for the remote, then opened as a pull
+/// The address the remote is enrolled at in these tests; each runner sends it to the fake's smart HTTP server.
+const REMOTE_URL: &str = "https://git.test/remote.git";
+
+// A revision is pushed to an enrolled branch of a bare repository standing in for the remote (served over smart HTTP,
+// never as a local repository, which the driver refuses), then opened as a pull
 // request and merged on the fake forge, each once under its permit, each receipt passed on its read-back rule (the
 // remote ref, the pull request's state and head). A lost push answer is unknown, never sent again, and is proven by
 // the remote's ref; a protected branch, a revision the source lacks, a payload without its read-back rule and a second
@@ -231,12 +259,15 @@ fn a_push_a_pull_request_and_its_merge_run_once_and_a_lost_push_is_proven_by_the
     git(&work, &["checkout", "-q", "-b", "kordlet/y"]);
     let other = commit(&work, "other.txt");
 
+    let server =
+        kordlet_testkit::fake_endpoint::GitHttpServer::start(&tmp.path().join("git-http"), tmp.path()).unwrap();
     let runner = Recording::new();
+    runner.redirect(REMOTE_URL, &format!("{}remote.git", server.url()));
     let secrets = store(tmp.path());
     let remote = GitRemote::new(
         GitRemoteProfile {
             uri: REMOTE.into(),
-            remote: bare.to_string_lossy().into_owned(),
+            remote: REMOTE_URL.into(),
             source: work.clone(),
             branches: vec!["kordlet/".into()],
             protected: vec!["main".into()],
@@ -371,6 +402,71 @@ fn a_push_a_pull_request_and_its_merge_run_once_and_a_lost_push_is_proven_by_the
             assert!(env.iter().any(|(k, v)| k == "GH_TOKEN" && v == TOKEN));
         }
     }
+}
+
+// A local repository is never a remote: git starts its `receive-pack` without the push's own configuration, so the
+// repository's hooks would run as the custody user. A `file://` URL or a path is refused at enrollment, and an
+// `https://` remote that the custody user's configuration rewrites to a local repository is not pushed to: its planted
+// hooks never run and its branches stay as they were.
+#[test]
+fn a_local_remote_is_refused_and_its_planted_hooks_never_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    git(&work, &["init", "-q"]);
+    commit(&work, "base.txt");
+    git(&work, &["checkout", "-q", "-b", "kordlet/x"]);
+    let feature = commit(&work, "feature.txt");
+    let bare = tmp.path().join("local.git");
+    git(tmp.path(), &["init", "-q", "--bare", &bare.to_string_lossy()]);
+    let marker = tmp.path().join("hook-ran");
+    for hook in ["pre-receive", "update", "post-receive"] {
+        let path = bare.join("hooks").join(hook);
+        std::fs::write(&path, format!("#!/bin/sh\necho {hook} >> '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let runner = Recording::new();
+    let secrets = store(tmp.path());
+    let profile = |remote: String| GitRemoteProfile {
+        uri: REMOTE.into(),
+        remote,
+        source: work.clone(),
+        branches: vec!["kordlet/".into()],
+        protected: vec![],
+        token_slot: None,
+        username: "x-access-token".into(),
+    };
+    for local in [
+        bare.to_string_lossy().into_owned(),
+        format!("file://{}", bare.display()),
+        "ssh:///srv/remote.git".to_string(),
+    ] {
+        let why = GitRemote::new(profile(local.clone()), runner.clone(), secrets.clone())
+            .err()
+            .unwrap_or_else(|| panic!("{local} was enrolled"));
+        assert!(why.contains("local repository"), "{why}");
+    }
+    // An enrolled https remote the custody user's own configuration rewrites to the local repository.
+    runner.redirect(REMOTE_URL, &bare.to_string_lossy());
+    let remote = GitRemote::new(profile(REMOTE_URL.into()), runner.clone(), secrets).unwrap();
+    let c = custody(tmp.path(), &[(REMOTE, 1)]);
+    let payload = json!({"effect_type": "git.push", "targets": [REMOTE],
+        "params": {"branch": "kordlet/x", "revision": feature},
+        "expect": [{"key": "ref:kordlet/x", "equals": feature}]});
+    if let Ok(r) = run(&c, &remote, &payload, "grant:g-1", "n-push-local") {
+        assert_ne!(r.status, "passed", "{:?}", r.observed);
+    }
+    assert!(
+        !marker.exists(),
+        "a planted hook ran: {:?}",
+        std::fs::read_to_string(&marker)
+    );
+    assert_eq!(
+        git(&bare, &["for-each-ref"]),
+        "",
+        "nothing reached the local repository"
+    );
 }
 
 /// A deploy target whose command is a fake that checks its credential, records the revision where the fake health

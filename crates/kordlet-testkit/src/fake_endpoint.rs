@@ -479,6 +479,91 @@ impl HealthServer {
     }
 }
 
+/// A git remote over smart HTTP for push tests: `git http-backend` behind a loopback child process, serving every bare
+/// repository below `root` at `/<name>.git` (receive-pack on). A remote reached this way runs its own hooks in the
+/// server, never in the process that pushes, as a real remote does; a test that needs an `https://` URL rewrites it to
+/// [`GitHttpServer::url`] with an `insteadOf` rule in the pushing child's environment.
+pub struct GitHttpServer {
+    server: PythonServer,
+}
+
+impl GitHttpServer {
+    /// Serves the bare repositories below `root`; the server's files live in `dir`.
+    pub fn start(dir: &Path, root: &Path) -> Result<GitHttpServer, String> {
+        let server = PythonServer::start(dir, "git-http", GIT_HTTP_SERVER, &[&root.to_string_lossy()])
+            .map_err(|e| e.to_string())?;
+        Ok(GitHttpServer { server })
+    }
+
+    /// The base URL (`http://127.0.0.1:<port>/`); a repository `<root>/x.git` is `<url>x.git`.
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/", self.server.port())
+    }
+}
+
+const GIT_HTTP_SERVER: &str = r##"
+import json, os, subprocess, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+root = sys.argv[1]
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *args):
+        return
+
+    def do_GET(self):
+        self.backend()
+
+    def do_POST(self):
+        self.backend()
+
+    def backend(self):
+        path, _, query = self.path.partition("?")
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": os.environ.get("HOME", ""),
+            "GIT_PROJECT_ROOT": root,
+            "GIT_HTTP_EXPORT_ALL": "1",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "REQUEST_METHOD": self.command,
+            "PATH_INFO": path,
+            "QUERY_STRING": query,
+            "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+            "CONTENT_LENGTH": str(len(body)),
+            "HTTP_CONTENT_ENCODING": self.headers.get("Content-Encoding", ""),
+            "GIT_PROTOCOL": self.headers.get("Git-Protocol", ""),
+            "REMOTE_USER": "test",
+            "REMOTE_ADDR": "127.0.0.1",
+        }
+        out = subprocess.run(["git", "http-backend"], input=body, env=env, capture_output=True).stdout
+        sep = b"\r\n\r\n" if b"\r\n\r\n" in out else b"\n\n"
+        head, _, rest = out.partition(sep)
+        status, headers = 200, []
+        for line in head.decode("latin-1").splitlines():
+            name, _, value = line.partition(":")
+            if name.lower() == "status":
+                status = int(value.split()[0])
+            elif name:
+                headers.append((name, value.strip()))
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(rest)))
+        self.end_headers()
+        self.wfile.write(rest)
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+server.daemon_threads = True
+print(json.dumps({"port": server.server_address[1]}), flush=True)
+server.serve_forever()
+"##;
+
 /// One request the forge received.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ForgeRequest {

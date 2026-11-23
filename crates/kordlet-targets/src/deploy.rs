@@ -377,6 +377,26 @@ pub struct HttpRevision {
 }
 
 impl HttpRevision {
+    /// The reader of a production environment's health address: as [`HttpRevision::new`], and over HTTPS unless the
+    /// address is on this machine (`localhost`, `127.0.0.0/8`, `[::1]`), since what it reports proves a tier 3 deploy
+    /// and plain HTTP across a network can be answered by anyone on the path.
+    pub fn production(url: &str, field: Option<String>) -> Result<HttpRevision, String> {
+        let reader = HttpRevision::new(url, field)?;
+        let parsed = Url::parse(url).map_err(|_| "Invalid enrolled health URL".to_string())?;
+        let loopback = match parsed.host() {
+            Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        if parsed.scheme() != "https" && !loopback {
+            return Err(
+                "a production deploy's health address is an https:// URL (plain http only on this machine)".into(),
+            );
+        }
+        Ok(reader)
+    }
+
     /// The reader of an enrolled health address, checked as an environment's (`http` or `https`, no credentials).
     pub fn new(url: &str, field: Option<String>) -> Result<HttpRevision, String> {
         Environment {
@@ -435,9 +455,11 @@ pub struct DeployProfile {
     /// The environment's name (filled in for `{environment}`).
     pub environment: String,
     /// The enrolled deploy command: an argv in which Kordlet fills in `{revision}` (required) and `{environment}`,
-    /// never a model, and which never passes through a shell.
+    /// never a model, and which never passes through a shell. Its program is an absolute path, never looked up on the
+    /// custody process's `PATH`.
     pub command: Vec<String>,
-    /// Where the command runs (absolute); the system's temporary directory when unset.
+    /// Where the command runs (absolute); a fresh private directory of its own, removed after it, when unset (never
+    /// the shared temporary directory).
     pub cwd: Option<std::path::PathBuf>,
     /// How long the command may take.
     pub deadline_s: u64,
@@ -471,6 +493,9 @@ impl DeployProfile {
         let first = self.command.first().map(String::as_str).unwrap_or_default();
         if first.is_empty() || first.starts_with('-') || first.contains("{revision}") {
             return Err("a deploy target names its deploy command first".into());
+        }
+        if !std::path::Path::new(first).is_absolute() || first.contains("{environment}") {
+            return Err("a deploy command's program is an absolute path, never one looked up on PATH".into());
         }
         if !self.command.iter().any(|a| a.contains("{revision}")) {
             return Err("a deploy command names the {revision} it deploys".into());
@@ -678,7 +703,19 @@ impl crate::driver::TargetDriver for DeployTarget {
                     Err(_) => return Ok(not_sent()),
                 }
             }
-            let cwd = self.profile.cwd.clone().unwrap_or_else(std::env::temp_dir);
+            // The enrolled directory, else a private one of its own (held until the command ended).
+            let private = match &self.profile.cwd {
+                Some(_) => None,
+                None => match crate::driver::PrivateCwd::new() {
+                    Ok(dir) => Some(dir),
+                    Err(_) => return Ok(not_sent()),
+                },
+            };
+            let cwd = match (&self.profile.cwd, &private) {
+                (Some(enrolled), _) => enrolled.clone(),
+                (None, Some(dir)) => dir.path().to_path_buf(),
+                (None, None) => return Ok(not_sent()),
+            };
             let run = crate::driver::run_child(
                 &*self.runner,
                 step.argv.clone(),
