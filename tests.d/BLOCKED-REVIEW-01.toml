@@ -1,0 +1,5 @@
+# Rust tests added by work package BLOCKED-REVIEW-01 (review of the blocked-final-message rule: an implementation's final message is read for a block only when it left its source tree its base's, a changed tree going on to test and review; only first-person statements in the last paragraph and a final exact status line count), per crate. See docs/v2/README.md.
+package = "BLOCKED-REVIEW-01"
+
+[added]
+kordlet-worker = 1

@@ -82,6 +82,7 @@ fn every_incident_is_held_by_what_it_names_and_the_set_is_frozen() {
             &[
                 "a_blocked_final_message_is_read_conservatively_and_by_kind",
                 "an_implementation_whose_final_message_says_it_was_blocked_is_a_failure",
+                "an_implementation_that_changed_its_tree_is_judged_by_test_and_review_not_its_final_message",
             ],
         ),
         (

@@ -1007,6 +1007,8 @@ impl WorkerHost {
         let mut dependency_python = None;
         // The pin of a confined session's worktree to its checked Git directory, held for the rest of the job.
         let mut confined_pin: Option<PinGuard> = None;
+        // What an implementation's final message says stopped it, judged below only when it left its base unchanged.
+        let mut blocked: Option<BlockedKind> = None;
         let mut result = match stage {
             "test" => self.test_stage(job, ctx, local, &cwd, runtime.as_ref(), &commands),
             "capture" => self.capture_stage(job, ctx, local, &cwd, &commands),
@@ -1020,7 +1022,7 @@ impl WorkerHost {
                 }
                 _ => {
                     let integration = integration.as_ref().map(|i| json!(i));
-                    let (result, python, pin) = self.agent_stage(
+                    let (result, python, pin, said) = self.agent_stage(
                         job,
                         ctx,
                         local,
@@ -1032,6 +1034,7 @@ impl WorkerHost {
                     )?;
                     dependency_python = python;
                     confined_pin = pin;
+                    blocked = said;
                     result
                 }
             },
@@ -1086,6 +1089,14 @@ impl WorkerHost {
                     .map_err(|e| self.failure(&e))?;
             }
             checkout.check_merge_resolution(true).map_err(|e| self.failure(&e))?;
+            // An implementation session that exited 0, left its source tree its base's and says in its final message
+            // that it was blocked did not finish its step. One that changed the tree goes on to test and review, which
+            // judge the change whatever its message says.
+            if let Some(kind) = blocked
+                && tree_unchanged(git, &cwd, &base).map_err(|e| self.failure(&e))?
+            {
+                blocked_failure(&mut result, kind);
+            }
         } else if matches!(stage, "plan" | "review" | "answer" | "brainstorm") {
             // After a confined session, `--ignore-submodules=dirty`: nothing runs inside a nested repository or
             // submodule the session filled (its own configuration could name a filter); a submodule moved to another
@@ -1142,13 +1153,7 @@ impl WorkerHost {
             // `ChangeRequired`: an implementation whose source tree is still its base's is not a completed change, so
             // it is never tested and reviewed as one. An integration of a prior change is the integration's to judge.
             if spec.get(CHANGE_REQUIRED_KEY) == Some(&json!(true)) && integration.is_none() {
-                let tree = |rev: &str| {
-                    git.git(&cwd, &["rev-parse", &format!("{rev}^{{tree}}")])
-                        .map(|o| o.text().trim().to_string())
-                };
-                let unchanged = tree(&base)
-                    .and_then(|b| tree("HEAD").map(|h| b == h))
-                    .map_err(|e| self.failure(&e))?;
+                let unchanged = tree_unchanged(git, &cwd, &base).map_err(|e| self.failure(&e))?;
                 if unchanged {
                     no_source_change(&mut result, &base);
                     return Ok(result);
@@ -2078,7 +2083,7 @@ impl WorkerHost {
         marker: &[u8],
         runtime: Option<&PreflightResult>,
         commands: &JobCommands,
-    ) -> Result<(JobResult, Option<String>, Option<PinGuard>), JobResult> {
+    ) -> Result<AgentStage, JobResult> {
         let spec = &job.spec;
         let stage = job.stage.as_str();
         let refs = self.secret_refs();
@@ -2417,13 +2422,11 @@ impl WorkerHost {
             None => None,
         };
         let mut result = shape_result(&run, stage, &harness, &settings, &refs);
-        // An implementation session that exited 0 while its final message says it was blocked did not finish its step.
-        if result.ok
-            && stage == "implement"
-            && let Some(blocked) = blocked_report(&run.text)
-        {
-            blocked_failure(&mut result, blocked);
-        }
+        // What an implementation session that exited 0 says in its final message stopped it: judged by the caller once
+        // it knows whether the session changed its source tree.
+        let blocked = (result.ok && stage == "implement")
+            .then(|| blocked_report(&run.text))
+            .flatten();
         if let (Some(_), true) = (&admin_before, result.ok && stage == "implement")
             && let Some(resolution) = checkout.merge_resolution().filter(|r| !r.remaining.is_empty())
         {
@@ -2467,7 +2470,7 @@ impl WorkerHost {
                 "source_mismatch",
             ));
         }
-        Ok((result, dependency_python, pin))
+        Ok((result, dependency_python, pin, blocked))
     }
 
     /// For a confined session, which cannot commit or merge: records the merge it resolved, then merges each other
@@ -4252,6 +4255,11 @@ pub(crate) fn shape_result(
     out
 }
 
+/// What an agent stage hands back: its result, the dependency environment's Python, the pin of a confined session's
+/// worktree, and what an implementation's final message says stopped it ([`blocked_report`]), judged once the caller
+/// knows whether the session changed its source tree.
+type AgentStage = (JobResult, Option<String>, Option<PinGuard>, Option<BlockedKind>);
+
 /// What an agent's final message says stopped it ([`blocked_report`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockedKind {
@@ -4278,37 +4286,36 @@ impl BlockedKind {
     }
 }
 
-/// Statements of the agent's own that it was stopped, as they appear in final messages, by kind. Each is the agent
-/// speaking of itself or of its own session; a phrase that could describe the software it changed ("permission
-/// denied", "waiting for input" alone) is left out.
+/// Statements of the agent's own that it was stopped, as they appear in final messages, by kind. Each is in the first
+/// person: the agent speaking of itself. A phrase that could describe the software it changed or a reviewer's step
+/// ("permission was denied", "the sandbox denied", "awaiting approval", "please approve", "cannot proceed without",
+/// "this task is blocked") is left out.
 const BLOCKED_PHRASES: &[(BlockedKind, &[&str])] = &[
     (
         BlockedKind::Denied,
         &[
-            "permission was denied",
-            "permissions were denied",
-            "was denied permission",
-            "were denied permission",
             "i don't have permission",
             "i do not have permission",
             "i didn't have permission",
             "i did not have permission",
             "i lack permission",
             "i lacked permission",
+            "i was denied permission",
             "i don't have write access",
             "i do not have write access",
             "i didn't have write access",
             "i did not have write access",
-            "write access was denied",
-            "writes were denied",
-            "the sandbox denied",
-            "denied by the sandbox",
-            "blocked by the sandbox",
-            "the sandbox blocked",
-            "the sandbox prevented",
-            "prevented by the sandbox",
-            "in a read-only sandbox",
-            "the workspace is read-only",
+            "my writes were denied",
+            "my write was denied",
+            "i cannot write",
+            "i can't write",
+            "i could not write",
+            "i couldn't write",
+            "i am unable to write",
+            "i'm unable to write",
+            "i was unable to write",
+            "i was not able to write",
+            "i wasn't able to write",
         ],
     ),
     (
@@ -4318,21 +4325,20 @@ const BLOCKED_PHRASES: &[(BlockedKind, &[&str])] = &[
             "i need approval",
             "i need your permission",
             "i need permission",
-            "needs your approval",
-            "requires your approval",
-            "waiting for your approval",
-            "waiting for approval",
-            "awaiting your approval",
-            "awaiting approval",
-            "pending your approval",
-            "waiting for your input",
-            "awaiting your input",
+            "i need you to approve",
             "i need your input",
-            "waiting for your confirmation",
-            "awaiting your confirmation",
             "i need your confirmation",
-            "waiting for you to approve",
-            "please approve",
+            "i need an answer",
+            "i am waiting for your approval",
+            "i'm waiting for your approval",
+            "i am waiting for approval",
+            "i'm waiting for approval",
+            "i am awaiting your approval",
+            "i'm awaiting your approval",
+            "i am waiting for your input",
+            "i'm waiting for your input",
+            "i am waiting for your confirmation",
+            "i'm waiting for your confirmation",
         ],
     ),
     (
@@ -4348,9 +4354,6 @@ const BLOCKED_PHRASES: &[(BlockedKind, &[&str])] = &[
             "i've been blocked",
             "i have been blocked",
             "i got blocked",
-            "this task is blocked",
-            "the task is blocked",
-            "this step is blocked",
             "i cannot proceed",
             "i can't proceed",
             "i could not proceed",
@@ -4360,11 +4363,10 @@ const BLOCKED_PHRASES: &[(BlockedKind, &[&str])] = &[
             "i was unable to proceed",
             "i was not able to proceed",
             "i wasn't able to proceed",
-            "unable to proceed further",
-            "cannot proceed without",
-            "can't proceed without",
-            "cannot continue without",
-            "can't continue without",
+            "i cannot continue",
+            "i can't continue",
+            "i could not continue",
+            "i couldn't continue",
             "i could not complete the task",
             "i couldn't complete the task",
             "i was unable to complete the task",
@@ -4382,6 +4384,21 @@ const BLOCKED_PHRASES: &[(BlockedKind, &[&str])] = &[
             "i wasn't able to make any changes",
         ],
     ),
+];
+
+/// Words that, in the sentence of a general statement of being blocked ("I could not proceed because the sandbox denied
+/// writes"), say what stopped it.
+const BLOCKED_BECAUSE: &[(BlockedKind, &[&str])] = &[
+    (
+        BlockedKind::Denied,
+        &["denied", "sandbox", "read-only", "write access", "not writable"],
+    ),
+    (BlockedKind::Approval, &["approval", "approve", "confirmation"]),
+];
+
+/// The first words of a `Blocked: <reason>` status line that say nothing is blocked (`Blocked: none`, `Blocked: 0`).
+const BLOCKED_NONE: &[&str] = &[
+    "no", "none", "nothing", "n/a", "na", "nil", "false", "-", "\u{2013}", "\u{2014}",
 ];
 
 /// Words that, just before a phrase, turn it into something else ("not waiting for approval", "if I need approval").
@@ -4439,34 +4456,29 @@ fn blocked_prose(text: &str) -> Vec<String> {
     lines
 }
 
-/// Whether a final message says the agent was blocked, and how ([`BlockedKind`]). Conservative on purpose: a status
-/// line anywhere in the prose (`Blocked: ...`, `Status: blocked`), or one of [`BLOCKED_PHRASES`] in the first or the
-/// last paragraph, not just after a negation or a condition ([`BLOCKED_NEGATIONS`]) and not followed in its sentence
-/// by a word that says the stop was overcome ([`BLOCKED_RESOLVED`]). Code, inline code and quoted text are not read.
+/// Whether a final message says the agent was blocked, and how ([`BlockedKind`]). Conservative on purpose, and read
+/// only of an implementation that left its base unchanged: a final line that is exactly `Status: blocked`, or
+/// `Blocked: <reason>` whose reason is not a none-word or a number; or one of [`BLOCKED_PHRASES`] in the last
+/// paragraph, not just after a negation or a condition ([`BLOCKED_NEGATIONS`]) and not followed in its sentence by a
+/// word that says the stop was overcome ([`BLOCKED_RESOLVED`]). A general statement of being blocked takes the kind
+/// its sentence names ([`BLOCKED_BECAUSE`]). Code, inline code and quoted text are not read.
 pub fn blocked_report(text: &str) -> Option<BlockedKind> {
     let lines = blocked_prose(text);
-    for line in &lines {
-        let status = line
+    if let Some(last) = lines.iter().rev().find(|l| !l.trim().is_empty()) {
+        let status = last
             .trim()
-            .trim_start_matches(['#', '>', '-', '•', ' '])
+            .trim_start_matches(['#', '>', ' '])
             .trim_end_matches(['.', ' ']);
-        let marker = ["blocked:", "blocked -", "blocked \u{2013}", "blocked \u{2014}"]
-            .iter()
-            .find(|p| status.starts_with(**p));
-        // `Blocked: none` in a status list says the opposite.
-        let denied = marker.is_some_and(|p| {
-            let first = status[p.len()..]
-                .split(|c: char| matches!(c, '.' | ',' | ';') || c.is_whitespace())
+        let reason = status.strip_prefix("blocked:").map(str::trim);
+        let says_none = |reason: &str| {
+            let first = reason
+                .split(|c: char| matches!(c, ',' | ';') || c.is_whitespace())
                 .find(|w| !w.is_empty())
-                .unwrap_or_default();
-            matches!(first, "no" | "none" | "nothing" | "n/a" | "false" | "-")
-        });
-        let marked = (marker.is_some() && !denied)
-            || status == "blocked"
-            || ["status", "result", "outcome", "state"]
-                .iter()
-                .any(|k| status.starts_with(&format!("{k}: blocked")));
-        if marked {
+                .unwrap_or_default()
+                .trim_end_matches('.');
+            first.is_empty() || BLOCKED_NONE.contains(&first) || first.parse::<f64>().is_ok()
+        };
+        if status == "status: blocked" || reason.is_some_and(|r| !says_none(r)) {
             return Some(BlockedKind::Blocked);
         }
     }
@@ -4485,41 +4497,41 @@ pub fn blocked_report(text: &str) -> Option<BlockedKind> {
     if !current.is_empty() {
         paragraphs.push(current);
     }
-    let ends: Vec<&String> = match paragraphs.as_slice() {
-        [] => return None,
-        [only] => vec![only],
-        [first, .., last] => vec![first, last],
-    };
+    let prose: String = paragraphs.last()?.split_whitespace().collect::<Vec<_>>().join(" ");
     for (kind, phrases) in BLOCKED_PHRASES {
-        for paragraph in &ends {
-            let prose: String = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
-            for phrase in *phrases {
-                let mut from = 0;
-                while let Some(at) = prose[from..].find(phrase).map(|i| i + from) {
-                    from = at + phrase.len();
-                    let before = &prose[..at];
-                    let after = &prose[from..];
-                    let bounded = !before.chars().next_back().is_some_and(char::is_alphanumeric)
-                        && !after.chars().next().is_some_and(char::is_alphanumeric);
-                    if !bounded {
-                        continue;
-                    }
-                    let sentence_start = before.rfind(['.', '!', '?', ';', ':']).map_or(0, |i| i + 1);
-                    let lead: Vec<&str> = before[sentence_start..]
-                        .split_whitespace()
-                        .rev()
-                        .take(3)
-                        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
-                        .collect();
-                    if lead.iter().any(|w| BLOCKED_NEGATIONS.contains(w)) {
-                        continue;
-                    }
-                    let rest = after.split(['.', '!', '?', ';']).next().unwrap_or_default();
-                    if BLOCKED_RESOLVED.iter().any(|w| rest.contains(w)) {
-                        continue;
-                    }
-                    return Some(*kind);
+        for phrase in *phrases {
+            let mut from = 0;
+            while let Some(at) = prose[from..].find(phrase).map(|i| i + from) {
+                from = at + phrase.len();
+                let before = &prose[..at];
+                let after = &prose[from..];
+                let bounded = !before.chars().next_back().is_some_and(char::is_alphanumeric)
+                    && !after.chars().next().is_some_and(char::is_alphanumeric);
+                if !bounded {
+                    continue;
                 }
+                let sentence_start = before.rfind(['.', '!', '?', ';', ':']).map_or(0, |i| i + 1);
+                let lead: Vec<&str> = before[sentence_start..]
+                    .split_whitespace()
+                    .rev()
+                    .take(3)
+                    .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
+                    .collect();
+                if lead.iter().any(|w| BLOCKED_NEGATIONS.contains(w)) {
+                    continue;
+                }
+                let rest = after.split(['.', '!', '?', ';']).next().unwrap_or_default();
+                if BLOCKED_RESOLVED.iter().any(|w| rest.contains(w)) {
+                    continue;
+                }
+                if *kind == BlockedKind::Blocked
+                    && let Some((because, _)) = BLOCKED_BECAUSE
+                        .iter()
+                        .find(|(_, words)| words.iter().any(|w| rest.contains(w)))
+                {
+                    return Some(*because);
+                }
+                return Some(*kind);
             }
         }
     }
@@ -4689,6 +4701,15 @@ pub(crate) fn new_gitlinks(git: &Git, cwd: &Path, base: &str) -> Result<Vec<Stri
         .into_iter()
         .filter(|p| !before.contains(p))
         .collect())
+}
+
+/// Whether the checkout's committed source tree (`HEAD`'s) is still `base`'s.
+pub(crate) fn tree_unchanged(git: &Git, cwd: &Path, base: &str) -> Result<bool, FailureCode> {
+    let tree = |rev: &str| {
+        git.git(cwd, &["rev-parse", &format!("{rev}^{{tree}}")])
+            .map(|o| o.text().trim().to_string())
+    };
+    Ok(tree(base)? == tree("HEAD")?)
 }
 
 /// Whether the worktree's Git administration after the session is the one before it: still as the worker made it,
@@ -8574,33 +8595,35 @@ exit $fail
 
     // ------------------------------------------------------------------------------- the incident regression set
 
-    // Incident `blocked-final-message`: what counts as an agent saying it was blocked. Its own statement in the first
-    // or last paragraph, or a status line, by kind; never a phrase about the software it changed, a quoted error, code,
-    // a negation or a stop it says it got past.
+    // Incident `blocked-final-message`: what counts as an agent saying it was blocked. Its own first-person statement in
+    // the last paragraph, or a final status line, by kind; never a phrase about the software it changed or a reviewer's
+    // step, a quoted error, code, a negation, a stop it says it got past, or a status list that counts nothing blocked.
     #[test]
     fn a_blocked_final_message_is_read_conservatively_and_by_kind() {
         use super::BlockedKind::{Approval, Blocked, Denied};
         let blocked = [
             ("I'm blocked: the sandbox denied writes to src/.", Denied),
+            ("I could not proceed because the sandbox denied writes", Denied),
             (
                 "I could not make any changes because I don't have write access to the repository.",
                 Denied,
             ),
-            ("The workspace is read-only, so nothing was written.", Denied),
+            ("I was unable to write to src/: the workspace is read-only.", Denied),
             (
                 "Running the migration needs a decision.\n\nI need your approval to run `db migrate`.",
                 Approval,
             ),
             (
-                "Waiting for your input: which of the two APIs should the client use?",
+                "I'm waiting for your input: which of the two APIs should the client use?",
                 Approval,
             ),
+            ("I cannot proceed until you approve the schema change.", Approval),
             ("I cannot proceed without the staging credentials.", Blocked),
             (
                 "I wasn\u{2019}t able to complete the task: the build tool is missing.",
                 Blocked,
             ),
-            ("**Status: blocked**\n\nThe fixture server did not start.", Blocked),
+            ("The fixture server did not start.\n\n**Status: blocked**", Blocked),
             ("Summary\n\nBlocked: the vendored SDK is not in the checkout.", Blocked),
             (
                 "Read the code.\n\nLooked at the tests.\n\nI am unable to proceed until the schema is decided.",
@@ -8621,6 +8644,21 @@ exit $fail
             "If I need approval for the deploy later, the owner will be asked. The change is in place.",
             "Added a `waiting for input` state to the job view.",
             "Changed three files.\n\nI need your approval wording moved to the dialog.\n\nTests pass.",
+            // A blocked status line or statement that is not the final one.
+            "**Status: blocked**\n\nThe fixture server came up after a retry; the change is complete.",
+            "I cannot proceed without the schema, I thought.\n\nThen I found it in docs/; implemented and tested.",
+            // Each of these was a good run the classifier once failed.
+            "Runs awaiting approval now show a lock icon. All tests pass.",
+            "Added a guard so the worker cannot proceed without a lease.",
+            "- Status: blocked runs now show their reason",
+            "Grouped the job list by state.\n\n### Blocked\n- shows the reason\n- links the run",
+            "Added a test that the sandbox denied writes outside the worktree",
+            "Ready for review, please approve the merge",
+            "Changes made to handle the case where permission was denied by the API",
+            "QA results:\n- Passed: 12\n- Failed: 0\n- Blocked: 0",
+            "QA results: 12 passed.\n\nBlocked: 0",
+            "This task is blocked on nothing now; the change is in.",
+            "Done.\n\nStatus: blocked jobs are listed first",
         ];
         for text in done {
             assert_eq!(super::blocked_report(text), None, "{text}");
@@ -8628,15 +8666,14 @@ exit $fail
         assert_eq!(super::blocked_report(""), None);
     }
 
-    // Incident `blocked-final-message`: an implementation session that exits 0 while its final message says it was
-    // blocked fails with the reason, v1's category and the failure code of what stopped it, its own words kept; the
-    // same session with a finished message completes as before.
+    // Incident `blocked-final-message`: an implementation session that exits 0 and leaves its source tree its base's
+    // while its final message says it was blocked fails with the reason, v1's category and the failure code of what
+    // stopped it, its own words kept; the same session with a finished message completes as before.
     #[test]
     fn an_implementation_whose_final_message_says_it_was_blocked_is_a_failure() {
         let blocked = rig(
             Script {
-                write: vec![("feature.txt".into(), "half\n".into())],
-                text: "I'm blocked: the sandbox denied writes to the generated client. I need your approval to run \
+                text: "I could not write the generated client: the sandbox denied it. I need your approval to run \
                        the generator."
                     .into(),
                 session_id: Some(session_id()),
@@ -8644,12 +8681,14 @@ exit $fail
             },
             |_| {},
         );
+        let base = blocked.repo.head();
         let result = blocked.run(blocked.job("implement", json!({})));
         assert_eq!(result["ok"], false, "{result}");
         assert_eq!(result["error"], "agent_blocked");
         assert_eq!(result["data"]["failure"]["category"], "sandbox");
         assert_eq!(result["data"]["failure"]["reason"], "agent_blocked");
         assert_eq!(result["data"]["failure_code"], "env.sandbox_denied");
+        assert_eq!(result["data"]["git"]["head"], json!(base), "{result}");
         let summary = result["summary"].as_str().unwrap();
         assert!(
             summary.starts_with("The agent finished, but its final message says it was blocked"),
@@ -8687,6 +8726,62 @@ exit $fail
         );
         let result = done.run(done.job("implement", json!({})));
         assert_eq!(result["ok"], true, "{result}");
+    }
+
+    // Incident `blocked-final-message`: an implementation that changed its source tree goes on to test and review,
+    // which judge the change, whatever its final message says: none of these good runs fails as blocked, nor does a
+    // changed tree whose message says it was blocked. With its tree unchanged, each good run still finishes, and the
+    // one real statement of being blocked fails.
+    #[test]
+    fn an_implementation_that_changed_its_tree_is_judged_by_test_and_review_not_its_final_message() {
+        let good = [
+            "Runs awaiting approval now show a lock icon. All tests pass.",
+            "Added a guard so the worker cannot proceed without a lease.",
+            "- Status: blocked runs now show their reason",
+            "Grouped the job list by state.\n\n### Blocked\n- shows the reason\n- links the run",
+            "Added a test that the sandbox denied writes outside the worktree",
+            "Ready for review, please approve the merge",
+            "Changes made to handle the case where permission was denied by the API",
+            "QA results:\n- Passed: 12\n- Failed: 0\n- Blocked: 0",
+        ];
+        let real = "I could not proceed because the sandbox denied writes";
+        let run = |text: &str, write: bool| {
+            let rig = rig(
+                Script {
+                    write: if write {
+                        vec![("feature.txt".into(), "done\n".into())]
+                    } else {
+                        Vec::new()
+                    },
+                    text: text.into(),
+                    session_id: Some(session_id()),
+                    ..Script::default()
+                },
+                |_| {},
+            );
+            let base = rig.repo.head().to_string();
+            let result = rig.run(rig.job("implement", json!({})));
+            (result, base)
+        };
+        for text in good.iter().chain([&real]) {
+            let (result, base) = run(text, true);
+            assert_eq!(result["ok"], true, "{text}: {result}");
+            assert_ne!(result["data"]["git"]["head"], json!(base), "{text}: the change is kept");
+        }
+        for text in good {
+            let (result, _) = run(text, false);
+            assert_eq!(result["ok"], true, "{text}: {result}");
+        }
+        let (result, _) = run(real, false);
+        assert_eq!(
+            (
+                result["ok"].clone(),
+                result["error"].clone(),
+                result["data"]["failure_code"].clone()
+            ),
+            (json!(false), json!("agent_blocked"), json!("env.sandbox_denied")),
+            "{result}"
+        );
     }
 
     // Incident `unchanged-base` (flag `ChangeRequired`): with the claim's `change_required`, an implementation whose
