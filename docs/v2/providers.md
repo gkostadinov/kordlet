@@ -350,7 +350,8 @@ The route, in this order:
 
 1. A `model_providers` entry with the `concierge` role, local before metered, on a key the controller holds. This route
    is used only when the controller's custody check says `isolated`. On a `shared_user` host, or before the first
-   check, it is skipped and the reason says so.
+   check, it is skipped and the reason says so. A project whose privacy list does not name the provider is withheld
+   from the digest and the tools.
 2. Model calls on a worker's login (`[policy.model_calls]`). Each turn is one `answer` call: a fresh, empty directory,
    no repository, no tools. The controller runs the read-only tools between calls. A project whose privacy list does
    not allow the harness is withheld from the digest and the tools.

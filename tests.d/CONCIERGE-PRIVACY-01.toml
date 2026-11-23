@@ -1,0 +1,5 @@
+# Rust tests added by work package CONCIERGE-PRIVACY-01 (the concierge's provider route withholds a project whose privacy list does not name the provider, as the worker-login route does), per crate; counted on every Unix platform.
+package = "CONCIERGE-PRIVACY-01"
+
+[added]
+kordlet-api = 1

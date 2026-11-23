@@ -205,7 +205,8 @@ async fn a_provider_key_answers_t1_under_the_card_only_where_custody_is_isolated
     .unwrap();
     let (_dir, state, router) = rig(json!({"model_providers": {"local": {"preset": "openai-compatible",
         "endpoint": server.url(), "model": "small", "roles_allowed": ["concierge"],
-        "loopback_unauthenticated": true}}}));
+        "loopback_unauthenticated": true}},
+        "projects": {"demo": {"archive_privacy": ["local"]}}}));
     state
         .controller
         .record_custody(check(CustodyIsolation::SharedUser))
@@ -268,5 +269,43 @@ async fn a_provider_key_answers_t1_under_the_card_only_where_custody_is_isolated
             .queued_steps()
             .iter()
             .all(|s| s.stage() != "model_call")
+    );
+}
+
+// A project whose privacy list does not name the concierge's provider is withheld on the provider route too: the tool
+// that reads its run answers nothing about it, so its material never reaches the provider.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_that_does_not_allow_the_provider_is_withheld_from_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let call = |name: &str, args: Value| {
+        json!({"status": 200, "body": {"choices": [{"finish_reason": "tool_calls", "message": {"content": null,
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": name,
+            "arguments": args.to_string()}}]}}], "usage": {"prompt_tokens": 500, "completion_tokens": 20}}})
+    };
+    let server = ForgeServer::start(
+        &dir.path().join("provider"),
+        &json!({"script": [{"match": "POST /v1/chat/completions", "responses": [
+            call("explain_wait", json!({"run_id": "run-1"})),
+            call("answer", json!({"text": "Nothing to say.", "chips": []})),
+        ]}]}),
+    )
+    .unwrap();
+    let (_dir, state, router) = rig(json!({"model_providers": {"local": {"preset": "openai-compatible",
+        "endpoint": server.url(), "model": "small", "roles_allowed": ["concierge"],
+        "loopback_unauthenticated": true}},
+        "projects": {"demo": {"archive_privacy": ["codex"]}}}));
+    state.controller.record_custody(check(CustodyIsolation::Isolated)).await;
+    let (_, _, body) = get(&router, "/api/v2/ask?q=what%20is%20next%3F", true).await;
+    assert!(names(&events(&body)).contains(&"t1.answer"), "{body}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let sent = format!("{} {}", requests[0].body["messages"], requests[1].body["messages"]);
+    assert!(
+        !sent.contains("Add CSV export"),
+        "the project's card title never reached the provider: {sent}"
+    );
+    assert!(
+        !sent.contains("dependencies"),
+        "the withheld run's wait was not explained: {sent}"
     );
 }

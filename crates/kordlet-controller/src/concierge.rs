@@ -1362,13 +1362,23 @@ impl Concierge {
         match &route {
             Route::Api { .. } => {
                 let provider = api_provider(&config.domain)?;
+                let provider_id = provider.id.clone();
                 let model = HttpModel::new(provider, self.grant.clone(), Some(self.runtime.clone()))?;
                 emit(Frame::Started { route: route.to_json() });
+                // A project's material reaches the provider only when its privacy list allows that provider, as on the
+                // worker-login route and in the atlas reader.
+                let privacy: Mutex<BTreeMap<String, bool>> = Mutex::default();
+                let allowed = |project: &str| {
+                    let mut known = privacy.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *known.entry(project.to_string()).or_insert_with(|| {
+                        crate::memory_svc::atlas_privacy(&*live, &config.domain, project).contains(&provider_id)
+                    })
+                };
                 session(
                     &ApiTurns::new(model),
                     &*live,
                     &q,
-                    &|_| true,
+                    &allowed,
                     MAX_TURNS,
                     Instant::now() + API_DEADLINE,
                     emit,
