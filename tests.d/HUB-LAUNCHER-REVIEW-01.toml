@@ -1,0 +1,5 @@
+# Rust tests added by work package HUB-LAUNCHER-REVIEW-01 (review of the local launcher: through a gateway, the remote shell's 127 or 126 for a kordlet missing or not executable there is the controller path doing nothing, so a read or append verb reaches the share once and an exclusive one exits 3), per crate; counted on Unix. See docs/v2/README.md.
+package = "HUB-LAUNCHER-REVIEW-01"
+
+[added]
+kordlet-hub = 1

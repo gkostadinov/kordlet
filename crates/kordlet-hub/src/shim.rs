@@ -27,7 +27,8 @@
 //! verb although the controller could answer it. [`render_launcher`] produces the standard-library Python file that
 //! replaces each machine's local launcher, from `packaging/hub/agent_hub_launcher.py.in`. It reads the machine's
 //! existing `agent-hub-config.json` unchanged and sends every verb first to `kordlet hub` in controller mode, on the
-//! machine itself or on its ssh gateway. Only when that call did nothing (exit 75, or kordlet cannot be started) does
+//! machine itself or on its ssh gateway. Only when that call did nothing (exit 75, or kordlet cannot be started: on the
+//! gateway, the remote shell's 127 or 126 for a kordlet missing or not executable there) does
 //! a read or append verb run the share's entry point, and only when the share is reachable (its entry point and its
 //! channel marker are files, probed in a child process so a hung mount cannot hang the caller); an exclusive verb,
 //! or one the launcher cannot classify, exits 3. Any other answer is the answer. The whole call keeps the 20-second
@@ -787,6 +788,48 @@ sys.exit(subprocess.call(["/bin/sh", "-c", sys.argv[-1]]))
             (3, String::new(), UNAVAILABLE_LINE.to_string())
         );
         assert!(!m.legacy_ran() && !m.root().exists());
+    }
+
+    // kordlet missing on the gateway (the remote `env` exits 127) or there but not executable (126) ran no verb: a read
+    // or append verb then reaches the share once, as with kordlet absent on this machine, and an exclusive one exits 3;
+    // the remote shell's 127 or 126 never comes back as the answer. kordlet itself never exits 127 or 126.
+    #[cfg(unix)]
+    #[test]
+    fn kordlet_missing_or_broken_on_the_gateway_is_the_controller_path_doing_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        if !python() {
+            eprintln!("skipped: python3 not available");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("kordlet-not-executable");
+        std::fs::write(&broken, KORDLET_HUB).unwrap();
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let missing = dir.path().join("no-kordlet-here");
+        for kordlet in [&missing, &broken] {
+            let m = Machine::new(Via::Gateway, "ssh", 20, Some(&kordlet.to_string_lossy()));
+            for verb in [&["tasks"][..], &["send", "--agent", "a1", "--to", "all", "--text", "x"]] {
+                let (code, out, err) = m.call(verb, &[]);
+                assert_eq!(code, 0, "{kordlet:?} {verb:?}: {err}");
+                assert!(
+                    out.contains("\"prog\": \"agent_hub.py\""),
+                    "{kordlet:?} {verb:?}: {out}"
+                );
+                assert!(!out.contains("\"kordlet\""), "{out}");
+                assert!(m.legacy_ran(), "{kordlet:?} {verb:?} reached the share");
+                m.forget_legacy();
+            }
+            let (code, out, err) = m.call(&["claim", "--agent", "a1", "--task", "t"], &[]);
+            assert_eq!(
+                (code, out.as_str(), err.as_str()),
+                (3, "", UNAVAILABLE_LINE),
+                "{kordlet:?}"
+            );
+            assert!(
+                !m.legacy_ran(),
+                "{kordlet:?}: an exclusive verb never reaches the share"
+            );
+        }
     }
 
     #[test]

@@ -4,7 +4,8 @@
 Installed on each machine as its local launcher, beside agent-hub-config.json ({machine, transport, root, gateway?,
 ssh?}), which it reads unchanged. A verb goes to the controller first: `kordlet hub` in controller mode, on this
 machine or, through the ssh gateway of the configuration, on the gateway. Only when that call did nothing (kordlet
-exited 75: no controller configured, the controller cannot be reached, or kordlet cannot be started) does a read or
+exited 75: no controller configured, the controller cannot be reached, or kordlet cannot be started, here or on the
+gateway, where the remote shell exits 127 or 126 for a kordlet that is missing or not executable) does a read or
 append verb run the share's bin/agent_hub.py as before, and only when the share is reachable; an exclusive verb, or
 one this file cannot classify, then exits 3, because a claim or lock made on the share would be made behind the
 controller's back. Any other answer of kordlet is the answer: a verb is never run twice. The whole call is bounded
@@ -33,6 +34,8 @@ CLASSES = {
 }
 NOTHING_DONE = 75
 SSH_FAILED = 255
+# What `env` exits with on the gateway when it cannot start kordlet there: not found, found but not executable.
+UNSTARTABLE = (127, 126)
 UNAVAILABLE = "Agent channel unavailable after 20 seconds. Continue independent work; do not create a local queue."
 SSH_OPTIONS = ["-n", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no", "-o",
                "ConnectTimeout=5", "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2"]
@@ -105,6 +108,9 @@ def controller(config, args, deadline):
     if result[0] == "done" and result[1] == SSH_FAILED:
         # The gateway did not answer; the share is reached through it too.
         return ("late",)
+    if result[0] == "done" and result[1] in UNSTARTABLE:
+        # kordlet could not be started on the gateway, so no verb ran: the same as kordlet absent on this machine.
+        return ("unstarted",)
     return result
 
 
