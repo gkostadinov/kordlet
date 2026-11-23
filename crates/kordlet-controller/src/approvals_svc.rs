@@ -559,6 +559,14 @@ impl CustodyDriver {
                 match status.as_str() {
                     "pending" => false,
                     "accepted" => self.send(w, targets, key),
+                    "consumed" => {
+                        let reason = format!(
+                            "{}'s approval was used by a permit whose effect was not written down, so nothing was \
+                             performed; retry the card to ask for a new one",
+                            label(&w.payload)
+                        );
+                        self.update(w, json!({"kind": "failed", "reason": reason})).is_ok()
+                    }
                     other => {
                         let reason = format!("{} was not approved ({other})", label(&w.payload));
                         self.update(w, json!({"kind": "failed", "reason": reason})).is_ok()
