@@ -1014,6 +1014,7 @@ impl RouteAttester {
                     tools: Default::default(),
                     project_missing_tools: Default::default(),
                     cli_version: None,
+                    bypass: false,
                     at: now_s,
                 })
                 .collect(),
@@ -1437,6 +1438,9 @@ pub fn advertise(
         "local_harness_profiles": {},
         "evidence_answers": cfg.evidence_answers(),
         "interactive_lane": cfg.interactive_lane(),
+        // RUN-MODE-01: the machine's configured run mode, so the controller, the scheduler and the Machines page know it
+        // before any owner override.
+        "run_mode": cfg.run_mode(),
         "version": version,
         "private_history": private_history,
         // The owner's enrollment names the machine whose archive this worker reads; v1 sends it whenever private
@@ -2463,6 +2467,7 @@ pub(crate) mod tests {
                         net_isolation: None,
                         key_file_mode: None,
                         cli_version: None,
+                        bypass: false,
                     })
                     .collect()
             }),
@@ -2536,6 +2541,7 @@ pub(crate) mod tests {
                         net_isolation: None,
                         key_file_mode: None,
                         cli_version: probe_versions.lock().unwrap().get(&r.provider).cloned(),
+                        bypass: false,
                     })
                     .collect()
             }),
@@ -2667,6 +2673,7 @@ pub(crate) mod tests {
                         net_isolation: None,
                         key_file_mode: None,
                         cli_version: None,
+                        bypass: false,
                     })
                     .collect()
             }),
@@ -2724,6 +2731,7 @@ pub(crate) mod tests {
                         net_isolation: None,
                         key_file_mode: None,
                         cli_version: None,
+                        bypass: false,
                     })
                     .collect()
             }),

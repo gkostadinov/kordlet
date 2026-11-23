@@ -76,6 +76,13 @@ A worker has its own configuration, created by `kordlet worker import-v1` from a
 from [`examples/worker.example.toml`](../../examples/worker.example.toml). It names the controller, its token file,
 its state directory, the harnesses it runs and the project roots it serves.
 
+`run_mode` says how the machine runs its agents: `"system"` (the default: each project as its enrollment says, with
+Kordlet's OS profile and the permission profiles) or `"bypass"` (every stage of every project unconfined, each CLI in
+its bypass permission mode; stages that need Kordlet's sandbox go to a machine in system mode). The older
+`sandbox_default` is still read: `"bypass"` means `run_mode = "bypass"` for the whole machine and `"sandboxed"` means
+`"system"`; the two may not disagree. The owner can switch a machine from the Machines page, which wins until cleared
+and reaches the worker with its next job. See [security](security.md#execution-security).
+
 ## MCP clients
 
 `kordlet mcp --config <client.json>` is a stdio MCP server for Claude Code, Codex and other MCP clients:

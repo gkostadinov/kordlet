@@ -82,8 +82,14 @@ pub struct WorkerConfig {
     /// The worker's own runtime preflight settings: a bool or an object (`enabled`, search paths, pins).
     #[serde(default)]
     pub runtime_preflight: Value,
-    /// What an enrollment that names no `sandbox` gets: `"bypass"` (no OS profile, secrets still stripped) or
-    /// `"sandboxed"` (Kordlet's OS profile; the default).
+    /// How the machine runs its sessions (RUN-MODE-01): `"bypass"` (every stage of every project unconfined, each
+    /// CLI in its bypass permission mode, secrets still stripped) or `"system"` (each enrollment's `sandbox` and the
+    /// permission profiles; the default). The owner can switch a machine from mission control; that override wins
+    /// until it is cleared. Absent, `sandbox_default` decides.
+    #[serde(default)]
+    pub run_mode: Option<String>,
+    /// The older name of `run_mode`, kept for existing configurations: `"bypass"` is `run_mode = "bypass"` (the whole
+    /// machine), `"sandboxed"` is `run_mode = "system"`.
     #[serde(default)]
     pub sandbox_default: Option<String>,
     /// Self-update from the controller's release channel (`kordlet_worker::update`); off when absent.
@@ -250,6 +256,17 @@ impl WorkerConfig {
         {
             return err("sandbox_default must be \"bypass\" or \"sandboxed\"");
         }
+        if let Some(mode) = &self.run_mode
+            && mode != "bypass"
+            && mode != "system"
+        {
+            return err("run_mode must be \"bypass\" or \"system\"");
+        }
+        if let (Some(mode), Some(old)) = (&self.run_mode, &self.sandbox_default)
+            && (mode == "bypass") != (old == "bypass")
+        {
+            return err("run_mode and sandbox_default disagree; keep run_mode only");
+        }
         if let Some(release) = &self.release {
             if kordlet_secrets::sign::PublicKey::from_hex(&release.public_key).is_none() {
                 return err("release.public_key must be 64 hex characters");
@@ -382,6 +399,17 @@ impl WorkerConfig {
     /// The owner opted this worker in to model calls.
     pub fn model_calls(&self) -> bool {
         self.model_calls == Value::Bool(true)
+    }
+
+    /// The machine's configured run mode (RUN-MODE-01): `run_mode`, else the older `sandbox_default` (`"bypass"` is the
+    /// whole machine in bypass mode), else `system`.
+    pub fn run_mode(&self) -> &'static str {
+        let bypass = match (&self.run_mode, &self.sandbox_default) {
+            (Some(mode), _) => mode == "bypass",
+            (None, Some(old)) => old == "bypass",
+            (None, None) => false,
+        };
+        if bypass { "bypass" } else { "system" }
     }
 
     /// The interactive lane serves only context-only answers, so it needs evidence answers.
@@ -620,6 +648,33 @@ mod tests {
             m.insert("sandbox_default".into(), Value::from(value));
             assert_eq!(parse(m).is_ok(), ok, "{value}");
         }
+    }
+
+    // RUN-MODE-01: `run_mode` names the machine's mode; the live configurations' `sandbox_default = "bypass"` still
+    // means the whole machine in bypass mode, and the two may not disagree.
+    #[test]
+    fn the_run_mode_is_bypass_or_system_and_sandbox_default_keeps_its_meaning() {
+        assert_eq!(parse(base()).unwrap().run_mode(), "system");
+        let with = |pairs: &[(&str, &str)]| {
+            let mut m = base();
+            for (k, v) in pairs {
+                m.insert((*k).into(), Value::from(*v));
+            }
+            parse(m)
+        };
+        assert_eq!(with(&[("sandbox_default", "bypass")]).unwrap().run_mode(), "bypass");
+        assert_eq!(with(&[("sandbox_default", "sandboxed")]).unwrap().run_mode(), "system");
+        assert_eq!(with(&[("run_mode", "bypass")]).unwrap().run_mode(), "bypass");
+        assert_eq!(with(&[("run_mode", "system")]).unwrap().run_mode(), "system");
+        assert_eq!(
+            with(&[("run_mode", "bypass"), ("sandbox_default", "bypass")])
+                .unwrap()
+                .run_mode(),
+            "bypass"
+        );
+        assert!(with(&[("run_mode", "sandboxed")]).is_err());
+        let disagree = with(&[("run_mode", "system"), ("sandbox_default", "bypass")]).unwrap_err();
+        assert!(disagree.0.contains("disagree"), "{}", disagree.0);
     }
 
     // Replays run in directories outside everything their sessions' profile denies; a dedicated user is attested only

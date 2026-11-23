@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
-use super::argv::{self, ArgvSpec, Transport, effective_mode};
+use super::argv::{self, ArgvSpec, Transport};
 use super::map::{ClaudeMapper, child_of, rate_limit, result_is_error};
 use crate::attest::{AttestProbe, Attestation};
 use crate::contract::{
@@ -267,6 +267,8 @@ struct Ctx {
     envelope: Option<kordlet_kit::hooks::Envelope>,
     /// `TokenDeltas`: the CLI writes its partial messages (`--include-partial-messages`).
     partial_messages: bool,
+    /// The machine runs in bypass mode (`SessionSpec::machine_bypass`).
+    machine_bypass: bool,
     /// Told the leader of each process the session starts (`ExecutorConfig::on_spawn`).
     on_spawn: crate::registry::SpawnObserver,
 }
@@ -1331,7 +1333,7 @@ impl ClaudeCli {
         {
             return Some("Only a provider session of a steerable stage can be resumed".into());
         }
-        let mode = effective_mode(&spec.stage, spec.sandbox);
+        let mode = argv::session_mode(&spec.stage, spec.sandbox, spec.machine_bypass);
         if !self.spec.supports_sandbox(mode) {
             return Some("the requested sandbox mode is not supported".into());
         }
@@ -1435,7 +1437,7 @@ impl Executor for ClaudeCli {
                 .map_err(|_| code(FailureClass::Env, "tool_missing"))?;
             let program = native_launcher(&binary, &cli.binary, cfg.binary.is_some(), cfg!(windows))?;
             let stage = spec.stage.clone();
-            let mode = effective_mode(&stage, spec.sandbox);
+            let mode = argv::session_mode(&stage, spec.sandbox, spec.machine_bypass);
             // The probes: a context-only answer and brainstorming fail closed before any model call.
             let runner = &*self.opts.probes;
             match stage.as_str() {
@@ -1491,6 +1493,7 @@ impl Executor for ClaudeCli {
                 cli,
                 envelope: crate::registry::session_envelope(cfg.permission_envelope.as_ref(), &cwd_text),
                 partial_messages: cfg.token_deltas && stage != "evidence_answer",
+                machine_bypass: spec.machine_bypass,
                 on_spawn: cfg.on_spawn.clone(),
             };
             // A resumed session continues the turn count of its provider session: it starts at turn 1.
@@ -1796,6 +1799,7 @@ fn argv_spec<'a>(ctx: &'a Ctx, session_id: Option<&'a str>, resume: Option<&'a s
         inherit_permission: ctx.inherit_permission,
         permission_prompts: ctx.envelope.is_some(),
         partial_messages: ctx.partial_messages,
+        machine_bypass: ctx.machine_bypass,
     }
 }
 
@@ -2020,6 +2024,7 @@ mod kit_args_tests {
             inherit_permission: false,
             permission_prompts: false,
             partial_messages: false,
+            machine_bypass: false,
         })
         .unwrap()
     }

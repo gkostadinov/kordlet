@@ -105,6 +105,9 @@ pub struct SessionSpec {
     /// driver that checks a session's evidence itself (the API loop) demands that the session ran one of them; the CLI
     /// drivers leave it to the stages after the session. Empty when the phase has none.
     pub checks: Vec<Vec<String>>,
+    /// The machine runs in bypass mode (RUN-MODE-01): a session asked to run unconfined does, a read-only stage included
+    /// (`crate::claude::argv::session_mode`). Off, every driver keeps its read-only stages read-only.
+    pub machine_bypass: bool,
     /// The learning fields of the session (rule R9), filled by the caller with everything it knows and `Unknown`
     /// elsewhere. A driver emits it as `ExecEvent::SessionStarted` after filling what only it knows.
     pub start: SessionStart,
@@ -127,6 +130,7 @@ impl SessionSpec {
             steer_cap: MAX_STEERING_TURNS,
             deadline: None,
             checks: Vec::new(),
+            machine_bypass: false,
             start: unknown_start(),
         }
     }

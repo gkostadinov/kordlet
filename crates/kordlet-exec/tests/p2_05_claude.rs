@@ -1091,6 +1091,7 @@ cat >/dev/null
                 inherit_permission: false,
                 permission_prompts: false,
                 partial_messages: false,
+                machine_bypass: false,
             };
             let provider = build(&mk(SandboxLayer::ProviderTool)).unwrap();
             let os = build(&mk(SandboxLayer::KordletOs)).unwrap();

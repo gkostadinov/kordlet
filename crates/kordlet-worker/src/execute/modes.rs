@@ -469,9 +469,139 @@ pub struct NodeSandbox {
     pub provider_tool_attested: bool,
     /// The node can apply Kordlet's OS profile.
     pub kordlet_os_supported: bool,
-    /// The worker's `sandbox_default = "bypass"`: an enrollment that names no `sandbox` runs like an imported one
-    /// (no OS profile, the stripped environment). The owner's own machines use it; the public example does not.
-    pub default_bypass: bool,
+    /// The machine runs in bypass mode (RUN-MODE-01, [`MachineRunMode`]): every session of every enrollment runs
+    /// unconfined, with its CLI's bypass permission mode, a read-only stage included, and the stripped environment;
+    /// a stage that needs Kordlet's OS profile (a model call's workspace, a native enrollment's context-only answer,
+    /// an API-loop session) is refused with the reason. The owner's own machines use it; the public example does not.
+    pub machine_bypass: bool,
+}
+
+/// How a machine runs its sessions (RUN-MODE-01): `bypass` (the whole machine unconfined, the CLIs in their bypass
+/// permission modes) or `system` (each enrollment's `sandbox` and the permission profiles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunMode {
+    Bypass,
+    System,
+}
+
+impl RunMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunMode::Bypass => "bypass",
+            RunMode::System => "system",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<RunMode> {
+        match text {
+            "bypass" => Some(RunMode::Bypass),
+            "system" => Some(RunMode::System),
+            _ => None,
+        }
+    }
+}
+
+/// The claim key that carries the owner's run mode for this machine (`kordlet_domain::claim::RUN_MODE_KEY`): present
+/// only while the owner has set one from mission control.
+pub const RUN_MODE_KEY: &str = "machine_run_mode";
+
+/// The machine's run mode as the worker applies it: its configured default (`run_mode`, or the older
+/// `sandbox_default`) and the owner's override, which the controller sends with every claim while one is set
+/// ([`RUN_MODE_KEY`]). Each claim replaces what the previous one said, so the owner's change reaches the next session
+/// without a restart, and a claim without the key puts the machine back on its configured default.
+#[derive(Debug)]
+pub struct MachineRunMode {
+    default: std::sync::atomic::AtomicU8,
+    owner: std::sync::atomic::AtomicU8,
+}
+
+const MODE_NONE: u8 = 0;
+const MODE_BYPASS: u8 = 1;
+const MODE_SYSTEM: u8 = 2;
+
+fn mode_code(mode: Option<RunMode>) -> u8 {
+    match mode {
+        None => MODE_NONE,
+        Some(RunMode::Bypass) => MODE_BYPASS,
+        Some(RunMode::System) => MODE_SYSTEM,
+    }
+}
+
+impl Default for MachineRunMode {
+    fn default() -> Self {
+        MachineRunMode::new(RunMode::System)
+    }
+}
+
+impl MachineRunMode {
+    pub fn new(default: RunMode) -> MachineRunMode {
+        MachineRunMode {
+            default: std::sync::atomic::AtomicU8::new(mode_code(Some(default))),
+            owner: std::sync::atomic::AtomicU8::new(MODE_NONE),
+        }
+    }
+
+    /// Sets the configured default.
+    pub fn set_default(&self, mode: RunMode) {
+        self.default
+            .store(mode_code(Some(mode)), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Takes the owner's override a claim carries (none when the claim has no [`RUN_MODE_KEY`]; a value that is not a
+    /// run mode is no override either).
+    pub fn observe(&self, claim: &Value) {
+        let owner = claim.get(RUN_MODE_KEY).and_then(Value::as_str).and_then(RunMode::parse);
+        self.owner.store(mode_code(owner), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The configured default.
+    pub fn default_mode(&self) -> RunMode {
+        match self.default.load(std::sync::atomic::Ordering::SeqCst) {
+            MODE_BYPASS => RunMode::Bypass,
+            _ => RunMode::System,
+        }
+    }
+
+    /// The mode the next session runs in: the owner's override, else the configured default.
+    pub fn effective(&self) -> RunMode {
+        match self.owner.load(std::sync::atomic::Ordering::SeqCst) {
+            MODE_BYPASS => RunMode::Bypass,
+            MODE_SYSTEM => RunMode::System,
+            _ => self.default_mode(),
+        }
+    }
+}
+
+/// Why a stage does not run on a machine in bypass mode: it needs Kordlet's OS profile, which bypass leaves off.
+pub fn bypass_refusal(what: &str) -> String {
+    format!(
+        "This machine runs in bypass mode, and {what} runs only under Kordlet's OS sandbox: it runs on a machine in \
+         system mode (the owner switches the mode on the Machines page)"
+    )
+}
+
+/// The permission mode a session of `harness` and `stage` runs in on a machine in bypass mode: the harness's bypass
+/// mode (Claude Code's `bypass_permissions`, full access for Codex, omp and Paseo) for every stage, the read-only
+/// ones included; a context-only answer keeps its strict tool-free mode. `Err` for what never runs unconfined: an
+/// API-loop session and a model call's workspace.
+pub fn machine_permission_mode(harness: &str, stage: &str) -> Result<String, String> {
+    if default_permission_mode(harness).is_none() {
+        return Err("Unsupported permission harness".into());
+    }
+    if stage == kordlet_types::model_call::STAGE {
+        return Err(bypass_refusal("a model call's workspace"));
+    }
+    if harness == "api-loop" {
+        return Err(bypass_refusal("an API-loop session"));
+    }
+    if stage == "evidence_answer" {
+        return Ok(if harness == "claude" { "plan" } else { "read_only" }.into());
+    }
+    Ok(match harness {
+        "claude" => "bypass_permissions",
+        _ => "full_access",
+    }
+    .into())
 }
 
 /// How one session is confined.
@@ -519,9 +649,40 @@ pub fn session_sandbox(
         EnvSpec::InheritStrippedWith { pass }
     };
     let declared = local.get("sandbox").and_then(Value::as_str);
-    // Only the enrollment (or the worker's default for undeclared ones) unconfines: the permission mode comes from the
-    // controller's harness profile, so on its own it may not lift the sandbox.
-    let bypass = declared == Some("bypass") || ((imported || node.default_bypass) && declared.is_none());
+    // On a machine in bypass mode every session runs unconfined, whatever its enrollment declares, except what needs
+    // Kordlet's profile to read only what it is given: a model call's workspace and a native enrollment's
+    // context-only answer are refused here, never run without it.
+    if node.machine_bypass {
+        if stage == kordlet_types::model_call::STAGE {
+            return Err(bypass_refusal("a model call's workspace"));
+        }
+        if stage == "evidence_answer" && !imported {
+            return Err(bypass_refusal("a context-only answer"));
+        }
+        let mode = if stage == "evidence_answer" {
+            mode
+        } else {
+            SandboxMode::Bypass
+        };
+        return Ok(SessionSandbox {
+            layer: SandboxLayer::None,
+            profile: None,
+            env,
+            label: format!(
+                "none:{}",
+                if mode == SandboxMode::Bypass {
+                    "bypass"
+                } else {
+                    "read_only"
+                }
+            ),
+            mode,
+            app_root: None,
+        });
+    }
+    // Only the enrollment (or v1's import) unconfines: the permission mode comes from the controller's harness
+    // profile, so on its own it may not lift the sandbox.
+    let bypass = declared == Some("bypass") || (imported && declared.is_none());
     let mode = if mode == SandboxMode::Bypass && !bypass {
         SandboxMode::WorkspaceWrite
     } else {
@@ -2014,12 +2175,11 @@ pub fn sweep_session_places(state: &Path) -> usize {
 /// locale, temporary directory, what Windows needs), the names the enrollment declares in `allow_env` and `pass_env`,
 /// and, applied later by the caller, the job's own variables. Never a provider key, even when declared.
 ///
-/// `env` is what [`session_sandbox`] chose; it is returned unchanged for an imported enrollment, for an undeclared
-/// enrollment on a worker whose default is `bypass` (it runs like an imported one), and for an owner-marked full
-/// inheritance (`InheritFull`, badged): those keep the stripped (or full) environment.
+/// `env` is what [`session_sandbox`] chose; it is returned unchanged for an imported enrollment, for every enrollment
+/// on a machine in bypass mode (it runs like an imported one), and for an owner-marked full inheritance
+/// (`InheritFull`, badged): those keep the stripped (or full) environment.
 pub fn allowlisted_env(local: &Value, imported: bool, node: NodeSandbox, env: EnvSpec) -> EnvSpec {
-    let undeclared = local.get("sandbox").and_then(Value::as_str).is_none();
-    if imported || (node.default_bypass && undeclared) || matches!(env, EnvSpec::InheritFull) {
+    if imported || node.machine_bypass || matches!(env, EnvSpec::InheritFull) {
         return env;
     }
     let mut names: Vec<String> = Vec::new();
@@ -2307,7 +2467,7 @@ mod tests {
             NodeSandbox {
                 provider_tool_attested: false,
                 kordlet_os_supported: true,
-                default_bypass: false,
+                machine_bypass: false,
             },
         )
         .unwrap();
@@ -2325,24 +2485,29 @@ mod tests {
         let os = NodeSandbox {
             provider_tool_attested: false,
             kordlet_os_supported: true,
-            default_bypass: false,
+            machine_bypass: false,
         };
         let local = json!({"allow_env": ["DEMO_REGION", " "], "pass_env": ["DEMO_TOKEN", "demo_region"]});
         let stripped = EnvSpec::stripped(vec!["DEMO_TOKEN".into()]);
         let env = allowlisted_env(&local, false, os, stripped.clone());
         assert_eq!(env, EnvSpec::Allowlist(vec!["DEMO_REGION".into(), "DEMO_TOKEN".into()]));
         assert_eq!(allowlisted_env(&local, true, os, stripped.clone()), stripped);
-        let bypass_default = NodeSandbox {
-            default_bypass: true,
+        // A machine in bypass mode keeps the stripped environment for every enrollment, a declared one too.
+        let bypass_machine = NodeSandbox {
+            machine_bypass: true,
             ..os
         };
         assert_eq!(
-            allowlisted_env(&local, false, bypass_default, stripped.clone()),
+            allowlisted_env(&local, false, bypass_machine, stripped.clone()),
             stripped
         );
         let declared = json!({"sandbox": "kordlet_os", "allow_env": ["DEMO_REGION"]});
         assert_eq!(
-            allowlisted_env(&declared, false, bypass_default, stripped.clone()),
+            allowlisted_env(&declared, false, bypass_machine, stripped.clone()),
+            stripped
+        );
+        assert_eq!(
+            allowlisted_env(&declared, false, os, stripped.clone()),
             EnvSpec::Allowlist(vec!["DEMO_REGION".into()])
         );
         assert_eq!(
@@ -2370,40 +2535,84 @@ mod tests {
         );
     }
 
+    // RUN-MODE-01: a machine in bypass mode runs every session of every enrollment unconfined, a read-only stage in the
+    // bypass mode too and whatever the enrollment declares; what needs Kordlet's profile is refused with the reason.
     #[test]
-    fn a_bypass_default_lets_an_undeclared_native_enrollment_run_unconfined() {
+    fn a_bypass_machine_runs_every_enrollment_and_stage_unconfined_and_refuses_what_needs_the_profile() {
         let ws = Path::new("/tmp/kordlet-demo-ws");
         let node = NodeSandbox {
-            default_bypass: true,
+            machine_bypass: true,
+            kordlet_os_supported: true,
             ..NodeSandbox::default()
         };
-        let s = session_sandbox(
+        for local in [
+            serde_json::json!({}),
+            serde_json::json!({"sandbox": "kordlet_os"}),
+            serde_json::json!({"sandbox": "sandboxed"}),
+        ] {
+            for (stage, mode) in [
+                ("implement", SandboxMode::WorkspaceWrite),
+                ("implement", SandboxMode::Bypass),
+                ("plan", SandboxMode::Bypass),
+                ("review", SandboxMode::ReadOnly),
+            ] {
+                let s = session_sandbox(&local, false, stage, mode, ws, vec![], node).expect("bypass machine");
+                assert_eq!(
+                    (s.layer, s.mode),
+                    (SandboxLayer::None, SandboxMode::Bypass),
+                    "{local} {stage}"
+                );
+                assert!(s.profile.is_none());
+                assert_eq!(s.label, "none:bypass");
+                assert!(matches!(s.env, EnvSpec::InheritStripped));
+            }
+        }
+        for (stage, imported) in [(kordlet_types::model_call::STAGE, false), ("evidence_answer", false)] {
+            let refused = session_sandbox(
+                &serde_json::json!({}),
+                imported,
+                stage,
+                SandboxMode::ReadOnly,
+                ws,
+                vec![],
+                node,
+            )
+            .unwrap_err();
+            assert!(
+                refused.contains("bypass mode") && refused.contains("system mode"),
+                "{refused}"
+            );
+        }
+        // An imported enrollment's context-only answer never needed the profile: it keeps its tool-free read-only mode.
+        let imported = session_sandbox(
             &serde_json::json!({}),
-            false,
-            "implement",
-            SandboxMode::WorkspaceWrite,
+            true,
+            "evidence_answer",
+            SandboxMode::ReadOnly,
             ws,
             vec![],
             node,
         )
-        .expect("bypass by default");
-        assert_eq!(s.layer, SandboxLayer::None);
-        assert!(matches!(s.env, EnvSpec::InheritStripped));
-        // An enrollment that names a sandbox keeps it, and an unconfinable one is still refused.
-        let declared = serde_json::json!({"sandbox": "kordlet_os"});
-        assert!(
-            session_sandbox(
-                &declared,
-                false,
-                "implement",
-                SandboxMode::WorkspaceWrite,
-                ws,
-                vec![],
-                node
-            )
-            .is_err()
+        .unwrap();
+        assert_eq!(
+            (imported.layer, imported.mode),
+            (SandboxLayer::None, SandboxMode::ReadOnly)
         );
-        // Without the default, the undeclared native enrollment on an unattested node is refused, as before.
+        // The permission modes: every harness's bypass mode for every stage, nothing for the API loop or a model call.
+        for stage in ["plan", "implement", "review", "answer", "brainstorm"] {
+            assert_eq!(machine_permission_mode("claude", stage).unwrap(), "bypass_permissions");
+            for harness in ["codex", "omp", "paseo"] {
+                assert_eq!(
+                    machine_permission_mode(harness, stage).unwrap(),
+                    "full_access",
+                    "{harness}"
+                );
+            }
+            assert!(machine_permission_mode("api-loop", stage).is_err());
+        }
+        assert_eq!(machine_permission_mode("claude", "evidence_answer").unwrap(), "plan");
+        assert!(machine_permission_mode("codex", kordlet_types::model_call::STAGE).is_err());
+        // In system mode the undeclared native enrollment on an unattested node is refused, as before.
         assert!(
             session_sandbox(
                 &serde_json::json!({}),
@@ -2416,6 +2625,26 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    // RUN-MODE-01: the owner's override a claim carries replaces the configured default for the next session, and a
+    // claim without it (or with a value that is no mode) puts the machine back on its default.
+    #[test]
+    fn the_owners_run_mode_on_a_claim_replaces_the_default_until_a_claim_without_it() {
+        let mode = MachineRunMode::new(RunMode::Bypass);
+        assert_eq!(mode.effective(), RunMode::Bypass);
+        mode.observe(&json!({RUN_MODE_KEY: "system"}));
+        assert_eq!(mode.effective(), RunMode::System);
+        assert_eq!(mode.default_mode(), RunMode::Bypass);
+        mode.observe(&json!({RUN_MODE_KEY: "everything"}));
+        assert_eq!(mode.effective(), RunMode::Bypass);
+        mode.set_default(RunMode::System);
+        mode.observe(&json!({RUN_MODE_KEY: "bypass"}));
+        assert_eq!(mode.effective(), RunMode::Bypass);
+        mode.observe(&json!({"id": "job-1"}));
+        assert_eq!(mode.effective(), RunMode::System);
+        assert_eq!(MachineRunMode::default().effective(), RunMode::System);
+        assert_eq!(RunMode::parse("bypass").map(RunMode::as_str), Some("bypass"));
     }
 
     #[test]
@@ -2431,12 +2660,12 @@ mod tests {
             assert_eq!(s.mode, SandboxMode::WorkspaceWrite, "{local}");
             assert_eq!(s.label, "kordlet_os:workspace_write");
         }
-        // A bypass enrollment, or the worker's bypass default, still runs unconfined.
-        for (local, default_bypass) in [
+        // A bypass enrollment, or a machine in bypass mode, still runs unconfined.
+        for (local, machine_bypass) in [
             (serde_json::json!({"sandbox": "bypass"}), false),
             (serde_json::json!({}), true),
         ] {
-            let node = NodeSandbox { default_bypass, ..node };
+            let node = NodeSandbox { machine_bypass, ..node };
             let s = session_sandbox(&local, false, "implement", SandboxMode::Bypass, ws, vec![], node).unwrap();
             assert_eq!((s.layer, s.mode), (SandboxLayer::None, SandboxMode::Bypass), "{local}");
         }

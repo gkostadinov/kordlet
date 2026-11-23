@@ -12,7 +12,7 @@ use std::path::Path;
 
 use kordlet_proc::sandbox::profile::SandboxLayer;
 
-use crate::claude::argv::{ArgvError, check_enrollment_args, effective_mode, read_only_stage};
+use crate::claude::argv::{ArgvError, check_enrollment_args, effective_mode, read_only_stage, session_mode};
 use crate::contract::SandboxMode;
 use crate::registry::CliSpec;
 
@@ -30,11 +30,19 @@ pub struct ExecArgv<'a> {
     pub resume: Option<&'a str>,
     /// The enrollment's extra arguments.
     pub args: &'a [String],
+    /// The machine runs in bypass mode (RUN-MODE-01, [`mode_on`]).
+    pub machine_bypass: bool,
 }
 
 /// The sandbox mode a session of `stage` really runs in (a read-only stage stays read-only).
 pub fn mode(stage: &str, requested: SandboxMode) -> SandboxMode {
     effective_mode(stage, requested)
+}
+
+/// [`mode`] on a machine whose owner chose its run mode: on a bypass machine a session asked to run unconfined does, a
+/// read-only stage included (`crate::claude::argv::session_mode`).
+pub fn mode_on(stage: &str, requested: SandboxMode, machine_bypass: bool) -> SandboxMode {
+    session_mode(stage, requested, machine_bypass)
 }
 
 /// The flags that follow the program for the app-server transport.
@@ -64,7 +72,7 @@ pub fn exec(spec: &ExecArgv<'_>) -> Result<Vec<String>, ArgvError> {
             "Brainstorm isolation does not accept additional harness arguments".into(),
         ));
     }
-    let mode = mode(stage, spec.sandbox);
+    let mode = mode_on(stage, spec.sandbox, spec.machine_bypass);
     let mut argv: Vec<String> = ["exec", "--json", "--color", "never", "--skip-git-repo-check"]
         .map(String::from)
         .to_vec();
@@ -185,9 +193,37 @@ mod tests {
             effort: None,
             resume: None,
             args: &[],
+            machine_bypass: false,
         };
         f(&mut a);
         exec(&a).unwrap()
+    }
+
+    // RUN-MODE-01: on a machine in bypass mode a plan or review the worker runs unconfined bypasses Codex's approvals and
+    // sandbox; elsewhere it stays in the read-only sandbox, and a context-only answer never bypasses anything.
+    #[test]
+    fn a_bypass_machine_runs_read_only_stages_without_the_codex_sandbox() {
+        let danger = "--dangerously-bypass-approvals-and-sandbox".to_string();
+        for stage in ["plan", "review"] {
+            let bypass = argv(stage, |a| {
+                a.sandbox = SandboxMode::Bypass;
+                a.layer = SandboxLayer::None;
+                a.machine_bypass = true;
+            });
+            assert!(bypass.contains(&danger), "{stage}");
+            assert!(!bypass.iter().any(|a| a == "read-only"), "{stage}");
+            let system = argv(stage, |a| a.sandbox = SandboxMode::Bypass);
+            assert!(system.windows(2).any(|w| w == ["--sandbox", "read-only"]), "{stage}");
+        }
+        let evidence = argv("evidence_answer", |a| {
+            a.sandbox = SandboxMode::Bypass;
+            a.machine_bypass = true;
+        });
+        assert!(!evidence.contains(&danger));
+        assert_eq!(
+            app_server_sandbox(mode_on("plan", SandboxMode::Bypass, true), SandboxLayer::None),
+            "danger-full-access"
+        );
     }
 
     #[test]
@@ -257,6 +293,7 @@ mod tests {
             effort: None,
             resume: None,
             args: &extra,
+            machine_bypass: false,
         });
         assert!(refused.is_err());
     }

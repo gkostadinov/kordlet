@@ -513,6 +513,8 @@ struct Ctx {
     layer: SandboxLayer,
     sandbox: Option<SandboxLaunch>,
     mode: SandboxMode,
+    /// The machine runs in bypass mode (`SessionSpec::machine_bypass`).
+    machine_bypass: bool,
     stage: String,
     prompt: String,
     model: Option<String>,
@@ -537,6 +539,7 @@ fn build_exec(ctx: &Ctx, resume: Option<&str>) -> Result<Vec<String>, FailureCod
         effort: ctx.effort.as_deref(),
         resume,
         args: &ctx.args,
+        machine_bypass: ctx.machine_bypass,
     })
     .map_err(|_| code(FailureClass::Env, "preflight_failed"))
 }
@@ -792,7 +795,7 @@ impl<K: Kind> CodexDriver<K> {
         {
             return Some("Only a provider session of a steerable stage can be resumed".into());
         }
-        let mode = argv::mode(&spec.stage, spec.sandbox);
+        let mode = argv::mode_on(&spec.stage, spec.sandbox, spec.machine_bypass);
         if !self.spec.supports_sandbox(mode) {
             return Some("the requested sandbox mode is not supported".into());
         }
@@ -866,7 +869,7 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 .map_err(|_| code(FailureClass::Env, "tool_missing"))?;
             let program = native_launcher(&binary, &cli.binary, cfg.binary.is_some(), cfg!(windows))?;
             let stage = spec.stage.clone();
-            let mode = argv::mode(&stage, spec.sandbox);
+            let mode = argv::mode_on(&stage, spec.sandbox, spec.machine_bypass);
             // The probes: a context-only answer and brainstorming fail closed before any model call.
             let runner = &*self.opts.probes;
             match stage.as_str() {
@@ -930,6 +933,7 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 layer: self.opts.layer,
                 sandbox: self.opts.sandbox.clone(),
                 mode,
+                machine_bypass: spec.machine_bypass,
                 stage: stage.clone(),
                 prompt: spec.prompt.clone(),
                 model: model.clone(),

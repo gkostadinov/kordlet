@@ -1,0 +1,6 @@
+# Rust tests added by work package RUN-MODE-01 (a worker runs its machine in bypass or system mode: run_mode, the older sandbox_default = "bypass" kept as the whole machine, and the owner's override each claim carries; on a bypass machine every stage runs in its CLI's bypass mode with no OS profile and no deny rule of Kordlet's, its routes attest no layer, and what needs the profile is refused), per crate. See docs/v2/security.md.
+package = "RUN-MODE-01"
+
+[added]
+kordlet-exec = 3
+kordlet-worker = 3

@@ -37,7 +37,7 @@ use tokio::sync::oneshot;
 
 use super::frames::{self, ArgvSpec, Chunks};
 use crate::attest::{AttestProbe, Attestation};
-use crate::claude::argv::effective_mode;
+use crate::claude::argv::session_mode;
 use crate::claude::stream::{
     DEFAULT_DEADLINE, Emitter, FailureFacts, Finished, LineSink, SandboxLaunch, code, exit_ok, failure_for, lock,
     native_launcher, wrap_sandbox,
@@ -851,7 +851,7 @@ impl OmpRpc {
         {
             return Some("Only a provider session of a steerable stage can be resumed".into());
         }
-        let mode = effective_mode(&spec.stage, spec.sandbox);
+        let mode = session_mode(&spec.stage, spec.sandbox, spec.machine_bypass);
         if !self.spec.supports_sandbox(mode) {
             return Some("the requested sandbox mode is not supported".into());
         }
@@ -959,7 +959,7 @@ impl Executor for OmpRpc {
                 .map_err(|_| code(FailureClass::Env, "tool_missing"))?;
             let mut program = native_launcher(&binary, &cli.binary, cfg.binary.is_some(), cfg!(windows))?;
             let stage = spec.stage.clone();
-            let mode = effective_mode(&stage, spec.sandbox);
+            let mode = session_mode(&stage, spec.sandbox, spec.machine_bypass);
             let model = spec.model.clone().or(cfg.model.clone());
             let effort = spec.effort.clone().or(cfg.effort.clone());
             let persistent = STEERABLE_STAGES.contains(&stage.as_str());

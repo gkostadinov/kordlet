@@ -334,6 +334,7 @@ fn install_routes(
     grant: &LiveGrant,
     helper: &Path,
     broker: Option<kordlet_worker::execute::agent::BrokerLink>,
+    bypass: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Arc<run_loop::RouteAttester> {
     use kordlet_exec::attest::{Canary, RouteProbe, SandboxLayer};
     let harnesses = cfg.harnesses.clone();
@@ -384,7 +385,11 @@ fn install_routes(
     run_loop::RouteAttester::with_tool_lookup(
         run_loop::RouteAttester::routes_of(cfg),
         Box::new(move |routes| {
-            let (canary, layer) = if imported {
+            // RUN-MODE-01: a machine in bypass mode runs its sessions under no layer, and says so; no canary applies.
+            let bypass_now = bypass();
+            let (canary, layer) = if bypass_now {
+                (Canary::default(), SandboxLayer::None)
+            } else if imported {
                 (Canary::default(), SandboxLayer::ProviderTool)
             } else {
                 let profile = SandboxProfile::workspace_write(&worktrees, Vec::new());
@@ -431,6 +436,7 @@ fn install_routes(
                         net_isolation: net_isolation.clone(),
                         key_file_mode,
                         cli_version: attested.ok().and_then(|a| a.cli_version),
+                        bypass: bypass_now,
                     }
                 })
                 .collect()
@@ -793,7 +799,12 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     if swept > 0 {
         tracing::info!(target: "kordlet::worktree", swept, "removed leftover nested-repository check directories");
     }
-    host.node.default_bypass = cfg.sandbox_default.as_deref() == Some("bypass");
+    // RUN-MODE-01: the machine's configured run mode; the owner's override arrives with each claim.
+    host.run_mode.set_default(if cfg.run_mode() == "bypass" {
+        kordlet_worker::execute::modes::RunMode::Bypass
+    } else {
+        kordlet_worker::execute::modes::RunMode::System
+    });
     if !imported {
         // A native enrollment is confined by Kordlet's own OS profile, so the node first shows it can apply one. The
         // canary runs a local child only: it opens no connection to anything.
@@ -852,6 +863,10 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
             &grant,
             &helper,
             broker.clone(),
+            {
+                let host = host.clone();
+                Arc::new(move || host.run_mode.effective() == kordlet_worker::execute::modes::RunMode::Bypass)
+            },
         )
     });
     agent::install(host.clone());

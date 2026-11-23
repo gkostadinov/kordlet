@@ -142,6 +142,14 @@ pub struct RouteProbe {
     /// The mode bits of the provider's configured key file, when it has one.
     pub key_file_mode: Option<(String, u32)>,
     pub cli_version: Option<String>,
+    /// The machine runs in bypass mode (RUN-MODE-01): its sessions run under no sandbox layer, so the canary of
+    /// Kordlet's profile does not apply to its routes. Left out of the wire when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bypass: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// What an attestation found.
@@ -164,6 +172,10 @@ pub struct RouteAttestation {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub project_missing_tools: BTreeMap<String, Vec<String>>,
     pub cli_version: Option<String>,
+    /// The machine runs in bypass mode ([`RouteProbe::bypass`]): the route runs under no sandbox layer. Left out of the
+    /// wire when false, so a reader that does not know it sees what it always saw.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bypass: bool,
     /// Unix seconds.
     pub at: i64,
 }
@@ -197,8 +209,9 @@ pub fn attest(route: &Route, probe: &RouteProbe, required_tools: &[String], now_
     }
     // Kordlet's OS-profile canary says what a session under that profile can do. A route on the provider tool's own
     // sandbox (an imported enrollment) runs under that tool's sandbox instead, so the canary does not apply to it.
+    // Nor to a machine in bypass mode, whose sessions run under no layer at all.
     let c = probe.canary;
-    if probe.layer != SandboxLayer::ProviderTool {
+    if probe.layer != SandboxLayer::ProviderTool && !probe.bypass {
         if !c.can_write_worktree {
             reasons.push("the sandbox cannot write the worktree".into());
         }
@@ -229,6 +242,7 @@ pub fn attest(route: &Route, probe: &RouteProbe, required_tools: &[String], now_
         tools: probe.tools.clone(),
         project_missing_tools: BTreeMap::new(),
         cli_version: probe.cli_version.clone(),
+        bypass: probe.bypass,
         at: now_s,
     }
 }
@@ -365,6 +379,7 @@ mod tests {
             net_isolation: None,
             key_file_mode: Some(("keys/model.key".into(), 0o100600)),
             cli_version: Some("2.1.0".into()),
+            bypass: false,
         }
     }
 
@@ -469,6 +484,22 @@ mod tests {
         probe.layer = SandboxLayer::ProviderTool;
         let a = attest(&route(), &probe, &[], 0);
         assert!(a.eligible, "{:?}", a.reasons);
+    }
+
+    // RUN-MODE-01: a machine in bypass mode attests its routes on no layer, says so, and is not judged by a canary of a
+    // profile it does not run; the field stays off the wire for every other machine.
+    #[test]
+    fn a_bypass_machine_attests_its_routes_on_no_layer_without_the_canary() {
+        let mut probe = passing();
+        probe.canary = Canary::default();
+        probe.layer = SandboxLayer::None;
+        probe.bypass = true;
+        let a = attest(&route(), &probe, &[], 0);
+        assert!(a.eligible, "{:?}", a.reasons);
+        assert_eq!((a.layer, a.bypass), (SandboxLayer::None, true));
+        assert_eq!(serde_json::to_value(&a).unwrap()["bypass"], true);
+        let system = serde_json::to_value(attest(&route(), &passing(), &[], 0)).unwrap();
+        assert!(system.get("bypass").is_none());
     }
 
     #[test]

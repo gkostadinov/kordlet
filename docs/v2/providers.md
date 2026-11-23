@@ -34,9 +34,10 @@ shows in the Paseo apps and stays there after the session. Kordlet's session pro
 uses the installed Paseo client and the daemon's local credential; it never starts, stops or reconfigures the daemon.
 The daemon, not Kordlet, runs the agent, so no sandbox of Kordlet's confines it: the registry marks the provider
 `agent_host = "external_daemon"`, the session's sandbox profile reads `external_daemon:<mode>`, and the harness runs
-only where the owner declared sessions unconfined (a project enrolled with `sandbox = "bypass"`, or a worker with
-`sandbox_default = "bypass"`). A writing stage runs in the provider's unattended mode, a read-only stage in its
-planning mode (a provider without one cannot take it). Permission requests are denied by the bridge and shown
+only where the owner declared sessions unconfined (a project enrolled with `sandbox = "bypass"`, or a machine in
+bypass mode: `run_mode = "bypass"`, the older `sandbox_default = "bypass"`, or the owner's switch on the Machines
+page). A writing stage runs in the provider's unattended mode, a read-only stage in its planning mode (a provider
+without one cannot take it; on a machine in bypass mode every stage runs unattended). Permission requests are denied by the bridge and shown
 declined, or with `approvals = "external"` left to the owner in Paseo.
 
 ```toml

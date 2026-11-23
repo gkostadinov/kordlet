@@ -10,10 +10,13 @@ token_file = "keys/worker-1.key"
 state_dir = "worker-state"
 poll_s = 3
 capacity = 1
-# What an enrollment that names no `sandbox` gets. "sandboxed" (the default) confines each agent with Kordlet's OS
-# profile. "bypass" runs agents unconfined, as a v1 worker does, for machines you trust; provider keys and other
-# secrets are still kept out of the agent's environment either way.
-sandbox_default = "sandboxed"
+# How this machine runs its agents. "system" (the default) confines each project as its enrollment says, with
+# Kordlet's OS profile and the permission profiles. "bypass" runs every stage of every project unconfined, each CLI in
+# its bypass permission mode, for machines you trust; stages that need Kordlet's sandbox (model calls, context-only
+# answers, API-loop sessions) then run on a machine in system mode. Provider keys and other secrets are kept out of
+# the agent's environment either way. You can switch a machine from the Machines page; that wins until you clear it.
+# The older `sandbox_default` still works: "bypass" is run_mode = "bypass", "sandboxed" is run_mode = "system".
+run_mode = "system"
 
 [harnesses.codex]
 binary = "/home/user/.local/bin/codex"

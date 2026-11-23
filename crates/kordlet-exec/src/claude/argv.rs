@@ -56,6 +56,20 @@ pub fn effective_mode(stage: &str, requested: SandboxMode) -> SandboxMode {
     }
 }
 
+/// The sandbox mode a session really runs in on a machine whose owner chose its run mode (RUN-MODE-01). On a machine
+/// in bypass mode (`machine_bypass`) a session the worker asked to run unconfined does, a read-only stage included:
+/// the owner chose bypass for the whole machine, and the worker's own checks after a read-only stage (its checkout
+/// unchanged, its head where it was) do not depend on the CLI's permission mode. A context-only answer and a model
+/// call's workspace never run unconfined. Otherwise [`effective_mode`].
+pub fn session_mode(stage: &str, requested: SandboxMode, machine_bypass: bool) -> SandboxMode {
+    let never = stage == "evidence_answer" || stage == kordlet_types::model_call::STAGE;
+    if machine_bypass && requested == SandboxMode::Bypass && !never {
+        SandboxMode::Bypass
+    } else {
+        effective_mode(stage, requested)
+    }
+}
+
 /// v1's `--json-schema` text for a plan: `json.dumps(adapters._plan_schema(), separators=(",", ":"))`, byte for byte.
 pub const V1_PLAN_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"properties":{"summary":{"type":"string","maxLength":2000},"tasks":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"title":{"type":"string","minLength":1,"maxLength":240},"prompt":{"type":"string","minLength":1,"maxLength":12000},"harness":{"enum":["codex","claude"]},"depends_on":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12},"requirements":{"type":"object","additionalProperties":false,"properties":{"worker_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"machines":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12},"capabilities":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12}}}},"required":["id","title","prompt","harness","depends_on"]},"minItems":1,"maxItems":12}},"required":["summary","tasks"]}"#;
 /// v1's `--json-schema` text for a review verdict: `json.dumps(adapters._review_schema(), separators=(",", ":"))`.
@@ -144,6 +158,9 @@ pub struct ArgvSpec<'a> {
     /// `TokenDeltas`: the CLI also writes the partial messages of each turn (`--include-partial-messages`), which the
     /// driver turns into token deltas for the live view. Never for an evidence-only answer. Off, the argv is v1's.
     pub partial_messages: bool,
+    /// The machine runs in bypass mode (RUN-MODE-01, [`session_mode`]): a read-only stage asked to run unconfined
+    /// gets `bypassPermissions` and every tool (a brainstorm keeps its isolation); off, the argv is unchanged.
+    pub machine_bypass: bool,
 }
 
 /// The settings a stage passes the CLI inline (`--settings <json>`), when it passes any: under Kordlet's OS layer the
@@ -195,7 +212,7 @@ pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
     if stage == "brainstorm" && !spec.args.is_empty() {
         return refuse("Brainstorm isolation does not accept additional harness arguments");
     }
-    let mode = effective_mode(stage, spec.sandbox);
+    let mode = session_mode(stage, spec.sandbox, spec.machine_bypass);
     let mut argv: Vec<String> = vec!["-p".into()];
     if let Some(resume) = spec.resume {
         argv.extend(["--resume".into(), resume.to_string()]);
@@ -235,12 +252,15 @@ pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
         argv.extend(hardened.map(String::from));
         argv.push("--no-session-persistence".into());
     } else if read_only_stage(stage) {
-        argv.extend([
-            "--tools".into(),
-            "Read,Grep,Glob".into(),
-            "--allowedTools".into(),
-            "Read,Grep,Glob".into(),
-        ]);
+        // On a machine in bypass mode a plan, review or answer gets every tool; a brainstorm keeps its isolation.
+        if mode != SandboxMode::Bypass || stage == "brainstorm" {
+            argv.extend([
+                "--tools".into(),
+                "Read,Grep,Glob".into(),
+                "--allowedTools".into(),
+                "Read,Grep,Glob".into(),
+            ]);
+        }
         let schema = spec.schema.map(schema_text);
         if matches!(stage, "plan" | "review")
             && let Some(schema) = &schema
@@ -297,6 +317,7 @@ mod tests {
             inherit_permission: false,
             permission_prompts: false,
             partial_messages: false,
+            machine_bypass: false,
         }
     }
 
@@ -374,6 +395,42 @@ mod tests {
             assert!(argv.windows(2).any(|w| w == ["--permission-mode", "plan"]), "{stage}");
             assert!(argv.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]), "{stage}");
         }
+    }
+
+    // RUN-MODE-01: on a machine in bypass mode every stage the worker runs unconfined gets `bypassPermissions`: a plan,
+    // review or answer every tool (its schema kept), a brainstorm its isolation; a context-only answer stays pinned.
+    #[test]
+    fn a_bypass_machine_runs_read_only_stages_with_bypass_permissions() {
+        let schema = serde_json::json!({"type": "object"});
+        for stage in ["plan", "review", "answer", "brainstorm"] {
+            let mut s = spec(stage);
+            s.schema = Some(&schema);
+            s.machine_bypass = true;
+            let argv = build(&s).unwrap();
+            assert!(
+                argv.windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]),
+                "{stage}"
+            );
+            assert_eq!(
+                argv.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]),
+                stage == "brainstorm",
+                "{stage}"
+            );
+            if matches!(stage, "plan" | "review") {
+                assert!(argv.iter().any(|a| a == "--json-schema"), "{stage}");
+            }
+            // The worker asked for a read-only session: it stays one.
+            s.sandbox = SandboxMode::ReadOnly;
+            assert!(
+                build(&s)
+                    .unwrap()
+                    .windows(2)
+                    .any(|w| w == ["--permission-mode", "plan"])
+            );
+        }
+        let mut evidence = spec("evidence_answer");
+        evidence.machine_bypass = true;
+        assert_eq!(build(&evidence).unwrap(), build(&spec("evidence_answer")).unwrap());
     }
 
     #[test]
@@ -486,6 +543,7 @@ mod tests {
             inherit_permission: false,
             permission_prompts: true,
             partial_messages: false,
+            machine_bypass: false,
         };
         let has = |argv: &[String]| argv.windows(2).any(|w| w == ["--permission-prompt-tool", "stdio"]);
         assert!(has(&build(&spec("implement", Transport::StreamJson)).unwrap()));

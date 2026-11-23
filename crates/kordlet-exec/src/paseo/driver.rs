@@ -45,7 +45,7 @@ use tokio::sync::oneshot;
 use super::BRIDGE;
 use super::wire::{self, PaseoSettings, StartSpec};
 use crate::attest::{AttestProbe, Attestation};
-use crate::claude::argv::effective_mode;
+use crate::claude::argv::session_mode;
 use crate::claude::stream::{
     DEFAULT_DEADLINE, Emitter, FailureFacts, Finished, LineSink, code, exit_ok, failure_for, lock, native_launcher,
 };
@@ -843,12 +843,12 @@ impl PaseoBridge {
         if self.opts.layer != SandboxLayer::None {
             return Err(
                 "Paseo runs the agent in its own daemon, outside any sandbox Kordlet applies; it runs only where \
-                 sessions are declared unconfined (the project's sandbox = \"bypass\", or the worker's \
-                 sandbox_default = \"bypass\")"
+                 sessions are declared unconfined (the project's sandbox = \"bypass\", or a machine in bypass \
+                 mode: run_mode = \"bypass\")"
                     .into(),
             );
         }
-        let mode = effective_mode(&spec.stage, spec.sandbox);
+        let mode = session_mode(&spec.stage, spec.sandbox, spec.machine_bypass);
         let model = spec.model.as_deref().or(cfg.model.as_deref());
         let (provider, _) = wire::provider_and_model(settings.provider, model);
         let (configured_mode, _) = settings.options_for(provider);

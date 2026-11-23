@@ -1097,6 +1097,9 @@ pub struct WorkerHost {
     /// The worker's own `runtime_preflight` settings (a bool or an object); `Null` when not configured.
     pub runtime_preflight: Value,
     pub node: NodeSandbox,
+    /// The machine's run mode (RUN-MODE-01): its configured default and the owner's override from the latest claim;
+    /// [`WorkerHost::sandbox_node`] applies it to every session.
+    pub run_mode: modes::MachineRunMode,
     /// Where this worker's CLIs keep their logins and settings, copied into a confined session's private CLI home
     /// (`modes::CliHome`); [`modes::CliLogins::none`] unless the worker's binary sets its own.
     pub cli_logins: modes::CliLogins,
@@ -1184,6 +1187,7 @@ impl WorkerHost {
             model_calls: false,
             runtime_preflight: Value::Null,
             node: NodeSandbox::default(),
+            run_mode: modes::MachineRunMode::default(),
             cli_logins: modes::CliLogins::none(),
             private_files: Vec::new(),
             grant: parts.grant,
@@ -1265,9 +1269,19 @@ impl WorkerHost {
         self.clock.now().0 as f64 / 1_000_000.0
     }
 
+    /// What this node knows about confining sessions, with the machine's run mode as it is now (RUN-MODE-01).
+    pub fn sandbox_node(&self) -> NodeSandbox {
+        NodeSandbox {
+            machine_bypass: self.run_mode.effective() == modes::RunMode::Bypass,
+            ..self.node
+        }
+    }
+
     /// Runs one leased job (v1 `execute`).
     pub fn execute(&self, job: &Job, ctx: &JobCtx) -> JobResult {
         let spec = &job.spec;
+        // RUN-MODE-01: the owner's run mode for this machine, as the claim carries it, holds from this job's sessions on.
+        self.run_mode.observe(spec);
         if job.stage == "archive" {
             // Transcript archive ingestion (P6-06): no checkout, no session of this host; its own lease checks.
             let mut own = JobCtx {
@@ -1473,7 +1487,10 @@ impl WorkerHost {
                 )
             })?;
         let head = |c: &Path| git.git(c, &["rev-parse", "HEAD"]).map(|o| o.text().trim().to_string());
-        let brainstorm_head = if stage == "brainstorm" {
+        // A brainstorm's head, and on a machine in bypass mode (RUN-MODE-01) every read-only stage's, whose session has
+        // every tool: a session that committed is rejected like one that left changes.
+        let bypass_read_only = self.sandbox_node().machine_bypass && matches!(stage, "plan" | "review" | "answer");
+        let brainstorm_head = if stage == "brainstorm" || bypass_read_only {
             Some(head(&cwd).map_err(|e| self.failure(&e))?)
         } else {
             None
@@ -1782,7 +1799,7 @@ impl WorkerHost {
             kordlet_exec::contract::SandboxMode::WorkspaceWrite,
             cwd,
             Vec::new(),
-            self.node,
+            self.sandbox_node(),
         )
         .map(|s| s.layer);
         if layer != Ok(SandboxLayer::KordletOs) {
@@ -2249,24 +2266,25 @@ impl WorkerHost {
 
     /// One provider session of a stage: the sandbox, the driver, `attempt.started`, the run.
     pub(crate) fn session(&self, call: SessionCall<'_>, ctx: &JobCtx) -> Result<AgentRun, StageError> {
-        let effective =
+        // RUN-MODE-01: the machine's run mode as it is now; one session keeps the mode it started in.
+        let node = self.sandbox_node();
+        // On a machine in bypass mode every stage runs in its harness's bypass mode (a read-only stage too), and what
+        // needs Kordlet's profile (an API-loop session, a model call's workspace) is refused with the reason.
+        let effective = if node.machine_bypass {
+            modes::machine_permission_mode(call.harness, call.stage)
+                .map_err(|e| StageError::new(&e, "sandbox", "sandbox"))?
+        } else {
             modes::effective_permission_mode(call.harness, call.settings.get("permission_mode"), call.stage)
-                .map_err(|e| StageError::config(&e))?;
+                .map_err(|e| StageError::config(&e))?
+        };
         let mode = modes::sandbox_mode(&effective);
-        let mut sandbox = modes::session_sandbox(
-            call.local,
-            self.imported,
-            call.stage,
-            mode,
-            call.cwd,
-            Vec::new(),
-            self.node,
-        )
-        .map_err(|e| StageError::new(&e, "sandbox", "sandbox"))?;
+        let mut sandbox =
+            modes::session_sandbox(call.local, self.imported, call.stage, mode, call.cwd, Vec::new(), node)
+                .map_err(|e| StageError::new(&e, "sandbox", "sandbox"))?;
         // `EnvAllowlist`: a new enrollment's session starts from the base set and its declared names; off, or for an
         // imported enrollment, the stripped environment stays.
         if call.env_allowlist {
-            sandbox.env = modes::allowlisted_env(call.local, self.imported, self.node, sandbox.env.clone());
+            sandbox.env = modes::allowlisted_env(call.local, self.imported, node, sandbox.env.clone());
         }
         // A model call's workspace reads only what its OS profile leaves it: never without Kordlet's layer.
         if call.stage == kordlet_types::model_call::STAGE && sandbox.layer != SandboxLayer::KordletOs {
@@ -2350,7 +2368,7 @@ impl WorkerHost {
         // #17: the kit the claim recorded, installed for this session alone and removed when it ends (`kit_install`
         // is held until then). A job on the builtin kit alone installs nothing: its session is unchanged.
         let stage_settings = kordlet_exec::claude::argv::stage_settings(call.stage, sandbox.mode, sandbox.layer);
-        let kit_install = self.install_kit(&call, stage_settings.as_ref(), false)?;
+        let kit_install = self.install_kit(&call, stage_settings.as_ref(), node.machine_bypass)?;
         let mut prompt = call.prompt.clone();
         if let Some(installed) = &kit_install {
             config.kit_args = installed.receipt.flags.clone();
@@ -2365,6 +2383,7 @@ impl WorkerHost {
         spec.model = config.model.clone();
         spec.effort = config.effort.clone();
         spec.sandbox = sandbox.mode;
+        spec.machine_bypass = node.machine_bypass;
         spec.schema = call.schema;
         // The egress proxy's credential is a secret of this session: redacted wherever its text goes.
         let proxy_secret: Option<String> = proxy.as_ref().and_then(|h| h.credential()).map(str::to_string);
@@ -2510,7 +2529,7 @@ impl WorkerHost {
             modes::sandbox_mode(&effective),
             cwd,
             Vec::new(),
-            self.node,
+            self.sandbox_node(),
         )
         .is_ok_and(|s| s.layer == SandboxLayer::KordletOs)
     }
@@ -5631,6 +5650,8 @@ pub(crate) mod tests {
         pub homes: Mutex<Vec<(Option<PathBuf>, Vec<String>)>>,
         /// Each session's OS profile.
         pub profiles: Mutex<Vec<Option<kordlet_proc::sandbox::profile::SandboxProfile>>>,
+        /// Each session's kit settings file (`--settings`) as it read when the session started.
+        pub kit_settings: Mutex<Vec<Option<Value>>>,
     }
 
     impl FakeDrivers {
@@ -5645,6 +5666,7 @@ pub(crate) mod tests {
                 calls: Arc::default(),
                 homes: Mutex::default(),
                 profiles: Mutex::default(),
+                kit_settings: Mutex::default(),
             })
         }
     }
@@ -5704,6 +5726,13 @@ pub(crate) mod tests {
                 .lock()
                 .unwrap()
                 .push((config.kit_args.clone(), settings_present));
+            let settings = config
+                .kit_args
+                .windows(2)
+                .find(|w| w[0] == "--settings")
+                .and_then(|w| std::fs::read(&w[1]).ok())
+                .and_then(|b| serde_json::from_slice(&b).ok());
+            self.kit_settings.lock().unwrap().push(settings);
             self.token_deltas.lock().unwrap().push(config.token_deltas);
             if let Some(leader) = self.script.lock().unwrap().leader {
                 config.on_spawn.observe(leader);
@@ -9130,6 +9159,122 @@ exit $fail
     }
 
     /// A rig whose controller serves `answer` for every kit.
+    // RUN-MODE-01: the same card on the same node. Its claim names bypass: the review session runs with the CLI's
+    // bypass mode (a read-only stage too), no OS profile and no deny rule of Kordlet's in its kit's settings. The next
+    // claim names no mode, so the machine is back on its system default: the review runs read-only under Kordlet's
+    // profile with the credential rule, none of whose rules covers the session's worktree. A review in bypass that
+    // committed is rejected like one that left changes.
+    #[test]
+    fn the_same_card_runs_unconfined_on_a_bypass_machine_and_confined_on_a_system_machine() {
+        let skill = "---\nname: fixture-notes\ndescription: Notes about the fixture\n---\nRead the notes.\n";
+        let (answer, hash) = kit_answer(&[("skills/fixture-notes/SKILL.md", skill)]);
+        let script = Script {
+            text: "{\"approved\": true, \"summary\": \"ok\"}".into(),
+            session_id: Some(session_id()),
+            ..Script::default()
+        };
+        let rig = rig(script, move |host| {
+            host.kit_get = Arc::new(move |_| Ok(Some(answer.to_string().into_bytes())));
+            host.imported = false;
+            host.node.kordlet_os_supported = true;
+        });
+        let kit = json!({"kit_hash": hash, "kit_layers": ["builtin", "L3"]});
+        let claim = |id: &str, mode: Option<&str>| {
+            let mut job = rig.job("review", kit.clone());
+            job["id"] = json!(id);
+            if let Some(mode) = mode {
+                job[modes::RUN_MODE_KEY] = json!(mode);
+            }
+            job
+        };
+        let bypass = rig.run(claim("job-1", Some("bypass")));
+        assert_eq!(bypass["ok"], true, "{bypass}");
+        let system = rig.run(claim("job-2", None));
+        assert_eq!(system["ok"], true, "{system}");
+
+        let seen = rig.drivers.seen.lock().unwrap().clone();
+        assert_eq!(
+            (seen[0].sandbox, seen[0].machine_bypass),
+            (kordlet_exec::contract::SandboxMode::Bypass, true)
+        );
+        assert_eq!(seen[0].start.sandbox_profile, Known::Value("none:bypass".into()));
+        assert_eq!(
+            (seen[1].sandbox, seen[1].machine_bypass),
+            (kordlet_exec::contract::SandboxMode::ReadOnly, false)
+        );
+        assert_eq!(
+            seen[1].start.sandbox_profile,
+            Known::Value("kordlet_os:read_only".into())
+        );
+        let profiles = rig.drivers.profiles.lock().unwrap().clone();
+        assert!(profiles[0].is_none(), "no OS profile on a bypass machine");
+        assert!(profiles[1].is_some(), "Kordlet's profile on a system machine");
+
+        let settings = rig.drivers.kit_settings.lock().unwrap().clone();
+        let deny = |i: usize| -> Vec<String> {
+            settings[i].as_ref().expect("the kit's settings")["permissions"]["deny"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|d| d.as_str().map(str::to_string))
+                .collect()
+        };
+        assert!(
+            deny(0).is_empty(),
+            "no deny rule of Kordlet's on a bypass machine: {:?}",
+            deny(0)
+        );
+        let system_rules = deny(1);
+        assert!(
+            system_rules.contains(&"Read(~/.ssh/**)".to_string()),
+            "{system_rules:?}"
+        );
+        assert!(
+            system_rules.iter().any(|r| r.starts_with("Edit(//")),
+            "the kit stays uneditable"
+        );
+        let cwd = seen[1].cwd.to_string_lossy().into_owned();
+        let home = std::env::var("HOME").unwrap_or_default();
+        for rule in system_rules.iter().filter(|r| r.starts_with("Read(")) {
+            let inner = rule
+                .trim_start_matches("Read(")
+                .trim_end_matches(')')
+                .trim_end_matches("/**");
+            let base = match inner.strip_prefix("~/") {
+                Some(rest) => format!("{home}/{rest}"),
+                None => inner.trim_start_matches('/').to_string(),
+            };
+            assert!(
+                !(cwd == base || cwd.starts_with(&format!("{base}/"))),
+                "{rule} covers the worktree {cwd}"
+            );
+        }
+
+        // A review in bypass mode has every tool, so the worker checks that it moved no head.
+        rig.drivers.script.lock().unwrap().act = Some(Arc::new(|cwd: &Path| {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                ])
+                .args(["-m", "planted"])
+                .current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }));
+        let committed = rig.run(claim("job-3", Some("bypass")));
+        assert_eq!(committed["ok"], false, "{committed}");
+        assert_eq!(committed["error"], "readonly_modified", "{committed}");
+    }
+
     fn rig_with_answer(script: Script, answer: Value) -> Rig {
         rig(script, move |host| {
             host.kit_get = Arc::new(move |_| Ok(Some(answer.to_string().into_bytes())));
