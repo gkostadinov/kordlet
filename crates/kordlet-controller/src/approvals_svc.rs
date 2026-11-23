@@ -695,6 +695,9 @@ impl CustodyDriver {
             }),
             "system",
         );
+        // A lease an earlier launch attempt of this effect still holds is for an effect the ledger settled: a launch
+        // goes on only once every effect an earlier attempt sent is settled (`workflow::engine`).
+        self.release_settled(w, None);
         let holder = holder_of(w);
         match self.submit(
             kordlet_domain::Command::Resource(ResourceCmd::Acquire(Box::new(AcquireArgs {
@@ -715,15 +718,18 @@ impl CustodyDriver {
     }
 
     /// The live lease `w`'s effect holds on its target: its id, fence and end.
+    /// The live lease `w`'s effect holds on its target (under any launch attempt of that effect, so an effect carried
+    /// into a new attempt still finds its own): its id, fence and end.
     fn held_lease(&self, w: &kordlet_domain::workflow::engine::CustodyWork) -> Option<(String, u64, i64)> {
         let holder = holder_of(w);
+        let effect = holder.rsplit_once(':').map_or(holder.as_str(), |(e, _)| e);
         let doc = {
             let live = self.service.handle.live();
             live.entity(kordlet_domain::entities::resource::KIND, &target_of(w))
         }?;
         kordlet_domain::resource::leases_of(&doc)
             .into_iter()
-            .find(|l| l.holder == holder && l.state == "active")
+            .find(|l| l.holder.rsplit_once(':').is_some_and(|(e, _)| e == effect) && l.state == "active")
             .map(|l| (l.id, l.fence, l.until_us))
     }
 

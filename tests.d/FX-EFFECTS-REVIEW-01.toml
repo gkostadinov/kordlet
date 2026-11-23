@@ -1,9 +1,9 @@
-# Rust tests added by work package FX-EFFECTS-REVIEW-01 (review of FX-EFFECTS-01: an approval's permit names the tier it was approved at and the custody process holds the effect to it, and the controller rates an exec argv exactly as the SSH driver does; no intent is made after a permit expired, and an effect with none counts as never started only after a grace; a target's lease is kept until the effect ledger settles its effect, and fx runs one effect per target and never trusts a fence older than one it saw; each custody effect moves on in its own task; the receipt key is pinned in the journal for every custody path; receipts are private and read-backs within a minute share one observation), per crate. See docs/v2/security.md.
+# Rust tests added by work package FX-EFFECTS-REVIEW-01 (review of FX-EFFECTS-01: an approval's permit names the tier it was approved at and the custody process holds the effect to it, and the controller rates an exec argv exactly as the SSH driver does; no intent is made after a permit expired, and an effect with none counts as never started only after a grace; a target's lease is kept until the effect ledger settles its effect, and fx runs one effect per target and never trusts a fence older than one it saw; each custody effect moves on in its own task; the receipt key is pinned in the journal for every custody path; receipts are private and read-backs within a minute share one observation; a relaunched custody phase carries its done effects and waits on unsettled ones; an effect plan is performed only as its gate's approval hashed it; observed facts reach prompts redacted), per crate. See docs/v2/security.md.
 package = "FX-EFFECTS-REVIEW-01"
 
 [added]
 kordlet-targets = 3
-kordlet-domain = 2
+kordlet-domain = 5
 kordlet-controller = 1
 kordlet-worker = 2
 kordlet-cli = 1

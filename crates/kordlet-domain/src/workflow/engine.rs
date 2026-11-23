@@ -769,10 +769,15 @@ fn launch(
                 .and_then(crate::tier::Tier::parse)
                 .unwrap_or(crate::tier::Tier::T2);
             let project = run.str("project").to_string();
-            let held: Vec<String> = receipts_of(&state_of(&run.cur)).into_iter().collect();
+            let state = state_of(&run.cur);
+            let held: Vec<String> = receipts_of(&state).into_iter().collect();
+            // The approval is bound to the content it was asked on: the hash of each step result behind a receipt (the
+            // effect plan the owner is shown among them), which a later phase checks before it acts on that result.
+            let results = receipt_results(ctx, &state);
             let target = format!("project:{project}");
             let payload = json!({"effect_type": APPROVAL_EFFECT, "targets": [target],
-                "params": {"run_id": run.id(), "template": t.id, "phase": phase.id, "receipts": held}});
+                "params": {"run_id": run.id(), "template": t.id, "phase": phase.id, "receipts": held,
+                    "results": results}});
             let args = crate::command::approval::RequestArgs {
                 kind: "workflow".into(),
                 tier,
@@ -868,7 +873,11 @@ fn phase_inputs(ctx: &Ctx<'_>, state: &Map<String, Value>, phase: &PhaseSpec) ->
                 .into_iter()
                 .flatten()
                 .filter_map(|e| e.get("receipt"))
-                .map(|r| json!({"target": r.get("target"), "status": r.get("status"), "observed": r.get("observed")}))
+                // What a target reported goes into an agent's prompt: through the redaction rules first.
+                .map(|r| {
+                    json!({"target": r.get("target"), "status": r.get("status"),
+                        "observed": crate::lease::redact_v1(r.get("observed").unwrap_or(&Value::Null))})
+                })
                 .collect();
             if !observed.is_empty() {
                 lines.push(format!(
@@ -895,7 +904,7 @@ fn phase_inputs(ctx: &Ctx<'_>, state: &Map<String, Value>, phase: &PhaseSpec) ->
         if let Some(facts) = doc.pointer("/result/data/observation/facts").and_then(Value::as_array) {
             item.push_str(&format!(
                 "\n  Observed facts: {}",
-                crate::plan::py::clip(&Value::Array(facts.clone()).to_string(), 6000)
+                crate::plan::py::clip(&crate::lease::redact_v1(&Value::Array(facts.clone())).to_string(), 6000)
             ));
         }
         lines.push(item);
@@ -1041,20 +1050,124 @@ fn read_back_effects(state: &Map<String, Value>, t: &Template, phase: &PhaseSpec
     out
 }
 
+/// The hash of the recorded result of the step behind each of the run's receipts (`crate::approval::payload_sha256`),
+/// by receipt name; receipts not from a step are left out.
+fn receipt_results(ctx: &Ctx<'_>, state: &Map<String, Value>) -> Map<String, Value> {
+    state
+        .get("receipts")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, r)| {
+            let step = ctx.view.step(r.get("ref").and_then(Value::as_str)?)?;
+            let result = step.to_v1().get("result")?.clone();
+            Some((name.clone(), json!(crate::approval::payload_sha256(&result))))
+        })
+        .collect()
+}
+
 /// The run's effect plan, for a phase that follows an approval gate: the effects of the plan agent's answer, which the
-/// gate showed the owner.
-fn plan_effects(ctx: &Ctx<'_>, state: &Map<String, Value>, t: &Template, phase: &PhaseSpec) -> Option<Value> {
-    let gated = t
+/// gate showed the owner. `Ok(None)` when no gate precedes the phase or the run has no plan; an error when the plan's
+/// recorded result is not the one whose hash the gate's approval was asked on.
+fn plan_effects(
+    ctx: &Ctx<'_>,
+    state: &Map<String, Value>,
+    t: &Template,
+    phase: &PhaseSpec,
+) -> Result<Option<Value>, String> {
+    let Some(gate) = t
         .phases
         .iter()
-        .any(|p| p.kind == "gate.approval" && p.produces.iter().any(|r| phase.requires.contains(r)));
-    if !gated {
-        return None;
+        .find(|p| p.kind == "gate.approval" && p.produces.iter().any(|r| phase.requires.contains(r)))
+    else {
+        return Ok(None);
+    };
+    let receipts = state.get("receipts").and_then(Value::as_object);
+    let Some(plan) = receipts.and_then(|r| r.get("effect_plan")).and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(step) = ctx.view.step(str_of(plan, "ref")) else {
+        return Ok(None);
+    };
+    let Some(result) = step.to_v1().get("result").and_then(Value::as_object).cloned() else {
+        return Ok(None);
+    };
+    // The gate's approval names the hash of the plan it was asked on; the plan acted on must be exactly that one.
+    let approval = gate
+        .produces
+        .iter()
+        .find_map(|r| {
+            receipts
+                .and_then(|rs| rs.get(r))
+                .and_then(|x| x.get("ref"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or_default();
+    let shown = ctx
+        .view
+        .entity(crate::entities::approval::KIND, approval)
+        .and_then(|d| d.pointer("/payload/params/results/effect_plan").cloned());
+    if shown.as_ref().and_then(Value::as_str)
+        != Some(crate::approval::payload_sha256(&Value::Object(result.clone())).as_str())
+    {
+        return Err(format!(
+            "the run's effect plan is not the one the {} gate's approval was asked on; retry the card to have the plan \
+             approved again",
+            gate.id
+        ));
     }
-    let plan = state.get("receipts")?.get("effect_plan")?.as_object()?;
-    let step = ctx.view.step(str_of(plan, "ref"))?;
-    let result = step.to_v1().get("result")?.as_object()?.clone();
-    crate::plan::structured(&result).ok()?.get("effects").cloned()
+    Ok(crate::plan::structured(&result)
+        .ok()
+        .and_then(|s| s.get("effects").cloned()))
+}
+
+/// What an earlier launch attempt of a custody phase did, carried into the next one: an effect done (its receipt) or
+/// sent and confirmed by the effect ledger is never performed again, and an effect sent whose outcome the ledger has
+/// not settled (it may have run) stops the launch until the owner has it read back. Answers the effects of the new
+/// attempt, or why the launch waits.
+fn carry_effects(ctx: &Ctx<'_>, previous: &[Value], mut effects: Vec<Value>) -> Result<Vec<Value>, String> {
+    let ledger = |e: &Value| {
+        let id = e.get("effect_id").and_then(Value::as_str).unwrap_or_default();
+        ctx.view
+            .entity(crate::entities::effect::KIND, id)
+            .and_then(|d| d.get("state").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default()
+    };
+    for e in previous
+        .iter()
+        .filter(|e| e.get("state").and_then(Value::as_str) == Some("sent"))
+    {
+        let state = ledger(e);
+        if !matches!(state.as_str(), "confirmed" | "failed" | "absent") {
+            let id = e.get("effect_id").and_then(Value::as_str).unwrap_or_default();
+            return Err(format!(
+                "{} of the previous attempt may have run and its outcome is not known (effect {id} is {}): have it \
+                 read back (POST /api/v2/effects/{id}/reconcile) until the effect ledger settles it, then retry the \
+                 card",
+                effect_label(e),
+                if state.is_empty() {
+                    "not in the effect ledger"
+                } else {
+                    &state
+                }
+            ));
+        }
+    }
+    for (i, new) in effects.iter_mut().enumerate() {
+        let Some(old) = previous.get(i) else {
+            continue;
+        };
+        let same = old.get("payload") == new.get("payload");
+        let carried = match old.get("state").and_then(Value::as_str) {
+            Some("done") => true,
+            Some("sent") => ledger(old) == "confirmed",
+            _ => false,
+        };
+        if same && carried {
+            *new = old.clone();
+        }
+    }
+    Ok(effects)
 }
 
 /// Launches a custody phase: what it performs is written down and the run waits for the custody service; with nothing
@@ -1099,8 +1212,9 @@ fn launch_custody(
             found
         }
         None if !observe => match plan_effects(ctx, &state, t, phase) {
-            Some(list) => effect_entries(&list).map_err(|why| waits(format!("the run's effect plan {why}")))?,
-            None => return Err(enroll()),
+            Ok(Some(list)) => effect_entries(&list).map_err(|why| waits(format!("the run's effect plan {why}")))?,
+            Ok(None) => return Err(enroll()),
+            Err(why) => return Err(waits(why)),
         },
         None => return Err(enroll()),
     };
@@ -1116,12 +1230,16 @@ fn launch_custody(
     let floor = phase.tier.clone().unwrap_or_else(|| "T0".into());
     // Each launch is a new attempt: a permit's nonce is derived from it, so an effect launched again never meets the
     // intent record of an earlier launch.
-    let attempt = phase_record(&state, &phase.id)
+    let earlier = phase_record(&state, &phase.id)
         .get(CUSTODY_FIELD)
-        .and_then(|c| c.get("attempt"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        + 1;
+        .cloned()
+        .unwrap_or(Value::Null);
+    let attempt = earlier.get("attempt").and_then(Value::as_i64).unwrap_or(0) + 1;
+    let previous = earlier
+        .get("effects")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let effects: Vec<Value> = entries
         .iter()
         .enumerate()
@@ -1133,6 +1251,8 @@ fn launch_custody(
                 "tier_floor": floor, "state": "pending"})
         })
         .collect();
+    // A retry never performs again what an earlier attempt did, and never goes past what may have run.
+    let effects = carry_effects(ctx, &previous, effects).map_err(waits)?;
     let what = effects.iter().map(effect_label).collect::<Vec<_>>().join(", ");
     set_phase(
         run,
@@ -3238,6 +3358,250 @@ produces = ["postcondition"]
             (&json!("blocked"), &json!("custody_effects"))
         );
         assert!(custody_work(&w.view).is_empty());
+    }
+
+    // A custody phase launched again (an owner's retry) carries what its earlier attempt did: an effect done keeps its
+    // receipt and permit and is never performed again, the rest start over under the new attempt; and an effect sent
+    // whose outcome the effect ledger has not settled stops the launch, naming the read-back, until it is settled.
+    #[test]
+    fn a_relaunched_custody_phase_never_redoes_what_passed_and_waits_on_what_may_have_run() {
+        let t = parse(
+            r#"id = "retried"
+version = 1
+lanes = ["inbox", "apply", "done"]
+done_requires = ["effect_receipt"]
+[[phase]]
+id = "apply"
+kind = "effect.ops"
+role = "custody"
+lane = "apply"
+tier = "T1"
+verifier = "receipt_signature"
+produces = ["effect_receipt"]
+"#,
+        )
+        .unwrap();
+        registered::register(t.clone());
+        let phase = t.phases[0].clone();
+        let start = |w: &mut World| {
+            w.project_mut().insert(
+                WORKFLOW_EFFECTS_KEY.into(),
+                json!({"retried/apply": [
+                    {"effect_type": "vm.snapshot", "target": "hv:lab:node:n1", "params": {"vmid": 101, "name": "a"}},
+                    {"effect_type": "vm.start", "target": "hv:lab:node:n1", "params": {"vmid": 101}}]}),
+            );
+            run_on(w, "retried")
+        };
+        let relaunch = |w: &mut World, run_id: &str| {
+            let run = w.view.run(run_id).unwrap();
+            let mut row = Row::of_run(&run);
+            let launched = launch_custody(&mut w.ctx(), &mut row, &t, &phase);
+            (launched, phase_record(&state_of(&row.cur), "apply"))
+        };
+        let mut w = flagged();
+        let run_id = start(&mut w);
+        perform(&mut w, &run_id, "apply", "n-a", "passed", unchanged());
+        perform(&mut w, &run_id, "apply", "n-b", "failed", unchanged());
+        assert_eq!(doc(&w, &run_id)["status"], "failed");
+        let first = phase_of(&w, &run_id, "apply")[CUSTODY_FIELD]["effects"][0].clone();
+        let (launched, record) = relaunch(&mut w, &run_id);
+        assert!(launched.is_ok(), "{launched:?}");
+        let custody = &record[CUSTODY_FIELD];
+        assert_eq!(custody["attempt"], 2);
+        assert_eq!(
+            custody["effects"][0], first,
+            "the passed effect keeps its receipt and permit"
+        );
+        assert_eq!(custody["effects"][0]["state"], "done");
+        assert_eq!(custody["effects"][1]["state"], "pending", "the failed one starts over");
+
+        // An effect sent and still unknown in the effect ledger: the launch waits until it is read back and settled.
+        let mut w = flagged();
+        let run_id = start(&mut w);
+        let work = work_of(&w, &run_id, "apply");
+        let intend = crate::command::effect::Cmd::Intend(Box::new(crate::command::effect::Intent {
+            kind: "custody".into(),
+            target: "hv:lab:node:n1".into(),
+            payload_sha256: crate::approval::payload_sha256(&work.payload),
+            idem_key: "custody:n-u".into(),
+            expect: kordlet_types::events::effect::Expect::Custody {
+                nonce: "n-u".into(),
+                effect_type: "vm.snapshot".into(),
+                target: "hv:lab:node:n1".into(),
+                rules: vec![],
+                expires_at_us: 1,
+            },
+            run_id: Some(run_id.clone()),
+        }));
+        let d = w.decide(Command::Effect(intend)).unwrap();
+        let crate::Reply::Effect(crate::command::effect::Reply::Intended { effect_id }) = d.reply.clone() else {
+            panic!("{:?}", d.reply)
+        };
+        let mark = |w: &mut World, to: crate::effect::EffectState| {
+            w.decide(Command::Effect(crate::command::effect::Cmd::Mark {
+                effect_id: effect_id.clone(),
+                to,
+                reason: "test".into(),
+            }))
+            .unwrap();
+        };
+        use crate::effect::EffectState as S;
+        for to in [S::Permitted, S::Executing, S::Unknown] {
+            mark(&mut w, to);
+        }
+        let sent = json!({"kind": "sent", "index": 0, "effect_id": effect_id, "nonce": "n-u"});
+        as_custody(&mut w, custody_cmd(&run_id, "apply", sent)).unwrap();
+        let blocked = json!({"kind": "blocked", "reason": "the controller stopped"});
+        as_custody(&mut w, custody_cmd(&run_id, "apply", blocked)).unwrap();
+        let (launched, _) = relaunch(&mut w, &run_id);
+        let Err(Rejection::Conflict(why)) = launched else {
+            panic!("{launched:?}")
+        };
+        assert!(
+            why.contains("may have run") && why.contains(&format!("/api/v2/effects/{effect_id}/reconcile")),
+            "{why}"
+        );
+        for to in [S::Reconciling, S::Absent] {
+            mark(&mut w, to);
+        }
+        let (launched, record) = relaunch(&mut w, &run_id);
+        assert!(launched.is_ok(), "{launched:?}");
+        assert_eq!(
+            record[CUSTODY_FIELD]["effects"][0]["state"], "pending",
+            "an effect that never ran starts over"
+        );
+    }
+
+    // A phase that performs the run's effect plan acts only on the plan its approval gate was asked on: the gate's
+    // payload names the plan result's hash, and a plan whose recorded result is not that one blocks the phase.
+    #[test]
+    fn an_effect_plan_is_performed_only_as_its_gate_showed_it() {
+        let t = parse(
+            r#"id = "gated-plan"
+version = 1
+lanes = ["inbox", "observe", "plan", "approve", "apply", "done"]
+done_requires = ["effect_receipt"]
+[[phase]]
+id = "observe"
+kind = "observe"
+role = "custody"
+lane = "observe"
+tier = "T0"
+verifier = "facts_fresh"
+produces = ["facts"]
+[[phase]]
+id = "plan"
+kind = "agent"
+role = "lead"
+lane = "plan"
+verifier = "effect_plan_schema"
+requires = ["facts"]
+produces = ["effect_plan"]
+[[phase]]
+id = "approve"
+kind = "gate.approval"
+role = "owner"
+lane = "approve"
+tier = "T2"
+verifier = "approval_record"
+requires = ["effect_plan"]
+produces = ["permit"]
+[[phase]]
+id = "apply"
+kind = "effect.ops"
+role = "custody"
+lane = "apply"
+tier = "T2"
+verifier = "receipt_signature"
+requires = ["permit"]
+produces = ["effect_receipt"]
+"#,
+        )
+        .unwrap();
+        registered::register(t);
+        let planned = |w: &mut World| {
+            let run_id = run_on(w, "gated-plan");
+            let observe = w.step_of(&run_id, "observe");
+            let fresh = observed(w, 5);
+            w.finish(observe.id(), fresh);
+            let plan = w.step_of(&run_id, "answer");
+            let effects = json!({"summary": "Reload", "effects": [{"effect_type": "service.reload",
+                "target": "ssh:lab:h1", "params": {"unit": "app"}}], "rollback": "Reload the previous one"});
+            w.finish(plan.id(), json!({"ok": true, "summary": effects.to_string()}));
+            run_id
+        };
+        let mut w = observing();
+        let run_id = planned(&mut w);
+        let gate = approval_of(&w, &run_id, "approve");
+        let asked = w.view.entity(crate::entities::approval::KIND, &gate).unwrap();
+        let plan_step = w.step_of(&run_id, "answer");
+        assert_eq!(
+            asked["payload"]["params"]["results"]["effect_plan"],
+            json!(crate::approval::payload_sha256(&plan_step.to_v1()["result"])),
+            "the gate names the plan's hash"
+        );
+        decide_approval(&mut w, &run_id, "approve", true);
+        let work = work_of(&w, &run_id, "apply");
+        assert_eq!(work.payload["effect_type"], "service.reload");
+
+        // The gate was asked on another plan than the one recorded now: nothing of it is performed.
+        let mut w = observing();
+        let run_id = planned(&mut w);
+        let gate = approval_of(&w, &run_id, "approve");
+        let mut d = w.view.get_doc(&crate::entities::approval::KIND, &gate).unwrap().clone();
+        d.doc["payload"]["params"]["results"]["effect_plan"] = json!("00".repeat(32));
+        w.view.put_doc(d);
+        decide_approval(&mut w, &run_id, "approve", true);
+        let run = doc(&w, &run_id);
+        assert_eq!(run["status"], "blocked", "{run}");
+        assert!(
+            run["summary"]
+                .as_str()
+                .unwrap()
+                .contains("not the one the approve gate's approval was asked on"),
+            "{run}"
+        );
+        assert!(custody_work(&w.view).is_empty(), "nothing waits to be performed");
+    }
+
+    // What a custody receipt observed reaches a later agent's prompt only through the redaction rules.
+    #[test]
+    fn observed_facts_reach_an_agents_prompt_redacted() {
+        let mut w = flagged();
+        w.project_mut().insert(
+            WORKFLOW_EFFECTS_KEY.into(),
+            json!({"experiment/deploy": [{"effect_type": "deploy.run", "target": "ssh:lab:h1",
+                    "params": {"argv": ["deploy", "now"]}}],
+                "experiment/collect": [{"effect_type": "probe.observe", "target": "ssh:lab:h1",
+                    "expect": [{"key": "cache"}]}]}),
+        );
+        let run_id = run_on(&mut w, "experiment");
+        let hypothesise = w.step_of(&run_id, "answer");
+        let hypothesis = json!({"hypothesis": "The cache is cold", "prediction": "Warm is faster",
+            "falsified_if": "Warm is as slow"});
+        w.finish(hypothesise.id(), json!({"ok": true, "summary": hypothesis.to_string()}));
+        let patch = w.step_of(&run_id, "implement");
+        w.finish(patch.id(), patched());
+        let build = w.step_of(&run_id, "test");
+        w.finish(build.id(), tests_ok());
+        decide_approval(&mut w, &run_id, "permit", true);
+        perform(&mut w, &run_id, "deploy", "n-deploy", "passed", unchanged());
+        perform(
+            &mut w,
+            &run_id,
+            "collect",
+            "n-collect",
+            "observed",
+            json!({"facts": {"cache": "warm", "api_token": "hunter2-secret", "auth": "Bearer abcdefghijklmnop"},
+                "expect": [{"key": "cache", "equals": null, "holds": true}]}),
+        );
+        let analyse = w.step_of(&run_id, "answer");
+        let prompt = analyse.prompt.as_deref().unwrap();
+        assert!(prompt.contains("warm"), "{prompt}");
+        assert!(
+            !prompt.contains("hunter2-secret") && !prompt.contains("abcdefghijklmnop"),
+            "{prompt}"
+        );
     }
 
     #[test]
