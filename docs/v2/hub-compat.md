@@ -101,7 +101,8 @@ share down every verb fails before it starts. H5 replaces the local launcher, on
   nothing. It reads the machine's existing `agent-hub-config.json` (`machine`, `transport`, `root`, `gateway`, `ssh`)
   unchanged and sends each verb first to `kordlet hub` in controller mode: on the machine itself, or on the ssh
   gateway for a machine that reaches the hub through one. Only when that call did nothing (`kordlet hub` exited 75: no
-  controller configured, the controller unreachable or refusing before it ran anything, or kordlet missing) does a
+  controller configured, the controller unreachable or refusing before it ran anything; or kordlet missing, on the
+  gateway the remote shell's exit 127 or 126 for a kordlet missing or not executable there) does a
   read or append verb run the share's entry point as at H4, and only when the share is there (its entry point and
   `channel.json` are files, probed in a child process so a hung mount cannot hang the session). An exclusive verb,
   or one the launcher cannot classify, then exits 3. Any other answer of `kordlet hub` is the answer: no verb is run
