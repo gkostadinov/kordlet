@@ -1,0 +1,7 @@
+# Rust tests added by work package RUN-MODE-CONTROL-01 (the owner alone switches a machine between bypass and system mode from mission control: POST /api/v2/machines/<worker>/run-mode, journaled as system.machine_run_mode, carried by the worker's next claim, shown with the Machines badge; a bypass machine is offered no step that needs Kordlet's sandbox), per crate. See docs/v2/security.md.
+package = "RUN-MODE-CONTROL-01"
+
+[added]
+kordlet-domain = 1
+kordlet-api = 1
+kordlet-compat-v1 = 1

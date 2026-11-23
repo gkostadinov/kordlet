@@ -56,7 +56,8 @@ optimistically.
 | `GET /api/v2/learning/<list>`, `POST /api/v2/learning/<id>/undo` | What the self-improvement loop changed, and undo. |
 | `GET /api/v2/learning/modes`, `POST /api/v2/learning/mode` | Each scope's learning mode with the power test the eval role reported, and the owner's switch (`{scope, mode}`: `off`, `observe`, `shadow`, `auto`). `shadow` and `auto` need the controller's custody isolation; `auto` needs a passing power test; a refusal says which is missing. `kordlet kit modes` and `kordlet kit mode <scope> <mode>` use them. |
 | `GET /api/v2/campaigns`, `/campaigns/<id>/brief` | Campaigns and their briefs. |
-| `GET /api/v2/machines` | Workers: status, slots, harnesses and permission modes. |
+| `GET /api/v2/machines` | Workers: status, slots, harnesses and permission modes, and each machine's run mode (`run_mode`, `run_mode_source`, `run_mode_override`, `configured_run_mode`; `bypass` is the badge). |
+| `POST /api/v2/machines/<worker>/run-mode` | The owner sets how a machine runs its sessions, `{"mode": "bypass" \| "system" \| null}` (null goes back to the worker's configured mode). Owner only, journaled as `system.machine_run_mode`; the worker applies it from its next claim on. Answers `{ok, worker_id, run_mode, override, previous}`. |
 | `GET /api/v2/hub/<listing>` | What the hub-v1 indexer sees. |
 | `GET /api/v2/push/key`, `POST /api/v2/push/subscribe`, `DELETE .../subscribe/<id>` | Web push for the browser client: the server's public key and the browser's subscription. |
 | `POST /api/v2/push/devices` | A phone's Expo push token `{token}`; one subscription per phone. Every push carries a fixed sentence and an opaque id only. |

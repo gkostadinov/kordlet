@@ -208,6 +208,31 @@ impl Server {
             .unwrap()
     }
 
+    /// [`Server::call`] with extra request headers (an `Idempotency-Key` for a v2 mutation).
+    pub async fn call_with_headers(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        cred: Cred,
+        headers: &[(&str, &str)],
+    ) -> Response {
+        let mut request = Request::new(method, &format!("{}{path}", self.base)).unwrap();
+        if let Cred::Bearer(token) = cred {
+            request = request.header("authorization", &format!("Bearer {token}")).unwrap();
+        }
+        for (name, value) in headers {
+            request = request.header(name, value).unwrap();
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        self.client
+            .send(&kordlet_testkit::sut::test_grant(), request)
+            .await
+            .unwrap()
+    }
+
     pub async fn get(&self, path: &str, token: &'static str) -> Response {
         self.call(Method::GET, path, None, Cred::Bearer(token)).await
     }

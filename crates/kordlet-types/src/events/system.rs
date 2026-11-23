@@ -2,8 +2,8 @@
 //!
 //! Kinds: `system.started`, `system.authority_acquired`, `system.authority_released`, `system.import_manifest`,
 //! `system.flag_changed`, `system.invariant_violation`, `system.event_redacted`, `system.degraded`,
-//! `system.compat_window_closed`, `system.transcript_compaction`. Every payload is version 1. Fields added later are
-//! additive: a reader ignores fields it does not know.
+//! `system.compat_window_closed`, `system.transcript_compaction`, `system.machine_run_mode`. Every payload is version
+//! 1. Fields added later are additive: a reader ignores fields it does not know.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -176,6 +176,22 @@ pub struct TranscriptCompaction {
     pub reason: String,
 }
 
+/// The owner set (or, with `mode` null, cleared) how one machine runs its sessions (RUN-MODE-01): `bypass` (the whole
+/// machine unconfined, every CLI in its bypass permission mode) or `system` (each enrollment's sandbox and the
+/// permission profiles). The worker gets the owner's mode with its next claim; without one it keeps its configured
+/// default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineRunMode {
+    pub worker_id: String,
+    /// `bypass`, `system`, or null when the owner cleared the override.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// The override it replaced, if any.
+    #[serde(default)]
+    pub previous: Option<String>,
+    pub by: String,
+}
+
 /// Events of the `system` family.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SystemEvent {
@@ -189,6 +205,7 @@ pub enum SystemEvent {
     Started(Started),
     CompatWindowClosed(CompatWindowClosed),
     TranscriptCompaction(TranscriptCompaction),
+    MachineRunMode(MachineRunMode),
 }
 
 const KINDS: &[(&str, u32)] = &[
@@ -202,6 +219,7 @@ const KINDS: &[(&str, u32)] = &[
     ("system.started", SYSTEM_VER),
     ("system.compat_window_closed", SYSTEM_VER),
     ("system.transcript_compaction", SYSTEM_VER),
+    ("system.machine_run_mode", SYSTEM_VER),
 ];
 
 fn to_value<T: Serialize>(v: &T) -> Value {
@@ -224,6 +242,7 @@ impl EventFamily for SystemEvent {
             SystemEvent::Started(_) => KINDS[7].0,
             SystemEvent::CompatWindowClosed(_) => KINDS[8].0,
             SystemEvent::TranscriptCompaction(_) => KINDS[9].0,
+            SystemEvent::MachineRunMode(_) => KINDS[10].0,
         }
     }
 
@@ -243,6 +262,7 @@ impl EventFamily for SystemEvent {
             SystemEvent::Started(p) => to_value(p),
             SystemEvent::CompatWindowClosed(p) => to_value(p),
             SystemEvent::TranscriptCompaction(p) => to_value(p),
+            SystemEvent::MachineRunMode(p) => to_value(p),
         }
     }
 
@@ -264,6 +284,7 @@ impl EventFamily for SystemEvent {
             "system.started" => SystemEvent::Started(parse(kind, payload)?),
             "system.compat_window_closed" => SystemEvent::CompatWindowClosed(parse(kind, payload)?),
             "system.transcript_compaction" => SystemEvent::TranscriptCompaction(parse(kind, payload)?),
+            "system.machine_run_mode" => SystemEvent::MachineRunMode(parse(kind, payload)?),
             _ => return Err(DecodeError::UnknownKind(kind.to_string())),
         })
     }
@@ -342,6 +363,12 @@ mod tests {
                 raw_bytes: 90_000,
                 stored_bytes: 12_000,
                 reason: "compact_after_days:30".into(),
+            }),
+            SystemEvent::MachineRunMode(MachineRunMode {
+                worker_id: "worker-1".into(),
+                mode: Some("bypass".into()),
+                previous: None,
+                by: "owner".into(),
             }),
         ]
     }

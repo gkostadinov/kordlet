@@ -146,8 +146,15 @@ pub(crate) fn register_with(
         .and_then(Value::as_str)
         .filter(|v| (8..=64).contains(&v.len()) && v.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)))
         .map_or(Value::Null, |v| Value::String(clip(v, 64)));
+    // RUN-MODE-01: the machine's configured run mode, as a v2 worker states it; a v1 worker states none and its
+    // document stays v1's.
+    let run_mode = match body.get("run_mode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(mode)) if crate::command::system::RUN_MODES.contains(&mode.as_str()) => Some(mode.clone()),
+        Some(_) => return Err(bad("Invalid worker run mode")),
+    };
     let now = ctx.now;
-    let worker = obj([
+    let mut worker = obj([
         ("id", Value::from(worker_id.as_str())),
         ("machine", Value::from(machine.as_str())),
         ("harnesses", Value::Array(harnesses.to_vec())),
@@ -181,6 +188,9 @@ pub(crate) fn register_with(
         ("version", version),
         ("registered_at", Value::from(v1_now(now))),
     ]);
+    if let Some(mode) = run_mode {
+        worker.insert("run_mode".into(), Value::String(mode));
+    }
     if let Some(node) = ctx.view.node(&worker_id) {
         let node = dict(&node);
         let allowed: Option<BTreeSet<&str>> = node

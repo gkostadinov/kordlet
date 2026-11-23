@@ -1,8 +1,53 @@
 // Machines (BUILD_PLAN P10-04): every worker, online or not, with its slots per class, its harnesses and the
-// permission mode each runs in. A machine whose agents run without permission checks carries a badge
-// (`GET /api/v2/machines`). Attested routes are shown once the controller records them.
+// permission mode each runs in. A machine in bypass mode carries a badge (`GET /api/v2/machines`), and the owner
+// switches a machine between bypass and system mode here (RUN-MODE-01, `POST /api/v2/machines/<id>/run-mode`); the
+// worker applies the change from its next job on. Attested routes are shown once the controller records them.
 
-import { el, region } from "../shell/index.js";
+import { el, region, toast } from "../shell/index.js";
+
+/** The run modes a machine can be in, as the control offers them; `default` clears the owner's override. */
+export const RUN_MODE_CHOICES = ["bypass", "system", "default"];
+
+/**
+ * What a machine's run mode means, in a line: the mode, what it does and who chose it.
+ * @param {any} m
+ */
+export function runModeText(m) {
+  const mode = m.run_mode ?? null;
+  if (mode === null) return "Run mode: not reported by this worker.";
+  const who = m.run_mode_source === "owner" ? "set by you" : "from the worker's configuration";
+  return mode === "bypass"
+    ? `Bypass mode (${who}): every project's agents run without Kordlet's sandbox and with their own permission checks off.`
+    : `System mode (${who}): each project runs in its own sandbox with the permission profiles.`;
+}
+
+/**
+ * The options of the run-mode control and which one is chosen: the owner's override, else the configuration.
+ * @param {any} m
+ */
+export function runModeOptions(m) {
+  const configured = m.configured_run_mode ?? null;
+  const options = [
+    { value: "bypass", label: "Bypass (whole machine)" },
+    { value: "system", label: "System (per project sandbox)" },
+    { value: "default", label: configured ? `Its configuration (${configured})` : "Its configuration" },
+  ];
+  const chosen = m.run_mode_override === "bypass" || m.run_mode_override === "system" ? m.run_mode_override : "default";
+  return { options, chosen };
+}
+
+/**
+ * The request that sets a machine's run mode: `default` clears the owner's override.
+ * @param {string} id @param {string} choice
+ */
+export function runModeRequest(id, choice) {
+  if (!RUN_MODE_CHOICES.includes(choice)) throw new Error(`Unknown run mode: ${choice}`);
+  return {
+    method: "POST",
+    path: `/api/v2/machines/${encodeURIComponent(id)}/run-mode`,
+    body: { mode: choice === "default" ? null : choice },
+  };
+}
 
 /** The words of a permission mode. @param {string} mode */
 export function modeText(mode) {
@@ -40,8 +85,41 @@ export function routeCount(m) {
   return Array.isArray(m.routes) ? m.routes.length : Object.keys(m.routes).length;
 }
 
-/** One machine as the route answers it. @param {any} m */
-export function machineView(m) {
+/**
+ * The run-mode control of a machine: the choices and a Set button; what the controller refuses is said under it.
+ * @param {any} m @param {(id: string, choice: string) => Promise<void>} onSet
+ */
+function runModeControl(m, onSet) {
+  const { options, chosen } = runModeOptions(m);
+  const select = /** @type {HTMLSelectElement} */ (
+    el(
+      "select",
+      { "aria-label": `Run mode of ${m.machine ?? m.id}` },
+      options.map((o) => el("option", { value: o.value, text: o.label })),
+    )
+  );
+  select.value = chosen;
+  const said = el("p", { class: "error", role: "alert" });
+  const set = el("button", { type: "button", text: "Set" });
+  set.addEventListener("click", async () => {
+    set.setAttribute("disabled", "");
+    said.textContent = "";
+    try {
+      await onSet(String(m.id), select.value);
+    } catch (e) {
+      said.textContent = e instanceof Error ? e.message : String(e);
+    } finally {
+      set.removeAttribute("disabled");
+    }
+  });
+  return el("div", { class: "run-mode" }, [el("label", { text: "Run mode " }, [select]), set, said]);
+}
+
+/**
+ * One machine as the route answers it, with its run-mode control when `onRunMode` is given.
+ * @param {any} m @param {((id: string, choice: string) => Promise<void>) | null} [onRunMode]
+ */
+export function machineView(m, onRunMode = null) {
   const routes = routeCount(m);
   return el("article", { class: `machine${m.online ? " online" : ""}`, "data-machine": String(m.id) }, [
     el("header", {}, [
@@ -50,9 +128,19 @@ export function machineView(m) {
         class: m.online ? "pill ok" : m.status === "revoked" || m.status === "disabled" ? "pill warn" : "pill",
         text: m.online ? "Online" : ({ revoked: "Revoked", disabled: "Disabled", pending: "Not registered yet" })[/** @type {string} */ (m.status)] ?? "Offline",
       }),
-      ...(m.bypass ? [el("span", { class: "pill warn bypass", text: "Bypass", title: "Agents here run without their own permission checks" })] : []),
+      ...(m.bypass
+        ? [
+            el("span", {
+              class: "pill warn bypass",
+              text: "Bypass",
+              title: "Agents here run without Kordlet's sandbox and their own permission checks",
+            }),
+          ]
+        : []),
     ]),
     el("p", { class: "muted", text: `${m.id}${m.version ? ` · ${m.version}` : ""}` }),
+    el("p", { class: m.run_mode === "bypass" ? "warn run-mode-text" : "muted run-mode-text", text: runModeText(m) }),
+    ...(onRunMode && m.status !== "pending" ? [runModeControl(m, onRunMode)] : []),
     el("p", { class: m.closed && Object.keys(m.closed).length ? "warn" : "", text: slotsText(m) }),
     el(
       "ul",
@@ -172,12 +260,23 @@ export function register(app) {
       hub.replaceChildren(el("p", { class: "error", text: e instanceof Error ? e.message : String(e) }));
     }
   }
+  /** Sets a machine's run mode, says so and shows the machines again. @param {string} id @param {string} choice */
+  async function setRunMode(id, choice) {
+    const r = runModeRequest(id, choice);
+    const answer = /** @type {any} */ (await app.api.call(r.method, r.path, { body: r.body }));
+    toast(app, `${id} runs in ${answer?.run_mode ?? choice} mode from its next job`);
+    void refresh();
+  }
   async function refresh() {
     void refreshHub();
     try {
       const answer = /** @type {any} */ (await app.api.call("GET", "/api/v2/machines"));
       const items = answer?.items ?? [];
-      list.replaceChildren(...(items.length ? items.map(machineView) : [el("p", { class: "muted", text: "No machines have registered." })]));
+      list.replaceChildren(
+        ...(items.length
+          ? items.map((/** @type {any} */ m) => machineView(m, setRunMode))
+          : [el("p", { class: "muted", text: "No machines have registered." })]),
+      );
     } catch (e) {
       list.replaceChildren(el("p", { class: "error", text: e instanceof Error ? e.message : String(e) }));
     }

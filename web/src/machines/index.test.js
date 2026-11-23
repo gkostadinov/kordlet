@@ -1,7 +1,35 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { ageText, hubSummary, routeCount, slotsText } from "./index.js";
+import { RUN_MODE_CHOICES, ageText, hubSummary, routeCount, runModeOptions, runModeRequest, runModeText, slotsText } from "./index.js";
+
+test("the run-mode line says the mode, what it does and who chose it", () => {
+  assert.match(runModeText({ run_mode: "bypass", run_mode_source: "owner" }), /^Bypass mode \(set by you\): .*without Kordlet's sandbox/);
+  assert.match(runModeText({ run_mode: "system", run_mode_source: "worker" }), /^System mode \(from the worker's configuration\)/);
+  assert.equal(runModeText({}), "Run mode: not reported by this worker.");
+});
+
+test("the run-mode control chooses the owner's override, else the machine's configuration", () => {
+  const { options, chosen } = runModeOptions({ run_mode_override: null, configured_run_mode: "bypass" });
+  assert.deepEqual(options.map((o) => o.value), RUN_MODE_CHOICES);
+  assert.equal(chosen, "default");
+  assert.equal(options[2].label, "Its configuration (bypass)");
+  assert.equal(runModeOptions({ run_mode_override: "system" }).chosen, "system");
+  assert.equal(runModeOptions({ run_mode_override: "bypass" }).chosen, "bypass");
+  assert.equal(runModeOptions({ run_mode_override: "anything" }).chosen, "default");
+  assert.equal(runModeOptions({}).options[2].label, "Its configuration");
+});
+
+test("setting a run mode posts the owner's choice, and the configuration clears the override", () => {
+  assert.deepEqual(runModeRequest("worker-1", "bypass"), {
+    method: "POST",
+    path: "/api/v2/machines/worker-1/run-mode",
+    body: { mode: "bypass" },
+  });
+  assert.deepEqual(runModeRequest("worker 2", "system").path, "/api/v2/machines/worker%202/run-mode");
+  assert.deepEqual(runModeRequest("worker-1", "default").body, { mode: null });
+  assert.throws(() => runModeRequest("worker-1", "sandboxed"), /Unknown run mode/);
+});
 
 test("the slots line shows what runs and what the governor closed only when the controller reports them", () => {
   const slots = { interactive: 1, agent: 4, command: 0 };

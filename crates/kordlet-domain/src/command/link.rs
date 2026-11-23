@@ -337,6 +337,11 @@ fn route_attestation(worker_id: &str, item: &Value, now: TsUs) -> Option<(String
             .collect();
         record["net_isolation"] = Value::String(kept);
     }
+    // RUN-MODE-01: the node runs in bypass mode, its sessions under no layer. Kept only when said, so a record of a
+    // node in system mode reads as it always did.
+    if item.get("bypass") == Some(&Value::Bool(true)) {
+        record["bypass"] = Value::Bool(true);
+    }
     let eligible = record["eligible"].as_bool().unwrap_or(false);
     Some((key, eligible, record))
 }
@@ -372,6 +377,7 @@ pub fn route_attestations(view: &dyn View, worker_id: &str, telemetry: &Value, n
                 "egress_enforced",
                 "project_missing_tools",
                 "net_isolation",
+                "bypass",
             ]
             .iter()
             .all(|k| p.get(*k) == record.get(*k))
@@ -1024,6 +1030,23 @@ mod tests {
         );
         let at = view.node("w1").unwrap().to_v1()["routes"]["default|codex|default|default"]["at"].clone();
         assert_eq!(at, json!(NOW / 1_000_000), "the worker's time of the attestation");
+        assert!(
+            view.node("w1").unwrap().to_v1()["routes"]["default|codex|default|default"]
+                .get("bypass")
+                .is_none()
+        );
+        // RUN-MODE-01: a node switched to bypass mode attests its route on no layer and says so; the change is
+        // journaled and the route still dispatches.
+        let mut bypass = attestation("w1", "codex", true, &[]);
+        bypass["layer"] = json!("none");
+        bypass["bypass"] = json!(true);
+        assert_eq!(beat_into(&mut view, &on, 6, routes(vec![bypass])).len(), 1);
+        let record = view.node("w1").unwrap().to_v1()["routes"]["default|codex|default|default"].clone();
+        assert_eq!((&record["layer"], &record["bypass"]), (&json!("none"), &json!(true)));
+        assert_eq!(
+            crate::sched::quota::route_refusal(&view, "w1", "codex", "demo", now),
+            None
+        );
     }
 
     // P5-01: a tool one project's profile needs and the node lacks refuses the route for that project alone; the

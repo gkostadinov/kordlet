@@ -60,9 +60,15 @@ pub fn machine_json(
         };
         modes.insert(h.clone(), json!(mode));
     }
-    let bypass = modes
-        .values()
-        .any(|m| m.as_str().is_some_and(|m| BYPASS_MODES.contains(&m)));
+    // RUN-MODE-01: the machine's run mode, the owner's override or what its worker's configuration says, decides the
+    // badge; a worker that says nothing (an older one) is badged by the permission modes its harnesses run in.
+    let run_mode = kordlet_domain::command::system::machine_run_mode(view, &id, doc);
+    let bypass = match run_mode {
+        Some((mode, _)) => mode == "bypass",
+        None => modes
+            .values()
+            .any(|m| m.as_str().is_some_and(|m| BYPASS_MODES.contains(&m))),
+    };
     // `Slots`: the document the scheduler reads, with what the worker's last beat said about its machine.
     let slotted = flags.on(Flag::Slots);
     let sched_doc = if slotted {
@@ -100,6 +106,12 @@ pub fn machine_json(
         "harnesses": harnesses,
         "permission_modes": modes,
         "bypass": bypass,
+        // RUN-MODE-01: `bypass` or `system` (null when the worker says nothing), where it comes from (`owner` or
+        // `worker`), the owner's override (null when none) and the mode the worker's configuration names.
+        "run_mode": run_mode.map(|m| m.0),
+        "run_mode_source": run_mode.map(|m| m.1),
+        "run_mode_override": kordlet_domain::command::system::owner_run_mode(view, &id),
+        "configured_run_mode": doc.get("run_mode").and_then(Value::as_str),
         "slots": slot_map,
         "projects": doc.get("projects").cloned().unwrap_or_else(|| json!([])),
         // P5-01: the routes the node attested (`node.route_attested`, journaled with `QuotaDispatch`), by
@@ -218,6 +230,44 @@ async fn post_replay_owner(
     }
 }
 
+/// `POST /api/v2/machines/<worker id>/run-mode` `{"mode": "bypass" | "system" | null}` (RUN-MODE-01): the owner sets
+/// how that enrolled worker's machine runs its sessions, or clears the override (null) so its configured default
+/// holds. The controller sends the mode with the worker's next claim and the worker applies it from that job's
+/// sessions on, without a restart. Owner only, a mutation (exact `Origin` for a browser, an `Idempotency-Key`), decided
+/// as the owner's command (no worker, brain, participant or hub principal can submit it) and journaled as
+/// `system.machine_run_mode`. Answers `{ok, worker_id, run_mode, override, previous}`.
+async fn post_run_mode(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> Result<Response, crate::errors::V2Error> {
+    require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    let mode = match body.get("mode") {
+        Some(Value::Null) => None,
+        Some(Value::String(mode)) if kordlet_domain::command::system::RUN_MODES.contains(&mode.as_str()) => {
+            Some(mode.clone())
+        }
+        Some(_) => return Err(ApiError::BadRequest("mode is \"bypass\", \"system\" or null".into()).into()),
+        None => return Err(ApiError::BadRequest("mode is required".into()).into()),
+    };
+    use kordlet_domain::command::system::{Cmd, OWNER_ACTOR};
+    let cmd = Cmd::SetMachineRunMode { worker_id: id, mode };
+    let reply = state
+        .controller
+        .submit(kordlet_domain::Submission::new(
+            kordlet_domain::Command::System(cmd),
+            kordlet_domain::Actor::new(OWNER_ACTOR),
+        ))
+        .await?;
+    match reply {
+        kordlet_domain::Reply::V1(answer) => Ok(json_reply(StatusCode::OK, &answer)),
+        _ => Err(ApiError::Internal.into()),
+    }
+}
+
 /// `GET /api/v2/machines/queue` (`Slots`, P4-10): the lane scheduler's pass over the live state, so the owner sees
 /// why each ready step waits. `{"slots": true, "assignments": [{step_id, worker_id, slot, lane}], "waiting":
 /// [{step_id, code, detail, lifts}]}`: where each step would go now, and for every ready step left unassigned the
@@ -264,6 +314,7 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
             "/api/v2/machines/{id}/replay-owner",
             axum::routing::post(post_replay_owner),
         )
+        .route("/api/v2/machines/{id}/run-mode", axum::routing::post(post_run_mode))
 }
 
 #[cfg(test)]
@@ -320,6 +371,61 @@ mod tests {
         assert_eq!(
             (pending["status"].as_str(), pending["online"].as_bool()),
             (Some("pending"), Some(false))
+        );
+    }
+
+    // RUN-MODE-01: the machine's run mode decides the badge: the owner's override, else what the worker says; only a
+    // worker that says nothing is badged by its harnesses' permission modes.
+    #[test]
+    fn the_run_mode_decides_the_bypass_badge() {
+        let config = kordlet_domain::config::Config::default();
+        let at = kordlet_types::TsUs(0);
+        let view = MemView::default();
+        let system = json!({"id": "mac", "harnesses": ["claude"], "run_mode": "system"});
+        let m = machine_json(&view, &config, &Flags::none(), at, &system);
+        assert_eq!(m["permission_modes"]["claude"], "bypass_permissions");
+        assert_eq!(
+            (&m["run_mode"], &m["run_mode_source"], &m["bypass"]),
+            (&json!("system"), &json!("worker"), &json!(false))
+        );
+        let bypass = json!({"id": "mac", "harnesses": ["codex"], "run_mode": "bypass"});
+        assert_eq!(
+            machine_json(&view, &config, &Flags::none(), at, &bypass)["bypass"],
+            true
+        );
+        let mut owned = MemView::default();
+        owned.put_setting(
+            kordlet_domain::command::system::MACHINE_RUN_MODES,
+            json!({"mac": "bypass"}),
+        );
+        let m = machine_json(&owned, &config, &Flags::none(), at, &system);
+        assert_eq!(
+            (
+                &m["run_mode"],
+                &m["run_mode_source"],
+                &m["run_mode_override"],
+                &m["configured_run_mode"],
+                &m["bypass"]
+            ),
+            (
+                &json!("bypass"),
+                &json!("owner"),
+                &json!("bypass"),
+                &json!("system"),
+                &json!(true)
+            )
+        );
+        let silent = machine_json(
+            &view,
+            &config,
+            &Flags::none(),
+            at,
+            &json!({"id": "old", "harnesses": ["claude"]}),
+        );
+        assert!(silent["run_mode"].is_null());
+        assert_eq!(
+            silent["bypass"], true,
+            "an older worker keeps the badge of its permission modes"
         );
     }
 

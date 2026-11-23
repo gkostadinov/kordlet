@@ -66,6 +66,10 @@ pub enum Cmd {
     /// worker there may run as (`crate::sched::eligible::REPLAY_OWNER_UIDS`). Decided by [`set_replay_owner_uid`];
     /// only the actor [`OWNER_ACTOR`] submits it.
     SetReplayOwnerUid { worker_id: String, uid: Option<u32> },
+    /// The owner sets (or, with `None`, clears) how one enrolled worker's machine runs its sessions: `bypass` or
+    /// `system` ([`MACHINE_RUN_MODES`], RUN-MODE-01). Decided by [`set_machine_run_mode`]; only the actor
+    /// [`OWNER_ACTOR`] submits it, never a worker, a brain, a participant or the hub.
+    SetMachineRunMode { worker_id: String, mode: Option<String> },
     /// The eval role files a backlog card for a weakness no kit can address (P7-08, `kordlet_eval::mine`), decided by
     /// [`file_source_card`]; it reaches the controller over the eval channel (`kordlet_controller::admin_sock`,
     /// `file-source-card`). Only the actor [`EVAL_ACTOR`] submits it.
@@ -126,6 +130,93 @@ pub fn set_replay_owner_uid(ctx: &mut Ctx<'_>, worker_id: &str, uid: Option<u32>
     }
     let mut decision = Decision::events(vec![crate::entities::settings::put(key, Value::Object(owners))]);
     decision.reply = AnyReply::V1(serde_json::json!({"ok": true, "worker_id": worker_id, "uid": uid}));
+    Ok(decision)
+}
+
+/// The owner's run mode per enrolled worker id (RUN-MODE-01): `{"<worker id>": "bypass" | "system"}`, set only by
+/// [`Cmd::SetMachineRunMode`]. Keyed by the enrolled worker id, which its credential binds.
+pub const MACHINE_RUN_MODES: &str = "machine_run_modes";
+
+/// The run modes a machine can be in: `bypass` (every session unconfined, every CLI in its bypass permission mode)
+/// and `system` (each enrollment's sandbox and the permission profiles).
+pub const RUN_MODES: [&str; 2] = ["bypass", "system"];
+
+/// The owner's run mode for a worker, when one is set.
+pub fn owner_run_mode(view: &dyn View, worker_id: &str) -> Option<&'static str> {
+    let set = view.setting(MACHINE_RUN_MODES)?;
+    let mode = set.get(worker_id)?.as_str()?;
+    RUN_MODES.into_iter().find(|m| *m == mode)
+}
+
+/// A machine's run mode and where it comes from (RUN-MODE-01): the owner's override (`owner`), else what the
+/// worker's registration says its configuration is (`worker`); `None` for a worker that says nothing (an older one).
+pub fn machine_run_mode(view: &dyn View, worker_id: &str, worker_doc: &Value) -> Option<(&'static str, &'static str)> {
+    if let Some(mode) = owner_run_mode(view, worker_id) {
+        return Some((mode, "owner"));
+    }
+    let reported = worker_doc.get("run_mode").and_then(Value::as_str)?;
+    RUN_MODES.into_iter().find(|m| *m == reported).map(|m| (m, "worker"))
+}
+
+/// [`Cmd::SetMachineRunMode`]: keeps `mode` for the enrolled worker `worker_id`, or clears it, and journals the change
+/// as `system.machine_run_mode` (with the override it replaced). Setting the mode it already has changes nothing.
+pub fn set_machine_run_mode(ctx: &mut Ctx<'_>, worker_id: &str, mode: Option<&str>) -> Result<Decision, Rejection> {
+    if ctx.view.worker(worker_id).is_none() {
+        return Err(Rejection::NotFound);
+    }
+    if let Some(mode) = mode
+        && !RUN_MODES.contains(&mode)
+    {
+        return Err(bad("A run mode is \"bypass\" or \"system\""));
+    }
+    let previous = owner_run_mode(ctx.view, worker_id);
+    let mut modes = ctx
+        .view
+        .setting(MACHINE_RUN_MODES)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    match mode {
+        Some(mode) => {
+            modes.insert(worker_id.to_string(), Value::from(mode));
+        }
+        None => {
+            modes.remove(worker_id);
+        }
+    }
+    let mut events = Vec::new();
+    if previous != mode {
+        events.push(crate::entities::settings::put(MACHINE_RUN_MODES, Value::Object(modes)));
+        events.push(NewEvent {
+            stream: "system".into(),
+            event: Event::System(SystemEvent::MachineRunMode(
+                kordlet_types::events::system::MachineRunMode {
+                    worker_id: worker_id.to_string(),
+                    mode: mode.map(str::to_string),
+                    previous: previous.map(str::to_string),
+                    by: OWNER_ACTOR.to_string(),
+                },
+            )),
+            actor: String::new(),
+            cause: None,
+            corr: None,
+        });
+    }
+    let worker = ctx
+        .view
+        .worker(worker_id)
+        .map(|w| crate::entities::run::V1Entity::to_v1(&w));
+    let effective = match mode {
+        Some(mode) => Some(mode),
+        None => worker
+            .as_ref()
+            .and_then(|w| w.get("run_mode"))
+            .and_then(Value::as_str)
+            .and_then(|r| RUN_MODES.into_iter().find(|m| *m == r)),
+    };
+    let mut decision = Decision::events(events);
+    decision.reply = AnyReply::V1(serde_json::json!({
+        "ok": true, "worker_id": worker_id, "run_mode": effective, "override": mode, "previous": previous,
+    }));
     Ok(decision)
 }
 
@@ -254,6 +345,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             mark,
         } => record_replay_gate(ctx, &step_id, attempt, replicate, mark),
         Cmd::SetReplayOwnerUid { worker_id, uid } => set_replay_owner_uid(ctx, &worker_id, uid),
+        Cmd::SetMachineRunMode { worker_id, mode } => set_machine_run_mode(ctx, &worker_id, mode.as_deref()),
         Cmd::PinReceiptKey { key } => pin_receipt_key(ctx, &key),
         Cmd::FileSourceCard { body } => file_source_card(ctx, &body),
         Cmd::QueueModelCall { body } => crate::model_call::queue(ctx, &body),
@@ -2305,6 +2397,114 @@ mod tests {
         let d = set(&mut w, OWNER_ACTOR, "worker-1", None).unwrap();
         w.commit(&d);
         assert_eq!(w.view.setting(key), Some(json!({})));
+    }
+
+    // RUN-MODE-01: only the owner sets a machine's run mode, keyed by the enrolled worker id; the change is journaled
+    // with the override it replaced, setting the same mode again journals nothing, the owner's claim carries it to
+    // that worker alone, and a machine in bypass mode is offered no step that needs Kordlet's OS sandbox.
+    #[test]
+    fn only_the_owner_sets_a_machines_run_mode_and_its_claims_and_eligibility_follow_it() {
+        use crate::engine::{Actor, Command, Submission, decide};
+        use crate::lease::testing::{World, kinds};
+        let mut w = World::new();
+        w.put_worker("worker-1");
+        w.put_worker("worker-2");
+        let set = |w: &mut World, actor: &str, worker: &str, mode: Option<&str>| {
+            let cmd = Cmd::SetMachineRunMode {
+                worker_id: worker.into(),
+                mode: mode.map(str::to_string),
+            };
+            decide(&mut w.ctx(), Submission::new(Command::System(cmd), Actor::new(actor)))
+        };
+        for actor in [
+            "node:worker-1",
+            "worker-1",
+            "eval",
+            CUSTODY_ACTOR,
+            "brain:a",
+            "participant:p",
+            "hub",
+        ] {
+            assert!(
+                matches!(
+                    set(&mut w, actor, "worker-1", Some("bypass")),
+                    Err(Rejection::Forbidden(_))
+                ),
+                "{actor}"
+            );
+        }
+        assert_eq!(
+            set(&mut w, OWNER_ACTOR, "worker-9", Some("bypass")).unwrap_err(),
+            Rejection::NotFound
+        );
+        assert!(matches!(
+            set(&mut w, OWNER_ACTOR, "worker-1", Some("sandboxed")),
+            Err(Rejection::BadRequest(_))
+        ));
+        let d = set(&mut w, OWNER_ACTOR, "worker-1", Some("bypass")).unwrap();
+        assert!(
+            kinds(&d).iter().any(|k| k == "system.machine_run_mode"),
+            "{:?}",
+            kinds(&d)
+        );
+        w.commit(&d);
+        assert_eq!(w.view.setting(MACHINE_RUN_MODES), Some(json!({"worker-1": "bypass"})));
+        assert_eq!(owner_run_mode(&w.view, "worker-1"), Some("bypass"));
+        assert_eq!(owner_run_mode(&w.view, "worker-2"), None);
+        let again = set(&mut w, OWNER_ACTOR, "worker-1", Some("bypass")).unwrap();
+        assert!(again.events.is_empty(), "the same mode again journals nothing");
+        // The worker's own statement counts until the owner overrides it.
+        assert_eq!(
+            machine_run_mode(&w.view, "worker-2", &json!({"run_mode": "bypass"})),
+            Some(("bypass", "worker"))
+        );
+        assert_eq!(
+            machine_run_mode(&w.view, "worker-1", &json!({"run_mode": "system"})),
+            Some(("bypass", "owner"))
+        );
+        assert_eq!(machine_run_mode(&w.view, "worker-2", &json!({})), None);
+
+        // Eligibility: an API-loop step waits for a machine in system mode; any other step goes to a bypass machine.
+        w.run_1();
+        let step = |id: &str, harness: &str| {
+            crate::entities::step::Step::from_v1(&json!({"id": id, "run_id": "run-1", "project": "demo",
+                "stage": "implement", "status": "queued", "attempt": 0, "max_attempts": 2, "depends_on": [],
+                "result": {}, "harness": harness}))
+            .unwrap()
+        };
+        let worker = |id: &str| w.view.worker(id).unwrap();
+        let reason = |s: &crate::entities::step::Step, id: &str| match crate::sched::eligible::eligible(
+            &w.view,
+            s,
+            &worker(id),
+            &w.config,
+            w.now,
+        ) {
+            crate::sched::eligible::Eligibility::Ineligible { reason } => reason,
+            crate::sched::eligible::Eligibility::Eligible { .. } => String::new(),
+        };
+        assert!(reason(&step("s-api", "api-loop"), "worker-1").contains("bypass mode"));
+        assert!(!reason(&step("s-api", "api-loop"), "worker-2").contains("bypass mode"));
+        assert!(!reason(&step("s-codex", "codex"), "worker-1").contains("bypass mode"));
+
+        // The claim of worker-1 carries the owner's mode; once cleared, it carries none.
+        w.put_step(
+            json!({"id": "s1", "run_id": "run-1", "project": "demo", "stage": "plan", "status": "queued",
+            "attempt": 0, "max_attempts": 2, "depends_on": [], "result": {}, "harness": null}),
+        );
+        let claimed = crate::claim::claim(&mut w.ctx(), "worker-1", false, None).unwrap();
+        let AnyReply::Claim { job: Some(job) } = &claimed.reply else {
+            panic!("{:?}", claimed.reply)
+        };
+        assert_eq!(job[crate::claim::RUN_MODE_KEY], "bypass", "{job}");
+        let d = set(&mut w, OWNER_ACTOR, "worker-1", None).unwrap();
+        w.commit(&d);
+        assert_eq!(w.view.setting(MACHINE_RUN_MODES), Some(json!({})));
+        let claimed = crate::claim::claim(&mut w.ctx(), "worker-1", false, None).unwrap();
+        let AnyReply::Claim { job: Some(job) } = &claimed.reply else {
+            panic!("{:?}", claimed.reply)
+        };
+        assert!(job.get(crate::claim::RUN_MODE_KEY).is_none(), "{job}");
     }
 
     // P7-08: only the actor `eval` files a weakness's source card; it lands in Backlog with autopilot off and neither

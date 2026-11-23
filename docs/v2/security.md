@@ -26,6 +26,26 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   Linux), and the attestation records which. Bypass (no sandbox) is opted into per project and machine, at tier 3,
   shown as a badge on every card that uses it, and recorded on every attempt. Windows runs no phase that requires a
   sandbox until its hardening lands.
+- **A machine runs in `bypass` or `system` mode.** The worker's `run_mode` (`"system"` by default; the older
+  `sandbox_default = "bypass"` means `run_mode = "bypass"`, `"sandboxed"` means `"system"`) names it, its registration
+  states it, and the owner can override it per machine from the Machines page (`POST /api/v2/machines/<worker>/run-mode`
+  `{"mode": "bypass" | "system" | null}`, owner only, journaled as `system.machine_run_mode`; null clears the
+  override). No worker, brain, MCP participant or hub principal can change it. The controller sends the owner's mode
+  with each claim of that worker (`machine_run_mode`) and the worker applies it from that job's sessions on, without a
+  restart. In `system` mode everything on this page holds. In `bypass` mode every stage of every project on that
+  machine runs with its CLI's bypass mode (Claude Code `bypassPermissions`, Codex
+  `--dangerously-bypass-approvals-and-sandbox` or `danger-full-access`, full access for omp and Paseo), read-only stages
+  included (a plan, review or answer gets every tool; a brainstorm keeps its isolation), with no Kordlet OS profile,
+  no egress proxy and no deny rule of Kordlet's in the CLI's settings, and its trusted commands run unconfined;
+  provider keys are still stripped from the environment. What does not depend on the CLI's permission mode stays: a
+  read-only stage that left changes or moved its head is rejected, evidence and tests are judged by the worker and
+  the controller, review still judges the change, and merge and deploy stay the worker's own steps. What needs
+  Kordlet's profile is never run unconfined on such a machine: a model call's workspace, a native enrollment's
+  context-only answer and an API-loop session are refused there with the reason, and the scheduler offers them only
+  to machines in system mode. A replay always runs under its own profile, whatever the machine's mode. The route
+  attestation of a bypass machine says so (`bypass: true`, no layer, no canary), the session record reads
+  `none:bypass`, and the Machines page badges it. A prompt-injected session on a bypass machine can do whatever the
+  worker's OS user can, push included.
 - **A private CLI home per confined session.** Under Kordlet's OS profile a session never runs its CLI in the
   CLI's shared home (`~/.claude`, `~/.claude.json`, `~/.codex`): what a session could write there (hooks, settings,
   MCP servers, a notify command, instructions) a later unconfined session, or the owner's own sessions, would run,
