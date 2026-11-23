@@ -434,10 +434,14 @@ impl<'a> Pool<'a> {
         let id = field(w, "id").as_str().unwrap_or_default();
         let stage = field(job, "stage").as_str().unwrap_or_default();
         // RUN-MODE-01: a machine in bypass mode runs no session that needs Kordlet's OS profile to read only what it
-        // is given (a model call's workspace, a context-only answer) and no API-loop session (which never runs
-        // unconfined): such a step waits for a machine in system mode instead of being sent where it would be refused.
+        // is given (a model call's workspace, a context-only answer, a replay's session on the worker's own login,
+        // which runs as a model call) and no API-loop session (which never runs unconfined): such a step waits for a
+        // machine in system mode instead of being sent where it would be refused.
         if crate::command::system::machine_run_mode(self.view, id, w).map(|m| m.0) == Some("bypass")
-            && (self.model_call() || self.evidence() || field(job, "harness").as_str() == Some("api-loop"))
+            && (self.model_call()
+                || self.evidence()
+                || kordlet_types::model_call::login_replay(job)
+                || field(job, "harness").as_str() == Some("api-loop"))
         {
             return Err("the machine runs in bypass mode, and this step needs Kordlet's OS sandbox".to_string());
         }

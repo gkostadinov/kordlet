@@ -1269,10 +1269,13 @@ impl WorkerHost {
         self.clock.now().0 as f64 / 1_000_000.0
     }
 
-    /// What this node knows about confining sessions, with the machine's run mode as it is now (RUN-MODE-01).
-    pub fn sandbox_node(&self) -> NodeSandbox {
+    /// What this node knows about confining the sessions of one job, with the machine's run mode for that job
+    /// (RUN-MODE-REVIEW-01): the mode its context carries ([`JobCtx::run_mode`], decided once from the job's own claim
+    /// in [`WorkerHost::execute`]); a context made outside the host carries none and gets the mode the machine attests.
+    pub fn sandbox_node(&self, ctx: &JobCtx) -> NodeSandbox {
+        let mode = ctx.run_mode.unwrap_or_else(|| self.run_mode.effective());
         NodeSandbox {
-            machine_bypass: self.run_mode.effective() == modes::RunMode::Bypass,
+            machine_bypass: mode == modes::RunMode::Bypass,
             ..self.node
         }
     }
@@ -1280,8 +1283,11 @@ impl WorkerHost {
     /// Runs one leased job (v1 `execute`).
     pub fn execute(&self, job: &Job, ctx: &JobCtx) -> JobResult {
         let spec = &job.spec;
-        // RUN-MODE-01: the owner's run mode for this machine, as the claim carries it, holds from this job's sessions on.
+        // RUN-MODE-REVIEW-01: the job runs in the mode of its own claim (the owner's override it carries, else the
+        // configured default), decided once here and carried in its context to every session and Git check of it. The
+        // machine's attested mode follows the newest override seen, whatever order claims arrive in.
         self.run_mode.observe(spec);
+        let ctx = &ctx.with_run_mode(ctx.run_mode.unwrap_or_else(|| self.run_mode.for_job(spec)));
         if job.stage == "archive" {
             // Transcript archive ingestion (P6-06): no checkout, no session of this host; its own lease checks.
             let mut own = JobCtx {
@@ -1289,6 +1295,7 @@ impl WorkerHost {
                 cancel: ctx.cancel.clone(),
                 emitter: ctx.emitter.clone(),
                 steering: None,
+                run_mode: ctx.run_mode,
             };
             return super::archive::run(job, &mut own);
         }
@@ -1489,7 +1496,7 @@ impl WorkerHost {
         let head = |c: &Path| git.git(c, &["rev-parse", "HEAD"]).map(|o| o.text().trim().to_string());
         // A brainstorm's head, and on a machine in bypass mode (RUN-MODE-01) every read-only stage's, whose session has
         // every tool: a session that committed is rejected like one that left changes.
-        let bypass_read_only = self.sandbox_node().machine_bypass && matches!(stage, "plan" | "review" | "answer");
+        let bypass_read_only = self.sandbox_node(ctx).machine_bypass && matches!(stage, "plan" | "review" | "answer");
         let brainstorm_head = if stage == "brainstorm" || bypass_read_only {
             Some(head(&cwd).map_err(|e| self.failure(&e))?)
         } else {
@@ -1524,7 +1531,7 @@ impl WorkerHost {
         // since such a command could also fill a nested repository, the worker's Git in the worktree runs from now on
         // as after a confined session (no monitor, no process inside a submodule), pinned on top of it.
         let commands = self
-            .job_commands(job, local, &cwd, checkout.owner())
+            .job_commands(job, local, &cwd, checkout.owner(), self.sandbox_node(ctx))
             .map_err(|e| e.to_result(None, &refs))?;
         let _commands_pin = commands
             .confined()
@@ -1786,6 +1793,7 @@ impl WorkerHost {
         local: &Value,
         cwd: &Path,
         owner: Option<&Path>,
+        node: NodeSandbox,
     ) -> Result<JobCommands, StageError> {
         let unconfined = || JobCommands::unconfined(self.exec.clone());
         if !matches!(job.stage.as_str(), "implement" | "test" | "capture") {
@@ -1799,7 +1807,7 @@ impl WorkerHost {
             kordlet_exec::contract::SandboxMode::WorkspaceWrite,
             cwd,
             Vec::new(),
-            self.sandbox_node(),
+            node,
         )
         .map(|s| s.layer);
         if layer != Ok(SandboxLayer::KordletOs) {
@@ -2266,8 +2274,8 @@ impl WorkerHost {
 
     /// One provider session of a stage: the sandbox, the driver, `attempt.started`, the run.
     pub(crate) fn session(&self, call: SessionCall<'_>, ctx: &JobCtx) -> Result<AgentRun, StageError> {
-        // RUN-MODE-01: the machine's run mode as it is now; one session keeps the mode it started in.
-        let node = self.sandbox_node();
+        // RUN-MODE-REVIEW-01: the machine's run mode for this job, as its context carries it.
+        let node = self.sandbox_node(ctx);
         // On a machine in bypass mode every stage runs in its harness's bypass mode (a read-only stage too), and what
         // needs Kordlet's profile (an API-loop session, a model call's workspace) is refused with the reason.
         let effective = if node.machine_bypass {
@@ -2518,7 +2526,15 @@ impl WorkerHost {
     }
 
     /// Whether a session of this stage runs under Kordlet's OS profile, as [`WorkerHost::session`] decides it.
-    pub(crate) fn will_confine(&self, harness: &str, settings: &Value, local: &Value, stage: &str, cwd: &Path) -> bool {
+    pub(crate) fn will_confine(
+        &self,
+        harness: &str,
+        settings: &Value,
+        local: &Value,
+        stage: &str,
+        cwd: &Path,
+        node: NodeSandbox,
+    ) -> bool {
         let Ok(effective) = modes::effective_permission_mode(harness, settings.get("permission_mode"), stage) else {
             return false;
         };
@@ -2529,7 +2545,7 @@ impl WorkerHost {
             modes::sandbox_mode(&effective),
             cwd,
             Vec::new(),
-            self.sandbox_node(),
+            node,
         )
         .is_ok_and(|s| s.layer == SandboxLayer::KordletOs)
     }
@@ -2690,7 +2706,7 @@ impl WorkerHost {
         // checked again when the session has ended, before any Git command of the worker's runs there.
         // Under Kordlet's OS profile only: an unconfined session keeps exactly v1's check of the `.git` file, and its
         // own commits, branch switches and merges are its own.
-        let confined = self.will_confine(&harness, &settings, local, stage, cwd);
+        let confined = self.will_confine(&harness, &settings, local, stage, cwd, self.sandbox_node(ctx));
         let commons = self.git_commons(spec, local, checkout.owner());
         let admin_before = if confined {
             Some(admin_state(cwd, Some(marker), &commons).map_err(|why| {
@@ -7724,7 +7740,7 @@ pub(crate) mod tests {
             stage: "implement".into(),
             spec: rig.job("implement", json!({})),
         };
-        let commands = host.job_commands(&job, &local, &cwd, None).unwrap();
+        let commands = host.job_commands(&job, &local, &cwd, None, host.node).unwrap();
         let secret = commands.secret.clone().expect("the proxy's credential");
         assert!(commands.secrets(&[]).contains(&secret));
         let req = CommandRequest::new(vec!["true".into()], &cwd, Duration::from_secs(5));
@@ -7803,7 +7819,7 @@ exit $fail
             stage: "test".into(),
             spec: rig.job("test", json!({"project_config": {"auto_install_dependencies": true}})),
         };
-        let commands = host.job_commands(&job, &local, &cwd, None).unwrap();
+        let commands = host.job_commands(&job, &local, &cwd, None, host.node).unwrap();
         assert!(commands.confined());
         let tools = commands.tools.clone().unwrap();
         assert_eq!(tools, host.state.join("dependency-cache/confined/demo"));
@@ -9273,6 +9289,72 @@ exit $fail
         let committed = rig.run(claim("job-3", Some("bypass")));
         assert_eq!(committed["ok"], false, "{committed}");
         assert_eq!(committed["error"], "readonly_modified", "{committed}");
+    }
+
+    // RUN-MODE-REVIEW-01: a review claimed while the owner's mode was system (revision 1). While it prepares its
+    // session (here: while it downloads its review evidence), the worker takes another job whose claim carries the
+    // owner's newer bypass (revision 2). The review decided its HEAD check in system mode, and its session runs in
+    // system mode too: read-only under Kordlet's profile, never with every tool and no HEAD check. The machine attests
+    // the newer bypass; a later job whose claim is older than that runs in its own claim's mode and changes no attested
+    // mode.
+    #[test]
+    fn a_job_keeps_the_run_mode_of_its_own_claim_while_other_claims_arrive() {
+        use sha2::Digest;
+        let raw = b"{}";
+        let digest = hex::encode(sha2::Sha256::digest(raw));
+        let host_cell: Arc<OnceLock<std::sync::Weak<WorkerHost>>> = Arc::default();
+        let script = Script {
+            text: "{\"approved\": true, \"summary\": \"ok\"}".into(),
+            session_id: Some(session_id()),
+            ..Script::default()
+        };
+        let rig = rig(script, {
+            let (cell, digest) = (host_cell.clone(), digest.clone());
+            move |host| {
+                host.imported = false;
+                host.node.kordlet_os_supported = true;
+                host.fetch = Arc::new(move |_| {
+                    if let Some(host) = cell.get().and_then(std::sync::Weak::upgrade) {
+                        host.run_mode
+                            .observe(&json!({modes::RUN_MODE_KEY: "bypass", modes::RUN_MODE_REV_KEY: 2}));
+                    }
+                    Ok(
+                        json!({"id": "art-1", "sha256": digest, "run_id": "run-1", "project": "demo",
+                        "job_id": "job-0", "suffix": ".json", "data": "e30="}),
+                    )
+                });
+            }
+        });
+        host_cell.set(Arc::downgrade(&rig.host)).unwrap();
+        let context = json!([{"status": "succeeded", "stage": "implement", "git": {"head": rig.repo.head()},
+            "artifacts": [{"id": "art-1", "suffix": ".json", "sha256": digest, "job_id": "job-0", "name": "notes"}]}]);
+        let mut job = rig.job("review", json!({"context": context}));
+        job[modes::RUN_MODE_KEY] = json!("system");
+        job[modes::RUN_MODE_REV_KEY] = json!(1);
+        let review = rig.run(job);
+        assert_eq!(review["ok"], true, "{review}");
+        let seen = rig.drivers.seen.lock().unwrap().clone();
+        assert_eq!(
+            (seen[0].sandbox, seen[0].machine_bypass),
+            (kordlet_exec::contract::SandboxMode::ReadOnly, false),
+            "the review runs in the mode of its own claim"
+        );
+        assert_eq!(
+            rig.host.run_mode.effective(),
+            modes::RunMode::Bypass,
+            "the newer override is attested"
+        );
+
+        // A review claimed under the older system mode, handled after the newer bypass was seen.
+        let mut plan = rig.job("review", json!({}));
+        plan["id"] = json!("job-2");
+        plan[modes::RUN_MODE_KEY] = json!("system");
+        plan[modes::RUN_MODE_REV_KEY] = json!(1);
+        let planned = rig.run(plan);
+        assert_eq!(planned["ok"], true, "{planned}");
+        let seen = rig.drivers.seen.lock().unwrap().clone();
+        assert!(!seen[1].machine_bypass, "{:?}", seen[1].sandbox);
+        assert_eq!(rig.host.run_mode.effective(), modes::RunMode::Bypass);
     }
 
     fn rig_with_answer(script: Script, answer: Value) -> Rig {

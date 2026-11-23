@@ -70,6 +70,11 @@ pub const CHANGE_REQUIRED_KEY: &str = "change_required";
 /// holds the same literal). Only while the owner has set one: without it the worker keeps its configured default, and
 /// the claim is v1's.
 pub const RUN_MODE_KEY: &str = "machine_run_mode";
+/// The key of the claim reply that carries the revision of the owner's run-mode override for the claiming worker
+/// (RUN-MODE-REVIEW-01, [`crate::command::system::MACHINE_RUN_MODE_REVS`]; `kordlet_worker::execute::modes::RUN_MODE_REV_KEY`
+/// holds the same literal): present once the owner has ever changed it, with or without [`RUN_MODE_KEY`], so a worker
+/// keeps the newest override it has seen however its claims' replies are ordered.
+pub const RUN_MODE_REV_KEY: &str = "machine_run_mode_rev";
 
 /// The project configuration a claimed step carries to its worker (`controller.py:871`).
 pub const PROJECT_CONFIG_KEYS: [&str; 16] = [
@@ -862,8 +867,12 @@ fn grant(
     // RUN-MODE-01: the owner's run mode for this machine, which the worker applies from this job's sessions on. Only in
     // the reply, and only while the owner has set one; otherwise the claim is v1's.
     claimed.remove(RUN_MODE_KEY);
+    claimed.remove(RUN_MODE_REV_KEY);
     if let Some(mode) = work.with(|c| crate::command::system::owner_run_mode(c.view, worker_id)) {
         claimed.insert(RUN_MODE_KEY.into(), Value::from(mode));
+    }
+    if let Some(rev) = work.with(|c| crate::command::system::owner_run_mode_rev(c.view, worker_id)) {
+        claimed.insert(RUN_MODE_REV_KEY.into(), Value::from(rev));
     }
     let projects = work.with(|c| crate::config::effective_projects(c.view, c.config));
     let live = projects

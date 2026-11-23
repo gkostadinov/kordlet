@@ -504,15 +504,35 @@ impl RunMode {
 /// The claim key that carries the owner's run mode for this machine (`kordlet_domain::claim::RUN_MODE_KEY`): present
 /// only while the owner has set one from mission control.
 pub const RUN_MODE_KEY: &str = "machine_run_mode";
+/// The claim key that carries the revision of the owner's override (`kordlet_domain::claim::RUN_MODE_REV_KEY`): raised
+/// by every change the owner makes, a clear included; absent before the owner ever changed it (revision 0).
+pub const RUN_MODE_REV_KEY: &str = "machine_run_mode_rev";
 
-/// The machine's run mode as the worker applies it: its configured default (`run_mode`, or the older
-/// `sandbox_default`) and the owner's override, which the controller sends with every claim while one is set
-/// ([`RUN_MODE_KEY`]). Each claim replaces what the previous one said, so the owner's change reaches the next session
-/// without a restart, and a claim without the key puts the machine back on its configured default.
+/// The owner's override a claim carries (none when the claim has no [`RUN_MODE_KEY`]; a value that is not a run mode is
+/// no override either).
+pub fn claim_owner_mode(claim: &Value) -> Option<RunMode> {
+    claim.get(RUN_MODE_KEY).and_then(Value::as_str).and_then(RunMode::parse)
+}
+
+/// The revision of the owner's override a claim carries ([`RUN_MODE_REV_KEY`]; 0 without one).
+pub fn claim_owner_rev(claim: &Value) -> u64 {
+    claim.get(RUN_MODE_REV_KEY).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// The machine's run mode as the worker knows it: its configured default (`run_mode`, or the older
+/// `sandbox_default`) and the newest owner's override its claims carried ([`RUN_MODE_KEY`] with its revision,
+/// [`RUN_MODE_REV_KEY`]).
+///
+/// A job runs in the mode of its own claim ([`MachineRunMode::for_job`]), decided once when the job starts and carried
+/// in its context (`JobCtx::run_mode`) to every session and Git check of that job; concurrent jobs never change each
+/// other's mode. What the machine says of itself (the route attestation, [`MachineRunMode::effective`]) follows the
+/// newest override seen: a claim whose revision is older than one already seen changes nothing, so two claims handled
+/// out of order cannot leave the machine attesting the older mode.
 #[derive(Debug)]
 pub struct MachineRunMode {
     default: std::sync::atomic::AtomicU8,
-    owner: std::sync::atomic::AtomicU8,
+    /// The newest owner's override seen: its revision and its mode code.
+    owner: std::sync::Mutex<(u64, u8)>,
 }
 
 const MODE_NONE: u8 = 0;
@@ -537,7 +557,7 @@ impl MachineRunMode {
     pub fn new(default: RunMode) -> MachineRunMode {
         MachineRunMode {
             default: std::sync::atomic::AtomicU8::new(mode_code(Some(default))),
-            owner: std::sync::atomic::AtomicU8::new(MODE_NONE),
+            owner: std::sync::Mutex::new((0, MODE_NONE)),
         }
     }
 
@@ -547,11 +567,13 @@ impl MachineRunMode {
             .store(mode_code(Some(mode)), std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Takes the owner's override a claim carries (none when the claim has no [`RUN_MODE_KEY`]; a value that is not a
-    /// run mode is no override either).
+    /// Takes the owner's override a claim carries, unless a claim with a newer revision was already seen.
     pub fn observe(&self, claim: &Value) {
-        let owner = claim.get(RUN_MODE_KEY).and_then(Value::as_str).and_then(RunMode::parse);
-        self.owner.store(mode_code(owner), std::sync::atomic::Ordering::SeqCst);
+        let rev = claim_owner_rev(claim);
+        let mut owner = self.owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if rev >= owner.0 {
+            *owner = (rev, mode_code(claim_owner_mode(claim)));
+        }
     }
 
     /// The configured default.
@@ -562,9 +584,15 @@ impl MachineRunMode {
         }
     }
 
-    /// The mode the next session runs in: the owner's override, else the configured default.
+    /// The mode one job runs in: the owner's override its own claim carries, else the configured default.
+    pub fn for_job(&self, claim: &Value) -> RunMode {
+        claim_owner_mode(claim).unwrap_or_else(|| self.default_mode())
+    }
+
+    /// The mode the machine attests: the newest owner's override seen, else the configured default.
     pub fn effective(&self) -> RunMode {
-        match self.owner.load(std::sync::atomic::Ordering::SeqCst) {
+        let owner = self.owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1;
+        match owner {
             MODE_BYPASS => RunMode::Bypass,
             MODE_SYSTEM => RunMode::System,
             _ => self.default_mode(),
@@ -2645,6 +2673,38 @@ mod tests {
         assert_eq!(mode.effective(), RunMode::System);
         assert_eq!(MachineRunMode::default().effective(), RunMode::System);
         assert_eq!(RunMode::parse("bypass").map(RunMode::as_str), Some("bypass"));
+    }
+
+    // RUN-MODE-REVIEW-01: two claims handled out of order. The owner switched the machine to bypass (revision 1), then
+    // to system (revision 2); a job claimed before the switch reaches its sessions after the newer claim was seen. The
+    // machine keeps attesting system, while each job runs in the mode of its own claim; a clear (revision 3, no mode)
+    // puts the machine back on its default, and nothing older brings an override back.
+    #[test]
+    fn an_older_claim_seen_after_a_newer_one_leaves_the_machine_on_the_newer_mode() {
+        let mode = MachineRunMode::new(RunMode::System);
+        let older = json!({RUN_MODE_KEY: "bypass", RUN_MODE_REV_KEY: 1});
+        let newer = json!({RUN_MODE_KEY: "system", RUN_MODE_REV_KEY: 2});
+        mode.observe(&newer);
+        mode.observe(&older);
+        assert_eq!(mode.effective(), RunMode::System, "the older claim changes nothing");
+        assert_eq!(
+            mode.for_job(&older),
+            RunMode::Bypass,
+            "its own job keeps its claim's mode"
+        );
+        assert_eq!(mode.for_job(&newer), RunMode::System);
+        assert_eq!(
+            mode.for_job(&json!({"id": "job-1"})),
+            RunMode::System,
+            "no override: the default"
+        );
+        mode.set_default(RunMode::Bypass);
+        mode.observe(&json!({RUN_MODE_REV_KEY: 3}));
+        assert_eq!(mode.effective(), RunMode::Bypass, "cleared: the configured default");
+        mode.observe(&newer);
+        assert_eq!(mode.effective(), RunMode::Bypass);
+        mode.observe(&json!({RUN_MODE_KEY: "system", RUN_MODE_REV_KEY: 4}));
+        assert_eq!(mode.effective(), RunMode::System);
     }
 
     #[test]

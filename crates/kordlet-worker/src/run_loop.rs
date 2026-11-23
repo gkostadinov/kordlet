@@ -250,6 +250,10 @@ pub struct JobCtx {
     pub emitter: Emitter,
     /// Present only for stages that take steers.
     pub steering: Option<Arc<SteerInbox>>,
+    /// The machine's run mode for this job (RUN-MODE-REVIEW-01): decided once from the job's own claim when the agent
+    /// host takes it (`WorkerHost::execute`), and read by every session and Git check of the job from then on. `None`
+    /// until then (a context made outside the host).
+    pub run_mode: Option<crate::execute::modes::RunMode>,
 }
 
 impl JobCtx {
@@ -271,6 +275,18 @@ impl JobCtx {
                 deltas: None,
             },
             steering: None,
+            run_mode: None,
+        }
+    }
+
+    /// The same context with the job's run mode decided ([`JobCtx::run_mode`]).
+    pub fn with_run_mode(&self, mode: crate::execute::modes::RunMode) -> JobCtx {
+        JobCtx {
+            runtime: self.runtime.clone(),
+            cancel: self.cancel.clone(),
+            emitter: self.emitter.clone(),
+            steering: self.steering.clone(),
+            run_mode: Some(mode),
         }
     }
 
@@ -1708,6 +1724,7 @@ impl Supervisor {
                 cancel: state.cancel.clone(),
                 emitter,
                 steering,
+                run_mode: None,
             };
             let result = catch_unwind(AssertUnwindSafe(|| runner.execute(job.clone(), ctx)))
                 .unwrap_or_else(|_| JobResult::failure("The worker failed while running the job.", "runtime"));
@@ -3277,6 +3294,7 @@ pub(crate) mod tests {
                 deltas,
             },
             steering: None,
+            run_mode: None,
         }
     }
 

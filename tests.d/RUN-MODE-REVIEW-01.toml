@@ -1,0 +1,6 @@
+# Rust tests added by work package RUN-MODE-REVIEW-01 (each job runs in the run mode of its own claim, decided once and carried to every session and Git check of it; the owner's override carries a revision so the attested mode follows the newest one whatever order claims arrive in; a replay on a worker's login is not offered to a bypass machine), per crate. See docs/v2/security.md.
+package = "RUN-MODE-REVIEW-01"
+
+[added]
+kordlet-domain = 2
+kordlet-worker = 2
