@@ -417,19 +417,25 @@ pub const ZERO_TESTS_CODE: &str = "env.zero_tests_collected";
 /// and XCTest, xcodebuild and Swift Testing (`Executed N tests`, `Test run with N tests`). A command whose output
 /// names none of them is not read at all ([`Collected::zero`] is `false`), so a project whose checks are not one of
 /// these runners is judged exactly as before. Counts add up over the whole output: a workspace whose doc tests
-/// collect nothing beside unit tests that ran is not zero. Lines are read without terminal colours.
+/// collect nothing beside unit tests that ran is not zero. Nor is output in which some runner, known or not, reports
+/// tests that passed in a summary of the form `N passed`, `N passing`, `N tests passed` or `N ok` with N above zero
+/// (`4 passed in 0.10s` from `pytest -q`, `5 passing` from mocha), as a command that runs two runners prints. Lines are
+/// read without terminal colours.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Collected {
     /// Some runner's summary line was seen.
     pub recognised: bool,
     /// The tests those lines say were collected.
     pub total: u64,
+    /// Some line, of any runner, is a summary of tests that passed (`N passed`, `N passing`, `N tests passed`, `N ok`).
+    pub passed: bool,
 }
 
 impl Collected {
     /// Reads one line of output.
     pub fn line(&mut self, raw: &str) {
         let plain = strip_colours(raw);
+        self.passed |= passed_summary(&plain);
         // `go test` writes its package lines with tabs: `ok  \t<pkg>\t0.1s` and `?   \t<pkg>\t[no test files]`.
         if plain.starts_with("ok  \t") || plain.starts_with("ok \t") {
             self.recognised = true;
@@ -527,10 +533,29 @@ impl Collected {
         }
     }
 
-    /// The output is a known runner's and it collected no test.
+    /// The output is a known runner's, no runner it names collected a test, and no line reports tests that passed.
     pub fn zero(&self) -> bool {
-        self.recognised && self.total == 0
+        self.recognised && self.total == 0 && !self.passed
     }
+}
+
+/// Whether a line holds a summary of tests that passed, of any runner: a count above zero followed by `passed`,
+/// `passing`, `ok`, or `test`/`tests` and `passed` (`4 passed in 0.10s`, `5 passing (12ms)`, `3 tests passed`).
+fn passed_summary(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '|' | '(' | ')' | '='))
+        .filter(|w| !w.is_empty())
+        .map(|w| w.trim_end_matches(['.', ':']))
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        w.parse::<u64>().is_ok_and(|n| n > 0)
+            && match words.get(i + 1).copied() {
+                Some("passed" | "passing" | "ok") => true,
+                Some("test" | "tests") => words.get(i + 2) == Some(&"passed"),
+                _ => false,
+            }
+    })
 }
 
 /// `text` without terminal escape sequences (`ESC [` parameters, intermediates, a final byte).
@@ -1394,6 +1419,12 @@ mod tests {
             &["\t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds"],
             &["\u{2714} Test run with 0 tests passed after 0.001 seconds."],
             &["\u{1b}[1m\u{1b}[32mrunning 0 tests\u{1b}[0m"],
+            &[
+                "running 0 tests",
+                "test result: ok. 0 passed; 0 failed",
+                "0 passing (1ms)",
+                "0 tests passed",
+            ],
         ];
         for lines in zero {
             let c = read(lines);
@@ -1415,6 +1446,18 @@ mod tests {
                 "Executed 0 tests, with 0 failures",
                 "Test run with 4 tests passed after 0.01 seconds.",
             ],
+            // Two runners in one command, the second one's summary not a known collection line: `cargo test` then
+            // `pytest -q`, and `go test ./...` then mocha.
+            &[
+                "running 0 tests",
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+                "....",
+                "4 passed in 0.10s",
+            ],
+            &["?   \texample.com/cmd\t[no test files]", "", "  5 passing (12ms)"],
+            &["running 0 tests", "===== 3 passed, 1 warning in 0.20s ====="],
+            &["running 0 tests", "2 tests passed"],
+            &["running 0 tests", "TAP: 7 ok"],
         ];
         for lines in ran {
             let c = read(lines);
@@ -1425,6 +1468,8 @@ mod tests {
             &["all checks passed", "0 problems"],
             &[],
             &["running the linter"],
+            &["4 passed in 0.10s"],
+            &["5 passing"],
         ] {
             let c = read(unknown);
             assert!(!c.recognised && !c.zero(), "{unknown:?}: {c:?}");
@@ -1472,6 +1517,35 @@ mod tests {
         let commands = json!([["go", "test"], ["lint"]]);
         let (passed, _) = check(dir.path(), &root, &local(commands.clone()), &job(commands), &exec);
         assert!(passed.ok, "{passed:?}");
+    }
+
+    // Incident `zero-tests-collected`: one test command that runs two runners, the first collecting nothing and the
+    // second reporting tests that passed in a summary that is not a known collection line, ran tests: the stage passes.
+    #[test]
+    fn a_command_whose_second_runner_passed_tests_is_not_a_zero_test_run() {
+        let (dir, root) = repo();
+        let exec = FakeExec {
+            calls: Mutex::default(),
+            act: Box::new(|req, line| {
+                match req.argv[1].as_str() {
+                    "cargo-then-pytest" => {
+                        line(Channel::Stdout, "running 0 tests");
+                        line(Channel::Stdout, "test result: ok. 0 passed; 0 failed; 0 ignored");
+                        line(Channel::Stdout, "....");
+                        line(Channel::Stdout, "4 passed in 0.10s");
+                    }
+                    _ => {
+                        line(Channel::Stdout, "?   \texample.com/cmd\t[no test files]");
+                        line(Channel::Stdout, "  5 passing (12ms)");
+                    }
+                }
+                exit(0)
+            }),
+        };
+        let commands = json!([["sh", "cargo-then-pytest"], ["sh", "go-then-mocha"]]);
+        let (result, _) = check(dir.path(), &root, &local(commands.clone()), &job(commands), &exec);
+        assert!(result.ok, "{result:?}");
+        assert_eq!(exec.calls.lock().unwrap().len(), 2);
     }
 
     #[test]

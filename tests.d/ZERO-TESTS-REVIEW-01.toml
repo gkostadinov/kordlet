@@ -1,0 +1,5 @@
+# Rust tests added by work package ZERO-TESTS-REVIEW-01 (review of the zero-tests-collected rule: output in which some runner, known or not, reports tests that passed in an `N passed` / `N passing` / `N tests passed` / `N ok` summary is not a zero-test run, as a command that runs two runners prints), per crate. See docs/v2/README.md.
+package = "ZERO-TESTS-REVIEW-01"
+
+[added]
+kordlet-worker = 1
