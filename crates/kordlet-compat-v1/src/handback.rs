@@ -1,7 +1,10 @@
 //! Handback: gives the write authority back to the v1 controller (`ARCHITECTURE.md` 11.5).
 //!
 //! The handback runs offline, on a stopped controller's data directory (the caller holds the directory's lock), so no
-//! job can start, finish or move between the last journal write and the mirror. It
+//! job can start, finish or move between the last journal write and the mirror. It exists only while the compat
+//! window is open: once the owner closed it (`system.compat_window_closed`, `kordlet admin compat close`) the handback
+//! is refused before anything else ([`HandbackError::WindowClosed`]), since the mirror and the plaintext lease tokens a
+//! v1 controller would need are gone by design. Otherwise it
 //!
 //! 1. refuses while a flag of class degrade or park is on and no [`crate::mirror::MirrorMap`] translates it (an exact
 //!    flag needs none), while any attempt is `disconnected` or `suspended`, states v1 cannot represent, and while a
@@ -76,6 +79,8 @@ pub const BLOCKING_ATTEMPT_STATES: [&str; 2] = ["disconnected", "suspended"];
 /// Why a handback was refused or failed. Nothing is released when it is refused.
 #[derive(Debug, thiserror::Error)]
 pub enum HandbackError {
+    #[error("the owner closed the compat window: there is no handback after the closing, by design")]
+    WindowClosed,
     #[error("flags without a v1 mapping are on: {0}; turn them off first")]
     UnmappedFlags(String),
     #[error("attempts v1 cannot represent are open: {0}; let them reconnect or finish first")]
@@ -131,6 +136,9 @@ pub struct HandbackReport {
 
 /// Hands authority back: checks, releases, and builds and checks the mirror.
 pub fn handback(journal: &Journal, opts: &HandbackOpts) -> Result<HandbackReport, HandbackError> {
+    if kordlet_journal::settings::window_closed(&journal.readers())? {
+        return Err(HandbackError::WindowClosed);
+    }
     refuse_unmapped(&opts.flags)?;
     refuse_open_attempts(journal, opts.now)?;
     refuse_landing_in_flight(journal)?;

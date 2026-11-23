@@ -9,6 +9,20 @@ use crate::tx::TxError;
 /// closing of the window; without the setting, the window is open once v1's data was imported ([`V1_IMPORTED`]).
 pub const COMPAT_WINDOW_OPEN: &str = "compat_window_open";
 
+/// Whether the owner closed the compatibility window: `compat_window_open` holds `false`, which only the owner's
+/// `kordlet admin compat close` writes, together with its `system.compat_window_closed` event. Nothing else counts as
+/// closed (an absent setting is open on a journal with v1 data, and a journal without any has no window to close), so
+/// what P11-05 stops at the close (the v1 mirror, the plaintext lease-token vault, the handback) stays as it was
+/// until the owner's explicit `false`.
+pub fn compat_window_closed(value: Option<&serde_json::Value>) -> bool {
+    value == Some(&serde_json::Value::Bool(false))
+}
+
+/// [`compat_window_closed`] read from a journal's read pool.
+pub fn window_closed(read: &crate::ReadPool) -> Result<bool, crate::JournalError> {
+    Ok(compat_window_closed(read.setting(COMPAT_WINDOW_OPEN)?.as_ref()))
+}
+
 /// The setting a v1 import (the flip) leaves: the import's manifest (`kordlet_compat_v1::manifest::MANIFEST_KEY`).
 pub const V1_IMPORTED: &str = "v1.import.manifest";
 
@@ -38,4 +52,24 @@ pub fn delete(conn: &Connection, key: &str) -> Result<(), TxError> {
     conn.prepare_cached("DELETE FROM settings WHERE key = ?1")?
         .execute(params![key])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_the_owners_explicit_false_closes_the_compat_window() {
+        assert!(compat_window_closed(Some(&json!(false))));
+        for open in [
+            None,
+            Some(json!(true)),
+            Some(json!("false")),
+            Some(json!(0)),
+            Some(json!(null)),
+        ] {
+            assert!(!compat_window_closed(open.as_ref()), "{open:?}");
+        }
+    }
 }

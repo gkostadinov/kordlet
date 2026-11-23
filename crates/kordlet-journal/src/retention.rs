@@ -3,8 +3,9 @@
 //! handback must stay complete until the owner closes the window. The window is open while `compat_window_open` is
 //! true, and also while it was never set on a journal that holds any v1 data: the import's setting, its journaled
 //! `system.import_manifest` event, or any event with a v1 cursor (so a crashed or partial import, or a journal
-//! restored from a backup, counts as open too). Only the owner's explicit `false` closes it; the owner's command
-//! that sets it is BUILD_PLAN P11-05 (close the compat window), not built yet. Events and entity documents are
+//! restored from a backup, counts as open too). Only the owner's explicit `false` closes it, written with its
+//! `system.compat_window_closed` event by `kordlet admin compat close` (`kordlet_controller::retention_svc::compat_close`)
+//! on the owner's tier 3 approval. Events and entity documents are
 //! never pruned (the journal is the record); transcripts follow their own policy, kept in full by default. The
 //! controller runs the jobs (`kordlet_controller::retention_svc`).
 

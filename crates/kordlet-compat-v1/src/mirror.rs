@@ -774,9 +774,12 @@ fn map_rows(rows: &mut JournalRows) {
     }
 }
 
-/// Whether a journal came from a v1 import, so a mirror is wanted.
+/// Whether a journal came from a v1 import, so a mirror is wanted, and the owner has not closed the compat window:
+/// after the closing no handback can start on the mirror, so it is no longer built and its last build stays as it is.
 pub fn wanted(journal: &Journal) -> bool {
-    journal.readers().setting(manifest::TABLES_KEY).ok().flatten().is_some()
+    let read = journal.readers();
+    read.setting(manifest::TABLES_KEY).ok().flatten().is_some()
+        && !kordlet_journal::settings::window_closed(&read).unwrap_or(false)
 }
 
 /// Registration point: the projections this module contributes.
@@ -792,7 +795,7 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
 
 /// Registration point: keeps the mirror of an imported journal current. Every [`REBUILD_EVERY`], starting one period
 /// after the controller started, it rebuilds the mirror when the journal moved; a failed build is logged and retried
-/// at the next turn, never fatal.
+/// at the next turn, never fatal. Once the owner closed the compat window ([`wanted`] turns false) it builds nothing.
 pub fn service(deps: &kordlet_controller::ServiceDeps) -> Option<kordlet_controller::ServiceHandle> {
     let journal = deps.handle.journal().clone();
     if !wanted(&journal) {
@@ -802,6 +805,9 @@ pub fn service(deps: &kordlet_controller::ServiceDeps) -> Option<kordlet_control
         loop {
             // The wait comes first: a restart (each deploy) does not add a build to its own start.
             tokio::time::sleep(REBUILD_EVERY).await;
+            if !wanted(&journal) {
+                continue;
+            }
             let journal = journal.clone();
             let _ = tokio::task::spawn_blocking(move || rebuild_if_behind(&journal, &MirrorOpts::default())).await;
         }

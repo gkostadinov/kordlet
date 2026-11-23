@@ -10,7 +10,7 @@
 //!
 //! * **Lease tokens.** The journal holds only a token's hash. At each grant the plaintext goes to the
 //!   [`TokenVault`] before the worker is answered; if that write fails the claim answers 500 and the lease simply
-//!   expires.
+//!   expires. Once the owner closed the compat window no plaintext is kept at all.
 //! * **Pending claims.** When the decision asks the external router (`Reply::ClaimPending`), the request stays
 //!   open until the answer commits, at most the router's timeout (v1's 15 s ceiling), and the claim is submitted
 //!   again with the ticket. No answer in time is `{"job": null}`, as in v1.
@@ -90,8 +90,15 @@ fn vault(state: &AppState) -> Result<Arc<TokenVault>, ApiError> {
     Ok(opened)
 }
 
-/// Stores the plaintext token of a grant, durably, off the async threads.
+/// Stores the plaintext token of a grant, durably, off the async threads. Once the owner closed the compat window
+/// nothing is stored: no handback will need it, the journal's hash is the only copy, and the vault is wiped
+/// (`crate::tokens::wipe_if_closed`).
 async fn keep_token(state: &AppState, job: String, attempt: i64, token: String) -> Result<(), ApiError> {
+    if kordlet_journal::settings::window_closed(&state.controller.journal().readers())
+        .map_err(|_| ApiError::Internal)?
+    {
+        return Ok(());
+    }
     let vault = vault(state)?;
     tokio::task::spawn_blocking(move || vault.put(&job, attempt, &token))
         .await

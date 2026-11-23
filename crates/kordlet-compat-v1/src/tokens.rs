@@ -5,7 +5,8 @@
 //! v1-protocol lease is kept here: `v1-mirror/lease-tokens.sqlite3`, mode 0600 in a 0700 directory, opened through
 //! `kordlet_journal::db`, with `secure_delete` on so removed tokens are overwritten. The importer stores the token of
 //! every running job, the v1 facade (P1-16) stores each new grant before it answers the worker, the mirror (P3-01)
-//! reads them, and closing the compat window wipes the file.
+//! reads them, and closing the compat window wipes the file: once the owner closed it, the facade stores no token
+//! and the module's service wipes and removes the vault ([`wipe_if_closed`]).
 //!
 //! Nothing here logs or formats a token: `Debug` shows the path only.
 
@@ -168,10 +169,62 @@ pub fn async_projection() -> Vec<Box<dyn kordlet_journal::AsyncProjection>> {
     Vec::new()
 }
 
-/// Registration point: starts this module's service, or returns `None` when it has nothing to run.
+/// How often the vault service looks whether the owner closed the compat window.
+pub const WIPE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Once the owner closed the compat window (`kordlet_journal::settings::window_closed`): wipes the vault at `path`
+/// (every token removed, the file compacted with `secure_delete` on) and removes the file with its write-ahead log.
+/// Answers how many tokens it held; `None` while the window is open or when there is no vault. The wipe is the
+/// guarantee; a file that cannot be removed (still open elsewhere on Windows) stays, empty.
+pub fn wipe_if_closed(
+    journal: &kordlet_journal::Journal,
+    path: &Path,
+    pragmas: Pragmas,
+) -> Result<Option<usize>, JournalError> {
+    if !kordlet_journal::settings::window_closed(&journal.readers())? || !path.exists() {
+        return Ok(None);
+    }
+    let vault = TokenVault::open(path, pragmas)?;
+    let held = vault.wipe()?;
+    std::mem::drop(vault);
+    for suffix in ["-wal", "-shm", ""] {
+        let mut file = path.as_os_str().to_os_string();
+        file.push(suffix);
+        if let Err(e) = std::fs::remove_file(&file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(target: "kordlet::tokens", error = %e, "the wiped lease-token vault could not be removed");
+        }
+    }
+    Ok(Some(held))
+}
+
+/// Registration point: after the owner closed the compat window, wipes the plaintext lease-token vault
+/// ([`wipe_if_closed`]), looking every [`WIPE_EVERY`]; the v1 claim route stores no token once the window is closed,
+/// so from then on lease tokens exist only as the journal's hashes.
 pub fn service(deps: &kordlet_controller::ServiceDeps) -> Option<kordlet_controller::ServiceHandle> {
-    let _ = deps;
-    None
+    let journal = deps.handle.journal().clone();
+    let path = TokenVault::default_path(journal.dir());
+    let task = tokio::spawn(async move {
+        loop {
+            let (j, p) = (journal.clone(), path.clone());
+            match tokio::task::spawn_blocking(move || wipe_if_closed(&j, &p, Pragmas::default())).await {
+                Ok(Ok(Some(held))) => {
+                    tracing::info!(target: "kordlet::tokens", held, "the compat window is closed: the lease-token vault was wiped")
+                }
+                Ok(Ok(None)) | Err(_) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(target: "kordlet::tokens", error = %e, "the lease-token vault could not be wiped")
+                }
+            }
+            tokio::time::sleep(WIPE_EVERY).await;
+        }
+    });
+    Some(kordlet_controller::ServiceHandle {
+        name: "v1-token-vault",
+        state: None,
+        task,
+    })
 }
 
 #[cfg(test)]
@@ -270,5 +323,60 @@ mod tests {
         wal.push("-wal");
         bytes.extend(std::fs::read(PathBuf::from(wal)).unwrap_or_default());
         assert!(!bytes.windows(token.len()).any(|w| w == token.as_bytes()));
+    }
+
+    // The vault stays whole while the window is open (also when the setting is absent), and goes, file and all, only
+    // once the owner's `false` is in the journal.
+    #[test]
+    fn the_vault_is_wiped_and_removed_only_once_the_owner_closed_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = kordlet_journal::OpenOpts::new(std::sync::Arc::new(kordlet_proc::clock::SystemClock));
+        o.pragmas.fs_check = local;
+        o.reserve_bytes = 4096;
+        let journal = kordlet_journal::Journal::open(&dir.path().join("state"), o).unwrap();
+        let path = TokenVault::default_path(journal.dir());
+        let pragmas = || Pragmas {
+            fs_check: local,
+            ..Pragmas::default()
+        };
+        assert_eq!(
+            wipe_if_closed(&journal, &path, pragmas()).unwrap(),
+            None,
+            "no vault yet"
+        );
+        let v = TokenVault::open(&path, pragmas()).unwrap();
+        v.put("job-1", 1, "tok-a").unwrap();
+        v.put("job-2", 1, "tok-b").unwrap();
+        std::mem::drop(v);
+        let set = |open: bool| {
+            journal
+                .writer()
+                .submit(move |tx| tx.put_setting(kordlet_journal::settings::COMPAT_WINDOW_OPEN, &open.into()))
+                .wait()
+                .unwrap();
+        };
+        assert_eq!(
+            wipe_if_closed(&journal, &path, pragmas()).unwrap(),
+            None,
+            "never set: open"
+        );
+        set(true);
+        assert_eq!(wipe_if_closed(&journal, &path, pragmas()).unwrap(), None, "open");
+        assert_eq!(
+            TokenVault::open(&path, pragmas())
+                .unwrap()
+                .get("job-1", 1)
+                .unwrap()
+                .as_deref(),
+            Some("tok-a")
+        );
+        set(false);
+        assert_eq!(wipe_if_closed(&journal, &path, pragmas()).unwrap(), Some(2));
+        assert!(!path.exists(), "the file is gone");
+        assert_eq!(
+            wipe_if_closed(&journal, &path, pragmas()).unwrap(),
+            None,
+            "nothing left to wipe"
+        );
     }
 }
