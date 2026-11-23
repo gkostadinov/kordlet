@@ -181,6 +181,12 @@ impl Tx<'_> {
         crate::retention::run_batch(self.conn, now.0, limit)
     }
 
+    /// Whether transcripts may be compacted now: under the rule retention prunes by, only while this journal's
+    /// latest authority epoch is held and the compat window is closed (or never opened).
+    pub fn may_compact_transcripts(&self) -> Result<bool, TxError> {
+        Ok(crate::retention::authority_held(self.conn)? && crate::retention::may_prune(self.conn)?)
+    }
+
     pub fn entity(&self, kind: EntityKind, id: &str) -> Result<Option<EntityDoc>, TxError> {
         crate::entities::get(self.conn, &kind, id)
     }

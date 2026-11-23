@@ -118,6 +118,15 @@ impl Cas {
         Ok(Cas { root })
     }
 
+    /// A handle on the store under `dir` for reading only: nothing is created and no temporary file is swept, so a
+    /// reader (the transcript readers of compacted entries) never disturbs a `put` the journal's store is making.
+    /// Reading a blob verifies its hash as [`Cas::get`] always does.
+    pub fn reader(dir: &Path) -> Self {
+        Cas {
+            root: dir.join("sha256"),
+        }
+    }
+
     /// Where a blob lives.
     pub fn path_of(&self, digest: &Sha256) -> PathBuf {
         let hex = digest.hex();

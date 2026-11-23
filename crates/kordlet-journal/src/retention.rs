@@ -20,8 +20,10 @@ pub enum TranscriptRetention {
     /// Kept in full (the default).
     #[default]
     Keep,
-    /// Compacted to gzip JSONL blobs in the CAS after this many days. Not applied yet: the journal has no gzip codec
-    /// and the transcript readers no path to a compacted blob, so every transcript is kept in full.
+    /// The entries of a run that finished this many days ago are compacted to gzip JSONL blobs in the CAS
+    /// (`crate::transcript`), and every transcript reader reads them back transparently. Never while the compat
+    /// window is open, never a run that is still open, never a run an eval case references
+    /// (`kordlet_controller::retention_svc::compact_transcripts`).
     CompactAfterDays(u32),
 }
 
@@ -73,7 +75,10 @@ pub const FINISHED_ROW_DAYS: i64 = 30;
 pub const JOBS: &[(&str, &str)] = &[
     ("events", "never pruned: the journal is the record"),
     ("entities", "never pruned: current documents"),
-    ("transcript", "per the transcript policy: kept in full by default"),
+    (
+        "transcript",
+        "per the transcript policy: kept in full by default, compacted (never deleted) if the owner says",
+    ),
     (
         "idempotency",
         "receipts past their expiry; publication and effect receipts carry none and are kept",

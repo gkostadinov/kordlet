@@ -7,7 +7,9 @@
 //!
 //! The transcript rows live in `transcript.db` (`kordlet_journal::transcript`), read here through a read-only pool of
 //! that file with the cursor v1 clients hold (`v1_seq`): entries come out as v1 writes them, with `seq` set to that
-//! cursor. [`Transcripts`] is the one reader every live route uses. Steering is a command to the one writer; the
+//! cursor. [`Transcripts`] is the one reader every live route uses; it reads a compacted entry
+//! (`kordlet_journal::transcript`, `retention.transcripts`) back from its blob, so the routes, the stream, the
+//! markdown download and the counters see every entry as it was written. Steering is a command to the one writer; the
 //! checks that need the transcript (`steer_block_reason`'s last one) are made here, because the domain's `View` has
 //! no transcript.
 
@@ -25,9 +27,10 @@ use kordlet_api::server::read_v1_json;
 use kordlet_api::state::AppState;
 use kordlet_domain::command::operator::Cmd as OperatorCmd;
 use kordlet_domain::{Actor, Command, Reply, Submission};
+use kordlet_journal::ReadPool;
 use kordlet_journal::db::{JournalError, Pragmas};
 use kordlet_journal::index::Registry;
-use kordlet_journal::{ReadPool, transcript::TRANSCRIPT_FILE};
+use kordlet_journal::transcript::{Compacted, TRANSCRIPT_FILE};
 use serde_json::{Map, Value, json};
 
 use crate::api::live::{self, Query, Snapshot, brain_scope, owner_or_brain, submit_error};
@@ -38,19 +41,29 @@ use crate::render::live as render;
 #[derive(Clone)]
 pub struct Transcripts {
     pool: Option<ReadPool>,
+    compacted: Arc<Compacted>,
 }
 
-const COLUMNS: &str = "job_id, entry_id, run_id, seq, v1_seq, data";
+const COLUMNS: &str = "job_id, entry_id, run_id, seq, v1_seq, data, blob";
 
-type Row = (String, String, String, i64, i64, String);
+type Row = (String, String, String, i64, i64, String, Option<String>);
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+    ))
 }
 
-/// A stored row as an entry: scrubbed for what goes out whole, as stored for what a renderer shows part of.
-fn entry_of(r: Row, scrub: bool) -> Result<Value, JournalError> {
-    let data: Value = serde_json::from_str(&r.5).map_err(|e| JournalError::Corrupt(e.to_string()))?;
+/// A stored row as an entry (a compacted one read back from its blob): scrubbed for what goes out whole, as stored
+/// for what a renderer shows part of.
+fn entry_of(compacted: &Compacted, r: Row, scrub: bool) -> Result<Value, JournalError> {
+    let data = compacted.resolve_text(&r.0, &r.1, &r.5, r.6.as_deref())?;
     Ok(if scrub {
         render::entry_view(&data, r.4, &r.0, &r.2)
     } else {
@@ -65,7 +78,10 @@ impl Transcripts {
         let pool = path
             .exists()
             .then(|| ReadPool::new(path, Pragmas::transcript(), Arc::new(Registry::default()), 2));
-        Transcripts { pool }
+        Transcripts {
+            pool,
+            compacted: Arc::new(Compacted::new(dir)),
+        }
     }
 
     /// This reader, or a new one when `transcript.db` did not exist when this one was made and does now. A caller
@@ -121,7 +137,7 @@ impl Transcripts {
             let rows = stmt
                 .query_map(rusqlite::params![after, job_id, run_id, limit], row)?
                 .collect::<Result<Vec<_>, _>>()?;
-            rows.into_iter().map(|r| entry_of(r, scrub)).collect()
+            rows.into_iter().map(|r| entry_of(&self.compacted, r, scrub)).collect()
         })
     }
 
@@ -139,7 +155,7 @@ impl Transcripts {
                 .query_map(rusqlite::params![job_id, i64::try_from(limit).unwrap_or(i64::MAX)], row)?
                 .collect::<Result<Vec<_>, _>>()?;
             rows.reverse();
-            rows.into_iter().map(|r| entry_of(r, false)).collect()
+            rows.into_iter().map(|r| entry_of(&self.compacted, r, false)).collect()
         })
     }
 
@@ -149,14 +165,39 @@ impl Transcripts {
             return Ok(render::Counts::default());
         };
         pool.with(|c| {
+            // A compacted row's fields are in its blob: its stored stub is read back, the rest straight from SQLite.
             let mut stmt = c.prepare_cached(
                 "SELECT json_extract(data, '$.kind'), json_extract(data, '$.status'), \
-                 json_extract(data, '$.tool.name') FROM transcript WHERE job_id = ?1",
+                 json_extract(data, '$.tool.name'), entry_id, blob, CASE WHEN blob IS NULL THEN NULL ELSE data END \
+                 FROM transcript WHERE job_id = ?1",
             )?;
             type Triple = (Option<String>, Option<String>, Option<String>);
-            let rows: Vec<Triple> = stmt
-                .query_map([job_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            type Stored = (Triple, String, Option<String>, Option<String>);
+            let stored: Vec<Stored> = stmt
+                .query_map([job_id], |r| {
+                    Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?, r.get(4)?, r.get(5)?))
+                })?
                 .collect::<Result<_, _>>()?;
+            let field = |v: &Value, path: &[&str]| -> Option<String> {
+                path.iter()
+                    .try_fold(v, |v, k| v.get(*k))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            };
+            let mut rows: Vec<Triple> = Vec::with_capacity(stored.len());
+            for (triple, entry_id, blob, data) in stored {
+                match (blob, data) {
+                    (Some(blob), Some(data)) => {
+                        let entry = self.compacted.resolve_text(job_id, &entry_id, &data, Some(&blob))?;
+                        rows.push((
+                            field(&entry, &["kind"]),
+                            field(&entry, &["status"]),
+                            field(&entry, &["tool", "name"]),
+                        ));
+                    }
+                    _ => rows.push(triple),
+                }
+            }
             Ok(render::Counts::of(
                 rows.iter().map(|(k, s, t)| (k.as_deref(), s.as_deref(), t.as_deref())),
             ))
@@ -692,6 +733,55 @@ mod tests {
         // A renderer shows only what it scrubbed.
         let tile = render::describe(Some(&render::scrub_entry(&tail[0])));
         assert!(!tile.contains("abcdefghijklmnopqrstuvwxyz"), "{tile}");
+    }
+
+    // Compacted entries (`retention.transcripts`) read exactly as before through every reader of the live routes:
+    // pages by the v1 cursor (scrubbed and raw), the tail the renderers and the markdown download use, the counters
+    // and the cursor itself.
+    #[test]
+    fn compacted_entries_read_as_before_through_every_route_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = store(dir.path());
+        let secret = ["Authorization: Bearer ", "abcdefghijklmnopqrstuvwxyz0123456789ABCD"].concat();
+        writer
+            .upsert(
+                "job",
+                "run",
+                vec![
+                    json!({"id": "a", "kind": "message", "text": secret}),
+                    json!({"id": "b", "kind": "tool", "status": "completed", "tool": {"name": "Bash"}}),
+                    json!({"id": "c", "kind": "tool", "status": "running", "tool": {"name": "Read"}}),
+                ],
+            )
+            .unwrap();
+        let reader = Transcripts::open(dir.path());
+        let before = (
+            reader.after(0, None, None, 10).unwrap(),
+            reader.after_raw(0, Some("job"), None, 10).unwrap(),
+            reader.tail("job", 10).unwrap(),
+            reader.counts("job").unwrap(),
+            reader.v1_seq().unwrap(),
+        );
+        let cas = kordlet_journal::cas::Cas::open(&dir.path().join("cas")).unwrap();
+        let compacted = writer.compact_run(&cas, "run", 100, 1).unwrap().unwrap();
+        assert_eq!(compacted.entries, 3);
+        for reader in [reader, Transcripts::open(dir.path())] {
+            let after = (
+                reader.after(0, None, None, 10).unwrap(),
+                reader.after_raw(0, Some("job"), None, 10).unwrap(),
+                reader.tail("job", 10).unwrap(),
+                reader.counts("job").unwrap(),
+                reader.v1_seq().unwrap(),
+            );
+            assert_eq!(after, before);
+        }
+        assert!(
+            !before.0[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("abcdefghijklmnopqrstuvwxyz"),
+            "still scrubbed"
+        );
     }
 
     #[test]

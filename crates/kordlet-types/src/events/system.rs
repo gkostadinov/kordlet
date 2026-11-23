@@ -2,8 +2,8 @@
 //!
 //! Kinds: `system.started`, `system.authority_acquired`, `system.authority_released`, `system.import_manifest`,
 //! `system.flag_changed`, `system.invariant_violation`, `system.event_redacted`, `system.degraded`,
-//! `system.compat_window_closed`. Every payload is version 1. Fields added later are additive: a reader ignores fields
-//! it does not know.
+//! `system.compat_window_closed`, `system.transcript_compaction`. Every payload is version 1. Fields added later are
+//! additive: a reader ignores fields it does not know.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -155,6 +155,27 @@ pub struct CompatWindowClosed {
     pub checks: Map<String, Value>,
 }
 
+/// Transcript entries of a run went into a gzip JSONL blob of the content-addressed store (`compacted`), or came back
+/// in full from one (`restored`), under the owner's `retention.transcripts` (`ARCHITECTURE.md` 3.6). Journaled by the
+/// retention service from the transcript store's own log, written in the transaction that changed the rows, so each
+/// change is journaled once even across a crash. Nothing is deleted: a compacted entry reads as before.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptCompaction {
+    /// `compacted` or `restored`.
+    pub action: String,
+    pub run_id: String,
+    /// The blob's SHA-256, lower-case hex.
+    pub blob: String,
+    /// Entries changed.
+    pub entries: i64,
+    /// The entries' JSONL bytes, and the blob's own size.
+    pub raw_bytes: i64,
+    pub stored_bytes: i64,
+    /// Why: the owner's setting for a compaction, the eval case reference for a restoration.
+    #[serde(default)]
+    pub reason: String,
+}
+
 /// Events of the `system` family.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SystemEvent {
@@ -167,6 +188,7 @@ pub enum SystemEvent {
     Degraded(Degraded),
     Started(Started),
     CompatWindowClosed(CompatWindowClosed),
+    TranscriptCompaction(TranscriptCompaction),
 }
 
 const KINDS: &[(&str, u32)] = &[
@@ -179,6 +201,7 @@ const KINDS: &[(&str, u32)] = &[
     ("system.degraded", SYSTEM_VER),
     ("system.started", SYSTEM_VER),
     ("system.compat_window_closed", SYSTEM_VER),
+    ("system.transcript_compaction", SYSTEM_VER),
 ];
 
 fn to_value<T: Serialize>(v: &T) -> Value {
@@ -200,6 +223,7 @@ impl EventFamily for SystemEvent {
             SystemEvent::Degraded(_) => KINDS[6].0,
             SystemEvent::Started(_) => KINDS[7].0,
             SystemEvent::CompatWindowClosed(_) => KINDS[8].0,
+            SystemEvent::TranscriptCompaction(_) => KINDS[9].0,
         }
     }
 
@@ -218,6 +242,7 @@ impl EventFamily for SystemEvent {
             SystemEvent::Degraded(p) => to_value(p),
             SystemEvent::Started(p) => to_value(p),
             SystemEvent::CompatWindowClosed(p) => to_value(p),
+            SystemEvent::TranscriptCompaction(p) => to_value(p),
         }
     }
 
@@ -238,6 +263,7 @@ impl EventFamily for SystemEvent {
             "system.degraded" => SystemEvent::Degraded(parse(kind, payload)?),
             "system.started" => SystemEvent::Started(parse(kind, payload)?),
             "system.compat_window_closed" => SystemEvent::CompatWindowClosed(parse(kind, payload)?),
+            "system.transcript_compaction" => SystemEvent::TranscriptCompaction(parse(kind, payload)?),
             _ => return Err(DecodeError::UnknownKind(kind.to_string())),
         })
     }
@@ -308,6 +334,15 @@ mod tests {
                 backup_head: Some(format!("40:{}", "ef".repeat(32))),
                 checks: json!({"backup": {"ok": true}}).as_object().cloned().unwrap(),
             }),
+            SystemEvent::TranscriptCompaction(TranscriptCompaction {
+                action: "compacted".into(),
+                run_id: "run-1".into(),
+                blob: "ab".repeat(32),
+                entries: 40,
+                raw_bytes: 90_000,
+                stored_bytes: 12_000,
+                reason: "compact_after_days:30".into(),
+            }),
         ]
     }
 
@@ -366,6 +401,25 @@ mod tests {
         };
         assert_eq!((c.backup_head, c.checks.len()), (None, 0));
         assert!(SystemEvent::decode(e.kind(), 1, &json!({"by": "owner"})).is_err());
+    }
+
+    /// A transcript compaction keeps its payload shape; a payload without a reason still reads.
+    #[test]
+    fn the_transcript_compaction_payload_shape() {
+        let e = &samples()[9];
+        assert_eq!(e.kind(), "system.transcript_compaction");
+        assert_eq!(
+            e.payload(),
+            json!({"action": "compacted", "run_id": "run-1", "blob": "ab".repeat(32), "entries": 40,
+                   "raw_bytes": 90_000, "stored_bytes": 12_000, "reason": "compact_after_days:30"})
+        );
+        let minimal = json!({"action": "restored", "run_id": "r", "blob": "cd".repeat(32), "entries": 1,
+                             "raw_bytes": 2, "stored_bytes": 3});
+        let SystemEvent::TranscriptCompaction(c) = SystemEvent::decode(e.kind(), 1, &minimal).unwrap() else {
+            panic!("another kind");
+        };
+        assert_eq!((c.action.as_str(), c.reason.as_str()), ("restored", ""));
+        assert!(SystemEvent::decode(e.kind(), 1, &json!({"action": "compacted"})).is_err());
     }
 
     /// A newer release's flag is read, not refused, and re-encodes to the same payload.

@@ -1597,6 +1597,7 @@ dependencies = [
 name = "kordlet-journal"
 version = "0.2.0-dev"
 dependencies = [
+ "flate2",
  "hex",
  "hmac 0.12.1",
  "kordlet-proc",
