@@ -326,6 +326,7 @@ fn install_archive(
 /// not probed again for one. A brokered `api-loop` route (`custody_provider`) has no key before a step is claimed:
 /// its check asks the controller whether its credential broker could carry the route's turns now (custody isolated,
 /// the provider's production terms, the model allowed, the custody process answering) over `broker`.
+#[allow(clippy::too_many_arguments)]
 fn install_routes(
     cfg: &WorkerConfig,
     imported: bool,
