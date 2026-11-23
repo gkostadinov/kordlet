@@ -33,6 +33,7 @@ fn an_implementation_runs_its_commands_under_the_session_profile_and_cannot_read
     let ws = root.join("ws");
     std::fs::create_dir_all(ws.join("src")).unwrap();
     std::fs::write(ws.join("src/notes.txt"), "the answer is 42\n").unwrap();
+    std::fs::write(ws.join("expected.txt"), "the answer is 43\n").unwrap();
     let profile = SandboxProfile::workspace_write(&ws, Vec::new());
     if kordlet_proc::sandbox::exec::support(&profile).is_err() {
         eprintln!("skipped: this host cannot apply Kordlet's OS profile");
@@ -74,15 +75,18 @@ fn an_implementation_runs_its_commands_under_the_session_profile_and_cannot_read
         assert_eq!(ran.exit_code, Some(0), "{}", String::from_utf8_lossy(&sink.stderr));
         assert!(String::from_utf8_lossy(&sink.stdout).contains(KEY));
     }
-    let check = ["grep", "-q", "the answer is 43", "src/notes.txt"];
+    // A check that counts as evidence (`grep` and `head` only inspect, so they would not): `cmp` compares the file
+    // with what it should say, and compares the key file with itself, which exits 0 only if it can be read.
+    let check = ["cmp", "-s", "src/notes.txt", "expected.txt"];
+    let key = key_file.to_string_lossy();
     let server = ForgeServer::start(
         &root.join("endpoint"),
         &json!({"script": [{"match": "POST /v1/chat/completions", "responses": [
-            call("run", json!({"argv": ["head", "-c", "200", key_file.to_string_lossy()]})),
+            call("run", json!({"argv": ["cmp", key, key]})),
             call("edit", json!({"path": "src/notes.txt", "old": "42", "new": "43"})),
             call("run", json!({"argv": check})),
             call("finish", json!({"summary": "changed the answer",
-                "commands": ["grep -q 'the answer is 43' src/notes.txt"]})),
+                "commands": ["cmp -s src/notes.txt expected.txt"]})),
         ]}]}),
     )
     .unwrap();

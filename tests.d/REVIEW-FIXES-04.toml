@@ -1,5 +1,7 @@
-# Rust tests added by work package REVIEW-FIXES-04 (review of the custody drivers and the api-loop harness: a local git remote is refused and git's local transport is off, so a remote repository's hooks never run as the custody user; a forge's facts count only its own pull requests; a guest command's arguments follow `--`; a deploy command is absolute, runs in a private directory, and a production health address is HTTPS or local; gh runs in a private directory), per crate. See docs/v2/security.md.
+# Rust tests added by work package REVIEW-FIXES-04 (review of the custody drivers and the api-loop harness: a local git remote is refused and git's local transport is off, so a remote repository's hooks never run as the custody user; a forge's facts count only its own pull requests; a guest command's arguments follow `--`; a deploy command is absolute, runs in a private directory, and a production health address is HTTPS or local; gh runs in a private directory; an api-loop command that changes files makes earlier evidence stale, inspection and masked statuses are not evidence, and an implementation names one of the project's test commands), per crate. See docs/v2/security.md.
 package = "REVIEW-FIXES-04"
 
 [added]
+kordlet-exec = 4
 kordlet-targets = 4
+kordlet-worker = 1

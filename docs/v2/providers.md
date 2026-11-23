@@ -55,11 +55,20 @@ archive_on_close = false                    # optional: archive the agent in Pas
 
 An `api-loop` harness runs a plan, implement, review or answer stage through Kordlet's own tool loop instead of an
 agent CLI. The worker asks the model for one tool call per turn and runs it itself in the session's checkout: `read`
-and `search` for every stage, `edit` and `run` for an implementation only. The checkout's Git metadata is never
-edited. Every `run` command goes through the sandbox helper under the same OS profile any confined session of that
-stage gets, with the session's own environment, so an implementation runs only on a node where Kordlet's OS sandbox
-applies; elsewhere it is refused before any request. An implementation ends only through a `finish` that names a
-command it ran with `run` after its last edit and that exited 0 (a no-op such as `true` or `echo` does not count); a
+and `search` for every stage, `edit` and `run` for an implementation only. The `edit` tool never writes the
+checkout's Git metadata (a path with a `.git` component); a `run` command reaches Git directories only as the
+session's OS profile allows, which keeps every Git directory read-only, and the worker checks the worktree's Git
+administration after the session as for any confined session. Every `run` command goes through the sandbox helper
+under the same OS profile any confined session of that stage gets, with the session's own environment, so an
+implementation runs only on a node where Kordlet's OS sandbox applies; elsewhere it is refused before any request. An
+implementation ends only through a `finish` that names commands it ran with `run` after the workspace last changed
+and that exited 0. The workspace changes with an edit and with any command that changes its files (the loop
+fingerprints the files, `.git` aside, before and after each `run` and before a finish), so a check run before a
+`sed -i` or a `git apply` no longer counts. A command that shows nothing about the work does not count: a no-op or a
+print (`true`, `echo`), a read-only inspection (`ls`, `cat`, `grep`, any `git` command, a `--version`), a file
+operation, an interpreter running a trivial snippet (`python3 -c pass`), or a shell script whose exit status is masked
+(`make test || true`, `make test; true`, `make test | tail`, `make test &`). When the project enrolls `test_commands`,
+the finish must name one of them (the model is told which; one that shows nothing is never demanded). A
 model that claims success without one is told so and, if it keeps claiming, ends at its turn budget with
 `policy.budget_exhausted` and no result. Responses the loop cannot apply (cut off at the output limit, several tool
 calls at once, a tool the stage does not offer, prose without a tool call) end the session with

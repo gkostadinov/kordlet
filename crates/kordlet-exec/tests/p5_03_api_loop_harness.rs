@@ -300,6 +300,36 @@ fn a_brokered_session_sends_turns_without_a_key_and_a_spend_cap_refusal_is_a_quo
     assert_eq!(code.full_code(), "quota.spend_cap_reached");
 }
 
+/// A check of the workspace that shows something: it passes only while `src/notes.txt` says 43.
+fn check_43() -> Vec<String> {
+    vec![
+        kordlet_testkit::scenario::python_executable(),
+        "-c".into(),
+        "import sys; sys.exit(0 if '43' in open('src/notes.txt').read() else 1)".into(),
+    ]
+}
+
+/// A command that changes the workspace's files without checking anything.
+fn touch_other() -> Vec<String> {
+    vec![
+        kordlet_testkit::scenario::python_executable(),
+        "-c".into(),
+        "open('src/other.txt', 'w').write('x')".into(),
+    ]
+}
+
+fn key(argv: &[String]) -> String {
+    kordlet_exec::apiloop::finish::command_key(argv)
+}
+
+/// Whether the transcript shows a refused finish whose reason holds `why`.
+fn refused_finish(events: &[ExecEvent], why: &str) -> bool {
+    events.iter().any(|e| {
+        matches!(e, ExecEvent::Entry(entry)
+            if entry.output.as_deref().is_some_and(|o| o.contains("finish refused") && o.contains(why)))
+    })
+}
+
 fn implement_spec(ws: &Path) -> SessionSpec {
     let mut spec = SessionSpec::new("implement", ws, "Change the answer to 43 and check it.");
     spec.sandbox = SandboxMode::WorkspaceWrite;
@@ -312,7 +342,7 @@ fn implement_spec(ws: &Path) -> SessionSpec {
 fn an_implementation_finishes_only_with_an_observed_command() {
     let tmp = tempfile::tempdir().unwrap();
     let ws = workspace(tmp.path());
-    let claim = json!({"summary": "changed it", "commands": ["git --version"]});
+    let claim = json!({"summary": "changed it", "commands": [key(&check_43())]});
     let server = endpoint(
         &tmp.path().join("endpoint"),
         "/v1/chat/completions",
@@ -323,7 +353,7 @@ fn an_implementation_finishes_only_with_an_observed_command() {
                 "edit",
                 json!({"path": "src/notes.txt", "old": "the answer is 42", "new": "the answer is 43"}),
             ),
-            chat("", "run", json!({"argv": ["git", "--version"]})),
+            chat("", "run", json!({"argv": check_43()})),
             chat("", "finish", claim),
         ],
     );
@@ -334,7 +364,11 @@ fn an_implementation_finishes_only_with_an_observed_command() {
         panic!("{events:?}")
     };
     assert!(result.text.starts_with("changed it"), "{}", result.text);
-    assert!(result.text.contains("`git --version`"), "{}", result.text);
+    assert!(
+        result.text.contains(&format!("`{}`", key(&check_43()))),
+        "{}",
+        result.text
+    );
     assert!(
         std::fs::read_to_string(ws.join("src/notes.txt"))
             .unwrap()
@@ -398,9 +432,110 @@ fn a_claimed_success_without_an_observed_command_is_rejected() {
     assert!(matches!(events.last(), Some(ExecEvent::Failure(_))), "{events:?}");
 }
 
+// A command that changes the workspace's files (here a script writing one; `sed -i` or `git apply` alike) makes every
+// earlier result stale, as an edit does: a finish that names a check run before it is refused until the check runs
+// again. Read-only inspection (`ls`, `git status`) and a masked status (`|| true`) are not evidence either.
+#[test]
+fn a_command_that_changes_files_makes_earlier_evidence_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = workspace(tmp.path());
+    let claim = json!({"summary": "changed it", "commands": [key(&check_43())]});
+    let masked = vec!["sh".to_string(), "-c".into(), format!("{} || true", key(&check_43()))];
+    let server = endpoint(
+        &tmp.path().join("endpoint"),
+        "/v1/chat/completions",
+        vec![
+            chat(
+                "",
+                "edit",
+                json!({"path": "src/notes.txt", "old": "the answer is 42", "new": "the answer is 43"}),
+            ),
+            chat("", "run", json!({"argv": check_43()})),
+            chat("", "run", json!({"argv": touch_other()})),
+            chat("", "finish", claim.clone()),
+            chat("", "run", json!({"argv": ["ls"]})),
+            chat("", "finish", json!({"summary": "changed it", "commands": ["ls"]})),
+            chat("", "run", json!({"argv": masked})),
+            chat(
+                "",
+                "finish",
+                json!({"summary": "changed it", "commands": [key(&masked)]}),
+            ),
+            chat("", "run", json!({"argv": check_43()})),
+            chat("", "finish", claim),
+        ],
+    );
+    let (spec, p) = provider(&server.url(), "openai-compatible", &["implementer"]);
+    let mut exec = ApiLoop::new(options(spec, ModelRoute::Direct(p), Arc::new(SystemRunner), true));
+    let events = run_to_end(&mut exec, implement_spec(&ws)).unwrap();
+    let Some(ExecEvent::Result(result)) = events.last() else {
+        panic!("{events:?}")
+    };
+    assert!(result.text.starts_with("changed it"), "{}", result.text);
+    assert!(
+        refused_finish(&events, "since the workspace last changed"),
+        "the check before the change was stale: {events:?}"
+    );
+    let noted = events.iter().any(|e| {
+        matches!(e, ExecEvent::Entry(entry) if entry.output.as_deref().is_some_and(|o| o.contains("changed files in the workspace")))
+    });
+    assert!(noted, "the command that changed files says so: {events:?}");
+    assert!(refused_finish(&events, "`ls`"), "inspection is not evidence");
+    assert!(refused_finish(&events, "|| true"), "a masked status is not evidence");
+    assert_eq!(
+        server.requests().len(),
+        10,
+        "it finished only after the check ran again"
+    );
+}
+
+// A phase with its own check commands (the project's enrolled test commands) finishes only by naming one of them, run
+// after the last change; the model is told which in its prompt. A check that shows nothing is never demanded.
+#[test]
+fn a_phase_with_check_commands_finishes_only_with_one_of_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = workspace(tmp.path());
+    let other = vec![
+        kordlet_testkit::scenario::python_executable(),
+        "-m".into(),
+        "this".into(),
+    ];
+    let server = endpoint(
+        &tmp.path().join("endpoint"),
+        "/v1/chat/completions",
+        vec![
+            chat(
+                "",
+                "edit",
+                json!({"path": "src/notes.txt", "old": "the answer is 42", "new": "the answer is 43"}),
+            ),
+            chat("", "run", json!({"argv": other})),
+            chat("", "finish", json!({"summary": "done", "commands": [key(&other)]})),
+            chat("", "run", json!({"argv": check_43()})),
+            chat(
+                "",
+                "finish",
+                json!({"summary": "done", "commands": [key(&other), key(&check_43())]}),
+            ),
+        ],
+    );
+    let (spec, p) = provider(&server.url(), "openai-compatible", &["implementer"]);
+    let mut exec = ApiLoop::new(options(spec, ModelRoute::Direct(p), Arc::new(SystemRunner), true));
+    let mut session = implement_spec(&ws);
+    session.checks = vec![check_43(), vec!["true".into()]];
+    let events = run_to_end(&mut exec, session).unwrap();
+    assert!(matches!(events.last(), Some(ExecEvent::Result(_))), "{events:?}");
+    assert!(
+        refused_finish(&events, &format!("this phase checks with `{}`;", key(&check_43()))),
+        "only the phase's check, never the no-op one, is demanded: {events:?}"
+    );
+    let prompt = server.requests()[0].body["messages"].to_string();
+    assert!(prompt.contains("This phase checks its work with"), "{prompt}");
+}
+
 // A session the executor refuses sends nothing: a role the provider is not allowed, an implementation whose commands
-// would run unconfined, a bypass sandbox, a resume; each refusal says what the owner does. The Git metadata is never
-// edited.
+// would run unconfined, a bypass sandbox, a resume; each refusal says what the owner does. The `edit` tool never writes
+// the Git metadata.
 #[test]
 fn a_refused_session_sends_no_request_and_names_the_owner_action() {
     let tmp = tempfile::tempdir().unwrap();
@@ -449,7 +584,7 @@ fn a_refused_session_sends_no_request_and_names_the_owner_action() {
     assert!(unconfined.refusal(&resumed).is_some());
     assert!(unconfined.refusal(&SessionSpec::new("brainstorm", &ws, "x")).is_some());
     assert!(server.requests().is_empty(), "no request left");
-    // The Git metadata is not the session's to change.
+    // The Git metadata is not the `edit` tool's to change.
     std::fs::write(ws.join(".git"), "gitdir: /elsewhere\n").unwrap();
     let git = endpoint(
         &tmp.path().join("git"),

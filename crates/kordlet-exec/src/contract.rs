@@ -101,6 +101,10 @@ pub struct SessionSpec {
     /// Steering turns this session takes at most.
     pub steer_cap: u32,
     pub deadline: Option<Duration>,
+    /// The phase's own check commands, each an argv (an implementation's: the project's enrolled test commands). A
+    /// driver that checks a session's evidence itself (the API loop) demands that the session ran one of them; the CLI
+    /// drivers leave it to the stages after the session. Empty when the phase has none.
+    pub checks: Vec<Vec<String>>,
     /// The learning fields of the session (rule R9), filled by the caller with everything it knows and `Unknown`
     /// elsewhere. A driver emits it as `ExecEvent::SessionStarted` after filling what only it knows.
     pub start: SessionStart,
@@ -122,6 +126,7 @@ impl SessionSpec {
             secrets: Vec::new(),
             steer_cap: MAX_STEERING_TURNS,
             deadline: None,
+            checks: Vec::new(),
             start: unknown_start(),
         }
     }

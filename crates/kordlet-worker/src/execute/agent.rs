@@ -159,6 +159,27 @@ impl DriverFactory for SystemDrivers {
     }
 }
 
+/// The check commands of an implementation session (`SessionSpec::checks`): the project's enrolled `test_commands`
+/// from the local enrollment, each an argv, an `@adapter:` command expanded through this worker's registry and the
+/// `@python` marker as `python3` (the session's own environment finds it). Ones that cannot be read or expanded are
+/// left out (the test stage refuses them on its own).
+pub fn implementation_checks(local: &Value) -> Vec<Vec<String>> {
+    let Some(list) = local.get("test_commands") else {
+        return Vec::new();
+    };
+    super::command_stage::commands(list)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|argv| super::command_stage::expand_command(&argv, local).ok())
+        .filter_map(|mut argv| {
+            if argv[0] == "@python" {
+                argv[0] = "python3".into();
+            }
+            (!argv[0].starts_with('@')).then_some(argv)
+        })
+        .collect()
+}
+
 /// The executor configuration of a v1 harness enrollment with the owner's profile applied.
 pub fn executor_config(harness: &str, settings: &Value) -> Result<ExecutorConfig, String> {
     if harness == API_LOOP {
@@ -2054,6 +2075,11 @@ impl WorkerHost {
             now_ms(),
         ));
         spec.resume = call.resume.clone();
+        // An implementation's own checks: the project's enrolled test commands (an adapter expanded through this
+        // worker's registry), which a driver that judges the session's evidence itself (the API loop) demands.
+        if call.stage == "implement" {
+            spec.checks = implementation_checks(call.local);
+        }
         // `SteerLimit`: the cap the controller's steer command checks; without it, v1's 10.
         if let Some(cap) = call.steer_cap {
             spec.steer_cap = cap;
@@ -9169,6 +9195,35 @@ exit $fail
                 helper: "/nonexistent/kordlet".into(),
             });
         })
+    }
+
+    // An implementation session carries the project's enrolled test commands as its own checks (an adapter expanded,
+    // one that is not enrolled left out), which the API loop demands before it finishes; other stages carry none.
+    #[test]
+    fn an_implementation_session_carries_the_projects_test_commands_as_its_checks() {
+        let rig = rig(Script::default(), |_| {});
+        let mut projects = rig.host.projects();
+        projects.get_mut("demo").unwrap()["test_commands"] =
+            json!([["cargo", "test"], ["@adapter:suite"], ["@adapter:missing"]]);
+        projects.get_mut("demo").unwrap()["command_adapters"] = json!({"suite": ["make", "check"]});
+        rig.host.set_projects(projects);
+        rig.run(rig.job("implement", json!({})));
+        let seen = rig.drivers.seen.lock().unwrap();
+        assert_eq!(
+            seen[0].checks,
+            vec![
+                vec!["cargo".to_string(), "test".to_string()],
+                vec!["make".to_string(), "check".to_string()]
+            ]
+        );
+        drop(seen);
+        let local = json!({"test_commands": [["cargo", "test"]]});
+        assert_eq!(
+            implementation_checks(&local),
+            vec![vec!["cargo".to_string(), "test".to_string()]]
+        );
+        assert!(implementation_checks(&json!({})).is_empty());
+        assert!(implementation_checks(&json!({"test_commands": "make test"})).is_empty());
     }
 
     // An answer stage runs on the api-loop harness end to end: the worker builds the session from the enrollment, the

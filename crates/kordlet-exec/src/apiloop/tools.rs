@@ -333,14 +333,14 @@ mod tests {
                 .unwrap()
                 .contains("gamma")
         );
-        let ok = go("run", json!({"argv": ["git", "--version"]}));
-        assert_eq!(ok.observed, Some(("git --version".to_string(), 0)));
+        let ok = go("run", json!({"argv": ["rustc", "--print", "sysroot"]}));
+        assert_eq!(ok.observed, Some(("rustc --print sysroot".to_string(), 0)));
         assert_eq!(
             go("run", json!({"argv": ["true"]})).observed,
             None,
             "a no-op is not evidence"
         );
-        let bad = go("run", json!({"argv": ["git", "no-such-command"]}));
+        let bad = go("run", json!({"argv": ["rustc", "--no-such-flag"]}));
         assert!(bad.is_error && bad.observed.as_ref().is_some_and(|o| o.1 != 0));
         assert_eq!(ToolName::for_session(true), [ToolName::Read, ToolName::Search]);
     }
