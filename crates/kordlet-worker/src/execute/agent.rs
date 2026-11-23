@@ -2632,6 +2632,13 @@ impl WorkerHost {
             .unwrap_or_else(|| "session".into());
         let parent = self.state.join("kit-sessions");
         kordlet_proc::private_dir(&parent).map_err(|e| refused(&e.to_string()))?;
+        // DENY-SCOPE-02: the state directories the worker fills while sessions run exist before the surface lists
+        // what to deny, so each gets its own rule besides the name patterns.
+        if !bypass {
+            for dir in crate::kit_surface::STATE_DIRS {
+                let _ = kordlet_proc::private_dir(&self.state.join(dir));
+            }
+        }
         let session_dir = parent.join(attempt);
         let _ = std::fs::remove_dir_all(&session_dir);
         kordlet_proc::private_dir(&session_dir).map_err(|e| refused(&e.to_string()))?;
@@ -9355,6 +9362,31 @@ exit $fail
         let seen = rig.drivers.seen.lock().unwrap().clone();
         assert!(!seen[1].machine_bypass, "{:?}", seen[1].sandbox);
         assert_eq!(rig.host.run_mode.effective(), modes::RunMode::Bypass);
+    }
+
+    // DENY-SCOPE-02: before a kit is installed for a session in system mode, the worker makes the state directories
+    // that fill with one entry per job (private), so the surface denies each of them by its own rule too.
+    #[cfg(unix)]
+    #[test]
+    fn the_state_directories_exist_before_a_kit_is_installed() {
+        use std::os::unix::fs::PermissionsExt;
+        let skill = "---\nname: fixture-notes\ndescription: Notes about the fixture\n---\nRead the notes.\n";
+        let (answer, hash) = kit_answer(&[("skills/fixture-notes/SKILL.md", skill)]);
+        let script = Script {
+            text: "{\"approved\": true, \"summary\": \"ok\"}".into(),
+            session_id: Some(session_id()),
+            ..Script::default()
+        };
+        let rig = rig(script, move |host| {
+            host.kit_get = Arc::new(move |_| Ok(Some(answer.to_string().into_bytes())));
+        });
+        let review = rig.run(rig.job("review", json!({"kit_hash": hash, "kit_layers": ["builtin", "L3"]})));
+        assert_eq!(review["ok"], true, "{review}");
+        for dir in crate::kit_surface::STATE_DIRS {
+            let meta = std::fs::metadata(rig.host.state.join(dir)).unwrap_or_else(|e| panic!("{dir}: {e}"));
+            assert!(meta.is_dir(), "{dir}");
+            assert_eq!(meta.permissions().mode() & 0o077, 0, "{dir} is private");
+        }
     }
 
     fn rig_with_answer(script: Script, answer: Value) -> Rig {

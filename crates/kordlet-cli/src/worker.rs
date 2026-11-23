@@ -341,6 +341,9 @@ fn install_routes(
     let harnesses = cfg.harnesses.clone();
     let worktrees = worktrees.to_path_buf();
     let tools = run_loop::RouteAttester::tools_of(cfg);
+    // DENY-SCOPE-02: what the owner should know of this configuration (a state directory below a credential
+    // directory) travels with every route's attestation; it never refuses a route.
+    let notes = cfg.warnings();
     // Whether each profile tool is on the `PATH` now: a lookup, nothing run.
     let look_up = {
         let tools = tools.clone();
@@ -438,6 +441,7 @@ fn install_routes(
                         key_file_mode,
                         cli_version: attested.ok().and_then(|a| a.cli_version),
                         bypass: bypass_now,
+                        notes: notes.clone(),
                     }
                 })
                 .collect()

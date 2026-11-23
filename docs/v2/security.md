@@ -31,8 +31,12 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   states it, and the owner can override it per machine from the Machines page (`POST /api/v2/machines/<worker>/run-mode`
   `{"mode": "bypass" | "system" | null}`, owner only, journaled as `system.machine_run_mode`; null clears the
   override). No worker, brain, MCP participant or hub principal can change it. The controller sends the owner's mode
-  with each claim of that worker (`machine_run_mode`) and the worker applies it from that job's sessions on, without a
-  restart. In `system` mode everything on this page holds. In `bypass` mode every stage of every project on that
+  with each claim of that worker (`machine_run_mode`, with the override's revision `machine_run_mode_rev`, raised by
+  every change, a clear included) and the worker applies it without a restart. Each job runs in the mode of its own
+  claim (the owner's mode it carries, else the configured one), decided once when the job starts and used for every
+  session and every Git check of that job, so jobs running side by side never change each other's mode and a
+  read-only stage's head check and its session's permission mode always agree. What the machine attests follows the
+  newest override it has seen: a claim whose revision is older than one already seen changes nothing. In `system` mode everything on this page holds. In `bypass` mode every stage of every project on that
   machine runs with its CLI's bypass mode (Claude Code `bypassPermissions`, Codex
   `--dangerously-bypass-approvals-and-sandbox` or `danger-full-access`, full access for omp and Paseo), read-only stages
   included (a plan, review or answer gets every tool; a brainstorm keeps its isolation), with no Kordlet OS profile,
@@ -41,8 +45,8 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   read-only stage that left changes or moved its head is rejected, evidence and tests are judged by the worker and
   the controller, review still judges the change, and merge and deploy stay the worker's own steps. What needs
   Kordlet's profile is never run unconfined on such a machine: a model call's workspace, a native enrollment's
-  context-only answer and an API-loop session are refused there with the reason, and the scheduler offers them only
-  to machines in system mode. A replay always runs under its own profile, whatever the machine's mode. The route
+  context-only answer and an API-loop session are refused there with the reason, and the scheduler offers them, and a
+  replay's session on a worker's own login, only to machines in system mode. A replay always runs under its own profile, whatever the machine's mode. The route
   attestation of a bypass machine says so (`bypass: true`, no layer, no canary), the session record reads
   `none:bypass`, and the Machines page badges it. A prompt-injected session on a bypass machine can do whatever the
   worker's OS user can, push included.
@@ -174,12 +178,22 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   credential rule as `permissions.deny` in its kit's settings. No rule covers the session's worktree, its session
   directory (the kit) or anything else the worker hands it (its inputs, evidence directory, the Git directories its
   worktree uses, its checkout's root): a credential directory that holds one of them, such as `~/.config/kordlet`
-  with a worker's `state_dir = "~/.config/kordlet/worker-state"` below it, is denied entry by entry as it is when the
-  kit is installed (`keys/`, the token files, `worker.toml`, `hub.toml`, another card's worktree, the CLI homes),
-  and only the directories on the way to the granted ones stay readable. An entry made there after the install is
-  not covered by a rule; under Kordlet's OS profile the profile still denies it. A permission prompt routed to
-  Kordlet judges a path inside the session's envelope by its part below the envelope's root, so the session's own
-  files are never taken for credentials. Codex has no deny rules of its own; its sessions rely on the OS profile.
+  with a worker's `state_dir = "~/.config/kordlet/worker-state"` below it, is denied around them, and only the
+  directories on the way to the granted ones stay readable. In each directory on that way every entry there when the
+  kit is installed gets its own rule (`keys/`, the token files, `worker.toml`, `hub.toml`, another card's worktree,
+  the CLI homes; the worker makes its per-job state directories first), and pattern rules hold for what is made there
+  later: `keys/**`, `cli-homes/**`, `*.toml`, `*.key`, `*.token`, `*.pem`, and every name but the ones on the way.
+  Claude Code's deny always wins and its globs have no portable negation, so "every name but the session's own card"
+  is spelled with positive bracket ranges, prefix by prefix (a name of letters, digits, `.`, `_` and `-`; a sibling
+  that differs from the session's own only in letter case is denied only where the CLI ignores case). The way is
+  followed by the granted paths' names, through a symlinked state directory as through a real one, and no rule that
+  could cover a granted directory is written. A state directory below a credential directory is not refused, but the
+  worker logs a warning when it checks its configuration and its route attestation carries the note (`notes`); a state
+  directory elsewhere keeps the frozen rule whole. A permission prompt routed to Kordlet judges a path inside the
+  session's own working directory by its part below it, so the session's own files are never taken for credentials; a
+  path in any other root of the envelope is judged whole, and every path is judged as written and as resolved, so a
+  link in the worktree that leads into a credential directory names that credential. Codex has no deny rules of its
+  own; its sessions rely on the OS profile.
 - **Trusted commands run under the same profile.** A project's test commands, evidence commands, dependency setup
   and runtime probes run the code a session wrote (a `conftest.py`, a test script, a planted `node_modules/.bin`),
   so on an enrollment whose sessions run under Kordlet's OS profile they run under it too: writes only in the job's

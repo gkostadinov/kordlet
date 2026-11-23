@@ -317,32 +317,41 @@ pub fn is_credential_path(path: &str) -> bool {
     })
 }
 
-/// [`is_credential_path`] for a path a session names inside its envelope: a path inside one of `roots` (absolute,
-/// lexically or as resolved) is judged by its part below that root alone, so a workspace that itself lies below a
-/// credential directory (a worker whose state directory is `~/.config/kordlet/worker-state`) does not make its own
-/// files credentials, while a credential location inside the workspace still is one. An option's value
-/// (`--flag=<path>`) is judged as the path it names. Any other path is judged whole.
+/// [`is_credential_path`] for a path a session names inside its envelope. `roots[0]` is the session's own working
+/// directory (`kordlet_exec::registry::session_envelope` puts it first): a path inside it (absolute, lexically or as
+/// resolved) is judged by its part below it alone, so a workspace that itself lies below a credential directory (a
+/// worker whose state directory is `~/.config/kordlet/worker-state`) does not make its own files credentials, while a
+/// credential location inside the workspace still is one. Every other root (an owner-configured cache) is no such
+/// exemption: a path there is judged whole. The path is judged both as written and as resolved, so a link inside the
+/// workspace that leads into a credential directory names that credential. An option's value (`--flag=<path>`) is
+/// judged as the path it names. Any other path is judged whole.
 pub fn is_credential_path_within(path: &str, roots: &[String]) -> bool {
     let value = match path.split_once('=') {
         Some((name, value)) if name.starts_with('-') => value,
         _ => path,
     };
     let p = value.replace('\\', "/");
-    if p.starts_with('/') && !p.split('/').any(|seg| seg == "..") {
-        let real = resolved(&p);
-        for r in roots {
-            let lexical = r.replace('\\', "/").trim_end_matches('/').to_string();
-            let canon = resolved(&lexical);
-            for base in [&lexical, &canon] {
-                for candidate in [&p, &real] {
-                    if !base.is_empty() && (candidate == base || candidate.starts_with(&format!("{base}/"))) {
-                        return is_credential_path(&candidate[base.len()..]);
-                    }
+    if !p.starts_with('/') || p.split('/').any(|seg| seg == "..") {
+        return is_credential_path(value);
+    }
+    let real = resolved(&p);
+    // The part of `candidate` below the working directory (as written or as resolved), or the whole of it.
+    let own = roots.first().map(|r| {
+        let lexical = r.replace('\\', "/").trim_end_matches('/').to_string();
+        let canon = resolved(&lexical);
+        [lexical, canon]
+    });
+    let judged = |candidate: &str| -> bool {
+        if let Some(bases) = &own {
+            for base in bases {
+                if !base.is_empty() && (candidate == base || candidate.starts_with(&format!("{base}/"))) {
+                    return is_credential_path(&candidate[base.len()..]);
                 }
             }
         }
-    }
-    is_credential_path(value)
+        is_credential_path(candidate)
+    };
+    judged(&p) || judged(&real)
 }
 
 /// A permission prompt from a CLI, as declared data (`ARCHITECTURE.md` 4.11, P8-08). Flag `RoutedPermissionPrompts`.
@@ -850,5 +859,59 @@ text = "Prefer small commits."
             cwd: Some(root.into()),
         };
         assert!(matches!(classify_permission(&keys, &env), PermissionAnswer::Decline(_)));
+    }
+
+    // DENY-SCOPE-02: a link inside the workspace that leads into a credential directory names that credential, by
+    // where it leads; an owner-configured root (a cache) below a credential directory exempts nothing below it; only
+    // the session's own working directory (the envelope's first root) is judged by its own part.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_a_credential_directory_or_an_extra_root_below_one_exempts_nothing() {
+        let base = std::env::temp_dir().join(format!("kordlet-cred-{}", std::process::id()));
+        let kordlet = base.join("home/.config/kordlet");
+        let work = kordlet.join("worker-state/worktrees/.warm/demo/cards/job-1-attempt-1");
+        let cache = kordlet.join("worker-state/dependency-cache");
+        std::fs::create_dir_all(work.join("src")).unwrap();
+        std::fs::create_dir_all(kordlet.join("keys")).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(kordlet.join("keys/release.key"), "secret").unwrap();
+        std::os::unix::fs::symlink(kordlet.join("keys"), work.join("link")).unwrap();
+        let s = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+        let roots = vec![s(work.clone()), s(cache.clone())];
+        assert!(!is_credential_path_within(&s(work.join("src/lib.rs")), &roots));
+        assert!(
+            is_credential_path_within(&s(work.join("link/release.key")), &roots),
+            "a link into the keys"
+        );
+        assert!(is_credential_path_within(
+            &format!("--key={}", s(work.join("link/release.key"))),
+            &roots
+        ));
+        assert!(
+            is_credential_path_within(&s(cache.join("npm/token")), &roots),
+            "an extra root below a credential directory"
+        );
+        assert!(
+            is_credential_path_within(&s(kordlet.join("worker.toml")), &roots),
+            "beside the workspace"
+        );
+        let env = Envelope {
+            roots: roots.clone(),
+            commands: vec![vec!["cat".into()]],
+            ..Envelope::default()
+        };
+        let cat = |path: std::path::PathBuf| PermissionAsk::Command {
+            argv: vec!["cat".into(), s(path)],
+            cwd: Some(s(work.clone())),
+        };
+        assert_eq!(
+            classify_permission(&cat(work.join("src/lib.rs")), &env),
+            PermissionAnswer::Allow
+        );
+        assert!(matches!(
+            classify_permission(&cat(work.join("link/release.key")), &env),
+            PermissionAnswer::Decline(_)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

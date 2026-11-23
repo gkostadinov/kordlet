@@ -17,6 +17,22 @@ use kordlet_kit::format::{KitFile, KitTree, Layer, Manifest};
 use kordlet_kit::{InstallReceipt, KitSurface, ResolvedKit};
 use serde_json::Value;
 
+/// The directories of the worker's state that hold one entry per job, session or login, made before a kit is
+/// installed (DENY-SCOPE-02): a worker whose state directory lies below a credential directory gets a deny rule for
+/// each of them as it is at install time, beside the name patterns that cover what is made in them later.
+pub const STATE_DIRS: &[&str] = &[
+    crate::execute::modes::CLI_HOMES,
+    "kit-sessions",
+    "review-inputs",
+    "integration-inputs",
+    "evidence",
+    "projects",
+    "receipts",
+    "spool",
+    "dependency-cache",
+    "bundles",
+];
+
 /// The most bytes of kit files a worker accepts for one kit (the controller's own bound).
 pub const MAX_KIT_BYTES: usize = 4 * 1024 * 1024;
 /// The most bytes of the controller's answer for one kit a worker reads before it parses it: a binary file travels as

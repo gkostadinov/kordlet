@@ -1031,6 +1031,7 @@ impl RouteAttester {
                     project_missing_tools: Default::default(),
                     cli_version: None,
                     bypass: false,
+                    notes: Vec::new(),
                     at: now_s,
                 })
                 .collect(),
@@ -2485,6 +2486,7 @@ pub(crate) mod tests {
                         key_file_mode: None,
                         cli_version: None,
                         bypass: false,
+                        notes: Vec::new(),
                     })
                     .collect()
             }),
@@ -2559,6 +2561,7 @@ pub(crate) mod tests {
                         key_file_mode: None,
                         cli_version: probe_versions.lock().unwrap().get(&r.provider).cloned(),
                         bypass: false,
+                        notes: Vec::new(),
                     })
                     .collect()
             }),
@@ -2691,6 +2694,7 @@ pub(crate) mod tests {
                         key_file_mode: None,
                         cli_version: None,
                         bypass: false,
+                        notes: Vec::new(),
                     })
                     .collect()
             }),
@@ -2749,6 +2753,7 @@ pub(crate) mod tests {
                         key_file_mode: None,
                         cli_version: None,
                         bypass: false,
+                        notes: Vec::new(),
                     })
                     .collect()
             }),

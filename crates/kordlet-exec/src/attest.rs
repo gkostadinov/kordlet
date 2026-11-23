@@ -146,6 +146,10 @@ pub struct RouteProbe {
     /// Kordlet's profile does not apply to its routes. Left out of the wire when false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub bypass: bool,
+    /// What the node tells the owner about how its sessions are kept from its own secrets, without refusing the route
+    /// (DENY-SCOPE-02: a state directory below a credential directory). Left out of the wire when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -176,6 +180,10 @@ pub struct RouteAttestation {
     /// wire when false, so a reader that does not know it sees what it always saw.
     #[serde(default, skip_serializing_if = "is_false")]
     pub bypass: bool,
+    /// What the probe noted for the owner ([`RouteProbe::notes`]); never a reason to refuse the route. Left out of the
+    /// wire when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Unix seconds.
     pub at: i64,
 }
@@ -243,6 +251,7 @@ pub fn attest(route: &Route, probe: &RouteProbe, required_tools: &[String], now_
         project_missing_tools: BTreeMap::new(),
         cli_version: probe.cli_version.clone(),
         bypass: probe.bypass,
+        notes: probe.notes.clone(),
         at: now_s,
     }
 }
@@ -380,6 +389,7 @@ mod tests {
             key_file_mode: Some(("keys/model.key".into(), 0o100600)),
             cli_version: Some("2.1.0".into()),
             bypass: false,
+            notes: Vec::new(),
         }
     }
 
@@ -400,6 +410,23 @@ mod tests {
         assert!(wire.get("net_isolation").is_none());
         let back: RouteAttestation = serde_json::from_value(wire).unwrap();
         assert_eq!(back.net_isolation, None);
+    }
+
+    // DENY-SCOPE-02: a note of the node's configuration (a state directory below a credential directory) travels with
+    // the attestation and refuses nothing; without one it is left off the wire.
+    #[test]
+    fn a_configuration_note_is_attested_and_refuses_nothing() {
+        let mut probe = passing();
+        probe.notes = vec!["the worker's state directory lies below a credential directory".into()];
+        let a = attest_projects(&route(), &probe, &BTreeMap::new(), 1000);
+        assert!(a.eligible, "{:?}", a.reasons);
+        assert_eq!(a.notes, probe.notes);
+        let wire = serde_json::to_value(&a).unwrap();
+        assert_eq!(wire["notes"][0], probe.notes[0]);
+        let wire = serde_json::to_value(attest(&route(), &passing(), &[], 1000)).unwrap();
+        assert!(wire.get("notes").is_none());
+        let back: RouteAttestation = serde_json::from_value(wire).unwrap();
+        assert!(back.notes.is_empty());
     }
 
     #[test]

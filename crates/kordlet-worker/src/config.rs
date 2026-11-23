@@ -199,6 +199,12 @@ pub fn identifier_ok(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
 }
 
+/// The note of a worker whose state directory lies below a credential directory ([`WorkerConfig::warnings`]).
+pub const STATE_BELOW_CREDENTIALS: &str = "the worker's state directory lies below a credential directory (such as \
+     ~/.config/kordlet): a Claude Code session is kept from the worker's keys, tokens and other cards' worktrees there \
+     by deny rules written per entry and by name, and by Kordlet's OS profile where it applies; move state_dir out of \
+     the credential directory to have it denied whole";
+
 impl WorkerConfig {
     /// Parses the worker's own TOML.
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
@@ -342,7 +348,20 @@ impl WorkerConfig {
         {
             return err("Unsupported worker harness");
         }
+        for warning in self.warnings() {
+            tracing::warn!(target: "kordlet::config", "{warning}");
+        }
         Ok(())
+    }
+
+    /// What the configuration does that the owner should know about but that is not refused (DENY-SCOPE-02), each as
+    /// a note the route attestation carries too (`kordlet_exec::attest::RouteProbe::notes`). A note never names a path.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if kordlet_kit::hooks::is_credential_path(&self.state_dir.to_string_lossy()) {
+            out.push(STATE_BELOW_CREDENTIALS.to_string());
+        }
+        out
     }
 
     /// A retention window in hours, between 0 and 8760 (v1 `_retention_seconds`).
@@ -675,6 +694,20 @@ mod tests {
         assert!(with(&[("run_mode", "sandboxed")]).is_err());
         let disagree = with(&[("run_mode", "system"), ("sandbox_default", "bypass")]).unwrap_err();
         assert!(disagree.0.contains("disagree"), "{}", disagree.0);
+    }
+
+    // DENY-SCOPE-02: a state directory below a credential directory is not refused, but noted (logged when the
+    // configuration is checked, and carried by the route attestation), without naming the path.
+    #[test]
+    fn a_state_directory_below_a_credential_directory_is_noted() {
+        assert!(parse(base()).unwrap().warnings().is_empty());
+        let mut m = base();
+        m.insert("state_dir".into(), Value::from("~/.config/kordlet/worker-state"));
+        assert_eq!(parse(m).unwrap().warnings(), vec![STATE_BELOW_CREDENTIALS.to_string()]);
+        assert!(
+            !STATE_BELOW_CREDENTIALS.contains("worker-state"),
+            "a note names no path"
+        );
     }
 
     // Replays run in directories outside everything their sessions' profile denies; a dedicated user is attested only

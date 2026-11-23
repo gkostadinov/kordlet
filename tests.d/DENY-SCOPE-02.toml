@@ -1,0 +1,7 @@
+# Rust tests added by work package DENY-SCOPE-02 (deny rules below a credential directory hold for entries made after the install: name patterns and the complement of the names on the way, through a symlinked state directory too, never covering a granted directory; per-job state directories made first; a state directory below a credential directory is logged and noted in the route attestation; a routed permission prompt judges a path as resolved too and exempts only the working directory), per crate. See docs/v2/security.md.
+package = "DENY-SCOPE-02"
+
+[added]
+kordlet-exec = 4
+kordlet-kit = 1
+kordlet-worker = 2
