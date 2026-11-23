@@ -1,0 +1,12 @@
+# Rust tests added by work package TRANSCRIPT-COMPACT-01 (P11-04 transcript compaction: the owner's
+# retention.transcripts = "compact_after_days:<n>", off by default; old finished runs no eval case references go into
+# gzip JSONL blobs of the content store once the compat window is closed, every transcript reader reads them back,
+# each blob journaled once as system.transcript_compaction), per crate. See docs/v2/README.md.
+package = "TRANSCRIPT-COMPACT-01"
+
+[added]
+kordlet-types = 1
+kordlet-journal = 5
+kordlet-controller = 4
+kordlet-compat-v1 = 1
+kordlet-cli = 2

@@ -7,10 +7,35 @@
 //! - idempotency receipts: until their expiry (30 days for ingress keys; publication and effect receipts carry none
 //!   and are kept), then purged. A receipt past its expiry still answers a retry until it is purged;
 //! - fired timers and lease rows that ended: 30 days;
-//! - transcripts: in full (the default, `retention.transcripts = "keep"`, `ARCHITECTURE.md` 16 item 23). Compaction
-//!   (`compact_after_days:<n>`) is not built: nothing here compacts a transcript. It needs a gzip codec the journal
-//!   does not depend on, a read path from every transcript reader to a compacted blob, and the eval references that
-//!   keep an entry whole, so it waits for a package that may add the dependency.
+//! - transcripts: in full (the default, `retention.transcripts = "keep"`, `ARCHITECTURE.md` 16 item 23), or, when
+//!   the owner sets `compact_after_days:<n>`, compacted (never deleted) as described below.
+//!
+//! # Transcript compaction
+//!
+//! [`compact_transcripts`] runs in its own task of this service, [`FIRST_AFTER`] after start, then every
+//! [`COMPACT_EVERY`], again after [`COMPACT_AGAIN`] while a bounded pass left work, and on a failure after a back-off
+//! from [`BACKOFF_MIN`] doubling to [`BACKOFF_MAX`]. One pass changes at most [`CompactLimits::blobs`] blobs of at most
+//! [`CompactLimits::rows_per_blob`] entries, each blob its own transaction of `transcript.db`
+//! (`kordlet_journal::transcript`), and compacts a run's entries only when all of these hold:
+//!
+//! - the owner set `retention.transcripts = "compact_after_days:<n>"` (keeping them in full is the default);
+//! - the compat window is closed (or was never opened) and this controller holds the authority: the same rule
+//!   retention prunes by, so the v1 mirror and the handback always find every entry in full;
+//! - the run is finished (a terminal status) and its document was last updated at least `n` days ago: an open run's
+//!   entries are never compacted;
+//! - no eval case references the run or its card ([`EvalPins`], read through [`EvalRefs`] from the eval plane's
+//!   cases). When the references cannot be read, nothing is compacted; when this controller has no way to read them
+//!   and the journal shows an eval plane was set up, nothing is compacted either. A run an eval case came to
+//!   reference after its compaction is put back in full;
+//! - its transcript holds at least [`MIN_RUN_BYTES`] when its compaction begins: a small transcript gains nothing.
+//!
+//! Every transcript reader reads a compacted entry back transparently (the transcript store, the v1 routes, stream,
+//! markdown download and counters of `kordlet_compat_v1::api::transcript`), and nothing is lost: the entries go into
+//! gzip JSONL blobs of the content-addressed store, which backups copy with `transcript.db`. The concierge's
+//! `transcript_search` reads run messages from the journal's documents and the eval role reads the journal through
+//! its views; neither reads `transcript.db`, and journal documents are never compacted. Each blob compacted or
+//! restored is journaled as a `system.transcript_compaction` event from the transcript store's own log; the last
+//! log row journaled is a journal setting written with the events, so each is journaled exactly once.
 //!
 //! **Nothing is pruned while the compat window is open** (`kordlet_journal::retention::may_prune`): while
 //! `compat_window_open` is true, or was never set on a journal that holds any v1 data (the import's setting, its
@@ -52,16 +77,19 @@
 //! give disk space back: SQLite reuses the freed pages and a `DELETE` first grows the write-ahead log, so the jobs
 //! go through the writer's normal path and stand down under the disk floor like any other write.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use kordlet_domain::command::approval::{AuthorizeArgs, Cmd as ApprovalCmd, Reply as ApprovalReply, RequestArgs};
 use kordlet_domain::tier::Tier;
 use kordlet_journal::chain::Checkpoint;
-use kordlet_journal::retention::Pruned;
+use kordlet_journal::retention::{Pruned, TranscriptRetention};
 use kordlet_journal::settings::{COMPAT_WINDOW_OPEN, compat_window_closed};
+use kordlet_journal::transcript::{Compaction, TranscriptStore};
 use kordlet_journal::{Journal, JournalError};
-use kordlet_types::events::system::{CompatWindowClosed, SystemEvent};
+use kordlet_types::events::system::{CompatWindowClosed, SystemEvent, TranscriptCompaction};
 use kordlet_types::{Event, NewEvent, TsUs};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -604,6 +632,387 @@ pub fn compat_close(journal: &Journal, req: &CloseRequest, now: TsUs, approvals:
     }
 }
 
+// ------------------------------------------------------------------------------------------ transcript compaction
+
+/// How often a compaction pass runs when the last one finished its work.
+pub const COMPACT_EVERY: Duration = Duration::from_secs(3600);
+/// How soon the next pass runs when the last one stopped at its bounds.
+pub const COMPACT_AGAIN: Duration = Duration::from_secs(30);
+/// The first wait after a failed pass; it doubles with each failure up to [`BACKOFF_MAX`].
+pub const BACKOFF_MIN: Duration = Duration::from_secs(60);
+/// The longest wait after failed passes.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(6 * 3600);
+/// A run whose entries in full hold fewer bytes is left as it is.
+pub const MIN_RUN_BYTES: i64 = 16 * 1024;
+/// The journal setting that holds the last compaction log row journaled, written with its events.
+pub const JOURNALED_SETTING: &str = "retention.transcript_log_journaled";
+/// The kind of event that shows an eval plane was set up.
+const EVAL_MARK: &str = "eval.mode_set";
+/// Log rows journaled per transaction.
+const JOURNAL_BATCH: usize = 200;
+
+/// The cards and runs eval cases reference. Compaction never touches their transcripts, and puts back in full any it
+/// compacted before the case was made.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EvalPins {
+    pub cards: BTreeSet<String>,
+    pub runs: BTreeSet<String>,
+}
+
+impl EvalPins {
+    /// Whether a run (of `card`, when it has one) is referenced. A run without a card is its own card, as the eval
+    /// plane reads it.
+    pub fn holds(&self, run_id: &str, card: Option<&str>) -> bool {
+        self.runs.contains(run_id) || self.cards.contains(run_id) || card.is_some_and(|c| self.cards.contains(c))
+    }
+}
+
+/// Reads the eval cases' references; the binary reads the eval plane's `eval.db` read-only. An error stops
+/// compaction: what cannot be read cannot be protected.
+#[derive(Clone)]
+pub struct EvalRefs(pub Arc<dyn Fn() -> Result<EvalPins, String> + Send + Sync>);
+
+impl std::fmt::Debug for EvalRefs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EvalRefs(..)")
+    }
+}
+
+/// The bounds of one compaction pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactLimits {
+    /// Blobs compacted or restored at most, each its own transaction.
+    pub blobs: usize,
+    /// Entries one blob holds at most.
+    pub rows_per_blob: usize,
+}
+
+impl Default for CompactLimits {
+    fn default() -> Self {
+        CompactLimits {
+            blobs: 64,
+            rows_per_blob: 5_000,
+        }
+    }
+}
+
+/// What one compaction pass did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CompactReport {
+    /// Why nothing was compacted, when the pass stood down.
+    pub stood_down: Option<String>,
+    pub compacted_blobs: usize,
+    pub compacted_entries: i64,
+    pub restored_blobs: usize,
+    pub restored_entries: i64,
+    /// Compaction events journaled.
+    pub journaled: usize,
+    /// Runs left in full, by reason: `open`, `recent`, `eval_case`, `small`, `unknown_run`.
+    pub skipped: BTreeMap<&'static str, usize>,
+    /// The pass stopped at its bounds with work left.
+    pub more: bool,
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, JournalError> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// A timestamp field of a document: RFC 3339 text, or epoch seconds as v1 writes a few.
+fn doc_time(doc: &Value, key: &str) -> Option<i64> {
+    match doc.get(key)? {
+        Value::String(s) => kordlet_types::parse_rfc3339(s).map(|t| t.0),
+        Value::Number(n) => n.as_f64().map(|s| (s * 1_000_000.0).round() as i64),
+        _ => None,
+    }
+}
+
+/// Journals the compactions and restorations the transcript store logged and the journal does not hold yet: in
+/// batches, each in one transaction with [`JOURNALED_SETTING`], then marked in the store. Nothing while compaction
+/// is not allowed (authority, compat window).
+async fn journal_compactions(
+    journal: &Journal,
+    store: &TranscriptStore,
+    policy: TranscriptRetention,
+    now: TsUs,
+) -> Result<usize, String> {
+    let mut total = 0;
+    loop {
+        let pending: Vec<Compaction> = blocking({
+            let store = store.clone();
+            move || store.unjournaled(JOURNAL_BATCH)
+        })
+        .await?;
+        let Some(last) = pending.last().map(|c| c.id) else {
+            return Ok(total);
+        };
+        let count = pending.len();
+        let ids: Vec<i64> = pending.iter().map(|c| c.id).collect();
+        let reason = policy.as_text();
+        let written = journal
+            .writer()
+            .submit(move |tx| {
+                if !tx.may_compact_transcripts()? {
+                    return Ok(None);
+                }
+                let upto = tx.setting(JOURNALED_SETTING)?.and_then(|v| v.as_i64()).unwrap_or(0);
+                let events: Vec<NewEvent> = pending
+                    .into_iter()
+                    .filter(|c| c.id > upto)
+                    .map(|c| NewEvent {
+                        stream: "system".into(),
+                        event: Event::System(SystemEvent::TranscriptCompaction(TranscriptCompaction {
+                            reason: if c.action == "restored" {
+                                "an eval case references the run".into()
+                            } else {
+                                reason.clone()
+                            },
+                            action: c.action,
+                            run_id: c.run_id,
+                            blob: c.blob,
+                            entries: c.entries,
+                            raw_bytes: c.raw_bytes,
+                            stored_bytes: c.stored_bytes,
+                        })),
+                        actor: "system".into(),
+                        cause: None,
+                        corr: None,
+                    })
+                    .collect();
+                let n = events.len();
+                if n > 0 {
+                    tx.append(events, now)?;
+                }
+                tx.put_setting(JOURNALED_SETTING, &json!(last.max(upto)))?;
+                Ok(Some(n))
+            })
+            .await
+            .map(|c| c.value)
+            .map_err(|e| e.to_string())?;
+        let Some(n) = written else {
+            return Ok(total);
+        };
+        total += n;
+        blocking({
+            let store = store.clone();
+            move || store.mark_journaled(ids)
+        })
+        .await?;
+        if count < JOURNAL_BATCH {
+            return Ok(total);
+        }
+    }
+}
+
+/// One bounded compaction pass at `now` under `policy` (see the module documentation for what compacts and what
+/// never does). It journals what the store logged first and last, puts back in full the compacted entries of runs
+/// an eval case references, then compacts the eligible runs, oldest first, at most `limits.blobs` blobs in all. An
+/// error is a pass to retry after a back-off; a pass that may not compact (the window, authority, the policy)
+/// stands down and says why.
+pub async fn compact_transcripts(
+    journal: &Journal,
+    store: &TranscriptStore,
+    policy: TranscriptRetention,
+    refs: Option<&EvalRefs>,
+    now: TsUs,
+    limits: CompactLimits,
+) -> Result<CompactReport, String> {
+    let mut report = CompactReport::default();
+    let allowed = journal
+        .writer()
+        .submit(|tx| tx.may_compact_transcripts())
+        .await
+        .map(|c| c.value)
+        .map_err(|e| e.to_string())?;
+    if !allowed {
+        report.stood_down = Some(
+            "the compat window is open or this controller does not hold the authority: transcripts stay in full".into(),
+        );
+        return Ok(report);
+    }
+    report.journaled += journal_compactions(journal, store, policy, now).await?;
+    let any_compacted = blocking({
+        let store = store.clone();
+        move || store.any_compacted()
+    })
+    .await?;
+    if policy == TranscriptRetention::Keep && !any_compacted {
+        report.stood_down = Some("transcripts are kept in full (retention.transcripts = \"keep\")".into());
+        return Ok(report);
+    }
+    let pins = match refs {
+        Some(refs) => (refs.0)().map_err(|e| format!("the eval cases cannot be read, so nothing is compacted: {e}"))?,
+        None if journal
+            .readers()
+            .newest_of_kind(EVAL_MARK)
+            .map_err(|e| e.to_string())?
+            .is_some() =>
+        {
+            return Err(
+                "an eval plane was set up but this controller cannot read its cases (KORDLET_EVAL_DIR), so \
+                        nothing is compacted"
+                    .into(),
+            );
+        }
+        None => EvalPins::default(),
+    };
+    let runs = blocking({
+        let store = store.clone();
+        move || store.runs()
+    })
+    .await?;
+    let readers = journal.readers();
+    let run_doc = |run_id: &str| -> Result<Option<Value>, String> {
+        Ok(readers
+            .entity(kordlet_domain::entities::run::KIND, run_id)
+            .map_err(|e| e.to_string())?
+            .map(|d| d.doc))
+    };
+    let card_of = |doc: &Value| -> Option<String> {
+        doc.get("card_id")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
+    };
+    let mut budget = limits.blobs;
+    let rows = limits.rows_per_blob;
+    // Runs an eval case came to reference after they were compacted go back in full first.
+    for run in runs.iter().filter(|r| r.compacted_entries > 0) {
+        let card = run_doc(&run.run_id)?.as_ref().and_then(card_of);
+        if !pins.holds(&run.run_id, card.as_deref()) {
+            continue;
+        }
+        loop {
+            if budget == 0 {
+                report.more = true;
+                break;
+            }
+            let restored = blocking({
+                let (store, run_id) = (store.clone(), run.run_id.clone());
+                move || store.restore_run(&run_id, rows, now.0)
+            })
+            .await?;
+            let Some(c) = restored else { break };
+            budget -= 1;
+            report.restored_blobs += 1;
+            report.restored_entries += c.entries;
+        }
+    }
+    if let TranscriptRetention::CompactAfterDays(days) = policy {
+        let cutoff = now.0 - i64::from(days) * DAY_US;
+        let cas = journal.cas();
+        let mut skip = |why: &'static str| *report.skipped.entry(why).or_insert(0) += 1;
+        let mut compacted = (0usize, 0i64);
+        for run in runs.iter().filter(|r| r.full_entries > 0) {
+            if budget == 0 {
+                report.more = true;
+                break;
+            }
+            let Some(doc) = run_doc(&run.run_id)? else {
+                skip("unknown_run");
+                continue;
+            };
+            if !kordlet_domain::entities::run::is_terminal_text(doc.get("status").and_then(Value::as_str)) {
+                skip("open");
+                continue;
+            }
+            if doc_time(&doc, "updated_at").is_none_or(|t| t > cutoff) {
+                skip("recent");
+                continue;
+            }
+            if pins.holds(&run.run_id, card_of(&doc).as_deref()) {
+                skip("eval_case");
+                continue;
+            }
+            // A run whose compaction began carries on to its last entries, however few.
+            if run.compacted_entries == 0 && run.full_bytes < MIN_RUN_BYTES {
+                skip("small");
+                continue;
+            }
+            loop {
+                if budget == 0 {
+                    report.more = true;
+                    break;
+                }
+                let done = blocking({
+                    let (store, cas, run_id) = (store.clone(), cas.clone(), run.run_id.clone());
+                    move || store.compact_run(&cas, &run_id, rows, now.0)
+                })
+                .await?;
+                let Some(c) = done else { break };
+                budget -= 1;
+                compacted.0 += 1;
+                compacted.1 += c.entries;
+            }
+        }
+        report.compacted_blobs = compacted.0;
+        report.compacted_entries = compacted.1;
+    }
+    report.journaled += journal_compactions(journal, store, policy, now).await?;
+    Ok(report)
+}
+
+/// The transcript store the transcript service owns, once it runs.
+fn transcript_store(handle: &crate::startup::Handle) -> Option<TranscriptStore> {
+    let any = handle.service_state(crate::session_svc::SERVICE)?;
+    let service = any.downcast::<crate::session_svc::TranscriptService>().ok()?;
+    Some(service.store().clone())
+}
+
+/// The compaction task: a bounded pass [`FIRST_AFTER`] after start, then every [`COMPACT_EVERY`], after
+/// [`COMPACT_AGAIN`] while work is left, and after a doubling back-off from [`BACKOFF_MIN`] to [`BACKOFF_MAX`] when a
+/// pass fails (or the transcript store is not running).
+async fn compaction_loop(
+    handle: crate::startup::Handle,
+    clock: Arc<dyn kordlet_types::Clock>,
+    policy: TranscriptRetention,
+    refs: Option<EvalRefs>,
+) {
+    tokio::time::sleep(FIRST_AFTER).await;
+    let mut backoff = BACKOFF_MIN;
+    loop {
+        let outcome = match transcript_store(&handle) {
+            Some(store) => {
+                compact_transcripts(
+                    handle.journal(),
+                    &store,
+                    policy,
+                    refs.as_ref(),
+                    clock.now(),
+                    CompactLimits::default(),
+                )
+                .await
+            }
+            None => Err("the transcript store is not running".into()),
+        };
+        let wait = match outcome {
+            Ok(report) => {
+                backoff = BACKOFF_MIN;
+                if report.compacted_blobs + report.restored_blobs > 0 {
+                    tracing::info!(target: "kordlet::retention", compacted = report.compacted_entries,
+                        restored = report.restored_entries, blobs = report.compacted_blobs + report.restored_blobs,
+                        "transcript entries compacted");
+                } else if let Some(why) = &report.stood_down {
+                    tracing::debug!(target: "kordlet::retention", why = %why, "no transcript compaction");
+                }
+                if report.more { COMPACT_AGAIN } else { COMPACT_EVERY }
+            }
+            Err(error) => {
+                tracing::warn!(target: "kordlet::retention", %error, wait_s = backoff.as_secs(),
+                    "transcript compaction failed; trying again later");
+                let wait = backoff;
+                backoff = (backoff * 2).min(BACKOFF_MAX);
+                wait
+            }
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -622,6 +1031,15 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
     }
     // Every run checks again, in its transactions, that the latest epoch is still held.
     let clock = deps.clock.clone();
+    // Transcript compaction runs in its own task: a slow pass never holds up the pruning jobs. With transcripts kept in
+    // full (the default) a pass only checks that nothing was compacted before.
+    let compaction = tokio::spawn(compaction_loop(
+        deps.handle.clone(),
+        clock.clone(),
+        deps.config.retention.transcripts,
+        deps.config.eval_refs.clone(),
+    ));
+    deps.handle.on_shutdown(Box::new(move || compaction.abort()));
     let task = tokio::spawn(async move {
         tokio::time::sleep(FIRST_AFTER).await;
         loop {
@@ -762,5 +1180,316 @@ mod tests {
         receipts(&j, now);
         prune_once(&j, now, 1).await.unwrap();
         assert_eq!(left(&j), [false, true, true]);
+    }
+
+    // ------------------------------------------------------------------------------------ transcript compaction
+
+    const COMPACT: TranscriptRetention = TranscriptRetention::CompactAfterDays(30);
+
+    fn transcripts(j: &Journal) -> TranscriptStore {
+        TranscriptStore::open(
+            j.dir(),
+            kordlet_journal::db::Pragmas {
+                fs_check: |_| Ok(kordlet_proc::FsKind::Local),
+                ..kordlet_journal::db::Pragmas::transcript()
+            },
+        )
+        .unwrap()
+    }
+
+    /// A run document with its status, last update and card.
+    fn run(j: &Journal, id: &str, status: &str, updated: TsUs, card: &str) {
+        let doc = kordlet_types::EntityDoc {
+            kind: kordlet_domain::entities::run::KIND,
+            id: id.into(),
+            rev: 1,
+            status: Some(status.into()),
+            doc: json!({"id": id, "status": status, "updated_at": kordlet_types::rfc3339(updated), "card_id": card}),
+        };
+        j.writer().submit(move |tx| tx.put_entity(&doc)).wait().unwrap();
+    }
+
+    /// `n` entries of about 1 KiB each for a run.
+    fn entries(s: &TranscriptStore, run_id: &str, n: usize) {
+        let entries = (0..n)
+            .map(|i| json!({"id": format!("e{i}"), "kind": "message", "text": format!("{i} {}", "words ".repeat(170))}))
+            .collect();
+        s.upsert(&format!("step-{run_id}"), run_id, entries).unwrap();
+    }
+
+    fn compacted_runs(s: &TranscriptStore) -> Vec<String> {
+        s.runs()
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.compacted_entries > 0)
+            .map(|r| r.run_id)
+            .collect()
+    }
+
+    fn compaction_events(j: &Journal) -> Vec<TranscriptCompaction> {
+        j.readers()
+            .events_after(0, 10_000)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.event().ok()? {
+                Event::System(SystemEvent::TranscriptCompaction(c)) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pins(cards: &[&str], runs: &[&str]) -> EvalRefs {
+        let pins = EvalPins {
+            cards: cards.iter().map(|c| c.to_string()).collect(),
+            runs: runs.iter().map(|r| r.to_string()).collect(),
+        };
+        EvalRefs(Arc::new(move || Ok(pins.clone())))
+    }
+
+    /// A journal where the window is closed, with five runs: `old` (finished 40 days ago), `fresh` (finished 3 days
+    /// ago), `open` (running), `small` (finished long ago, one entry), `pinned` (finished long ago, its card in an
+    /// eval case), and one transcript of a run the journal does not know.
+    fn world(dir: &std::path::Path, now: TsUs) -> (Journal, TranscriptStore) {
+        let j = journal(dir);
+        j.writer()
+            .submit(|tx| tx.put_setting(COMPAT_WINDOW_OPEN, &json!(false)))
+            .wait()
+            .unwrap();
+        let s = transcripts(&j);
+        let long_ago = TsUs(now.0 - 40 * DAY);
+        run(&j, "run-old", "completed", long_ago, "card-old");
+        run(&j, "run-fresh", "failed", TsUs(now.0 - 3 * DAY), "card-fresh");
+        run(&j, "run-open", "running", long_ago, "card-open");
+        run(&j, "run-small", "completed", long_ago, "card-small");
+        run(&j, "run-pinned", "completed", long_ago, "card-pinned");
+        for (r, n) in [
+            ("run-old", 30),
+            ("run-fresh", 30),
+            ("run-open", 30),
+            ("run-small", 1),
+            ("run-pinned", 30),
+        ] {
+            entries(&s, r, n);
+        }
+        entries(&s, "run-ghost", 30);
+        (j, s)
+    }
+
+    // Keeping transcripts in full is the default: a pass compacts nothing and says so; an open compat window keeps
+    // everything in full whatever the owner set.
+    #[tokio::test]
+    async fn nothing_compacts_by_default_or_while_the_compat_window_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = TsUs(400 * DAY);
+        let (j, s) = world(dir.path(), now);
+        assert_eq!(
+            kordlet_journal::retention::RetentionPolicy::default().transcripts,
+            TranscriptRetention::Keep
+        );
+        assert_eq!(
+            crate::Config::default().retention.transcripts,
+            TranscriptRetention::Keep
+        );
+        let keep = compact_transcripts(&j, &s, TranscriptRetention::Keep, None, now, CompactLimits::default())
+            .await
+            .unwrap();
+        assert!(
+            keep.stood_down.as_deref().is_some_and(|w| w.contains("kept in full")),
+            "{keep:?}"
+        );
+        j.writer()
+            .submit(|tx| tx.put_setting(COMPAT_WINDOW_OPEN, &json!(true)))
+            .wait()
+            .unwrap();
+        let open = compact_transcripts(&j, &s, COMPACT, None, now, CompactLimits::default())
+            .await
+            .unwrap();
+        assert!(
+            open.stood_down.as_deref().is_some_and(|w| w.contains("compat window")),
+            "{open:?}"
+        );
+        assert!(compacted_runs(&s).is_empty());
+        assert!(compaction_events(&j).is_empty());
+    }
+
+    // Only a finished, old enough, large enough run no eval case references is compacted; it reads as before, and
+    // each blob is journaled once.
+    #[tokio::test]
+    async fn only_old_finished_unreferenced_runs_compact_and_each_is_journaled_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = TsUs(400 * DAY);
+        let (j, s) = world(dir.path(), now);
+        let before = s.after(0, None, None, 1000).unwrap();
+        let refs = pins(&["card-pinned"], &[]);
+        let report = compact_transcripts(&j, &s, COMPACT, Some(&refs), now, CompactLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(compacted_runs(&s), ["run-old"]);
+        assert_eq!(
+            (report.compacted_blobs, report.compacted_entries, report.journaled),
+            (1, 30, 1)
+        );
+        assert_eq!(
+            report.skipped,
+            [
+                ("eval_case", 1),
+                ("open", 1),
+                ("recent", 1),
+                ("small", 1),
+                ("unknown_run", 1)
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert!(!report.more && report.stood_down.is_none());
+        assert_eq!(
+            s.after(0, None, None, 1000).unwrap(),
+            before,
+            "every entry reads as before"
+        );
+        let events = compaction_events(&j);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            (
+                events[0].action.as_str(),
+                events[0].run_id.as_str(),
+                events[0].entries,
+                events[0].reason.as_str()
+            ),
+            ("compacted", "run-old", 30, "compact_after_days:30")
+        );
+        assert!(events[0].stored_bytes < events[0].raw_bytes);
+        // A second pass finds nothing new and journals nothing twice, even when the store's marks were lost.
+        let again = compact_transcripts(&j, &s, COMPACT, Some(&refs), now, CompactLimits::default())
+            .await
+            .unwrap();
+        assert_eq!((again.compacted_blobs, again.journaled), (0, 0));
+        let rw = kordlet_journal::db::open(
+            &j.dir().join(kordlet_journal::transcript::TRANSCRIPT_FILE),
+            kordlet_journal::db::Mode::ReadWrite,
+            kordlet_journal::db::Pragmas {
+                fs_check: |_| Ok(kordlet_proc::FsKind::Local),
+                ..kordlet_journal::db::Pragmas::transcript()
+            },
+        )
+        .unwrap();
+        rw.execute("UPDATE transcript_compactions SET journaled = 0", [])
+            .unwrap();
+        let replay = compact_transcripts(&j, &s, COMPACT, Some(&refs), now, CompactLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(replay.journaled, 0);
+        assert_eq!(compaction_events(&j).len(), 1, "journaled exactly once");
+        assert!(s.unjournaled(10).unwrap().is_empty());
+    }
+
+    // A run an eval case came to reference after its compaction goes back in full; a pass is bounded and the next one
+    // carries on where it stopped.
+    #[tokio::test]
+    async fn a_run_an_eval_case_references_is_restored_and_passes_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = TsUs(400 * DAY);
+        let (j, s) = world(dir.path(), now);
+        let none = pins(&[], &[]);
+        let one = CompactLimits {
+            blobs: 1,
+            rows_per_blob: 10,
+        };
+        let first = compact_transcripts(&j, &s, COMPACT, Some(&none), now, one)
+            .await
+            .unwrap();
+        assert!(first.more && first.compacted_blobs == 1, "{first:?}");
+        let mut passes = 1;
+        while compact_transcripts(&j, &s, COMPACT, Some(&none), now, one)
+            .await
+            .unwrap()
+            .more
+        {
+            passes += 1;
+            assert!(passes < 20);
+        }
+        assert_eq!(compacted_runs(&s), ["run-old", "run-pinned"]);
+        assert_eq!(compaction_events(&j).len(), 6, "three blobs of ten for each run");
+        let full = s.after(0, Some("step-run-pinned"), None, 1000).unwrap();
+        // The eval plane now references run-pinned (by its run this time): it goes back in full, and is never
+        // compacted again while referenced.
+        let refs = pins(&[], &["run-pinned"]);
+        let report = compact_transcripts(&j, &s, COMPACT, Some(&refs), now, CompactLimits::default())
+            .await
+            .unwrap();
+        assert_eq!((report.restored_blobs, report.restored_entries), (3, 30));
+        assert_eq!(compacted_runs(&s), ["run-old"]);
+        assert_eq!(s.after(0, Some("step-run-pinned"), None, 1000).unwrap(), full);
+        let restored: Vec<_> = compaction_events(&j)
+            .into_iter()
+            .filter(|e| e.action == "restored")
+            .collect();
+        assert_eq!(restored.len(), 3);
+        assert!(restored.iter().all(|e| e.reason.contains("eval case")));
+        // Even with transcripts kept in full again, a referenced run is put back.
+        let report = compact_transcripts(
+            &j,
+            &s,
+            TranscriptRetention::Keep,
+            Some(&pins(&["card-old"], &[])),
+            now,
+            CompactLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.restored_entries, 30);
+        assert!(compacted_runs(&s).is_empty());
+    }
+
+    // What cannot be read cannot be protected: an unreadable eval store, or an eval plane this controller has no way
+    // to read, stops compaction with its reason; a pass without authority does nothing.
+    #[tokio::test]
+    async fn unknown_eval_references_or_lost_authority_compact_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = TsUs(400 * DAY);
+        let (j, s) = world(dir.path(), now);
+        let broken = EvalRefs(Arc::new(|| Err("eval.db is not readable".into())));
+        let err = compact_transcripts(&j, &s, COMPACT, Some(&broken), now, CompactLimits::default())
+            .await
+            .unwrap_err();
+        assert!(err.contains("eval cases cannot be read"), "{err}");
+        j.writer()
+            .submit(move |tx| {
+                tx.append(
+                    vec![NewEvent {
+                        stream: "eval".into(),
+                        event: Event::Eval(kordlet_types::events::eval::EvalEvent::ModeSet(
+                            kordlet_types::events::eval::ModeSet {
+                                scope: "global".into(),
+                                mode: "observe".into(),
+                                previous: "off".into(),
+                                custody: "isolated".into(),
+                                by: "owner".into(),
+                                at_us: 1,
+                            },
+                        )),
+                        actor: "owner".into(),
+                        cause: None,
+                        corr: None,
+                    }],
+                    now,
+                )
+            })
+            .wait()
+            .unwrap();
+        let err = compact_transcripts(&j, &s, COMPACT, None, now, CompactLimits::default())
+            .await
+            .unwrap_err();
+        assert!(err.contains("KORDLET_EVAL_DIR"), "{err}");
+        j.writer()
+            .submit(|tx| tx.authority_release(1, "handback", TsUs(2)))
+            .wait()
+            .unwrap();
+        let report = compact_transcripts(&j, &s, COMPACT, Some(&pins(&[], &[])), now, CompactLimits::default())
+            .await
+            .unwrap();
+        assert!(report.stood_down.is_some());
+        assert!(compacted_runs(&s).is_empty());
+        assert!(compaction_events(&j).is_empty());
     }
 }

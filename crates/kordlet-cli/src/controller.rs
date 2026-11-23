@@ -468,8 +468,10 @@ async fn run_controller(boot: Boot) -> Result<(), Failure> {
     if let Some(uids) = config.custody.host_agent_uids.clone() {
         kordlet_controller::release::set_host_agent_uids(uids);
     }
+    let mut controller_config = config.controller_config();
+    controller_config.eval_refs = eval_refs(std::env::var_os("KORDLET_EVAL_DIR").map(std::path::PathBuf::from));
     let controller = try_start_with(
-        config.controller_config(),
+        controller_config,
         journal.clone(),
         kordlet_kit::Kit::load_embedded(),
         clock.clone(),
@@ -590,6 +592,36 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
     config::finish("controller", serve(matches, Path::new(path)))
 }
 
+/// Where transcript compaction reads the runs eval cases reference: the eval plane's `eval.db` in `dir` (the
+/// `KORDLET_EVAL_DIR` that `kordlet eval report` reads), opened read-only at each pass. Without a directory this
+/// controller knows of no eval plane.
+fn eval_refs(dir: Option<std::path::PathBuf>) -> Option<kordlet_controller::retention_svc::EvalRefs> {
+    let dir = dir?;
+    Some(kordlet_controller::retention_svc::EvalRefs(Arc::new(move || {
+        eval_pins(&dir)
+    })))
+}
+
+/// The cards (of every case) and runs (a dev case's origin) the eval plane's cases reference. A directory without
+/// `eval.db` holds no case yet; an `eval.db` that cannot be read is an error, so nothing is compacted.
+fn eval_pins(dir: &Path) -> Result<kordlet_controller::retention_svc::EvalPins, String> {
+    use kordlet_eval::store::{ALL_SPLITS, DB_FILE, EvalStore};
+    let mut pins = kordlet_controller::retention_svc::EvalPins::default();
+    if !dir.join(DB_FILE).exists() {
+        return Ok(pins);
+    }
+    let store = EvalStore::open_read_only(dir).map_err(|e| e.to_string())?;
+    for scope in store.case_scopes().map_err(|e| e.to_string())? {
+        for case in store.cases(&scope, ALL_SPLITS).map_err(|e| e.to_string())? {
+            if let Some(run) = case.doc.pointer("/origin/run").and_then(Value::as_str) {
+                pins.runs.insert(run.to_string());
+            }
+            pins.cards.insert(case.card);
+        }
+    }
+    Ok(pins)
+}
+
 /// A running controller for the tests of the admin commands.
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -632,6 +664,72 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    // Transcript compaction learns from the eval plane's own store which cards and runs its cases reference: every
+    // case's card, whatever its split, and a dev case's origin run; no eval directory means no eval plane, a
+    // directory without a store no case yet, and a store that cannot be read an error.
+    #[test]
+    fn the_eval_cases_references_come_from_the_eval_store() {
+        use kordlet_eval::store::{CaseRow, EvalStore};
+        assert!(eval_refs(None).is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let refs = eval_refs(Some(dir.path().to_path_buf())).unwrap();
+        assert_eq!(
+            (refs.0)().unwrap(),
+            kordlet_controller::retention_svc::EvalPins::default()
+        );
+        let store = EvalStore::open(
+            dir.path(),
+            kordlet_eval::modes::Custody::SharedUser,
+            kordlet_eval::isolation::IsolationLevel::SandboxOnly,
+        )
+        .unwrap();
+        let case = |id: &str, card: &str, split: &str, doc: Value| CaseRow {
+            id: id.into(),
+            scope: "global".into(),
+            card: card.into(),
+            kind: "replay.implement".into(),
+            split: split.into(),
+            state: "admitted".into(),
+            reason: None,
+            kit: "builtin".into(),
+            closed_us: 1,
+            doc,
+        };
+        store
+            .record_case(
+                &case(
+                    "c1",
+                    "card-1",
+                    "dev",
+                    json!({"origin": {"card": "card-1", "run": "run-1"}}),
+                ),
+                2,
+            )
+            .unwrap();
+        store
+            .record_case(
+                &case(
+                    "c2",
+                    "card-2",
+                    "gate",
+                    json!({"origin": {"card": "card-2", "run": "run-2"}}),
+                ),
+                2,
+            )
+            .unwrap();
+        drop(store);
+        let pins = (refs.0)().unwrap();
+        assert_eq!(
+            pins.cards.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["card-1", "card-2"]
+        );
+        // A gate case keeps no origin in eval.db: its card protects its runs.
+        assert_eq!(pins.runs.iter().map(String::as_str).collect::<Vec<_>>(), ["run-1"]);
+        assert!(pins.holds("run-2", Some("card-2")) && !pins.holds("run-3", Some("card-3")));
+        std::fs::write(dir.path().join(kordlet_eval::store::DB_FILE), b"not a database").unwrap();
+        assert!((refs.0)().is_err());
+    }
 
     #[test]
     fn the_journal_opens_with_the_domains_indexes_and_the_configured_floor() {

@@ -78,6 +78,13 @@ ends, the v1 mirror is no longer rebuilt, `kordlet admin handback` is refused, a
 wiped while the v1 claim route stops writing to it. The `/api/v1` facade stays until the release that removes the v1
 code.
 
+Transcripts stay in full after the close too, unless the owner sets `[retention] transcripts =
+"compact_after_days:<n>"` in `kordlet.toml`. Then the controller compacts, in bounded passes, the entries of runs that
+finished at least `n` days ago into gzip JSONL blobs of the content store. It never compacts an open run or a run an
+eval case references (it reads them from the eval plane's store named by `KORDLET_EVAL_DIR`, and compacts nothing when
+it cannot), and puts a run back in full when an eval case comes to reference it. Every transcript reader shows
+compacted entries as before, and each blob is journaled as a `system.transcript_compaction` event.
+
 ## Agent hub
 
 The agent hub moves on its own schedule; see [hub compatibility](hub-compat.md).

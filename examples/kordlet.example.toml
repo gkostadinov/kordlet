@@ -52,6 +52,12 @@ session_days = 30
 # New work is refused below this much free space on the data directory.
 disk_floor_mib = 1024
 
+# Transcripts are kept in full by default. "compact_after_days:<n>" compacts the entries of runs that finished n days
+# ago into gzip blobs once the compat window is closed (never an open run, never one an eval case references); every
+# reader still shows them.
+[retention]
+transcripts = "keep"
+
 # The v1 controller keys the deciders read, with v1's names (session_history, hub_intake, router, ...).
 [policy]
 evidence_answer_workers = []

@@ -20,6 +20,7 @@ See [configuration](configuration.md) for how the pieces fit together.
 | `passthrough` | table | `{}` | Anything this schema has no place for, kept and never read (the v1 translator fills it). |
 | `policy` | table | `{}` | The v1 controller keys the scheduler and the services read, verbatim. Only the keys listed in this reference are accepted. |
 | `projects` | table | `{}` | Each project's policy (v1 project keys), by project id. Only the keys listed in this reference are accepted. |
+| `retention` | table |  | What the controller keeps, and for how long. |
 | `schema` | integer (optional) |  | The schema version of the file. Optional; this build reads `1`. |
 | `secrets` | table | required | The controller's own secrets, by path. |
 | `server` | table |  | Where the controller listens and keeps its data. |
@@ -71,6 +72,14 @@ See [configuration](configuration.md) for how the pieces fit together.
 | `idem_ttl_days` | integer | `7` | How long an idempotency key is remembered, in days. |
 | `ingress_queue` | integer | `4096` | Commands that may wait for the single writer. |
 | `tail_check` | integer | `1024` | Journal rows checked against the hash chain at start. |
+
+## `retention`
+
+`[retention]`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `transcripts` | string | `"keep"` | What happens to transcript entries: `"keep"` keeps them in full (the default); `"compact_after_days:<n>"` compacts the entries of a run that finished at least `n` days ago (1 to 3650) into gzip blobs of the content store, once the compat window is closed, never those of a run an eval case references. Every reader still shows a compacted entry; nothing is deleted. |
 
 ## `secrets`
 

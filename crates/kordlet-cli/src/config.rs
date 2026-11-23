@@ -22,6 +22,7 @@
 //! [brains.<name>]   token_file, scopes, projects                   (v1 brain_tokens)
 //! [auth]            enabled, rp_id, origin, rp_name, session_days
 //! [limits]          disk_floor_mib, ingress_queue, tail_check, idem_ttl_days
+//! [retention]       transcripts                                    ("keep", the default, or "compact_after_days:<n>")
 //! [policy]          the v1 controller keys the deciders read, verbatim (router, jev, session_history, ...)
 //! [projects.<id>]   v1's project policy keys
 //! [passthrough]     kept, never read
@@ -149,6 +150,9 @@ struct Raw {
     /// Resource limits of the controller.
     #[serde(default)]
     limits: RawLimits,
+    /// What the controller keeps, and for how long.
+    #[serde(default)]
+    retention: RawRetention,
     /// The custody process (`kordlet fx`) on this host, which holds metered provider keys.
     #[serde(default)]
     custody: RawCustody,
@@ -368,6 +372,25 @@ impl Default for RawLimits {
             ingress_queue: 4096,
             tail_check: 1024,
             idem_ttl_days: 7,
+        }
+    }
+}
+
+/// `[retention]`.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+struct RawRetention {
+    /// What happens to transcript entries: `"keep"` keeps them in full (the default); `"compact_after_days:<n>"`
+    /// compacts the entries of a run that finished at least `n` days ago (1 to 3650) into gzip blobs of the content
+    /// store, once the compat window is closed, never those of a run an eval case references. Every reader still shows
+    /// a compacted entry; nothing is deleted.
+    transcripts: String,
+}
+
+impl Default for RawRetention {
+    fn default() -> Self {
+        RawRetention {
+            transcripts: kordlet_journal::retention::TranscriptRetention::Keep.as_text(),
         }
     }
 }
@@ -617,6 +640,8 @@ pub struct Kordlet {
     pub brains: BTreeMap<String, Brain>,
     pub auth: AuthConfig,
     pub limits: LimitSettings,
+    /// What the controller keeps (`[retention]`).
+    pub retention: kordlet_journal::retention::RetentionPolicy,
     pub custody: Custody,
     /// Dotted keys of the `[passthrough]` table, for `kordlet doctor`.
     pub passthrough: Vec<String>,
@@ -1202,6 +1227,18 @@ impl Kordlet {
         }
         let mut passthrough = Vec::new();
         dotted("", &raw.passthrough, &mut passthrough);
+        let transcripts = kordlet_journal::retention::TranscriptRetention::parse(&raw.retention.transcripts)
+            .filter(|t| !matches!(t, kordlet_journal::retention::TranscriptRetention::CompactAfterDays(n) if *n > 3650))
+            .ok_or_else(|| {
+                bad(
+                    "retention.transcripts",
+                    "must be \"keep\" or \"compact_after_days:<n>\" with n from 1 to 3650",
+                )
+            })?;
+        let retention = kordlet_journal::retention::RetentionPolicy {
+            transcripts,
+            ..Default::default()
+        };
         let (flags, unknown_flags) = kordlet_types::Flags::from_names(raw.flags.iter().map(String::as_str));
         Ok(Kordlet {
             flags,
@@ -1220,6 +1257,7 @@ impl Kordlet {
             brains,
             auth,
             limits,
+            retention,
             custody,
             passthrough,
             v1,
@@ -1267,6 +1305,7 @@ impl Kordlet {
         config.limits.tail_check = self.limits.tail_check;
         config.custody = self.custody.sessions.clone();
         config.fx_socket = self.custody.fx_socket.clone();
+        config.retention = self.retention.clone();
         config.limits.idem_ttl_us =
             Some(i64::try_from(self.limits.idem_ttl_days * 86_400 * 1_000_000).unwrap_or(i64::MAX));
         config
@@ -1783,6 +1822,41 @@ mod tests {
                 key_of(&rejected(&format!("{}[limits]\n{text}\n", minimal()))).starts_with("limits."),
                 "{text}"
             );
+        }
+    }
+
+    // Transcripts are kept in full unless the owner sets a compaction window, which reaches the controller as it is;
+    // anything else is refused by name, without the value.
+    #[test]
+    fn the_transcript_retention_is_the_owners_choice_and_keep_by_default() {
+        use kordlet_journal::retention::TranscriptRetention;
+        let keep = parse(&minimal()).unwrap();
+        assert_eq!(keep.retention.transcripts, TranscriptRetention::Keep);
+        assert_eq!(
+            keep.controller_config().retention.transcripts,
+            TranscriptRetention::Keep
+        );
+        let explicit = parse(&format!("{}[retention]\ntranscripts = \"keep\"\n", minimal())).unwrap();
+        assert_eq!(explicit.retention.transcripts, TranscriptRetention::Keep);
+        let compact = parse(&format!(
+            "{}[retention]\ntranscripts = \"compact_after_days:45\"\n",
+            minimal()
+        ))
+        .unwrap();
+        assert_eq!(
+            compact.controller_config().retention.transcripts,
+            TranscriptRetention::CompactAfterDays(45)
+        );
+        for text in [
+            "transcripts = \"compact_after_days:0\"",
+            "transcripts = \"compact_after_days:4000\"",
+            "transcripts = \"delete\"",
+        ] {
+            let key = key_of(&rejected(&format!("{}[retention]\n{text}\n", minimal())));
+            assert_eq!(key, "retention.transcripts", "{text}");
+        }
+        for text in ["transcripts = 30", "keep_days = 3"] {
+            rejected(&format!("{}[retention]\n{text}\n", minimal()));
         }
     }
 

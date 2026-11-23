@@ -94,6 +94,12 @@ pub struct Config {
     /// The custody process's control socket (`[custody] fx_socket`): fleet releases and permits are signed through it
     /// (`crate::release`, `crate::approvals_svc`); `None` signs neither.
     pub fx_socket: Option<PathBuf>,
+    /// The owner's retention settings (`[retention]`): transcripts are kept in full unless the owner set a compaction
+    /// window (`crate::retention_svc::compact_transcripts`).
+    pub retention: kordlet_journal::retention::RetentionPolicy,
+    /// Where transcript compaction reads which runs eval cases reference; `None` when this controller knows of no
+    /// eval plane.
+    pub eval_refs: Option<crate::retention_svc::EvalRefs>,
 }
 
 impl Config {
