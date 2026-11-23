@@ -131,6 +131,7 @@ pub fn parse_config(text: &str) -> Result<FxConfig, String> {
                 &targets,
                 std::sync::Arc::new(kordlet_proc::run::SystemRunner),
                 &stage,
+                std::sync::Arc::new(kordlet_secrets::file::FileStore::new(&c.store_dir)),
             )?;
             Some(FxCustody {
                 socket: c.socket,
@@ -265,10 +266,13 @@ pub fn custody_control(
     if !custody.targets.is_empty() {
         kordlet_proc::private_dir(&stage).map_err(|e| format!("the stage directory: {e}"))?;
     }
+    // A target's credentials (a git remote's or the forge's token, a deploy's) come from this process's own custody
+    // store, read only when its driver runs the one command that needs them.
     let (targets, described) = kordlet_targets::driver::configured(
         &custody.targets,
         std::sync::Arc::new(kordlet_proc::run::SystemRunner),
         &stage,
+        std::sync::Arc::new(kordlet_secrets::file::FileStore::new(&custody.store_dir)),
     )?;
     let effects = EffectHost::new(
         targets,
@@ -1142,8 +1146,9 @@ pub const OBSERVE_EFFECT: &str = "probe.observe";
 ///   outcome receipt when it finished: the read-back of an effect whose answer the controller did not get.
 ///
 /// Target credentials stay with `fx`: an SSH host is reached with the custody user's own ssh configuration and keys,
-/// a hypervisor node and a device through their enrolled tools run as that user. Nothing an effect needs is sent by
-/// the controller but the permit and its payload.
+/// a hypervisor node (and its guests) and a device through their enrolled tools run as that user, and a git remote's,
+/// the forge's and a deploy target's tokens are read from `fx`'s own custody store for the one child that uses them.
+/// Nothing an effect needs is sent by the controller but the permit and its payload.
 pub struct EffectHost {
     targets: kordlet_targets::driver::Targets,
     described: Vec<serde_json::Value>,
@@ -1370,7 +1375,8 @@ impl EffectHost {
                 ("boot_id".to_string(), serde_json::json!(boot)),
             ]),
         };
-        let runtime = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+        // Time and I/O: a deploy target reads its health address over the network while it settles.
+        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(rt) => rt,
             Err(e) => return not_performed(format!("fx could not run the effect: {e}")),
         };
@@ -2983,6 +2989,106 @@ except OSError as e:
         assert!(
             answer["error"].as_str().unwrap().contains("no target hv:lab:node:n1"),
             "{answer}"
+        );
+    }
+
+    // A forge enrolled in `[[custody.targets]]` opens a pull request with the token of fx's own custody store, never
+    // one of the worker's, once under its permit, answering a signed receipt on its read-back rule; a merge whose answer
+    // the forge lost (a server error) is unknown, is never started again, and its read-back (a signed observation of
+    // the pull request) shows it was not merged.
+    #[test]
+    fn a_forge_effect_runs_with_fxs_own_token_and_a_lost_merge_is_read_back() {
+        use kordlet_secrets::SecretStore as _;
+        let python = kordlet_testkit::scenario::python_executable();
+        assert!(
+            std::process::Command::new(&python)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success()),
+            "the fake forge needs a Python 3 interpreter; `{python}` does not run"
+        );
+        const FORGE: &str = "forge:lab:project";
+        let (main, head) = ("1".repeat(40), "2".repeat(40));
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = kordlet_testkit::fake_endpoint::basic_spec("owner/repo", "main", &main);
+        spec["repos"]["owner/repo"]["branches"]["kordlet/x"] = json!({"sha": head, "protected": false});
+        spec["repos"]["owner/repo"]["commits"][&head] = json!({"parents": [main], "tree": "3".repeat(40)});
+        spec["script"] = json!([{"match": "PUT /repos/owner/repo/pulls/1/merge",
+            "responses": [{"status": 502, "body": {"message": "Bad Gateway"}}]}]);
+        let fake = kordlet_testkit::fake_endpoint::ForgeServer::start(&dir.path().join("forge"), &spec).unwrap();
+        let store = kordlet_secrets::file::FileStore::new(dir.path().join("store"));
+        store
+            .write(
+                &kordlet_testkit::sut::test_grant(),
+                &"forge/token".parse().unwrap(),
+                &kordlet_secrets::Secret::from_string("fx-custody-forge-token-0123".into()),
+            )
+            .unwrap();
+        let entry = json!({"kind": "forge", "uri": FORGE, "repo": "owner/repo", "program": fake.gh(),
+            "token_slot": "forge/token", "bases": ["main"], "heads": ["kordlet/"]});
+        let (targets, described) = kordlet_targets::driver::configured(
+            &[entry],
+            Arc::new(kordlet_proc::run::SystemRunner),
+            &dir.path().join("stage"),
+            Arc::new(kordlet_secrets::file::FileStore::new(dir.path().join("store"))),
+        )
+        .unwrap();
+        assert_eq!(described[0]["effects"], json!(["forge.pr_open", "forge.pr_merge"]));
+        let ctl = effects_control(dir.path(), targets);
+        let key = receipt_key(&ctl);
+        let pr = |effect: &str, state: &str| {
+            let mut params = json!({"base": "main", "head": "kordlet/x", "revision": head});
+            if effect == "forge.pr_open" {
+                params["title"] = json!("Add the feature");
+            }
+            json!({"effect_type": effect, "targets": [FORGE], "params": params,
+                "expect": [{"key": "pr:main:kordlet/x", "equals": format!("{state}@{head}")}]})
+        };
+        let open = ctl.handle(
+            &controller(),
+            &effect_req(
+                dir.path(),
+                &pr("forge.pr_open", "open"),
+                "grant:g-1",
+                "n-pr-1",
+                &[(FORGE, 1)],
+            ),
+        );
+        let receipt = receipt_of(&open);
+        assert_eq!(receipt.status, "passed", "{open}");
+        assert!(kordlet_targets::effects::receipt::intact(&key, &receipt));
+        let merge = effect_req(
+            dir.path(),
+            &pr("forge.pr_merge", "merged"),
+            "grant:g-1",
+            "n-pr-2",
+            &[(FORGE, 1)],
+        );
+        let lost = ctl.handle(&controller(), &merge);
+        assert_eq!(receipt_of(&lost).status, "unknown", "{lost}");
+        let again = ctl.handle(&controller(), &merge);
+        assert_eq!(again["inspect"], true, "{again}");
+        let read_back = json!({"effect_type": OBSERVE_EFFECT, "targets": [FORGE], "params": {"reads_back": "n-pr-2"},
+            "expect": pr("forge.pr_merge", "merged")["expect"]});
+        let seen = ctl.handle(
+            &controller(),
+            &effect_req(dir.path(), &read_back, "enrollment", "n-pr-3", &[]),
+        );
+        let observation = receipt_of(&seen);
+        assert_eq!(observation.status, "not_matched", "{seen}");
+        assert_eq!(
+            observation.observed["facts"]["pr:main:kordlet/x"],
+            format!("open@{head}")
+        );
+        assert!(kordlet_targets::effects::receipt::intact(&key, &observation));
+        let sent: Vec<String> = fake
+            .mutations()
+            .iter()
+            .map(|m| format!("{} {}", m.method, m.path))
+            .collect();
+        assert_eq!(
+            sent,
+            ["POST /repos/owner/repo/pulls", "PUT /repos/owner/repo/pulls/1/merge"]
         );
     }
 }

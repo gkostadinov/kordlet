@@ -12,6 +12,7 @@ pub const EFFECT_TYPES: &[&str] = &[
     "forge.pr_open",
     "forge.pr_merge",
     "deploy.run",
+    "deploy.production",
     "ssh.exec",
     "host.exec",
     "file.push",
@@ -21,6 +22,7 @@ pub const EFFECT_TYPES: &[&str] = &[
     "vm.start",
     "vm.shutdown_synced",
     "vm.reset_guarded",
+    "vm.guest_exec",
     "disk.write_image",
     "host.reboot",
     "device.read_identity",
@@ -31,6 +33,7 @@ pub const EFFECT_TYPES: &[&str] = &[
 
 /// Types that act on a host, hardware or production: typed parameters only.
 pub const TYPED_ONLY: &[&str] = &[
+    "deploy.production",
     "service.reload",
     "disk.write_image",
     "host.reboot",

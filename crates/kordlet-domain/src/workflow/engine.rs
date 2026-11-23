@@ -1010,6 +1010,25 @@ fn effect_entries(list: &Value) -> Result<Vec<Map<String, Value>>, String> {
         .collect()
 }
 
+/// An effect's expect rules with the read-back rules its type names (`policy/effect_classes.toml`, `[read_back]`)
+/// filled in from its parameters and added where no rule of the same key is there: what proves a push, a pull request
+/// or a deploy whose answer was lost is then part of the payload the permit's hash covers, and the custody process's
+/// driver, which plans such an effect only with its rule, finds it.
+fn with_read_back(e: &Map<String, Value>) -> Value {
+    let mut rules = e.get("expect").and_then(Value::as_array).cloned().unwrap_or_default();
+    let effect_type = e.get("effect_type").and_then(Value::as_str).unwrap_or_default();
+    let params = e.get("params").cloned().unwrap_or_else(|| json!({}));
+    for rule in crate::tier::EffectClasses::builtin()
+        .read_back(effect_type, &params)
+        .unwrap_or_default()
+    {
+        if !rules.iter().any(|r| r.get("key") == rule.get("key")) {
+            rules.push(rule);
+        }
+    }
+    Value::Array(rules)
+}
+
 /// The read-back of a run's earlier custody effects: one observation of each target an effect acted on, by that
 /// effect's expect rules (effects without rules are not read back).
 fn read_back_effects(state: &Map<String, Value>, t: &Template, phase: &PhaseSpec) -> Vec<Map<String, Value>> {
@@ -1246,7 +1265,7 @@ fn launch_custody(
         .map(|(i, e)| {
             json!({"payload": {"effect_type": e.get("effect_type"), "targets": [e.get("target")],
                 "params": e.get("params").cloned().unwrap_or_else(|| json!({})),
-                "expect": e.get("expect").cloned().unwrap_or_else(|| json!([])),
+                "expect": with_read_back(e),
                 "run": run.id(), "phase": phase.id, "index": i},
                 "tier_floor": floor, "state": "pending"})
         })
@@ -3251,6 +3270,44 @@ produces = ["lint_receipt"]
             prompt.contains("receipts signed by the custody process") && prompt.contains("warm"),
             "{prompt}"
         );
+    }
+
+    // A deploy's payload carries the read-back rule that proves it (the deployed revision its target reports), filled
+    // in from its own parameters beside the owner's rules, so the permit's hash covers what a lost answer is proven
+    // by; a rule the owner wrote for the same fact is kept as written, never doubled.
+    #[test]
+    fn a_custody_effect_carries_the_read_back_rule_of_its_type() {
+        let rev = "c".repeat(40);
+        for (owner, expect) in [
+            (
+                json!([{"key": "cache"}]),
+                json!([{"key": "cache"}, {"key": "deployed_revision", "equals": rev}]),
+            ),
+            (
+                json!([{"key": "deployed_revision", "equals": "d".repeat(40)}]),
+                json!([{"key": "deployed_revision", "equals": "d".repeat(40)}]),
+            ),
+        ] {
+            let mut w = flagged();
+            w.project_mut().insert(
+                WORKFLOW_EFFECTS_KEY.into(),
+                json!({"experiment/deploy": [{"effect_type": "deploy.run", "target": "deploy:lab:staging",
+                    "params": {"revision": rev}, "expect": owner}]}),
+            );
+            let run_id = run_on(&mut w, "experiment");
+            let hypothesise = w.step_of(&run_id, "answer");
+            let hypothesis = json!({"hypothesis": "The cache is cold", "prediction": "Warm is faster",
+                "falsified_if": "Warm is as slow"});
+            w.finish(hypothesise.id(), json!({"ok": true, "summary": hypothesis.to_string()}));
+            let patch = w.step_of(&run_id, "implement");
+            w.finish(patch.id(), patched());
+            let build = w.step_of(&run_id, "test");
+            w.finish(build.id(), tests_ok());
+            decide_approval(&mut w, &run_id, "permit", true);
+            let deploy = work_of(&w, &run_id, "deploy");
+            assert_eq!(deploy.payload["expect"], expect);
+            assert_eq!(deploy.payload["params"], json!({"revision": rev}));
+        }
     }
 
     // A read-back observes the targets of the run's earlier custody effects by their expect rules and completes the

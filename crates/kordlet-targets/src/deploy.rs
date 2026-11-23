@@ -9,6 +9,9 @@
 //! the environment (`health_from`): the deploying worker (v1's behaviour, kept for imported environments), the
 //! controller, or a named node.
 //!
+//! [`DeployTarget`] is the custody process's deploy driver (`deploy.run`, `deploy.production`, P8-02): the enrolled
+//! deploy command run once for a full revision, its outcome read back from the same health address.
+//!
 //! Ported from `swarmhub/worker.py:1587-1614` (the health request) and `swarmhub/environments.py:156-186` (what the
 //! controller accepts as healthy). [`DeployReceipt::to_v1`] produces v1's result shape at the v1 boundary.
 
@@ -355,6 +358,362 @@ pub fn run(
         DeployStatus::Unhealthy
     };
     Ok(receipt(env, head, status, health))
+}
+
+// ------------------------------------------------------------------------------------------------- the deploy target
+
+/// Reads the revision an environment's health address reports: its status and the revision, if it answered 2xx with
+/// one. `Err` when it could not be asked (a refused connection, a timeout): nothing is then known about what serves.
+pub trait RevisionRead: Send + Sync {
+    fn read<'a>(&'a self, g: &'a LiveGrant) -> kordlet_types::BoxFut<'a, Result<(u16, Option<String>), String>>;
+}
+
+/// [`RevisionRead`] over `kordlet-net`: one bounded GET of the enrolled health address, no redirect followed, the
+/// revision read from `field` when the profile names one, otherwise from the usual keys
+/// ([`crate::probe::REVISION_KEYS`]).
+pub struct HttpRevision {
+    pub url: String,
+    pub field: Option<String>,
+}
+
+impl HttpRevision {
+    /// The reader of an enrolled health address, checked as an environment's (`http` or `https`, no credentials).
+    pub fn new(url: &str, field: Option<String>) -> Result<HttpRevision, String> {
+        Environment {
+            name: "deploy".into(),
+            health_url: url.to_string(),
+            health_commit_field: field.clone(),
+            health_from: HealthFrom::Controller,
+        }
+        .validate()
+        .map_err(|e| e.to_string())?;
+        Ok(HttpRevision {
+            url: url.to_string(),
+            field,
+        })
+    }
+}
+
+impl RevisionRead for HttpRevision {
+    fn read<'a>(&'a self, g: &'a LiveGrant) -> kordlet_types::BoxFut<'a, Result<(u16, Option<String>), String>> {
+        Box::pin(async move {
+            let parsed = Url::parse(&self.url).map_err(|_| "the health address is not a URL".to_string())?;
+            let host = parsed.host_str().ok_or("the health address names no host")?;
+            let client = Client::try_new(NetPolicy::new().allow_http(host, parsed.port_or_known_default()))
+                .map_err(|e| e.to_string())?;
+            let request = Request::get(&self.url)
+                .map_err(|e| e.to_string())?
+                .timeout(HEALTH_TIMEOUT)
+                .max_body(HEALTH_BODY_MAX + 1)
+                .allow_truncated();
+            match client.send(g, request).await {
+                Ok(reply) => {
+                    let status = reply.status.as_u16();
+                    let revision = if (200..300).contains(&status) {
+                        match &self.field {
+                            Some(field) => serde_json::from_slice::<Value>(&reply.body)
+                                .ok()
+                                .and_then(|d| d.get(field).and_then(Value::as_str).map(str::to_string)),
+                            None => crate::probe::revision_of(&reply.body),
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((status, revision))
+                }
+                Err(NetError::Redirect { status }) => Ok((status, None)),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+    }
+}
+
+/// A deploy target's profile (private configuration).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeployProfile {
+    pub uri: String,
+    /// The environment's name (filled in for `{environment}`).
+    pub environment: String,
+    /// The enrolled deploy command: an argv in which Kordlet fills in `{revision}` (required) and `{environment}`,
+    /// never a model, and which never passes through a shell.
+    pub command: Vec<String>,
+    /// Where the command runs (absolute); the system's temporary directory when unset.
+    pub cwd: Option<std::path::PathBuf>,
+    /// How long the command may take.
+    pub deadline_s: u64,
+    /// How long after the command exits 0 the health address is watched for the revision.
+    pub settle_s: u64,
+    /// A production environment: its deploy is `deploy.production` (tier 3, the owner's passkey); otherwise
+    /// `deploy.run` (tier 2).
+    pub production: bool,
+    /// A credential from the custody store, set as `token_env` for the command alone.
+    pub token_slot: Option<kordlet_secrets::Slot>,
+    pub token_env: Option<String>,
+}
+
+/// The longest a deploy command may run.
+pub const DEPLOY_DEADLINE_MAX_S: u64 = 7_200;
+
+/// How often the health address is read while a deploy settles.
+pub const SETTLE_EVERY: Duration = Duration::from_secs(2);
+
+impl DeployProfile {
+    /// The effect type a deploy of this environment is.
+    pub fn effect_type(&self) -> &'static str {
+        if self.production {
+            "deploy.production"
+        } else {
+            "deploy.run"
+        }
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        let first = self.command.first().map(String::as_str).unwrap_or_default();
+        if first.is_empty() || first.starts_with('-') || first.contains("{revision}") {
+            return Err("a deploy target names its deploy command first".into());
+        }
+        if !self.command.iter().any(|a| a.contains("{revision}")) {
+            return Err("a deploy command names the {revision} it deploys".into());
+        }
+        if self
+            .command
+            .iter()
+            .any(|a| a.chars().any(char::is_control) || a.is_empty())
+        {
+            return Err("a deploy command's arguments are plain text".into());
+        }
+        if self.environment.is_empty()
+            || !self
+                .environment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err("a deploy target's environment is a plain name".into());
+        }
+        if self.cwd.as_ref().is_some_and(|c| !c.is_absolute()) {
+            return Err("a deploy command's cwd is an absolute path".into());
+        }
+        if !(1..=DEPLOY_DEADLINE_MAX_S).contains(&self.deadline_s) || self.settle_s > 600 {
+            return Err(format!(
+                "a deploy runs for 1 to {DEPLOY_DEADLINE_MAX_S} seconds and settles for at most 600"
+            ));
+        }
+        match (&self.token_slot, &self.token_env) {
+            (None, None) => {}
+            (Some(_), Some(name))
+                if !name.is_empty()
+                    && name.starts_with(|c: char| c.is_ascii_uppercase())
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                    && !kordlet_proc::env::is_loader_name(name)
+                    && !["PATH", "HOME", "SHELL", "USER", "TMPDIR"].contains(&name.as_str()) => {}
+            _ => {
+                return Err(
+                    "a deploy credential names both its custody slot and the variable it is set as (upper case, \
+                     not PATH, HOME or a loader variable)"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The command for `revision`.
+    pub fn argv(&self, revision: &str) -> Vec<String> {
+        self.command
+            .iter()
+            .map(|a| {
+                a.replace("{environment}", &self.environment)
+                    .replace("{revision}", revision)
+            })
+            .collect()
+    }
+}
+
+/// A deploy target (`deploy.run`, or `deploy.production` for a production environment): the enrolled deploy command
+/// run once by the custody process for a full revision, then the health address watched until it reports that
+/// revision (at most the profile's settle time). Its facts are what the health address reports
+/// (`deployed_revision`, `health_status`), so a lost answer is proven by the deployed revision; a health address that
+/// cannot be asked fails the observation, and an effect whose answer was lost then stays unknown until it can.
+pub struct DeployTarget {
+    pub profile: DeployProfile,
+    runner: std::sync::Arc<dyn kordlet_proc::run::Runner>,
+    health: std::sync::Arc<dyn RevisionRead>,
+    secrets: std::sync::Arc<dyn kordlet_secrets::SecretStore>,
+    manifest: crate::driver::TargetManifest,
+}
+
+impl DeployTarget {
+    pub fn new(
+        profile: DeployProfile,
+        runner: std::sync::Arc<dyn kordlet_proc::run::Runner>,
+        health: std::sync::Arc<dyn RevisionRead>,
+        secrets: std::sync::Arc<dyn kordlet_secrets::SecretStore>,
+    ) -> Result<DeployTarget, String> {
+        profile.check()?;
+        let effect = profile.effect_type().to_string();
+        Ok(DeployTarget {
+            profile,
+            runner,
+            health,
+            secrets,
+            manifest: crate::driver::TargetManifest {
+                kind: "deploy".into(),
+                effects: vec![effect],
+            },
+        })
+    }
+
+    /// The revision a planned step deploys: the one whose command is exactly the step's argv.
+    fn revision_of(&self, argv: &[String]) -> Option<String> {
+        let at = self.profile.command.iter().position(|a| a.contains("{revision}"))?;
+        let (prefix, suffix) = self.profile.command[at].split_once("{revision}")?;
+        let filled_prefix = prefix.replace("{environment}", &self.profile.environment);
+        let filled_suffix = suffix.replace("{environment}", &self.profile.environment);
+        let revision = argv
+            .get(at)?
+            .strip_prefix(filled_prefix.as_str())?
+            .strip_suffix(filled_suffix.as_str())?;
+        (crate::driver::full_revision(revision) && self.profile.argv(revision) == argv).then(|| revision.to_string())
+    }
+}
+
+impl crate::driver::TargetDriver for DeployTarget {
+    fn manifest(&self) -> &crate::driver::TargetManifest {
+        &self.manifest
+    }
+
+    fn validate(&self, target: &crate::driver::TargetSpec) -> Result<(), crate::driver::Refusal> {
+        (target.uri == self.profile.uri)
+            .then_some(())
+            .ok_or_else(|| crate::driver::Refusal::new("the target is not this deploy target"))
+    }
+
+    fn plan(
+        &self,
+        effect: &crate::driver::EffectRequest,
+        _facts: &crate::facts::Facts,
+    ) -> Result<crate::driver::EffectPlan, crate::driver::Refusal> {
+        use crate::driver::Refusal;
+        if effect.effect_type != self.profile.effect_type() || !effect.argv.is_empty() {
+            return Err(Refusal::new(format!(
+                "this deploy target plans {} with typed parameters only",
+                self.profile.effect_type()
+            )));
+        }
+        crate::driver::only_text(&effect.params, &["revision"])?;
+        let revision = effect
+            .params
+            .get("revision")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !crate::driver::full_revision(revision) {
+            return Err(Refusal::new("a deploy names the full revision it deploys"));
+        }
+        crate::driver::require_read_back(effect)?;
+        Ok(crate::driver::EffectPlan {
+            tier: if self.profile.production { 3 } else { 2 },
+            preconditions: vec![],
+            steps: vec![crate::driver::PlanStep {
+                effect_type: effect.effect_type.clone(),
+                target: effect.target.clone(),
+                argv: self.profile.argv(revision),
+                stdin: None,
+                dry_run: effect.dry_run,
+            }],
+            postconditions: effect.expect.clone(),
+            rollback: vec![],
+        })
+    }
+
+    fn refusal(
+        &self,
+        _effect: &crate::driver::EffectRequest,
+        _facts: &crate::facts::Facts,
+    ) -> Option<crate::driver::Refusal> {
+        None
+    }
+
+    fn observe<'a>(
+        &'a self,
+        g: &'a LiveGrant,
+        _target: &'a crate::driver::TargetSpec,
+    ) -> kordlet_types::BoxFut<'a, Result<crate::facts::Facts, kordlet_types::FailureCode>> {
+        Box::pin(async move {
+            let (status, revision) = self
+                .health
+                .read(g)
+                .await
+                .map_err(|e| crate::driver::read_failed(format!("the health address could not be asked: {e}")))?;
+            let mut values = std::collections::BTreeMap::new();
+            values.insert("health_status".to_string(), status.to_string());
+            if let Some(r) = revision {
+                values.insert("deployed_revision".to_string(), r.trim().to_ascii_lowercase());
+            }
+            Ok(crate::facts::Facts {
+                values,
+                read_at_us: crate::driver::now_us(),
+                ttl_s: crate::driver::PUBLICATION_FACTS_TTL_S,
+                boot_id: String::new(),
+            })
+        })
+    }
+
+    fn perform<'a>(
+        &'a self,
+        g: &'a LiveGrant,
+        step: &'a crate::driver::PlanStep,
+    ) -> kordlet_types::BoxFut<'a, Result<crate::driver::Ack, kordlet_types::FailureCode>> {
+        use crate::driver::{Ack, Outcome, not_sent};
+        Box::pin(async move {
+            // A dry run, and a step that is not this target's command for a full revision, send nothing.
+            let Some(revision) = self.revision_of(&step.argv).filter(|_| !step.dry_run) else {
+                return Ok(not_sent());
+            };
+            let mut vars = Vec::new();
+            if let (Some(slot), Some(name)) = (&self.profile.token_slot, &self.profile.token_env) {
+                match crate::driver::credential(&*self.secrets, g, slot) {
+                    Ok(token) => vars.push((name.clone(), token)),
+                    Err(_) => return Ok(not_sent()),
+                }
+            }
+            let cwd = self.profile.cwd.clone().unwrap_or_else(std::env::temp_dir);
+            let run = crate::driver::run_child(
+                &*self.runner,
+                step.argv.clone(),
+                &cwd,
+                crate::driver::child_env(vars),
+                None,
+                Duration::from_secs(self.profile.deadline_s),
+            );
+            if run.not_started {
+                return Ok(not_sent());
+            }
+            let outcome = match run.code {
+                Some(code) => Outcome::Exited(code),
+                // It timed out or was killed: the deploy may be half done. Observe, never resend.
+                None => Outcome::Unknown,
+            };
+            // The command said yes: watch the health address (reads only) until it reports the revision, so the
+            // receipt's read-back sees the deploy once it serves, within the settle time.
+            if outcome == Outcome::Exited(0) {
+                let until = std::time::Instant::now() + Duration::from_secs(self.profile.settle_s);
+                while std::time::Instant::now() < until {
+                    if let Ok((_, Some(r))) = self.health.read(g).await
+                        && r.trim().eq_ignore_ascii_case(&revision)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(SETTLE_EVERY).await;
+                }
+            }
+            Ok(Ack {
+                outcome,
+                stdout_sha256: Some(kordlet_types::hash::sha256_hex(&run.stdout)),
+            })
+        })
+    }
 }
 
 #[cfg(test)]

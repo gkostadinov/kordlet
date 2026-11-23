@@ -40,6 +40,13 @@ pub trait HvApi: Send + Sync {
     fn disk_sha256(&self, vmid: u32, disk: &str) -> Result<String, String>;
     fn console(&self, vmid: u32) -> Result<String, String>;
     fn reboot_host(&self) -> Result<(), String>;
+    /// Runs `argv` inside the guest through its guest agent, once: `Ok((exit code, output))` when the guest command
+    /// ran to its end and its exit code is known, `Err` when the answer did not come (a dead agent, a lost call), which
+    /// the guest driver reads as `unknown`. A node API without guest exec answers `Err` and runs nothing.
+    fn guest_exec(&self, vmid: u32, argv: &[String]) -> Result<(i32, String), String> {
+        let _ = (vmid, argv);
+        Err("this node's API runs no guest command".into())
+    }
 }
 
 /// What the node profile declares.
@@ -352,16 +359,28 @@ pub const HV_OPS: &[&str] = &[
     "disk_sha256",
     "console",
     "reboot_host",
+    "guest_exec",
 ];
+
+/// How long one guest command run through the node's tool may take.
+pub const GUEST_EXEC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The placeholder of the `guest_exec` operation's argv that stands for the guest command: one whole element, which
+/// becomes the guest argv's elements, each its own argument (never joined into a string).
+pub const GUEST_ARGV: &str = "{argv}";
 
 /// [`HvApi`] over the node's own tool, run by the custody process with an enrolled argv per operation (the node
 /// profile's `ops`, private configuration; a missing operation is refused). Kordlet fills in `{vmid}`, `{name}`,
 /// `{disk}` and `{image}`, never a model, each already checked by the driver's plan (a number, a plain name, a staged
-/// image path), and nothing is built into a shell string. The tool authenticates with what the custody process's own
+/// image path), and nothing is built into a shell string. `guest_exec` holds one whole [`GUEST_ARGV`] element, which
+/// becomes the guest command's arguments one by one (checked by the guest driver: no control character, none empty);
+/// they are never filled in, joined or quoted. The tool authenticates with what the custody process's own
 /// OS user holds, so no hypervisor credential reaches a worker or an agent. Answers: `inventory` prints one JSON object
 /// per line, `{"vmid", "state", "agent"}`; `disk_sha256` prints the disk's sha256 first; `console` prints the text;
-/// every other operation's exit code is its answer. A run that did not exit 0 in time is an error, which the driver
-/// reads as `unknown` (observed, never resent).
+/// `guest_exec` prints the guest agent's answer, one JSON object `{"exitcode", "exited"?, "out-data"?}` (the guest
+/// command's exit code and output), or exits 0 with the output as plain text; every other operation's exit code is its
+/// answer. A run that did not exit 0 in time is an error, which the driver reads as `unknown` (observed, never
+/// resent); so is a guest command that had not exited when the agent answered (`"exited": false`).
 pub struct CommandHvApi {
     runner: Arc<dyn kordlet_proc::run::Runner>,
     ops: std::collections::BTreeMap<String, Vec<String>>,
@@ -383,29 +402,60 @@ impl CommandHvApi {
         if !ops.contains_key("inventory") {
             return Err("the hypervisor tool needs an inventory operation: every observation reads it".into());
         }
+        if let Some(argv) = ops.get("guest_exec") {
+            let whole = argv.iter().filter(|a| a.as_str() == GUEST_ARGV).count();
+            let partial = argv.iter().any(|a| a.contains(GUEST_ARGV) && a != GUEST_ARGV);
+            if whole != 1 || partial || !argv.iter().any(|a| a.contains("{vmid}")) || argv[0] == GUEST_ARGV {
+                return Err(format!(
+                    "the hypervisor tool's guest_exec names {{vmid}} and holds {GUEST_ARGV} once, as a whole argument \
+                     after the command"
+                ));
+            }
+        }
         Ok(CommandHvApi { runner, ops })
     }
 
-    fn run(&self, op: &str, fill: &[(&str, &str)]) -> Result<String, String> {
-        use kordlet_proc::run::{BoundedCommand, CollectSink};
+    /// Whether the tool enrolls guest commands (`guest_exec`).
+    pub fn runs_guest_commands(&self) -> bool {
+        self.ops.contains_key("guest_exec")
+    }
+
+    /// The enrolled argv of `op` with `fill` filled in, and each element that is exactly [`GUEST_ARGV`] replaced by
+    /// the elements of `guest` (never filled in themselves).
+    fn argv(&self, op: &str, fill: &[(&str, &str)], guest: &[String]) -> Result<Vec<String>, String> {
         let template = self
             .ops
             .get(op)
             .ok_or_else(|| format!("the node's tool enrolls no {op} operation"))?;
-        let argv: Vec<String> = template
-            .iter()
-            .map(|a| fill.iter().fold(a.clone(), |a, (k, v)| a.replace(k, v)))
-            .collect();
-        let cmd = BoundedCommand::new(argv, std::env::temp_dir(), HV_TOOL_DEADLINE);
+        let mut argv = Vec::new();
+        for a in template {
+            if a == GUEST_ARGV {
+                argv.extend(guest.iter().cloned());
+            } else {
+                argv.push(fill.iter().fold(a.clone(), |a, (k, v)| a.replace(k, v)));
+            }
+        }
+        Ok(argv)
+    }
+
+    /// Runs `argv` once within `deadline`: the exit code (none when it timed out or was killed) and what it printed.
+    fn run_raw(&self, argv: Vec<String>, deadline: std::time::Duration) -> Result<(Option<i32>, String), String> {
+        use kordlet_proc::run::{BoundedCommand, CollectSink};
+        let cmd = BoundedCommand::new(argv, std::env::temp_dir(), deadline);
         let mut sink = CollectSink::default();
         let result = self
             .runner
             .run(&cmd, &mut sink, &kordlet_proc::CancelToken::new())
             .map_err(|e| format!("the node's tool did not run: {e}"))?;
-        if result.timed_out || result.exit_code != Some(0) {
-            return Err(format!("the node's {op} did not succeed"));
+        let code = if result.timed_out { None } else { result.exit_code };
+        Ok((code, String::from_utf8_lossy(&sink.stdout).trim().to_string()))
+    }
+
+    fn run(&self, op: &str, fill: &[(&str, &str)]) -> Result<String, String> {
+        match self.run_raw(self.argv(op, fill, &[])?, HV_TOOL_DEADLINE)? {
+            (Some(0), out) => Ok(out),
+            _ => Err(format!("the node's {op} did not succeed")),
         }
-        Ok(String::from_utf8_lossy(&sink.stdout).trim().to_string())
     }
 }
 
@@ -458,6 +508,31 @@ impl HvApi for CommandHvApi {
     }
     fn reboot_host(&self) -> Result<(), String> {
         self.run("reboot_host", &[]).map(|_| ())
+    }
+    fn guest_exec(&self, vmid: u32, guest: &[String]) -> Result<(i32, String), String> {
+        let argv = self.argv("guest_exec", &[("{vmid}", &vmid.to_string())], guest)?;
+        let (code, out) = self.run_raw(argv, GUEST_EXEC_DEADLINE)?;
+        // The guest agent's answer: the guest command's exit code and output.
+        if let Ok(Value::Object(answer)) = serde_json::from_str::<Value>(&out) {
+            // The tool may mirror the guest command's exit in its own; the answer's exit code is what counts, once the
+            // tool finished in time and the command had exited.
+            if answer.get("exited").and_then(Value::as_bool) == Some(false) || code.is_none() {
+                return Err("the guest command's end was not seen".into());
+            }
+            let exit = answer
+                .get("exitcode")
+                .and_then(Value::as_i64)
+                .and_then(|c| i32::try_from(c).ok())
+                .ok_or("the guest agent answered no exit code")?;
+            let text = answer.get("out-data").and_then(Value::as_str).unwrap_or_default();
+            return Ok((exit, text.trim().to_string()));
+        }
+        // Plain text: only the tool's clean exit says the guest command ran and exited 0. Any other exit of the tool
+        // may be its own failure (a dead agent), so the guest command's fate is not known.
+        match code {
+            Some(0) => Ok((0, out)),
+            _ => Err("the node's guest_exec did not answer".into()),
+        }
     }
 }
 
@@ -545,5 +620,86 @@ mod tests {
         assert!(CommandHvApi::new(tool.clone(), ops(&[("start", &["nodetool"])])).is_err());
         assert!(CommandHvApi::new(tool.clone(), ops(&[("inventory", &["t"]), ("format", &["t"])])).is_err());
         assert!(CommandHvApi::new(tool, ops(&[("inventory", &[])])).is_err());
+    }
+
+    /// A node tool that answers each guest command by its last argument, as given.
+    struct Guest {
+        runs: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl Runner for Guest {
+        fn run(
+            &self,
+            cmd: &BoundedCommand,
+            sink: &mut dyn OutputSink,
+            _: &kordlet_proc::CancelToken,
+        ) -> Result<RunResult, RunError> {
+            let argv: Vec<String> = cmd.argv.iter().map(|a| a.to_string_lossy().to_string()).collect();
+            self.runs.lock().unwrap().push(argv.clone());
+            let (code, out, timed_out) = match argv.last().map(String::as_str) {
+                Some("json") => (Some(0), r#"{"exitcode": 3, "exited": 1, "out-data": "three\n"}"#, false),
+                Some("mirrored") => (Some(3), r#"{"exitcode": 3, "exited": true}"#, false),
+                Some("running") => (Some(0), r#"{"exited": false}"#, false),
+                Some("plain") => (Some(0), "plain text\n", false),
+                Some("dead") => (Some(255), "agent not running", false),
+                _ => (None, "", true),
+            };
+            sink.stdout(out.as_bytes());
+            Ok(RunResult {
+                exit_code: code,
+                signal: None,
+                timed_out,
+                stdout_truncated: false,
+                stderr_truncated: false,
+            })
+        }
+    }
+
+    // A guest command runs through the node tool's enrolled guest_exec, its arguments each their own (never filled in,
+    // even when they look like a placeholder); the guest agent's JSON answer gives the command's exit code and output,
+    // a plain answer counts only with the tool's clean exit, and a command not seen to end (still running, a dead agent,
+    // a timeout) is no answer. A guest_exec without its whole {argv} element or its {vmid} is refused.
+    #[test]
+    fn a_guest_command_runs_through_the_enrolled_guest_exec_as_separate_arguments() {
+        let tool = Arc::new(Guest {
+            runs: Mutex::new(Vec::new()),
+        });
+        let api = CommandHvApi::new(
+            tool.clone(),
+            ops(&[
+                ("inventory", &["nodetool", "list"]),
+                ("guest_exec", &["nodetool", "guest", "--vm={vmid}", "--", "{argv}"]),
+            ]),
+        )
+        .unwrap();
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            api.guest_exec(101, &v(&["echo", "{vmid}", "json"])),
+            Ok((3, "three".into()))
+        );
+        assert_eq!(
+            tool.runs.lock().unwrap()[0],
+            v(&["nodetool", "guest", "--vm=101", "--", "echo", "{vmid}", "json"])
+        );
+        assert_eq!(api.guest_exec(101, &v(&["mirrored"])), Ok((3, String::new())));
+        assert_eq!(api.guest_exec(101, &v(&["plain"])), Ok((0, "plain text".into())));
+        for lost in ["running", "dead", "slow"] {
+            assert!(api.guest_exec(101, &v(&[lost])).is_err(), "{lost}");
+        }
+        assert!(api.runs_guest_commands());
+        for bad in [
+            &["nodetool", "guest", "{vmid}", "x{argv}"][..],
+            &["nodetool", "guest", "{argv}"],
+            &["nodetool", "guest", "{vmid}", "{argv}", "{argv}"],
+            &["{argv}", "{vmid}"],
+        ] {
+            assert!(
+                CommandHvApi::new(tool.clone(), ops(&[("inventory", &["t"]), ("guest_exec", bad)])).is_err(),
+                "{bad:?}"
+            );
+        }
+        let without = CommandHvApi::new(tool, ops(&[("inventory", &["t"])])).unwrap();
+        assert!(!without.runs_guest_commands());
+        assert!(without.guest_exec(101, &v(&["uptime"])).is_err());
     }
 }

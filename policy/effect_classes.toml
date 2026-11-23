@@ -2,8 +2,9 @@
 # kordlet-domain/src/tier.rs. An effect type that is not listed gets the target's highest tier.
 # exec effects (ssh.exec, host.exec) are classified by the target profile's argv prefixes instead.
 
-# exec effects: classified by the target's argv prefixes.
-exec = ["ssh.exec", "host.exec"]
+# exec effects: classified by the target's argv prefixes. `vm.guest_exec` is a command inside a hypervisor guest, run
+# through the node's enrolled tool and rated by the guest profile's prefixes.
+exec = ["ssh.exec", "host.exec", "vm.guest_exec"]
 
 [classes]
 "probe.read" = "T0"
@@ -12,11 +13,14 @@ exec = ["ssh.exec", "host.exec"]
 "probe.inventory" = "T0"
 "probe.console" = "T0"
 "device.read_identity" = "T0"
+# Pushing a revision to an enrolled, unprotected branch of a git remote (never forced), with the custody store's token.
 "git.push" = "T2"
 # A command an agent session asked to run that its project marks as needing a decision (RoutedPermissionPrompts).
 "agent.command" = "T2"
 "forge.pr_open" = "T2"
 "forge.pr_merge" = "T2"
+# A deploy of a non-production environment through its enrolled deploy command; a production environment's is
+# deploy.production (T3, the owner's passkey).
 "deploy.run" = "T2"
 "file.push" = "T2"
 "service.validate_config" = "T0"
@@ -42,3 +46,18 @@ exec = ["ssh.exec", "host.exec"]
 
 # A workflow template's approval phase (WorkflowTemplates): the phase names its own tier, never below this.
 "workflow.gate" = "T1"
+
+# Read-back rules (P8-02): the observation of its target that proves an effect whose answer was lost. Each effect of
+# these types carries its rule among its expect rules (a workflow phase adds it to the payload, so the permit's hash
+# covers it), and the custody process's driver plans the effect only when it does; a lost answer is then read back by
+# a custody observation of the target against it, never by sending the effect again. `{name}` is the effect's text
+# parameter of that name. The facts are the drivers' (kordlet-targets): a git remote's `ref:<branch>` (its head, from
+# `git ls-remote`), a forge's `pr:<base>:<head>` (`<state>@<head revision>` of the newest pull request between them),
+# a deploy target's `deployed_revision` (what its health address reports). vm.guest_exec has none of its own: its
+# payload names what proves it, facts of the guest's observe commands.
+[read_back]
+"git.push" = [{ key = "ref:{branch}", equals = "{revision}" }]
+"forge.pr_open" = [{ key = "pr:{base}:{head}", equals = "open@{revision}" }]
+"forge.pr_merge" = [{ key = "pr:{base}:{head}", equals = "merged@{revision}" }]
+"deploy.run" = [{ key = "deployed_revision", equals = "{revision}" }]
+"deploy.production" = [{ key = "deployed_revision", equals = "{revision}" }]

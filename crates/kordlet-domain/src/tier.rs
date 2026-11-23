@@ -45,6 +45,42 @@ pub const EFFECT_CLASSES: &str = include_str!("../../../policy/effect_classes.to
 pub struct EffectClasses {
     pub classes: BTreeMap<String, Tier>,
     pub exec: Vec<String>,
+    /// Per effect type, the expect rules that prove it when its answer was lost (`[read_back]`), as templates whose
+    /// `{name}` is the effect's text parameter of that name.
+    pub read_back: BTreeMap<String, Vec<ReadBackRule>>,
+}
+
+/// A read-back rule template: the fact `key` equals `equals`, each with `{name}` placeholders.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadBackRule {
+    pub key: String,
+    #[serde(default)]
+    pub equals: Option<String>,
+}
+
+/// `template` with each `{name}` replaced by the text parameter `name` of `params` (a string, or a whole number); `None`
+/// when a placeholder names a parameter that is absent or not such a value, or a brace is unmatched.
+fn fill(template: &str, params: &serde_json::Value) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let close = rest[open..].find('}')? + open;
+        let name = &rest[open + 1..close];
+        let value = match params.get(name)? {
+            serde_json::Value::String(s) if !s.is_empty() => s.clone(),
+            serde_json::Value::Number(n) if n.is_u64() || n.is_i64() => n.to_string(),
+            _ => return None,
+        };
+        out.push_str(&value);
+        rest = &rest[close + 1..];
+    }
+    if rest.contains('}') {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 impl EffectClasses {
@@ -56,6 +92,8 @@ impl EffectClasses {
             classes: BTreeMap<String, String>,
             #[serde(default)]
             exec: Vec<String>,
+            #[serde(default)]
+            read_back: BTreeMap<String, Vec<ReadBackRule>>,
         }
         let raw: Raw = toml::from_str(text).map_err(|e| e.message().to_string())?;
         let mut classes = BTreeMap::new();
@@ -65,7 +103,25 @@ impl EffectClasses {
         Ok(EffectClasses {
             classes,
             exec: raw.exec,
+            read_back: raw.read_back,
         })
+    }
+
+    /// The expect rules (`{key, equals}`) that prove an effect of `effect_type` with `params` when its answer was
+    /// lost, from its `[read_back]` templates; `None` when the type has none or the parameters do not fill them.
+    pub fn read_back(&self, effect_type: &str, params: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+        self.read_back
+            .get(effect_type)?
+            .iter()
+            .map(|r| {
+                let key = fill(&r.key, params)?;
+                let equals = match &r.equals {
+                    Some(e) => serde_json::Value::String(fill(e, params)?),
+                    None => serde_json::Value::Null,
+                };
+                Some(serde_json::json!({"key": key, "equals": equals}))
+            })
+            .collect()
     }
 
     /// The compiled-in classes.
@@ -73,6 +129,7 @@ impl EffectClasses {
         EffectClasses::parse(EFFECT_CLASSES).unwrap_or(EffectClasses {
             classes: BTreeMap::new(),
             exec: Vec::new(),
+            read_back: BTreeMap::new(),
         })
     }
 }
@@ -237,5 +294,63 @@ mod tests {
             EffectClasses::parse(EFFECT_CLASSES).is_ok(),
             "the compiled-in classes parse"
         );
+    }
+
+    // The custody drivers' effects are classified as the plan gives them (a push, a pull request and a staging deploy
+    // tier 2, a production deploy tier 3), a guest command by the guest profile's prefixes, and each publication and
+    // deploy effect names the read-back rule that proves it from its own parameters, or none when they do not fill it.
+    #[test]
+    fn custody_driver_effects_have_their_tiers_and_read_back_rules() {
+        let c = EffectClasses::builtin();
+        let typed = |t: &str| Effect {
+            effect_type: t.into(),
+            argv: vec![],
+        };
+        for (t, tier) in [
+            ("git.push", Tier::T2),
+            ("forge.pr_open", Tier::T2),
+            ("forge.pr_merge", Tier::T2),
+            ("deploy.run", Tier::T2),
+            ("deploy.production", Tier::T3),
+        ] {
+            assert_eq!(classify(&typed(t), &profile(), &c), tier, "{t}");
+        }
+        let guest = |argv: &[&str]| Effect {
+            effect_type: "vm.guest_exec".into(),
+            argv: v(argv),
+        };
+        assert_eq!(
+            classify(&guest(&["systemctl", "restart", "app"]), &profile(), &c),
+            Tier::T2
+        );
+        assert_eq!(classify(&guest(&["reboot"]), &profile(), &c), Tier::T3);
+        let rev = "a".repeat(40);
+        assert_eq!(
+            c.read_back("git.push", &serde_json::json!({"branch": "kordlet/x", "revision": rev})),
+            Some(vec![serde_json::json!({"key": "ref:kordlet/x", "equals": rev})])
+        );
+        assert_eq!(
+            c.read_back(
+                "forge.pr_merge",
+                &serde_json::json!({"base": "main", "head": "kordlet/x", "revision": rev})
+            ),
+            Some(vec![
+                serde_json::json!({"key": "pr:main:kordlet/x", "equals": format!("merged@{rev}")})
+            ])
+        );
+        assert_eq!(
+            c.read_back("deploy.run", &serde_json::json!({"revision": rev})),
+            Some(vec![serde_json::json!({"key": "deployed_revision", "equals": rev})])
+        );
+        assert_eq!(
+            c.read_back("git.push", &serde_json::json!({"branch": "kordlet/x"})),
+            None
+        );
+        assert_eq!(
+            c.read_back("git.push", &serde_json::json!({"branch": ["x"], "revision": rev})),
+            None
+        );
+        assert_eq!(c.read_back("vm.start", &serde_json::json!({"vmid": 101})), None);
+        assert!(EffectClasses::parse("[classes]\n[read_back]\n\"x\" = [{ key = \"k\", other = 1 }]\n").is_err());
     }
 }

@@ -1,0 +1,7 @@
+# Rust tests added by work package FX-DRIVERS-01 (the custody drivers the effect executor lacked: a command inside a hypervisor guest through its node's enrolled guest_exec, a push to a git remote and a pull request opened and merged on the code forge with tokens from the custody store, and a deploy through an enrolled command; each classified in policy/effect_classes.toml with the read-back rule that proves a lost answer, which a workflow payload carries and the driver requires), per crate. See docs/v2/security.md.
+package = "FX-DRIVERS-01"
+
+[added]
+kordlet-targets = 8
+kordlet-domain = 2
+kordlet-worker = 1

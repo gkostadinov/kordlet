@@ -419,6 +419,66 @@ except urllib.error.HTTPError as error:
     sys.exit(1)
 "##;
 
+const HEALTH_SERVER: &str = r##"
+import json, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+path = sys.argv[1]
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        return
+
+    def do_GET(self):
+        try:
+            revision = open(path, encoding="utf-8").read().strip()
+        except OSError:
+            revision = ""
+        body = json.dumps({"revision": revision} if revision else {"state": "starting"}).encode()
+        self.send_response(200 if revision else 503)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+server.daemon_threads = True
+print(json.dumps({"port": server.server_address[1]}), flush=True)
+server.serve_forever()
+"##;
+
+/// A deployed environment's health address for deploy tests: `GET` answers `{"revision": <the file's text>}` with 200
+/// while [`HealthServer::revision_file`] holds a revision (a fake deploy command writes it), and 503 before. Like the
+/// forge it is a loopback child process (this crate binds no socket).
+pub struct HealthServer {
+    server: PythonServer,
+    file: PathBuf,
+}
+
+impl HealthServer {
+    /// Starts the address; its files live in `dir`, the revision file empty.
+    pub fn start(dir: &Path) -> Result<HealthServer, String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let file = dir.join("deployed-revision");
+        std::fs::write(&file, "").map_err(|e| e.to_string())?;
+        let server =
+            PythonServer::start(dir, "health", HEALTH_SERVER, &[&file.to_string_lossy()]).map_err(|e| e.to_string())?;
+        Ok(HealthServer { server, file })
+    }
+
+    /// The health URL.
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/health", self.server.port())
+    }
+
+    /// The file the reported revision is read from.
+    pub fn revision_file(&self) -> &Path {
+        &self.file
+    }
+}
+
 /// One request the forge received.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ForgeRequest {

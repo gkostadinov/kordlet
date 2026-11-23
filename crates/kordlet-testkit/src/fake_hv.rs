@@ -1,5 +1,7 @@
 //! A fake hypervisor node for target tests (P8-06): VMs with a state and a guest agent, disks that remember the hash
-//! of the image written to them, and a record of every call. A dead agent makes a synced shutdown fail (unknown).
+//! of the image written to them, and a record of every call. A dead agent makes a synced shutdown fail (unknown), and
+//! runs no guest command. Guest commands answer by their command name ([`FakeHv::answer_guest`]); a command's answer
+//! can be lost after it ran ([`FakeHv::lose_guest_answers`]).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -13,6 +15,8 @@ pub struct FakeHv {
     disks: Mutex<BTreeMap<(u32, String), String>>,
     calls: Mutex<Vec<String>>,
     corrupt: AtomicBool,
+    guest_answers: Mutex<BTreeMap<String, (i32, String)>>,
+    lose_guest: Mutex<Option<String>>,
 }
 
 impl FakeHv {
@@ -27,7 +31,22 @@ impl FakeHv {
             disks: Mutex::new(BTreeMap::new()),
             calls: Mutex::new(Vec::new()),
             corrupt: AtomicBool::new(false),
+            guest_answers: Mutex::new(BTreeMap::new()),
+            lose_guest: Mutex::new(None),
         }
+    }
+
+    /// A guest command named `command` (its first argument) exits `exit` printing `out`; an unknown one exits 0.
+    pub fn answer_guest(&self, command: &str, exit: i32, out: &str) {
+        self.guest_answers
+            .lock()
+            .unwrap()
+            .insert(command.to_string(), (exit, out.to_string()));
+    }
+
+    /// From now on a guest command whose arguments, joined by spaces, start with `prefix` runs, but its answer is lost.
+    pub fn lose_guest_answers(&self, prefix: &str) {
+        *self.lose_guest.lock().unwrap() = Some(prefix.to_string());
     }
 
     /// From now on a write lands different bytes than the image's (the read-back differs).
@@ -121,5 +140,31 @@ impl HvApi for FakeHv {
     fn reboot_host(&self) -> Result<(), String> {
         self.call("reboot".into());
         Ok(())
+    }
+    fn guest_exec(&self, vmid: u32, argv: &[String]) -> Result<(i32, String), String> {
+        let agent = self
+            .vms
+            .lock()
+            .unwrap()
+            .get(&vmid)
+            .map(|v| v.1.clone())
+            .unwrap_or_default();
+        if agent != "ok" {
+            return Err("the guest agent does not answer".into());
+        }
+        self.call(format!("guest {vmid} {}", argv.join(" ")));
+        let answer = self
+            .guest_answers
+            .lock()
+            .unwrap()
+            .get(argv.first().map(String::as_str).unwrap_or_default())
+            .cloned()
+            .unwrap_or((0, String::new()));
+        if let Some(prefix) = self.lose_guest.lock().unwrap().as_deref()
+            && argv.join(" ").starts_with(prefix)
+        {
+            return Err("the answer was lost".into());
+        }
+        Ok(answer)
     }
 }
