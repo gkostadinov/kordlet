@@ -1126,10 +1126,12 @@ pub const OBSERVE_EFFECT: &str = "probe.observe";
 ///   controller classifies effects by, and the receipt key's public half it verifies receipts with.
 /// - `{"op": "effect", "permit", "signature", "payload", "fences"?}` performs the payload under the permit through
 ///   `kordlet_targets::effects::executor::perform`, which `fx` itself checks: the signature under the permit key of its
-///   own custody store, the payload's hash, the window, the epoch, the fences (the controller's current ones), the
-///   single use (the intent record, made with an exclusive create, named by the nonce), and the tier the target's own
-///   profile gives the effect against what the permit's source authorizes
-///   (`kordlet_targets::effects::executor::source_ceiling`). What runs is built from the payload alone (`effect_type`,
+///   own custody store, the payload's hash, the window (again right before the intent is made), the epoch, the fences
+///   (against the newest fence `fx` has seen per resource, which only moves forward), the single use (the intent
+///   record, made with an exclusive create, named by the nonce), and the tier the target's own profile gives the
+///   effect against what the permit's source authorizes (`kordlet_targets::effects::executor::source_ceiling`: an
+///   approval only the tier its source names). One effect runs on a target at a time: another one for a busy target
+///   is refused and nothing of it starts. What runs is built from the payload alone (`effect_type`,
 ///   its one target, `params` with an exec effect's `argv`, `expect` rules, `dry_run`), so it is exactly what the
 ///   hash covers. Answers `{"ok": true, "receipt"}`, the receipt sealed under `kordlet/receipt/v1` with the receipt
 ///   key (also when it could not be stored: `"stored": false`); `{"ok": false, "error", "performed": false}` when
@@ -1151,6 +1153,23 @@ pub struct EffectHost {
     grant: LiveGrant,
     epoch: u64,
     now_us: Box<dyn Fn() -> i64 + Send + Sync>,
+    /// The targets an effect is running on now, each with its permit's nonce: one effect per target at a time.
+    busy: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// The newest lease fence seen per resource, from the controller's requests and from verified permits: a fence
+    /// only moves forward, so a permit whose fence is older than one already seen is refused.
+    fences: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+}
+
+/// A target marked busy for one effect, until it is dropped.
+struct BusyTarget<'a> {
+    busy: &'a std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    target: String,
+}
+
+impl Drop for BusyTarget<'_> {
+    fn drop(&mut self) {
+        self.busy.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.target);
+    }
 }
 
 /// An effect answer of `fx` that performed nothing, with why.
@@ -1180,6 +1199,8 @@ impl EffectHost {
             grant,
             epoch,
             now_us: Box::new(|| kordlet_proc::clock::wall_us().0),
+            busy: Default::default(),
+            fences: Default::default(),
         };
         if host.receipt_signer()?.is_none() {
             use kordlet_secrets::SecretStore as _;
@@ -1234,6 +1255,54 @@ impl EffectHost {
         }
     }
 
+    /// The fences a permit is checked against: per resource the newest fence `fx` has seen, raised by the controller's
+    /// request (`asked`, from the controller process only) and by the permit itself once its signature verifies (a newer
+    /// lease than any seen). A fence never moves back, so a permit for a lease already superseded is refused however the
+    /// request names its fences.
+    fn current_fences(
+        &self,
+        permit: &kordlet_types::receipt::Permit,
+        signature: &str,
+        permit_key: &kordlet_secrets::PublicKey,
+        asked: &std::collections::BTreeMap<String, u64>,
+    ) -> std::collections::BTreeMap<String, u64> {
+        let signed = kordlet_secrets::sign::Signature::from_hex(signature).is_some_and(|sig| {
+            kordlet_secrets::sign::verify(
+                permit_key,
+                kordlet_secrets::sign::PERMIT,
+                &kordlet_types::receipt::permit_signing_bytes(permit),
+                &sig,
+            )
+        });
+        let mut seen = self.fences.lock().unwrap_or_else(|p| p.into_inner());
+        let mut raise = |resource: &String, fence: u64| {
+            let at = seen.entry(resource.clone()).or_insert(fence);
+            *at = (*at).max(fence);
+        };
+        for (resource, fence) in asked {
+            raise(resource, *fence);
+        }
+        if signed {
+            for (resource, fence) in &permit.fences {
+                raise(resource, *fence);
+            }
+        }
+        seen.clone()
+    }
+
+    /// Marks `target` busy with the permit `nonce`'s effect, or answers the nonce of the effect running on it.
+    fn mark_busy(&self, target: &str, nonce: &str) -> Result<BusyTarget<'_>, String> {
+        let mut busy = self.busy.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(running) = busy.get(target) {
+            return Err(running.clone());
+        }
+        busy.insert(target.to_string(), nonce.to_string());
+        Ok(BusyTarget {
+            busy: &self.busy,
+            target: target.to_string(),
+        })
+    }
+
     fn effect(&self, req: &serde_json::Value, boot: &str) -> serde_json::Value {
         use kordlet_targets::effects::executor::{Custody, PerformError, perform};
         use serde_json::Value;
@@ -1248,7 +1317,7 @@ impl EffectHost {
             return not_performed("the request carries no permit signature");
         };
         let payload = req.get("payload").cloned().unwrap_or(Value::Null);
-        let fences: std::collections::BTreeMap<String, u64> = match req.get("fences") {
+        let asked: std::collections::BTreeMap<String, u64> = match req.get("fences") {
             None | Some(Value::Null) => Default::default(),
             Some(f) => match serde_json::from_value(f.clone()) {
                 Ok(f) => f,
@@ -1287,6 +1356,7 @@ impl EffectHost {
             Ok(None) => return not_performed("the custody store holds no receipt key"),
             Err(e) => return not_performed(e),
         };
+        let fences = self.current_fences(&permit, signature, &permit_key, &asked);
         let now = (self.now_us)();
         let custody = Custody {
             permit_key,
@@ -1311,6 +1381,22 @@ impl EffectHost {
             Ok(found) => found,
             Err(r) => return not_performed(r.reason),
         };
+        let dry_run = payload.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+        // One effect per target at a time, whatever the controller holds: a second one while the first still runs (its
+        // answer may have been given up on, and its lease released) is refused, and nothing of it starts.
+        let _busy = if dry_run {
+            None
+        } else {
+            match self.mark_busy(target, &permit.nonce) {
+                Ok(guard) => Some(guard),
+                Err(running) => {
+                    return not_performed(format!(
+                        "{target} is busy with another effect (permit {running}): one effect runs on a target at a \
+                         time"
+                    ));
+                }
+            }
+        };
         let request = kordlet_targets::driver::EffectRequest {
             effect_type: effect_type.to_string(),
             target: target.to_string(),
@@ -1324,7 +1410,7 @@ impl EffectHost {
             protected_baseline: Default::default(),
             now_us: now,
             boot_id: String::new(),
-            dry_run: payload.get("dry_run").and_then(Value::as_bool).unwrap_or(false),
+            dry_run,
         };
         let done = runtime.block_on(perform(
             &custody,
@@ -1335,7 +1421,7 @@ impl EffectHost {
             signature,
             &payload,
             &request,
-            now,
+            &*self.now_us,
         ));
         match done {
             Ok(receipt) => serde_json::json!({"ok": true, "receipt": receipt}),
@@ -1385,6 +1471,10 @@ impl EffectHost {
             Ok(found) => found,
             Err(r) => return not_performed(r.reason),
         };
+        // No intent is made after the permit expired: the controller counts one with no intent then as never started.
+        if (self.now_us)() >= permit.expires_at_us {
+            return not_performed(permits::PermitError::Expired);
+        }
         match custody.intents.create(
             &permit.nonce,
             &serde_json::json!({"payload_sha256": permit.payload_sha256, "effect": permit.effect, "target": target,
@@ -2612,6 +2702,105 @@ except OSError as e:
         assert_eq!(restarts(), 2);
     }
 
+    // fx keeps its own count of each target: while an effect runs on a target, another one for it is refused and
+    // nothing of it starts or spends its nonce; a permit whose lease fence is older than one fx already saw is refused
+    // although the request names exactly the permit's own fences; and a tier 2 approval never reaches what the target
+    // plans at tier 3 (a flag after the mutating prefix), which a tier 3 approval does.
+    #[test]
+    fn fx_runs_one_effect_per_target_and_trusts_no_fence_older_than_one_it_saw() {
+        use kordlet_testkit::fake_ssh::{Answer, FakeSsh};
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(FakeSsh::new([
+            ("/proc/boot_id", Answer::Exit(0, "b1".into())),
+            ("'systemctl' 'restart'", Answer::Exit(0, String::new())),
+        ]));
+        let mut targets = Targets::new();
+        targets
+            .add(Arc::new(ssh_host(host.clone())), TargetSpec { uri: HOST.into() })
+            .unwrap();
+        let ctl = effects_control(dir.path(), targets);
+        let restarts = || host.sent().iter().filter(|s| s.contains("'systemctl'")).count();
+        let payload = json!({"effect_type": "ssh.exec", "targets": [HOST],
+            "params": {"argv": ["systemctl", "restart", "app"]}});
+        let effects = ctl.effects.as_ref().unwrap();
+        let running = effects.mark_busy(HOST, "n-first").unwrap();
+        let busy = ctl.handle(
+            &controller(),
+            &effect_req(dir.path(), &payload, "grant:g-1", "n-second", &[(HOST, 5)]),
+        );
+        assert_eq!(busy["performed"], false, "{busy}");
+        assert!(
+            busy["error"]
+                .as_str()
+                .unwrap()
+                .contains("busy with another effect (permit n-first)"),
+            "{busy}"
+        );
+        assert!(!effects.intents.exists("n-second"), "its nonce is not spent");
+        drop(running);
+        let done = ctl.handle(
+            &controller(),
+            &effect_req(dir.path(), &payload, "grant:g-1", "n-second", &[(HOST, 5)]),
+        );
+        assert_eq!(receipt_of(&done).status, "passed", "{done}");
+        assert!(effects.busy.lock().unwrap().is_empty(), "the target is free again");
+        // A permit for the lease before (fence 4) is stale, though the request names its own fence.
+        let stale = ctl.handle(
+            &controller(),
+            &effect_req(dir.path(), &payload, "grant:g-1", "n-stale", &[(HOST, 4)]),
+        );
+        assert!(stale["error"].as_str().unwrap().contains("fence"), "{stale}");
+        assert_eq!(restarts(), 1);
+        // `systemctl restart app --now` is tier 3 on this host: a tier 2 tap does not reach it, a passkey does.
+        let flagged = json!({"effect_type": "ssh.exec", "targets": [HOST],
+            "params": {"argv": ["systemctl", "restart", "app", "--now"]}});
+        let tapped = ctl.handle(
+            &controller(),
+            &effect_req(dir.path(), &flagged, "approval:t2:ap-1", "n-tap", &[(HOST, 5)]),
+        );
+        assert!(tapped["error"].as_str().unwrap().contains("tier 3"), "{tapped}");
+        assert_eq!(restarts(), 1, "nothing was sent on the tap");
+        let asserted = ctl.handle(
+            &controller(),
+            &effect_req(dir.path(), &flagged, "approval:t3:ap-2", "n-passkey", &[(HOST, 5)]),
+        );
+        assert_eq!(receipt_of(&asserted).status, "passed", "{asserted}");
+    }
+
+    // A custody observation whose permit expired by the time its intent would be made makes none and reads nothing.
+    #[test]
+    fn an_observation_whose_permit_expired_before_its_intent_makes_none() {
+        use kordlet_testkit::fake_ssh::{Answer, FakeSsh};
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(FakeSsh::new([("/proc/boot_id", Answer::Exit(0, "b1".into()))]));
+        let mut targets = Targets::new();
+        targets
+            .add(Arc::new(ssh_host(host.clone())), TargetSpec { uri: HOST.into() })
+            .unwrap();
+        let mut ctl = effects_control(dir.path(), targets);
+        // The clock reads now once, then an hour later: past the permit's ten minutes.
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let effects = ctl.effects.take().unwrap().with_clock(Box::new(move || {
+            let now = kordlet_proc::clock::wall_us().0;
+            if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                now
+            } else {
+                now + 3_600_000_000
+            }
+        }));
+        let ctl = ctl.with_effects(effects);
+        let observe = json!({"effect_type": OBSERVE_EFFECT, "targets": [HOST], "params": {"reads_back": "n-x"},
+            "expect": [{"key": "boot_id"}]});
+        let answer = ctl.handle(
+            &controller(),
+            &effect_req(dir.path(), &observe, "enrollment", "n-late", &[]),
+        );
+        assert_eq!(answer["performed"], false, "{answer}");
+        assert!(answer["error"].as_str().unwrap().contains("expired"), "{answer}");
+        assert!(!ctl.effects.as_ref().unwrap().intents.exists("n-late"));
+        assert!(host.sent().is_empty(), "nothing was read");
+    }
+
     // A hypervisor effect runs once and is confirmed by its postcondition; a synced shutdown whose guest agent is dead
     // is never sent; a custody observation of the node under its own permit answers each expect rule as it holds and
     // sends nothing; and a guarded reset of a VM outside the profile's is refused before anything is sent.
@@ -2640,7 +2829,7 @@ except OSError as e:
             "expect": [{"key": "vm:101", "equals": "stopped"}]});
         let refused = ctl.handle(
             &controller(),
-            &effect_req(dir.path(), &stop, "approval:ap-1", "n-hv-1", &[(NODE, 1)]),
+            &effect_req(dir.path(), &stop, "approval:t3:ap-1", "n-hv-1", &[(NODE, 1)]),
         );
         assert!(
             refused["error"].as_str().unwrap().contains("precondition"),

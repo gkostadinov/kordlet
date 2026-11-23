@@ -436,7 +436,7 @@ mod tests {
         req.now_us = 10;
         let g = kordlet_testkit::sut::test_grant();
         let t = TargetSpec { uri: uri.clone() };
-        let r = block(perform(&custody(4), &g, &d, &t, &permit, &sig, &payload, &req, 10)).unwrap();
+        let r = block(perform(&custody(4), &g, &d, &t, &permit, &sig, &payload, &req, &|| 10)).unwrap();
         assert_eq!(r.observed["steps"][0]["outcome"], "unknown", "the answer was lost");
         assert_eq!(
             fake.runs().iter().filter(|r| r.contains(&"flash".to_string())).count(),
@@ -448,7 +448,7 @@ mod tests {
             "the read-back shows it landed"
         );
         // A permit whose fence is no longer the current lease is refused, and nothing runs.
-        let stale = block(perform(&custody(5), &g, &d, &t, &permit, &sig, &payload, &req, 10));
+        let stale = block(perform(&custody(5), &g, &d, &t, &permit, &sig, &payload, &req, &|| 10));
         assert!(stale.is_err());
         assert_eq!(
             fake.runs().iter().filter(|r| r.contains(&"flash".to_string())).count(),

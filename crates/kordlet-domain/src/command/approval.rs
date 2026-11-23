@@ -451,7 +451,12 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             let auth = found.ok_or_else(|| Rejection::Conflict("nothing covers this effect".into()))?;
             let source = match &auth {
                 Authority::Automatic => "enrollment".to_string(),
-                Authority::Approval(id) => format!("approval:{id}"),
+                // The source names the tier the owner approved at (a tier 3 one with the passkey), and the permit's
+                // signature covers it: the custody process holds the effect to that tier, never to "an approval".
+                Authority::Approval(id) => {
+                    let approved = approvals.iter().find(|a| &a.id == id).map_or(tier, |a| a.tier);
+                    format!("approval:{}:{id}", approved.as_str().to_ascii_lowercase())
+                }
                 Authority::Grant(id) => format!("grant:{id}"),
             };
             let nonce =
@@ -1038,7 +1043,11 @@ mod tests {
         );
         match w.run(authorize(deploy("a"), Tier::T2, 1)).unwrap() {
             crate::Reply::Approval(Reply::Authorized { source, nonce, .. }) => {
-                assert_eq!(source, format!("approval:{id}"));
+                assert_eq!(
+                    source,
+                    format!("approval:t2:{id}"),
+                    "it names the tier the owner approved at"
+                );
                 assert_eq!(nonce.len(), 32);
             }
             other => panic!("{other:?}"),

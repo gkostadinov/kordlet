@@ -311,6 +311,32 @@ impl ApprovalsService {
         issue(&*self.signer, req, now, &mut |cmd| self.submit(cmd))
     }
 
+    /// The custody process's receipt key, pinned in the journal at its first answer
+    /// (`kordlet_domain::command::system::RECEIPT_KEY_SETTING`): every custody path (the custody service and the
+    /// read-back) checks receipts under that one key, across restarts; an answer naming another key is refused.
+    pub fn pin_receipt_key(&self, key: kordlet_secrets::PublicKey) -> Result<kordlet_secrets::PublicKey, String> {
+        use kordlet_domain::command::system::{Cmd as SystemCmd, RECEIPT_KEY_SETTING};
+        let pinned = {
+            let live = self.handle.live();
+            live.setting(RECEIPT_KEY_SETTING)
+        };
+        match pinned.as_ref().and_then(Value::as_str) {
+            Some(k) if k != key.to_hex() => Err(
+                "the custody process answers with another receipt key than the one pinned; the owner checks the \
+                 custody store before effects go on"
+                    .into(),
+            ),
+            Some(_) => Ok(key),
+            None => {
+                self.submit_as(
+                    kordlet_domain::Command::System(SystemCmd::PinReceiptKey { key: key.to_hex() }),
+                    CUSTODY_ACTOR,
+                )?;
+                Ok(key)
+            }
+        }
+    }
+
     /// Asks the owner for an approval: answers its id (the pending one when the same payload is pending already).
     pub fn request(&self, args: RequestArgs) -> Result<String, String> {
         match self.submit(Cmd::Request(Box::new(args)))? {
@@ -328,8 +354,16 @@ impl ApprovalsService {
 pub const EFFECT_WAIT: Duration = Duration::from_secs(45 * 60);
 /// How often the custody service looks for work.
 pub const CUSTODY_EVERY: Duration = Duration::from_secs(5);
-/// How long an effect's lease on its target is taken for.
+/// How long an effect's lease on its target is taken for; it is renewed while the effect ledger has not settled the
+/// effect.
 pub const EFFECT_LEASE_S: i64 = 3_600;
+/// How long past a permit's expiry the controller waits before it counts an effect with no intent as never started:
+/// the custody process checks the window right before it makes the intent, and this covers the moment between.
+pub const ABSENT_GRACE_US: i64 = 60 * 1_000_000;
+/// The read-backs of one effect within this long share one custody observation (one permit, one intent record).
+pub const READ_BACK_EVERY_US: i64 = 60 * 1_000_000;
+/// The most custody effects moved on at once, each in its own task.
+pub const MAX_CUSTODY_TASKS: usize = 8;
 /// The actor the custody service submits as (`kordlet_domain::command::system::CUSTODY_ACTOR`).
 pub const CUSTODY_ACTOR: &str = kordlet_domain::command::system::CUSTODY_ACTOR;
 
@@ -414,8 +448,9 @@ fn label(payload: &Value) -> String {
 }
 
 /// The custody service: moves every workflow custody phase's next effect on (`kordlet_domain::workflow::engine::
-/// custody_work`), one pass at a time ([`CustodyDriver::pass`]), each step recorded on the run as the actor `custody`
-/// and in the effect ledger:
+/// custody_work`), each effect in its own task ([`CustodyDriver::dispatch`]; one task per effect and per target at a
+/// time, so a long effect holds no other), each step recorded on the run as the actor `custody` and in the effect
+/// ledger:
 ///
 /// 1. the target must be one the custody process performs that effect on, or the run blocks naming the owner action
 ///    (enroll it in `[[custody.targets]]`);
@@ -427,17 +462,48 @@ fn label(payload: &Value) -> String {
 ///    host a tier 2 or higher permit is refused and the run blocks naming the owner action;
 /// 4. the effect is written in the effect ledger (`custody:<nonce>`, expecting its passed receipt or an observation
 ///    in which its expect rules hold), recorded on the run as sent, and performed by the custody process;
-/// 5. its receipt, verified under the custody process's receipt key (pinned at the first answer), is recorded: the
-///    domain counts it only for exactly that permit and payload. A refusal performed nothing and fails the phase; an
-///    answer that did not come, or an `unknown` receipt, leaves the effect `unknown` for the probe service's read-back
-///    ([`custody_read_back`]), and the phase waits; an effect the ledger confirmed, failed, found absent or cannot
-///    prove moves the phase accordingly. Nothing is ever sent twice.
+/// 5. its receipt, verified under the custody process's receipt key (pinned in the journal at the first answer,
+///    [`ApprovalsService::pin_receipt_key`]), is recorded: the domain counts it only for exactly that permit and
+///    payload. A refusal performed nothing and fails the phase; an answer that did not come, or an `unknown` receipt,
+///    leaves the effect `unknown` for the probe service's read-back ([`custody_read_back`]), and the phase waits; an
+///    effect the ledger confirmed, failed, found absent or cannot prove moves the phase accordingly. Nothing is ever
+///    sent twice. The target's lease is held until the ledger settles the effect (confirmed, failed or absent), renewed
+///    while it waits, so no other effect is permitted on a target whose last one may still be running.
 pub struct CustodyDriver {
     service: Arc<ApprovalsService>,
     fx: Box<dyn CustodyFx>,
-    inflight: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// The effects (`<run>/<phase>/<index>`) and targets being moved on now: each is moved by one task at a time.
+    running: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     said: std::sync::Mutex<BTreeMap<String, String>>,
-    key: std::sync::Mutex<Option<String>>,
+}
+
+/// One effect claimed for a task: its work key and its target, released when dropped.
+struct Claim {
+    running: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    keys: [String; 2],
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        for k in &self.keys {
+            running.remove(k);
+        }
+    }
+}
+
+/// The target of a custody effect.
+fn target_of(w: &kordlet_domain::workflow::engine::CustodyWork) -> String {
+    w.payload
+        .pointer("/targets/0")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The lease holder of a custody effect: one per effect and launch attempt.
+fn holder_of(w: &kordlet_domain::workflow::engine::CustodyWork) -> String {
+    format!("kordlet:custody-{}-{}-{}:{}", w.run_id, w.phase, w.index, w.attempt)
 }
 
 impl CustodyDriver {
@@ -445,10 +511,26 @@ impl CustodyDriver {
         CustodyDriver {
             service,
             fx,
-            inflight: Default::default(),
+            running: Default::default(),
             said: Default::default(),
-            key: Default::default(),
         }
+    }
+
+    /// Claims `w` and its target for one task, unless either is being moved on already.
+    fn claim(&self, w: &kordlet_domain::workflow::engine::CustodyWork) -> Option<Claim> {
+        let keys = [
+            format!("effect:{}/{}/{}", w.run_id, w.phase, w.index),
+            format!("target:{}", target_of(w)),
+        ];
+        let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        if keys.iter().any(|k| running.contains(k)) {
+            return None;
+        }
+        running.extend(keys.iter().cloned());
+        Some(Claim {
+            running: self.running.clone(),
+            keys,
+        })
     }
 
     fn submit(&self, command: kordlet_domain::Command, actor: &str) -> Result<kordlet_domain::Reply, String> {
@@ -489,56 +571,81 @@ impl CustodyDriver {
         });
     }
 
-    /// The custody process's receipt key, pinned at its first answer: a later answer naming another key is refused.
-    fn pin(&self, key: kordlet_secrets::PublicKey) -> Result<kordlet_secrets::PublicKey, String> {
-        let mut pinned = self.key.lock().unwrap_or_else(|p| p.into_inner());
-        match pinned.as_deref() {
-            Some(k) if k != key.to_hex() => Err(
-                "the custody process answers with another receipt key than it did; the owner checks the custody \
-                 store before effects go on"
-                    .into(),
-            ),
-            Some(_) => Ok(key),
-            None => {
-                *pinned = Some(key.to_hex());
-                Ok(key)
-            }
-        }
-    }
-
-    /// One pass over the custody work: answers how many effects it moved.
-    pub fn pass(&self) -> usize {
+    /// The custody work and what the custody process answers about its targets, with its receipt key checked against
+    /// the pinned one ([`ApprovalsService::pin_receipt_key`]); `None` when there is no work, or when the custody
+    /// process could not be asked (each phase then says it waits for it).
+    fn prepare(
+        &self,
+    ) -> Option<(
+        Vec<kordlet_domain::workflow::engine::CustodyWork>,
+        Vec<Value>,
+        kordlet_secrets::PublicKey,
+    )> {
         let work = {
             let live = self.service.handle.live();
             kordlet_domain::workflow::engine::custody_work(&*live)
         };
         if work.is_empty() {
-            return 0;
+            return None;
         }
-        let (targets, key) = match self.fx.targets().and_then(|(t, k)| Ok((t, self.pin(k)?))) {
-            Ok(found) => found,
+        match self
+            .fx
+            .targets()
+            .and_then(|(t, k)| Ok((t, self.service.pin_receipt_key(k)?)))
+        {
+            Ok((targets, key)) => Some((work, targets, key)),
             Err(e) => {
                 for w in &work {
                     self.waiting(w, format!("The {} phase waits for the custody process: {e}", w.phase));
                 }
-                return 0;
+                None
             }
+        }
+    }
+
+    /// One pass over the custody work, each effect in turn: answers how many effects it moved.
+    pub fn pass(&self) -> usize {
+        let Some((work, targets, key)) = self.prepare() else {
+            return 0;
         };
         let mut moved = 0;
         for w in &work {
-            let inflight = self
-                .inflight
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .contains(&w.effect_id);
-            if inflight {
+            let Some(_claim) = self.claim(w) else {
                 continue;
-            }
+            };
             if self.step(w, &targets, &key) {
                 moved += 1;
             }
         }
         moved
+    }
+
+    /// One pass over the custody work that moves each effect on in its own blocking task on `rt`, at most as many at
+    /// once as `slots` holds, and returns without waiting for them: an effect that takes long (an image write, an
+    /// answer waited on for [`EFFECT_WAIT`]) holds only its own task, never the other effects or the approvals. An
+    /// effect, and a target, already being moved on is left to its task. Answers how many tasks it started.
+    pub fn dispatch(self: &Arc<Self>, rt: &tokio::runtime::Handle, slots: &Arc<tokio::sync::Semaphore>) -> usize {
+        let Some((work, targets, key)) = self.prepare() else {
+            return 0;
+        };
+        let targets = Arc::new(targets);
+        let mut started = 0;
+        for w in work {
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                break;
+            };
+            // The task holds the claim for as long as it moves the effect on.
+            let Some(claim) = self.claim(&w) else {
+                continue;
+            };
+            let (driver, targets, key) = (self.clone(), targets.clone(), key.clone());
+            rt.spawn_blocking(move || {
+                let (_slot, _claim) = (slot, claim);
+                driver.step(&w, &targets, &key);
+            });
+            started += 1;
+        }
+        started
     }
 
     fn step(
@@ -588,7 +695,7 @@ impl CustodyDriver {
             }),
             "system",
         );
-        let holder = format!("kordlet:custody-{}-{}-{}:{}", w.run_id, w.phase, w.index, w.attempt);
+        let holder = holder_of(w);
         match self.submit(
             kordlet_domain::Command::Resource(ResourceCmd::Acquire(Box::new(AcquireArgs {
                 resource: target.to_string(),
@@ -604,6 +711,47 @@ impl CustodyDriver {
         )? {
             kordlet_domain::Reply::Resource(ResourceReply::Lease { lease_id, fence }) => Ok((lease_id, fence)),
             _ => Err("the lease was not granted".into()),
+        }
+    }
+
+    /// The live lease `w`'s effect holds on its target: its id, fence and end.
+    fn held_lease(&self, w: &kordlet_domain::workflow::engine::CustodyWork) -> Option<(String, u64, i64)> {
+        let holder = holder_of(w);
+        let doc = {
+            let live = self.service.handle.live();
+            live.entity(kordlet_domain::entities::resource::KIND, &target_of(w))
+        }?;
+        kordlet_domain::resource::leases_of(&doc)
+            .into_iter()
+            .find(|l| l.holder == holder && l.state == "active")
+            .map(|l| (l.id, l.fence, l.until_us))
+    }
+
+    /// Keeps the lease of an effect whose outcome the effect ledger has not settled: renewed once half its time is
+    /// gone, so no other effect is permitted on the target while this one may still be running.
+    fn keep_lease(&self, w: &kordlet_domain::workflow::engine::CustodyWork) {
+        let Some((lease_id, fence, until_us)) = self.held_lease(w) else {
+            return;
+        };
+        if until_us - self.service.now().0 > EFFECT_LEASE_S * 1_000_000 / 2 {
+            return;
+        }
+        let _ = self.submit(
+            kordlet_domain::Command::Resource(kordlet_domain::command::resource::Cmd::Renew {
+                resource: target_of(w),
+                lease_id,
+                fence,
+                ttl_s: EFFECT_LEASE_S,
+                by: "system".into(),
+            }),
+            "system",
+        );
+    }
+
+    /// Releases the lease of an effect the effect ledger settled (confirmed, failed or absent).
+    fn release_settled(&self, w: &kordlet_domain::workflow::engine::CustodyWork, receipt: Option<String>) {
+        if let Some((lease_id, fence, _)) = self.held_lease(w) {
+            self.release(&target_of(w), &Some((lease_id, fence)), receipt);
         }
     }
 
@@ -737,19 +885,25 @@ impl CustodyDriver {
                 };
             }
         };
-        let moved = self.perform(w, &signed, &req.fences, key);
-        self.release(&target, &lease, None);
+        let (moved, settled) = self.perform(w, &signed, &req.fences, key);
+        // The lease is kept while the effect may still be running in the custody process (its answer was lost or not
+        // waited for): it is released once the effect ledger settles the effect ([`Self::settle_sent`]).
+        if settled {
+            self.release(&target, &lease, None);
+        }
         moved
     }
 
-    /// Writes the effect down, performs it in the custody process and settles what it answered.
+    /// Writes the effect down, performs it in the custody process and settles what it answered: answers whether it
+    /// moved the effect, and whether the effect is settled (never sent, or confirmed or failed in the effect ledger),
+    /// which frees its target's lease.
     fn perform(
         &self,
         w: &kordlet_domain::workflow::engine::CustodyWork,
         signed: &SignedPermit,
         fences: &BTreeMap<String, u64>,
         key: &kordlet_secrets::PublicKey,
-    ) -> bool {
+    ) -> (bool, bool) {
         use kordlet_domain::command::effect::{Cmd as EffectCmd, Intent, Reply as EffectReply};
         use kordlet_domain::effect::EffectState;
         let target = w
@@ -787,7 +941,7 @@ impl CustodyDriver {
                     w,
                     format!("{} could not be written down before it ran: {why}", label(&w.payload)),
                 );
-                return false;
+                return (false, true);
             }
         };
         let sent = json!({"kind": "sent", "index": w.index, "effect_id": effect_id, "nonce": nonce});
@@ -797,7 +951,7 @@ impl CustodyDriver {
                 EffectState::Failed,
                 &format!("not recorded on its run: {e}"),
             );
-            return false;
+            return (false, true);
         }
         self.mark(
             &effect_id,
@@ -805,10 +959,6 @@ impl CustodyDriver {
             &format!("permit from {}", signed.permit.source),
         );
         self.mark(&effect_id, EffectState::Executing, "sent to the custody process");
-        self.inflight
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(effect_id.clone());
         let answer = self.fx.effect(
             &json!({"op": "effect", "permit": signed.permit, "signature": signed.signature,
             "payload": w.payload, "fences": fences}),
@@ -817,21 +967,17 @@ impl CustodyDriver {
         sent_work.state = "sent".into();
         sent_work.effect_id = effect_id.clone();
         sent_work.nonce = nonce;
-        self.settle_answer(&sent_work, answer, key);
-        self.inflight
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&effect_id);
-        true
+        (true, self.settle_answer(&sent_work, answer, key))
     }
 
-    /// Settles what the custody process answered to a sent effect.
+    /// Settles what the custody process answered to a sent effect: answers whether the effect ledger now holds its
+    /// outcome (confirmed or failed), rather than `unknown`.
     fn settle_answer(
         &self,
         w: &kordlet_domain::workflow::engine::CustodyWork,
         answer: Result<Value, String>,
         key: &kordlet_secrets::PublicKey,
-    ) {
+    ) -> bool {
         use kordlet_domain::effect::EffectState;
         let what = label(&w.payload);
         let unknown = |why: String| {
@@ -840,6 +986,7 @@ impl CustodyDriver {
                 w,
                 format!("{what}'s outcome is not known ({why}); it is read back, never sent again"),
             );
+            false
         };
         let answer = match answer {
             Ok(a) => a,
@@ -857,7 +1004,7 @@ impl CustodyDriver {
             self.mark(&w.effect_id, EffectState::Failed, &error);
             let reason = format!("the custody process refused {what}: {error}. Nothing was performed.");
             let _ = self.update(w, json!({"kind": "failed", "reason": reason}));
-            return;
+            return true;
         }
         let receipt = answer.get("receipt").cloned().unwrap_or(Value::Null);
         if !intact(key, &receipt) {
@@ -870,11 +1017,12 @@ impl CustodyDriver {
             _ => self.mark(&w.effect_id, EffectState::Failed, &format!("its receipt is {status}")),
         }
         let _ = self.update(w, json!({"kind": "receipt", "index": w.index, "receipt": receipt}));
+        true
     }
 
-    /// A sent effect not in flight here: settled from the effect ledger and the custody process's read-back.
+    /// A sent effect not in flight here: settled from the effect ledger and the custody process's read-back. Its
+    /// target's lease is kept (renewed) until the ledger settles it, and released then.
     fn settle_sent(&self, w: &kordlet_domain::workflow::engine::CustodyWork, key: &kordlet_secrets::PublicKey) -> bool {
-        use kordlet_domain::effect::EffectState;
         let doc = {
             let live = self.service.handle.live();
             live.entity(kordlet_domain::entities::effect::KIND, &w.effect_id)
@@ -882,8 +1030,33 @@ impl CustodyDriver {
         let Some(doc) = doc else {
             return false;
         };
+        let moved = self.settle_ledger(w, &doc, key);
+        let state = {
+            let live = self.service.handle.live();
+            live.entity(kordlet_domain::entities::effect::KIND, &w.effect_id)
+                .and_then(|d| d.get("state").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_default()
+        };
+        if matches!(state.as_str(), "confirmed" | "failed" | "absent") {
+            self.release_settled(w, None);
+        } else {
+            self.keep_lease(w);
+        }
+        moved
+    }
+
+    fn settle_ledger(
+        &self,
+        w: &kordlet_domain::workflow::engine::CustodyWork,
+        doc: &Value,
+        key: &kordlet_secrets::PublicKey,
+    ) -> bool {
+        use kordlet_domain::effect::EffectState;
         let what = label(&w.payload);
         let state = doc.get("state").and_then(Value::as_str).unwrap_or_default().to_string();
+        // The clock is read before the custody process is asked: "no intent" then was true at a time past the
+        // permit's expiry and its grace, so the custody process can no longer make one.
+        let now = self.service.now().0;
         let status = self.fx.status(&w.nonce);
         let receipt = status
             .as_ref()
@@ -903,7 +1076,7 @@ impl CustodyDriver {
                 let expired = doc
                     .pointer("/expect/expires_at_us")
                     .and_then(Value::as_i64)
-                    .is_some_and(|t| self.service.now().0 >= t);
+                    .is_some_and(|t| now >= t.saturating_add(ABSENT_GRACE_US));
                 if status.get("intent") == Some(&Value::Bool(true)) {
                     self.mark(
                         &w.effect_id,
@@ -991,17 +1164,20 @@ pub fn custody_read_back(
         };
     };
     let unreachable = |detail: String| Observation::Unreachable { detail };
-    let key = match fx.targets() {
-        Ok((_, key)) => key,
+    // The one receipt key pinned for the custody process, as the custody service checks receipts under.
+    let key = match fx.targets().and_then(|(_, key)| service.pin_receipt_key(key)) {
+        Ok(key) => key,
         Err(e) => return unreachable(e),
     };
+    // The clock is read before the custody process is asked: "no intent" is then known at a time past the permit's
+    // expiry and its grace, after which the custody process makes none.
+    let now = service.now();
     let status = match fx.status(nonce) {
         Ok(s) => s,
         Err(e) => return unreachable(e),
     };
-    let now = service.now();
     let intent = status.get("intent") == Some(&Value::Bool(true));
-    let permit_expired = now.0 >= *expires_at_us;
+    let permit_expired = now.0 >= expires_at_us.saturating_add(ABSENT_GRACE_US);
     let receipt = status.get("receipt").cloned().filter(|r| intact(&key, r));
     let receipt_status = receipt
         .as_ref()
@@ -1020,8 +1196,11 @@ pub fn custody_read_back(
             receipt,
         };
     }
+    // Read-backs within one READ_BACK_EVERY_US share one observation: the same payload, so the same permit nonce and
+    // intent record, whose stored receipt answers the later ones.
+    let read_at_us = now.0 - now.0.rem_euclid(READ_BACK_EVERY_US);
     let payload = json!({"effect_type": kordlet_domain::workflow::engine::OBSERVE_EFFECT, "targets": [target],
-        "params": {"reads_back": nonce, "read_at_us": now.0}, "expect": rules});
+        "params": {"reads_back": nonce, "read_at_us": read_at_us}, "expect": rules});
     let req = PermitRequest {
         payload: payload.clone(),
         profile: TargetProfile {
@@ -1038,6 +1217,14 @@ pub fn custody_read_back(
         .issue(&req)
         .map_err(|e| e.to_string())
         .and_then(|signed| {
+            // An observation of this window made already is reused, never made again.
+            if let Some(made) = fx
+                .status(&signed.permit.nonce)
+                .ok()
+                .filter(|s| s.get("intent") == Some(&Value::Bool(true)))
+            {
+                return Ok(json!({"ok": true, "receipt": made.get("receipt").cloned().unwrap_or(Value::Null)}));
+            }
             fx.effect(
                 &json!({"op": "effect", "permit": signed.permit, "signature": signed.signature,
                 "payload": payload}),
@@ -1136,11 +1323,14 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
     ));
     let task = if workflows {
         let driver = Arc::new(CustodyDriver::new(state.clone(), Box::new(FxEffects { endpoint })));
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CUSTODY_TASKS));
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(CUSTODY_EVERY).await;
-                let driver = driver.clone();
-                let _ = tokio::task::spawn_blocking(move || driver.pass()).await;
+                let (driver, slots) = (driver.clone(), slots.clone());
+                let rt = tokio::runtime::Handle::current();
+                // Each effect moves on in its own task: a pass only starts them.
+                let _ = tokio::task::spawn_blocking(move || driver.dispatch(&rt, &slots)).await;
             }
         })
     } else {
@@ -1283,7 +1473,7 @@ mod tests {
         .unwrap();
         let mut submit = |cmd| submit_to(&mut view, &mut entropy, cmd);
         let permit = issue(&fx, &req(payload.clone()), TsUs(2), &mut submit).unwrap();
-        assert_eq!(permit.permit.source, format!("approval:{id}"));
+        assert_eq!(permit.permit.source, format!("approval:t2:{id}"));
         let sig = Signature::from_hex(&permit.signature).unwrap();
         assert!(verify(
             &fx.signer.public_key(),
@@ -1298,6 +1488,51 @@ mod tests {
             ),
             "the approval is consumed: no second permit"
         );
+    }
+
+    // The controller rates an exec effect exactly as the custody process's SSH driver plans it, so a permit is never
+    // asked under less authority than the custody process then needs: `systemctl restart app --now` on a profile whose
+    // mutating prefix is `systemctl restart` (tier 2, highest 3) is tier 3, the owner's passkey, on both sides.
+    #[test]
+    fn the_controller_and_the_ssh_driver_rate_every_argv_alike() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let ssh = kordlet_targets::ssh::SshProfile {
+            host: "h".into(),
+            uri: "ssh:lab:h".into(),
+            read_only: vec![v(&["systemctl", "status"])],
+            mutating: vec![v(&["systemctl", "restart"])],
+            mutating_tier: 2,
+            highest_tier: 3,
+            protected_children: vec![],
+            blast_radius: "host".into(),
+            observe: vec![],
+            facts_ttl_s: 60,
+        };
+        let described = json!({"tiers": {"read_only": ssh.read_only, "mutating": ssh.mutating,
+            "mutating_tier": ssh.mutating_tier, "highest_tier": ssh.highest_tier}});
+        let argvs: [&[&str]; 8] = [
+            &["systemctl", "restart", "app"],
+            &["systemctl", "restart", "app", "--now"],
+            &["systemctl", "restart", "/etc/app"],
+            &["systemctl", "restart"],
+            &["systemctl", "status", "app"],
+            &["systemctl", "status", "-l"],
+            &["rm", "-rf", "/"],
+            &["systemctl", "restart", "a;b"],
+        ];
+        for argv in argvs {
+            let payload = json!({"effect_type": "ssh.exec", "targets": ["ssh:lab:h"], "params": {"argv": argv}});
+            let mut r = req(payload);
+            r.profile = profile_of(&described);
+            let controller = classify_request(&r).unwrap();
+            let driver = Tier::parse(&format!("T{}", ssh.tier_of(&v(argv)))).unwrap();
+            assert_eq!(controller, driver, "{argv:?}");
+        }
+        let payload = json!({"effect_type": "ssh.exec", "targets": ["ssh:lab:h"],
+            "params": {"argv": ["systemctl", "restart", "app", "--now"]}});
+        let mut r = req(payload);
+        r.profile = profile_of(&described);
+        assert_eq!(classify_request(&r).unwrap(), Tier::T3, "a passkey, never a tap");
     }
 
     #[test]

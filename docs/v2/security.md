@@ -298,19 +298,25 @@ showed; never from an agent's own say.
 
 - The controller classifies each effect (the target's own SSH profile, else its declared class), never below the
   phase's tier, and issues a permit for exactly its payload: tier 0 and 1 automatically, tier 2 under a standing
-  grant or the owner's tap, tier 3 only on the owner's passkey assertion for that payload. From tier 2 on the effect
-  holds an exclusive lease on its target and the permit carries its fence, and on a `shared_user` host no such permit
-  is issued: the run stops naming the owner action.
+  grant or the owner's tap, tier 3 only on the owner's passkey assertion for that payload. An exec argv is rated as
+  the custody process's SSH driver rates it: a declared prefix counts only with plain words after it. From tier 2 on
+  the effect holds an exclusive lease on its target and the permit carries its fence; the lease is kept (renewed)
+  until the effect ledger settles the effect, so no other effect is permitted on a target whose last one may still be
+  running. On a `shared_user` host no such permit is issued: the run stops naming the owner action.
 - The custody process serves the controller process only, and checks each permit itself: the signature under its own
-  permit key, the payload hash over what it is about to run, the window, the epoch, the fences, and single use (an
-  intent record made before anything is sent). The tier the target's own profile gives the effect must be within what
-  the permit's source authorizes: the automatic authority tier 1, a grant tier 2, an approval tier 3. It acts once,
-  observes the target again, and signs the outcome receipt with a receipt key that never leaves its custody store.
-- The controller records an effect in the effect ledger before it is sent, and a phase only from a receipt that
-  verifies under that key and is for exactly its permit and payload. An answer that did not come is `unknown`: it is
-  read back from the custody process (the intent record, the stored receipt, or a signed observation of the target
-  against the effect's expect rules), never sent again; with `effect_reconcile` that read-back runs on the ledger's
-  schedule, and `POST /api/v2/effects/<id>/reconcile` runs it again.
+  permit key, the payload hash over what it is about to run, the window (again right before the intent is made), the
+  epoch, the fences (against the newest fence it has seen per target, which only moves forward), and single use (an
+  intent record made before anything is sent). It runs one effect per target at a time. The tier the target's own
+  profile gives the effect must be within what the permit's signed source authorizes: the automatic authority tier 1,
+  a grant tier 2, an approval (`approval:t<tier>:<id>`) the tier it was approved at. It acts once, observes the target
+  again, and signs the outcome receipt with a receipt key that never leaves its custody store.
+- The controller pins that receipt key in the journal at the custody process's first answer, and records an effect in
+  the effect ledger before it is sent, and a phase only from a receipt that verifies under the pinned key and is for
+  exactly its permit and payload. An answer that did not come is `unknown`: it is read back from the custody process
+  (the intent record, the stored receipt, or a signed observation of the target against the effect's expect rules),
+  never sent again; with `effect_reconcile` that read-back runs on the ledger's schedule, and
+  `POST /api/v2/effects/<id>/reconcile` runs it again. An effect with no intent counts as never started only a
+  minute after its permit expired.
 
 ## Secrets
 

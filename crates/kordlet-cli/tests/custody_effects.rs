@@ -145,6 +145,14 @@ impl World {
                 "workflow_effects": {"ops-change/snapshot": [{"effect_type": "vm.snapshot", "target": snapshot_target,
                     "params": {"vmid": 102, "name": "before"}}]}}),
         );
+        // A second project whose snapshot is enrolled on a node fx was never given.
+        cfg.domain.projects.insert(
+            "elsewhere".into(),
+            json!({"authorization": "Operate the lab fixture", "allowed_harnesses": ["codex"],
+                "observe_commands": [["@adapter:status"]], "max_attempts": 1,
+                "workflow_effects": {"ops-change/snapshot": [{"effect_type": "vm.snapshot",
+                    "target": "hv:lab:node:n9", "params": {"vmid": 102, "name": "before"}}]}}),
+        );
         let handle = {
             let _inside = rt.enter();
             kordlet_controller::startup::try_start_with(
@@ -197,8 +205,13 @@ impl World {
 
     /// An ops change on the demo project, observed and planned: its plan starts VM 102, expecting it running.
     fn ops_change(&self) -> String {
-        let body = json!({"project": "demo", "idea": "Start the lab VM", "template": "ops-change",
-            "idempotency_key": "one"});
+        self.ops_change_on("demo")
+    }
+
+    /// [`World::ops_change`] on `project`.
+    fn ops_change_on(&self, project: &str) -> String {
+        let body = json!({"project": project, "idea": "Start the lab VM", "template": "ops-change",
+            "idempotency_key": format!("one-{project}")});
         let reply = self
             .submit(
                 Command::Run(kordlet_domain::command::run::Cmd::Submit {
@@ -416,6 +429,37 @@ fn a_tier_3_effect_runs_once_on_the_owners_passkey_and_a_lost_answer_is_read_bac
             .unwrap()
     };
     assert_eq!(ledger(&w)["state"], "unknown");
+    // The start may still be running in fx: its lease on the node is kept until the ledger settles it.
+    let held = |w: &World| {
+        w.handle
+            .live()
+            .entity(kordlet_domain::entities::resource::KIND, NODE)
+            .map(|doc| {
+                kordlet_domain::resource::leases_of(&doc)
+                    .into_iter()
+                    .filter(|l| l.state == "active" && l.holder.starts_with("kordlet:custody-"))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    assert_eq!(held(&w), 1, "the lease is kept while the outcome is unknown");
+    let pinned = w
+        .handle
+        .live()
+        .setting(kordlet_domain::command::system::RECEIPT_KEY_SETTING);
+    assert_eq!(
+        pinned,
+        Some(json!(
+            FxEffects {
+                endpoint: endpoint.clone()
+            }
+            .targets()
+            .unwrap()
+            .1
+            .to_hex()
+        )),
+        "the receipt key is pinned in the journal"
+    );
     let consumed = w
         .handle
         .live()
@@ -451,6 +495,7 @@ fn a_tier_3_effect_runs_once_on_the_owners_passkey_and_a_lost_answer_is_read_bac
     assert_eq!(ledger(&w)["state"], "confirmed");
     driver.pass();
     assert_eq!(w.phase(&run_id, "apply")["status"], "done");
+    assert_eq!(held(&w), 0, "the lease is released once the ledger settled the start");
     driver.pass();
     let run = w.run(&run_id);
     assert_eq!(run["status"], "completed", "{run}");
@@ -504,5 +549,98 @@ fn a_target_fx_does_not_have_blocks_the_phase_naming_the_owner_action() {
             .is_empty(),
         "no effect was written down"
     );
+    stopper.stop();
+}
+
+/// [`CustodyFx`] whose first effect waits until `go` is set before it reaches fx, as an effect that takes long does.
+struct Slow {
+    inner: FxEffects,
+    entered: Arc<AtomicBool>,
+    go: Arc<AtomicBool>,
+}
+
+impl CustodyFx for Slow {
+    fn targets(&self) -> Result<(Vec<Value>, kordlet_secrets::PublicKey), String> {
+        self.inner.targets()
+    }
+    fn effect(&self, req: &Value) -> Result<Value, String> {
+        if !self.entered.swap(true, Ordering::SeqCst) {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while !self.go.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        self.inner.effect(req)
+    }
+    fn status(&self, nonce: &str) -> Result<Value, String> {
+        self.inner.status(nonce)
+    }
+}
+
+// The custody service moves each effect on in its own task: while one run's snapshot is still out in fx, a pass starts
+// nothing more for it (nor for its target) and returns at once, and another run's custody work goes on meanwhile;
+// once the slow effect answers, its phase is recorded.
+#[test]
+fn a_slow_effect_holds_only_its_own_task() {
+    let dir = short_dir();
+    let hv = Arc::new(FakeHv::new(&[(102, "stopped", "none")]));
+    let (endpoint, stopper) = fx(dir.path(), hv.clone(), 0);
+    let nowhere = dir.path().join("run/none.sock");
+    let w = World::start(dir, nowhere);
+    let service = Arc::new(ApprovalsService::new(
+        Box::new(FxPermitSigner {
+            endpoint: endpoint.clone(),
+            isolation: Box::new(|| CustodyIsolation::Isolated),
+        }),
+        w.handle.clone(),
+        w.rt.handle().clone(),
+    ));
+    let (entered, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let driver = Arc::new(CustodyDriver::new(
+        service,
+        Box::new(Slow {
+            inner: FxEffects { endpoint },
+            entered: entered.clone(),
+            go: go.clone(),
+        }),
+    ));
+    let slots = Arc::new(tokio::sync::Semaphore::new(8));
+    let slow = w.ops_change();
+    assert_eq!(driver.dispatch(w.rt.handle(), &slots), 1);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !entered.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the snapshot was never sent");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        driver.dispatch(w.rt.handle(), &slots),
+        0,
+        "the effect in flight is left to its task"
+    );
+    let other = w.ops_change_on("elsewhere");
+    assert_eq!(
+        driver.dispatch(w.rt.handle(), &slots),
+        1,
+        "the other run's work starts at once"
+    );
+    let run = w.until(&other, "the other run blocks", |r| r["status"] == "blocked");
+    assert!(
+        run["summary"]
+            .as_str()
+            .unwrap()
+            .contains("has no target hv:lab:node:n9"),
+        "{run}"
+    );
+    assert_eq!(
+        w.phase(&slow, "snapshot")["status"],
+        "running",
+        "the slow one is still out"
+    );
+    assert!(hv.calls().is_empty());
+    go.store(true, Ordering::SeqCst);
+    w.until(&slow, "the slow snapshot is recorded", |r| {
+        r["workflow"]["phases"]["snapshot"]["status"] == "done"
+    });
+    assert_eq!(hv.calls(), ["snapshot 102 before"]);
     stopper.stop();
 }

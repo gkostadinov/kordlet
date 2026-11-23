@@ -7,15 +7,16 @@
 //!    must accept both the parameters and the argv (a tier 3 type never takes a raw command);
 //! 2. the permit's signature, payload hash, time window, fences and epoch;
 //! 3. the plan's tier (the target profile's, never the caller's) must be within what the permit's source authorizes
-//!    ([`source_ceiling`]: the domain's automatic authority tier 1, a standing grant tier 2, an approval tier 3, any
-//!    other source nothing); a dry run stops here with a `not_sent` receipt: the plan only, no observation, no
-//!    traffic, no nonce spent;
+//!    ([`source_ceiling`]: the domain's automatic authority tier 1, a standing grant tier 2, an approval the tier the
+//!    owner approved it at, which its signed source names, any other source nothing); a dry run stops here with a
+//!    `not_sent` receipt: the plan only, no observation, no traffic, no nonce spent;
 //! 4. the preconditions are re-observed on the target and must hold (a `lease:<target>` fact is the custody process's
 //!    own: `held` when the permit's fence for that target is the current one, never the target's word); the plan is
 //!    made on those facts, read just now under the target's current boot, and its tier checked again as in step 3; a
 //!    tier 2+ effect needs a fence for every target;
-//! 5. the intent record is created with an exclusive create, named by the nonce: an existing one means "inspect, do
-//!    not start again" and nothing is performed (a crash at any later point leaves that record);
+//! 5. the permit's window is checked again on the clock read just now (observing may have taken long), then the
+//!    intent record is created with an exclusive create, named by the nonce: an existing one means "inspect, do not
+//!    start again" and nothing is performed (a crash at any later point leaves that record);
 //! 6. each step is sent once through the driver; any step that does not exit 0 stops the remaining ones;
 //! 7. the target is observed again: the postconditions are checked, and the protected children must be unchanged;
 //! 8. the outcome receipt (exit codes as known, unknown kept unknown, the preservation check, what it does not
@@ -78,15 +79,25 @@ pub enum PerformError {
 }
 
 /// The highest tier a permit's source authorizes: the domain's automatic authority (`enrollment`) tier 1, a standing
-/// grant (`grant:<id>`) tier 2, an approval (`approval:<id>`; a tier 3 one carries the owner's passkey assertion)
-/// tier 3. Any other source (a fleet release permit under build mode) authorizes no target effect.
+/// grant (`grant:<id>`) tier 2, an approval (`approval:t<tier>:<id>`) the tier the owner approved it at, which the
+/// signed source names (a tier 2 tap never reaches a tier 3 effect; only a tier 3 approval carries the owner's passkey
+/// assertion), at most tier 3. Any other source (a fleet release permit under build mode, an approval source that does
+/// not name its tier) authorizes no target effect.
 pub fn source_ceiling(source: &str) -> Option<u8> {
     if source == "enrollment" {
         Some(1)
     } else if source.starts_with("grant:") {
         Some(2)
-    } else if source.starts_with("approval:") {
-        Some(3)
+    } else if let Some(rest) = source.strip_prefix("approval:") {
+        let (tier, id) = rest.split_once(':')?;
+        let tier = match tier {
+            "t0" => 0,
+            "t1" => 1,
+            "t2" => 2,
+            "t3" => 3,
+            _ => return None,
+        };
+        (!id.is_empty()).then_some(tier)
     } else {
         None
     }
@@ -102,7 +113,10 @@ fn within_source(tier: u8, permit: &Permit) -> Result<(), PerformError> {
     }
 }
 
-/// Performs one permitted effect. `payload` is what the permit's hash covers; `request` is the driver's view of it.
+/// Performs one permitted effect. `payload` is what the permit's hash covers; `request` is the driver's view of it;
+/// `clock` answers the time now (microseconds since the epoch). It is read at the start and again right before the
+/// intent record is made, so a permit that expired while the target was observed starts nothing: the controller
+/// counts an effect absent once its permit expired with no intent, and no intent is made after that.
 #[allow(clippy::too_many_arguments)]
 pub async fn perform(
     c: &Custody,
@@ -113,8 +127,9 @@ pub async fn perform(
     signature: &str,
     payload: &Value,
     request: &EffectRequest,
-    now_us: i64,
+    clock: &(dyn Fn() -> i64 + Sync),
 ) -> Result<EvidenceReceipt, PerformError> {
+    let now_us = clock();
     let params = payload.get("params").cloned().unwrap_or(Value::Null);
     check_params(&permit.effect, &params)?;
     // What runs is the request; what the permit covers is the payload: they must be the same effect.
@@ -212,6 +227,11 @@ pub async fn perform(
     if plan.tier >= 2 && !targets.iter().all(|t| permit.fences.contains_key(*t)) {
         return Err(PerformError::NoFence);
     }
+    // Observing the target may have taken long (a hypervisor tool call takes up to half an hour): the permit must
+    // still be valid when its intent is made, or nothing starts.
+    if clock() >= permit.expires_at_us {
+        return Err(PerformError::Permit(PermitError::Expired));
+    }
     c.intents
         .create(
             &permit.nonce,
@@ -290,13 +310,18 @@ mod tests {
     use kordlet_secrets::sign::PERMIT;
     use kordlet_types::receipt::permit_signing_bytes;
     use kordlet_types::{BoxFut, FailureCode};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
     struct Fake {
         manifest: TargetManifest,
         performed: AtomicUsize,
         observed: AtomicUsize,
         lose: bool,
+        /// The tier its plan gives every effect.
+        tier: u8,
+        /// A clock that observing moves on by this much, as a slow hypervisor tool call does.
+        slow: Option<(Arc<AtomicI64>, i64)>,
     }
 
     impl TargetDriver for Fake {
@@ -308,7 +333,7 @@ mod tests {
         }
         fn plan(&self, e: &EffectRequest, _: &Facts) -> Result<EffectPlan, Refusal> {
             Ok(EffectPlan {
-                tier: 2,
+                tier: self.tier,
                 preconditions: vec![],
                 steps: vec![PlanStep {
                     effect_type: e.effect_type.clone(),
@@ -326,6 +351,9 @@ mod tests {
         }
         fn observe<'a>(&'a self, _: &'a LiveGrant, _: &'a TargetSpec) -> BoxFut<'a, Result<Facts, FailureCode>> {
             self.observed.fetch_add(1, Ordering::SeqCst);
+            if let Some((clock, took)) = &self.slow {
+                clock.fetch_add(*took, Ordering::SeqCst);
+            }
             Box::pin(async move {
                 Ok(Facts {
                     values: [("service:app".to_string(), "active".to_string())].into(),
@@ -354,6 +382,8 @@ mod tests {
             performed: AtomicUsize::new(0),
             observed: AtomicUsize::new(0),
             lose,
+            tier: 2,
+            slow: None,
         }
     }
 
@@ -422,12 +452,12 @@ mod tests {
         let d = fake(false);
         let p = permit("n1");
         let sig = controller.sign(PERMIT, &permit_signing_bytes(&p)).to_hex();
-        let r = block(perform(&c, &g, &d, &t, &p, &sig, &payload(), &request(false), 10)).unwrap();
+        let r = block(perform(&c, &g, &d, &t, &p, &sig, &payload(), &request(false), &|| 10)).unwrap();
         assert_eq!(r.status, "passed");
         assert!(super::super::receipt::intact(&c.signer.public_key(), &r));
         assert_eq!(c.intents.outcome("n1"), Some(r.id.clone()));
         assert_eq!(
-            block(perform(&c, &g, &d, &t, &p, &sig, &payload(), &request(false), 11)),
+            block(perform(&c, &g, &d, &t, &p, &sig, &payload(), &request(false), &|| 11)),
             Err(PerformError::InspectExisting),
             "a replayed permit finds its intent"
         );
@@ -437,7 +467,7 @@ mod tests {
         let sig2 = controller.sign(PERMIT, &permit_signing_bytes(&p2)).to_hex();
         c.intents.create("n2", &json!({})).unwrap();
         assert_eq!(
-            block(perform(&c, &g, &d, &t, &p2, &sig2, &payload(), &request(false), 12)),
+            block(perform(&c, &g, &d, &t, &p2, &sig2, &payload(), &request(false), &|| 12)),
             Err(PerformError::InspectExisting)
         );
         assert_eq!(d.performed.load(Ordering::SeqCst), 1);
@@ -455,7 +485,7 @@ mod tests {
             .sign(PERMIT, &permit_signing_bytes(&p))
             .to_hex();
         let run = |c: &Custody, p: &Permit, sig: &str, payload: &Value, now: i64| {
-            block(perform(c, &g, &d, &t, p, sig, payload, &request(false), now))
+            block(perform(c, &g, &d, &t, p, sig, payload, &request(false), &move || now))
         };
         assert_eq!(
             run(&c, &p, &forged, &payload(), 10),
@@ -508,7 +538,7 @@ mod tests {
         ] {
             let t = TargetSpec { uri: r.target.clone() };
             assert_eq!(
-                block(perform(&c, &g, &d, &t, &p, &sig, &payload(), &r, 10)),
+                block(perform(&c, &g, &d, &t, &p, &sig, &payload(), &r, &|| 10)),
                 Err(PerformError::Mismatch(what)),
                 "{what}"
             );
@@ -529,7 +559,18 @@ mod tests {
         let mut dp = p.clone();
         dp.payload_sha256 = super::super::permit::payload_sha256(&dry_payload);
         let dsig = controller.sign(PERMIT, &permit_signing_bytes(&dp)).to_hex();
-        let r = block(perform(&c, &g, &d, &t, &dp, &dsig, &dry_payload, &request(true), 10)).unwrap();
+        let r = block(perform(
+            &c,
+            &g,
+            &d,
+            &t,
+            &dp,
+            &dsig,
+            &dry_payload,
+            &request(true),
+            &|| 10,
+        ))
+        .unwrap();
         assert_eq!(r.status, "not_sent");
         assert_eq!(
             (d.performed.load(Ordering::SeqCst), d.observed.load(Ordering::SeqCst)),
@@ -538,7 +579,18 @@ mod tests {
         );
         assert!(!c.intents.exists("n1"));
         let lost = fake(true);
-        let r = block(perform(&c, &g, &lost, &t, &p, &sig, &payload(), &request(false), 10)).unwrap();
+        let r = block(perform(
+            &c,
+            &g,
+            &lost,
+            &t,
+            &p,
+            &sig,
+            &payload(),
+            &request(false),
+            &|| 10,
+        ))
+        .unwrap();
         assert_eq!(r.status, "unknown", "unknown is not success");
         assert_eq!(r.observed["steps"][0]["exit_code"], Value::Null);
     }
@@ -549,7 +601,7 @@ mod tests {
     #[test]
     fn a_permit_never_reaches_above_what_its_source_authorizes() {
         assert_eq!(
-            ["enrollment", "grant:g", "approval:a", "build_mode", "approvalx", ""].map(source_ceiling),
+            ["enrollment", "grant:g", "approval:t3:a", "build_mode", "approvalx", ""].map(source_ceiling),
             [Some(1), Some(2), Some(3), None, None, None]
         );
         let tmp = tempfile::tempdir().unwrap();
@@ -565,7 +617,7 @@ mod tests {
             p.payload_sha256 = super::super::permit::payload_sha256(&body);
             let sig = controller.sign(PERMIT, &permit_signing_bytes(&p)).to_hex();
             assert_eq!(
-                block(perform(&c, &g, &d, &t, &p, &sig, &body, &request(dry), 10)),
+                block(perform(&c, &g, &d, &t, &p, &sig, &body, &request(dry), &|| 10)),
                 Err(PerformError::Tier {
                     tier: 2,
                     from: source.into()
@@ -575,5 +627,77 @@ mod tests {
             assert!(!c.intents.exists(&p.nonce));
         }
         assert_eq!(d.performed.load(Ordering::SeqCst), 0, "nothing was sent");
+    }
+
+    // An approval authorizes the tier the owner approved it at, which its signed source names: a tier 2 tap never
+    // reaches an effect the target's profile plans at tier 3 (that needs the passkey), and an approval source that does
+    // not name its tier authorizes nothing. Nothing is sent and no nonce spent on a refusal.
+    #[test]
+    fn an_approval_authorizes_only_the_tier_it_was_approved_at() {
+        assert_eq!(
+            [
+                "approval:t2:a",
+                "approval:t3:a",
+                "approval:a",
+                "approval:t4:a",
+                "approval:t3:",
+                "approval:x:a"
+            ]
+            .map(source_ceiling),
+            [Some(2), Some(3), None, None, None, None]
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let (c, controller) = setup(tmp.path());
+        let g = kordlet_testkit::sut::test_grant();
+        let t = TargetSpec { uri: "vm:lab/1".into() };
+        let mut d = fake(false);
+        d.tier = 3;
+        for source in ["approval:t2:ap-1", "approval:ap-1"] {
+            let mut p = permit(&format!("n-{}", source.replace(':', "-")));
+            p.source = source.into();
+            let sig = controller.sign(PERMIT, &permit_signing_bytes(&p)).to_hex();
+            assert_eq!(
+                block(perform(&c, &g, &d, &t, &p, &sig, &payload(), &request(false), &|| 10)),
+                Err(PerformError::Tier {
+                    tier: 3,
+                    from: source.into()
+                }),
+                "{source}"
+            );
+            assert!(!c.intents.exists(&p.nonce));
+        }
+        assert_eq!(d.performed.load(Ordering::SeqCst), 0, "nothing was sent");
+        let mut p = permit("n-t3");
+        p.source = "approval:t3:ap-1".into();
+        let sig = controller.sign(PERMIT, &permit_signing_bytes(&p)).to_hex();
+        let r = block(perform(&c, &g, &d, &t, &p, &sig, &payload(), &request(false), &|| 10)).unwrap();
+        assert_eq!(r.status, "passed", "the passkey approval reaches tier 3");
+    }
+
+    // The permit is valid when the effect starts: observing the target may outlast it (a hypervisor tool call takes up
+    // to half an hour), and then no intent is made and nothing is sent, so the controller's "absent once the permit
+    // expired with no intent" stays true.
+    #[test]
+    fn a_permit_that_expires_while_the_target_is_observed_starts_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (c, controller) = setup(tmp.path());
+        let g = kordlet_testkit::sut::test_grant();
+        let t = TargetSpec { uri: "vm:lab/1".into() };
+        let now = Arc::new(AtomicI64::new(10));
+        let mut d = fake(false);
+        d.slow = Some((now.clone(), 2_000));
+        let p = permit("n-slow");
+        let sig = controller.sign(PERMIT, &permit_signing_bytes(&p)).to_hex();
+        let clock = {
+            let now = now.clone();
+            move || now.load(Ordering::SeqCst)
+        };
+        assert_eq!(
+            block(perform(&c, &g, &d, &t, &p, &sig, &payload(), &request(false), &clock)),
+            Err(PerformError::Permit(PermitError::Expired))
+        );
+        assert_eq!(d.observed.load(Ordering::SeqCst), 1, "it was observed");
+        assert_eq!(d.performed.load(Ordering::SeqCst), 0, "nothing was sent");
+        assert!(!c.intents.exists("n-slow"), "no intent after expiry");
     }
 }

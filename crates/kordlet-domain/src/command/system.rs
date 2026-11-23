@@ -74,10 +74,35 @@ pub enum Cmd {
     /// by [`crate::model_call::queue`]. Only the actors [`EVAL_ACTOR`] and [`crate::model_call::CONTROLLER_ACTOR`]
     /// submit it, each naming itself as the `requester` (`crate::engine`).
     QueueModelCall { body: Map<String, Value> },
+    /// The controller's custody service pins the custody process's receipt key (its public half, hex) at its first
+    /// answer, decided by [`pin_receipt_key`]: once pinned it never changes. Only the actor [`CUSTODY_ACTOR`] submits
+    /// it.
+    PinReceiptKey { key: String },
 }
 
 /// The actor of the owner's own commands.
 pub const OWNER_ACTOR: &str = "owner";
+
+/// The setting holding the custody process's pinned receipt key ([`Cmd::PinReceiptKey`]).
+pub const RECEIPT_KEY_SETTING: &str = "custody:receipt_key";
+
+/// [`Cmd::PinReceiptKey`]: keeps `key` as the custody process's receipt key when none is pinned; the same key again
+/// changes nothing, and another key is refused: a receipt key is never replaced by its own claim.
+pub fn pin_receipt_key(ctx: &mut Ctx<'_>, key: &str) -> Result<Decision, Rejection> {
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Rejection::BadRequest("A receipt key is 64 hex characters".into()));
+    }
+    match ctx.view.setting(RECEIPT_KEY_SETTING).as_ref().and_then(Value::as_str) {
+        Some(pinned) if pinned.eq_ignore_ascii_case(key) => Ok(Decision::events(Vec::new())),
+        Some(_) => Err(Rejection::Conflict(
+            "Another receipt key is pinned for the custody process".into(),
+        )),
+        None => Ok(Decision::events(vec![crate::entities::settings::put(
+            RECEIPT_KEY_SETTING,
+            Value::String(key.to_ascii_lowercase()),
+        )])),
+    }
+}
 
 /// [`Cmd::SetReplayOwnerUid`]: keeps `uid` for the enrolled worker `worker_id` (a worker the controller registered:
 /// its id is what its credential binds), or forgets it.
@@ -229,6 +254,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             mark,
         } => record_replay_gate(ctx, &step_id, attempt, replicate, mark),
         Cmd::SetReplayOwnerUid { worker_id, uid } => set_replay_owner_uid(ctx, &worker_id, uid),
+        Cmd::PinReceiptKey { key } => pin_receipt_key(ctx, &key),
         Cmd::FileSourceCard { body } => file_source_card(ctx, &body),
         Cmd::QueueModelCall { body } => crate::model_call::queue(ctx, &body),
     }
@@ -1615,6 +1641,46 @@ mod tests {
             w.commit(&d);
         }
         assert!(matches!(queue(&mut w, EVAL_ACTOR), Err(Rejection::Conflict(_))));
+    }
+
+    // The custody process's receipt key is pinned in the journal by the custody service only, once: the same key again
+    // changes nothing, and another key never replaces it.
+    #[test]
+    fn the_custody_receipt_key_is_pinned_once_by_the_custody_service_only() {
+        use crate::engine::{Actor, Command, Submission, decide};
+        use crate::lease::testing::World;
+        let mut w = World::new();
+        let pin = |w: &mut World, actor: &str, key: &str| {
+            let cmd = Cmd::PinReceiptKey { key: key.into() };
+            decide(&mut w.ctx(), Submission::new(Command::System(cmd), Actor::new(actor)))
+        };
+        let (first, other) = ("ab".repeat(32), "cd".repeat(32));
+        for actor in ["owner", "system", "node:worker-1", EVAL_ACTOR] {
+            assert!(
+                matches!(pin(&mut w, actor, &first), Err(Rejection::Forbidden(_))),
+                "{actor}"
+            );
+        }
+        assert!(matches!(
+            pin(&mut w, CUSTODY_ACTOR, "short"),
+            Err(Rejection::BadRequest(_))
+        ));
+        let d = pin(&mut w, CUSTODY_ACTOR, &first).unwrap();
+        w.commit(&d);
+        assert_eq!(w.view.setting(RECEIPT_KEY_SETTING), Some(json!(first)));
+        assert!(
+            pin(&mut w, CUSTODY_ACTOR, &first).unwrap().events.is_empty(),
+            "the same key changes nothing"
+        );
+        assert!(matches!(
+            pin(&mut w, CUSTODY_ACTOR, &other),
+            Err(Rejection::Conflict(_))
+        ));
+        assert_eq!(
+            w.view.setting(RECEIPT_KEY_SETTING),
+            Some(json!(first)),
+            "never replaced"
+        );
     }
 
     // A replay queued under an idempotency key is queued once: the same key answers the same step (also once the caps

@@ -585,6 +585,10 @@ fn refuse_wrong_actor(command: &Command, actor: &str) -> Result<(), Rejection> {
         Command::System(Cmd::RecordReplayGate { .. }) => {
             (CUSTODY_ACTOR, "Only the controller records a replicate's marks")
         }
+        Command::System(Cmd::PinReceiptKey { .. }) => (
+            CUSTODY_ACTOR,
+            "Only the controller's custody service pins the custody process's receipt key",
+        ),
         Command::Card(command::card::Cmd::WorkflowCustody { .. }) => (
             CUSTODY_ACTOR,
             "Only the controller's custody service records a custody phase's progress",

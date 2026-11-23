@@ -96,13 +96,26 @@ pub struct Effect {
     pub argv: Vec<String>,
 }
 
-fn has_prefix(argv: &[String], prefixes: &[Vec<String>]) -> bool {
-    prefixes
-        .iter()
-        .any(|p| !p.is_empty() && argv.len() >= p.len() && argv[..p.len()] == p[..])
+/// Whether `argv` is one of `prefixes` followed by plain words only: no flag, no path, no other host. The custody
+/// process's SSH driver (`kordlet_targets::ssh::SshProfile::tier_of`) applies the same rule to both lists, so the
+/// controller and the custody process rate an argv alike.
+fn declared(argv: &[String], prefixes: &[Vec<String>]) -> bool {
+    prefixes.iter().any(|p| {
+        !p.is_empty()
+            && argv.len() >= p.len()
+            && argv[..p.len()] == p[..]
+            && argv[p.len()..].iter().all(|a| {
+                a.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                    && !a.starts_with('-')
+            })
+    })
 }
 
-/// The tier of `effect` on a target with `profile`.
+/// The tier of `effect` on a target with `profile`. An exec effect's argv is rated exactly as the custody process's
+/// SSH driver rates it: a declared mutating prefix followed by plain words is the profile's mutating tier (at least
+/// T1, at most its highest), a declared read-only one T0, anything else (a flag or a path after a prefix included)
+/// the highest.
 pub fn classify(effect: &Effect, profile: &TargetProfile, classes: &EffectClasses) -> Tier {
     if classes.exec.contains(&effect.effect_type) {
         // Only a safe character set: a quote, a shell metacharacter, a space or a control character means the argv may
@@ -116,19 +129,10 @@ pub fn classify(effect: &Effect, profile: &TargetProfile, classes: &EffectClasse
         if effect.argv.is_empty() || !effect.argv.iter().all(safe) {
             return profile.highest;
         }
-        let read_only = profile.read_only.iter().any(|p| {
-            !p.is_empty()
-                && effect.argv.len() >= p.len()
-                && effect.argv[..p.len()] == p[..]
-                && effect.argv[p.len()..].iter().all(|a| {
-                    a.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-                        && !a.starts_with('-')
-                })
-        });
-        let mutating = has_prefix(&effect.argv, &profile.mutating);
+        let read_only = declared(&effect.argv, &profile.read_only);
+        let mutating = declared(&effect.argv, &profile.mutating);
         return match (read_only, mutating) {
-            (_, true) => profile.mutating_tier.max(Tier::T1),
+            (_, true) => profile.mutating_tier.max(Tier::T1).min(profile.highest),
             (true, false) => Tier::T0,
             (false, false) => profile.highest,
         };
@@ -195,6 +199,40 @@ mod tests {
             "undeclared"
         );
         assert!(EffectClasses::parse("[classes]\n\"x\" = \"T9\"\n").is_err());
+    }
+
+    // A mutating prefix counts only with plain words after it, as the custody process's SSH driver rates it: a flag
+    // after `systemctl restart` makes the argv undeclared, so it is the highest tier (the owner's passkey), never the
+    // mutating tier a tap would cover.
+    #[test]
+    fn a_mutating_prefix_followed_by_a_flag_is_the_highest_tier() {
+        let c = EffectClasses::builtin();
+        let p = TargetProfile {
+            read_only: vec![],
+            mutating: vec![v(&["systemctl", "restart"])],
+            mutating_tier: Tier::T2,
+            highest: Tier::T3,
+        };
+        let exec = |argv: &[&str]| Effect {
+            effect_type: "ssh.exec".into(),
+            argv: v(argv),
+        };
+        assert_eq!(classify(&exec(&["systemctl", "restart", "app"]), &p, &c), Tier::T2);
+        assert_eq!(
+            classify(&exec(&["systemctl", "restart", "app", "--now"]), &p, &c),
+            Tier::T3
+        );
+        assert_eq!(classify(&exec(&["systemctl", "restart", "/etc/app"]), &p, &c), Tier::T3);
+        let low = TargetProfile {
+            mutating_tier: Tier::T3,
+            highest: Tier::T2,
+            ..p
+        };
+        assert_eq!(
+            classify(&exec(&["systemctl", "restart", "app"]), &low, &c),
+            Tier::T2,
+            "never above the profile's highest, as the driver rates it"
+        );
         assert!(
             EffectClasses::parse(EFFECT_CLASSES).is_ok(),
             "the compiled-in classes parse"
