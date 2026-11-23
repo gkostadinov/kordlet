@@ -1,0 +1,5 @@
+# Rust tests added by work package CUSTODY-ADMIN-01 (the admin socket answers `kordlet admin custody`, `sign-release` and `publish-release` instead of dropping the connection: their timer and blocking task are made inside the runtime), per crate. See docs/v2/security.md.
+package = "CUSTODY-ADMIN-01"
+
+[added]
+kordlet-controller = 1

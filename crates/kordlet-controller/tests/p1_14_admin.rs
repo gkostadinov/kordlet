@@ -85,6 +85,72 @@ async fn pause_over_the_admin_socket_works_while_the_http_listener_is_down() {
     assert!(gone.is_err());
 }
 
+// The custody and release ops are answered over the admin socket as `kordlet admin custody` and `sign-release` send
+// them: relayed to the custody process at `fx_socket` (here a stand-in that answers `keys`), and refused with a cause
+// when the controller has none. The connection thread is not a runtime thread, so none of them may drop it unanswered.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custody_and_release_ops_are_answered_over_the_admin_socket() {
+    let fleet = json!({"public_key": "ab".repeat(32), "fingerprint": "SHA256:fleet"});
+    let fx_dir = tempfile::tempdir().unwrap();
+    let fx_socket = fx_dir.path().join("fx.sock");
+    let listener = kordlet_net::ipc::bind(&kordlet_net::ipc::Endpoint::Unix(fx_socket.clone())).unwrap();
+    let fx_stopper = listener.stopper();
+    let answer = fleet.clone();
+    std::thread::spawn(move || {
+        kordlet_net::ipc::serve(
+            listener,
+            kordlet_net::ipc::PeerRule::same_user(),
+            move |_peer: &kordlet_proc::PeerCred, req: Value| match req["op"].as_str() {
+                Some("keys") => json!({"ok": true, "epoch": 5, "fleet": answer, "permit": null}),
+                _ => json!({"ok": false, "error": "not this op"}),
+            },
+        )
+    });
+
+    for fx in [None, Some(fx_socket)] {
+        let data = tempfile::tempdir().unwrap();
+        let run = tempfile::tempdir().unwrap();
+        let clock = ManualClock::at(T0);
+        let journal = open_journal(data.path(), clock.clone());
+        let mut cfg = config();
+        cfg.run_dir = Some(run.path().to_path_buf());
+        cfg.fx_socket = fx.clone();
+        let h = start(journal, clock, cfg, Extensions::default());
+        let dir = run.path().to_path_buf();
+
+        let keys = call(dir.clone(), json!({"op": "custody-keys"})).await;
+        let init = call(dir.clone(), json!({"op": "custody-key-init", "key": "permit"})).await;
+        let publish = call(dir.clone(), json!({"op": "publish-release", "channel": "staging"})).await;
+        let sign = call(dir.clone(), json!({"op": "sign-release"})).await;
+        assert_eq!(publish["ok"], false, "{publish}");
+        assert!(
+            publish["error"].as_str().unwrap().contains("no signed manifest"),
+            "{publish}"
+        );
+        assert_eq!(sign["ok"], false, "{sign}");
+        assert_eq!(init["ok"], false, "{init}");
+        if fx.is_none() {
+            for answer in [&keys, &init] {
+                assert_eq!(answer["ok"], false, "{answer}");
+                assert!(answer["error"].as_str().unwrap().contains("fx_socket"), "{answer}");
+            }
+        } else {
+            assert_eq!(keys["ok"], true, "{keys}");
+            assert_eq!(keys["epoch"], 5);
+            assert_eq!(keys["controller_epoch"], 0);
+            assert_eq!(keys["fleet"], fleet);
+            assert_eq!(keys["permit"], Value::Null);
+            // A test host runs agents as its own user: no key is made on it.
+            assert!(init["error"].as_str().unwrap().contains("shared_user"), "{init}");
+        }
+        // The controller still answers after them.
+        assert_eq!(call(dir.clone(), json!({"op": "status"})).await["ok"], true);
+        h.shutdown().await;
+    }
+    fx_stopper.stop();
+}
+
 async fn eval_call(dir: PathBuf, req: Value) -> Value {
     tokio::task::spawn_blocking(move || kordlet_net::ipc::call(&admin_sock::eval_endpoint(&dir), &req))
         .await

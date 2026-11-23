@@ -791,16 +791,21 @@ pub fn handle_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value)
                 .service_state(crate::approvals_svc::SERVICE)
                 .and_then(|s| s.downcast::<crate::approvals_svc::ApprovalsService>().ok());
             let custody_op = op.starts_with("custody-");
-            match rt.block_on(tokio::time::timeout(
-                RELEASE_TIMEOUT,
-                tokio::task::spawn_blocking(move || {
-                    if custody_op {
-                        return crate::release::custody_op(&journal, fx_socket.as_deref(), &req);
-                    }
-                    let ports = crate::release::FleetPorts::of(&journal, fx_socket.as_deref(), approvals);
-                    crate::release::admin_op(&journal, &req, now, &ports)
-                }),
-            )) {
+            // The timer and the blocking task are made inside the runtime: this connection thread is not one of its
+            // threads, and making either outside it panics and drops the connection unanswered.
+            match rt.block_on(async move {
+                tokio::time::timeout(
+                    RELEASE_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        if custody_op {
+                            return crate::release::custody_op(&journal, fx_socket.as_deref(), &req);
+                        }
+                        let ports = crate::release::FleetPorts::of(&journal, fx_socket.as_deref(), approvals);
+                        crate::release::admin_op(&journal, &req, now, &ports)
+                    }),
+                )
+                .await
+            }) {
                 Ok(Ok(reply)) => reply,
                 Ok(Err(e)) => error(e),
                 Err(_) => error("the release service did not answer in time"),
