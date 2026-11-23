@@ -323,7 +323,9 @@ fn install_archive(
 ///
 /// An `api-loop` route's check is a real micro-request to its model provider (one bounded turn offering `finish`
 /// only), so the route is offered only while its provider is configured and answers; it has no CLI version, so it is
-/// not probed again for one.
+/// not probed again for one. A brokered `api-loop` route (`custody_provider`) has no key before a step is claimed:
+/// its check asks the controller whether its credential broker could carry the route's turns now (custody isolated,
+/// the provider's production terms, the model allowed, the custody process answering) over `broker`.
 fn install_routes(
     cfg: &WorkerConfig,
     imported: bool,
@@ -331,6 +333,7 @@ fn install_routes(
     replay: Option<Arc<run_loop::ReplayAttester>>,
     grant: &LiveGrant,
     helper: &Path,
+    broker: Option<kordlet_worker::execute::agent::BrokerLink>,
 ) -> Arc<run_loop::RouteAttester> {
     use kordlet_exec::attest::{Canary, RouteProbe, SandboxLayer};
     let harnesses = cfg.harnesses.clone();
@@ -352,6 +355,7 @@ fn install_routes(
     };
     let drivers = Arc::new(SystemDrivers {
         helper: helper.to_path_buf(),
+        broker,
     });
     let check = {
         let (harnesses, grant) = (harnesses.clone(), grant.clone());
@@ -732,6 +736,13 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     };
     let worktrees = worktree_dir(&cfg, &state);
     let helper = std::env::current_exe().map_err(|e| format!("cannot find the kordlet binary: {e}"))?;
+    // A brokered `api-loop` session's turns go up link v2 to the controller's credential broker (P5-04).
+    let broker = link_client
+        .as_ref()
+        .map(|(_, _, http)| kordlet_worker::execute::agent::BrokerLink {
+            transport: http.clone(),
+            worker_id: cfg.id.clone(),
+        });
     let history_client = client.clone();
     let fetch_client = client.clone();
     let mut host = WorkerHost::new(HostParts {
@@ -742,7 +753,10 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         projects: cfg.projects.clone(),
         harnesses: cfg.harnesses.clone(),
         grant: grant.clone(),
-        drivers: Arc::new(SystemDrivers { helper: helper.clone() }),
+        drivers: Arc::new(SystemDrivers {
+            helper: helper.clone(),
+            broker: broker.clone(),
+        }),
         artifacts: Arc::new(ControllerArtifacts(client.clone())),
         exec: Arc::new(ProcExec::default()),
         clock: Arc::new(kordlet_proc::clock::SystemClock),
@@ -829,9 +843,17 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         _ => None,
     };
     // P5-01: what the node attests of its routes in every link beat (enforced by the controller with QuotaDispatch).
-    let route_attester = link_client
-        .as_ref()
-        .map(|_| install_routes(&cfg, imported, &worktrees, replay_attester.clone(), &grant, &helper));
+    let route_attester = link_client.as_ref().map(|_| {
+        install_routes(
+            &cfg,
+            imported,
+            &worktrees,
+            replay_attester.clone(),
+            &grant,
+            &helper,
+            broker.clone(),
+        )
+    });
     agent::install(host.clone());
     install_archive(&cfg, &grant, runtime.handle(), &client, host.clone());
     // The reader runs in an empty directory of its own, never beside the worker's state and credentials.

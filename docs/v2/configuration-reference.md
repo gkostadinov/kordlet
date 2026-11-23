@@ -50,7 +50,7 @@ See [configuration](configuration.md) for how the pieces fit together.
 
 ## `custody`
 
-`[custody]`. The custody process (`kordlet fx`) runs on the controller's host as the controller's own OS user, which no agent runs as. A worker's brokered model turns (candidate replays) are relayed to it over its control socket, and only while the controller's custody isolation fact is `isolated`; without `fx_socket` they are not relayed. The custody process also holds the fleet release key and the permit key (`kordlet admin custody`), and signs fleet releases and permits over the same socket.
+`[custody]`. The custody process (`kordlet fx`) runs on the controller's host as the controller's own OS user, which no agent runs as. A worker's brokered model turns (candidate replays, and production steps on the `api-loop` harness through a provider with production terms) are relayed to it over its control socket, and only while the controller's custody isolation fact is `isolated`; without `fx_socket` they are not relayed. The custody process also holds the fleet release key and the permit key (`kordlet admin custody`), and signs fleet releases and permits over the same socket.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
@@ -58,7 +58,7 @@ See [configuration](configuration.md) for how the pieces fit together.
 | `fx_seal_key` | string (optional) |  | The custody process's public key (64 hex characters, printed by `kordlet fx` at start): the controller seals replay leases to it. Optional: without it no replay session is opened. |
 | `fx_socket` | string (optional) |  | The custody process's control socket. Optional: without it no brokered turn is relayed, and no fleet release or permit is signed. |
 | `host_agent_uids` | list of integer (optional) |  | The OS user ids agent enrollments run as on this host. Optional: unset, the controller's own user counts as one (a worker may run beside it as the same user), so its custody store is never isolated. Set it only when every worker on this host runs under its own user; the custody check then needs the custody and eval directories owned by a user not listed. |
-| `providers` | tables by name |  | Each metered provider a replay may use, by id: the custody slot its key is in and its models' price. |
+| `providers` | tables by name |  | Each metered provider a replay (or, with its production terms, a production step) may use, by id: the custody slot its key is in and its models' price. |
 | `store_dir` | string (optional) |  | The custody store the controller reads metered provider keys from (a directory of private files). Required with `fx_seal_key`. |
 | `turn_timeout_s` | integer | `300` | The longest one relayed model turn may take, the provider's time included, in seconds (10 to 3,600). |
 
@@ -120,7 +120,8 @@ See [configuration](configuration.md) for how the pieces fit together.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `max_spend_cap_usd` | number | required | The largest spend cap one replay attempt may have, in dollars, across all its leases: a replay's own cap is clamped to it. |
-| `models` | list of string | required | The models a replay's lease may name; the others a replay asks for are dropped, and a replay left with none is not leased a key. |
+| `models` | list of string | required | The models a replay's lease may name; the others a replay asks for are dropped, and a replay left with none is not leased a key. A production step's lease names all of them. |
+| `production` | table (optional) |  | Production steps on the `api-loop` harness may send their turns through this provider. Optional: without it the provider carries replays only. |
 | `slot` | string | required | The custody slot that holds the provider's key, such as `metered/openrouter`. |
 | `usd_per_mtok_in` | number | required | Dollars per million input tokens. |
 | `usd_per_mtok_out` | number | required | Dollars per million output tokens. |
@@ -135,6 +136,19 @@ See [configuration](configuration.md) for how the pieces fit together.
 | `host` | string | required | The address workers connect to. |
 | `key_file` | string | required | The private key, PEM; a private file. |
 | `port` | integer | required | Its port. |
+
+## `custody.providers.<name>.production`
+
+`[custody.providers.<id>.production]`: what production steps on the `api-loop` harness of a worker that names this provider (`custody_provider`) may spend through it. Each lease gets the lowest of what is left of these caps (and of the account's own `card`, `day` and `month` caps, when the journal defines the account with lower ones).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `account` | string | required | The controller account their spend is recorded against (`accounts` of the controller configuration). |
+| `card_cap_usd` | number (optional) |  | The most one card run spends on brokered turns across all its steps, in dollars (default 25). |
+| `day_cap_usd` | number (optional) |  | The most the account spends on brokered turns per UTC day, in dollars. Optional. |
+| `max_turns` | integer (optional) |  | The most turns one attempt relays (1 to 60, default 60). |
+| `month_cap_usd` | number (optional) |  | The most the account spends on brokered turns per UTC month, in dollars. Optional. |
+| `step_cap_usd` | number (optional) |  | The most one step spends across all its attempts, in dollars (default 5). |
 
 ## `[policy]` keys
 

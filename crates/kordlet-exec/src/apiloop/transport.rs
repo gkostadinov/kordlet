@@ -637,6 +637,14 @@ pub fn parse_turn(wire: Wire, response: &Value) -> Result<ModelTurn, String> {
 /// the controller over its worker channel (`kordlet_worker::replay_session`). No relay ever holds a key.
 pub trait TurnRelay: Send + Sync + std::fmt::Debug {
     fn turn(&self, body: &Value, wait: Duration) -> Result<Value, String>;
+
+    /// Whether the relay could carry a turn now, checked without a model turn: how a brokered route is attested, since
+    /// no key is lent before a step is claimed. A relay that cannot tell answers `Ok` (the default), and its first turn
+    /// is its check.
+    fn ready(&self, wait: Duration) -> Result<(), String> {
+        let _ = wait;
+        Ok(())
+    }
 }
 
 /// A session's own broker socket (`crate::broker::serve_session`), on the broker's host.

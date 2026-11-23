@@ -454,6 +454,7 @@ fn run_in(
             stall: super::agent::job_stall(spec),
             tree: None,
             job_id: job.id.clone(),
+            broker: None,
             confine: (payload.mode == Mode::Workspace).then(|| confinement(host, settings, dir)),
             resume: None,
             env_allowlist: super::agent::job_env_allowlist(spec),
@@ -738,6 +739,7 @@ fn run_login(host: &WorkerHost, call: &LoginReplay, ctx: &JobCtx) -> LoginOutcom
             stall: None,
             tree: None,
             job_id: call.title.clone(),
+            broker: None,
             confine: Some(confine),
             resume: None,
             // A replay's environment is the stripped one its sandbox chose, as before.

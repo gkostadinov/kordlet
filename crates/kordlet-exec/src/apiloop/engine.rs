@@ -375,7 +375,11 @@ pub fn failure_of(why: &str, secrets: &[&str]) -> FailureCode {
             (FailureClass::Policy, "budget_exhausted")
         }
         None if why.contains("cancelled") => (FailureClass::Policy, "operator_cancelled"),
+        None if why.contains("turn budget") => (FailureClass::Policy, "budget_exhausted"),
         None if why.contains("spend cap") => (FailureClass::Quota, "spend_cap_reached"),
+        // The controller's credential broker refused a brokered route for want of the owner's configuration (no
+        // custody process, shared custody, no production terms, no link): the reason names the owner's action.
+        None if why.contains("Owner action") => (FailureClass::Policy, "scope_denied"),
         None if why.contains("may not call model") => (FailureClass::Model, "not_available_on_account"),
         None if why.contains("key_file") || why.contains("no key is leased") || why.contains("lease has expired") => {
             (FailureClass::Auth, "key_invalid")
@@ -880,10 +884,22 @@ impl crate::contract::Executor for ApiLoop {
                 p.max_tokens = p.max_tokens.min(ATTEST_MAX_TOKENS);
                 ModelRoute::Direct(p)
             }
+            // A brokered route has no key before a step is claimed: it is attested by its relay's readiness (the
+            // controller's broker for this provider and model, custody isolated and the custody process answering),
+            // and the step's first turn is the model's own check.
             ModelRoute::Brokered(b) => {
-                let mut b = b.clone();
-                b.max_tokens = b.max_tokens.min(ATTEST_MAX_TOKENS);
-                ModelRoute::Brokered(b)
+                let (relay, wait) = (b.relay.clone(), b.timeout);
+                return Box::pin(async move {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(relay.ready(wait));
+                    });
+                    match rx.await {
+                        Ok(Ok(())) => Ok(crate::attest::Attestation { cli_version: None }),
+                        Ok(Err(why)) => Err(failure_of(&why, &[])),
+                        Err(_) => Err(failure_of("the readiness check's thread ended without an answer", &[])),
+                    }
+                });
             }
         };
         let grant = g.clone();

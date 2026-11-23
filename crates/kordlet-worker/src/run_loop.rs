@@ -3003,6 +3003,7 @@ pub(crate) mod tests {
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
         let drivers = crate::execute::agent::SystemDrivers {
             helper: dir.path().join("no-helper"),
+            broker: None,
         };
         let grant = kordlet_testkit::sut::test_grant();
         let settings = json!({"binary": cli.to_str().unwrap()});

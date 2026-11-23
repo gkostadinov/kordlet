@@ -29,6 +29,18 @@
 //!   broker's (`{ok, response, usage}` or `{ok: false, error}`). No key reaches the worker, and the worker needs no
 //!   egress to the provider. A turn names its `replicate` (0 when it names none); a replicate the worker reported ended
 //!   takes no more turns.
+//!
+//!   A turn of an API-loop production step (`kordlet_domain::command::system::brokered_step`: an agent stage on the
+//!   `api-loop` harness) the worker holds names `provider` instead, the custody provider its enrollment names. The
+//!   controller's custody sessions open the attempt's session through that provider's production terms
+//!   (`kordlet_controller::fx_sessions::ProductionTerms`: off unless the owner configures them) only while custody is
+//!   isolated, with the lowest of what is left of the step's, the card run's and the account's caps, count the
+//!   attempt's turns, and relay it the same way. A refusal before the custody process (no custody process, shared
+//!   custody, no production terms, a cap spent, the turn budget used) is answered as `{ok: false, error}` with the
+//!   owner action, so the session ends with that reason.
+//! * `POST .../broker-ready` `{provider, model}`: whether production turns of `model` through `provider` could be
+//!   brokered now (`{ok: true}` or `{ok: false, error}`), checked without a model turn; a worker attests its brokered
+//!   `api-loop` route with it.
 //! * `POST .../attempts/<step>/replay-case` `{attempt, lease_token}`: what the attempt's session needs of the replay's
 //!   hidden case (its brief, base commit, base time, and the accepted commit the runner checks the candidate's
 //!   repository does not hold), to the worker that holds the attempt's live lease. The case lives in the controller's
@@ -528,7 +540,6 @@ async fn post_model_turn(
 ) -> Result<Response, ApiError> {
     require_worker(&caller, &id)?;
     hub(&state)?;
-    let turns = state.services.model_turns.clone().ok_or(ApiError::NotFound)?;
     if body.len() > MAX_TURN_BYTES {
         return Err(ApiError::BadRequest(format!(
             "A model turn is at most {MAX_TURN_BYTES} bytes"
@@ -536,6 +547,28 @@ async fn post_model_turn(
     }
     let req: Value = serde_json::from_slice(&body).map_err(|_| ApiError::BadRequest("The turn is not JSON".into()))?;
     let (attempt, token, replicate) = attempt_request(&req)?;
+    // A turn of an API-loop production step the worker holds goes through the production relay; anything else (a
+    // replay, a step it does not hold) is checked below exactly as a replay's turn.
+    let production = {
+        let (live, now, id, step, token) = (
+            state.controller.live(),
+            state.auth.now(),
+            id.clone(),
+            step.clone(),
+            token.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            kordlet_domain::lease::check(&*live, &id, &step, &token, now, false).is_ok_and(|held| {
+                held.stage() != REPLAY_STAGE && kordlet_domain::command::system::brokered_step(&held.to_v1())
+            })
+        })
+        .await
+        .map_err(|_| ApiError::Internal)?
+    };
+    if production {
+        return post_production_turn(state, id, step, attempt, token, req).await;
+    }
+    let turns = state.services.model_turns.clone().ok_or(ApiError::NotFound)?;
     let turn = req
         .get("body")
         .filter(|b| b.is_object())
@@ -612,6 +645,109 @@ async fn post_model_turn(
         .map_err(|_| ApiError::Conflict("The model turn took longer than its timeout".into()))?
         .map_err(|_| ApiError::Internal)??;
     Ok(json_reply(StatusCode::OK, &answer))
+}
+
+/// A refusal the worker shows as the turn's error, in plain words naming the owner action: the broker's own answer
+/// shape, `{"ok": false, "error"}`.
+fn broker_refusal(why: &str) -> Response {
+    json_reply(StatusCode::OK, &json!({"ok": false, "error": why}))
+}
+
+/// One model turn of an API-loop production step (P5-04): the worker holds the step's live lease with this token at
+/// this attempt and before the lease's own deadline, and the turn names the custody provider its enrollment names
+/// (`provider`). The controller's custody sessions open the attempt's session through that provider's production terms
+/// (custody isolated, the caps, the turn budget) and relay the turn to the custody process
+/// (`kordlet_controller::fx_sessions::FxSessions::production_turn`), one turn per attempt and a few per worker in
+/// flight, giving up at the route's wait or the lease's deadline. A refusal before anything reached the custody
+/// process is answered as the broker answers one, `{"ok": false, "error"}`, so the worker's session ends with the
+/// reason; no key and no provider address ever reach the worker.
+async fn post_production_turn(
+    state: AppState,
+    id: String,
+    step: String,
+    attempt: i64,
+    token: String,
+    req: Value,
+) -> Result<Response, ApiError> {
+    let turn = req
+        .get("body")
+        .filter(|b| b.is_object())
+        .cloned()
+        .ok_or_else(|| ApiError::BadRequest("body is required".into()))?;
+    let provider = req
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty() && p.len() <= 128)
+        .map(str::to_string)
+        .ok_or_else(|| ApiError::BadRequest("provider names the custody provider of the worker's enrollment".into()))?;
+    let (Some(turns), Some(sessions)) = (state.services.model_turns.clone(), fx_sessions(&state)) else {
+        return Ok(broker_refusal(kordlet_controller::fx_sessions::NO_CUSTODY_REFUSAL));
+    };
+    let (live, now, wait) = (state.controller.live(), state.auth.now(), turns.wait);
+    let relayed = tokio::task::spawn_blocking(move || -> Result<Result<Value, String>, ApiError> {
+        let held = kordlet_domain::lease::check(&*live, &id, &step, &token, now, false)?;
+        if !kordlet_domain::command::system::brokered_step(&held.to_v1()) {
+            return Err(ApiError::Forbidden(
+                "The step is not an API-loop production step".into(),
+            ));
+        }
+        if held.attempt() != attempt {
+            return Err(ApiError::Conflict("The attempt is not the step's current one".into()));
+        }
+        let deadline = kordlet_domain::lease::deadline_us(&*live, &held);
+        if deadline <= now.0 {
+            return Err(ApiError::Conflict("The lease's deadline has passed".into()));
+        }
+        let left = Duration::from_micros(u64::try_from(deadline - now.0).unwrap_or(0));
+        let wait = wait.min(left);
+        let _slot = turns.begin(&id, &step, attempt).map_err(|busy| match busy {
+            Busy::Attempt => ApiError::Conflict("The attempt has a model turn in flight".into()),
+            Busy::Worker => ApiError::RateLimited("The worker has as many model turns in flight as it may".into()),
+        })?;
+        let at = kordlet_types::link::AttemptRef { step_id: step, attempt };
+        Ok(sessions.production_turn(&at, &provider, &turn, wait))
+    });
+    let answer = tokio::time::timeout(wait + Duration::from_secs(5), relayed)
+        .await
+        .map_err(|_| ApiError::Conflict("The model turn took longer than its timeout".into()))?
+        .map_err(|_| ApiError::Internal)??;
+    Ok(match answer {
+        Ok(answer) => json_reply(StatusCode::OK, &answer),
+        Err(why) => broker_refusal(&why),
+    })
+}
+
+/// `POST .../broker-ready` `{provider, model}`: whether this controller could broker production turns of `model`
+/// through custody provider `provider` now, checked without a model turn (no key is lent before a step is claimed):
+/// `{"ok": true}`, or `{"ok": false, "error"}` naming the owner action (custody not isolated, no custody process, no
+/// production terms, a model off the allowlist, the custody process not answering). A worker attests its brokered
+/// `api-loop` route with it.
+async fn post_broker_ready(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+    axum::Json(req): axum::Json<Value>,
+) -> Result<Response, ApiError> {
+    require_worker(&caller, &id)?;
+    hub(&state)?;
+    let text = |k: &str| {
+        req.get(k)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty() && v.len() <= 200)
+            .map(str::to_string)
+            .ok_or_else(|| ApiError::BadRequest(format!("{k} is required")))
+    };
+    let (provider, model) = (text("provider")?, text("model")?);
+    let (Some(_), Some(sessions)) = (state.services.model_turns.as_ref(), fx_sessions(&state)) else {
+        return Ok(broker_refusal(kordlet_controller::fx_sessions::NO_CUSTODY_REFUSAL));
+    };
+    let ready = tokio::task::spawn_blocking(move || sessions.production_ready(&provider, &model))
+        .await
+        .map_err(|_| ApiError::Internal)?;
+    Ok(match ready {
+        Ok(()) => json_reply(StatusCode::OK, &json!({"ok": true})),
+        Err(why) => broker_refusal(&why),
+    })
 }
 /// The custody sessions of this controller, when it has a custody process.
 fn fx_sessions(state: &AppState) -> Option<Arc<kordlet_controller::fx_sessions::FxSessions>> {
@@ -820,6 +956,7 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
             "/api/v2/workers/{id}/attempts/{step}/model-turn",
             post(post_model_turn).layer(axum::extract::DefaultBodyLimit::max(MAX_TURN_BYTES + 1)),
         )
+        .route("/api/v2/workers/{id}/broker-ready", post(post_broker_ready))
         .route(
             "/api/v2/workers/{id}/attempts/{step}/replay-case",
             post(post_replay_case),

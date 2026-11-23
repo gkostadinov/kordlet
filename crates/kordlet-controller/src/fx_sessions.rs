@@ -33,6 +33,16 @@
 //! custody session is ended at once and what it settled at is kept as that replicate's usage. When custody
 //! is not isolated, nothing is opened and every open session is ended. No lock is held while the custody process is
 //! called.
+//!
+//! **Production steps (P5-04).** A production step on the `api-loop` harness whose worker enrolls a metered provider
+//! sends its turns through the controller too ([`FxSessions::production_turn`], from the link's `model-turn` route).
+//! Its session is opened by its first turn ([`FxSessions::ensure_production`]) through the custody provider the worker
+//! names, only when that provider has production terms ([`ProductionTerms`], off by default) and only while custody is
+//! isolated; the lease names the provider's model allowlist and the lowest of what is left of the step's, the card
+//! run's, and the account's day and month caps ([`production_cap`]). Each record names the controller account, and the
+//! domain moves that account's ledger by it (`kordlet_domain::command::system::CUSTODY_ACCOUNT_SPEND_SETTING`). The
+//! session stays open while the step runs at that attempt and is ended and settled by the sweep after; an attempt
+//! relays at most its provider's `max_turns`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -74,13 +84,120 @@ pub struct CustodyConfig {
 }
 
 /// A provider's custody slot, its models' price, the largest spend cap one attempt may have, and the models a lease
-/// may name.
+/// may name. With [`ProviderTerms::production`] it also carries the turns of production steps on the `api-loop`
+/// harness; without it (the default) it carries replays only.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderTerms {
     pub slot: String,
     pub price: Price,
     pub max_spend_cap_usd: f64,
     pub models: Vec<String>,
+    pub production: Option<ProductionTerms>,
+}
+
+/// What production steps may spend through a provider (`[custody.providers.<id>.production]`): the controller account
+/// their spend is recorded against and the caps a lease is clamped to. Each lease gets the lowest of what is left of:
+/// the step's cap (all its attempts), the card run's cap (all its steps; the account's own `card` cap when it is
+/// lower), the account's day and month caps (UTC; the account's own `day` and `month` caps when they are lower), and
+/// the provider's per-attempt [`ProviderTerms::max_spend_cap_usd`]. An attempt relays at most `max_turns` turns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProductionTerms {
+    pub account: String,
+    pub step_cap_usd: f64,
+    pub card_cap_usd: f64,
+    pub day_cap_usd: Option<f64>,
+    pub month_cap_usd: Option<f64>,
+    pub max_turns: u32,
+}
+
+/// The default cap of one production step, in dollars.
+pub const DEFAULT_STEP_CAP_USD: f64 = 5.0;
+/// The default cap of one card run's brokered turns, in dollars (v1's per-card cap).
+pub const DEFAULT_CARD_CAP_USD: f64 = 25.0;
+/// The default and the highest number of turns one production attempt relays (the API loop's own bound).
+pub const DEFAULT_MAX_TURNS: u32 = 60;
+
+/// Why no production turn is brokered while custody is not isolated, and what the owner does about it.
+pub const SHARED_CUSTODY_REFUSAL: &str = "the controller's custody is not isolated (shared_user): it holds no metered \
+    key, so no production step's turns are brokered. Owner action: run every agent on the controller's host as its \
+    own OS user listed in custody.host_agent_uids (or move the agents off that host) so the custody check reads isolated";
+
+/// Why no production turn is brokered without a custody process, and what the owner does about it.
+pub const NO_CUSTODY_REFUSAL: &str = "the controller has no custody process configured ([custody] fx_socket, \
+    fx_config, fx_seal_key and store_dir): no metered key is brokered. Owner action: configure the custody process and \
+    the provider under [custody.providers.<id>] with its [custody.providers.<id>.production] terms";
+
+/// What the spend caps of a production attempt read from the journal.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProductionFacts {
+    /// What the step's other attempts charge (`kordlet_domain::command::system::charged_of`).
+    pub step_other_usd: f64,
+    /// What the other steps of the step's run charge.
+    pub run_other_usd: f64,
+    /// What the account has charged today, this month and in all.
+    pub account: kordlet_domain::command::system::AccountSpend,
+    /// The account's own dollar caps (`card`, `day`, `month`), when the journal defines the account with any.
+    pub account_caps: BTreeMap<String, f64>,
+}
+
+/// The cap of a new production lease of an attempt that has spent `attempt_spent` already: the lowest of what is left
+/// of each cap ([`ProductionTerms`]), or the cap that is spent, named.
+pub fn production_cap(
+    provider: &ProviderTerms,
+    terms: &ProductionTerms,
+    facts: &ProductionFacts,
+    attempt_spent: f64,
+) -> Result<f64, String> {
+    let lower = |own: Option<f64>, name: &str| -> Option<f64> {
+        match (
+            own,
+            facts
+                .account_caps
+                .get(name)
+                .copied()
+                .filter(|c| c.is_finite() && *c >= 0.0),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    };
+    let step_spent = facts.step_other_usd + attempt_spent;
+    let mut left = vec![
+        (
+            "the step's spend cap",
+            terms.step_cap_usd,
+            terms.step_cap_usd - step_spent,
+        ),
+        (
+            "the attempt's spend cap",
+            provider.max_spend_cap_usd,
+            provider.max_spend_cap_usd - attempt_spent,
+        ),
+    ];
+    if let Some(card) = lower(Some(terms.card_cap_usd), "card") {
+        left.push((
+            "the card run's spend cap",
+            card,
+            card - facts.run_other_usd - step_spent,
+        ));
+    }
+    if let Some(day) = lower(terms.day_cap_usd, "day") {
+        left.push(("the account's day spend cap", day, day - facts.account.day_usd));
+    }
+    if let Some(month) = lower(terms.month_cap_usd, "month") {
+        left.push(("the account's month spend cap", month, month - facts.account.month_usd));
+    }
+    let (name, cap, rest) =
+        left.into_iter()
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+            .unwrap_or(("the step's spend cap", 0.0, 0.0));
+    if !rest.is_finite() || rest <= 0.0 {
+        return Err(format!(
+            "{name} of ${cap:.2} is spent: no more of this step's turns are brokered. Owner action: raise it under \
+             [custody.providers.<id>.production] or the account's spend caps, or wait for the next day or month"
+        ));
+    }
+    Ok(rest)
 }
 
 impl ProviderTerms {
@@ -267,6 +384,11 @@ pub struct AttemptAccount {
     /// attempt is opened again and no turn of it is relayed. Not journaled: after a restart the journaled release
     /// mark refuses the turn first.
     pub closed: bool,
+    /// A production attempt's custody provider and controller account (`None` for a replay): an attempt keeps both.
+    pub provider: Option<String>,
+    pub account: Option<String>,
+    /// The turns a production attempt has relayed.
+    pub turns: u64,
 }
 
 impl AttemptAccount {
@@ -316,9 +438,18 @@ impl AttemptAccount {
             .iter()
             .map(|(r, u)| (r.to_string(), u.clone()))
             .collect();
-        json!({"open_cap_usd": self.open_cap_usd, "spent_usd": self.spent_usd, "requests": self.requests,
+        let mut out = json!({"open_cap_usd": self.open_cap_usd, "spent_usd": self.spent_usd, "requests": self.requests,
             "input_tokens": self.input_tokens, "output_tokens": self.output_tokens, "capped": self.capped,
-            "sessions": self.sessions, "ended_at_us": self.ended_at_us, "replicates": replicates})
+            "sessions": self.sessions, "ended_at_us": self.ended_at_us, "replicates": replicates});
+        // A production attempt names its provider and account (the domain moves the account's ledger by the record)
+        // and how many turns it relayed.
+        if let Some(account) = &self.account {
+            out["kind"] = json!("production");
+            out["provider"] = json!(self.provider);
+            out["account"] = json!(account);
+            out["turns"] = json!(self.turns);
+        }
+        out
     }
 
     /// The account of `attempt` journaled on the replay step `doc`, if it holds a well-formed one. A cost that is not
@@ -354,6 +485,9 @@ impl AttemptAccount {
             ended_at_us: a.get("ended_at_us").and_then(Value::as_i64),
             replicates,
             closed: false,
+            provider: a.get("provider").and_then(Value::as_str).map(str::to_string),
+            account: a.get("account").and_then(Value::as_str).map(str::to_string),
+            turns: count("turns"),
         })
     }
 }
@@ -415,6 +549,81 @@ pub trait ReplaySource: Send + Sync {
     fn journaled(&self, attempt: &AttemptRef) -> Option<AttemptAccount>;
     /// Journals the attempt's account (`kordlet_domain::command::system::Cmd::RecordReplaySpend`, actor `custody`).
     fn record(&self, attempt: &AttemptRef, account: &AttemptAccount) -> Result<(), String>;
+    /// The running API-loop production attempts (`kordlet_domain::command::system::brokered_step`): their sessions stay
+    /// open while they run. None by default.
+    fn running_production(&self) -> Vec<AttemptRef> {
+        Vec::new()
+    }
+    /// What the caps of a production lease of `attempt`, charged to `account`, read from the journal; `None` unless a
+    /// production step is running at that attempt. None by default.
+    fn production_facts(&self, attempt: &AttemptRef, account: &str) -> Option<ProductionFacts> {
+        let _ = (attempt, account);
+        None
+    }
+}
+
+/// What a step's custody records charge, all attempts but `skip`.
+fn charged_by(doc: &Value, skip: Option<i64>) -> f64 {
+    doc.get(kordlet_domain::command::system::CUSTODY_SPEND_FIELD)
+        .and_then(Value::as_object)
+        .map(|records| {
+            records
+                .iter()
+                .filter(|(attempt, _)| skip.is_none_or(|s| attempt.parse::<i64>().ok() != Some(s)))
+                .map(|(_, record)| kordlet_domain::command::system::charged_of(record))
+                .sum()
+        })
+        .unwrap_or(0.0)
+}
+
+/// The running API-loop production attempts of `view`.
+pub fn running_production(view: &dyn View) -> Vec<AttemptRef> {
+    view.running_steps()
+        .into_iter()
+        .filter(|s| kordlet_domain::command::system::brokered_step(&s.to_v1()))
+        .map(|s| AttemptRef {
+            step_id: s.id().to_string(),
+            attempt: s.attempt(),
+        })
+        .collect()
+}
+
+/// What the caps of a production lease of `attempt` charged to `account` read from `view` at `now`: what the step's
+/// other attempts and its run's other steps charge, the account's ledger and its own dollar caps. `None` unless the
+/// step is a running API-loop production step at that attempt.
+pub fn production_facts(
+    view: &dyn View,
+    attempt: &AttemptRef,
+    account: &str,
+    now: kordlet_types::TsUs,
+) -> Option<ProductionFacts> {
+    let step = view.step(&attempt.step_id)?;
+    let doc = step.to_v1();
+    let running = step.status() == Some(kordlet_domain::entities::step::StepStatus::Running);
+    if !running || step.attempt() != attempt.attempt || !kordlet_domain::command::system::brokered_step(&doc) {
+        return None;
+    }
+    let run_other_usd = view
+        .steps_of_run(step.run_id())
+        .iter()
+        .filter(|s| s.id() != step.id())
+        .map(|s| charged_by(&s.to_v1(), None))
+        .sum();
+    let account_caps = view
+        .entity(kordlet_domain::entities::account::KIND, account)
+        .and_then(|a| a.get("spend_caps").and_then(Value::as_object).cloned())
+        .map(|caps| {
+            caps.into_iter()
+                .filter_map(|(k, v)| Some((k, v.as_f64().filter(|c| c.is_finite() && *c >= 0.0)?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ProductionFacts {
+        step_other_usd: charged_by(&doc, Some(attempt.attempt)),
+        run_other_usd,
+        account: kordlet_domain::command::system::account_spend(view, account, now),
+        account_caps,
+    })
 }
 
 /// How long a spend record waits for the writer.
@@ -477,6 +686,19 @@ impl ReplaySource for Live {
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err("the writer did not answer in time".into()),
         }
+    }
+
+    fn running_production(&self) -> Vec<AttemptRef> {
+        running_production(&*self.handle.live())
+    }
+
+    fn production_facts(&self, attempt: &AttemptRef, account: &str) -> Option<ProductionFacts> {
+        production_facts(
+            &*self.handle.live(),
+            attempt,
+            account,
+            kordlet_types::TsUs(self.now_us()),
+        )
     }
 }
 
@@ -601,6 +823,21 @@ impl FxSessions {
         if terms.spend_cap_usd <= 0.0 {
             return Err("the attempt's spend cap is spent".into());
         }
+        self.open_session(attempt, &terms, &boot_id, None, &ended)
+    }
+
+    /// Opens `attempt`'s session with a lease of `terms` (clamped already) in the custody process of start `boot_id`,
+    /// unless it is open; `production` names a production attempt's provider and account, which its account takes
+    /// before the record is journaled. `ended` refuses an attempt (or replicate) that ended meanwhile, checked under
+    /// the lock before the open and again after it.
+    fn open_session(
+        &self,
+        attempt: &AttemptRef,
+        terms: &Terms,
+        boot_id: &str,
+        production: Option<(&str, &str)>,
+        ended: &dyn Fn(&AttemptAccount) -> bool,
+    ) -> Result<(), String> {
         // Counted at its whole cap, and journaled so, before it is opened: a session fx opened but did not report,
         // or one a restart forgot, is never free.
         let cap = terms.spend_cap_usd;
@@ -612,6 +849,10 @@ impl FxSessions {
             }
             if account.open_cap_usd.is_some() {
                 return Ok(());
+            }
+            if let Some((provider, name)) = production {
+                account.provider = Some(provider.to_string());
+                account.account = Some(name.to_string());
             }
             account.open_cap_usd = Some(cap);
             account.sessions += 1;
@@ -630,9 +871,9 @@ impl FxSessions {
             &self.grant,
             self.isolation(),
             attempt,
-            &terms,
+            terms,
             self.now_us(),
-            Some(&boot_id),
+            Some(boot_id),
         );
         if let Err(why) = opened {
             // Ending it settles it: at its usage if fx holds it after all, at its whole cap if fx did not answer.
@@ -772,21 +1013,139 @@ impl FxSessions {
             .map_or(0.0, AttemptAccount::charged_usd)
     }
 
+    /// The production terms of custody provider `id`, or why it carries no production turn (naming the owner action).
+    fn production_terms(&self, id: &str) -> Result<(&ProviderTerms, &ProductionTerms), String> {
+        let provider = self.config.providers.get(id).ok_or_else(|| {
+            format!(
+                "the controller has no custody provider `{id}`. Owner action: add [custody.providers.{id}] with its \
+                 slot, price and models, and its [custody.providers.{id}.production] terms, or name a configured \
+                 provider in the worker's custody_provider"
+            )
+        })?;
+        let production = provider.production.as_ref().ok_or_else(|| {
+            format!(
+                "custody provider `{id}` carries no production turns. Owner action: add \
+                 [custody.providers.{id}.production] with the account its spend is recorded against"
+            )
+        })?;
+        Ok((provider, production))
+    }
+
+    /// Whether production turns of `model` through custody provider `provider` could be brokered now, checked without
+    /// a model turn (a worker attests its brokered route with it: no key is lent before a step is claimed): custody
+    /// isolated, the provider's production terms, the model on its allowlist, and the custody process answering. The
+    /// reason names the owner action when not.
+    pub fn production_ready(&self, provider: &str, model: &str) -> Result<(), String> {
+        if self.isolation() != kordlet_secrets::custody::CustodyIsolation::Isolated {
+            return Err(SHARED_CUSTODY_REFUSAL.into());
+        }
+        let (terms, _) = self.production_terms(provider)?;
+        if !terms.models.iter().any(|m| m == model) {
+            return Err(format!(
+                "custody provider `{provider}` does not allow model `{model}`. Owner action: add it to \
+                 [custody.providers.{provider}] models, or enroll an allowed model"
+            ));
+        }
+        self.check_boot()
+            .map(|_| ())
+            .ok_or_else(|| "the custody process could not be reached".to_string())
+    }
+
+    /// Opens `attempt`'s production session through custody provider `provider_id` unless it is open: only for a
+    /// running API-loop production step at that attempt, only while custody is isolated, with a lease of the
+    /// provider's whole model allowlist and the lowest of what is left of the caps ([`production_cap`]). An attempt
+    /// keeps the provider its first session named.
+    pub fn ensure_production(&self, attempt: &AttemptRef, provider_id: &str) -> Result<(), String> {
+        if self.isolation() != kordlet_secrets::custody::CustodyIsolation::Isolated {
+            return Err(SHARED_CUSTODY_REFUSAL.into());
+        }
+        let (provider, production) = self.production_terms(provider_id)?;
+        let boot_id = self.check_boot().ok_or("the custody process could not be reached")?;
+        self.load(attempt);
+        let spent = {
+            let accounts = self.accounts();
+            match accounts.attempts.get(attempt) {
+                Some(a) if a.provider.as_deref().is_some_and(|p| p != provider_id) => {
+                    return Err("the attempt's turns go through another custody provider".into());
+                }
+                Some(a) if a.open_cap_usd.is_some() => return Ok(()),
+                Some(a) => a.spent_usd,
+                None => 0.0,
+            }
+        };
+        let facts = self
+            .source
+            .production_facts(attempt, &production.account)
+            .ok_or("no API-loop production step is running at this attempt")?;
+        let cap = production_cap(provider, production, &facts, spent)?;
+        let terms = Terms {
+            provider: provider_id.to_string(),
+            models: provider.models.clone(),
+            spend_cap_usd: cap,
+        };
+        let never = |_: &AttemptAccount| false;
+        self.open_session(
+            attempt,
+            &terms,
+            &boot_id,
+            Some((provider_id, &production.account)),
+            &never,
+        )
+    }
+
+    /// Relays one turn of a production attempt through custody provider `provider`: its session opened first
+    /// ([`FxSessions::ensure_production`]), the attempt's turn budget counted (at most the provider's `max_turns`),
+    /// and the turn's body (no key) handed to the custody process, which attaches the key, checks the model and the
+    /// spend cap, calls the provider and answers (`{ok, response, usage}` or `{ok: false, error}`), waiting at most
+    /// `wait`. `Err` is a refusal before anything reached the custody process, in plain words.
+    pub fn production_turn(
+        &self,
+        attempt: &AttemptRef,
+        provider: &str,
+        body: &Value,
+        wait: Duration,
+    ) -> Result<Value, String> {
+        self.ensure_production(attempt, provider)?;
+        let (_, production) = self.production_terms(provider)?;
+        let max = u64::from(production.max_turns);
+        {
+            let mut accounts = self.accounts();
+            let account = accounts.attempts.entry(attempt.clone()).or_default();
+            if account.turns >= max {
+                return Err(format!(
+                    "the step's turn budget of {max} relayed model turns is used. Owner action: raise max_turns under \
+                     [custody.providers.{provider}.production], or split the work into smaller cards"
+                ));
+            }
+            account.turns += 1;
+        }
+        use kordlet_exec::apiloop::transport::TurnRelay as _;
+        kordlet_exec::apiloop::transport::FxTurns {
+            endpoint: kordlet_net::ipc::Endpoint::Unix(self.config.fx_socket.clone()),
+            session: kordlet_exec::broker::session_for(attempt),
+            attempt: attempt.clone(),
+        }
+        .turn(body, wait)
+    }
+
     /// One sweep: ends the open sessions that are no longer running (all of them when custody is not isolated) and
-    /// those whose `end` was not answered before, then opens the running replay attempts' sessions.
+    /// those whose `end` was not answered before, then opens the running replay attempts' sessions. A production
+    /// attempt's session stays open while its step runs at that attempt; it is opened by its first turn only.
     pub fn sweep(&self) {
         self.check_boot();
         let running = self.source.running();
         for (attempt, _) in &running {
             self.load(attempt);
         }
+        let production = self.source.running_production();
         let isolated = self.isolation() == kordlet_secrets::custody::CustodyIsolation::Isolated;
         let gone: Vec<AttemptRef> = self
             .accounts()
             .attempts
             .iter()
             .filter(|(r, a)| {
-                a.open_cap_usd.is_some() && (a.ending || !isolated || !running.iter().any(|(x, _)| x == *r))
+                let runs = running.iter().any(|(x, _)| x == *r) || production.contains(r);
+                a.open_cap_usd.is_some() && (a.ending || !isolated || !runs)
             })
             .map(|(r, _)| r.clone())
             .collect();
@@ -901,6 +1260,7 @@ mod tests {
                     },
                     max_spend_cap_usd: 1.0,
                     models: vec!["small".into(), "large".into()],
+                    production: None,
                 },
             )]),
         }
@@ -1094,6 +1454,8 @@ mod tests {
                                 fx.open.lock().unwrap().clone()
                             }
                             Some("end") => fx.end.lock().unwrap().clone(),
+                            Some("turn") => json!({"ok": true, "response": {"choices": []},
+                                "usage": {"requests": 1, "input_tokens": 3, "output_tokens": 2, "cost_usd": 0.01}}),
                             _ => json!({"ok": false, "error": "unknown"}),
                         }
                     },
@@ -1122,6 +1484,9 @@ mod tests {
         journal: Mutex<std::collections::HashMap<AttemptRef, Value>>,
         /// Whether a record is refused (the writer did not answer).
         refuse_records: std::sync::atomic::AtomicBool,
+        /// The running API-loop production attempts, and what their caps read.
+        production: Mutex<Vec<AttemptRef>>,
+        facts: Mutex<ProductionFacts>,
     }
 
     impl ReplaySource for Arc<Source> {
@@ -1155,6 +1520,19 @@ mod tests {
         fn now_us(&self) -> i64 {
             self.now.load(std::sync::atomic::Ordering::SeqCst)
         }
+
+        fn running_production(&self) -> Vec<AttemptRef> {
+            self.production.lock().unwrap().clone()
+        }
+
+        fn production_facts(&self, attempt: &AttemptRef, account: &str) -> Option<ProductionFacts> {
+            assert_eq!(account, "metered-p", "the provider's account");
+            self.production
+                .lock()
+                .unwrap()
+                .contains(attempt)
+                .then(|| self.facts.lock().unwrap().clone())
+        }
     }
 
     struct Rig {
@@ -1187,6 +1565,8 @@ mod tests {
                 now: 1_800_000_000_000_000.into(),
                 journal: Default::default(),
                 refuse_records: false.into(),
+                production: Mutex::new(Vec::new()),
+                facts: Mutex::new(ProductionFacts::default()),
             });
             let sessions = FxSessions::new(
                 config.clone(),
@@ -1519,5 +1899,246 @@ mod tests {
             assert!(rig.sessions.ensure_for(&attempt(), replicate).is_err(), "{replicate:?}");
         }
         assert_eq!(rig.fx.ops("open").len(), opens, "nothing reopened");
+    }
+
+    /// Production terms of provider `p`: the account `metered-p`, a step cap of $2, a card run cap of $3, a day cap of
+    /// $0.8 and two turns an attempt.
+    fn production() -> ProductionTerms {
+        ProductionTerms {
+            account: "metered-p".into(),
+            step_cap_usd: 2.0,
+            card_cap_usd: 3.0,
+            day_cap_usd: Some(0.8),
+            month_cap_usd: None,
+            max_turns: 2,
+        }
+    }
+
+    /// The rig's sessions again, provider `p` carrying production turns on `terms`; no replay runs.
+    fn with_production(rig: &Rig, terms: Option<ProductionTerms>) -> FxSessions {
+        let mut config = rig.config.clone();
+        config.providers.get_mut("p").unwrap().production = terms;
+        rig.source.running.lock().unwrap().clear();
+        rig.source.production.lock().unwrap().push(attempt());
+        FxSessions::new(config, kordlet_testkit::sut::test_grant(), Box::new(rig.source.clone()))
+    }
+
+    // A production lease gets the lowest of what is left of each cap: the step's (its other attempts and this one),
+    // the attempt's, the card run's (the account's own card cap when lower), the account's day and month; a cap that
+    // is spent is named, with the owner's action.
+    #[test]
+    fn a_production_lease_gets_the_lowest_cap_left() {
+        let rig = Rig::new();
+        let provider = rig.config.providers["p"].clone();
+        let terms = production();
+        let none = ProductionFacts::default();
+        assert_eq!(production_cap(&provider, &terms, &none, 0.0).unwrap(), 0.8, "the day's");
+        let caps = ProductionFacts {
+            account_caps: BTreeMap::from([("day".to_string(), 0.6), ("card".to_string(), 0.4)]),
+            ..ProductionFacts::default()
+        };
+        assert!(
+            (production_cap(&provider, &terms, &caps, 0.0).unwrap() - 0.4).abs() < 1e-9,
+            "the account's card cap"
+        );
+        let spent = ProductionFacts {
+            step_other_usd: 1.7,
+            ..ProductionFacts::default()
+        };
+        assert!((production_cap(&provider, &terms, &spent, 0.1).unwrap() - 0.2).abs() < 1e-9);
+        let why = production_cap(&provider, &terms, &spent, 0.3).unwrap_err();
+        assert!(
+            why.contains("the step's spend cap of $2.00 is spent") && why.contains("Owner action"),
+            "{why}"
+        );
+        let day = ProductionFacts {
+            account: kordlet_domain::command::system::AccountSpend {
+                day_usd: 0.8,
+                month_usd: 0.8,
+                total_usd: 5.0,
+            },
+            ..ProductionFacts::default()
+        };
+        assert!(
+            production_cap(&provider, &terms, &day, 0.0)
+                .unwrap_err()
+                .contains("day spend cap")
+        );
+        let run = ProductionFacts {
+            run_other_usd: 3.0,
+            ..ProductionFacts::default()
+        };
+        assert!(
+            production_cap(&provider, &terms, &run, 0.0)
+                .unwrap_err()
+                .contains("card run's spend cap")
+        );
+    }
+
+    // A production attempt's session is opened by its first turn, not by the sweep, through the provider the worker
+    // names: journaled at its whole cap with its account first, leased the provider's model allowlist and the lowest
+    // cap left; each turn goes to fx for that attempt's session with no key, at most `max_turns` of them. It stays open
+    // while the step runs, and once it stops the sweep ends it and settles it at what fx counted, turns included.
+    #[test]
+    fn a_production_attempts_session_is_opened_by_its_first_turn_and_settled_when_the_step_stops() {
+        let rig = Rig::new();
+        let sessions = with_production(&rig, Some(production()));
+        sessions.sweep();
+        assert!(rig.fx.ops("open").is_empty(), "the sweep opens no production session");
+        let body = json!({"model": "small", "messages": []});
+        let answer = sessions
+            .production_turn(&attempt(), "p", &body, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(answer["ok"], true, "{answer}");
+        let lease = rig.lease(0);
+        assert_eq!(lease.spend_cap_usd, 0.8);
+        assert_eq!(lease.models, vec!["small".to_string(), "large".to_string()]);
+        assert_eq!(lease.session_id, kordlet_exec::broker::session_for(&attempt()));
+        let turn = &rig.fx.ops("turn")[0];
+        assert_eq!(turn["session"], kordlet_exec::broker::session_for(&attempt()));
+        assert_eq!(turn["attempt"], json!({"step_id": "job-1", "attempt": 2}));
+        assert_eq!(turn["body"], body);
+        assert!(!turn.to_string().contains(CANARY), "no key in a turn");
+        let record = rig.source.journal.lock().unwrap()[&attempt()].clone();
+        assert_eq!(
+            (
+                record["kind"].clone(),
+                record["account"].clone(),
+                record["provider"].clone()
+            ),
+            (json!("production"), json!("metered-p"), json!("p"))
+        );
+        assert_eq!(record["open_cap_usd"], 0.8);
+        sessions.sweep();
+        assert!(rig.fx.ops("end").is_empty(), "open while the step runs");
+        sessions
+            .production_turn(&attempt(), "p", &body, Duration::from_secs(5))
+            .unwrap();
+        let why = sessions
+            .production_turn(&attempt(), "p", &body, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(why.contains("turn budget of 2"), "{why}");
+        assert_eq!(rig.fx.ops("turn").len(), 2);
+        assert_eq!(rig.fx.ops("open").len(), 1, "opened once");
+        rig.source.production.lock().unwrap().clear();
+        sessions.sweep();
+        assert_eq!(rig.fx.ops("end").len(), 1);
+        let record = rig.source.journal.lock().unwrap()[&attempt()].clone();
+        assert_eq!(
+            (
+                record["spent_usd"].clone(),
+                record["open_cap_usd"].clone(),
+                record["turns"].clone()
+            ),
+            (json!(0.1), Value::Null, json!(2))
+        );
+    }
+
+    // No production turn is brokered on shared custody, through a provider the controller does not know or that has
+    // no production terms, for a step that is not a running production step, or once a cap is spent; each refusal is
+    // in plain words, the custody ones naming the owner's action. The readiness check says the same without a turn,
+    // and checks the model against the allowlist.
+    #[test]
+    fn a_production_turn_is_refused_with_the_owner_action() {
+        let rig = Rig::new();
+        let body = json!({"model": "small", "messages": []});
+        let wait = Duration::from_secs(5);
+        let off = with_production(&rig, None);
+        let why = off.production_turn(&attempt(), "p", &body, wait).unwrap_err();
+        assert!(
+            why.contains("[custody.providers.p.production]") && why.contains("Owner action"),
+            "{why}"
+        );
+        assert!(off.production_ready("p", "small").is_err());
+        let sessions = with_production(&rig, Some(production()));
+        assert!(sessions.production_ready("p", "small").is_ok());
+        assert!(
+            sessions
+                .production_ready("p", "huge")
+                .unwrap_err()
+                .contains("does not allow model")
+        );
+        let why = sessions.production_turn(&attempt(), "q", &body, wait).unwrap_err();
+        assert!(
+            why.contains("no custody provider `q`") && why.contains("Owner action"),
+            "{why}"
+        );
+        let other = AttemptRef {
+            step_id: "job-9".into(),
+            attempt: 1,
+        };
+        assert!(
+            sessions
+                .production_turn(&other, "p", &body, wait)
+                .unwrap_err()
+                .contains("no API-loop production")
+        );
+        rig.source.facts.lock().unwrap().step_other_usd = 2.0;
+        assert!(
+            sessions
+                .production_turn(&attempt(), "p", &body, wait)
+                .unwrap_err()
+                .contains("spend cap")
+        );
+        rig.source.facts.lock().unwrap().step_other_usd = 0.0;
+        rig.source.isolated.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            sessions.production_turn(&attempt(), "p", &body, wait).unwrap_err(),
+            SHARED_CUSTODY_REFUSAL
+        );
+        assert_eq!(
+            sessions.production_ready("p", "small").unwrap_err(),
+            SHARED_CUSTODY_REFUSAL
+        );
+        assert!(SHARED_CUSTODY_REFUSAL.contains("Owner action") && NO_CUSTODY_REFUSAL.contains("Owner action"));
+        assert!(
+            rig.fx.ops("open").is_empty() && rig.fx.ops("turn").is_empty(),
+            "nothing reached fx"
+        );
+    }
+
+    // What a production lease's caps read from the journal: the step's other attempts, its run's other steps, the
+    // account's ledger and its own caps; nothing for a step that is not a running API-loop production step.
+    #[test]
+    fn the_production_facts_are_read_from_the_journal() {
+        let mut view = kordlet_domain::view::MemView::new();
+        let step = |id: &str, harness: &str, status: &str, attempt: i64, spend: Value| {
+            kordlet_domain::entities::step::Step::from_v1(&json!({"id": id, "run_id": "run-1", "project": "demo",
+                "stage": "implement", "status": status, "attempt": attempt, "harness": harness,
+                kordlet_domain::command::system::CUSTODY_SPEND_FIELD: spend}))
+            .unwrap()
+        };
+        view.put(&step(
+            "job-1",
+            "api-loop",
+            "running",
+            2,
+            json!({"1": {"spent_usd": 0.5}, "2": {"spent_usd": 0.0, "open_cap_usd": 1.0}}),
+        ));
+        view.put(&step(
+            "job-2",
+            "api-loop",
+            "succeeded",
+            1,
+            json!({"1": {"spent_usd": 0.25}}),
+        ));
+        view.put(&step("job-3", "codex", "running", 1, json!({})));
+        let now = kordlet_types::TsUs(1_800_000_000_000_000);
+        let facts = production_facts(&view, &attempt(), "metered-p", now).unwrap();
+        assert_eq!((facts.step_other_usd, facts.run_other_usd), (0.5, 0.25));
+        assert_eq!(running_production(&view), vec![attempt()]);
+        let codex = AttemptRef {
+            step_id: "job-3".into(),
+            attempt: 1,
+        };
+        assert!(production_facts(&view, &codex, "metered-p", now).is_none());
+        let stale = AttemptRef {
+            step_id: "job-1".into(),
+            attempt: 1,
+        };
+        assert!(
+            production_facts(&view, &stale, "metered-p", now).is_none(),
+            "not its current attempt"
+        );
     }
 }

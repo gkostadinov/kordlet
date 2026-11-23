@@ -85,6 +85,42 @@ fn bad(key: impl Into<String>, message: impl Into<String>) -> ConfigError {
     }
 }
 
+/// A provider's production terms (`[custody.providers.<id>.production]`), checked: an account name, caps that are
+/// dollars from 0 to 10,000, and 1 to 60 turns.
+fn production_terms(
+    key: &str,
+    raw: &RawCustodyProduction,
+) -> Result<kordlet_controller::fx_sessions::ProductionTerms, ConfigError> {
+    use kordlet_controller::fx_sessions::{DEFAULT_CARD_CAP_USD, DEFAULT_MAX_TURNS, DEFAULT_STEP_CAP_USD};
+    let account = raw.account.trim();
+    if account.is_empty() || account.len() > 128 || account.chars().any(char::is_whitespace) {
+        return Err(bad(
+            format!("{key}.account"),
+            "names the controller account the spend is recorded against",
+        ));
+    }
+    let money = |name: &str, value: Option<f64>| -> Result<Option<f64>, ConfigError> {
+        match value {
+            Some(v) if !(v.is_finite() && (0.0..=10_000.0).contains(&v)) => {
+                Err(bad(format!("{key}.{name}"), "must be between 0 and 10000 dollars"))
+            }
+            v => Ok(v),
+        }
+    };
+    let max_turns = raw.max_turns.unwrap_or(DEFAULT_MAX_TURNS);
+    if !(1..=DEFAULT_MAX_TURNS).contains(&max_turns) {
+        return Err(bad(format!("{key}.max_turns"), "must be between 1 and 60"));
+    }
+    Ok(kordlet_controller::fx_sessions::ProductionTerms {
+        account: account.to_string(),
+        step_cap_usd: money("step_cap_usd", raw.step_cap_usd)?.unwrap_or(DEFAULT_STEP_CAP_USD),
+        card_cap_usd: money("card_cap_usd", raw.card_cap_usd)?.unwrap_or(DEFAULT_CARD_CAP_USD),
+        day_cap_usd: money("day_cap_usd", raw.day_cap_usd)?,
+        month_cap_usd: money("month_cap_usd", raw.month_cap_usd)?,
+        max_turns,
+    })
+}
+
 /// What a command reports when it fails: one line that names no secret.
 #[derive(Debug)]
 pub struct Failure(pub String);
@@ -289,8 +325,9 @@ impl Default for RawAuth {
 }
 
 /// `[custody]`. The custody process (`kordlet fx`) runs on the controller's host as the controller's own OS user, which
-/// no agent runs as. A worker's brokered model turns (candidate replays) are relayed to it over its control socket,
-/// and only while the controller's custody isolation fact is `isolated`; without `fx_socket` they are not relayed. The
+/// no agent runs as. A worker's brokered model turns (candidate replays, and production steps on the `api-loop` harness
+/// through a provider with production terms) are relayed to it over its control socket, and only while the
+/// controller's custody isolation fact is `isolated`; without `fx_socket` they are not relayed. The
 /// custody process also holds the fleet release key and the permit key (`kordlet admin custody`), and signs fleet
 /// releases and permits over the same socket.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -310,7 +347,8 @@ struct RawCustody {
     /// The custody store the controller reads metered provider keys from (a directory of private files). Required with
     /// `fx_seal_key`.
     store_dir: Option<PathBuf>,
-    /// Each metered provider a replay may use, by id: the custody slot its key is in and its models' price.
+    /// Each metered provider a replay (or, with its production terms, a production step) may use, by id: the custody
+    /// slot its key is in and its models' price.
     providers: BTreeMap<String, RawCustodyProvider>,
     /// The OS user ids agent enrollments run as on this host. Optional: unset, the controller's own user counts as
     /// one (a worker may run beside it as the same user), so its custody store is never isolated. Set it only when
@@ -333,8 +371,37 @@ struct RawCustodyProvider {
     /// clamped to it.
     max_spend_cap_usd: f64,
     /// The models a replay's lease may name; the others a replay asks for are dropped, and a replay left with none
-    /// is not leased a key.
+    /// is not leased a key. A production step's lease names all of them.
     models: Vec<String>,
+    /// Production steps on the `api-loop` harness may send their turns through this provider. Optional: without it
+    /// the provider carries replays only.
+    #[serde(default)]
+    production: Option<RawCustodyProduction>,
+}
+
+/// `[custody.providers.<id>.production]`: what production steps on the `api-loop` harness of a worker that names this
+/// provider (`custody_provider`) may spend through it. Each lease gets the lowest of what is left of these caps (and
+/// of the account's own `card`, `day` and `month` caps, when the journal defines the account with lower ones).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawCustodyProduction {
+    /// The controller account their spend is recorded against (`accounts` of the controller configuration).
+    account: String,
+    /// The most one step spends across all its attempts, in dollars (default 5).
+    #[serde(default)]
+    step_cap_usd: Option<f64>,
+    /// The most one card run spends on brokered turns across all its steps, in dollars (default 25).
+    #[serde(default)]
+    card_cap_usd: Option<f64>,
+    /// The most the account spends on brokered turns per UTC day, in dollars. Optional.
+    #[serde(default)]
+    day_cap_usd: Option<f64>,
+    /// The most the account spends on brokered turns per UTC month, in dollars. Optional.
+    #[serde(default)]
+    month_cap_usd: Option<f64>,
+    /// The most turns one attempt relays (1 to 60, default 60).
+    #[serde(default)]
+    max_turns: Option<u32>,
 }
 
 impl Default for RawCustody {
@@ -1137,6 +1204,10 @@ impl Kordlet {
             if p.models.is_empty() || p.models.iter().any(|m| m.is_empty() || m.len() > 200) {
                 return Err(bad(format!("{key}.models"), "lists the model names a replay may use"));
             }
+            let production = match &p.production {
+                None => None,
+                Some(t) => Some(production_terms(&format!("{key}.production"), t)?),
+            };
             providers.insert(
                 id.clone(),
                 kordlet_controller::fx_sessions::ProviderTerms {
@@ -1144,6 +1215,7 @@ impl Kordlet {
                     price,
                     max_spend_cap_usd: p.max_spend_cap_usd,
                     models: p.models.clone(),
+                    production,
                 },
             );
         }
@@ -1620,6 +1692,63 @@ mod tests {
             full.replace("models = [\"small\"]", "models = []"),
             full.replace("slot = \"metered/p\"", "slot = \"../p\""),
             full.replace("store_dir = \"custody\"\n", ""),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    // P5-04: a custody provider carries production turns only with its production table, which names the account
+    // its spend is recorded against; the caps default to $5 a step and $25 a card run, 60 turns an attempt, and no
+    // day or month cap of its own. Bad values are refused at load.
+    #[test]
+    fn a_custody_providers_production_terms_are_off_by_default_and_checked() {
+        let key = kordlet_secrets::seal::OpenKey::from_bytes([5; 32]).seal_key().to_hex();
+        let full = format!(
+            "{}[custody]\nfx_socket = \"run/fx.sock\"\nfx_seal_key = \"{key}\"\nstore_dir = \"custody\"\n\
+             [custody.providers.p]\nslot = \"metered/p\"\nusd_per_mtok_in = 0.5\nusd_per_mtok_out = 2.0\n\
+             max_spend_cap_usd = 5.0\nmodels = [\"small\"]\n",
+            minimal()
+        );
+        let off = parse(&full).expect("parses");
+        assert_eq!(off.custody.sessions.unwrap().providers["p"].production, None);
+        let on = format!("{full}[custody.providers.p.production]\naccount = \"metered-p\"\n");
+        let c = parse(&on).expect("parses");
+        let terms = c.custody.sessions.unwrap().providers["p"].production.clone().unwrap();
+        assert_eq!(
+            terms,
+            kordlet_controller::fx_sessions::ProductionTerms {
+                account: "metered-p".into(),
+                step_cap_usd: 5.0,
+                card_cap_usd: 25.0,
+                day_cap_usd: None,
+                month_cap_usd: None,
+                max_turns: 60,
+            }
+        );
+        let set = format!(
+            "{on}step_cap_usd = 1.5\ncard_cap_usd = 10.0\nday_cap_usd = 20.0\nmonth_cap_usd = 200.0\nmax_turns = 30\n"
+        );
+        let terms = parse(&set).unwrap().custody.sessions.unwrap().providers["p"]
+            .production
+            .clone()
+            .unwrap();
+        assert_eq!(
+            (
+                terms.step_cap_usd,
+                terms.card_cap_usd,
+                terms.day_cap_usd,
+                terms.month_cap_usd,
+                terms.max_turns
+            ),
+            (1.5, 10.0, Some(20.0), Some(200.0), 30)
+        );
+        for bad in [
+            format!("{full}[custody.providers.p.production]\nstep_cap_usd = 1.0\n"),
+            on.replace("account = \"metered-p\"", "account = \"\""),
+            format!("{on}step_cap_usd = -1.0\n"),
+            format!("{on}max_turns = 0\n"),
+            format!("{on}max_turns = 61\n"),
+            format!("{on}surprise = 1\n"),
         ] {
             assert!(parse(&bad).is_err(), "{bad}");
         }

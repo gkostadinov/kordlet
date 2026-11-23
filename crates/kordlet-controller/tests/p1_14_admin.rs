@@ -583,6 +583,7 @@ async fn the_eval_channel_queues_a_replay_and_reads_it_back() {
                 },
                 max_spend_cap_usd: 1.0,
                 models: vec!["small".into()],
+                production: None,
             },
         )]
         .into(),

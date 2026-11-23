@@ -1,0 +1,9 @@
+# Rust tests added by work package BROKER-PROD-01 (production api-loop steps on a metered provider through the controller's credential broker: the model-turn route relays a production step's turns bound to its lease, the custody sessions open its lease with the lowest cap left and record its spend against the step and the account, the worker's brokered enrollment names its custody provider and no key, and every refusal names the owner action), per crate. See docs/v2/providers.md and docs/v2/security.md.
+package = "BROKER-PROD-01"
+
+[added]
+kordlet-cli = 2
+kordlet-controller = 4
+kordlet-domain = 1
+kordlet-exec = 1
+kordlet-worker = 3

@@ -288,6 +288,7 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
             // No worktree: no lock records the session's processes.
             tree: None,
             job_id: job.id.clone(),
+            broker: None,
             confine: None,
             resume: None,
             env_allowlist: crate::execute::agent::job_env_allowlist(spec),

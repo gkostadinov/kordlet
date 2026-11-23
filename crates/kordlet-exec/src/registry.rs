@@ -315,6 +315,29 @@ pub struct ExecutorConfig {
     /// nothing is told.
     #[serde(skip)]
     pub on_spawn: SpawnObserver,
+    /// The attempt a brokered API-loop session's turns are relayed for (`crate::apiloop::transport::BrokeredModel`):
+    /// the step, its attempt and its lease token, which bind each turn to the worker's live lease at the controller.
+    /// Set by the worker from the claimed job, never from the enrollment file; `None` outside a job (an attestation).
+    #[serde(skip)]
+    pub broker: Option<BrokerBinding>,
+}
+
+/// The attempt a brokered session's turns are relayed for ([`ExecutorConfig::broker`]). The lease token is never
+/// printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BrokerBinding {
+    pub step_id: String,
+    pub attempt: i64,
+    pub lease_token: String,
+}
+
+impl std::fmt::Debug for BrokerBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrokerBinding")
+            .field("step_id", &self.step_id)
+            .field("attempt", &self.attempt)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What is told the leader of each process tree a session starts ([`ExecutorConfig::on_spawn`]); empty by default.
@@ -412,6 +435,7 @@ impl ExecutorConfig {
             kit_args: Vec::new(),
             token_deltas: false,
             on_spawn: SpawnObserver::default(),
+            broker: None,
         }
     }
 }

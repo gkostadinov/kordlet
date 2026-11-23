@@ -400,6 +400,23 @@ owner's approval. Under this topology:
   ended takes no more model turns. These marks are journaled on the step and decided in the one writer, so neither a
   race nor a controller restart releases an oracle twice.
 
+**Production steps on a metered provider.** A worker's `api-loop` enrollment may name a metered provider through the
+controller's credential broker (`custody_provider`); it then names no endpoint and no key file, and the worker refuses
+one that does. Its session's turns go up the worker channel to the controller's model-turn route of the step, bound to
+the step's live lease, its attempt and its lease token, before the lease's own deadline; one turn of an attempt and a
+few of a worker are in flight at once. The controller relays a turn only through a custody provider whose
+`[custody.providers.<id>.production]` terms the owner configured (off by default), only while custody is `isolated`,
+and only with a custody process configured; otherwise the turn and the worker's readiness check are refused with the
+reason and the owner's action, and nothing reaches the custody process. The attempt's lease names the provider's model
+allowlist and the lowest of what is left of the step's cap (all its attempts), the card run's cap (all its steps), the
+account's day and month caps (each also the account's own `spend_caps` when they are lower) and the provider's
+per-attempt `max_spend_cap_usd`; the custody process enforces it per turn, with every turn's worst case reserved before
+it is sent. An attempt relays at most `max_turns` turns. Each spend record names the controller account and is
+journaled before its lease opens (at its whole cap) and when it settles; the same decision moves the account's ledger
+(`custody_account_spend`), so a restart neither forgets a spend nor lends a cap twice. The key stays in the controller's
+custody store and the custody process: the worker sees only the turn's content, and the session's commands never see
+the key or the provider's address.
+
 **Candidate replays.** A replay runs only on a worker whose beat, at most a minute old, attests all of the following,
 and only while custody is `isolated`:
 

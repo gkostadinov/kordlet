@@ -643,6 +643,56 @@ fn the_micro_request_attests_a_reachable_route_only() {
     );
 }
 
+/// A broker relay that answers readiness as told and carries no turn.
+#[derive(Debug)]
+struct Readiness(Result<(), String>, Mutex<u32>);
+
+impl TurnRelay for Readiness {
+    fn turn(&self, _body: &Value, _wait: Duration) -> Result<Value, String> {
+        panic!("an attestation of a brokered route sends no turn");
+    }
+
+    fn ready(&self, _wait: Duration) -> Result<(), String> {
+        *self.1.lock().unwrap() += 1;
+        self.0.clone()
+    }
+}
+
+// P5-04: a brokered route has no key before a step is claimed, so it is attested by its relay's readiness (the
+// controller's broker for that provider and model) and sends no model turn; a refusal is the route's failure with the
+// owner's action.
+#[test]
+fn a_brokered_route_is_attested_by_its_relays_readiness_without_a_turn() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (spec, _) = provider("http://127.0.0.1:1", "anthropic-api", &["reader"]);
+    let attest = |relay: Arc<Readiness>| {
+        let route = ModelRoute::Brokered(BrokeredModel {
+            wire: Wire::Anthropic,
+            model: "small".into(),
+            max_tokens: 1024,
+            relay,
+            timeout: Duration::from_secs(5),
+        });
+        let mut exec = ApiLoop::new(options(spec.clone(), route, Arc::new(SystemRunner), false));
+        rt.block_on(exec.attest(&test_grant(), kordlet_exec::attest::AttestProbe))
+    };
+    let ready = Arc::new(Readiness(Ok(()), Mutex::new(0)));
+    assert!(attest(ready.clone()).is_ok());
+    assert_eq!(*ready.1.lock().unwrap(), 1);
+    let refused = Arc::new(Readiness(
+        Err(
+            "the credential broker refused the route: custody provider `p` carries no production turns. Owner \
+             action: add [custody.providers.p.production]"
+                .into(),
+        ),
+        Mutex::new(0),
+    ));
+    assert_eq!(attest(refused).unwrap_err().full_code(), "policy.scope_denied");
+}
+
 // A confined session's commands go through the sandbox helper under the session's profile, with the session's own
 // environment, in its workspace only.
 #[test]
@@ -724,6 +774,21 @@ fn failures_map_onto_the_closed_table_without_secrets() {
         (
             "the credential broker refused the turn: the session may not call model `x`",
             "model.not_available_on_account",
+        ),
+        (
+            "the credential broker refused the turn: the step's turn budget of 60 relayed model turns is used. \
+             Owner action: raise max_turns",
+            "policy.budget_exhausted",
+        ),
+        (
+            "the credential broker refused the turn: the card run's spend cap of $25.00 is spent: no more of this \
+             step's turns are brokered. Owner action: raise it",
+            "quota.spend_cap_reached",
+        ),
+        (
+            "the credential broker refused the route: the controller's custody is not isolated (shared_user). Owner \
+             action: run every agent as its own user",
+            "policy.scope_denied",
         ),
     ] {
         let code = failure_of(why, &[]);

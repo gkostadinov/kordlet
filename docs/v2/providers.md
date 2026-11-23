@@ -75,12 +75,12 @@ calls at once, a tool the stage does not offer, prose without a tool call) end t
 `model.output_invalid`. Each model turn reports its tokens (and its cost when the provider says) as the CLIs'
 sessions do, and the transcript shows the model's text and each tool call.
 
-It is off unless the owner enrolls it, and then on a local model only: the `openai-compatible` preset at cost basis
-`local`, on a server on this machine (`127.0.0.1` or `[::1]`) or a host on the owner's network allowed with
-`allow_http`. A metered provider's key never reaches a worker: such an enrollment is refused and not offered (the
-controller's credential broker relays candidate replays only so far). A key file, when the server needs one, is read
-by the worker process for each turn, must be the worker user's private file, and is denied to the session's commands
-by their profile. The stage's role must be in `roles_allowed`: the preset allows `reader` (answer) and none of the
+It is off unless the owner enrolls it. Reached directly, it runs on a local model only: the `openai-compatible` preset
+at cost basis `local`, on a server on this machine (`127.0.0.1` or `[::1]`) or a host on the owner's network allowed
+with `allow_http`. A metered provider's key never reaches a worker: an enrollment that names one with an endpoint or a
+key file is refused and not offered; it runs through the controller's credential broker instead (below). A key
+file, when the server needs one, is read by the worker process for each turn, must be the worker user's private file,
+and is denied to the session's commands by their profile. The stage's role must be in `roles_allowed`: the preset allows `reader` (answer) and none of the
 coding roles, which the owner adds one by one: `architect` (plan), `implementer` and `reviewer`. The worker offers the
 harness in its registration only when the enrollment is taken, and its route is attested by a real micro-request (one
 turn of at most 64 output tokens offering `finish` only), so it takes work only while the model answers.
@@ -96,6 +96,51 @@ max_turns = 40                              # optional, at most 60
 timeout_s = 120                             # optional: the longest one model turn may take
 max_tokens = 4096                           # optional: the output limit of a turn
 ```
+
+**A metered provider through the credential broker.** An enrollment that names `custody_provider` runs its turns
+through the controller: each turn goes up the worker's link v2 to the controller's model-turn route of the step,
+bound to the step's lease, and the controller relays it to its custody process (`kordlet fx`), which attaches the key
+from its custody store, checks the model and the spend cap, and calls the provider. The worker names no endpoint and no
+key file (an enrollment that does is refused), needs no egress to the provider, and sees only the turn's content. It
+needs link v2. Since no key is lent before a step is claimed, its route is attested by asking the controller whether it
+could broker the route now (custody isolated, the provider's production terms, the model on its allowlist, the custody
+process answering), with no model turn; the step's first turn is the model's own check.
+
+```toml
+[harnesses.api-loop]
+preset = "openrouter"                       # anthropic-api, openrouter or openai-compatible: the wire
+custody_provider = "openrouter"             # a [custody.providers.<id>] of the controller with production terms
+model = "vendor/coder-model"                # on that provider's models allowlist
+roles_allowed = ["reader", "reviewer", "implementer"]
+max_turns = 40                              # optional, at most 60
+```
+
+The controller relays production turns only where the owner turned them on for that provider, only while custody is
+`isolated`, and only with its custody process configured (`[custody] fx_socket`, `fx_config`, `fx_seal_key`,
+`store_dir`); otherwise each turn ends the session with the reason and the owner's action (`policy.scope_denied`).
+
+```toml
+# kordlet.toml (the controller)
+[custody.providers.openrouter]
+slot = "metered/openrouter"                 # the custody store's slot of the key
+usd_per_mtok_in = 0.5
+usd_per_mtok_out = 2.0
+max_spend_cap_usd = 5.0                     # the most one attempt may spend
+models = ["vendor/coder-model"]
+
+[custody.providers.openrouter.production]   # off unless present
+account = "openrouter-main"                 # the controller account the spend is recorded against
+step_cap_usd = 5.0                          # optional (default 5): one step, all its attempts
+card_cap_usd = 25.0                         # optional (default 25): one card run, all its steps
+day_cap_usd = 50.0                          # optional: the account per UTC day
+month_cap_usd = 500.0                       # optional: the account per UTC month
+max_turns = 60                              # optional (1 to 60): turns one attempt relays
+```
+
+Each attempt's lease gets the lowest of what is left of these caps (the account's own `card`, `day` and `month`
+`spend_caps` apply too when they are lower) and of `max_spend_cap_usd`; a spent cap ends the session with
+`quota.spend_cap_reached`, a used turn budget with `policy.budget_exhausted`. What each attempt spent is journaled on
+its step with its account, and the account's day, month and total move with it.
 
 A project takes it like omp and Paseo: name `api-loop` in its allowed agents or as its lead.
 

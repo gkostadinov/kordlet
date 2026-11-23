@@ -108,6 +108,9 @@ pub trait DriverFactory: Send + Sync {
 pub struct SystemDrivers {
     /// The `kordlet` binary that applies an OS profile.
     pub helper: PathBuf,
+    /// The worker's link v2 to its controller, which carries a brokered `api-loop` session's turns
+    /// ([`BrokerLink`]); `None` on a worker without link v2, where a brokered enrollment is never attested.
+    pub broker: Option<BrokerLink>,
 }
 
 impl DriverFactory for SystemDrivers {
@@ -143,7 +146,12 @@ impl DriverFactory for SystemDrivers {
             }
             API_LOOP => {
                 let settings = Value::Object(config.driver_settings.clone());
-                let route = api_loop_route(&settings)?;
+                let mut route = api_loop_route(&settings)?;
+                // A brokered route's turns go up the link to the controller, bound to the job's attempt and lease;
+                // outside a job (an attestation) the relay only asks the controller whether it could broker them.
+                if let (Some(custody), Some(link)) = (route.brokered.clone(), &self.broker) {
+                    route.relay = Some(link.relay(&custody, &route.provider.model, config.broker.as_ref()));
+                }
                 Ok(Box::new(api_loop_executor(route, config, sandbox, &self.helper)))
             }
             // The Paseo daemon runs the agent: the bridge is the only process Kordlet starts, and the driver refuses
@@ -246,7 +254,7 @@ pub const API_LOOP: &str = "api-loop";
 
 /// The keys of an `api-loop` enrollment that name its model provider (`kordlet_exec::apiloop::transport`'s keys), and
 /// `max_turns`.
-pub const API_LOOP_KEYS: [&str; 11] = [
+pub const API_LOOP_KEYS: [&str; 12] = [
     "preset",
     "endpoint",
     "model",
@@ -258,14 +266,18 @@ pub const API_LOOP_KEYS: [&str; 11] = [
     "max_tokens",
     "roles_allowed",
     "max_turns",
+    "custody_provider",
 ];
 
-/// What the worker refuses a metered provider with, naming what the owner can do.
-pub const METERED_REFUSAL: &str = "the api-loop harness on a worker runs on a local model only (preset \
-    openai-compatible, cost_basis local, an endpoint on this machine or one the owner allowed with allow_http): a \
-    metered provider's key reaches a worker only through the controller's credential broker, which relays candidate \
-    replays only so far. Owner action: point the enrollment at a local model server, or keep metered API-loop work on \
-    the controller's own roles";
+/// What the worker refuses a metered provider reached directly with, naming what the owner can do.
+pub const METERED_REFUSAL: &str = "the api-loop harness on a worker reaches a model directly only when it is local \
+    (preset openai-compatible, cost_basis local, an endpoint on this machine or one the owner allowed with \
+    allow_http): a metered provider's key never reaches a worker. Owner action: point the enrollment at a local model \
+    server, or run the metered provider through the controller's credential broker by naming its custody provider \
+    with custody_provider (and no endpoint or key_file)";
+
+/// The keys a brokered enrollment never names: the controller's custody process holds the provider's address and key.
+const BROKERED_REFUSED_KEYS: [&str; 4] = ["endpoint", "key_file", "loopback_unauthenticated", "allow_http"];
 
 /// An `api-loop` enrollment's model provider: the spec (its id is the preset's, its roles the enrollment's
 /// `roles_allowed`, the preset's when absent) and the transport settings.
@@ -274,6 +286,13 @@ pub struct ApiLoopRoute {
     pub spec: kordlet_exec::registry::ProviderSpec,
     pub provider: kordlet_exec::apiloop::transport::ApiProvider,
     pub max_turns: usize,
+    /// The controller's custody provider a brokered enrollment's turns go through (`custody_provider`); `None` for a
+    /// local model reached directly. A brokered route's `provider` holds only its wire, model and bounds: no address
+    /// and no key.
+    pub brokered: Option<String>,
+    /// The relay of a brokered route's turns, set by the driver factory from the worker's link ([`BrokerLink`]);
+    /// without one every turn and attestation is refused with the reason.
+    pub relay: Option<Arc<dyn kordlet_exec::apiloop::transport::TurnRelay>>,
 }
 
 /// The model provider an `api-loop` enrollment names, or why the worker refuses it. The provider is parsed as the
@@ -287,8 +306,14 @@ pub fn api_loop_route(settings: &Value) -> Result<ApiLoopRoute, String> {
     let Value::Object(map) = settings else {
         return Err("the api-loop enrollment must be a table".into());
     };
+    if map.contains_key("custody_provider") {
+        return brokered_route(map);
+    }
     let mut entry = serde_json::Map::new();
-    for key in API_LOOP_KEYS.iter().filter(|k| **k != "max_turns") {
+    for key in API_LOOP_KEYS
+        .iter()
+        .filter(|k| !matches!(**k, "max_turns" | "custody_provider"))
+    {
         if let Some(value) = map.get(*key) {
             entry.insert((*key).to_string(), value.clone());
         }
@@ -346,7 +371,277 @@ pub fn api_loop_route(settings: &Value) -> Result<ApiLoopRoute, String> {
         spec,
         provider,
         max_turns,
+        brokered: None,
+        relay: None,
     })
+}
+
+/// A brokered `api-loop` enrollment (P5-04): a metered preset's wire and model whose turns go through the
+/// controller's credential broker by the custody provider it names (`custody_provider`, a `[custody.providers.<id>]`
+/// of the controller with production terms). It names no endpoint, key file or plain-HTTP opt-in: the worker never
+/// holds the key or reaches the provider; the controller's custody process attaches the key, enforces the lease's
+/// model allowlist and spend cap, and calls the provider.
+fn brokered_route(map: &serde_json::Map<String, Value>) -> Result<ApiLoopRoute, String> {
+    use kordlet_exec::apiloop::transport::{self, Wire};
+    use kordlet_exec::registry::{CostBasis, ProviderKind, Role, Transport};
+    if let Some(key) = BROKERED_REFUSED_KEYS.iter().find(|k| map.contains_key(**k)) {
+        return Err(format!(
+            "a brokered api-loop enrollment names no {key}: the controller's custody process holds the provider's \
+             address and key. Owner action: remove {key} from the enrollment"
+        ));
+    }
+    let custody = map
+        .get("custody_provider")
+        .and_then(Value::as_str)
+        .filter(|c| {
+            !c.is_empty() && c.len() <= 128 && c.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_.".contains(ch))
+        })
+        .ok_or("api-loop custody_provider names a [custody.providers.<id>] of the controller")?
+        .to_string();
+    let preset_id = map
+        .get("preset")
+        .and_then(Value::as_str)
+        .ok_or("a brokered api-loop enrollment names its preset (anthropic-api, openrouter or openai-compatible)")?;
+    let mut spec = kordlet_exec::registry::presets()
+        .into_iter()
+        .find(|p| p.id == preset_id && p.driver == API_LOOP)
+        .ok_or("api-loop preset is not a known API-loop preset")?;
+    let wire = match spec.kind {
+        ProviderKind::ApiMessages => Wire::Anthropic,
+        ProviderKind::ApiChat => Wire::OpenAi,
+        _ => return Err("api-loop preset has no wire format the API loop speaks".into()),
+    };
+    if map.get("cost_basis").is_some_and(|c| c != "metered") {
+        return Err("a brokered api-loop enrollment is metered: its cost_basis is metered or absent".into());
+    }
+    let model = map
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|m| !m.trim().is_empty() && m.len() <= 200)
+        .ok_or("api-loop model is required")?
+        .to_string();
+    let number = |key: &str, high: u64, default: u64| -> Result<u64, String> {
+        match map.get(key) {
+            None => Ok(default),
+            Some(v) => v
+                .as_u64()
+                .filter(|n| (1..=high).contains(n))
+                .ok_or_else(|| format!("api-loop {key} must be a whole number from 1 to {high}")),
+        }
+    };
+    let timeout_s = number("timeout_s", transport::MAX_TIMEOUT_S, transport::DEFAULT_TIMEOUT_S)?;
+    let max_tokens = number(
+        "max_tokens",
+        u64::from(transport::MAX_MAX_TOKENS),
+        u64::from(transport::DEFAULT_MAX_TOKENS),
+    )? as u32;
+    if let Some(roles) = map.get("roles_allowed") {
+        let names = roles
+            .as_array()
+            .filter(|r| !r.is_empty())
+            .ok_or("api-loop roles_allowed must list at least one role")?;
+        let mut parsed = Vec::new();
+        for name in names {
+            let role = name
+                .as_str()
+                .and_then(|n| {
+                    Role::ALL
+                        .into_iter()
+                        .find(|r| kordlet_exec::apiloop::engine::role_name(*r) == n)
+                })
+                .ok_or("api-loop roles_allowed names a role that does not exist")?;
+            if !parsed.contains(&role) {
+                parsed.push(role);
+            }
+        }
+        spec.roles_allowed = parsed;
+    }
+    let max_turns = match map.get("max_turns") {
+        None => kordlet_exec::apiloop::engine::MAX_TURNS,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (1..=kordlet_exec::apiloop::engine::MAX_TURNS as u64).contains(n))
+            .ok_or_else(|| {
+                format!(
+                    "api-loop max_turns must be from 1 to {}",
+                    kordlet_exec::apiloop::engine::MAX_TURNS
+                )
+            })? as usize,
+    };
+    spec.cost_basis = CostBasis::Metered;
+    spec.transport = Transport::Https;
+    spec.allow_plain_http = false;
+    let provider = transport::ApiProvider {
+        id: spec.id.clone(),
+        wire,
+        url: String::new(),
+        model,
+        key_file: None,
+        allow_http: None,
+        timeout: Duration::from_secs(timeout_s),
+        max_tokens,
+        cost_basis: CostBasis::Metered,
+        account: None,
+    };
+    Ok(ApiLoopRoute {
+        spec,
+        provider,
+        max_turns,
+        brokered: Some(custody),
+        relay: None,
+    })
+}
+
+/// How a worker reaches its controller's credential broker (P5-04): its link v2 transport and its id. A brokered
+/// session's turns go to the controller's `model-turn` route of the job's step, bound to the attempt and its lease
+/// token ([`BrokerLink::relay`]); the controller relays them to its custody process, which holds the key. The worker
+/// needs no egress to the provider and never sees its address or key: only turn content passes.
+#[derive(Clone)]
+pub struct BrokerLink {
+    pub transport: Arc<dyn crate::link::LinkTransport>,
+    pub worker_id: String,
+}
+
+impl std::fmt::Debug for BrokerLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrokerLink")
+            .field("worker_id", &self.worker_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BrokerLink {
+    /// The relay of a brokered session of `model` through custody provider `custody`: bound to `binding`'s attempt in
+    /// a job, and outside one (an attestation) a readiness check that carries no turn.
+    pub fn relay(
+        &self,
+        custody: &str,
+        model: &str,
+        binding: Option<&kordlet_exec::registry::BrokerBinding>,
+    ) -> Arc<dyn kordlet_exec::apiloop::transport::TurnRelay> {
+        match binding {
+            Some(binding) => Arc::new(BrokeredTurns {
+                link: self.clone(),
+                binding: binding.clone(),
+                provider: custody.to_string(),
+            }),
+            None => Arc::new(BrokerReadiness {
+                link: self.clone(),
+                provider: custody.to_string(),
+                model: model.to_string(),
+            }),
+        }
+    }
+}
+
+/// What a controller's refusal of a relay request says.
+fn relay_refused(error: &ControllerError, what: &str) -> String {
+    match error.status {
+        Some(404) => format!(
+            "the controller does not serve the credential broker's {what} (link v2 off, or an older controller). \
+             Owner action: turn link v2 on and update the controller"
+        ),
+        Some(status) => format!("the controller refused to relay the {what} ({status})"),
+        None => format!("the controller could not be reached to relay the {what}"),
+    }
+}
+
+/// A production session's turns, relayed through the controller's `model-turn` route of the job's step:
+/// `{attempt, lease_token, provider, body}` up, the broker's answer (`{ok, response, usage}` or `{ok: false, error}`)
+/// back. The body carries no key; the lease token binds it to this worker's live lease.
+struct BrokeredTurns {
+    link: BrokerLink,
+    binding: kordlet_exec::registry::BrokerBinding,
+    provider: String,
+}
+
+impl std::fmt::Debug for BrokeredTurns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrokeredTurns")
+            .field("binding", &self.binding)
+            .field("provider", &self.provider)
+            .finish_non_exhaustive()
+    }
+}
+
+impl kordlet_exec::apiloop::transport::TurnRelay for BrokeredTurns {
+    fn turn(&self, body: &Value, wait: Duration) -> Result<Value, String> {
+        let path = format!(
+            "/api/v2/workers/{}/attempts/{}/model-turn",
+            self.link.worker_id, self.binding.step_id
+        );
+        let request = json!({"attempt": self.binding.attempt, "lease_token": self.binding.lease_token,
+            "provider": self.provider, "body": body});
+        self.link
+            .transport
+            .post_within(&path, &request, wait)
+            .map_err(|e| relay_refused(&e, "turn"))
+    }
+}
+
+/// The longest a readiness check waits for the controller.
+const READY_WAIT: Duration = Duration::from_secs(30);
+
+/// A brokered route's attestation: asks the controller whether it could broker turns of the model through the custody
+/// provider now (`POST /api/v2/workers/<id>/broker-ready`), carrying no turn.
+struct BrokerReadiness {
+    link: BrokerLink,
+    provider: String,
+    model: String,
+}
+
+impl std::fmt::Debug for BrokerReadiness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrokerReadiness")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
+impl kordlet_exec::apiloop::transport::TurnRelay for BrokerReadiness {
+    fn turn(&self, _body: &Value, _wait: Duration) -> Result<Value, String> {
+        Err("the credential broker carries a turn only for a claimed step".into())
+    }
+
+    fn ready(&self, wait: Duration) -> Result<(), String> {
+        let path = format!("/api/v2/workers/{}/broker-ready", self.link.worker_id);
+        let answer = self
+            .link
+            .transport
+            .post_within(
+                &path,
+                &json!({"provider": self.provider, "model": self.model}),
+                wait.min(READY_WAIT),
+            )
+            .map_err(|e| relay_refused(&e, "readiness check"))?;
+        if answer.get("ok") == Some(&Value::Bool(true)) {
+            return Ok(());
+        }
+        let why = answer
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("the controller cannot broker this route");
+        Err(format!("the credential broker refused the route: {why}"))
+    }
+}
+
+/// Why a brokered route is refused on a worker without link v2.
+pub const NO_BROKER_LINK: &str = "a brokered api-loop route needs the worker's link v2 to the controller, which \
+    relays its turns to the credential broker. Owner action: configure [link] in the worker's configuration";
+
+/// The relay of a brokered route on a worker without link v2: every turn and attestation is refused with why.
+#[derive(Debug)]
+struct NoBrokerLink;
+
+impl kordlet_exec::apiloop::transport::TurnRelay for NoBrokerLink {
+    fn turn(&self, _body: &Value, _wait: Duration) -> Result<Value, String> {
+        Err(NO_BROKER_LINK.into())
+    }
+
+    fn ready(&self, _wait: Duration) -> Result<(), String> {
+        Err(NO_BROKER_LINK.into())
+    }
 }
 
 /// The executor configuration of an `api-loop` enrollment: the provider's id and model, its keys kept for the driver.
@@ -414,10 +709,20 @@ pub fn api_loop_executor(
         Some(commands) => (Arc::new(commands), true),
         None => (Arc::new(NoCommands), false),
     };
+    let model = match route.brokered {
+        None => ModelRoute::Direct(route.provider),
+        Some(_) => ModelRoute::Brokered(kordlet_exec::apiloop::transport::BrokeredModel {
+            wire: route.provider.wire,
+            model: route.provider.model.clone(),
+            max_tokens: route.provider.max_tokens,
+            relay: route.relay.unwrap_or_else(|| Arc::new(NoBrokerLink)),
+            timeout: route.provider.timeout,
+        }),
+    };
     ApiLoop::new(ApiLoopOptions {
         spec: route.spec,
         config,
-        route: ModelRoute::Direct(route.provider),
+        route: model,
         commands,
         confined,
         max_turns: route.max_turns,
@@ -2020,6 +2325,10 @@ impl WorkerHost {
         config.token_deltas = call.token_deltas && !call.private;
         config.permission_envelope = call.permission.clone();
         config.job_id = Some(call.job_id.clone());
+        // A brokered API-loop session relays its turns under the job's attempt and lease token.
+        if call.harness == API_LOOP {
+            config.broker = call.broker.clone();
+        }
         // `WarmWorktrees`: the lock of the session's warm worktree names the session's own process tree, not this
         // worker, so the card's next attempt stops whatever of it is left before it reuses the worktree.
         // `StallWatchdog`: the watchdog reads the CPU time of the same trees while the stream is silent.
@@ -2607,6 +2916,7 @@ impl WorkerHost {
             stall: job_stall(spec),
             tree: checkout.tree_recorder(),
             job_id: job.id.clone(),
+            broker: job_broker(job),
             confine: None,
             resume: None,
             env_allowlist: job_env_allowlist(spec),
@@ -2841,6 +3151,16 @@ impl MergeStop {
     }
 }
 
+/// The attempt and lease token a claimed job's brokered session relays its turns under: the step, its attempt and
+/// the lease token the claim carried.
+pub(crate) fn job_broker(job: &Job) -> Option<kordlet_exec::registry::BrokerBinding> {
+    Some(kordlet_exec::registry::BrokerBinding {
+        step_id: job.id.clone(),
+        attempt: job.spec.get("attempt").and_then(Value::as_i64)?,
+        lease_token: job.spec.get("lease_token").and_then(Value::as_str)?.to_string(),
+    })
+}
+
 /// One session a stage asks for.
 #[derive(Clone)]
 pub(crate) struct SessionCall<'a> {
@@ -2882,6 +3202,9 @@ pub(crate) struct SessionCall<'a> {
     pub tree: Option<kordlet_targets::worktree::wtlock::TreeRecorder>,
     /// The job the session runs for; a driver that labels the provider's own session list with it (Paseo) reads it.
     pub job_id: String,
+    /// The attempt and lease a brokered `api-loop` session's turns are relayed under ([`job_broker`]); `None` outside
+    /// a claimed agent stage.
+    pub broker: Option<kordlet_exec::registry::BrokerBinding>,
     /// What the session's OS profile also denies and gives back (a model call's workspace, `super::model_call`).
     pub confine: Option<Confinement>,
     /// `LeadSession`: the provider session this one resumes (a turn of the run's lead session, run in the directory the
@@ -7513,6 +7836,7 @@ exit $fail
         .unwrap();
         let drivers = SystemDrivers {
             helper: PathBuf::from("/nonexistent/kordlet"),
+            broker: None,
         };
         let exec = drivers.driver("paseo", cfg.clone(), &sandbox).unwrap();
         assert!(!exec.manifest().confined_by_kordlet());
@@ -9193,6 +9517,7 @@ exit $fail
             host.harnesses.insert(API_LOOP.to_string(), settings);
             host.drivers = Arc::new(SystemDrivers {
                 helper: "/nonexistent/kordlet".into(),
+                broker: None,
             });
         })
     }
@@ -9431,5 +9756,216 @@ exit $fail
         );
         let why = exec.refusal(&spec).unwrap().reason;
         assert!(why.contains("OS sandbox"), "{why}");
+    }
+
+    // ------------------------------------------------------------------------------------- brokered api-loop (P5-04)
+
+    /// A controller link that records each post and answers the scripted broker answers in order (the last repeating),
+    /// and readiness as told.
+    #[derive(Default)]
+    struct BrokerFake {
+        answers: Mutex<Vec<Value>>,
+        ready: Mutex<Option<Value>>,
+        posts: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl crate::link::LinkTransport for BrokerFake {
+        fn get(&self, _path: &str, _timeout: Duration) -> Result<Value, ControllerError> {
+            Err(ControllerError::rejected(404, ""))
+        }
+
+        fn post(&self, path: &str, body: &Value) -> Result<Value, ControllerError> {
+            self.posts.lock().unwrap().push((path.to_string(), body.clone()));
+            if path.ends_with("/broker-ready") {
+                return self
+                    .ready
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(|| ControllerError::rejected(404, ""));
+            }
+            let mut answers = self.answers.lock().unwrap();
+            match answers.len() {
+                0 => Err(ControllerError::rejected(404, "")),
+                1 => Ok(answers[0].clone()),
+                _ => Ok(answers.remove(0)),
+            }
+        }
+    }
+
+    const BROKERED: &str = "{\"preset\": \"openrouter\", \"custody_provider\": \"p\", \"model\": \"small\"}";
+
+    /// A rig whose worker enrolls a brokered `api-loop` harness (custody provider `p`) on the link `fake`.
+    fn brokered_rig(fake: Arc<BrokerFake>, extra: Value) -> Rig {
+        let mut settings: Value = serde_json::from_str(BROKERED).unwrap();
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            settings[k] = v;
+        }
+        rig(Script::default(), move |host| {
+            host.harnesses.insert(API_LOOP.to_string(), settings);
+            host.drivers = Arc::new(SystemDrivers {
+                helper: "/nonexistent/kordlet".into(),
+                broker: Some(BrokerLink {
+                    transport: fake,
+                    worker_id: "worker-1".into(),
+                }),
+            });
+        })
+    }
+
+    // A brokered enrollment names the controller's custody provider, a metered preset's wire and its model, and never
+    // an address or a key: those stay with the controller's custody process. A metered preset reached directly is
+    // still refused with the owner's action, which now names custody_provider.
+    #[test]
+    fn a_brokered_api_loop_enrollment_names_its_custody_provider_and_no_key() {
+        let settings: Value = serde_json::from_str(BROKERED).unwrap();
+        let route = api_loop_route(&settings).unwrap();
+        assert_eq!(route.brokered.as_deref(), Some("p"));
+        assert_eq!(route.spec.cost_basis, kordlet_exec::registry::CostBasis::Metered);
+        assert_eq!(route.provider.wire, kordlet_exec::apiloop::transport::Wire::OpenAi);
+        assert_eq!(
+            (route.provider.url.as_str(), route.provider.key_file.is_none()),
+            ("", true)
+        );
+        assert_eq!(route.provider.model, "small");
+        let anthropic = json!({"preset": "anthropic-api", "custody_provider": "p", "model": "m",
+            "roles_allowed": ["reader", "implementer"], "max_turns": 20, "max_tokens": 2048, "timeout_s": 60});
+        let route = api_loop_route(&anthropic).unwrap();
+        assert_eq!(route.provider.wire, kordlet_exec::apiloop::transport::Wire::Anthropic);
+        assert_eq!((route.max_turns, route.provider.max_tokens), (20, 2048));
+        assert!(route.spec.allows(kordlet_exec::registry::Role::Implementer));
+        for key in ["endpoint", "key_file", "loopback_unauthenticated", "allow_http"] {
+            let mut bad = settings.clone();
+            bad[key] = json!(if key == "endpoint" || key == "key_file" {
+                json!("/x")
+            } else {
+                json!(true)
+            });
+            let why = api_loop_route(&bad).unwrap_err();
+            assert!(why.contains(key) && why.contains("Owner action"), "{why}");
+        }
+        for bad in [
+            json!({"custody_provider": "p", "model": "m"}),
+            json!({"preset": "openrouter", "custody_provider": "", "model": "m"}),
+            json!({"preset": "openrouter", "custody_provider": "../p", "model": "m"}),
+            json!({"preset": "openrouter", "custody_provider": "p"}),
+            json!({"preset": "openrouter", "custody_provider": "p", "model": "m", "cost_basis": "local"}),
+            json!({"preset": "claude-code", "custody_provider": "p", "model": "m"}),
+            json!({"preset": "openrouter", "custody_provider": "p", "model": "m", "max_turns": 61}),
+        ] {
+            assert!(api_loop_route(&bad).is_err(), "{bad}");
+        }
+        assert!(METERED_REFUSAL.contains("custody_provider") && METERED_REFUSAL.contains("Owner action"));
+        let cfg = executor_config(API_LOOP, &settings).unwrap();
+        assert_eq!(cfg.driver_settings["custody_provider"], "p");
+    }
+
+    // An answer runs on a brokered route end to end: each turn goes up the link to the controller's model-turn route
+    // of the job's step, bound to its attempt and lease token and naming the custody provider, with no key and no
+    // provider address; the broker's answers drive the session, and its usage reaches the result. A refusal of the
+    // broker ends the session with the reason, its owner action and the code it maps to; on a worker without link v2
+    // the session is refused with the owner's action and nothing is sent.
+    #[test]
+    fn an_answer_runs_on_a_brokered_api_loop_route_through_the_controller() {
+        let fake = Arc::new(BrokerFake::default());
+        *fake.answers.lock().unwrap() = vec![
+            json!({"ok": true, "response": model_call("", "read", json!({"path": "README.md"})),
+                "usage": {"requests": 1, "cost_usd": 0.001}}),
+            json!({"ok": true, "response": model_call("", "finish", json!({"summary": "It is demo."}))}),
+        ];
+        let rig = brokered_rig(fake.clone(), json!({}));
+        let result = rig.run(rig.job(
+            "answer",
+            json!({"harness": API_LOOP, "prompt": "What is this project?"}),
+        ));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["summary"], "It is demo.");
+        assert_eq!(result["usage"]["input_tokens"], 240.0, "{result}");
+        let started = rig.events("attempt.started");
+        assert_eq!(started[0]["provider"], "openrouter");
+        let posts = fake.posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 2);
+        for (path, body) in &posts {
+            assert_eq!(path, "/api/v2/workers/worker-1/attempts/job-1/model-turn");
+            assert_eq!(
+                (
+                    body["attempt"].clone(),
+                    body["lease_token"].clone(),
+                    body["provider"].clone()
+                ),
+                (json!(1), json!("lease-token-0123456789abcdef"), json!("p"))
+            );
+            assert_eq!(body["body"]["model"], "small");
+            let text = body["body"].to_string().to_lowercase();
+            assert!(!text.contains("authorization") && !text.contains("api-key"), "{text}");
+        }
+        // The broker refuses: the session ends with its reason and the owner's action.
+        let refused = Arc::new(BrokerFake::default());
+        *refused.answers.lock().unwrap() = vec![json!({"ok": false,
+            "error": kordlet_controller_refusal()})];
+        let rig = brokered_rig(refused, json!({}));
+        let result = rig.run(rig.job("answer", json!({"harness": API_LOOP})));
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(result.to_string().contains("Owner action"), "{result}");
+        // No link v2: refused before any turn.
+        let rig = rig_without_link();
+        let result = rig.run(rig.job("answer", json!({"harness": API_LOOP})));
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(result.to_string().contains("link v2"), "{result}");
+    }
+
+    /// The custody refusal a controller on shared custody answers with (its words, as the controller sends them).
+    fn kordlet_controller_refusal() -> &'static str {
+        "the controller's custody is not isolated (shared_user): it holds no metered key, so no production step's \
+         turns are brokered. Owner action: run every agent on the controller's host as its own OS user"
+    }
+
+    /// A brokered enrollment on a worker without link v2.
+    fn rig_without_link() -> Rig {
+        let settings: Value = serde_json::from_str(BROKERED).unwrap();
+        rig(Script::default(), move |host| {
+            host.harnesses.insert(API_LOOP.to_string(), settings);
+            host.drivers = Arc::new(SystemDrivers {
+                helper: "/nonexistent/kordlet".into(),
+                broker: None,
+            });
+        })
+    }
+
+    // A brokered route is attested by asking the controller whether its broker could carry the route now, sending no
+    // turn: ready, it attests; a refusal or a controller that does not serve the route fails it with the reason.
+    #[test]
+    fn a_brokered_route_is_attested_by_the_controllers_readiness() {
+        let settings: Value = serde_json::from_str(BROKERED).unwrap();
+        let grant = kordlet_testkit::sut::test_grant();
+        let fake = Arc::new(BrokerFake::default());
+        let drivers = SystemDrivers {
+            helper: "/nonexistent/kordlet".into(),
+            broker: Some(BrokerLink {
+                transport: fake.clone(),
+                worker_id: "worker-1".into(),
+            }),
+        };
+        *fake.ready.lock().unwrap() = Some(json!({"ok": true}));
+        assert!(crate::run_loop::driver_attest(&drivers, API_LOOP, &settings, &grant).is_ok());
+        let posts = fake.posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1, "one readiness check, no turn");
+        assert_eq!(posts[0].0, "/api/v2/workers/worker-1/broker-ready");
+        assert_eq!(posts[0].1, json!({"provider": "p", "model": "small"}));
+        *fake.ready.lock().unwrap() = Some(json!({"ok": false, "error": kordlet_controller_refusal()}));
+        assert_eq!(
+            crate::run_loop::driver_attest(&drivers, API_LOOP, &settings, &grant).unwrap_err(),
+            "policy.scope_denied"
+        );
+        *fake.ready.lock().unwrap() = None;
+        assert!(crate::run_loop::driver_attest(&drivers, API_LOOP, &settings, &grant).is_err());
+        let bare = SystemDrivers {
+            helper: "/nonexistent/kordlet".into(),
+            broker: None,
+        };
+        assert_eq!(
+            crate::run_loop::driver_attest(&bare, API_LOOP, &settings, &grant).unwrap_err(),
+            "policy.scope_denied"
+        );
     }
 }
