@@ -89,9 +89,9 @@ pub fn try_retry_step(
     Ok(out)
 }
 
-/// The harnesses a retry may fail over to, when the project allows them: v1's, oh-my-pi (`omp`) and Paseo
-/// (`paseo`).
-pub const RETRY_HARNESSES: [&str; 4] = ["codex", "claude", "omp", "paseo"];
+/// The harnesses a retry may fail over to, when the project allows them: v1's, oh-my-pi (`omp`), Paseo (`paseo`) and
+/// Kordlet's API tool loop (`api-loop`).
+pub const RETRY_HARNESSES: [&str; 5] = ["codex", "claude", "omp", "paseo", "api-loop"];
 
 /// `_retry` on a run and a step that are being changed.
 ///

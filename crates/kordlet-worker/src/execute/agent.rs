@@ -141,6 +141,11 @@ impl DriverFactory for SystemDrivers {
                 opts.child_env = sandbox.env.clone();
                 Ok(Box::new(kordlet_exec::omp::rpc::OmpRpc::new(opts)))
             }
+            API_LOOP => {
+                let settings = Value::Object(config.driver_settings.clone());
+                let route = api_loop_route(&settings)?;
+                Ok(Box::new(api_loop_executor(route, config, sandbox, &self.helper)))
+            }
             // The Paseo daemon runs the agent: the bridge is the only process Kordlet starts, and the driver refuses
             // any sandbox layer, since none would reach the agent.
             "paseo" => {
@@ -156,6 +161,9 @@ impl DriverFactory for SystemDrivers {
 
 /// The executor configuration of a v1 harness enrollment with the owner's profile applied.
 pub fn executor_config(harness: &str, settings: &Value) -> Result<ExecutorConfig, String> {
+    if harness == API_LOOP {
+        return api_loop_config(settings);
+    }
     let provider = match harness {
         "claude" => "claude-code",
         "codex" => "codex",
@@ -208,6 +216,191 @@ pub fn executor_config(harness: &str, settings: &Value) -> Result<ExecutorConfig
         }
     }
     Ok(cfg)
+}
+
+// ------------------------------------------------------------------------------------------------------ api-loop
+
+/// The harness name of Kordlet's own API tool loop (`kordlet_exec::apiloop::engine::ApiLoop`).
+pub const API_LOOP: &str = "api-loop";
+
+/// The keys of an `api-loop` enrollment that name its model provider (`kordlet_exec::apiloop::transport`'s keys), and
+/// `max_turns`.
+pub const API_LOOP_KEYS: [&str; 11] = [
+    "preset",
+    "endpoint",
+    "model",
+    "key_file",
+    "loopback_unauthenticated",
+    "allow_http",
+    "cost_basis",
+    "timeout_s",
+    "max_tokens",
+    "roles_allowed",
+    "max_turns",
+];
+
+/// What the worker refuses a metered provider with, naming what the owner can do.
+pub const METERED_REFUSAL: &str = "the api-loop harness on a worker runs on a local model only (preset \
+    openai-compatible, cost_basis local, an endpoint on this machine or one the owner allowed with allow_http): a \
+    metered provider's key reaches a worker only through the controller's credential broker, which relays candidate \
+    replays only so far. Owner action: point the enrollment at a local model server, or keep metered API-loop work on \
+    the controller's own roles";
+
+/// An `api-loop` enrollment's model provider: the spec (its id is the preset's, its roles the enrollment's
+/// `roles_allowed`, the preset's when absent) and the transport settings.
+#[derive(Debug, Clone)]
+pub struct ApiLoopRoute {
+    pub spec: kordlet_exec::registry::ProviderSpec,
+    pub provider: kordlet_exec::apiloop::transport::ApiProvider,
+    pub max_turns: usize,
+}
+
+/// The model provider an `api-loop` enrollment names, or why the worker refuses it. The provider is parsed as the
+/// controller's `model_providers` entries are (`ApiProviders::from_section`: HTTPS, loopback, or plain HTTP to the host
+/// the owner named with `allow_http`; a `key_file` unless a literal loopback endpoint is marked
+/// `loopback_unauthenticated`). A worker never holds a metered key: only the `openai-compatible` preset at cost basis
+/// `local`, on a plain-HTTP endpoint (loopback, or the owner's network host), is taken. A key file it names is read by
+/// the worker process for each turn (never by a session's command: the session's OS profile denies it) and must be the
+/// worker user's private file.
+pub fn api_loop_route(settings: &Value) -> Result<ApiLoopRoute, String> {
+    let Value::Object(map) = settings else {
+        return Err("the api-loop enrollment must be a table".into());
+    };
+    let mut entry = serde_json::Map::new();
+    for key in API_LOOP_KEYS.iter().filter(|k| **k != "max_turns") {
+        if let Some(value) = map.get(*key) {
+            entry.insert((*key).to_string(), value.clone());
+        }
+    }
+    let preset = entry
+        .entry("preset")
+        .or_insert_with(|| json!("openai-compatible"))
+        .clone();
+    if preset != json!("openai-compatible") || entry.get("cost_basis").is_some_and(|c| c != "local") {
+        return Err(METERED_REFUSAL.into());
+    }
+    entry.insert("cost_basis".into(), json!("local"));
+    if !entry.contains_key("roles_allowed") {
+        // The preset's roles: none of the coding roles, which the owner adds one by one.
+        let roles: Vec<String> = kordlet_exec::registry::presets()
+            .into_iter()
+            .find(|p| p.id == "openai-compatible")
+            .map(|p| {
+                p.roles_allowed
+                    .into_iter()
+                    .map(kordlet_exec::apiloop::engine::role_name)
+                    .collect()
+            })
+            .unwrap_or_default();
+        entry.insert("roles_allowed".into(), json!(roles));
+    }
+    let max_turns = match map.get("max_turns") {
+        None => kordlet_exec::apiloop::engine::MAX_TURNS,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (1..=kordlet_exec::apiloop::engine::MAX_TURNS as u64).contains(n))
+            .ok_or_else(|| {
+                format!(
+                    "api-loop max_turns must be from 1 to {}",
+                    kordlet_exec::apiloop::engine::MAX_TURNS
+                )
+            })? as usize,
+    };
+    let section = json!({ "openai-compatible": Value::Object(entry) });
+    let providers = kordlet_exec::apiloop::transport::ApiProviders::from_section(Some(&section))
+        .map_err(|e| format!("api-loop: {e}"))?;
+    let (Some(spec), Some(provider)) = (
+        providers.registry.get("openai-compatible").cloned(),
+        providers.get("openai-compatible").cloned(),
+    ) else {
+        return Err("api-loop: the provider could not be read".into());
+    };
+    let local = ["http://", "https://127.0.0.1:", "https://127.0.0.1/", "https://[::1]"]
+        .iter()
+        .any(|p| provider.url.starts_with(p));
+    if spec.cost_basis != kordlet_exec::registry::CostBasis::Local || !local {
+        return Err(METERED_REFUSAL.into());
+    }
+    Ok(ApiLoopRoute {
+        spec,
+        provider,
+        max_turns,
+    })
+}
+
+/// The executor configuration of an `api-loop` enrollment: the provider's id and model, its keys kept for the driver.
+fn api_loop_config(settings: &Value) -> Result<ExecutorConfig, String> {
+    let route = api_loop_route(settings)?;
+    let mut cfg = ExecutorConfig::new(&route.spec.id);
+    cfg.enabled = settings.get("enabled") != Some(&Value::Bool(false));
+    cfg.model = Some(route.provider.model.clone());
+    for key in API_LOOP_KEYS {
+        if let Some(value) = settings.get(key) {
+            cfg.driver_settings.insert(key.to_string(), value.clone());
+        }
+    }
+    Ok(cfg)
+}
+
+/// The runner of an `api-loop` session without Kordlet's OS profile: it runs nothing (such a session reads only).
+struct NoCommands;
+
+impl kordlet_proc::run::Runner for NoCommands {
+    fn run(
+        &self,
+        _cmd: &kordlet_proc::run::BoundedCommand,
+        _sink: &mut dyn kordlet_proc::run::OutputSink,
+        _cancel: &kordlet_proc::CancelToken,
+    ) -> Result<kordlet_proc::run::RunResult, kordlet_proc::run::RunError> {
+        Err(kordlet_proc::run::RunError::Refused(
+            "an API-loop command runs only under Kordlet's OS sandbox".into(),
+        ))
+    }
+}
+
+/// The `api-loop` executor of a session: its commands run through the sandbox helper under the session's own OS
+/// profile (the one every confined session of this stage gets, `modes::session_sandbox` and the session's places),
+/// with the session's environment, and that profile also denies the provider's key file. Without Kordlet's OS layer
+/// and a workspace-write profile the session runs no command, and the executor refuses a stage that needs one.
+pub fn api_loop_executor(
+    route: ApiLoopRoute,
+    config: ExecutorConfig,
+    sandbox: &SessionSandbox,
+    helper: &Path,
+) -> kordlet_exec::apiloop::engine::ApiLoop {
+    use kordlet_exec::apiloop::engine::{ApiLoop, ApiLoopOptions, ModelRoute, SessionCommands};
+    use kordlet_proc::sandbox::profile::FsPolicy;
+    let confined = match (&sandbox.profile, sandbox.layer) {
+        (Some(profile), SandboxLayer::KordletOs) if !profile.is_bypass() => match &profile.fs {
+            FsPolicy::WorkspaceWrite { workspace, .. } => {
+                let mut profile = profile.clone();
+                if let Some(key) = &route.provider.key_file {
+                    profile = profile.deny(key.clone());
+                }
+                Some(SessionCommands {
+                    inner: Arc::new(kordlet_proc::run::SystemRunner),
+                    workspace: workspace.clone(),
+                    env: sandbox.env.clone(),
+                    helper: helper.to_path_buf(),
+                    profile,
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let (commands, confined): (Arc<dyn kordlet_proc::run::Runner>, bool) = match confined {
+        Some(commands) => (Arc::new(commands), true),
+        None => (Arc::new(NoCommands), false),
+    };
+    ApiLoop::new(ApiLoopOptions {
+        spec: route.spec,
+        config,
+        route: ModelRoute::Direct(route.provider),
+        commands,
+        confined,
+        max_turns: route.max_turns,
+    })
 }
 
 // ------------------------------------------------------------------------------------------------- the controller
@@ -8940,5 +9133,248 @@ exit $fail
             let result = run(passing);
             assert_eq!(result["ok"], true, "{passing}: {result}");
         }
+    }
+
+    // ------------------------------------------------------------------------------------------- api-loop (P5-03)
+
+    /// A fake model endpoint (OpenAI-compatible chat) that answers `answers` in order, the last one repeating.
+    fn model_endpoint(dir: &Path, answers: Vec<Value>) -> kordlet_testkit::fake_endpoint::ForgeServer {
+        let responses: Vec<Value> = answers
+            .into_iter()
+            .map(|body| json!({"status": 200, "body": body}))
+            .collect();
+        kordlet_testkit::fake_endpoint::ForgeServer::start(
+            dir,
+            &json!({"script": [{"match": "POST /v1/chat/completions", "responses": responses}]}),
+        )
+        .unwrap()
+    }
+
+    fn model_call(text: &str, name: &str, args: Value) -> Value {
+        json!({"choices": [{"finish_reason": "tool_calls", "message": {"content": text, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 12}})
+    }
+
+    /// A rig whose worker enrolls the `api-loop` harness on `url` (with `extra` settings) and builds its sessions with
+    /// the system drivers.
+    fn api_loop_rig(url: &str, extra: Value) -> Rig {
+        let mut settings = json!({"endpoint": url, "model": "small", "loopback_unauthenticated": true});
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            settings[k] = v;
+        }
+        rig(Script::default(), move |host| {
+            host.harnesses.insert(API_LOOP.to_string(), settings);
+            host.drivers = Arc::new(SystemDrivers {
+                helper: "/nonexistent/kordlet".into(),
+            });
+        })
+    }
+
+    // An answer stage runs on the api-loop harness end to end: the worker builds the session from the enrollment, the
+    // model reads the checkout and finishes, and the result, the transcript, the usage and the start record reach the
+    // controller as they do for a CLI session; a secret in the model's text does not.
+    #[test]
+    fn an_answer_runs_on_the_api_loop_harness_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = model_endpoint(
+            dir.path(),
+            vec![
+                model_call(
+                    &format!("Reading the readme. {CANARY}"),
+                    "read",
+                    json!({"path": "README.md"}),
+                ),
+                model_call("", "finish", json!({"summary": "The project is called demo."})),
+            ],
+        );
+        let rig = api_loop_rig(&server.url(), json!({}));
+        let result = rig.run(rig.job(
+            "answer",
+            json!({"harness": API_LOOP, "prompt": "What is this project?"}),
+        ));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["summary"], "The project is called demo.");
+        assert_eq!(result["data"]["harness"], API_LOOP);
+        assert_eq!(result["usage"]["input_tokens"], 240.0, "{result}");
+        assert_eq!(result["usage"]["output_tokens"], 24.0, "{result}");
+        let started = rig.events("attempt.started");
+        assert_eq!(started[0]["executor"], API_LOOP, "{started:?}");
+        assert_eq!(started[0]["provider"], "openai-compatible");
+        assert_eq!(started[0]["model"], "small");
+        let transcript: Vec<Value> = rig
+            .fake
+            .bodies("/transcript")
+            .into_iter()
+            .flat_map(|b| b["entries"].as_array().cloned().unwrap_or_default())
+            .collect();
+        let read = transcript
+            .iter()
+            .find(|e| e["kind"] == "tool" && e["status"] == "ok")
+            .unwrap_or_else(|| panic!("{transcript:?}"));
+        assert!(read["output"].as_str().unwrap().contains("demo"), "{read}");
+        rig.scan(CANARY);
+        // Only the documented route was called; a read-only stage was offered the reading tools only.
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        let tools = requests[0].body["tools"].to_string();
+        assert!(!tools.contains("\"edit\"") && !tools.contains("\"run\""), "{tools}");
+    }
+
+    // The harness is off unless the owner opts in per role and per node: an implementation on a provider without the
+    // implementer role, or on a node where Kordlet's OS sandbox cannot confine its commands, is refused before any
+    // request, with the reason and the owner's action in the result.
+    #[test]
+    fn an_api_loop_implementation_is_refused_without_the_role_or_the_os_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = model_endpoint(dir.path(), vec![model_call("", "finish", json!({"summary": "x"}))]);
+        let rig = api_loop_rig(&server.url(), json!({}));
+        let result = rig.run(rig.job("implement", json!({"harness": API_LOOP})));
+        assert_eq!(result["ok"], false, "{result}");
+        let message = result["data"]["failure"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            message.contains("roles_allowed") && message.contains("implementer"),
+            "{result}"
+        );
+        let rig = api_loop_rig(&server.url(), json!({"roles_allowed": ["implementer", "reader"]}));
+        let result = rig.run(rig.job("implement", json!({"harness": API_LOOP})));
+        assert_eq!(result["ok"], false, "{result}");
+        let message = result["data"]["failure"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(message.contains("OS sandbox"), "{result}");
+        assert!(server.requests().is_empty(), "no request left the worker");
+    }
+
+    // A worker takes a local model only: a metered preset, a metered cost basis or a hosted HTTPS endpoint is refused
+    // with the owner's action, so no metered key ever reaches a worker; a loopback server, or a host on the owner's
+    // network allowed with allow_http, is taken. The executor configuration names the provider and its model.
+    #[test]
+    fn an_api_loop_enrollment_takes_a_local_model_only() {
+        let local = json!({"endpoint": "http://127.0.0.1:8080", "model": "small", "loopback_unauthenticated": true});
+        let route = api_loop_route(&local).unwrap();
+        assert_eq!(route.spec.id, "openai-compatible");
+        assert_eq!(route.spec.cost_basis, kordlet_exec::registry::CostBasis::Local);
+        assert_eq!(route.provider.url, "http://127.0.0.1:8080/v1/chat/completions");
+        assert_eq!(route.max_turns, kordlet_exec::apiloop::engine::MAX_TURNS);
+        let lan = json!({"endpoint": "http://models.lan.example:8000", "model": "small", "allow_http": true,
+            "key_file": "/keys/local-model.key", "max_turns": 12});
+        let route = api_loop_route(&lan).unwrap();
+        assert_eq!(route.max_turns, 12);
+        assert!(route.provider.key_file.is_some());
+        for (refused, why) in [
+            (
+                json!({"preset": "anthropic-api", "endpoint": "https://api.example.com", "model": "m",
+                "key_file": "/keys/k"}),
+                METERED_REFUSAL,
+            ),
+            (
+                json!({"preset": "openrouter", "endpoint": "https://api.example.com", "model": "m",
+                "key_file": "/keys/k", "cost_basis": "local"}),
+                METERED_REFUSAL,
+            ),
+            (
+                json!({"endpoint": "http://127.0.0.1:8080", "model": "m", "loopback_unauthenticated": true,
+                "cost_basis": "metered"}),
+                METERED_REFUSAL,
+            ),
+            (
+                json!({"endpoint": "https://api.example.com", "model": "m", "key_file": "/keys/k"}),
+                METERED_REFUSAL,
+            ),
+        ] {
+            assert_eq!(api_loop_route(&refused).unwrap_err(), why, "{refused}");
+        }
+        for bad in [
+            json!({"endpoint": "http://127.0.0.1:8080", "model": "m"}),
+            json!({"endpoint": "http://models.lan.example:8000", "model": "m", "key_file": "/k"}),
+            json!({"endpoint": "http://127.0.0.1:8080", "model": "m", "loopback_unauthenticated": true,
+                "max_turns": 0}),
+            json!({"endpoint": "http://127.0.0.1:8080", "model": "m", "loopback_unauthenticated": true,
+                "roles_allowed": ["owner"]}),
+        ] {
+            assert!(api_loop_route(&bad).is_err(), "{bad}");
+        }
+        assert!(METERED_REFUSAL.contains("Owner action"));
+        let cfg = executor_config(
+            API_LOOP,
+            &json!({"endpoint": "http://127.0.0.1:8080", "model": "small",
+            "loopback_unauthenticated": true, "binary": "/x", "permission_mode": "workspace_write"}),
+        )
+        .unwrap();
+        assert_eq!(
+            (cfg.provider.as_str(), cfg.model.as_deref()),
+            ("openai-compatible", Some("small"))
+        );
+        assert!(!cfg.driver_settings.contains_key("binary") && !cfg.driver_settings.contains_key("permission_mode"));
+        // Its permission modes never include an unconfined one; plan, review and answer read only.
+        assert_eq!(modes::default_permission_mode(API_LOOP), Some("workspace_write"));
+        assert!(modes::validate_permission_mode(API_LOOP, Some(&json!("full_access"))).is_err());
+        assert_eq!(
+            modes::effective_permission_mode(API_LOOP, None, "implement").unwrap(),
+            "workspace_write"
+        );
+        for stage in ["plan", "review", "answer"] {
+            assert_eq!(
+                modes::effective_permission_mode(API_LOOP, Some(&json!("workspace_write")), stage).unwrap(),
+                "read_only"
+            );
+        }
+        assert!(modes::effective_permission_mode(API_LOOP, None, kordlet_types::model_call::STAGE).is_err());
+        assert!(modes::validate_reasoning_effort(API_LOOP, &json!("high")).is_err());
+        // It is never offered for context-only answers, which are not one of its stages.
+        assert!(!super::super::evidence_answer::offers_context_only(
+            API_LOOP,
+            &local,
+            &kordlet_exec::probe::ProcRunner::default(),
+            &kordlet_exec::probe::Env::current(),
+        ));
+    }
+
+    // The session's commands get the profile every confined session of the stage gets, with the provider's key file
+    // denied besides; without Kordlet's OS layer the executor runs no command and refuses an implementation.
+    #[test]
+    fn an_api_loop_session_confines_its_commands_and_denies_the_key_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let settings = json!({"endpoint": "http://models.lan.example:8000", "model": "small", "allow_http": true,
+            "key_file": "/keys/local-model.key", "roles_allowed": ["implementer"]});
+        let cfg = executor_config(API_LOOP, &settings).unwrap();
+        let mut spec = SessionSpec::new("implement", &ws, "x");
+        spec.sandbox = kordlet_exec::contract::SandboxMode::WorkspaceWrite;
+        let confined = modes::SessionSandbox {
+            layer: SandboxLayer::KordletOs,
+            profile: Some(SandboxProfile::workspace_write(&ws, Vec::new())),
+            env: kordlet_proc::EnvSpec::InheritStripped,
+            label: "kordlet_os:workspace_write".into(),
+            mode: kordlet_exec::contract::SandboxMode::WorkspaceWrite,
+            app_root: None,
+        };
+        let exec = api_loop_executor(
+            api_loop_route(&settings).unwrap(),
+            cfg.clone(),
+            &confined,
+            Path::new("/opt/kordlet"),
+        );
+        assert!(exec.refusal(&spec).is_none(), "{:?}", exec.refusal(&spec));
+        assert!(exec.validate(&cfg).is_ok());
+        let bare = modes::SessionSandbox {
+            layer: SandboxLayer::None,
+            profile: None,
+            ..confined
+        };
+        let exec = api_loop_executor(
+            api_loop_route(&settings).unwrap(),
+            cfg,
+            &bare,
+            Path::new("/opt/kordlet"),
+        );
+        let why = exec.refusal(&spec).unwrap().reason;
+        assert!(why.contains("OS sandbox"), "{why}");
     }
 }

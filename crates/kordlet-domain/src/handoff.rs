@@ -72,10 +72,7 @@ fn plan_of(steps: &[Value]) -> Vec<PlanTask> {
     let Ok(plan) = crate::plan::structured(&result) else {
         return Vec::new();
     };
-    let any: Vec<String> = ["codex", "claude", "omp", "paseo"]
-        .iter()
-        .map(|h| h.to_string())
-        .collect();
+    let any: Vec<String> = crate::worker_reg::HARNESSES.iter().map(|h| h.to_string()).collect();
     let Ok(tasks) = crate::plan::validate_plan(&plan, &any) else {
         return Vec::new();
     };

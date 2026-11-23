@@ -1,0 +1,8 @@
+# Rust tests added by work package P5-03-HARNESS (the API tool loop as a worker's agent harness for plan, implement, review and answer stages, on a local model), per crate. See docs/v2/README.md.
+package = "P5-03-HARNESS"
+
+[added]
+kordlet-exec = 8
+kordlet-worker = 4
+kordlet-domain = 1
+kordlet-cli = 1

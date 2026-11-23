@@ -49,6 +49,8 @@ pub fn reasoning_efforts(harness: &str) -> &'static [&'static str] {
         "omp" => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
         // Paseo's thinking option ids of the providers it runs.
         "paseo" => &["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        // The API loop takes no reasoning effort.
+        "api-loop" => &[],
         _ => &["low", "medium", "high", "xhigh", "max"],
     }
 }
@@ -57,6 +59,8 @@ pub fn reasoning_efforts(harness: &str) -> &'static [&'static str] {
 pub fn default_permission_mode(harness: &str) -> &'static str {
     match harness {
         "codex" | "omp" | "paseo" => "full_access",
+        // The API loop never runs unconfined: its widest mode writes the workspace under Kordlet's OS profile.
+        "api-loop" => "workspace_write",
         _ => "bypass_permissions",
     }
 }
@@ -121,6 +125,19 @@ fn mode_table(harness: &str) -> &'static [(&'static str, &'static str, &'static 
                 "Run omp sessions with every tool and no approval prompts from Kordlet.",
             ),
             ("read_only", "Read only", "Give omp sessions the reading tools only."),
+        ],
+        "api-loop" => &[
+            (
+                "workspace_write",
+                "Workspace write",
+                "Give API-loop sessions Kordlet's read, search, edit and run tools in the assigned workspace, with \
+                 commands under Kordlet's OS sandbox.",
+            ),
+            (
+                "read_only",
+                "Read only",
+                "Give API-loop sessions the reading tools only.",
+            ),
         ],
         "paseo" => &[
             (

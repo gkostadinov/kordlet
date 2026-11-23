@@ -26,10 +26,10 @@ use crate::view::{View, put, v1_event};
 
 /// v1's `_rehome_unserved_harness(wait_s=600)`: how long no online worker may offer a step's harness before it moves.
 pub const REHOME_WAIT_S: f64 = 600.0;
-/// The harnesses the fallback may move a step between (v1's two at `controller.py:563, 579`, then omp and Paseo).
-/// A step only ever moves to a harness its project allows, and a project allows omp or Paseo only when the owner
-/// chose them, so a Codex and Claude project falls back exactly as v1 does.
-pub const FALLBACK_HARNESSES: [&str; 4] = crate::worker_reg::HARNESSES;
+/// The harnesses the fallback may move a step between (v1's two at `controller.py:563, 579`, then omp, Paseo and the
+/// API loop). A step only ever moves to a harness its project allows, and a project allows omp, Paseo or the API loop
+/// only when the owner chose them, so a Codex and Claude project falls back exactly as v1 does.
+pub const FALLBACK_HARNESSES: [&str; 5] = crate::worker_reg::HARNESSES;
 /// v1's default `allowed_harnesses`; omp and Paseo are never allowed by default.
 pub const DEFAULT_ALLOWED_HARNESSES: [&str; 2] = ["codex", "claude"];
 /// The reason `_fallback_unavailable_harness` records.
@@ -405,6 +405,7 @@ pub fn agent_label(harness: &str) -> &str {
         "claude" => "Claude",
         "omp" => "OMP",
         "paseo" => "Paseo",
+        "api-loop" => "API loop",
         other => other,
     }
 }

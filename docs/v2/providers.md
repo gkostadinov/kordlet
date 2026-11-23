@@ -16,7 +16,7 @@ resume, subagents, structured output, sandbox modes, efforts), where its usage c
 | `codex-exec` | One process per turn | Fallback |
 | `omp-rpc` | An oh-my-pi style agent harness over RPC | Agents configured as `omp` |
 | `paseo-bridge` | A Node bridge to the local Paseo daemon, JSON lines in and out | Agents configured as `paseo` |
-| `api-loop` | Kordlet's own tool loop over an Anthropic or OpenAI-compatible API | Controller roles (answers, judges, summaries) |
+| `api-loop` | Kordlet's own tool loop over an Anthropic or OpenAI-compatible API | Controller roles (answers, judges, summaries); agents configured as `api-loop` on a local model |
 
 Every driver maps its output into one vocabulary of transcript entries and passes a conformance suite before it is
 used: capability probes that fail closed, isolation arguments per phase, event mapping from recorded transcripts,
@@ -51,9 +51,48 @@ thinking = "high"                           # optional: when the job sets no rea
 archive_on_close = false                    # optional: archive the agent in Paseo when the session ends
 ```
 
+### The API loop as a worker's agent
+
+An `api-loop` harness runs a plan, implement, review or answer stage through Kordlet's own tool loop instead of an
+agent CLI. The worker asks the model for one tool call per turn and runs it itself in the session's checkout: `read`
+and `search` for every stage, `edit` and `run` for an implementation only. The checkout's Git metadata is never
+edited. Every `run` command goes through the sandbox helper under the same OS profile any confined session of that
+stage gets, with the session's own environment, so an implementation runs only on a node where Kordlet's OS sandbox
+applies; elsewhere it is refused before any request. An implementation ends only through a `finish` that names a
+command it ran with `run` after its last edit and that exited 0 (a no-op such as `true` or `echo` does not count); a
+model that claims success without one is told so and, if it keeps claiming, ends at its turn budget with
+`policy.budget_exhausted` and no result. Responses the loop cannot apply (cut off at the output limit, several tool
+calls at once, a tool the stage does not offer, prose without a tool call) end the session with
+`model.output_invalid`. Each model turn reports its tokens (and its cost when the provider says) as the CLIs'
+sessions do, and the transcript shows the model's text and each tool call.
+
+It is off unless the owner enrolls it, and then on a local model only: the `openai-compatible` preset at cost basis
+`local`, on a server on this machine (`127.0.0.1` or `[::1]`) or a host on the owner's network allowed with
+`allow_http`. A metered provider's key never reaches a worker: such an enrollment is refused and not offered (the
+controller's credential broker relays candidate replays only so far). A key file, when the server needs one, is read
+by the worker process for each turn, must be the worker user's private file, and is denied to the session's commands
+by their profile. The stage's role must be in `roles_allowed`: the preset allows `reader` (answer) and none of the
+coding roles, which the owner adds one by one: `architect` (plan), `implementer` and `reviewer`. The worker offers the
+harness in its registration only when the enrollment is taken, and its route is attested by a real micro-request (one
+turn of at most 64 output tokens offering `finish` only), so it takes work only while the model answers.
+
+```toml
+[harnesses.api-loop]
+endpoint = "http://127.0.0.1:8080"          # the server's base; /v1/chat/completions is appended
+model = "local-coder"                       # the model asked for
+loopback_unauthenticated = true             # or key_file = "/absolute/path/to/private.key"
+# allow_http = true                         # for a host on the owner's network over plain HTTP
+roles_allowed = ["reader", "reviewer", "implementer"]
+max_turns = 40                              # optional, at most 60
+timeout_s = 120                             # optional: the longest one model turn may take
+max_tokens = 4096                           # optional: the output limit of a turn
+```
+
+A project takes it like omp and Paseo: name `api-loop` in its allowed agents or as its lead.
+
 ### Choosing omp or Paseo for a project
 
-The controller accepts `codex`, `claude`, `omp` and `paseo` wherever it takes an agent: in a worker's registration
+The controller accepts `codex`, `claude`, `omp`, `paseo` and `api-loop` wherever it takes an agent: in a worker's registration
 (its harnesses, evidence harnesses and local profiles), in a project's `allowed_harnesses`, as its lead
 (`planner_harness`), on a card and in retry failover. A project allows Codex and Claude unless the owner chose
 otherwise, so omp and Paseo take work only in projects that allow them; choosing one as a managed project's lead adds

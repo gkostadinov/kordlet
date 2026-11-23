@@ -517,9 +517,9 @@ const STAGES: &[&str] = &["plan", "implement", "test", "review", "merge", "deplo
 /// v1's harnesses (`swarmhub/config.py:93`): what a project allows when it names none.
 const HARNESSES: &[&str] = &["codex", "claude"];
 
-/// Every harness a project may name: v1's, oh-my-pi (`omp`) and Paseo (`paseo`), which only an explicit list
-/// enables.
-const KNOWN_HARNESSES: &[&str] = &["codex", "claude", "omp", "paseo"];
+/// Every harness a project may name: v1's, oh-my-pi (`omp`), Paseo (`paseo`) and Kordlet's API tool loop
+/// (`api-loop`), which only an explicit list enables.
+const KNOWN_HARNESSES: &[&str] = &["codex", "claude", "omp", "paseo", "api-loop"];
 
 // ------------------------------------------------------------------------------------------------ the validated
 

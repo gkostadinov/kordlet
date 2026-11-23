@@ -321,7 +321,7 @@ impl WorkerConfig {
         if !self
             .harnesses
             .keys()
-            .all(|h| matches!(h.as_str(), "codex" | "claude" | "omp" | "paseo"))
+            .all(|h| crate::execute::modes::HARNESSES.contains(&h.as_str()))
         {
             return err("Unsupported worker harness");
         }

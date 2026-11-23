@@ -12,8 +12,9 @@ use crate::entities::worker::Worker;
 use crate::lease::{self, Seams, Wired, Work, clip, dict, identifier, obj, py_str, seen_op, v1_now, v1_time};
 use crate::reply::Reply;
 
-/// The harnesses a worker may advertise and a project may allow: v1's two, then the ones only Kordlet's workers run.
-pub const HARNESSES: [&str; 4] = ["codex", "claude", "omp", "paseo"];
+/// The harnesses a worker may advertise and a project may allow: v1's two, then the ones only Kordlet's workers run
+/// (`api-loop` is Kordlet's own API tool loop on a local model, offered only by a worker that enrolled one).
+pub const HARNESSES: [&str; 5] = ["codex", "claude", "omp", "paseo", "api-loop"];
 
 /// v1 `register_worker` (`controller.py:385-444`), including the reconciliation of fenced jobs at 438-443.
 /// `worker_id` is the id the worker credential authenticated.
@@ -455,6 +456,26 @@ mod tests {
             );
         }
         assert!(crate::exec_settings::validate_profile("paseo", &json!({"permission_mode": "accept_edits"})).is_err());
+    }
+
+    // A worker that enrolled Kordlet's API tool loop advertises `api-loop` with its profile; its modes never include
+    // an unconfined one and it takes no reasoning effort.
+    #[test]
+    fn a_worker_may_advertise_the_api_loop() {
+        let mut w = World::new();
+        let mut body = with("harnesses", json!(["codex", "api-loop"]));
+        body["local_harness_profiles"] = json!({"api-loop": {"permission_mode": "workspace_write", "model": "small"}});
+        let decision = reg(&mut w, body).unwrap();
+        let Reply::V1(reply) = &decision.reply else { panic!() };
+        assert_eq!(reply["worker"]["harnesses"], json!(["codex", "api-loop"]));
+        use crate::exec_settings::{default_permission_mode, validate_profile, validate_reasoning_effort};
+        assert_eq!(default_permission_mode("api-loop"), "workspace_write");
+        assert!(validate_profile("api-loop", &json!({"permission_mode": "read_only"})).is_ok());
+        for unconfined in ["full_access", "bypass_permissions"] {
+            assert!(validate_profile("api-loop", &json!({"permission_mode": unconfined})).is_err());
+        }
+        assert!(validate_reasoning_effort("api-loop", &json!("high")).is_err());
+        assert_eq!(crate::sched::fallback::agent_label("api-loop"), "API loop");
     }
 
     // What each agent runs with when the owner leaves a field unset is kept for display; a malformed report is

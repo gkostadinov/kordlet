@@ -28,8 +28,8 @@ use serde_json::{Map, Value, json};
 
 use crate::run_loop::{Job, JobCtx, JobResult};
 
-/// The harnesses a v1 controller names.
-pub const HARNESSES: [&str; 4] = ["codex", "claude", "omp", "paseo"];
+/// The harnesses a v1 controller names, and Kordlet's own API tool loop (`api-loop`).
+pub const HARNESSES: [&str; 5] = ["codex", "claude", "omp", "paseo", "api-loop"];
 
 /// The default permission mode of each harness (v1 `DEFAULT_PERMISSION_MODES`).
 pub fn default_permission_mode(harness: &str) -> Option<&'static str> {
@@ -38,6 +38,8 @@ pub fn default_permission_mode(harness: &str) -> Option<&'static str> {
         "claude" => Some("bypass_permissions"),
         "omp" => Some("full_access"),
         "paseo" => Some("full_access"),
+        // The API loop never runs unconfined: its widest mode writes the workspace under Kordlet's OS profile.
+        "api-loop" => Some("workspace_write"),
         _ => None,
     }
 }
@@ -86,6 +88,20 @@ fn modes(harness: &str) -> &'static [(&'static str, &'static str, &'static str)]
                 "Run omp sessions with every tool and no approval prompts from Kordlet.",
             ),
             ("read_only", "Read only", "Give omp sessions the reading tools only."),
+        ],
+        // Kordlet's own tool loop: read, search, edit and run in the workspace, commands under Kordlet's OS profile.
+        "api-loop" => &[
+            (
+                "workspace_write",
+                "Workspace write",
+                "Give API-loop sessions Kordlet's read, search, edit and run tools in the assigned workspace, with \
+                 commands under Kordlet's OS sandbox.",
+            ),
+            (
+                "read_only",
+                "Read only",
+                "Give API-loop sessions the reading tools only.",
+            ),
         ],
         // The Paseo daemon runs the agent outside any sandbox of Kordlet's: it runs unattended, or in the provider's
         // planning mode where the provider has one.

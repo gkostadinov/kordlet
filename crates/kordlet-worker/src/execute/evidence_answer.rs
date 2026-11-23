@@ -107,7 +107,8 @@ pub fn offers_context_only(
     runner: &dyn kordlet_exec::probe::ProbeRunner,
     env: &kordlet_exec::probe::Env,
 ) -> bool {
-    if !evidence_supported(settings) {
+    // The API loop runs plan, implement, review and answer stages only: a context-only answer is not one of them.
+    if !evidence_supported(settings) || harness == super::agent::API_LOOP {
         return false;
     }
     let registry = kordlet_exec::registry::Registry::builtin();

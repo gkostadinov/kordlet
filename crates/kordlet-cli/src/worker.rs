@@ -320,6 +320,10 @@ fn install_archive(
 ///   all: the route is attested on the provider tool's layer, where the canary does not apply;
 /// - egress enforced, from the replay attester's egress canary when this worker runs replays;
 /// - a key file named by the enrollment (`key_file`), refused when group or others can read it.
+///
+/// An `api-loop` route's check is a real micro-request to its model provider (one bounded turn offering `finish`
+/// only), so the route is offered only while its provider is configured and answers; it has no CLI version, so it is
+/// not probed again for one.
 fn install_routes(
     cfg: &WorkerConfig,
     imported: bool,
@@ -362,7 +366,13 @@ fn install_routes(
         Box::new(move |routes| {
             routes
                 .iter()
-                .map(|r| check(r).ok().and_then(|a| a.cli_version))
+                .map(|r| {
+                    // An API-loop route's check is a model turn, and it has no CLI version to change.
+                    if r.provider == kordlet_worker::execute::agent::API_LOOP {
+                        return None;
+                    }
+                    check(r).ok().and_then(|a| a.cli_version)
+                })
                 .collect()
         })
     };
@@ -1201,10 +1211,21 @@ mod live {
             .find(|p| p.is_file())
     }
 
-    /// Whether a harness enrollment names an executable this machine has (v1 `resolve_binary`).
+    /// Whether a harness enrollment names an executable this machine has (v1 `resolve_binary`). An `api-loop`
+    /// enrollment has no executable: it is offered when the worker takes its model provider
+    /// (`kordlet_worker::execute::agent::api_loop_route`); whether the provider answers is its route's attestation.
     pub fn resolvable(harness: &str, settings: &Value) -> bool {
         if settings.get("enabled") == Some(&Value::Bool(false)) {
             return false;
+        }
+        if harness == kordlet_worker::execute::agent::API_LOOP {
+            return match kordlet_worker::execute::agent::api_loop_route(settings) {
+                Ok(_) => true,
+                Err(why) => {
+                    tracing::warn!(target: "kordlet::worker", reason = %why, "the api-loop harness is not offered");
+                    false
+                }
+            };
         }
         let configured = settings.get("binary").and_then(Value::as_str).filter(|b| !b.is_empty());
         configured.and_then(which).or_else(|| which(harness)).is_some()
