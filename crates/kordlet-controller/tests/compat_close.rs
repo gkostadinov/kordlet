@@ -235,12 +235,12 @@ async fn only_the_owners_passkey_approval_closes_the_window_once_every_precondit
     let closed = call(dir.clone(), close("every worker speaks v2", Some(&backup), true)).await;
     assert_eq!(closed["ok"], json!(true), "{closed}");
     assert_eq!(closed["closed"], json!(true));
-    assert_eq!(closed["approval"], json!(format!("approval:{id}")));
+    assert_eq!(closed["approval"], json!(format!("approval:t3:{id}")));
     let event = readers.event(closed["seq"].as_i64().unwrap()).unwrap().unwrap();
     assert_eq!(event.kind, "system.compat_window_closed");
     assert_eq!(event.actor, "owner");
     assert_eq!(event.payload["reason"], json!("every worker speaks v2"));
-    assert_eq!(event.payload["approval"], json!(format!("approval:{id}")));
+    assert_eq!(event.payload["approval"], json!(format!("approval:t3:{id}")));
     assert!(event.payload["backup_head"].is_string());
     assert_eq!(event.payload["checks"]["v1_workers"]["ok"], json!(true));
     assert_eq!(compat_window_open(&readers), Some(json!(false)));
