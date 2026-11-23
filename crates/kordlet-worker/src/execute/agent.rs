@@ -1620,7 +1620,8 @@ impl WorkerHost {
     /// (`observe_commands`, which must equal the controller's copy the step carries), each once, in order, as every
     /// trusted command runs. The result carries their exit codes and one fact per command: the sha256 of its standard
     /// output lines (joined with newlines), their count, whether all were kept, and a bounded redacted tail, with the
-    /// time they were read. A model supplies no argv.
+    /// time they were read. A model supplies no argv. As the capture stage's command, the commands must leave tracked
+    /// source and the head unchanged, or the stage fails: their facts would not be of the head under test.
     fn observe_stage(&self, job: &Job, ctx: &JobCtx, local: &Value, cwd: &Path, commands: &JobCommands) -> JobResult {
         let refs = self.secret_refs();
         let expected = match super::command_stage::commands(local.get("observe_commands").unwrap_or(&json!([]))) {
@@ -1645,11 +1646,42 @@ impl WorkerHost {
         };
         let mut input = self.stage_input(job, ctx, local, cwd, None, env, commands, &cancelled_fn);
         input.exec = &recording;
+        let head_of = || {
+            input
+                .git
+                .git(cwd, &["rev-parse", "HEAD"])
+                .map(|o| o.text().trim().to_string())
+                .ok()
+                .filter(|h| !h.is_empty())
+        };
+        let Some(head) = head_of() else {
+            return JobResult::failure("The checkout has no readable head to observe", "observe_no_head");
+        };
         let mut result = super::command_stage::new_result();
         match super::command_stage::run_commands(&input, &expected, None, &[], &mut result) {
             Ok(true) => {}
             Ok(false) => return result,
             Err(e) => return e.to_result(None, &refs),
+        }
+        let dirty = input
+            .git
+            .git(cwd, &["diff", "--name-only", "HEAD"])
+            .map(|o| o.text().trim().to_string());
+        if dirty.as_deref() != Ok("") || head_of().as_deref() != Some(head.as_str()) {
+            // The commands' exit codes stay on the result; no observation is recorded.
+            result.ok = false;
+            result.extra.insert("error".into(), json!("observe_modified_source"));
+            result.summary = "The observation commands changed tracked source or the head; their facts are not \
+                              observations of the head under test."
+                .into();
+            let d = data(&mut result);
+            d.insert(
+                "failure".into(),
+                json!({"category": "integrity", "reason": "observe_modified_source",
+                       "message": "An observation command changed the checkout"}),
+            );
+            d.insert("failure_code".into(), json!("integrity.readonly_modified"));
+            return result;
         }
         let secrets: Vec<&str> = input.secrets.iter().map(String::as_str).collect();
         let outputs = recording.outputs.into_inner().unwrap_or_else(|p| p.into_inner());
@@ -6707,6 +6739,45 @@ pub(crate) mod tests {
             result["summary"].as_str().unwrap().contains("exactly match"),
             "{result}"
         );
+    }
+
+    // An enrolled observation command that changes tracked source or moves the head fails the stage with a plain
+    // reason and records no observation; one that only writes an untracked file observes as before.
+    #[cfg(unix)]
+    #[test]
+    fn an_observation_that_changes_the_checkout_fails_the_stage() {
+        for (script, ok) in [
+            ("echo service up && echo x >> README.md", false),
+            (
+                "echo service up && git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m moved",
+                false,
+            ),
+            ("echo service up > untracked-note.txt && echo service up", true),
+        ] {
+            let commands = json!([["/bin/sh", "-c", script]]);
+            let (rig, _) = workflow_rig(json!({"observe_commands": commands}));
+            let result = rig.run(rig.job("observe", json!({"observe_commands": commands, "harness": null})));
+            assert_eq!(result["ok"], ok, "{script}: {result}");
+            if ok {
+                assert!(result["data"]["observation"]["facts"][0].is_object(), "{result}");
+                continue;
+            }
+            assert_eq!(result["error"], "observe_modified_source", "{script}: {result}");
+            assert!(
+                result["summary"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("The observation commands changed tracked source or the head"),
+                "{result}"
+            );
+            assert!(result["data"].get("observation").is_none(), "{result}");
+            assert_eq!(result["data"]["failure"]["category"], "integrity", "{result}");
+            assert_eq!(result["data"]["failure_code"], "integrity.readonly_modified");
+            assert_eq!(
+                result["data"]["commands"][0]["returncode"], 0,
+                "the commands' record is kept"
+            );
+        }
     }
 
     /// Runs a confined job's commands under their profile without the `kordlet` binary, through `sandbox-exec` as the

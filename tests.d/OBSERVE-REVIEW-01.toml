@@ -1,0 +1,5 @@
+# Rust tests added by work package OBSERVE-REVIEW-01 (review of the observe stage: its enrolled commands must leave tracked source and the head unchanged, as the capture stage's command must, or the stage fails with a plain reason and records no observation), per crate; counted on Unix. See docs/v2/README.md.
+package = "OBSERVE-REVIEW-01"
+
+[added]
+kordlet-worker = 1
