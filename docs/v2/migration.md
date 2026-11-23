@@ -59,6 +59,25 @@ handback drill on staging.
 When everything has moved, the compatibility window closes: the v1 tree and database are archived outside the
 repository, the facade and its aliases are removed, lease tokens are hashed everywhere, and retention starts.
 
+Closing is the owner's decision and cannot be undone. `kordlet admin compat close --reason <text> --backup <dir>`
+asks the running controller over its admin socket and, by default, only previews: it prints every precondition with
+what it found and what closing would change, and writes nothing. The preconditions are:
+
+- the controller holds the write authority (not a sidecar, not a journal handed back);
+- the window is not closed already;
+- no worker without the Rust worker's capability (a v1-protocol Python worker) was seen in the last 14 days;
+- the last flag change, or the flip when no flag changed since, is at least 14 days old;
+- `<dir>` is a backup of this controller (`kordlet admin backup --output <dir>`) that verifies against its manifest,
+  whose chain head is an event of this journal, and that is at most 24 hours old.
+
+With `--confirm` and every precondition holding, the first run asks the owner for a tier 3 approval and stops. Only
+the owner can accept it, with a passkey, on the web or mobile app; an agent can ask but never decide. Running the same
+command with the same reason within 15 minutes of the acceptance then journals `system.compat_window_closed` and sets
+`compat_window_open` to `false` in one transaction, spending the approval. From then on retention prunes, build mode
+ends, the v1 mirror is no longer rebuilt, `kordlet admin handback` is refused, and the plaintext lease-token vault is
+wiped while the v1 claim route stops writing to it. The `/api/v1` facade stays until the release that removes the v1
+code.
+
 ## Agent hub
 
 The agent hub moves on its own schedule; see [hub compatibility](hub-compat.md).

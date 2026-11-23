@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use kordlet_types::{EntityDoc, EntityKind, Envelope, IdemReceipt, IndexArg, LeaseState, TsUs};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 
 use crate::chain::Checkpoint;
 use crate::db::{JournalError, Mode, Pragmas};
@@ -163,5 +163,30 @@ impl ReadPool {
     /// A non-journaled value.
     pub fn volatile(&self, kind: EntityKind, id: &str, key: &str) -> Result<Option<serde_json::Value>, JournalError> {
         self.with(|c| Ok(crate::volatile::get(c, &kind, id, key)?))
+    }
+
+    /// The latest authority epoch, when it was acquired, and whether it is still held (not released); `None` before
+    /// any authority was taken.
+    pub fn latest_authority(&self) -> Result<Option<(i64, TsUs, bool)>, JournalError> {
+        self.with(|c| {
+            Ok(c.query_row(
+                "SELECT epoch, coalesce(acquired_us, 0), released_us IS NULL FROM authority ORDER BY epoch DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, TsUs(r.get(1)?), r.get(2)?)),
+            )
+            .optional()?)
+        })
+    }
+
+    /// The commit time and sequence of the newest event of `kind` (through the `events_type` index).
+    pub fn newest_of_kind(&self, kind: &str) -> Result<Option<(TsUs, i64)>, JournalError> {
+        self.with(|c| {
+            Ok(c.query_row(
+                "SELECT ts_us, seq FROM events WHERE type = ?1 ORDER BY seq DESC LIMIT 1",
+                [kind],
+                |r| Ok((TsUs(r.get(0)?), r.get(1)?)),
+            )
+            .optional()?)
+        })
     }
 }

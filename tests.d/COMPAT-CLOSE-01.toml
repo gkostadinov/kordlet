@@ -1,0 +1,9 @@
+# Rust tests added by work package COMPAT-CLOSE-01 (the owner's `kordlet admin compat close`: a preview by default, every precondition refused with its reason, the closing only on the owner's tier 3 passkey approval, journaled as system.compat_window_closed; after it the v1 mirror stops, the handback is refused and the plaintext lease-token vault is wiped), per crate. See docs/v2/README.md.
+package = "COMPAT-CLOSE-01"
+
+[added]
+kordlet-types = 1
+kordlet-journal = 1
+kordlet-controller = 2
+kordlet-compat-v1 = 2
+kordlet-cli = 2

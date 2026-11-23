@@ -1,8 +1,9 @@
 //! Events of the `system` family: the controller's own life, authority, flags, redaction and degraded modes.
 //!
 //! Kinds: `system.started`, `system.authority_acquired`, `system.authority_released`, `system.import_manifest`,
-//! `system.flag_changed`, `system.invariant_violation`, `system.event_redacted`, `system.degraded`. Every payload
-//! is version 1. Fields added later are additive: a reader ignores fields it does not know.
+//! `system.flag_changed`, `system.invariant_violation`, `system.event_redacted`, `system.degraded`,
+//! `system.compat_window_closed`. Every payload is version 1. Fields added later are additive: a reader ignores fields
+//! it does not know.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -133,6 +134,27 @@ pub struct Started {
     pub mode: String,
 }
 
+/// The owner closed the compatibility window (`ARCHITECTURE.md` 11, "Close"): from this event on there is no handback,
+/// no v1 mirror and no plaintext lease token, and retention may prune. Written once, in the transaction that sets the
+/// setting `compat_window_open` to `false`; nothing reopens the window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompatWindowClosed {
+    /// Who closed it: always the owner, through an accepted approval.
+    pub by: String,
+    /// The owner's reason, as given to the command.
+    pub reason: String,
+    /// What authorized it: `approval:<id>`.
+    pub approval: String,
+    /// The authority epoch it was closed in.
+    pub epoch: i64,
+    /// The chain head `<seq>:<hex>` of the backup checked before closing, if one was named.
+    #[serde(default)]
+    pub backup_head: Option<String>,
+    /// Each precondition by name with what it found.
+    #[serde(default)]
+    pub checks: Map<String, Value>,
+}
+
 /// Events of the `system` family.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SystemEvent {
@@ -144,6 +166,7 @@ pub enum SystemEvent {
     EventRedacted(EventRedacted),
     Degraded(Degraded),
     Started(Started),
+    CompatWindowClosed(CompatWindowClosed),
 }
 
 const KINDS: &[(&str, u32)] = &[
@@ -155,6 +178,7 @@ const KINDS: &[(&str, u32)] = &[
     ("system.event_redacted", SYSTEM_VER),
     ("system.degraded", SYSTEM_VER),
     ("system.started", SYSTEM_VER),
+    ("system.compat_window_closed", SYSTEM_VER),
 ];
 
 fn to_value<T: Serialize>(v: &T) -> Value {
@@ -175,6 +199,7 @@ impl EventFamily for SystemEvent {
             SystemEvent::EventRedacted(_) => KINDS[5].0,
             SystemEvent::Degraded(_) => KINDS[6].0,
             SystemEvent::Started(_) => KINDS[7].0,
+            SystemEvent::CompatWindowClosed(_) => KINDS[8].0,
         }
     }
 
@@ -192,6 +217,7 @@ impl EventFamily for SystemEvent {
             SystemEvent::EventRedacted(p) => to_value(p),
             SystemEvent::Degraded(p) => to_value(p),
             SystemEvent::Started(p) => to_value(p),
+            SystemEvent::CompatWindowClosed(p) => to_value(p),
         }
     }
 
@@ -211,6 +237,7 @@ impl EventFamily for SystemEvent {
             "system.event_redacted" => SystemEvent::EventRedacted(parse(kind, payload)?),
             "system.degraded" => SystemEvent::Degraded(parse(kind, payload)?),
             "system.started" => SystemEvent::Started(parse(kind, payload)?),
+            "system.compat_window_closed" => SystemEvent::CompatWindowClosed(parse(kind, payload)?),
             _ => return Err(DecodeError::UnknownKind(kind.to_string())),
         })
     }
@@ -273,6 +300,14 @@ mod tests {
                 epoch: 2,
                 mode: "parity".into(),
             }),
+            SystemEvent::CompatWindowClosed(CompatWindowClosed {
+                by: "owner".into(),
+                reason: "every worker speaks v2".into(),
+                approval: "approval:ap-1".into(),
+                epoch: 2,
+                backup_head: Some(format!("40:{}", "ef".repeat(32))),
+                checks: json!({"backup": {"ok": true}}).as_object().cloned().unwrap(),
+            }),
         ]
     }
 
@@ -312,6 +347,25 @@ mod tests {
                 "redaction_hits": {"provider_key": 1},
             })
         );
+    }
+
+    /// The closing of the compat window keeps its payload shape, and an older payload without the optional fields
+    /// still reads.
+    #[test]
+    fn the_compat_window_closing_payload_shape() {
+        let e = &samples()[8];
+        assert_eq!(e.kind(), "system.compat_window_closed");
+        assert_eq!(
+            e.payload(),
+            json!({"by": "owner", "reason": "every worker speaks v2", "approval": "approval:ap-1", "epoch": 2,
+                   "backup_head": format!("40:{}", "ef".repeat(32)), "checks": {"backup": {"ok": true}}})
+        );
+        let minimal = json!({"by": "owner", "reason": "r", "approval": "approval:ap-2", "epoch": 1});
+        let SystemEvent::CompatWindowClosed(c) = SystemEvent::decode(e.kind(), 1, &minimal).unwrap() else {
+            panic!("another kind");
+        };
+        assert_eq!((c.backup_head, c.checks.len()), (None, 0));
+        assert!(SystemEvent::decode(e.kind(), 1, &json!({"by": "owner"})).is_err());
     }
 
     /// A newer release's flag is read, not refused, and re-encodes to the same payload.

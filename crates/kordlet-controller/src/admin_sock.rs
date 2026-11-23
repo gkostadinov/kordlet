@@ -17,6 +17,7 @@
 //! | `{"op": "sign-release", "request"}` | `{"ok": true, "signed"}` (`crate::release::sign_fleet`) |
 //! | `{"op": "custody-keys"}` | `{"ok": true, "custody_isolation", "epoch", "controller_epoch", "fleet", "permit"}` (`crate::release::custody_op`) |
 //! | `{"op": "custody-key-init", "key": "fleet"\|"permit"}` | `{"ok": true, "key", "public_key", "fingerprint"}` |
+//! | `{"op": "compat-close", "reason", "backup"?, "confirm"?}` | a preview `{"ok": true, "preview": true, "ready", "checks", "would"}`, or once confirmed and approved `{"ok": true, "closed": true, "seq", "approval"}` (`crate::retention_svc::compat_close`) |
 //!
 //! A failure answers `{"ok": false, "error": "<cause>"}`.
 //!
@@ -805,6 +806,15 @@ pub fn handle_request(handle: &Handle, rt: &tokio::runtime::Handle, req: &Value)
                 Err(_) => error("the release service did not answer in time"),
             }
         }
+        "compat-close" => match crate::retention_svc::CloseRequest::from_json(req) {
+            Ok(close) => crate::retention_svc::compat_close(
+                handle.journal(),
+                &close,
+                handle.now(),
+                &crate::retention_svc::HandleApprovals { handle, rt },
+            ),
+            Err(e) => error(e),
+        },
         "" => error("the request has no op"),
         other => error(format!("unknown admin op {other:?}")),
     }

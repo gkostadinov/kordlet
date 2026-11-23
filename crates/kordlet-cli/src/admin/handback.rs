@@ -5,6 +5,10 @@
 //! transaction, builds and checks the v1 mirror (`kordlet_compat_v1::handback`), and with `--install-to` copies the
 //! mirror into the v1 data directory, keeping the database that was there as `controller.sqlite3.before-handback-<t>`.
 //! The Python controller is started afterwards by the operator; this command starts nothing.
+//!
+//! `kordlet admin compat close` ends the window in which a handback exists: a preview by default, and with
+//! `--confirm` the owner's irreversible closing over the running controller's admin socket, on a tier 3 approval the
+//! owner accepts with a passkey (`kordlet_controller::retention_svc::compat_close`). After it this command is refused.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -130,9 +134,168 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
     config::finish("handback", run_handback(matches))
 }
 
+/// The variables a Kordlet agent session carries (`kordlet_worker::execute::agent::implementation_vars`): a closing
+/// asked for from inside one is refused before the controller is reached. This is a courtesy, not the guarantee: the
+/// guarantee is that only the owner can accept the closing's tier 3 approval, with a passkey.
+pub const AGENT_SESSION_VARS: [&str; 3] = ["KORDLET_JOB_ID", "KORDLET_RUN_ID", "KORDLET_EVIDENCE_DIR"];
+
+/// The `compat` command: `kordlet admin compat close`, the owner's irreversible closing of the v1 compatibility
+/// window (`kordlet_controller::retention_svc::compat_close`).
+pub fn compat_command() -> Command {
+    Command::new("compat")
+        .about("The v1 compatibility window")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(
+            config::target_args(Command::new("close"))
+                .about(
+                    "Close the v1 compatibility window, irreversibly: previews by default; with --confirm it closes \
+                     once every precondition holds and the owner accepted the approval with a passkey",
+                )
+                .arg(
+                    Arg::new("reason")
+                        .long("reason")
+                        .value_name("TEXT")
+                        .required(true)
+                        .help("Why the window closes; journaled with the closing and shown in the approval"),
+                )
+                .arg(
+                    Arg::new("backup").long("backup").value_name("DIR").help(
+                        "A fresh backup of this controller (kordlet admin backup --output DIR), at most 24 h old",
+                    ),
+                )
+                .arg(
+                    Arg::new("confirm")
+                        .long("confirm")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Close (asks for the owner's approval first); without it nothing changes"),
+                ),
+        )
+}
+
+/// The admin socket request of `compat close`, refused inside an agent session (`env` reads a variable).
+pub fn compat_close_request(
+    matches: &ArgMatches,
+    cwd: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Value, Failure> {
+    let confirm = matches.get_flag("confirm");
+    if confirm
+        && let Some(var) = AGENT_SESSION_VARS
+            .iter()
+            .find(|v| env(v).is_some_and(|x| !x.is_empty()))
+    {
+        return Err(Failure(format!(
+            "closing the compat window is the owner's: it is refused inside a Kordlet agent session ({var} is set)"
+        )));
+    }
+    let reason = matches
+        .get_one::<String>("reason")
+        .map(|r| r.trim().to_string())
+        .unwrap_or_default();
+    if reason.is_empty() {
+        return Err(Failure("--reason must say why the window closes".into()));
+    }
+    let backup = matches
+        .get_one::<String>("backup")
+        .map(|p| cwd.join(p).display().to_string());
+    Ok(json!({"op": "compat-close", "reason": reason, "backup": backup, "confirm": confirm}))
+}
+
+fn compat(matches: &ArgMatches) -> Result<(), Failure> {
+    let Some(("close", close)) = matches.subcommand() else {
+        return Err(Failure("kordlet admin compat close is the only verb".into()));
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let request = compat_close_request(close, &cwd, &|k| std::env::var(k).ok())?;
+    let target = config::target(close)?;
+    let answer = kordlet_controller::admin_sock::call(&target.run_dir, &request).map_err(|e| {
+        Failure(format!(
+            "the controller did not answer on its admin socket in {} ({e}); closing the window needs the running \
+             controller that holds the authority",
+            target.run_dir.display()
+        ))
+    })?;
+    println!("{}", serde_json::to_string_pretty(&answer)?);
+    if answer.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(())
+    } else {
+        Err(Failure(
+            answer
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("the controller refused the request")
+                .to_string(),
+        ))
+    }
+}
+
+/// Runs the `compat` command.
+pub fn compat_run(matches: &ArgMatches) -> ExitCode {
+    config::finish("admin compat close", compat(matches))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn close_matches(args: &[&str]) -> ArgMatches {
+        let mut all = vec!["compat", "close"];
+        all.extend_from_slice(args);
+        let matches = compat_command().try_get_matches_from(all).expect("parses");
+        matches.subcommand_matches("close").expect("close").clone()
+    }
+
+    #[test]
+    fn a_closing_is_refused_inside_an_agent_session_and_a_preview_is_not() {
+        let cwd = Path::new("/srv/owner");
+        let agent = |k: &str| (k == "KORDLET_RUN_ID").then(|| "run-1".to_string());
+        let none = |_: &str| None;
+        let confirmed = close_matches(&["--reason", " all moved ", "--backup", "b1", "--confirm"]);
+        let refused = compat_close_request(&confirmed, cwd, &agent).unwrap_err();
+        assert!(
+            refused.0.contains("agent session (KORDLET_RUN_ID is set)"),
+            "{}",
+            refused.0
+        );
+        let request = compat_close_request(&confirmed, cwd, &none).expect("the owner's shell");
+        assert_eq!(
+            request,
+            json!({"op": "compat-close", "reason": "all moved", "backup": cwd.join("b1").display().to_string(),
+                   "confirm": true})
+        );
+        let preview = compat_close_request(&close_matches(&["--reason", "r"]), cwd, &agent).expect("a preview");
+        assert_eq!(
+            (preview["confirm"].clone(), preview["backup"].clone()),
+            (json!(false), Value::Null)
+        );
+        assert!(compat_close_request(&close_matches(&["--reason", "  "]), cwd, &none).is_err());
+        assert!(
+            compat_command().try_get_matches_from(["compat", "close"]).is_err(),
+            "a reason is required"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_preview_reaches_the_controller_and_changes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let run_dir = dir.path().join("run");
+        let handle = crate::controller::test_support::start(&dir.path().join("data"), &run_dir);
+        let head = handle.journal().readers().head().expect("head");
+        let request = compat_close_request(&close_matches(&["--reason", "r"]), dir.path(), &|_| None).expect("request");
+        let answer = tokio::task::spawn_blocking(move || kordlet_controller::admin_sock::call(&run_dir, &request))
+            .await
+            .expect("joined")
+            .expect("answered");
+        assert_eq!(answer["preview"], json!(true), "{answer}");
+        assert_eq!(answer["ready"], json!(false), "a fresh controller has nothing to close");
+        assert_eq!(
+            handle.journal().readers().head().expect("head"),
+            head,
+            "nothing was written"
+        );
+        handle.shutdown().await;
+    }
 
     #[test]
     fn without_a_configuration_the_owner_must_confirm_no_flags_were_on() {
