@@ -1,0 +1,6 @@
+# Rust tests added by work package AGENT-STOPPED-01 (a worker that kills a timed-out session and sees its process tree confirmed stopped reports agent_stopped, so the controller retries without waiting to reconcile; a kill the runner could not confirm reports workspace.cleanup_failed instead of a cancel; every agent result carries duration_s again), per crate; counted on every Unix platform.
+package = "AGENT-STOPPED-01"
+
+[added]
+kordlet-exec = 1
+kordlet-worker = 1

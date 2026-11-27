@@ -1200,6 +1200,14 @@ pub(crate) fn failure_for(
 ) -> FailureCode {
     let secrets = facts.secrets;
     if facts.owner_cancelled {
+        // A stop the runner could not confirm (a leader that would not die, or children that outlived it) is not
+        // a clean cancel: the worker must not take the session for ended.
+        if matches!(
+            run,
+            Err(RunError::Cancelled { clean: false } | RunError::CleanupFailed { .. })
+        ) {
+            return code(FailureClass::Workspace, "cleanup_failed");
+        }
         return kordlet_types::failure::from_v1_reason("cancelled");
     }
     if facts.evidence_violation {
@@ -2016,6 +2024,39 @@ impl Core {
         if transport == Transport::Exec {
             self.session_id = self.session_id.clone().filter(|s| valid_session_id(s));
         }
+    }
+}
+
+#[cfg(test)]
+mod failure_for_tests {
+    use super::*;
+
+    fn stopped(run: Result<RunResult, RunError>) -> FailureCode {
+        let facts = FailureFacts {
+            secrets: &[],
+            owner_cancelled: true,
+            evidence_violation: false,
+            diagnostic: None,
+            failed: false,
+            finished: false,
+        };
+        failure_for(&facts, &run, &V1FailureMap)
+    }
+
+    #[test]
+    fn a_kill_is_a_cancel_only_when_the_runner_confirmed_the_tree_stopped() {
+        let cancelled = kordlet_types::failure::from_v1_reason("cancelled");
+        assert_eq!(stopped(Err(RunError::Cancelled { clean: true })), cancelled);
+        let unconfirmed = code(FailureClass::Workspace, "cleanup_failed");
+        assert_eq!(stopped(Err(RunError::Cancelled { clean: false })), unconfirmed);
+        let leftover = RunResult {
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        assert_eq!(stopped(Err(RunError::CleanupFailed { result: leftover })), unconfirmed);
     }
 }
 

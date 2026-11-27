@@ -4248,6 +4248,11 @@ pub struct AgentRun {
     pub usage: Map<String, Value>,
     /// `timeout` or `cancelled` when the worker ended it.
     pub error: Option<&'static str>,
+    /// The worker ended the session itself and its driver confirmed the process ended (v1 `outcome["stopped"]`):
+    /// nothing of this attempt still runs, so a retry needs no reconciliation.
+    pub agent_stopped: bool,
+    /// Seconds from the session's start to its end (v1 `duration_s`).
+    pub duration_s: f64,
     pub failure: Option<FailureCode>,
     pub steering_turns: u32,
     pub transport: String,
@@ -4501,7 +4506,8 @@ pub(crate) fn drive(
     let secrets = spec.secrets.clone();
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let runtime = ctx.runtime.clone();
-    runtime.block_on(async {
+    let begun = std::time::Instant::now();
+    let mut run = runtime.block_on(async {
         let mut run = AgentRun::default();
         let mut stream = exec.events();
         let handle = match exec.start(grant, spec).await {
@@ -4533,8 +4539,9 @@ pub(crate) fn drive(
                 return run;
             }
             if started.elapsed() >= deadline {
-                exec.close(Close::Kill).await;
+                let closed = exec.close(Close::Kill).await;
                 run.error = Some("timeout");
+                run.agent_stopped = process_ended(&closed);
                 return run;
             }
             if steerable {
@@ -4735,7 +4742,15 @@ pub(crate) fn drive(
             ctx.emit("session.started", json!({"harness": harness, "session_id": id}));
         }
         run
-    })
+    });
+    run.duration_s = (begun.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+    run
+}
+
+/// Whether a killed session's driver saw its process end: a driver that waited out its grace without the process
+/// ending reports `workspace.cleanup_failed`.
+fn process_ended(closed: &kordlet_exec::contract::SessionRecord) -> bool {
+    closed.failure.as_ref().is_none_or(|f| f.code != "cleanup_failed")
 }
 
 /// Kordlet's note to a silent session (`StallWatchdog`), sent as Kordlet's, never as the owner's.
@@ -4812,6 +4827,11 @@ pub(crate) fn shape_result(
         }
     }
     data.insert("steering_turns".into(), json!(run.steering_turns));
+    data.insert("duration_s".into(), json!(run.duration_s));
+    if run.agent_stopped {
+        // Nothing of this attempt still runs; the controller retries it without waiting to reconcile its outcome.
+        data.insert("agent_stopped".into(), json!(true));
+    }
     if !run.transport.is_empty() && run.transport != "exec" {
         data.insert("transport".into(), json!(run.transport));
     }
@@ -5643,6 +5663,8 @@ pub(crate) mod tests {
         pub home_write: Vec<(String, String)>,
         /// What else the session does in its directory once started.
         pub act: Option<Act>,
+        /// A kill waits out the driver's grace without the process ending (`workspace.cleanup_failed`).
+        pub close_unconfirmed: bool,
     }
 
     /// A provider stand-in: no process, no binary, nothing outside the session's directory.
@@ -5909,7 +5931,14 @@ pub(crate) mod tests {
         }
         fn close<'a>(&'a mut self, how: Close) -> BoxFut<'a, SessionRecord> {
             self.calls.lock().unwrap().push(format!("close:{how:?}"));
-            Box::pin(async { closed() })
+            let unconfirmed = self.script.close_unconfirmed;
+            Box::pin(async move {
+                let mut record = closed();
+                if unconfirmed {
+                    record.failure = Some(FailureCode::new(FailureClass::Workspace, "cleanup_failed").unwrap());
+                }
+                record
+            })
         }
         fn session_id(&self) -> Option<String> {
             self.named.clone()
@@ -7228,6 +7257,29 @@ pub(crate) mod tests {
         let result = rig.run(rig.job("implement", json!({"limits": {"timeout_s": 1}})));
         assert_eq!(result["ok"], false);
         assert_eq!(result["error"], "timeout");
+        assert_eq!(
+            result["data"]["agent_stopped"], true,
+            "the worker ended it and saw it end: {result}"
+        );
+        assert!(
+            result["data"]["duration_s"].as_f64().is_some_and(|s| s >= 1.0),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn a_timed_out_session_whose_process_was_not_seen_ending_is_not_reported_stopped() {
+        let rig = rig(
+            Script {
+                hang: true,
+                close_unconfirmed: true,
+                ..Script::default()
+            },
+            |_| {},
+        );
+        let result = rig.run(rig.job("implement", json!({"limits": {"timeout_s": 1}})));
+        assert_eq!(result["error"], "timeout");
+        assert!(result["data"].get("agent_stopped").is_none(), "{result}");
     }
 
     // The test stage runs through the trusted command stage with the prepared checkout.
