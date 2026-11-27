@@ -1,0 +1,6 @@
+# Rust tests added by work package README-DEMO-01 (`cargo xtask demo`: the README's screenshots, GIF and video from a
+# seeded demo controller on loopback, `kordlet-demo` in the test kit and `web/tests/capture-demo.mjs`), per crate.
+package = "README-DEMO-01"
+
+[added]
+xtask = 3

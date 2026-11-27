@@ -11,6 +11,7 @@
 //! cargo xtask dist
 //! cargo xtask conformance --sut <python|rust-controller|rust-worker|rust> --area <area>
 //! cargo xtask card --plan <file> --package <id>
+//! cargo xtask demo [--out <dir>] [--open]
 //! ```
 //!
 //! This crate depends on `serde_json`, `toml` and `sha2` only. It never links the workspace it checks: schemas come
@@ -21,6 +22,7 @@ mod card;
 mod ci;
 mod conformance;
 mod count_tests;
+mod demo;
 mod dist;
 mod frozen;
 mod r#gen;
@@ -42,6 +44,7 @@ fn main() -> ExitCode {
         Some("dist") => dist::run(rest),
         Some("conformance") => conformance::run(rest),
         Some("card") => card::run(rest),
+        Some("demo") => demo::run(rest),
         Some("--help" | "-h" | "help") | None => {
             println!("{}", usage());
             ExitCode::SUCCESS
@@ -65,7 +68,8 @@ fn usage() -> &'static str {
      \x20 gen                generate schemas and types [--check]\n\
      \x20 dist               build the release artifacts\n\
      \x20 conformance        --sut <s> --area <a>: run conformance scenarios\n\
-     \x20 card               --plan <file> --package <id>: print card text"
+     \x20 card               --plan <file> --package <id>: print card text\n\
+     \x20 demo               capture the README's screenshots and video from a seeded demo [--open]"
 }
 
 /// The repository root: the nearest directory above the working directory whose `Cargo.toml` declares the workspace.
