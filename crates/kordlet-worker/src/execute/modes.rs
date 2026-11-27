@@ -678,14 +678,12 @@ pub fn session_sandbox(
     };
     let declared = local.get("sandbox").and_then(Value::as_str);
     // On a machine in bypass mode every session runs unconfined, whatever its enrollment declares, except what needs
-    // Kordlet's profile to read only what it is given: a model call's workspace and a native enrollment's
-    // context-only answer are refused here, never run without it.
+    // Kordlet's profile to read only what it is given: a model call's workspace is refused here, never run without it.
+    // A context-only answer runs (owner, 2026-11-27): its CLI keeps the read-only permission mode and gets no tools,
+    // no repository and no MCP servers, so it can read only the context it is given.
     if node.machine_bypass {
         if stage == kordlet_types::model_call::STAGE {
             return Err(bypass_refusal("a model call's workspace"));
-        }
-        if stage == "evidence_answer" && !imported {
-            return Err(bypass_refusal("a context-only answer"));
         }
         let mode = if stage == "evidence_answer" {
             mode
@@ -2595,23 +2593,39 @@ mod tests {
                 assert!(matches!(s.env, EnvSpec::InheritStripped));
             }
         }
-        for (stage, imported) in [(kordlet_types::model_call::STAGE, false), ("evidence_answer", false)] {
-            let refused = session_sandbox(
+        let refused = session_sandbox(
+            &serde_json::json!({}),
+            false,
+            kordlet_types::model_call::STAGE,
+            SandboxMode::ReadOnly,
+            ws,
+            vec![],
+            node,
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("bypass mode") && refused.contains("system mode"),
+            "{refused}"
+        );
+        // A context-only answer, native (owner, 2026-11-27) or imported, runs there with no layer in its tool-free
+        // read-only mode.
+        for imported in [false, true] {
+            let answer = session_sandbox(
                 &serde_json::json!({}),
                 imported,
-                stage,
+                "evidence_answer",
                 SandboxMode::ReadOnly,
                 ws,
                 vec![],
                 node,
             )
-            .unwrap_err();
-            assert!(
-                refused.contains("bypass mode") && refused.contains("system mode"),
-                "{refused}"
+            .unwrap();
+            assert_eq!(
+                (answer.layer, answer.mode),
+                (SandboxLayer::None, SandboxMode::ReadOnly),
+                "imported {imported}"
             );
         }
-        // An imported enrollment's context-only answer never needed the profile: it keeps its tool-free read-only mode.
         let imported = session_sandbox(
             &serde_json::json!({}),
             true,

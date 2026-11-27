@@ -1,0 +1,5 @@
+# Rust tests added by work package BYPASS-ANSWERS-01 (a machine in bypass mode takes sealed context-only answers, whose CLI gets no tools, repository or MCP servers; model calls, login replays and API-loop sessions still need a machine in system mode), per crate; counted on every Unix platform.
+package = "BYPASS-ANSWERS-01"
+
+[added]
+kordlet-domain = 1

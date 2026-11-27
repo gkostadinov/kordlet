@@ -434,12 +434,12 @@ impl<'a> Pool<'a> {
         let id = field(w, "id").as_str().unwrap_or_default();
         let stage = field(job, "stage").as_str().unwrap_or_default();
         // RUN-MODE-01: a machine in bypass mode runs no session that needs Kordlet's OS profile to read only what it
-        // is given (a model call's workspace, a context-only answer, a replay's session on the worker's own login,
-        // which runs as a model call) and no API-loop session (which never runs unconfined): such a step waits for a
-        // machine in system mode instead of being sent where it would be refused.
+        // is given (a model call's workspace, a replay's session on the worker's own login, which runs as a model
+        // call) and no API-loop session (which never runs unconfined): such a step waits for a machine in system mode
+        // instead of being sent where it would be refused. A context-only answer may run there (owner, 2026-11-27):
+        // its CLI gets no tools, no repository and no MCP servers, so it reads only the context it is given.
         if crate::command::system::machine_run_mode(self.view, id, w).map(|m| m.0) == Some("bypass")
             && (self.model_call()
-                || self.evidence()
                 || kordlet_types::model_call::login_replay(job)
                 || field(job, "harness").as_str() == Some("api-loop"))
         {
@@ -1812,6 +1812,30 @@ mod tests {
         assert_eq!(ids(&view, &config, &j), ["worker-1"]);
         j["evidence_workers"] = json!([]);
         assert!(ids(&view, &config, &j).is_empty());
+    }
+
+    // BYPASS-ANSWERS-01 (owner, 2026-11-27): a machine in bypass mode is offered a sealed context-only answer (its CLI
+    // gets no tools, repository or MCP servers), and still no model call.
+    #[test]
+    fn a_bypass_machine_is_offered_a_context_only_answer_but_no_model_call() {
+        let mut reader = worker("worker-1", &["codex"]);
+        reader["evidence_answers"] = json!(true);
+        reader["evidence_harnesses"] = json!(["claude"]);
+        reader["run_mode"] = json!("bypass");
+        let mut j = job("job-1", "answer", Some("claude"));
+        j["evidence_only"] = json!(true);
+        j["evidence_workers"] = json!(["worker-1"]);
+        j["evidence_context_sha256"] = json!("ab");
+        let mut config = fixture::config(json!({}));
+        config.v1.insert("evidence_answer_workers".into(), json!(["worker-1"]));
+        let view = fixture::view(&state(vec![j.clone()], vec![reader.clone()]));
+        assert_eq!(ids(&view, &config, &j), ["worker-1"]);
+        let call = job("job-2", kordlet_types::model_call::STAGE, None);
+        let view = fixture::view(&state(vec![call.clone()], vec![reader]));
+        assert!(
+            ids(&view, &config, &call).is_empty(),
+            "a model call still needs a machine in system mode"
+        );
     }
 
     #[test]

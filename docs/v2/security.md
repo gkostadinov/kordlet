@@ -44,9 +44,11 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   provider keys are still stripped from the environment. What does not depend on the CLI's permission mode stays: a
   read-only stage that left changes or moved its head is rejected, evidence and tests are judged by the worker and
   the controller, review still judges the change, and merge and deploy stay the worker's own steps. What needs
-  Kordlet's profile is never run unconfined on such a machine: a model call's workspace, a native enrollment's
-  context-only answer and an API-loop session are refused there with the reason, and the scheduler offers them, and a
-  replay's session on a worker's own login, only to machines in system mode. A replay always runs under its own profile, whatever the machine's mode. The route
+  Kordlet's profile is never run unconfined on such a machine: a model call's workspace and an API-loop session are
+  refused there with the reason, and the scheduler offers them, and a replay's session on a worker's own login, only to
+  machines in system mode. A context-only answer does run on a bypass machine (owner, 2026-11-27): its CLI keeps the
+  read-only permission mode and gets no tools, no repository and no MCP servers, so it reads only the context it is
+  given; what it lacks there is only the OS profile's second line of defence. A replay always runs under its own profile, whatever the machine's mode. The route
   attestation of a bypass machine says so (`bypass: true`, no layer, no canary), the session record reads
   `none:bypass`, and the Machines page badges it. A prompt-injected session on a bypass machine can do whatever the
   worker's OS user can, push included.
