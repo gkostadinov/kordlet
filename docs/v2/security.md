@@ -48,7 +48,9 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   refused there with the reason, and the scheduler offers them, and a replay's session on a worker's own login, only to
   machines in system mode. A context-only answer does run on a bypass machine (owner, 2026-11-27): its CLI keeps the
   read-only permission mode and gets no tools, no repository and no MCP servers, so it reads only the context it is
-  given; what it lacks there is only the OS profile's second line of defence. A replay always runs under its own profile, whatever the machine's mode. The route
+  given; what it lacks there is only the OS profile's second line of defence. A private-history answer is the exception: its prompt carries an archive excerpt that the
+  CLI's own user configuration (hooks, settings) would see without the private CLI home only Kordlet's profile brings,
+  so it still waits for a machine in system mode, and the worker refuses it on a bypass machine. A replay always runs under its own profile, whatever the machine's mode. The route
   attestation of a bypass machine says so (`bypass: true`, no layer, no canary), the session record reads
   `none:bypass`, and the Machines page badges it. A prompt-injected session on a bypass machine can do whatever the
   worker's OS user can, push included.

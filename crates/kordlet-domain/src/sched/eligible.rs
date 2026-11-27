@@ -437,9 +437,12 @@ impl<'a> Pool<'a> {
         // is given (a model call's workspace, a replay's session on the worker's own login, which runs as a model
         // call) and no API-loop session (which never runs unconfined): such a step waits for a machine in system mode
         // instead of being sent where it would be refused. A context-only answer may run there (owner, 2026-11-27):
-        // its CLI gets no tools, no repository and no MCP servers, so it reads only the context it is given.
+        // its CLI gets no tools, no repository and no MCP servers, so it reads only the context it is given. A
+        // private-history answer does not: its prompt carries an archive excerpt, which the CLI's own user
+        // configuration (hooks, settings) would see without the private CLI home only Kordlet's profile brings.
         if crate::command::system::machine_run_mode(self.view, id, w).map(|m| m.0) == Some("bypass")
             && (self.model_call()
+                || (self.evidence() && truthy(field(job, "private_context_ref")))
                 || kordlet_types::model_call::login_replay(job)
                 || field(job, "harness").as_str() == Some("api-loop"))
         {
@@ -1830,6 +1833,13 @@ mod tests {
         config.v1.insert("evidence_answer_workers".into(), json!(["worker-1"]));
         let view = fixture::view(&state(vec![j.clone()], vec![reader.clone()]));
         assert_eq!(ids(&view, &config, &j), ["worker-1"]);
+        // A private-history answer (an archive excerpt in its prompt) still waits for a machine in system mode.
+        let mut private = j.clone();
+        private["private_context_ref"] = json!({"session": "s-1"});
+        assert!(
+            ids(&view, &config, &private).is_empty(),
+            "a private-history answer needs system mode"
+        );
         let call = job("job-2", kordlet_types::model_call::STAGE, None);
         let view = fixture::view(&state(vec![call.clone()], vec![reader]));
         assert!(

@@ -224,6 +224,14 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
         if ctx.cancelled() {
             return Ok(cancelled("Private history answer cancelled before context retrieval."));
         }
+        // BYPASS-ANSWERS-01: on a machine in bypass mode the CLI runs with the user's own configuration (hooks,
+        // settings), which would see the archive excerpt; such an answer is for a machine in system mode only.
+        if host.sandbox_node(ctx).machine_bypass {
+            return Err(Fail::History(HistoryError::new(
+                "A private history answer needs a machine in system mode; this machine runs in bypass mode",
+                "scope_denied",
+            )));
+        }
         let excerpt = history
             .read_context(reference, project, &bindings)
             .map_err(Fail::History)?;
