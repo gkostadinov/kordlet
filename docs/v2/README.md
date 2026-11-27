@@ -12,6 +12,7 @@ v1 compatibility window closes.
 | [Security](security.md) | The trust model, sandboxing, approvals, secrets, residual risks and provider terms |
 | [Configuration](configuration.md) | How `kordlet.toml` fits together; every key is in the [generated reference](configuration-reference.md) |
 | [API](api.md) | `/api/v2`, the event stream, MCP and participants; the typed routes are in [`openapi.json`](openapi.json) |
+| [Agents](agents.md) | The agents a worker runs (Claude Code, Codex, Paseo, omp, the API loop) and MCP participants: how to enroll each, and how run modes apply |
 | [Providers](providers.md) | Providers, drivers, attested routes, keys, quota and routing |
 | [Hub compatibility](hub-compat.md) | How Kordlet keeps and takes over the agent-hub v1 contract |
 | [Migration](migration.md) | From the Python controller to the Rust one: sidecar, flip, workers, flags |

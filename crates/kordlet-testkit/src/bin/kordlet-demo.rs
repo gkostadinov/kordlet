@@ -1,0 +1,525 @@
+//! `kordlet-demo`: a Rust controller on loopback, seeded with made-up projects, cards, machines, transcripts and
+//! approvals, for screenshots and the README's demo video (`cargo xtask demo`). Development only: every name in it
+//! is invented, nothing reaches a real machine, the controller has no workers and its state lives in a temporary
+//! directory that is removed on exit.
+//!
+//! ```text
+//! kordlet-demo [--port <n>] [--info <file>]
+//! ```
+//!
+//! It serves mission control at `http://localhost:<port>/app/` (port 8790 by default; 0 picks a free one), writes
+//! `{"base_url", "session", "worker", "worker_token"}` to `--info` (an owner session for the `kordlet_session` cookie,
+//! and the bearer token of the one machine a script may play over the worker API), prints the same on stdout and
+//! serves until its standard input closes or it is interrupted.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use kordlet_api::auth::identity::{Auth, AuthConfig, AuthSettings, Tokens};
+use kordlet_api::server::{Listeners, app, serve};
+use kordlet_api::state::{ApiConfig, AppState};
+use kordlet_domain::command::approval::{Cmd, RequestArgs};
+use kordlet_domain::entities::card::Card;
+use kordlet_domain::entities::run::{Run, V1Entity};
+use kordlet_domain::entities::step::Step;
+use kordlet_domain::entities::worker::Worker;
+use kordlet_domain::tier::Tier;
+use kordlet_domain::{Actor, Command, Submission};
+use kordlet_journal::db::Pragmas;
+use kordlet_journal::transcript::TranscriptStore;
+use kordlet_journal::{Journal, OpenOpts};
+use kordlet_secrets::Secret;
+use kordlet_types::{Clock, FailureCode, GateResult, TsUs, rfc3339};
+use serde_json::{Value, json};
+
+/// The made-up projects of the demo, with what each is for.
+const PROJECTS: [(&str, &str); 3] = [
+    ("storefront", "Demo web shop"),
+    ("billing-api", "Demo payments service"),
+    ("field-app", "Demo mobile app"),
+];
+
+struct Args {
+    port: u16,
+    info: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut out = Args { port: 8790, info: None };
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--port" => {
+                let v = args.next().ok_or("--port needs a value")?;
+                out.port = v.parse().map_err(|_| format!("not a port: {v}"))?;
+            }
+            "--info" => out.info = Some(args.next().ok_or("--info needs a file")?.into()),
+            "--help" | "-h" => return Err(String::new()),
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+    }
+    Ok(out)
+}
+
+fn put<T: V1Entity>(journal: &Journal, entity: &T) -> Result<(), String> {
+    let id = entity.doc_id().ok_or("an entity without an id")?;
+    let doc = entity.to_doc(&id, 1);
+    journal
+        .writer()
+        .submit(move |tx| tx.put_entity(&doc))
+        .wait()
+        .map(|_| ())
+        .map_err(|e| format!("cannot store {id}: {e}"))
+}
+
+/// A fresh random token for the demo's one worker.
+fn random_token() -> Result<String, String> {
+    let mut bytes = [0u8; 24];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).map_err(|_| "no randomness")?;
+    Ok(hex::encode(bytes))
+}
+
+fn classify(_result: &Value, _stage: &str) -> (Option<FailureCode>, Option<GateResult>) {
+    (None, None)
+}
+
+/// One card with its run and the steps it has taken so far: `(stage, harness, worker, status)`.
+struct Seed {
+    id: &'static str,
+    project: &'static str,
+    title: &'static str,
+    lane: &'static str,
+    run_status: Option<&'static str>,
+    summary: &'static str,
+    steps: &'static [(&'static str, &'static str, &'static str, &'static str)],
+    age_min: i64,
+}
+
+const SEEDS: &[Seed] = &[
+    Seed {
+        id: "card-dark-mode",
+        project: "storefront",
+        title: "Add a dark theme to checkout",
+        lane: "backlog",
+        run_status: None,
+        summary: "",
+        steps: &[],
+        age_min: 50,
+    },
+    Seed {
+        id: "card-webhooks",
+        project: "billing-api",
+        title: "Retry failed webhooks with backoff",
+        lane: "backlog",
+        run_status: None,
+        summary: "",
+        steps: &[],
+        age_min: 35,
+    },
+    Seed {
+        id: "card-offline",
+        project: "field-app",
+        title: "Queue edits while offline",
+        lane: "plan",
+        run_status: Some("planning"),
+        summary: "",
+        steps: &[("plan", "omp", "vega", "running")],
+        age_min: 12,
+    },
+    Seed {
+        id: "card-csv",
+        project: "billing-api",
+        title: "Export invoices as CSV",
+        lane: "implement",
+        run_status: Some("running"),
+        summary: "",
+        steps: &[
+            ("plan", "claude", "atlas", "succeeded"),
+            ("implement", "claude", "atlas", "running"),
+        ],
+        age_min: 40,
+    },
+    Seed {
+        id: "card-login",
+        project: "storefront",
+        title: "Fix the session timeout on login",
+        lane: "implement",
+        run_status: Some("blocked"),
+        summary: "The integration tests failed twice: the session cookie expires before the redirect.",
+        steps: &[
+            ("plan", "codex", "orion", "succeeded"),
+            ("implement", "codex", "orion", "failed"),
+        ],
+        age_min: 90,
+    },
+    Seed {
+        id: "card-search",
+        project: "storefront",
+        title: "Typo-tolerant product search",
+        lane: "test",
+        run_status: Some("testing"),
+        summary: "",
+        steps: &[
+            ("plan", "claude", "atlas", "succeeded"),
+            ("implement", "codex", "orion", "succeeded"),
+            ("test", "codex", "vega", "running"),
+        ],
+        age_min: 70,
+    },
+    Seed {
+        id: "card-push",
+        project: "field-app",
+        title: "Push notifications for new tasks",
+        lane: "review",
+        run_status: Some("reviewing"),
+        summary: "",
+        steps: &[
+            ("plan", "codex", "orion", "succeeded"),
+            ("implement", "claude", "atlas", "succeeded"),
+            ("test", "codex", "vega", "succeeded"),
+            ("review", "paseo", "atlas", "running"),
+        ],
+        age_min: 120,
+    },
+    Seed {
+        id: "card-rates",
+        project: "billing-api",
+        title: "Cache exchange rates for an hour",
+        lane: "done",
+        run_status: Some("completed"),
+        summary: "Merged after review: rates are cached per currency pair with a one-hour expiry.",
+        steps: &[
+            ("plan", "claude", "atlas", "succeeded"),
+            ("implement", "claude", "atlas", "succeeded"),
+            ("test", "codex", "vega", "succeeded"),
+            ("review", "codex", "orion", "succeeded"),
+        ],
+        age_min: 300,
+    },
+    Seed {
+        id: "card-a11y",
+        project: "storefront",
+        title: "Label every form field for screen readers",
+        lane: "done",
+        run_status: Some("completed"),
+        summary: "Merged after review.",
+        steps: &[
+            ("plan", "codex", "orion", "succeeded"),
+            ("implement", "codex", "orion", "succeeded"),
+            ("test", "codex", "vega", "succeeded"),
+            ("review", "claude", "atlas", "succeeded"),
+        ],
+        age_min: 420,
+    },
+];
+
+/// The live transcript of the running implement step of "Export invoices as CSV".
+fn csv_transcript(at: &dyn Fn(i64) -> f64) -> Vec<Value> {
+    let edit = |path: &str, old: &str, new: &str| {
+        serde_json::to_string(&json!({"file_path": path, "old_string": old, "new_string": new})).unwrap_or_default()
+    };
+    vec![
+        json!({"id": "s1", "kind": "system", "ts": at(420), "text": "Session started · claude on atlas · worktree card-csv"}),
+        json!({"id": "r1", "kind": "reasoning", "ts": at(415), "text": "The plan asks for a CSV export of invoices. The invoice list already has a JSON serializer; a CSV writer next to it can reuse the same row type, and the route only needs a format parameter."}),
+        json!({"id": "td1", "kind": "todo", "ts": at(410), "items": [
+            {"text": "Add a CSV writer for invoice rows", "done": true},
+            {"text": "Serve ?format=csv on GET /invoices", "done": true},
+            {"text": "Escape commas and quotes in customer names", "done": false},
+            {"text": "Run the test suite", "done": false}]}),
+        json!({"id": "t1", "kind": "tool", "ts": at(400), "status": "ok",
+            "output": "src/invoices/mod.rs\nsrc/invoices/json.rs\nsrc/routes/invoices.rs\ntests/invoices.rs",
+            "tool": {"name": "Bash", "title": "git ls-files src/invoices src/routes tests", "input": "{\"command\": \"git ls-files src/invoices src/routes tests\"}"}}),
+        json!({"id": "e1", "kind": "tool", "ts": at(380), "status": "ok",
+            "files": [{"path": "src/invoices/csv.rs", "change": "add"}],
+            "tool": {"name": "Write", "title": "src/invoices/csv.rs", "input": serde_json::to_string(&json!({
+                "file_path": "src/invoices/csv.rs",
+                "content": "pub fn write(rows: &[Invoice], out: &mut impl Write) -> io::Result<()> {\n    writeln!(out, \"number,customer,total,currency,issued\")?;\n    for r in rows {\n        writeln!(out, \"{},{},{},{},{}\", r.number, r.customer, r.total, r.currency, r.issued)?;\n    }\n    Ok(())\n}\n"})).unwrap_or_default()}}),
+        json!({"id": "e2", "kind": "tool", "ts": at(360), "status": "ok",
+            "files": [{"path": "src/routes/invoices.rs", "change": "update"}],
+            "tool": {"name": "Edit", "title": "src/routes/invoices.rs", "input": edit("src/routes/invoices.rs",
+                "Ok(Json(rows))", "match q.format.as_deref() {\n        Some(\"csv\") => Ok(csv_response(&rows)?),\n        _ => Ok(Json(rows).into_response()),\n    }")}}),
+        json!({"id": "t2", "kind": "tool", "ts": at(330), "status": "error",
+            "output": "running 14 tests\n...\ntest invoices::csv_escapes_quotes ... FAILED\n\nfailures:\n    left: \"Acme, Inc.\"\n   right: \"\\\"Acme, Inc.\\\"\"\n\ntest result: FAILED. 13 passed; 1 failed",
+            "tool": {"name": "Bash", "title": "cargo test invoices", "input": "{\"command\": \"cargo test invoices\"}"}}),
+        json!({"id": "r2", "kind": "reasoning", "ts": at(320), "text": "A customer name with a comma breaks the row. Quote every field that holds a comma, a quote or a newline, and double the quotes inside it."}),
+        json!({"id": "e3", "kind": "tool", "ts": at(300), "status": "ok",
+            "files": [{"path": "src/invoices/csv.rs", "change": "update"}],
+            "tool": {"name": "Edit", "title": "src/invoices/csv.rs", "input": edit("src/invoices/csv.rs",
+                "r.customer", "field(&r.customer)")}}),
+        json!({"id": "t3", "kind": "tool", "ts": at(270), "status": "ok",
+            "output": "running 14 tests\n..............\ntest result: ok. 14 passed; 0 failed; finished in 1.84s",
+            "tool": {"name": "Bash", "title": "cargo test invoices", "input": "{\"command\": \"cargo test invoices\"}"}}),
+        json!({"id": "m1", "kind": "message", "ts": at(260), "text": "The export works: `GET /invoices?format=csv` streams one row per invoice, and fields with commas or quotes are quoted. **14 tests pass.** Next: a header row option for spreadsheets."}),
+    ]
+}
+
+/// The plan transcript of "Queue edits while offline", still running.
+fn offline_transcript(at: &dyn Fn(i64) -> f64) -> Vec<Value> {
+    vec![
+        json!({"id": "s1", "kind": "system", "ts": at(200), "text": "Session started · omp on vega · read only"}),
+        json!({"id": "t1", "kind": "tool", "ts": at(190), "status": "ok", "output": "src/sync/queue.ts\nsrc/sync/client.ts\nsrc/store/edits.ts",
+            "tool": {"name": "Bash", "title": "rg -l 'saveEdit' src", "input": "{\"command\": \"rg -l 'saveEdit' src\"}"}}),
+        json!({"id": "m1", "kind": "message", "ts": at(150), "text": "Edits go straight to the network today. I'll propose a persistent queue in `src/sync/queue.ts` that replays in order once the app is back online."}),
+    ]
+}
+
+/// The review of "Push notifications for new tasks", running as a Paseo agent.
+fn push_transcript(at: &dyn Fn(i64) -> f64) -> Vec<Value> {
+    vec![
+        json!({"id": "s1", "kind": "system", "ts": at(240), "text": "Session started · paseo (claude) on atlas · also open in the Paseo app"}),
+        json!({"id": "t1", "kind": "tool", "ts": at(220), "status": "ok", "output": " src/push/register.ts | 48 ++++\n src/push/handler.ts  | 31 ++-\n 2 files changed",
+            "tool": {"name": "Bash", "title": "git diff --stat main", "input": "{\"command\": \"git diff --stat main\"}"}}),
+        json!({"id": "m1", "kind": "message", "ts": at(180), "text": "Reviewing the exact tested commit: the token is registered once per device and removed on sign-out."}),
+    ]
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            if !e.is_empty() {
+                eprintln!("kordlet-demo: {e}");
+            }
+            eprintln!("usage: kordlet-demo [--port <n>] [--info <file>]");
+            return ExitCode::from(2);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("kordlet-demo: cannot start the runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(args)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("kordlet-demo: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(args: Args) -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("cannot make a state directory: {e}"))?;
+    let clock: Arc<dyn Clock> = Arc::new(kordlet_proc::clock::SystemClock);
+    let mut opts = OpenOpts::new(clock.clone());
+    opts.indexes = kordlet_domain::indexes();
+    let journal = Journal::open(dir.path(), opts).map_err(|e| format!("cannot open the journal: {e}"))?;
+    let now = clock.now();
+    let iso = |back_s: i64| rfc3339(TsUs(now.0 - back_s * TsUs::SECOND));
+    let epoch = |back_s: i64| ((now.0 / TsUs::SECOND) - back_s) as f64;
+
+    // Three made-up machines: one in bypass mode with Paseo beside Claude Code and Codex (Paseo runs only where
+    // sessions are unconfined), two in system mode, one of them with an omp agent that writes only its workspace.
+    for (id, machine, harnesses, mode, capacity) in [
+        ("atlas", "atlas", vec!["claude", "codex", "paseo"], "bypass", 3),
+        ("orion", "orion", vec!["codex", "claude"], "system", 2),
+        ("vega", "vega", vec!["codex", "omp"], "system", 2),
+    ] {
+        let worker = Worker::from_v1(&json!({"id": id, "machine": machine, "harnesses": harnesses,
+            "projects": PROJECTS.iter().map(|p| p.0).collect::<Vec<_>>(), "capacity": capacity,
+            "version": env!("CARGO_PKG_VERSION"), "run_mode": mode, "last_seen": epoch(5),
+            "registered_at": iso(86_400),
+            "local_harness_profiles": {"omp": {"permission_mode": "workspace_write"}}}))
+        .map_err(|e| e.to_string())?;
+        put(&journal, &worker)?;
+    }
+
+    for seed in SEEDS {
+        let run_id = seed.run_status.map(|_| format!("run-{}", &seed.id[5..]));
+        let created = seed.age_min * 60;
+        put(
+            &journal,
+            &Card::from_v1(
+                &json!({"id": seed.id, "project": seed.project, "title": seed.title, "lane": seed.lane,
+                "run_id": run_id, "revision": 1, "run_history": [], "description": seed.title,
+                "completion_action": "verify", "target_branch": "main",
+                "created_at": iso(created), "updated_at": iso(created / 4)}),
+            )
+            .map_err(|e| e.to_string())?,
+        )?;
+        let (Some(run_id), Some(status)) = (run_id, seed.run_status) else {
+            continue;
+        };
+        put(
+            &journal,
+            &Run::from_v1(
+                &json!({"id": run_id, "project": seed.project, "idea": seed.title, "status": status,
+                "card_id": seed.id, "cycle": 1, "created_at": iso(created), "updated_at": iso(created / 4),
+                "summary": seed.summary}),
+            )
+            .map_err(|e| e.to_string())?,
+        )?;
+        let n = seed.steps.len() as i64;
+        for (i, (stage, harness, worker, step_status)) in seed.steps.iter().enumerate() {
+            let i = i as i64;
+            let started = created - (i * created / n.max(1));
+            let mut step = json!({"id": format!("job-{}-{stage}", &seed.id[5..]), "run_id": run_id,
+                "project": seed.project, "stage": stage, "title": seed.title, "harness": harness,
+                "status": step_status, "worker_id": worker, "attempt": 1, "max_attempts": 2, "cycle": 1,
+                "created_at": iso(started + 30), "started_at": iso(started)});
+            if *step_status == "running" {
+                // No worker renews a lease here: one that lasts as long as the demo keeps the step running.
+                step["lease_until"] = json!(epoch(-30 * 86_400));
+            }
+            if *step_status == "succeeded" {
+                step["finished_at"] = json!(iso(started - created / n.max(1) + 30));
+                step["result"] = json!({"ok": true, "summary": format!("{stage} finished")});
+            }
+            if *step_status == "failed" {
+                step["attempt"] = json!(2);
+                step["result"] = json!({"ok": false, "summary": seed.summary});
+            }
+            put(&journal, &Step::from_v1(&step).map_err(|e| e.to_string())?)?;
+        }
+    }
+
+    let transcripts = TranscriptStore::open(dir.path(), Pragmas::transcript()).map_err(|e| e.to_string())?;
+    transcripts
+        .upsert("job-csv-implement", "run-csv", csv_transcript(&epoch))
+        .map_err(|e| e.to_string())?;
+    transcripts
+        .upsert("job-offline-plan", "run-offline", offline_transcript(&epoch))
+        .map_err(|e| e.to_string())?;
+    transcripts
+        .upsert("job-push-review", "run-push", push_transcript(&epoch))
+        .map_err(|e| e.to_string())?;
+    drop(transcripts);
+
+    let mut config = kordlet_controller::Config::default();
+    // The machines stay online for the whole demo without heartbeats of their own.
+    config.domain.fresh_seconds = 30 * 86_400;
+    for (name, what) in PROJECTS {
+        config.domain.projects.insert(
+            name.into(),
+            json!({"authorization": what, "allowed_harnesses": ["claude", "codex", "paseo", "omp"],
+                "test_commands": [["make", "test"]], "completion_action": "verify", "merge_policy": "never",
+                "merge_enabled": false, "max_attempts": 2, "max_repairs": 0}),
+        );
+    }
+    let handle = kordlet_testkit::sut::start_controller_with(config, journal.clone(), clock.clone());
+    for (kind, tier, subject, preview, target, radius) in [
+        (
+            "deploy.run",
+            Tier::T2,
+            "Deploy storefront to staging",
+            "+ image: storefront:2026.11.3\n- image: storefront:2026.11.2",
+            "staging/storefront",
+            "env",
+        ),
+        (
+            "deploy.run",
+            Tier::T3,
+            "Deploy billing-api to production",
+            "+ image: billing-api:1.42.0\n- image: billing-api:1.41.2",
+            "production/billing-api",
+            "env",
+        ),
+    ] {
+        let request = RequestArgs {
+            kind: kind.into(),
+            tier,
+            subject: subject.into(),
+            payload: json!({"effect_type": kind, "targets": [target], "params": {"preview": preview}}),
+            preview: preview.into(),
+            targets: vec![target.into()],
+            blast_radius: radius.into(),
+            requested_by: "card-rates".into(),
+            ttl_s: 86_400,
+        };
+        handle
+            .submit(Submission::new(
+                Command::Approval(Cmd::Request(Box::new(request))),
+                Actor::new("system"),
+            ))
+            .await
+            .map_err(|e| format!("the approval was not requested: {e:?}"))?;
+    }
+
+    // The machines report in as a worker would, so every view (the Machines page, a status answer) has them online.
+    let beats = handle.clone();
+    tokio::spawn(async move {
+        loop {
+            for id in ["atlas", "orion", "vega"] {
+                let _ = beats
+                    .submit(Submission::new(
+                        Command::Worker(kordlet_domain::command::worker::Cmd::Heartbeat {
+                            worker_id: id.into(),
+                            body: serde_json::Map::new(),
+                        }),
+                        Actor::new(&format!("node:{id}")),
+                    ))
+                    .await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        }
+    });
+
+    let public = kordlet_net::listen::tcp(
+        SocketAddr::from(([127, 0, 0, 1], args.port)),
+        kordlet_net::NetPolicy::new(),
+    )
+    .map_err(|e| format!("cannot listen on 127.0.0.1:{}: {e}", args.port))?;
+    let port = public.local_addr().ok_or("the listener has no address")?.port();
+    let origin = format!("http://localhost:{port}");
+    let settings = AuthSettings::new(&AuthConfig {
+        rp_id: "localhost".into(),
+        origin: origin.clone(),
+        ..AuthConfig::default()
+    })
+    .map_err(|e| format!("{e:?}"))?;
+    // The capture script plays machine `atlas` over the worker API with this token, so a card moves through the lanes
+    // the way a worker moves it: a claim, then a completion, stage by stage.
+    let worker_token = random_token()?;
+    let tokens = Tokens {
+        admin: Some(Secret::from_string(random_token()?)),
+        workers: vec![("atlas".into(), Secret::from_string(worker_token.clone()))],
+        brains: Vec::new(),
+    };
+    let auth = Auth::new(
+        journal.clone(),
+        clock.clone(),
+        settings,
+        tokens,
+        vec!["127.0.0.1".parse().map_err(|_| "loopback")?],
+    );
+    let session = auth
+        .open_session("demo-passkey")
+        .await
+        .map_err(|e| format!("cannot open a session: {e:?}"))?;
+    let state = AppState {
+        controller: handle,
+        journal,
+        auth,
+        cfg: Arc::new(ApiConfig::default()),
+        v1_classify: Some(classify as kordlet_api::state::V1Classify),
+        services: Default::default(),
+    };
+    let router = app(state, vec![kordlet_compat_v1::routes()]);
+    let info = json!({"base_url": origin, "session": session, "worker": "atlas", "worker_token": worker_token});
+    if let Some(path) = &args.info {
+        std::fs::write(path, info.to_string()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    println!("{info}");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(router, Listeners { public, worker: None }, async move {
+        let _ = stopped.await;
+    }));
+    // Serve until standard input closes (the capture script's parent ends) or the process is interrupted.
+    let _ = tokio::task::spawn_blocking(|| {
+        let mut sink = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut sink);
+    })
+    .await;
+    let _ = stop.send(());
+    let _ = server.await;
+    drop(dir);
+    Ok(())
+}

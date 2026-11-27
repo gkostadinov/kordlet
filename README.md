@@ -1,134 +1,203 @@
 # Kordlet
 
-Mission control for a swarm of coding agents. Describe an idea, and Codex and
-Claude agents on your machines take it from plan to merged, deployed code.
-You can watch every agent live and steer any of them from one place.
+Mission control for a swarm of coding agents. Describe the work as a card, and the agents on your own machines
+(Claude Code, Codex, anything in your Paseo daemon, oh-my-pi agents, a local model, or any MCP client) take it from
+plan to tested, reviewed and landed code. You watch every agent live, steer any of
+them, and decide only what needs you.
 
-The controller is portable and stores everything in local SQLite. Workers keep
-their own model logins and toolchains. An optional routing model (Jev or a
-compatible Laya endpoint) can choose between eligible machines and harnesses.
+![A card moves from To do through Plan, Implement, Test and Review to Done](docs/assets/card-flow.gif)
 
-## The daily loop
+**[▶ Watch the 45-second tour (MP4)](docs/assets/demo.mp4)** · every name in these pictures is made up; they come
+from a seeded demo you can run yourself with `cargo xtask demo`.
 
-- **Home**: one box to start a task, add it to To do, brainstorm, or ask the
-  hub anything. Below it: what needs you (approvals, blocked or failed tasks,
-  open questions), the agents working right now with their live activity, and
-  what's in flight.
-- **Task**: the conversation on the left, the agents on the right. Every
-  plan, implement, test, review and deploy job has a live transcript like
-  Claude Code's: messages, reasoning, tool calls with inputs and results, file
-  edits, todo lists and test output. A stage stepper shows where the task is.
-- **Live**: every running agent side by side, streaming.
-- **Board**: To do → Plan → Implement → Test → Review → Done. Auto cards move
-  through every lane on their own. Manual cards stop after each stage.
-- **Brainstorm**: one lead agent asks structured questions and drafts an
-  editable plan. Only your **Add to To do** turns it into task cards.
-- **Machines**: each worker's status, harness logins, current job and usage.
+One `kordlet` binary runs the controller, the workers, the owner CLI and an MCP bridge. The controller is a single
+writer with an append-only, hash-chained journal on local SQLite; workers keep their own model logins and
+toolchains, and run each job in its own Git worktree.
 
-## Talk to it
+## Mission control
 
-Ask "how is it going?" in a task, or "what's everyone doing?" on Home, and you
-get an answer at once, built from live state: which agent is on which machine,
-what it is doing right now, what's queued and what's blocked. Other questions
-go to a context-only brain on a dedicated question lane, so they never wait
-behind implementation work. [Live feed, steering and instant replies](docs/live.md)
+The web client is served by the controller at `/app/`. Sign in with a passkey.
 
-## Steer running agents
+**The board.** To do → Plan → Implement → Test → Review → Done. Cards move as their steps finish, by patches from
+one resumable event stream; nothing refetches the board.
 
-Under any running agent's transcript:
+![The board with cards in every lane](docs/assets/board.png)
 
-- **Send guidance**: delivered into the running session at the agent's next step.
-- **Interrupt & redirect**: stops the current turn and resumes the same session
-  with your message.
-- **Cancel task**: stops the work.
+**A card, live.** Each step has a transcript like Claude Code's own: reasoning, the plan as a checklist, tool calls
+with their input and output, file edits, test runs. The stage stepper shows where the card is, **Changes** shows the
+diff of the checkpoint and **Time** where the time went. Under a running step, **Guide the agent** delivers your
+message at its next step, or interrupts the turn and resumes the same session with it.
 
-Your messages appear in the transcript with their delivery status.
+![A running card with its live transcript](docs/assets/card.png)
 
-## Staging and production
+**Needs you.** Every stop has one cause and one action. A recoverable stop recovers on its own within its budget;
+what is left for you is one sentence and one button: retry a blocked run, approve a deploy, answer a question.
 
-Enroll `environments` on a project. A Done task's exact verified commit deploys
-to staging automatically. Once staging reports a healthy revision, the hub asks
-you to approve production. You can also type "deploy to staging" or "deploy to
-production" in a task's chat. [Environments](docs/environments.md)
+![The Needs you inbox](docs/assets/needs-you.png)
 
-## Open sessions in the Claude and Codex apps
+**Approvals.** An effect outside a workspace (a deploy, a host command) waits for an approval that shows exactly what
+it would do: the action and its tier, the targets, the blast radius and the hash of the payload you accept. Tier 2
+is approved in place; tier 3 (production, a whole host) is signed with your passkey on its own page.
 
-Each job shows its provider session with **Open in Claude/Codex app**
-(`claude://resume?session=…`, `codex://threads/…`, on the machine that ran it)
-and a copyable resume command. [Sessions](docs/sessions.md)
+![An approval with its targets, blast radius and payload hash](docs/assets/approvals.png)
 
-## Drive it from Claude Code or Codex
+**Machines.** Every worker with its slots, its harnesses and the permission mode each runs in. A machine runs in
+**system** mode (each project in Kordlet's sandbox with its permission profile) or **bypass** mode (every stage
+unconfined, each CLI with its own checks off, for machines you trust); the owner switches it here, and the worker
+applies it from its next job.
 
-Register the MCP bridge in any Claude Code or Codex session and that chat
-becomes a brain for the swarm. It can create tasks, submit its own plans, read
-live agents and transcripts, steer agents, ask for deployments (production
-still waits for you) and read usage. [External brains](docs/external-brains.md)
+![Machines in bypass and system mode](docs/assets/machines.png)
+
+**Chat.** Ask "how is it going?" and the answer comes at once from live state: what is in flight, which agent is on
+what, what needs you. Deeper questions go to a context-only answer on their own lane, so they never wait behind
+implementation work.
+
+![A status question answered from live state](docs/assets/chat.png)
+
+Mission control also has **Landing** (the merge train per target), **Quota** (subscription windows and metered
+spend), **Memory** (facts with evidence and the notes sessions left), **Learning**, **Campaigns** and **Settings**.
+
+## Agents
+
+Kordlet runs the agents you already use, under your own logins, and shows them all the same way. Each is a harness a
+worker enrolls in its `worker.toml`; a project's `allowed_harnesses` says which may work on it.
+
+| Agent | Enroll on the worker | Notes |
+|---|---|---|
+| **Claude Code** | `[harnesses.claude]` | Native steering into the running turn |
+| **Codex** | `[harnesses.codex]` | App-server threads and turns, steer and interrupt; exec as fallback |
+| **Paseo** | `[harnesses.paseo]` | Runs Claude Code, Codex or oh-my-pi in your local Paseo daemon, so the agent also shows in the Paseo apps; on machines (or projects) you run unconfined |
+| **oh-my-pi agents** | `[harnesses.omp]` | Any agent built on oh-my-pi, over `omp --mode rpc`; `approvals = "external"` for agents that ask their owner through their own channel |
+| **A local model** | `[harnesses.api-loop]` | Kordlet's own tool loop on an OpenAI-compatible server; metered providers only through the controller's credential broker |
+| **Any MCP client** | `kordlet mcp` | A Claude Code or Codex chat, or another agent, joins as a scoped participant: it reads the board, creates and steers cards, asks you for approvals |
+
+Every machine's run mode applies to all of them: in **system** mode each session runs in Kordlet's OS sandbox with its
+stage's permission profile; in **bypass** mode every stage runs unconfined. Paseo needs an unconfined machine or
+project; the API loop needs system mode. [How to enroll each agent](docs/v2/agents.md)
 
 ## Run it
 
-Python 3.10+ and Git. The core uses only the standard library. Passkey sign-in
-adds the optional WebAuthn package.
+Rust (the version in `rust-toolchain.toml`) and Git. Build the binary:
 
-    python3 -m pip install '.[passkeys]'
-    python3 -m swarmhub init --directory /private/kordlet
-    python3 -m swarmhub controller --config /private/kordlet/controller.json
-    python3 -m swarmhub worker --config /private/kordlet/worker.json
+```bash
+cargo build --release --locked -p kordlet-cli
+```
 
-Open http://127.0.0.1:8787 locally or through an SSH tunnel. For phones, use a
-private HTTPS hostname and [passkeys](docs/auth.md). Use **Settings › Projects › Add project** to connect a
-GitHub repository, choose workers and set verification commands. Sanitized
-example configs are in `examples/`.
+It is `target/release/kordlet`. Signed release builds install with `packaging/install/install.sh`.
 
-    python3 -m swarmhub submit --config /private/kordlet/controller.json --project demo --idea 'Add CSV export'
-    python3 -m swarmhub status --config /private/kordlet/controller.json
-    python3 -m unittest discover -s tests -v
+**The controller** reads one file, `kordlet.toml`; start from
+[`examples/kordlet.example.toml`](examples/kordlet.example.toml). It is strict: an unknown key is an error that
+names its place, and secrets are named by path, never written in the file.
 
-## Optional integrations
+```toml
+schema = 1
 
-Kordlet runs on its own. These integrations connect it to services that are not
-part of this repository; leave them out of the config and their features stay off.
+[server]
+host = "127.0.0.1"
+port = 8787
+data_dir = "data"            # the journal, transcripts and memory: local private storage only
 
-- **Agent hub** (worker `hub`, controller `hub_intake`): an external
-  coordination CLI that holds per-project locks and lists the tasks other agent
-  sessions are working on. Workers then take the project's lock before each
-  job, and those tasks appear as read-only cards. [Agent hub intake](docs/agent-hub-intake.md)
-- **Conversation archive** (worker `private_history`): a local, read-only
-  HTTP reader on `127.0.0.1:8785` that indexes earlier Codex and Claude sessions
-  by machine. It adds imported history cards and **Ask about this session**.
-  [Session history](docs/session-history.md)
-- **Routing model** (controller `router`): a Jev or Laya endpoint chooses
-  between eligible workers. Without one, jobs go to eligible workers in a fixed
-  order. [Router](docs/router.md)
+[secrets]
+admin_token_file = "keys/admin.key"
+
+[auth]
+rp_id = "kordlet.example"
+origin = "https://kordlet.example"
+
+[projects.demo]
+authorization = "Implement, test and open pull requests on the demo repository."
+allowed_harnesses = ["claude", "codex"]
+```
+
+```bash
+kordlet doctor --config kordlet.toml
+```
+
+```bash
+kordlet controller --config kordlet.toml
+```
+
+Open `http://127.0.0.1:8787/app/` locally, or put it behind a TLS proxy or an SSH tunnel. It listens on loopback
+unless you say otherwise.
+
+**A worker** runs on every machine that does work, with its own `worker.toml` (start from
+[`examples/worker.example.toml`](examples/worker.example.toml)): the controller's address, a token file, a state
+directory, the agents it runs (see [Agents](#agents)) and the repositories it serves. `run_mode = "system"` or
+`"bypass"` sets how the machine runs its agents.
+
+```bash
+kordlet worker run --config worker.toml
+```
+
+**From the terminal**, the owner CLI talks to the same API: `kordlet status`, `kordlet stops`, `kordlet ask`,
+`kordlet card new|show|move`, `kordlet tail`, `kordlet steer`, `kordlet approve`, `kordlet landing`,
+`kordlet quota`. **From Claude Code or Codex**, `kordlet mcp --config <client.json>` is a stdio MCP server: that chat
+can create cards, submit plans, read live agents and steer them (production still waits for you).
+
+## Try the demo
+
+The pictures above come from a demo controller on loopback, seeded with made-up projects, cards, machines (with
+Claude Code, Codex, Paseo and omp agents), transcripts and approvals; a script plays one machine over the worker API
+to move a card through the lanes. No agent actually runs in it. It
+needs Node, Playwright's Chromium and `ffmpeg`:
+
+```bash
+npm --prefix web ci
+```
+
+```bash
+npx --prefix web playwright install chromium
+```
+
+```bash
+cargo xtask demo --open
+```
+
+`--open` opens mission control on the demo in a browser window. Without it, `cargo xtask demo` captures the
+screenshots, the GIF and the video into `docs/assets/` again.
 
 ## Guarantees
 
-- Each job runs in an isolated Git worktree. Trusted tests run outside the model
+- Each job runs in an isolated Git worktree. Trusted tests run from the project's configuration, outside the model
   loop, and an independent review checks the exact tested commit.
-- **Done** means the configured completion happened: verify only, a real merge
-  receipt, or a deploy with a revision-bound health check. An uncertain merge
-  or deploy is reported, never replayed.
-- Lease fencing stops stale workers. Safe stages fail over to another machine
-  or harness, and the controller recovers its state after restarts.
-  [Recovery](docs/recovery.md)
-- Workers never change global Codex or Claude configuration or logins.
-  Credential patterns are redacted from transcripts, which live only in the
-  controller's SQLite.
+- **Done** means the configured completion happened: verify only, a real merge receipt, or a deploy with a
+  revision-bound health check. An uncertain merge or deploy is reported, never replayed.
+- Leases are fenced: a step that lost its lease cannot report a result. Safe stages fail over to another machine or
+  harness, and the controller recovers its state from the journal after a restart.
+- Workers never change global Codex or Claude configuration or logins. Provider keys stay out of agents'
+  environments, credential patterns are redacted from transcripts, and transcripts live only in the controller's
+  data directory.
+- Effects outside a workspace need an approval bound to the hash of what they do; production and host-wide effects
+  need your passkey.
+
+## Develop
+
+```bash
+cargo xtask ci
+```
+
+`cargo xtask ci` is the trusted command: format, crate boundaries, frozen safety surfaces, public readiness,
+generated-file drift, clippy, `cargo deny`, the tests, the test-count ratchet and the conformance scenarios. A change
+is done when it is green. The crates, their dependency order and the ratchets are described in
+[`docs/v2/README.md`](docs/v2/README.md), and the contribution rules in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Docs
 
-[Architecture](docs/architecture.md) · [Kanban API](docs/kanban.md) ·
-[Live feed and steering](docs/live.md) · [Environments](docs/environments.md) ·
-[Brainstorming](docs/brainstorming.md) · [Trash and restore](docs/task-lifecycle.md) ·
-[Router](docs/router.md) · [Source sync](docs/source-sync.md) ·
-[GitHub publication](docs/github-publication.md) · [External brains](docs/external-brains.md) ·
-[Sessions](docs/sessions.md) · [Passkeys](docs/auth.md) · [Migration and Docker](docs/migration.md) ·
-[Services and tunnels](docs/services.md) · [Mobile](docs/mobile.md) · [Security](SECURITY.md)
+[Overview](docs/v2/README.md) · [Agents](docs/v2/agents.md) · [Architecture](docs/v2/architecture.md) ·
+[Security](docs/v2/security.md) · [Configuration](docs/v2/configuration.md) ([every key](docs/v2/configuration-reference.md)) ·
+[API, stream and MCP](docs/v2/api.md) · [Providers](docs/v2/providers.md) ·
+[Hub compatibility](docs/v2/hub-compat.md) · [Migration from v1](docs/v2/migration.md) · [Security policy](SECURITY.md)
 
-## Kordlet v2
+### v1
 
-The orchestration core is being rewritten in Rust: one `kordlet` binary for the controller, workers, the owner CLI,
-the hub verbs and an MCP bridge, with an append-only journal, a typed `/api/v2` and a new mission-control web
-client at `/app/`. It serves this v1 API unchanged while the two run side by side. Start at
-[`docs/v2/README.md`](docs/v2/README.md): [architecture](docs/v2/architecture.md) · [security](docs/v2/security.md) ·
-[configuration](docs/v2/configuration.md) · [API and MCP](docs/v2/api.md) · [providers](docs/v2/providers.md) ·
-[hub compatibility](docs/v2/hub-compat.md) · [migration from v1](docs/v2/migration.md).
+The Python package `swarmhub` is Kordlet v1. It stays in this repository, unchanged, until the v1 compatibility
+window closes; the Rust controller serves v1's API through a compatibility facade meanwhile, and
+[migration](docs/v2/migration.md) moves a v1 installation over without stopping the work. The v1 guides:
+[architecture](docs/architecture.md) · [Kanban API](docs/kanban.md) · [live feed](docs/live.md) ·
+[environments](docs/environments.md) · [brainstorming](docs/brainstorming.md) · [sessions](docs/sessions.md) ·
+[external brains](docs/external-brains.md) · [passkeys](docs/auth.md) · [recovery](docs/recovery.md).
+
+## Licence
+
+The Rust workspace and the web client are `MIT OR Apache-2.0` ([LICENSE](LICENSE), [LICENSE-APACHE](LICENSE-APACHE));
+v1 is MIT.
