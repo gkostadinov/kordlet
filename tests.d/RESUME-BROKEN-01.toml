@@ -1,0 +1,5 @@
+# Rust tests added by work package RESUME-BROKEN-01 (a resumed lead session that ends failed and unanswered within two minutes counts as a resume that did not work, so the same job goes on in a fresh session with the handoff brief), per crate; counted on every Unix platform.
+package = "RESUME-BROKEN-01"
+
+[added]
+kordlet-worker = 1

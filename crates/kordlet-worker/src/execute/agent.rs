@@ -3852,8 +3852,15 @@ impl LeadTurn {
 /// Whether a resumed session failed before its turn ran (no transcript entry, no text, not ended by the worker): the
 /// session is gone or would not start, and a fresh one runs instead.
 pub(crate) fn resume_unavailable(run: &AgentRun) -> bool {
-    !run.ok && run.error.is_none() && run.entries == 0 && run.text.trim().is_empty()
+    let unanswered = !run.ok && run.error.is_none() && run.text.trim().is_empty();
+    // A saved session can also come back broken: it runs a step of its old turn (a stale background-task notice, one
+    // tool call) and its CLI ends in an error with no answer, every time it is resumed.
+    unanswered && (run.entries == 0 || run.duration_s < RESUME_PROBE_S)
 }
+
+/// Seconds within which a resumed session that ends failed and unanswered is taken for a resume that did not work, so
+/// the same job goes on in a fresh session with the handoff brief.
+const RESUME_PROBE_S: f64 = 120.0;
 
 impl WorkerHost {
     /// The resume point of a lead turn, when this worker can resume it: the session lives on this worker, runs the
@@ -5654,6 +5661,8 @@ pub(crate) mod tests {
         pub persistent: bool,
         /// A resumed session fails before its turn runs, as a CLI whose saved session is gone does.
         pub fail_resume: bool,
+        /// A resumed session takes one step of its old turn, then its CLI ends in an error with no answer.
+        pub break_resume: bool,
         /// The session the stream names once it runs ([`Executor::session_id`]), as Codex names its thread in
         /// `thread.started`, while the start handle and the result name none.
         pub stream_session: Option<String>,
@@ -5847,6 +5856,26 @@ pub(crate) mod tests {
                 self.named = s.stream_session.clone();
                 if let Some(slot) = &s.sender {
                     *slot.lock().unwrap() = Some(self.tx.clone());
+                }
+                if s.break_resume && spec.resume.is_some() {
+                    let mut entry = TranscriptEntry::new(EntryKind::Message, "stale", 0.0, 0);
+                    entry.text = Some("checking the old build log".into());
+                    self.tx.send(ExecEvent::Entry(entry)).await;
+                    self.tx
+                        .send(ExecEvent::Result(TurnResult {
+                            text: String::new(),
+                            session_id: s.session_id.clone(),
+                            is_error: true,
+                            turn: 0,
+                            usage: UsageDelta::default(),
+                        }))
+                        .await;
+                    return Ok(SessionHandle {
+                        session_id: s.session_id,
+                        transport: "exec".into(),
+                        persistent: s.persistent,
+                        steerable: false,
+                    });
                 }
                 if s.fail_resume && spec.resume.is_some() {
                     self.tx.send(ExecEvent::Failure(FailureCode::unclassified())).await;
@@ -7058,6 +7087,38 @@ pub(crate) mod tests {
             "the merged findings reach the fresh session too"
         );
         assert!(!prompt.contains("you are resuming"));
+    }
+
+    // A saved session that comes back broken (one step of its old turn, then an error with no answer) is a resume that
+    // did not work: the same job goes on in a fresh session instead of failing on every retry.
+    #[test]
+    fn a_resumed_session_that_breaks_at_once_is_followed_by_a_fresh_session() {
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented.".into(),
+                session_id: Some(session_id()),
+                persistent: true,
+                break_resume: true,
+                ..Script::default()
+            },
+            |_| {},
+        );
+        let cwd = lead_implemented(&rig);
+        let repaired = rig.run(repair_claim(&rig, "worker-1", &cwd));
+        assert_eq!(repaired["ok"], true, "{repaired}");
+        assert_eq!(
+            repaired["data"][LEAD_SESSION_KEY],
+            json!({"turn": "repair", "resumed": false, "resume_failed": true})
+        );
+        let seen = rig.drivers.seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            3,
+            "the implementation, the broken resume, the fresh session"
+        );
+        assert!(seen[1].resume.is_some());
+        assert_eq!(seen[2].resume, None);
     }
 
     // A session that lives on another worker is not resumed here: the repair gets a checkout of its own and a fresh
