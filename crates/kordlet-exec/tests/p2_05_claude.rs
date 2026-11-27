@@ -555,6 +555,19 @@ mod tests {
                 "{argv:?}"
             );
             assert!(argv.contains(&"--input-format".to_string()));
+            // The session never backgrounds a command: a headless session that does ends its turn waiting.
+            let env = kordlet_proc::env::build_env(
+                &runner.envs()[0],
+                [("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "0")],
+                &Default::default(),
+            );
+            let value = |name: &str| {
+                env.iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v.to_string_lossy().into_owned())
+            };
+            assert_eq!(value("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS").as_deref(), Some("1"));
+            assert_eq!(value("BASH_MAX_TIMEOUT_MS").as_deref(), Some("1500000"));
         }
 
         #[tokio::test]

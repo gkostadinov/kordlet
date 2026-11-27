@@ -343,11 +343,12 @@ pub struct Scripted {
     pub result: RunResult,
 }
 
-/// A runner that answers from a script and records the argv of every call.
+/// A runner that answers from a script and records the argv and environment spec of every call.
 #[derive(Debug, Default)]
 pub struct ScriptedRunner {
     script: std::sync::Mutex<std::collections::VecDeque<Scripted>>,
     calls: std::sync::Mutex<Vec<Vec<OsString>>>,
+    envs: std::sync::Mutex<Vec<EnvSpec>>,
 }
 
 impl ScriptedRunner {
@@ -356,11 +357,16 @@ impl ScriptedRunner {
         ScriptedRunner {
             script: std::sync::Mutex::new(script.into_iter().collect()),
             calls: Default::default(),
+            envs: Default::default(),
         }
     }
     /// The argv of every call so far.
     pub fn calls(&self) -> Vec<Vec<OsString>> {
         self.calls.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+    /// The environment spec of every call so far.
+    pub fn envs(&self) -> Vec<EnvSpec> {
+        self.envs.lock().map(|c| c.clone()).unwrap_or_default()
     }
 }
 
@@ -374,6 +380,9 @@ impl Runner for ScriptedRunner {
         validate(cmd)?;
         if let Ok(mut calls) = self.calls.lock() {
             calls.push(cmd.argv.clone());
+        }
+        if let Ok(mut envs) = self.envs.lock() {
+            envs.push(cmd.env.clone());
         }
         if cancel.is_cancelled() {
             return Err(RunError::Cancelled { clean: true });

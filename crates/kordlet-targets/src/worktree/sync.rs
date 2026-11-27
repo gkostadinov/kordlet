@@ -3,7 +3,9 @@
 //!
 //! The remote comes only from private enrollment, and the branch passed validation and both the controller's and
 //! the worker's allowlists; only that branch is fetched, into a private ref, and the primary working tree is never
-//! touched. The controller's pinned base is never replaced with another worker's head.
+//! touched. In a worker-private managed clone (never checked out) the clone's own branch then follows the fetched
+//! head, so the project's warm-worktree mirror never serves a stale `origin/<branch>`. The controller's pinned base
+//! is never replaced with another worker's head.
 //!
 //! Ported from `swarmhub/source_sync.py`, `swarmhub/managed_worker_projects.py` (the clone, ownership marker and
 //! status reasons) and `repo_identity` (`swarmhub/worker.py:64-90`).
@@ -357,6 +359,7 @@ pub fn synchronize(
         return Err(config_error("Trusted source fetch did not return a commit"));
     }
     let Some(base) = base else {
+        follow_in_managed_clone(git, root, project, &settings.github_repo, branch, &head);
         return Ok(head);
     };
     if !git
@@ -372,7 +375,72 @@ pub fn synchronize(
             "Pinned source commit is outside the fetched allowed branch; replan after reconciliation",
         ));
     }
+    follow_in_managed_clone(git, root, project, &settings.github_repo, branch, &head);
     Ok(base.to_string())
+}
+
+/// In a worker-private managed clone (never checked out, marked as ours for `github_repo`), points the clone's own
+/// `branch` at the fetched `head` after a sync that succeeded. The project's warm-worktree mirror fetches the clone's
+/// branches as its `origin/*`, so a clone branch left where the clone was made would show a job a stale or unrelated
+/// `origin/<branch>` after the repository moved on or had its history rewritten. An owner's own checkout is never
+/// changed. The branch never moves back to a head it already holds (a sync that fetched earlier than another), the
+/// move applies only if the branch did not change meanwhile, and a move that cannot be made is a warning, never the
+/// job's failure: the job's own base comes from the private ref.
+fn follow_in_managed_clone(git: &Git, root: &Path, project: &ProjectSpec, github_repo: &str, branch: &str, head: &str) {
+    if !project.managed || !marked_for(root, github_repo) {
+        return;
+    }
+    let name = format!("refs/heads/{branch}");
+    let current = match git.try_git(
+        root,
+        &["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")],
+    ) {
+        Ok(found) if found.ok() && is_revision(found.text()) => Some(found.text().to_string()),
+        Ok(_) => None,
+        Err(_) => return,
+    };
+    let old = match &current {
+        Some(current) if current == head || git.is_ancestor(root, head, current).unwrap_or(true) => return,
+        Some(current) => current.clone(),
+        // No branch yet: create it only if it still does not exist.
+        None => "0".repeat(head.len()),
+    };
+    let moved = git
+        .try_git(
+            root,
+            &[
+                "update-ref",
+                "-m",
+                "kordlet: follow the enrolled branch",
+                &name,
+                head,
+                &old,
+            ],
+        )
+        .is_ok_and(|out| out.ok());
+    if !moved {
+        tracing::warn!(branch, "the managed source's branch was not moved to the fetched head");
+    }
+}
+
+/// Whether `root` is a managed clone this worker made for `github_repo`: a real `.git` directory (not a link) holding
+/// our ownership marker that names that repository.
+fn marked_for(root: &Path, github_repo: &str) -> bool {
+    let git_dir = root.join(".git");
+    let marker = git_dir.join(OWNER_MARKER);
+    if !std::fs::symlink_metadata(&git_dir).is_ok_and(|m| m.is_dir())
+        || !std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file())
+    {
+        return false;
+    }
+    std::fs::read_to_string(&marker)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|value| {
+            value["github_repo"]
+                .as_str()
+                .is_some_and(|repo| repo.eq_ignore_ascii_case(github_repo))
+        })
 }
 
 // ------------------------------------------------------------------------------------------------------ managed

@@ -57,6 +57,19 @@ impl EnvSpec {
         }
     }
 
+    /// This spec with the CLI settings `settings` ([`JobVars::with_cli_setting`]) added to its job variables, which
+    /// it keeps; a refused setting is an error.
+    pub fn with_cli_settings(self, settings: &[(&str, &str)]) -> Result<Self, JobEnvError> {
+        let (base, mut job) = match self {
+            EnvSpec::WithJob { base, job } => (*base, job),
+            base => (base, JobVars::default()),
+        };
+        for (name, value) in settings {
+            job = job.with_cli_setting(name, value)?;
+        }
+        Ok(base.with_job(job))
+    }
+
     /// This spec with `job`'s variables applied last; the spec itself when `job` sets nothing.
     pub fn with_job(self, job: JobVars) -> Self {
         if job == JobVars::default() {
@@ -270,6 +283,9 @@ fn apply_job(out: &mut Vec<(OsString, OsString)>, job: &JobVars) {
     for (name, dir) in &job.cli_home {
         set(out, OsString::from(name), dir.as_os_str().to_os_string());
     }
+    for (name, value) in &job.cli_settings {
+        set(out, OsString::from(name), OsString::from(value));
+    }
     if !job.runtime_path.is_empty() {
         let current = get(out, "PATH").unwrap_or_default();
         let mut dirs: Vec<PathBuf> = Vec::new();
@@ -349,7 +365,14 @@ pub struct JobVars {
     pub temp: Option<PathBuf>,
     /// The session's private CLI home, as the variables of [`CLI_HOME_NAMES`] that name it for its CLI.
     pub cli_home: Vec<(String, PathBuf)>,
+    /// Fixed settings a CLI's adapter gives its own session process ([`CLI_SETTING_NAMES`] only), set last.
+    pub cli_settings: Vec<(String, String)>,
 }
+
+/// The settings an adapter may give its CLI's session process ([`JobVars::with_cli_setting`]): Claude Code's switch
+/// that turns off background commands, and its longest foreground command. A headless session that backgrounds a
+/// build ends its turn waiting for a notification no one delivers, so the session ends with no result.
+pub const CLI_SETTING_NAMES: &[&str] = &["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "BASH_MAX_TIMEOUT_MS"];
 
 /// The variables that name a session's temporary directory: the POSIX and Windows ones, and Claude Code's own
 /// temporary root (it reads `CLAUDE_CODE_TMPDIR`, else `/tmp`, never `TMPDIR`).
@@ -434,6 +457,17 @@ impl JobVars {
             return Err(JobEnvError::InvalidMetadata);
         }
         self.proxy = vars;
+        Ok(self)
+    }
+
+    /// These variables with `name` set to `value` for the CLI's session process: only [`CLI_SETTING_NAMES`], with a
+    /// value that is not blank, at most 64 characters and free of control characters; anything else is refused.
+    pub fn with_cli_setting(mut self, name: &str, value: &str) -> Result<Self, JobEnvError> {
+        if !CLI_SETTING_NAMES.contains(&name) || value.trim().is_empty() || value.len() > 64 || has_control(value) {
+            return Err(JobEnvError::InvalidMetadata);
+        }
+        self.cli_settings.retain(|(n, _)| n != name);
+        self.cli_settings.push((name.to_string(), value.to_string()));
         Ok(self)
     }
 
@@ -622,6 +656,52 @@ mod tests {
         let plain = build_env(&EnvSpec::InheritStripped, service(), &JobVars::default());
         assert_eq!(value(&plain, "KORDLET_TEST_INHERITED").as_deref(), Some("preserved"));
         assert!(value(&plain, "KORDLET_JOB_ID").is_none());
+    }
+
+    #[test]
+    fn a_cli_setting_reaches_the_child_over_the_service_value_and_keeps_the_jobs_own_variables() {
+        let job = JobVars::validate("implement", metadata(), vec![]).unwrap();
+        let spec = EnvSpec::InheritStripped
+            .with_job(job)
+            .with_cli_settings(&[
+                ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"),
+                ("BASH_MAX_TIMEOUT_MS", "3600000"),
+            ])
+            .unwrap();
+        let mut worker = service();
+        worker.push(("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS".into(), "0".into()));
+        let env = build_env(&spec, worker, &JobVars::default());
+        assert_eq!(
+            value(&env, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS").as_deref(),
+            Some("1")
+        );
+        assert_eq!(value(&env, "BASH_MAX_TIMEOUT_MS").as_deref(), Some("3600000"));
+        for (name, v) in metadata() {
+            assert_eq!(value(&env, &name), Some(v), "{name}");
+        }
+        // A plain spec gains the settings too.
+        let plain = EnvSpec::InheritFull
+            .with_cli_settings(&[("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")])
+            .unwrap();
+        let env = build_env(&plain, service(), &JobVars::default());
+        assert_eq!(
+            value(&env, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS").as_deref(),
+            Some("1")
+        );
+        assert_eq!(value(&env, "KORDLET_TEST_INHERITED").as_deref(), Some("preserved"));
+        // Only the listed settings, with a sane value.
+        for (name, v) in [
+            ("PATH", "/tmp"),
+            ("LD_PRELOAD", "x.so"),
+            ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", " "),
+            ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1\n"),
+        ] {
+            assert_eq!(
+                EnvSpec::InheritStripped.with_cli_settings(&[(name, v)]),
+                Err(JobEnvError::InvalidMetadata),
+                "{name}={v:?}"
+            );
+        }
     }
 
     #[test]

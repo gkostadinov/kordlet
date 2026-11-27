@@ -202,6 +202,22 @@ pub(crate) struct Finished {
     pub(crate) turns: u32,
 }
 
+/// The settings every Claude session process gets: no background commands (a headless session that backgrounds a
+/// build ends its turn waiting for a notification no one delivers, and the session ends with no result), and a
+/// foreground command may run up to 25 minutes, so a long build runs to its end in the foreground; that stays below
+/// the stall watchdog's tool timeout (`kordlet-worker` `stall::DEFAULT_TOOL_TIMEOUT`, 30 minutes without a sign of
+/// life), so a quiet command is ended by the CLI, not the whole session by the watchdog.
+pub const SESSION_SETTINGS: &[(&str, &str)] = &[
+    ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"),
+    ("BASH_MAX_TIMEOUT_MS", "1500000"),
+];
+
+/// The session process's environment: the child's spec with [`SESSION_SETTINGS`].
+fn session_env(spec: EnvSpec) -> Result<EnvSpec, FailureCode> {
+    spec.with_cli_settings(SESSION_SETTINGS)
+        .map_err(|_| code(FailureClass::Env, "preflight_failed"))
+}
+
 /// What the configuration and the environment give a driver.
 #[derive(Clone)]
 pub struct ClaudeOptions {
@@ -1839,7 +1855,7 @@ fn supervise(core: &Arc<Mutex<Core>>, ctx: &Ctx, emit: &Emitter, map: &dyn Failu
                     let remaining = c.remaining_s();
                     let deadline = Duration::from_secs_f64(remaining.clamp(0.1, 1.0e9));
                     let mut cmd = BoundedCommand::new(argv, ctx.cwd.clone(), deadline);
-                    cmd.env = ctx.child_env.clone();
+                    cmd.env = session_env(ctx.child_env.clone())?;
                     cmd.stdin = stdin;
                     cmd.caps = StreamCaps::SESSION;
                     cmd.window = WindowMode::Hidden;

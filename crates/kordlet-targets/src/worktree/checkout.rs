@@ -4403,6 +4403,61 @@ mod tests {
         plan.workspace.source_context = Some(context.clone());
         let planner = rig.ws.prepare(&plan, &enrolled, &rig.art).unwrap();
         assert_eq!(planner.base(), moved);
+        let branch_head = |rig: &Rig| {
+            rig.ws
+                .git()
+                .git(rig.repo.path(), &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .text()
+                .to_string()
+        };
+        // An owner's own checkout keeps its branch where it is.
+        assert_eq!(branch_head(&rig), old);
+        // A worker-private managed clone's branch follows the fetched head, so the mirror's `origin/main` is current.
+        let mut managed = enrolled.clone();
+        managed.managed = true;
+        let mut again = job("s1b", "plan", 1);
+        again.workspace.source_context = Some(context.clone());
+        drop(rig.ws.prepare(&again, &managed, &rig.art).unwrap());
+        assert_eq!(branch_head(&rig), old, "no ownership marker, no change");
+        std::fs::write(
+            rig.repo.path().join(".git").join(super::super::sync::OWNER_MARKER),
+            r#"{"project":"demo","github_repo":"acme/demo"}"#,
+        )
+        .unwrap();
+        let mut third = job("s1c", "plan", 1);
+        third.workspace.source_context = Some(context.clone());
+        drop(rig.ws.prepare(&third, &managed, &rig.art).unwrap());
+        assert_eq!(branch_head(&rig), moved);
+        // A sync that fetched a head the branch already holds (another job's newer sync came first) never moves it
+        // back.
+        let git = rig.ws.git();
+        let newer = git
+            .git(
+                rig.repo.path(),
+                &["commit-tree", "-p", &moved, "-m", "newer", &format!("{moved}^{{tree}}")],
+            )
+            .unwrap()
+            .text()
+            .to_string();
+        git.git(rig.repo.path(), &["update-ref", "refs/heads/main", &newer])
+            .unwrap();
+        let mut fourth = job("s1d", "plan", 1);
+        fourth.workspace.source_context = Some(context.clone());
+        drop(rig.ws.prepare(&fourth, &managed, &rig.art).unwrap());
+        assert_eq!(branch_head(&rig), newer);
+        // A marker for another repository is not ours for this one.
+        git.git(rig.repo.path(), &["update-ref", "refs/heads/main", &old])
+            .unwrap();
+        std::fs::write(
+            rig.repo.path().join(".git").join(super::super::sync::OWNER_MARKER),
+            r#"{"project":"demo","github_repo":"acme/other"}"#,
+        )
+        .unwrap();
+        let mut fifth = job("s1e", "plan", 1);
+        fifth.workspace.source_context = Some(context.clone());
+        drop(rig.ws.prepare(&fifth, &managed, &rig.art).unwrap());
+        assert_eq!(branch_head(&rig), old);
         // A later stage keeps the planner's pin even though the branch moved on.
         let mut implement = job("s2", "implement", 1);
         implement.workspace.source_context = Some(context.clone());

@@ -1,0 +1,5 @@
+# Rust tests added by work package FOREGROUND-SYNC-01 (every Claude session runs with background commands off and up to an hour for a foreground command; a worker-private managed clone's enrolled branch follows the fetched head), per crate; counted on every Unix platform.
+package = "FOREGROUND-SYNC-01"
+
+[added]
+kordlet-proc = 1
