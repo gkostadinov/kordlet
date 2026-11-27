@@ -1323,7 +1323,8 @@ fn public_working(view: &dyn View, config: &Config, mut card: Doc, project: &Doc
         transitions = vec!["plan"];
     } else {
         match status.as_str() {
-            "failed" | "blocked" | "cancelled" => {
+            // A parked run (automatic recovery stopped) can be started again from Plan or put back, like a blocked one.
+            "failed" | "blocked" | "parked" | "cancelled" => {
                 transitions = vec!["backlog", "plan"];
                 if status == "failed" && matches!(lane.as_str(), "implement" | "test" | "review") {
                     transitions.push(match lane.as_str() {
@@ -2563,6 +2564,21 @@ mod tests {
         assert_eq!(
             w.card(&fresh)["retry"],
             json!({"available": false, "reason": "This card has not started"})
+        );
+    }
+
+    // PARKED-RETRY-01: a card whose run parked (automatic recovery stopped) can be started again from Plan or put
+    // back, like a blocked one, instead of offering no lane at all.
+    #[test]
+    fn a_parked_card_can_be_started_again_from_plan_or_put_back() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Parked", "autopilot": false, "lane": "plan"}))
+            .unwrap();
+        let id = id_of(&card);
+        assert_eq!(
+            transitions_at(&mut w, &id, json!({"status": "parked"}), "implement"),
+            ["backlog", "plan"]
         );
     }
 

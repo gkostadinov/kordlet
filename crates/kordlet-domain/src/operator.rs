@@ -463,7 +463,9 @@ pub fn advice(
         }
         ANSWER_RETRY_LIMIT
     } else {
-        if !matches!(text(g(run, "status")), "failed" | "blocked") || !cycle_eq(job, run) {
+        // A parked run (`WaitsStops`: automatic recovery stopped) is retried like a blocked one, as `retry` itself
+        // allows, keeping the stages that finished.
+        if !matches!(text(g(run, "status")), "failed" | "blocked" | "parked") || !cycle_eq(job, run) {
             return refuse("Only the current failed stage can be retried");
         }
         STAGE_RETRY_LIMIT
@@ -1607,6 +1609,28 @@ mod tests {
         assert_eq!(
             retried(full, json!({"category": "sandbox", "reason": "denied"})),
             json!("codex")
+        );
+    }
+
+    // PARKED-RETRY-01: a parked run (automatic recovery stopped) offers the retry of its failed stage, as `retry`
+    // itself allows, so the card shows Retry instead of a dead end.
+    #[test]
+    fn a_parked_runs_failed_stage_is_offered_a_retry() {
+        let mut world = World::new();
+        let run = |status: &str| obj(json!({"id": "run-1", "project": "demo", "status": status, "cycle": 0}));
+        world.view.put(
+            &Step::from_v1(
+                &json!({"id": "job-1", "run_id": "run-1", "stage": "implement", "status": "failed",
+                "attempt": 1, "cycle": 0}),
+            )
+            .unwrap(),
+        );
+        let parked = advice(&world.view, &world.config, &run("parked"), None, world.now);
+        assert_eq!(parked["available"], json!(true), "{parked}");
+        assert_eq!(parked["job_id"], json!("job-1"));
+        assert_eq!(
+            advice(&world.view, &world.config, &run("running"), None, world.now)["reason"],
+            json!("Only the current failed stage can be retried")
         );
     }
 

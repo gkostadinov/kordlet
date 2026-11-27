@@ -1,0 +1,5 @@
+# Rust tests added by work package PARKED-RETRY-01 (a parked run offers the retry of its failed stage and its card offers Plan and Backlog, instead of a dead end), per crate; counted on every Unix platform.
+package = "PARKED-RETRY-01"
+
+[added]
+kordlet-domain = 2
