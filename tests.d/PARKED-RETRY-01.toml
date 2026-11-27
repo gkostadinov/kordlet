@@ -2,4 +2,4 @@
 package = "PARKED-RETRY-01"
 
 [added]
-kordlet-domain = 2
+kordlet-domain = 4

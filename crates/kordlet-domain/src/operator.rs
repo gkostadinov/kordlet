@@ -1091,7 +1091,9 @@ pub fn repair(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) -> Res
 
 /// v1 `cancel` (`controller.py:2542-2553`); the run was read first.
 pub fn cancel(ctx: &mut Ctx<'_>, run: &Run) -> Result<Decision, Rejection> {
-    let mut out = Vec::new();
+    // A cancelled run keeps no open wait (`WaitsStops`): its stop would stay in the owner's inbox and, cleared, would
+    // queue a step of a finished run. Cancelling a run that already finished closes any wait left open on it.
+    let mut out = crate::wait::clear_run(ctx.view, run.id(), "owner");
     let mut row = Row::of_run(run);
     if !run::is_terminal_text(row.get("status").as_str()) {
         finish(

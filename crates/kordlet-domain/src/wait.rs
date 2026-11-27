@@ -497,6 +497,10 @@ fn reopen(ctx: &mut Ctx<'_>, doc: &Value) -> Vec<NewEvent> {
     let Some(run) = ctx.view.run(run_id) else {
         return Vec::new();
     };
+    // A run that finished (cancelled by the owner, or moved back to Plan) is never resumed: the wait only closes.
+    if run.is_terminal() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if run.status() == Some(crate::entities::run::RunStatus::Parked) {
         let resume = doc.get("resume_status").and_then(Value::as_str).unwrap_or("running");
@@ -1164,6 +1168,64 @@ mod tests {
                         wait_id: stops[0].id.clone()
                     }))
                     .is_err()
+            );
+        }
+
+        // PARKED-RETRY-01: cancelling a parked run (or moving its card back to Plan) closes its stop, so the owner's inbox
+        // keeps no stop of a finished run; and a stop left open on a run that already finished, when acted on, only
+        // closes and never queues the run's step again.
+        #[test]
+        fn a_cancelled_run_keeps_no_open_stop() {
+            let (mut world, run_id) = world(&[Flag::WaitsStops]);
+            for _ in 0..12 {
+                if world.run(&run_id).status() == Some(crate::entities::run::RunStatus::Parked) {
+                    break;
+                }
+                refuse(&mut world, &run_id);
+            }
+            assert_eq!(open_stops(&world).len(), 1);
+            world
+                .decide(Command::Operator(crate::command::operator::Cmd::Cancel {
+                    run_id: run_id.clone(),
+                }))
+                .unwrap();
+            assert!(open_stops(&world).is_empty(), "the cancel closed the stop");
+            assert!(world.run(&run_id).is_terminal());
+        }
+
+        // PARKED-RETRY-01: a stop journaled open on a run that had already finished (before cancels closed them),
+        // when the owner acts on it, only closes and never queues the finished run's step again.
+        #[test]
+        fn an_old_stop_on_a_finished_run_never_resumes_it() {
+            let (mut world, run_id) = world(&[Flag::WaitsStops]);
+            for _ in 0..12 {
+                if world.run(&run_id).status() == Some(crate::entities::run::RunStatus::Parked) {
+                    break;
+                }
+                refuse(&mut world, &run_id);
+            }
+            let wait_id = open_stops(&world)[0].id.clone();
+            let mut run = crate::pipeline::Row::of_run(&world.run(&run_id));
+            run.set("status", json!("cancelled"));
+            let mut out = Vec::new();
+            run.put(&mut out);
+            world.apply(&out);
+            let queued_before = world.view.queued_steps().len();
+            world
+                .decide(Command::Wait(Cmd::Act {
+                    wait_id,
+                    action: "retry".into(),
+                    by: "owner".into(),
+                }))
+                .ok();
+            assert_eq!(
+                world.view.queued_steps().len(),
+                queued_before,
+                "nothing of the finished run was queued"
+            );
+            assert_eq!(
+                world.run(&run_id).status(),
+                Some(crate::entities::run::RunStatus::Cancelled)
             );
         }
 
