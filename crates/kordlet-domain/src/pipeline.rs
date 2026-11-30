@@ -1521,13 +1521,20 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
                 .filter_map(|s| s.to_v1().as_object().cloned())
                 .collect();
             let cycle = run_row.get("cycle").clone();
+            // A replan's superseded implementations (`recovery::wrapper`) are not the cycle's any more.
             let implementations: Vec<&Map<String, Value>> = jobs
                 .iter()
-                .filter(|j| g(j, "stage") == &json!("implement") && py_eq(g(j, "cycle"), &cycle))
+                .filter(|j| {
+                    g(j, "stage") == &json!("implement")
+                        && py_eq(g(j, "cycle"), &cycle)
+                        && g(j, "status") != &json!("superseded")
+                })
                 .collect();
-            let tested = jobs
-                .iter()
-                .any(|j| g(j, "stage") == &json!("test") && py_eq(g(j, "cycle"), &cycle));
+            let tested = jobs.iter().any(|j| {
+                g(j, "stage") == &json!("test")
+                    && py_eq(g(j, "cycle"), &cycle)
+                    && g(j, "status") != &json!("superseded")
+            });
             if implementations.iter().all(|j| g(j, "status") == &json!("succeeded")) && !tested {
                 let depends_on: Vec<String> = implementations.iter().map(|j| text(g(j, "id")).to_string()).collect();
                 let opts = StepOptions {
@@ -2953,6 +2960,41 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::*;
     use super::*;
+
+    // A replan supersedes the replaced plan's implementations in the same cycle (`recovery::wrapper`): Test starts once
+    // the implementations that still count succeeded, and depends on those alone.
+    #[test]
+    fn a_superseded_implementation_does_not_hold_the_test() {
+        let mut world = World::new();
+        let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        world.plan(&run_id, one_task());
+        let implement = world.step_of(&run_id, "implement");
+        world.view.put(
+            &Step::from_v1(
+                &json!({"id": "job-replaced", "run_id": run_id, "project": "demo", "stage": "implement",
+                "status": "superseded", "cycle": 0, "attempt": 3, "depends_on": [],
+                "superseded_by": "job-new-plan"}),
+            )
+            .unwrap(),
+        );
+        // The replaced plan's failed Test, superseded too, is not this cycle's Test.
+        world.view.put(
+            &Step::from_v1(
+                &json!({"id": "job-replaced-test", "run_id": run_id, "project": "demo", "stage": "test",
+                "status": "superseded", "cycle": 0, "attempt": 1, "depends_on": ["job-replaced"],
+                "superseded_by": "job-new-plan", "created_at": "2000-01-01T00:00:00Z"}),
+            )
+            .unwrap(),
+        );
+        world.finish(implement.id(), json!({"ok": true, "summary": "done"}));
+        let tests: Vec<Step> = world
+            .steps(&run_id)
+            .into_iter()
+            .filter(|s| s.stage() == "test" && s.id() != "job-replaced-test")
+            .collect();
+        assert_eq!(tests.len(), 1, "a new Test started");
+        assert_eq!(tests[0].to_v1()["depends_on"], json!([implement.id()]));
+    }
     use crate::command::run::Cmd as RunCmd;
     use crate::engine::Command;
     use crate::entities::step::StepStatus;

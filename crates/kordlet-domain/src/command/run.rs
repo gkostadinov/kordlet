@@ -91,9 +91,10 @@ fn time_us(value: Option<&Value>) -> Option<i64> {
 
 /// [`Cmd::Reevaluate`]. Nothing happens (no events) unless the run is stalled now (`liveness::check_liveness`), the
 /// controller is not paused, no step of the run is running or holds a live lease (a running attempt whose worker went
-/// quiet still holds its lease and is not stalled work to redo), its latest step (by parsed creation time, then id)
-/// succeeded, and that step is not the one a repair already evaluated from. The repair records that step in
-/// [`REEVALUATED_FROM`] in the same decision.
+/// quiet still holds its lease and is not stalled work to redo) and its latest step (by parsed creation time, then id)
+/// succeeded. The repair advances the run from that step once and records the step in [`REEVALUATED_FROM`] in the
+/// same decision. With `WaitsStops`, a run the repair leaves stalled, or that is stalled again from the step a repair
+/// already evaluated from, is parked behind an owner stop ([`stalled_stop`]): it is never left stalled silently.
 fn reevaluate(ctx: &mut Ctx<'_>, run_id: &str) -> Result<Decision, Rejection> {
     let nothing = || Ok(Decision::events(Vec::new()));
     let run = ctx.view.run(run_id).ok_or(Rejection::NotFound)?;
@@ -134,7 +135,8 @@ fn reevaluate(ctx: &mut Ctx<'_>, run_id: &str) -> Result<Decision, Rejection> {
         return nothing();
     };
     if run.to_v1().get(REEVALUATED_FROM).and_then(Value::as_str) == Some(latest.id()) {
-        return nothing();
+        // The same completion is never advanced twice; a run still stalled from it waits for the owner.
+        return Ok(Decision::events(stalled_stop(ctx, run_id, &latest, Vec::new())));
     }
     let mut events = crate::pipeline::advance(ctx, &run, &latest);
     let mut set = Map::new();
@@ -145,7 +147,58 @@ fn reevaluate(ctx: &mut Ctx<'_>, run_id: &str) -> Result<Decision, Rejection> {
         set,
         Vec::new(),
     ));
-    Ok(Decision::events(events))
+    Ok(Decision::events(stalled_stop(ctx, run_id, &latest, events)))
+}
+
+/// `events`, and with `WaitsStops`, when run `run_id` is still stalled on top of them, the owner stop that parks it
+/// (`wait::park_with_stop`: Retry the step, or Cancel the run), so a run nothing can move on shows under Needs you
+/// instead of staying in its lane with no next step.
+fn stalled_stop(
+    ctx: &mut Ctx<'_>,
+    run_id: &str,
+    latest: &crate::entities::step::Step,
+    mut events: Vec<kordlet_types::NewEvent>,
+) -> Vec<kordlet_types::NewEvent> {
+    if !ctx.flags.on(kordlet_types::Flag::WaitsStops) {
+        return events;
+    }
+    let stalled = crate::engine::on_top(ctx, &events, |ctx| {
+        crate::liveness::check_liveness(ctx.view, ctx.now)
+            .iter()
+            .any(|v| v.run_id == run_id)
+    });
+    if !stalled {
+        return events;
+    }
+    let stage = latest
+        .to_v1()
+        .get("stage")
+        .and_then(Value::as_str)
+        .unwrap_or("latest")
+        .to_string();
+    // A merge or deploy is never published again from a stop: there the owner cancels, or moves the card back.
+    let publishing = matches!(stage.as_str(), "merge" | "deploy");
+    let summary = if publishing {
+        format!(
+            "This run is stuck: its {stage} step finished, but no next step started, and checking it again did not \
+             start one. Cancel the run, or move the card back to Plan; Retry does not publish again."
+        )
+    } else {
+        format!(
+            "This run is stuck: its {stage} step finished, but no next step started, and checking it again did not \
+             start one. Retry runs the {stage} step again; or cancel the run."
+        )
+    };
+    let mut stop = crate::engine::on_top(ctx, &events, |ctx| crate::wait::park_with_stop(ctx, run_id, &summary));
+    // Retry reruns the step the run stalled after, not an older failed step the stall has nothing to do with (a
+    // stop's wait names the step its Retry reruns). After a merge or deploy it names none, so Retry never publishes.
+    for event in &mut stop {
+        if let kordlet_types::Event::Wait(kordlet_types::events::wait::WaitEvent::Opened(opened)) = &mut event.event {
+            opened.step_id = (!publishing).then(|| latest.id().to_string());
+        }
+    }
+    events.extend(stop);
+    events
 }
 
 /// Registration point: decides one command of this family.
@@ -297,8 +350,14 @@ mod tests {
             .collect();
         assert_eq!(marker.len(), 1);
         world.apply(&marker);
+        // Never advanced twice from one completion: still stalled from it, the run is parked for the owner instead.
+        let again = reevaluate(&mut world);
+        assert!(!again.events.is_empty());
         assert!(
-            reevaluate(&mut world).events.is_empty(),
+            again
+                .events
+                .iter()
+                .all(|e| !matches!(&e.event, kordlet_types::Event::Fields(f) if f.set.contains_key(REEVALUATED_FROM))),
             "never twice from one completion"
         );
         assert_eq!(world.steps(&run_id).len(), before);
@@ -326,5 +385,76 @@ mod tests {
             reevaluate_cmd(&mut other).unwrap().events.is_empty(),
             "a running sibling"
         );
+    }
+
+    // The shape of the silent stall seen live before a replan superseded the replaced plan: an old implementation
+    // failed in the cycle the new plan's implementation succeeded in, so advancing from the success creates nothing. The repair cannot move the run, so
+    // it parks it behind an owner stop (Retry or Cancel) that shows under Needs you and holds the liveness invariant
+    // (L3); without `WaitsStops` nothing is parked.
+    #[test]
+    fn a_stalled_run_the_repair_cannot_move_waits_for_the_owner() {
+        let build = |stops: bool| {
+            let mut world = World::new();
+            world.flags.set(kordlet_types::Flag::WaitsStops, stops);
+            let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+            world.plan(&run_id, one_task());
+            let implement = world.step_of(&run_id, "implement");
+            world.view.put(
+                &Step::from_v1(
+                    &json!({"id": "job-replaced", "run_id": run_id, "status": "failed", "stage": "implement",
+                    "cycle": 0, "attempt": 3, "created_at": "2000-01-01T00:00:00Z"}),
+                )
+                .unwrap(),
+            );
+            world.record(implement.id(), json!({"ok": true, "summary": "done"}));
+            (world, run_id, implement.id().to_string())
+        };
+        let decide = |world: &mut World, run_id: &str| {
+            crate::engine::decide(
+                &mut world.ctx(),
+                crate::engine::Submission::new(
+                    Command::Run(Cmd::Reevaluate {
+                        run_id: run_id.to_string(),
+                    }),
+                    crate::Actor::new("system"),
+                ),
+            )
+            .unwrap()
+        };
+        let (mut world, run_id, implement_id) = build(true);
+        let before = world.steps(&run_id).len();
+        let repair = decide(&mut world, &run_id);
+        let opened = |events: &[kordlet_types::NewEvent]| {
+            events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        &e.event,
+                        kordlet_types::Event::Wait(kordlet_types::events::wait::WaitEvent::Opened(_))
+                    )
+                })
+                .count()
+        };
+        assert_eq!(opened(&repair.events), 1, "{:?}", repair.events);
+        let retries = repair.events.iter().find_map(|e| match &e.event {
+            kordlet_types::Event::Wait(kordlet_types::events::wait::WaitEvent::Opened(o)) => o.step_id.clone(),
+            _ => None,
+        });
+        assert_eq!(
+            retries.as_deref(),
+            Some(implement_id.as_str()),
+            "Retry reruns the step the run stalled after"
+        );
+        world.apply(&repair.events);
+        assert_eq!(world.steps(&run_id).len(), before, "nothing new was started");
+        assert_eq!(world.view.run(&run_id).unwrap().to_v1()["status"], json!("parked"));
+        assert!(
+            !crate::liveness::check_liveness(&world.view, world.now)
+                .iter()
+                .any(|v| v.run_id == run_id),
+            "the owner stop holds the run"
+        );
+        let (mut parity, run_id, _) = build(false);
+        assert_eq!(opened(&decide(&mut parity, &run_id).events), 0);
     }
 }

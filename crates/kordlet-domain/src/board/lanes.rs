@@ -206,7 +206,9 @@ fn test(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) ->
         .steps_of_run(run_id)
         .iter()
         .filter(|job| {
-            text(job, "stage") == Some("implement") && job.get("cycle").and_then(Value::as_i64).unwrap_or(0) == cycle
+            text(job, "stage") == Some("implement")
+                && job.get("cycle").and_then(Value::as_i64).unwrap_or(0) == cycle
+                && text(job, "status") != Some("superseded")
         })
         .filter_map(|job| text(job, "id").map(str::to_string))
         .collect();
@@ -839,11 +841,13 @@ fn advance(seams: &dyn Seams, work: &mut Work<'_, '_>, run: &Doc, job: &Doc, str
             if let Some(own) = jobs.iter_mut().find(|j| text(j, "id") == text(job, "id")) {
                 *own = job.clone();
             }
+            // A replan's superseded implementations (`recovery::wrapper`) are not the cycle's any more.
             let done = jobs
                 .iter()
                 .filter(|j| {
                     text(j, "stage") == Some("implement")
                         && j.get("cycle").and_then(Value::as_i64).unwrap_or(0) == cycle
+                        && text(j, "status") != Some("superseded")
                 })
                 .all(|j| text(j, "status") == Some("succeeded"));
             if done {
@@ -1777,6 +1781,42 @@ mod tests {
         let second = w.claim().unwrap();
         w.finish(&second, true, "Done B", json!({}));
         is(&w.card(&id), "status", json!("implemented"));
+    }
+
+    // A replan supersedes the replaced plan's implementations in the same cycle (`recovery::wrapper`): on autopilot
+    // the lane run is implemented once the implementations that still count succeeded, and its Test depends on those
+    // alone (a dependency on a superseded step would never be ready).
+    #[test]
+    fn a_superseded_implementation_does_not_hold_the_lane() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Two parts", "autopilot": true, "lane": "plan"}))
+            .unwrap();
+        let id = id_of(&card);
+        let job = w.claim().unwrap();
+        let plan = json!({"summary": "Two", "tasks": [
+            {"id": "a", "title": "A", "prompt": "Part A", "harness": "claude", "depends_on": []},
+            {"id": "b", "title": "B", "prompt": "Part B", "harness": "codex", "depends_on": []}]});
+        w.finish(&job, true, &plan.to_string(), json!({}));
+        let run = run_of(&w, &id);
+        let implements: Vec<Doc> = w
+            .steps(&run)
+            .into_iter()
+            .filter(|s| s["stage"] == "implement")
+            .collect();
+        assert_eq!(implements.len(), 2);
+        let replaced = implements[1]["id"].as_str().unwrap().to_string();
+        w.patch(
+            crate::entities::step::KIND,
+            &replaced,
+            json!({"status": "superseded", "superseded_by": "job-new-plan"}),
+        );
+        let first = w.claim().unwrap();
+        assert_eq!(first["id"], implements[0]["id"], "a superseded step is never claimed");
+        w.finish(&first, true, "Done A", json!({}));
+        let test: Vec<Doc> = w.steps(&run).into_iter().filter(|s| s["stage"] == "test").collect();
+        assert_eq!(test.len(), 1, "Test started");
+        assert_eq!(test[0]["depends_on"], json!([implements[0]["id"]]));
     }
 
     #[test]

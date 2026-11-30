@@ -1,0 +1,6 @@
+# Rust tests added by work package REPLAN-CYCLE-01 (a replan supersedes the replaced plan's implementations, so an old failed one never holds the run in Implement; a stalled run the watchdog's repair cannot move is parked behind an owner stop whose Retry reruns the step it stalled after), per crate. See docs/v2/README.md.
+package = "REPLAN-CYCLE-01"
+
+[added]
+kordlet-domain = 4
+kordlet-compat-v1 = 1

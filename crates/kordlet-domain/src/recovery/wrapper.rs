@@ -1019,6 +1019,40 @@ fn recover(
                     });
                 }
                 tx.put_value::<Step>(ctx.view, &new_job);
+                if action == "replan" {
+                    // The new plan replaces the old one's whole DAG in the same cycle: its implementations and the
+                    // test and review of them, finished, failed or waiting, are superseded, so only the new plan's
+                    // implementations decide when Test starts (`pipeline::try_advance`, `board::lanes`), Test never
+                    // merges a replaced bundle, a replaced Test does not count as the cycle's, and a replaced step
+                    // queued behind a failed one never hides a stall (liveness L4). A running one is left alone: a
+                    // replan waits for running work. The cycle stays, which keeps an integration seed and lead turns.
+                    let cycle = run_doc.get("cycle").cloned().unwrap_or(json!(0));
+                    for item in &jobs {
+                        let id = text_of(item, "id");
+                        if id == new_id
+                            || !matches!(
+                                item.get("stage").and_then(Value::as_str),
+                                Some("implement" | "test" | "review")
+                            )
+                            || !eq_opt(Some(item.get("cycle").unwrap_or(&json!(0))), Some(&cycle))
+                        {
+                            continue;
+                        }
+                        let Some(current) = tx.step(ctx.view, id) else {
+                            continue;
+                        };
+                        let mut replaced = current.to_v1();
+                        if matches!(
+                            replaced.get("status").and_then(Value::as_str),
+                            Some("running" | "superseded")
+                        ) {
+                            continue;
+                        }
+                        set(&mut replaced, "status", json!("superseded"));
+                        set(&mut replaced, "superseded_by", json!(new_id));
+                        tx.put_value::<Step>(ctx.view, &replaced);
+                    }
+                }
                 set(&mut public, "job_id", json!(new_id));
                 set(&mut public, "stage", json!(new_stage));
                 set(&mut public, "not_before", float(not_before));
@@ -3561,5 +3595,87 @@ mod tests {
         // 300 (implement) + 200 (running test) + 20 (this attempt) + 50 (f-1, once); not f-0 (before the clock),
         // not f-2 (not applied), not the queued step.
         assert_eq!(total, 570.0);
+    }
+
+    // A replan of a run whose implementation already ran supersedes the replaced plan's implementations: here the
+    // builtin code ladder retries an implementation that changed nothing twice and then replans. The new plan stays in
+    // the run's cycle (an integration seed and lead turns read cycle 0), and the old failed implementation no longer
+    // counts for it; before, it stayed `failed` in that cycle and the run never left Implement.
+    #[test]
+    fn a_replan_after_a_failed_implementation_supersedes_the_replaced_plan() {
+        let mut world = World::new();
+        let a = "a".repeat(40);
+        world.view.put(
+            &Run::from_v1(
+                &json!({"id": "run-2", "project": "demo", "idea": "Add a page", "status": "running",
+                "created_at": 1_700_000_000, "base_commit": a, "cycle": 0}),
+            )
+            .unwrap(),
+        );
+        world.view.put(
+            &Step::from_v1(
+                &json!({"id": "run-2-plan", "run_id": "run-2", "project": "demo", "stage": "plan",
+                "status": "succeeded", "attempt": 0, "cycle": 0, "depends_on": [], "harness": "codex",
+                "prompt": "Plan it", "requirements": {}}),
+            )
+            .unwrap(),
+        );
+        let unchanged = json!({"ok": false, "error": "no_source_change",
+            "summary": "The implementation changed nothing",
+            "data": {"failure": {"category": "code", "reason": "no_source_change"},
+                "failure_code": "code.no_progress", "git": {"base_commit": a, "head": a}}});
+        let mut implementation = json!({"id": "run-2-impl", "run_id": "run-2", "project": "demo",
+            "stage": "implement", "status": "failed", "attempt": 1, "cycle": 0, "depends_on": [],
+            "harness": "codex", "worker_id": "worker-a", "prompt": "Add a page", "requirements": {}});
+        implementation["result"] = unchanged.clone();
+        world.view.put(&Step::from_v1(&implementation).unwrap());
+        // An earlier Test of the replaced plan's work in the same cycle.
+        world.view.put(
+            &Step::from_v1(
+                &json!({"id": "run-2-test", "run_id": "run-2", "project": "demo", "stage": "test",
+                "status": "failed", "attempt": 1, "cycle": 0, "depends_on": ["run-2-impl"]}),
+            )
+            .unwrap(),
+        );
+        let mut actions = Vec::new();
+        for _ in 0..4 {
+            world
+                .recover_on("run-2", "run-2-impl", &FAKES, &ladders_on(), &EchoKit)
+                .unwrap();
+            let action = last_decision(&world, "run-2")["action"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            actions.push(action.clone());
+            if action == "replan" {
+                break;
+            }
+            // The worker's next attempt of the re-queued step changes nothing again.
+            let mut again = world.step("run-2-impl");
+            again["attempt"] = json!(again["attempt"].as_i64().unwrap_or(0) + 1);
+            again["status"] = json!("failed");
+            again["result"] = unchanged.clone();
+            world.view.put(&Step::from_v1(&again).unwrap());
+        }
+        assert_eq!(actions.last().map(String::as_str), Some("replan"), "{actions:?}");
+        let run = world.view.run("run-2").unwrap().to_v1();
+        assert_eq!(run["cycle"], json!(0), "{run}");
+        let plan_id = run["recovery"]["job_id"].as_str().unwrap().to_string();
+        let plan = world.step(&plan_id);
+        assert_eq!(plan["stage"], json!("plan"));
+        assert_eq!(plan["cycle"], json!(0));
+        let replaced = world.step("run-2-impl");
+        assert_eq!(replaced["status"], json!("superseded"), "{replaced}");
+        assert_eq!(replaced["superseded_by"], json!(plan_id));
+        assert_eq!(
+            world.step("run-2-test")["status"],
+            json!("superseded"),
+            "its Test is replaced too"
+        );
+        assert_eq!(
+            world.step("run-2-plan")["status"],
+            json!("succeeded"),
+            "only implementations are replaced"
+        );
     }
 }

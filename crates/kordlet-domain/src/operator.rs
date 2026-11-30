@@ -876,7 +876,8 @@ pub fn repair(ctx: &mut Ctx<'_>, run_id: &str, body: &Map<String, Value>) -> Res
     };
     let implementations: Vec<&Map<String, Value>> = jobs
         .iter()
-        .filter(|j| g(j, "stage") == &json!("implement") && in_cycle(j))
+        // A replan's superseded implementations (`recovery::wrapper`) are not the cycle's any more.
+        .filter(|j| g(j, "stage") == &json!("implement") && in_cycle(j) && g(j, "status") != &json!("superseded"))
         .collect();
     if implementations.is_empty() || implementations.iter().any(|j| g(j, "status") != &json!("succeeded")) {
         return Err(conflict(

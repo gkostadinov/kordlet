@@ -626,7 +626,7 @@ fn progress(run: &Run, jobs: &[Step], stage: &str, stopped: &[Step]) -> Progress
     let run_cycle = run.cycle.value_or(0);
     let same: Vec<&Step> = jobs
         .iter()
-        .filter(|j| j.stage() == stage && cycle_of(j) == run_cycle)
+        .filter(|j| j.stage() == stage && cycle_of(j) == run_cycle && status_of(j) != "superseded")
         .collect();
     let stopped_ids: BTreeSet<&str> = stopped.iter().map(Step::id).collect();
     Progress {
