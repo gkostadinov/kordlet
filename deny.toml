@@ -14,16 +14,9 @@ targets = [
 [advisories]
 version = 2
 yanked = "deny"
-# The `rsa` crate is not a dependency (see [bans]), so RUSTSEC-2023-0071 never applies: RS256 passkey signatures are
-# verified through `ring::signature`.
-#
-# One exception. RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend) reaches 4.1.3 only in a nightly build on an
-# AVX-512 CPU; `rust-toolchain.toml` pins stable, which uses the unaffected serial/AVX2 backends. The fix is
-# curve25519-dalek >= 5.1.0, which needs ed25519-dalek 3 (a major upgrade of the signing code). Remove this entry with
-# that upgrade.
-ignore = [
-    { id = "RUSTSEC-2026-0620", reason = "stable toolchain only: the AVX-512 backend of curve25519-dalek 4.1.3 needs nightly; fixed by moving to ed25519-dalek 3" },
-]
+# No exceptions. In particular the `rsa` crate is not a dependency (see [bans]), so RUSTSEC-2023-0071 never applies:
+# RS256 passkey signatures are verified through `ring::signature`.
+ignore = []
 
 [licenses]
 version = 2

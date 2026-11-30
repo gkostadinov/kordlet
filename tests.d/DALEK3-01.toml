@@ -1,0 +1,5 @@
+# Rust tests added by work package DALEK3-01 (ed25519-dalek 3 and curve25519-dalek 5.1, which fixes RUSTSEC-2026-0620: signatures and keys made under ed25519-dalek 2.2 still verify, and the same seed still makes the same key and signature bytes), per crate; counted on every Unix platform.
+package = "DALEK3-01"
+
+[added]
+kordlet-secrets = 2
