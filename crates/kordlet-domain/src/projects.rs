@@ -59,7 +59,7 @@ const CREATE_KEYS: [&str; 9] = [
     "auto_install_dependencies",
     "publication",
 ];
-const EDIT_KEYS: [&str; 9] = [
+const EDIT_KEYS: [&str; 11] = [
     "name",
     "planner_harness",
     "allowed_harnesses",
@@ -69,7 +69,14 @@ const EDIT_KEYS: [&str; 9] = [
     "auto_install_dependencies",
     "publication",
     "direct_push",
+    "timeout_s",
+    "implement_timeout_s",
 ];
+
+/// The step time limits an owner may set on a managed project, in seconds: `timeout_s` for plan, test, review and the
+/// other stages, `implement_timeout_s` for implementation. A step keeps the limit it was created with, so a new limit
+/// reaches the steps created after it (a retry doubles the step's own limit, never the project's).
+const STEP_TIMEOUT_RANGE: std::ops::RangeInclusive<i64> = 60..=14_400;
 
 /// The owner's `allowed_harnesses` for a managed project: a non-empty list of distinct known agents.
 fn allowed_choice(value: &Value) -> Result<Vec<String>, Rejection> {
@@ -2753,8 +2760,10 @@ pub fn update(ctx: &mut Ctx<'_>, project_id: &str, body: &Map<String, Value>) ->
         let shown = public(d.view(), ctx.config, ctx.now, project_id, &project);
         return Ok(finish(d, json!({"project": shown})));
     }
-    // How a finished task is published changes nothing a running step uses.
-    if busy(d.view(), project_id) && body.keys().any(|k| k != "direct_push" && k != "idempotency_key") {
+    // How a finished task is published, and how long the next step may run (a step keeps the limit it was created
+    // with), change nothing a running step uses.
+    const WHILE_BUSY: [&str; 4] = ["direct_push", "idempotency_key", "timeout_s", "implement_timeout_s"];
+    if busy(d.view(), project_id) && body.keys().any(|k| !WHILE_BUSY.contains(&k.as_str())) {
         return Err(Rejection::Conflict(
             "Wait for this project's active jobs to finish before editing its setup".to_string(),
         ));
@@ -2814,6 +2823,21 @@ pub fn update(ctx: &mut Ctx<'_>, project_id: &str, body: &Map<String, Value>) ->
     }
     if let Some(publication) = body.get("publication") {
         apply_publication(&d, &mut project, publication)?;
+    }
+    for key in ["timeout_s", "implement_timeout_s"] {
+        if let Some(value) = body.get(key) {
+            // A whole number, also when a client sends it as `3600.0`.
+            let whole = value.as_i64().or_else(|| {
+                value
+                    .as_f64()
+                    .filter(|f| f.fract() == 0.0 && f.abs() < 1e15)
+                    .map(|f| f as i64)
+            });
+            let seconds = whole
+                .filter(|s| STEP_TIMEOUT_RANGE.contains(s))
+                .ok_or_else(|| invalid("A step time limit is a whole number of seconds from 60 to 14400"))?;
+            project.insert(key.to_string(), json!(seconds));
+        }
     }
     if let Some(direct_push) = body.get("direct_push") {
         // Merge into enrolled non-default branches without a PR; the default branch always uses one.
@@ -3578,6 +3602,8 @@ mod tests {
         );
         // Publication policy changes nothing a running step uses.
         assert!(world.answer(command(json!({"direct_push": true}))).is_ok());
+        // Nor do step time limits: a step keeps the limit it was created with.
+        assert!(world.answer(command(json!({"timeout_s": 3600}))).is_ok());
         assert_eq!(
             world.answer(Command::Project(Cmd::Update {
                 project_id: id.clone(),
@@ -4690,6 +4716,38 @@ mod command_tests {
             .expect("enrolled")
             .to_v1();
         assert_eq!(policy["test_commands"], argv());
+    }
+
+    // An owner can give a project's steps more time (Kordlet's own checks take longer than the 30-minute default): the
+    // limits reach the project's policy, which the next step's limits read; a limit outside 60..=14400 seconds, or
+    // not a whole number, is refused and changes nothing.
+    #[test]
+    fn an_owner_sets_a_projects_step_time_limits() {
+        let mut world = world();
+        let id = create(&mut world, "npm test").expect("created")["id"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        let update = |world: &mut World, body: Value| {
+            world.answer(Command::Project(Cmd::Update {
+                project_id: id.clone(),
+                body: obj(body),
+            }))
+        };
+        update(&mut world, json!({"timeout_s": 3600, "implement_timeout_s": 10800})).expect("updated");
+        let policy = |world: &World| {
+            config::effective_project(&world.view, &world.config, &id)
+                .expect("enrolled")
+                .to_v1()
+        };
+        assert_eq!(policy(&world)["timeout_s"], json!(3600));
+        assert_eq!(policy(&world)["implement_timeout_s"], json!(10800));
+        update(&mut world, json!({"timeout_s": 5400.0})).expect("a whole number sent as a float");
+        assert_eq!(policy(&world)["timeout_s"], json!(5400));
+        for bad in [json!(59), json!(14_401), json!(1800.5), json!("3600")] {
+            assert!(update(&mut world, json!({"timeout_s": bad})).is_err(), "{bad}");
+        }
+        assert_eq!(policy(&world)["timeout_s"], json!(5400));
     }
 
     #[test]

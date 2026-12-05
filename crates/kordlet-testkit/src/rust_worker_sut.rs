@@ -200,7 +200,7 @@ pub(crate) fn spawn_worker(
     let git_config = dir.join("gitconfig");
     std::fs::write(&git_config, "")?;
     let bin = binary(repo_root)?;
-    Command::new(&bin)
+    crate::sut::sut_command(&bin)
         .arg("worker")
         .arg("run")
         .arg("--config")

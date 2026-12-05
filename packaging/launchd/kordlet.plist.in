@@ -26,7 +26,9 @@
 	<key>ExitTimeOut</key>
 	<integer>45</integer>
 	<key>ProcessType</key>
-	<string>Background</string>
+	<string>Standard</string>
+	<key>Nice</key>
+	<integer>5</integer>
 	<key>Umask</key>
 	<integer>63</integer>
 	<key>EnvironmentVariables</key>

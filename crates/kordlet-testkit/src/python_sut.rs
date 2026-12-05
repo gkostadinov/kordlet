@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -67,7 +67,7 @@ impl PythonSut {
     /// there is one.
     pub(crate) fn start_controller(&mut self) -> Result<(), SutError> {
         let log = std::fs::File::create(self.workdir.join("controller.log"))?;
-        let mut cmd = Command::new(&self.python);
+        let mut cmd = crate::sut::sut_command(&self.python);
         cmd.arg(self.shim_path())
             .arg("controller")
             .arg("--config")
@@ -255,7 +255,7 @@ impl PythonSut {
             // Git sees no developer configuration (signing, hooks); v1 sets the commit identity itself.
             let git_config = dir.join("gitconfig");
             std::fs::write(&git_config, "")?;
-            let child = Command::new(&self.python)
+            let child = crate::sut::sut_command(&self.python)
                 .arg(self.shim_path())
                 .arg("worker")
                 .arg("--config")

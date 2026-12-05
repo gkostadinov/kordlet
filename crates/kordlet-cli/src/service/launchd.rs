@@ -3,6 +3,11 @@
 //! The plist runs the launcher with `KeepAlive` and `RunAtLoad`, a 5 s throttle, `Umask` 077 and the log as both
 //! output streams. No shell is involved: `ProgramArguments` is the argv itself. It is written as XML by hand, every
 //! string escaped.
+//!
+//! The process type is `Standard` with `Nice` 5, not `Background`: a background job and everything it starts (a
+//! worker's agents, builds and trusted tests) is held to the efficiency cores with throttled I/O and coalesced timers,
+//! which made card work take hours, ran test steps past their time limit and failed latency checks under no real
+//! load. Nice 5 still lets the owner's own work go first.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -47,7 +52,8 @@ pub fn plist(spec: &Spec) -> Result<String, ServiceError> {
          \t<key>KeepAlive</key>\n\t<true/>\n\
          \t<key>ThrottleInterval</key>\n\t<integer>5</integer>\n\
          \t<key>ExitTimeOut</key>\n\t<integer>45</integer>\n\
-         \t<key>ProcessType</key>\n\t<string>Background</string>\n\
+         \t<key>ProcessType</key>\n\t<string>Standard</string>\n\
+         \t<key>Nice</key>\n\t<integer>5</integer>\n\
          \t<key>Umask</key>\n\t<integer>63</integer>\n\
          \t<key>EnvironmentVariables</key>\n\t<dict>\n{env}\t</dict>\n\
          \t<key>StandardOutPath</key>\n\t{log}\n\
@@ -121,6 +127,19 @@ mod tests {
         assert!(text.contains("<key>KeepAlive</key>\n\t<true/>"));
         assert!(!text.contains("/bin/sh"));
         assert_eq!(environment(&text), spec.env);
+    }
+
+    // A service and the work it starts run at normal priority on every core, a little behind the owner's own work:
+    // never as a throttled background job.
+    #[test]
+    fn the_plist_runs_the_service_as_a_standard_process_at_nice_5() {
+        let text = plist(&Spec::example()).unwrap();
+        assert!(
+            text.contains("<key>ProcessType</key>\n\t<string>Standard</string>"),
+            "{text}"
+        );
+        assert!(text.contains("<key>Nice</key>\n\t<integer>5</integer>"), "{text}");
+        assert!(!text.contains("Background"), "{text}");
     }
 
     #[test]

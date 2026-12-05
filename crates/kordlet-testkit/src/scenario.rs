@@ -1126,6 +1126,9 @@ fn run_in(sut: &mut dyn Sut, scenario: &Scenario, env: &RunEnv, workdir: &Path) 
         vars.insert(format!("head.{}", spec.name), json!(repo.head()));
         repos.insert(spec.name.clone(), repo);
     }
+    if !scenario.fixture.repos.is_empty() {
+        share_fixture_dir(&workdir.join("repos")).map_err(|e| one(format!("fixture repositories: {e}")))?;
+    }
     // The external router.
     let mut router = None;
     if !scenario.router_script.is_empty() {
@@ -1872,8 +1875,35 @@ pub fn check_inventory(inventory: &Inventory, scenarios: &[Scenario]) -> Vec<Str
     problems
 }
 
+/// Opens the fixture repositories directory to other users (mode 0755), whatever the runner's umask: it is shared
+/// fixture data, and a scenario relies on exactly that (`unsafe-worker-enrollment-is-refused-at-startup` keeps a
+/// worker's state there to see it refused as readable by others). Under a Kordlet job's umask 077 it would be private.
+fn share_fixture_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
+
+    // The fixture repositories directory is readable by others even when the runner's umask made it private.
+    #[cfg(unix)]
+    #[test]
+    fn the_fixture_repositories_directory_is_shared_whatever_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repos = dir.path().join("repos");
+        std::fs::create_dir(&repos).expect("repos");
+        std::fs::set_permissions(&repos, std::fs::Permissions::from_mode(0o700)).expect("private");
+        share_fixture_dir(&repos).expect("shared");
+        let mode = std::fs::metadata(&repos).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
     use super::*;
 
     // The state scan leaves out the v1 program tree a flip pins into the data directory (and the copy it is built

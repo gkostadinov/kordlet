@@ -1,0 +1,7 @@
+# Rust tests added by work package CARD-SMOOTH-01 (an owner sets a project's step time limits; launchd services run as Standard at Nice 5, not Background; conformance run inside a Kordlet job drops the job's KORDLET_* variables and shares its fixture repositories directory whatever the umask), per crate. See docs/v2/README.md.
+package = "CARD-SMOOTH-01"
+
+[added]
+kordlet-cli = 1
+kordlet-domain = 1
+kordlet-testkit = 2

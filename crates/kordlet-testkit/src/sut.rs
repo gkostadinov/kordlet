@@ -14,6 +14,26 @@ use crate::scenario::Fixture;
 /// The environment variable that names the clock control file, for Python and Rust alike.
 pub const CLOCK_ENV: &str = "KORDLET_TEST_CLOCK_FILE";
 
+/// A command for a process of the system under test, with every `KORDLET_*` variable this process inherited taken
+/// out ([`strip_kordlet_env`]). The runner may itself run inside a Kordlet job (an agent checking its card with
+/// `cargo xtask conformance`), whose metadata (`KORDLET_JOB_ID`, `KORDLET_EVIDENCE_DIR`, ...) would otherwise reach the
+/// controller, the workers and every job they start, where a scenario checks exactly which of them a job gets. The
+/// variables a SUT does need are set on the command after this.
+pub fn sut_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    strip_kordlet_env(&mut cmd, std::env::vars_os().map(|(key, _)| key));
+    cmd
+}
+
+/// Removes from `cmd` each of `inherited` that names a `KORDLET_*` variable.
+pub fn strip_kordlet_env(cmd: &mut std::process::Command, inherited: impl IntoIterator<Item = std::ffi::OsString>) {
+    for key in inherited {
+        if key.to_string_lossy().starts_with("KORDLET_") {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
 /// One HTTP request, made on behalf of a role.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HttpRequest {
@@ -314,6 +334,34 @@ mod tests {
         assert_eq!(parse_duration("250ms"), Ok(Duration::from_millis(250)));
         assert!(parse_duration("5x").is_err());
         assert!(parse_duration("5m3").is_err());
+    }
+
+    // A SUT started from inside a Kordlet job does not inherit the job's metadata; other variables pass, and a
+    // variable set on the command afterwards is set.
+    #[test]
+    fn a_sut_command_drops_inherited_kordlet_variables() {
+        let mut cmd = std::process::Command::new("true");
+        strip_kordlet_env(
+            &mut cmd,
+            ["KORDLET_JOB_ID", "KORDLET_EVIDENCE_DIR", "PATH", "HOME"].map(std::ffi::OsString::from),
+        );
+        cmd.env(CLOCK_ENV, "/clock");
+        let envs: BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(envs.get("KORDLET_JOB_ID"), Some(&None), "removed");
+        assert_eq!(envs.get("KORDLET_EVIDENCE_DIR"), Some(&None), "removed");
+        assert!(
+            !envs.contains_key("PATH") && !envs.contains_key("HOME"),
+            "others pass untouched"
+        );
+        assert_eq!(envs.get(CLOCK_ENV), Some(&Some("/clock".to_string())));
     }
 
     #[test]

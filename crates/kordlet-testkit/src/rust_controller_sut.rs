@@ -285,7 +285,7 @@ impl RustControllerSut {
         let bin = binary(&self.repo_root)?;
         let log_path = self.workdir.join("controller.log");
         let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
-        let mut child = Command::new(&bin)
+        let mut child = crate::sut::sut_command(&bin)
             .arg("controller")
             .arg("--config")
             .arg(&self.config_path)
@@ -430,7 +430,7 @@ impl RustControllerSut {
             // Git sees no developer configuration (signing, hooks); v1 sets the commit identity itself.
             let git_config = dir.join("gitconfig");
             std::fs::write(&git_config, "")?;
-            let child = Command::new(&self.python)
+            let child = crate::sut::sut_command(&self.python)
                 .arg(self.shim_path())
                 .arg("worker")
                 .arg("--config")
@@ -959,7 +959,7 @@ impl Drill {
     fn admin_command(&self, verb: &str, dir: &Path) -> Result<(Command, PathBuf, PathBuf), SutError> {
         let out = dir.join(format!("{verb}.out"));
         let err = dir.join(format!("{verb}.err"));
-        let mut cmd = Command::new(binary(&self.repo_root)?);
+        let mut cmd = crate::sut::sut_command(binary(&self.repo_root)?);
         cmd.arg("admin")
             .arg(verb)
             .arg("--config")
