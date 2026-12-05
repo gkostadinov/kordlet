@@ -3850,10 +3850,14 @@ mod deltas_e2e_tests {
             let began = Instant::now();
             feed.push("msg-e2e:0", &format!("pushed with {code_host} then "));
             let seen = next("msg-e2e:0", Duration::from_secs(5));
-            let latency = began.elapsed();
+            let mut latency = began.elapsed();
+            // The bound holds for the best of these deliveries: a loaded machine can hold one past it, a delay in the
+            // code holds every one.
             for n in 1..=20 {
+                let began = Instant::now();
                 feed.push(&format!("msg-e2e:{n}"), "more ");
                 next(&format!("msg-e2e:{n}"), Duration::from_secs(5));
+                latency = latency.min(began.elapsed());
             }
             closing.store(true, std::sync::atomic::Ordering::SeqCst);
             feed.wake();

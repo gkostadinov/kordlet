@@ -599,8 +599,12 @@ mod tests {
             (child, line.trim().parse().unwrap())
         }
 
+        /// Runs `script` under the profile from `/`, which every profile reads: the test's own directory may sit under
+        /// a path the profile denies (a card's worktree inside the worker's state directory, when Kordlet tests itself),
+        /// and a shell started there reports its `getcwd` refused on standard error, which checks of it then misread.
         fn sh(profile: &SandboxProfile, script: &str) -> std::process::Output {
             command(profile, &["/bin/sh".into(), "-c".into(), script.into()])
+                .current_dir("/")
                 .output()
                 .unwrap()
         }
@@ -1285,6 +1289,7 @@ mod tests {
                 &profile,
                 &["/bin/bash".into(), "-c".into(), "exec 3<>/dev/tcp/192.0.2.1/443".into()],
             )
+            .current_dir("/")
             .output()
             .unwrap();
             assert!(!out.status.success());
