@@ -72,9 +72,9 @@ impl Default for DeltaHub {
 }
 
 impl DeltaHub {
-    /// Whether `worker` may send `bytes` more of delta text now ([`WORKER_BYTES_PER_SECOND`]); counts them when it may.
-    pub fn admit(&self, worker: &str, bytes: usize) -> bool {
-        let now = std::time::Instant::now();
+    /// Whether `worker` may send `bytes` more of delta text at `now` ([`WORKER_BYTES_PER_SECOND`]); counts them when it
+    /// may. A worker's window starts at the first delta it sends after the last one ended.
+    pub fn admit(&self, worker: &str, bytes: usize, now: std::time::Instant) -> bool {
         let mut rates = self.rates.lock().unwrap_or_else(|p| p.into_inner());
         let slot = rates.entry(worker.to_string()).or_insert((now, 0));
         if now.duration_since(slot.0) >= Duration::from_secs(1) {
@@ -108,11 +108,18 @@ pub fn hub() -> Arc<DeltaHub> {
 /// Every text is redacted again as the live feed redacts what it shows (`kordlet_secrets::redact::redact`): the worker
 /// already redacted it with the session's secrets, a piece at a time and never a secret in halves.
 pub fn accept(worker: &str, body: &Value, runs: &dyn Fn(&str) -> bool) -> usize {
-    accept_into(&hub(), worker, body, runs)
+    accept_into(&hub(), worker, body, runs, std::time::Instant::now())
 }
 
-/// [`accept`] into `hub`, within the worker's rate ([`DeltaHub::admit`]).
-pub fn accept_into(hub: &DeltaHub, worker: &str, body: &Value, runs: &dyn Fn(&str) -> bool) -> usize {
+/// [`accept`] into `hub`, within the worker's rate ([`DeltaHub::admit`]); the whole body counts at `now`, the moment it
+/// arrived, however long redacting its pieces takes.
+pub fn accept_into(
+    hub: &DeltaHub,
+    worker: &str,
+    body: &Value,
+    runs: &dyn Fn(&str) -> bool,
+    now: std::time::Instant,
+) -> usize {
     let mut n = 0;
     for d in body
         .get("deltas")
@@ -126,7 +133,7 @@ pub fn accept_into(hub: &DeltaHub, worker: &str, body: &Value, runs: &dyn Fn(&st
         if text.is_empty() || text.len() > 64 * 1024 || s("item_id").is_empty() || !runs(&s("step_id")) {
             continue;
         }
-        if !hub.admit(worker, text.len()) {
+        if !hub.admit(worker, text.len(), now) {
             continue;
         }
         let text = kordlet_secrets::redact::redact(&text).into_owned();
@@ -434,7 +441,13 @@ mod tests {
     #[test]
     fn a_deltas_body_is_bounded_and_empty_text_is_dropped() {
         let hub = DeltaHub::default();
-        let accept = |worker: &str, body: &Value, runs: &dyn Fn(&str) -> bool| accept_into(&hub, worker, body, runs);
+        // One clock for the whole test: a machine busy enough to stall a second between two bodies (as a card's Test
+        // beside builds was on 2026-12-05) must not open a new window and let the whole body through.
+        let start = std::time::Instant::now();
+        let accept_at = |worker: &str, body: &Value, runs: &dyn Fn(&str) -> bool, at: std::time::Instant| {
+            accept_into(&hub, worker, body, runs, at)
+        };
+        let accept = |worker: &str, body: &Value, runs: &dyn Fn(&str) -> bool| accept_at(worker, body, runs, start);
         let mine = |s: &str| s == "s";
         let n = accept(
             "w1",
@@ -468,5 +481,13 @@ mod tests {
         );
         assert_eq!(accept("w2", &body, &mine), 0, "the second's bound is spent");
         assert_eq!(accept("w3", &body, &mine), admitted, "per worker");
+        let almost = start + Duration::from_millis(999);
+        assert_eq!(accept_at("w2", &body, &mine, almost), 0, "still the same second");
+        let next = start + Duration::from_secs(1);
+        assert_eq!(
+            accept_at("w2", &body, &mine, next),
+            admitted,
+            "the next second has its own bound"
+        );
     }
 }
