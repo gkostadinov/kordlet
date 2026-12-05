@@ -1,0 +1,5 @@
+# Rust tests added by work package DRAIN-01 (a worker under the launcher drains for a version an operator stages: no new work, then a stop once no job is held), per crate.
+package = "DRAIN-01"
+
+[added]
+kordlet-cli = 2

@@ -237,6 +237,85 @@ fn start_updater(u: Updater) {
         });
 }
 
+/// How often a supervised worker looks for a version an operator staged.
+const DRAIN_LOOK: Duration = Duration::from_secs(15);
+
+/// Whether the launcher's slots hold a version to start after `running`: `pending` names another version that never
+/// failed (the launcher drops one that did and would start `running` again), and `running` has committed (a version
+/// that stops on trial is marked failed and reverted).
+fn upgrade_waiting(slots: &crate::launcher::slots::Slots, running: &str) -> bool {
+    slots.committed.as_deref() == Some(running)
+        && slots
+            .pending
+            .as_deref()
+            .is_some_and(|p| p != running && !slots.failed.iter().any(|f| f == p))
+}
+
+/// One look of the drain: answers whether to stop now. Only after two looks in a row found an upgrade waiting and no
+/// job held, so a job claimed just before the drain began has started (and counts as busy) by the second.
+fn drain_look(waiting: bool, busy: usize, idle_looks: &mut u32) -> bool {
+    if !waiting || busy > 0 {
+        *idle_looks = 0;
+        return false;
+    }
+    *idle_looks += 1;
+    *idle_looks >= 2
+}
+
+/// The install directory of the launcher that started this worker, and the version it started, when there is one:
+/// the commit file it names is `<install>/run/<role>.commit`.
+fn launcher_slot() -> Option<(PathBuf, String)> {
+    use crate::launcher::slots::{COMMIT_ENV, VERSION_ENV};
+    let commit = std::env::var_os(COMMIT_ENV)?;
+    let running = std::env::var(VERSION_ENV).ok()?;
+    let install = Path::new(&commit).parent()?.parent()?.to_path_buf();
+    Some((install, running))
+}
+
+/// Drains a worker for a version an operator staged as `pending` in the launcher's `current.json`: while one waits,
+/// `draining` is set and the worker takes no new work; once two looks in a row found no job held, `stop` is set, the
+/// worker exits and the launcher starts the pending version. A running job is never cut short: a worker restarted by
+/// hand mid-job leaves its sessions running unowned and their leases to expire (the FD-LIMIT-01 deploy, 2026-12-05).
+/// A staged version that is withdrawn ends the drain.
+fn start_drain_watch(
+    install: PathBuf,
+    running: String,
+    every: Duration,
+    draining: Arc<AtomicBool>,
+    busy: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("kordlet-drain".into())
+        .spawn(move || {
+            let mut idle_looks = 0;
+            while !stop.load(Ordering::SeqCst) {
+                let slots = crate::launcher::slots::Slots::load(&install);
+                let waiting = slots.as_ref().is_ok_and(|s| upgrade_waiting(s, &running));
+                if waiting != draining.swap(waiting, Ordering::SeqCst) {
+                    let pending = slots.ok().and_then(|s| s.pending).unwrap_or_default();
+                    if waiting {
+                        tracing::info!(pending = %pending, "a new version is staged: taking no new work until the jobs held end");
+                    } else {
+                        tracing::info!("the staged version was withdrawn: taking work again");
+                    }
+                }
+                if drain_look(waiting, busy.load(Ordering::SeqCst), &mut idle_looks) {
+                    eprintln!("kordlet worker: a new version is staged and no job is held; stopping so the launcher starts it");
+                    stop.store(true, Ordering::SeqCst);
+                    return;
+                }
+                let mut waited = Duration::ZERO;
+                while waited < every && !stop.load(Ordering::SeqCst) {
+                    let tick = (every - waited).min(Duration::from_millis(500));
+                    std::thread::sleep(tick);
+                    waited += tick;
+                }
+            }
+        })
+        .ok()
+}
+
 /// `worker run --handover-trial`: under a v1 supervisor, take the state lock, register as the same worker, beat
 /// once, reach every enrolled project, and exit with `TRIAL_CONFIRMED` when all of it worked.
 fn handover_trial(path: &Path) -> Result<ExitCode, String> {
@@ -908,6 +987,18 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
             stop: stop.clone(),
         });
     }
+    // A version an operator staged for the launcher: no new work, and a stop once no job is held.
+    let draining = Arc::new(AtomicBool::new(false));
+    if let Some((install, running)) = launcher_slot() {
+        start_drain_watch(
+            install,
+            running,
+            DRAIN_LOOK,
+            draining.clone(),
+            busy.clone(),
+            stop.clone(),
+        );
+    }
     let gc_host = host.clone();
     let last_gc: Arc<std::sync::Mutex<Option<std::time::Instant>>> = Arc::new(std::sync::Mutex::new(None));
     // `Slots`' governor; it also carries what the logged retention pass found to every link beat.
@@ -931,6 +1022,10 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         }),
         stop: stop.clone(),
         disk_ok: Arc::new(move || {
+            // Draining for a staged version: no offer is taken and nothing is claimed, as under the disk floor.
+            if draining.load(Ordering::SeqCst) {
+                return false;
+            }
             let now = gc_host.clock.now();
             let due = {
                 let mut last = last_gc.lock().unwrap_or_else(|p| p.into_inner());
@@ -3988,5 +4083,96 @@ mod confined_commands_tests {
         assert_eq!(argv[3..], ["--", "true"], "{argv:?}");
         let refused = make(SandboxProfile::bypass()).run(&req, &mut |_, _| {}, &|| false);
         assert!(matches!(refused, Err(ExecError::Unavailable(_))), "{refused:?}");
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::launcher::slots::Slots;
+
+    fn slots(pending: Option<&str>, failed: &[&str]) -> Slots {
+        Slots {
+            current: Some("a".into()),
+            committed: Some("a".into()),
+            pending: pending.map(Into::into),
+            failed: failed.iter().map(|f| f.to_string()).collect(),
+            ..Slots::default()
+        }
+    }
+
+    fn until(what: &dyn Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !what() {
+            assert!(Instant::now() < end, "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    // DRAIN-01: on 2026-12-05 the MacBook worker could take FD-LIMIT-01 only through a restart that would leave the two
+    // card sessions it held running unowned, and with two cards taking turns it was never idle. A version an operator
+    // stages for the launcher now drains it.
+    #[test]
+    fn only_another_never_failed_pending_version_waits_and_the_drain_stops_after_two_idle_looks() {
+        assert!(!upgrade_waiting(&slots(None, &[]), "a"));
+        assert!(!upgrade_waiting(&slots(Some("a"), &[]), "a"), "the running version");
+        assert!(
+            !upgrade_waiting(&slots(Some("b"), &["b"]), "a"),
+            "a version that failed its trial"
+        );
+        assert!(upgrade_waiting(&slots(Some("b"), &[]), "a"));
+        let on_trial = Slots {
+            committed: Some("z".into()),
+            ..slots(Some("b"), &[])
+        };
+        assert!(
+            !upgrade_waiting(&on_trial, "a"),
+            "a version on trial runs until it commits"
+        );
+        let mut idle = 0;
+        assert!(!drain_look(false, 0, &mut idle), "nothing staged");
+        assert!(!drain_look(true, 1, &mut idle), "a job held");
+        assert!(!drain_look(true, 0, &mut idle), "the first idle look");
+        assert!(
+            !drain_look(true, 2, &mut idle),
+            "a job claimed just before the drain began"
+        );
+        assert!(!drain_look(true, 0, &mut idle));
+        assert!(drain_look(true, 0, &mut idle), "two idle looks in a row");
+    }
+
+    #[test]
+    fn a_staged_version_drains_the_worker_until_its_jobs_end_and_a_withdrawn_one_ends_the_drain() {
+        let install = tempfile::tempdir().unwrap();
+        let save = |s: &Slots| s.save(install.path()).unwrap();
+        save(&slots(None, &[]));
+        let draining = Arc::new(AtomicBool::new(false));
+        let busy = Arc::new(AtomicUsize::new(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let every = Duration::from_millis(10);
+        let watch = start_drain_watch(
+            install.path().to_path_buf(),
+            "a".into(),
+            every,
+            draining.clone(),
+            busy.clone(),
+            stop.clone(),
+        )
+        .unwrap();
+        save(&slots(Some("b"), &[]));
+        until(&|| draining.load(Ordering::SeqCst));
+        std::thread::sleep(every * 10);
+        assert!(!stop.load(Ordering::SeqCst), "a held job is never cut short");
+        save(&slots(None, &[]));
+        until(&|| !draining.load(Ordering::SeqCst));
+        busy.store(0, Ordering::SeqCst);
+        std::thread::sleep(every * 10);
+        assert!(!stop.load(Ordering::SeqCst), "nothing staged: an idle worker goes on");
+        save(&slots(Some("b"), &[]));
+        until(&|| stop.load(Ordering::SeqCst));
+        watch.join().unwrap();
+        assert!(draining.load(Ordering::SeqCst), "it took no new work until it stopped");
     }
 }
