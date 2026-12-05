@@ -681,7 +681,20 @@ mod tests {
         assert!(crate::client::udp_round_trip(&g, echo.addr(), wait));
         let gone = echo.addr();
         drop(echo);
-        assert!(!crate::client::udp_round_trip(&g, gone, Duration::from_millis(300)));
+        // A loopback port just freed can be taken at once by another test's socket (and a TCP connect can pick it as
+        // its own source port and meet itself): one closed port that answers is that race, a probe that answers on
+        // each of three is the bug.
+        let freed = |open: SocketAddr, again: &dyn Fn() -> SocketAddr| [open, again(), again()];
+        let udp_freed = || {
+            let e = udp_echo(SocketAddr::from(([127, 0, 0, 1], 0)), NetPolicy::new()).unwrap();
+            e.addr()
+        };
+        assert!(
+            freed(gone, &udp_freed)
+                .into_iter()
+                .any(|a| !crate::client::udp_round_trip(&g, a, Duration::from_millis(300))),
+            "a datagram probe reports closed where nothing answers"
+        );
         assert!(
             udp_echo(SocketAddr::from(([0, 0, 0, 0], 0)), NetPolicy::new()).is_err(),
             "loopback only unless the policy allows more"
@@ -690,7 +703,16 @@ mod tests {
         let open = listener.local_addr().unwrap();
         assert!(crate::client::tcp_reaches(&g, open, wait));
         drop(listener);
-        assert!(!crate::client::tcp_reaches(&g, open, wait));
+        let tcp_freed = || {
+            let l = tcp(SocketAddr::from(([127, 0, 0, 1], 0)), NetPolicy::new()).unwrap();
+            l.local_addr().unwrap()
+        };
+        assert!(
+            freed(open, &tcp_freed)
+                .into_iter()
+                .any(|a| !crate::client::tcp_reaches(&g, a, wait)),
+            "a stream probe reports closed where nothing listens"
+        );
     }
     use axum::Router;
     use axum::extract::ConnectInfo;

@@ -215,7 +215,20 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         assert!(probe(&format!("tcp://{addr}")));
         drop(listener);
-        assert!(!probe(&format!("tcp://{addr}")));
+        // A loopback port just freed can be taken at once by another test's listener, or a connect can pick it as its
+        // own source port and meet itself: one closed port that answers is that race, a probe that answers on each of
+        // three is the bug.
+        let closed_somewhere = std::iter::once(addr)
+            .chain((0..2).map(|_| {
+                let l = kordlet_net::listen::tcp(
+                    std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                    kordlet_net::NetPolicy::new(),
+                )
+                .unwrap();
+                l.local_addr().unwrap()
+            }))
+            .any(|freed| !probe(&format!("tcp://{freed}")));
+        assert!(closed_somewhere, "a stream probe reports closed where nothing listens");
         assert!(!probe("udp://not-an-address"));
         assert!(!probe("tcp://host.example:80"));
     }
