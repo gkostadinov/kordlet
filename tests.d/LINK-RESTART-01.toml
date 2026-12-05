@@ -1,0 +1,5 @@
+# Rust tests added by work package LINK-RESTART-01 (link v2 frame ids go on rising across controller restarts, so a worker that outlived a restart still gets its offers and steers; and pending steers go down the link at once, so an interrupting steer reaches a session inside a long tool call), per crate; counted on every Unix platform.
+package = "LINK-RESTART-01"
+
+[added]
+kordlet-controller = 2

@@ -3,12 +3,21 @@
 //! [`LinkHub`] keeps, per worker, a numbered queue of down frames (`offer`, `steer`, `cancel`, `permit`, `key_lease`,
 //! `probe`, `use_v1`) that the link route serves as SSE or as a long poll; a client resumes after the last id it saw
 //! (`Last-Event-ID`). The last [`KEEP`] frames are kept for resumption; a client that fell further behind starts from
-//! the oldest kept. Nothing here is journaled: an offer lost with a restart is offered again.
+//! the oldest kept. Nothing here is journaled: an offer lost with a restart is offered again. Ids go on rising across
+//! restarts: a hub numbers its frames from the wall-clock microsecond it started ([`LinkHub::new`]), so the last id a
+//! worker saw from an earlier controller process is below every id of this one. Numbered from 1 again, a worker that
+//! outlived the restart would be ahead of the new process and get no offer, steer or cancel until its count caught
+//! up (days, after a long-lived process), while its beats and leases went on.
 //!
 //! Offers: every [`SWEEP`] the service looks for queued steps and, for every worker that beat recently with a free
 //! slot and holds no outstanding offer, sends an offer that lives [`OFFER_TTL`]. Accepting an offer is a v1 claim
 //! (`/api/v2/workers/<id>/accept`), decided by the claim decider with its routing and fencing; an offer not accepted
 //! in time is withdrawn and the accept is refused.
+//!
+//! Steers: the same sweep sends each pending steer of a running step down to the worker that holds it, once
+//! ([`LinkHub::push_steers`]). The answers to the worker's transcript posts carry pending steers too, but a session
+//! inside one long tool call (a test run) posts nothing, so without this an interrupting steer waited for the call to
+//! end. The worker keeps each steer id once, so one that also came in an answer is applied once.
 //!
 //! Kits: a worker whose leased attempt runs on a card's kit reads that kit's layers with [`worker_kit`] (the route
 //! `GET /api/v2/workers/<id>/kits/<hash>`), to install its skills, subagents and hooks for the session
@@ -22,7 +31,7 @@
 //! offers or renewing leases on a journal v1 now owns. A journal that never took authority (a sidecar) is not
 //! handed back.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -75,14 +84,31 @@ pub struct LinkHub {
     offers_made: std::sync::atomic::AtomicU64,
     /// Why this controller serves no link v2 (it was handed back): every worker is told to use v1.
     use_v1: Option<String>,
+    /// The id before each worker's first frame from this hub.
+    base: u64,
+    /// The pending steers already sent down.
+    steers_sent: Mutex<BTreeSet<String>>,
 }
 
 /// Why a handed-back controller tells workers to use the v1 protocol.
 pub const HANDED_BACK: &str = "authority was handed back to the v1 controller";
 
 impl LinkHub {
+    /// A hub whose frame ids start above every id an earlier controller process gave out: at the wall-clock
+    /// microsecond now. An earlier process gave out fewer ids per worker than microseconds passed since it started.
     pub fn new() -> Arc<LinkHub> {
-        Arc::new(LinkHub::default())
+        let now_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX >> 1));
+        Arc::new(LinkHub::numbered_after(now_us))
+    }
+
+    /// A hub whose first frame to each worker has id `base + 1`.
+    pub fn numbered_after(base: u64) -> LinkHub {
+        LinkHub {
+            base,
+            ..LinkHub::default()
+        }
     }
 
     /// A hub that serves no link v2: every worker is told to use the v1 protocol, for `reason`.
@@ -100,7 +126,10 @@ impl LinkHub {
 
     fn with<R>(&self, worker: &str, f: impl FnOnce(&mut WorkerLink) -> R) -> R {
         let mut all = self.workers.lock().unwrap_or_else(|p| p.into_inner());
-        f(all.entry(worker.to_string()).or_default())
+        f(all.entry(worker.to_string()).or_insert_with(|| WorkerLink {
+            next: self.base,
+            ..WorkerLink::default()
+        }))
     }
 
     /// Queues a frame for a worker; answers its id.
@@ -183,6 +212,54 @@ impl LinkHub {
         })
     }
 
+    /// Sends down, once, each pending steer of a running step (`running`: the steps' v1 documents) to the worker
+    /// holding it, while that worker is on the link; a worker off it (v1, or silent) gets its steers in its heartbeat
+    /// and transcript answers. Answers how many frames it sent.
+    pub fn push_steers(&self, running: &[Value], at: Instant) -> usize {
+        let mut pending = BTreeSet::new();
+        let mut due = Vec::new();
+        {
+            let sent = self.steers_sent.lock().unwrap_or_else(|p| p.into_inner());
+            for doc in running {
+                let Some(step) = doc.as_object() else {
+                    continue;
+                };
+                let text = |k: &str| step.get(k).and_then(Value::as_str).unwrap_or("");
+                let (job, worker) = (text("id"), text("worker_id"));
+                let Value::Array(steers) = kordlet_domain::lease::pending_steer(step) else {
+                    continue;
+                };
+                let id = |s: &Value| s.get("id").and_then(Value::as_str).map(str::to_string);
+                pending.extend(steers.iter().filter_map(id));
+                let new: Vec<Value> = steers
+                    .into_iter()
+                    .filter(|s| id(s).is_some_and(|i| !sent.contains(&i)))
+                    .collect();
+                if !job.is_empty() && !worker.is_empty() && !new.is_empty() {
+                    due.push((worker.to_string(), job.to_string(), new));
+                }
+            }
+        }
+        let mut sent_now = Vec::new();
+        for (worker, job, steers) in due {
+            if !self.linked(&worker, at) {
+                continue;
+            }
+            sent_now.extend(
+                steers
+                    .iter()
+                    .filter_map(|s| s.get("id").and_then(Value::as_str))
+                    .map(str::to_string),
+            );
+            self.send(&worker, "steer", json!({"job_id": job, "steer": steers}));
+        }
+        let n = sent_now.len();
+        let mut sent = self.steers_sent.lock().unwrap_or_else(|p| p.into_inner());
+        sent.retain(|i| pending.contains(i));
+        sent.extend(sent_now);
+        n
+    }
+
     /// Withdraws the offers that lapsed; answers how many.
     pub fn withdraw_lapsed(&self, at: Instant) -> usize {
         let mut all = self.workers.lock().unwrap_or_else(|p| p.into_inner());
@@ -253,7 +330,10 @@ pub fn service(deps: &crate::ServiceDeps) -> Option<crate::ServiceHandle> {
             tokio::time::sleep(SWEEP).await;
             let now = Instant::now();
             hub.withdraw_lapsed(now);
-            if handle.live().queued_steps().is_empty() {
+            let live = handle.live();
+            let running: Vec<Value> = live.running_steps().iter().map(|s| s.to_v1()).collect();
+            hub.push_steers(&running, now);
+            if live.queued_steps().is_empty() {
                 continue;
             }
             for worker in hub.idle(now) {
@@ -399,7 +479,7 @@ mod tests {
 
     #[test]
     fn frames_resume_after_the_last_id_and_old_ones_fall_off() {
-        let hub = LinkHub::new();
+        let hub = LinkHub::numbered_after(0);
         for n in 0..(KEEP as u64 + 10) {
             hub.send("w1", "probe", json!({"n": n}));
         }
@@ -463,5 +543,61 @@ mod tests {
         assert_eq!(got[0].kind, "cancel");
         let empty = hub.wait_after("w1", got[0].id, Duration::from_millis(50)).await;
         assert!(empty.is_empty());
+    }
+
+    // An owner's steer reaches the worker holding the step at once, down the link, even while its session sits in one
+    // long tool call and posts no transcript; each steer goes down once, and a worker off the link gets none this way.
+    #[test]
+    fn a_pending_steer_goes_down_to_the_worker_holding_the_step_once() {
+        let hub = LinkHub::numbered_after(0);
+        let t0 = Instant::now();
+        hub.beat("w1", 0, t0);
+        let steer = |id: &str, status: &str| json!({"id": id, "text": "go", "mode": "interrupt", "created_at": "t", "status": status, "key": "k"});
+        let step = |worker: &str, steering: Value| json!({"id": "job-1", "status": "running", "worker_id": worker, "steering": steering});
+        let running = [step("w1", json!([steer("s0", "applied"), steer("s1", "pending")]))];
+        assert_eq!(hub.push_steers(&running, t0), 1);
+        let frames = hub.after("w1", 0);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].kind, "steer");
+        assert_eq!(
+            frames[0].data,
+            json!({"job_id": "job-1", "steer": [{"id": "s1", "text": "go", "mode": "interrupt", "created_at": "t"}]})
+        );
+        assert_eq!(hub.push_steers(&running, t0), 0, "a steer goes down once");
+        let running = [step("w1", json!([steer("s1", "pending"), steer("s2", "pending")]))];
+        assert_eq!(hub.push_steers(&running, t0), 1);
+        assert_eq!(
+            hub.after("w1", frames[0].id)[0].data["steer"][0]["id"],
+            "s2",
+            "only the new one"
+        );
+        let elsewhere = [json!({"id": "job-2", "status": "running", "worker_id": "w2",
+            "steering": [steer("s3", "pending")]})];
+        assert_eq!(
+            hub.push_steers(&elsewhere, t0),
+            0,
+            "w2 never beat: it is not on the link"
+        );
+        hub.beat("w2", 0, t0);
+        assert_eq!(hub.push_steers(&elsewhere, t0), 1, "and gets it once it is");
+    }
+
+    // A worker outlives a controller restart and resumes after the last id the earlier process gave it: the new
+    // process's frames are all above it, so its next offer, steer and cancel reach it at once.
+    #[test]
+    fn a_worker_resuming_after_a_controller_restart_gets_the_new_processs_frames() {
+        let earlier = LinkHub::new();
+        for _ in 0..1000 {
+            earlier.send("w1", "offer", json!({}));
+        }
+        let seen = earlier.after("w1", 0).last().map(|d| d.id).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        let restarted = LinkHub::new();
+        restarted.send("w1", "steer", json!({"step_id": "s1"}));
+        restarted.send("w1", "offer", json!({"offer_id": "offer-1"}));
+        let kinds: Vec<String> = restarted.after("w1", seen).into_iter().map(|d| d.kind).collect();
+        assert_eq!(kinds, ["steer", "offer"]);
+        let ids: Vec<u64> = restarted.after("w1", 0).iter().map(|d| d.id).collect();
+        assert!(ids[0] > seen && ids[1] == ids[0] + 1, "{ids:?} after {seen}");
     }
 }
