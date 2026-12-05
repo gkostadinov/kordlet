@@ -693,6 +693,12 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         )
         .with_writer(std::io::stderr)
         .try_init();
+    // A launchd job starts with a soft limit of 256 open files, which a card's test suite runs out of; every job this
+    // worker starts inherits the limit raised here.
+    #[cfg(unix)]
+    if let Err(e) = kordlet_proc::posix::raise_open_files(kordlet_proc::posix::OPEN_FILES_WANTED) {
+        tracing::warn!(error = %e, "the open-file limit could not be raised; jobs keep the inherited one");
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

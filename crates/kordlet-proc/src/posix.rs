@@ -644,6 +644,53 @@ pub fn peer_cred(fd: RawFd) -> io::Result<(u32, u32)> {
     Ok((uid, pid as u32))
 }
 
+// ------------------------------------------------------------------------------------------------------ open files
+
+/// The soft open-file limit a worker asks for: well past what a job's test suite opens on every core, and below each
+/// system's per-process ceiling.
+pub const OPEN_FILES_WANTED: u64 = 65_536;
+/// macOS's `OPEN_MAX`: the soft limit it accepts when `kern.maxfilesperproc` refuses a larger one.
+const OPEN_MAX_DARWIN: u64 = 10_240;
+
+/// The soft limit to set for `want` given the current `soft` and `hard` limits: `want` within `hard`, or `None` when
+/// `soft` reaches it already (a limit is never lowered).
+pub fn raised_open_files(soft: u64, hard: u64, want: u64) -> Option<u64> {
+    let target = want.min(hard);
+    (soft < target).then_some(target)
+}
+
+/// Raises this process's soft open-file limit toward `want`, never past the hard limit and never lowering it, so the
+/// processes it starts inherit it: a launchd job starts with 256, which a card's test suite (databases and runtimes
+/// on every core) runs out of. Answers the soft and hard limits in force afterwards.
+pub fn raise_open_files(want: u64) -> io::Result<(u64, u64)> {
+    // SAFETY: rlimit is plain data; zeroed is valid and getrlimit writes into it.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: a pointer to a local.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(last());
+    }
+    let (soft, hard) = (limit.rlim_cur, limit.rlim_max);
+    let Some(target) = raised_open_files(soft, hard, want) else {
+        return Ok((soft, hard));
+    };
+    let mut error = None;
+    for candidate in [target, target.min(OPEN_MAX_DARWIN)] {
+        if candidate <= soft {
+            break;
+        }
+        let raised = libc::rlimit {
+            rlim_cur: candidate,
+            rlim_max: hard,
+        };
+        // SAFETY: a pointer to a local.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+            return Ok((candidate, hard));
+        }
+        error = Some(last());
+    }
+    Err(error.unwrap_or_else(|| io::Error::other("the open-file limit cannot be raised")))
+}
+
 // ------------------------------------------------------------------------------------------------------ system
 
 /// The 1, 5 and 15 minute load averages.
@@ -676,6 +723,67 @@ pub fn sysctl_i32(name: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_open_file_limit_rises_to_the_wanted_one_within_the_hard_one_and_never_falls() {
+        assert_eq!(raised_open_files(256, u64::MAX, 65_536), Some(65_536));
+        assert_eq!(
+            raised_open_files(256, 4_096, 65_536),
+            Some(4_096),
+            "never past the hard limit"
+        );
+        assert_eq!(raised_open_files(1_048_576, u64::MAX, 65_536), None, "never lowered");
+        assert_eq!(raised_open_files(4_096, 4_096, 65_536), None);
+    }
+
+    // A worker started with launchd's 256 raises its limit, and what it starts inherits the raised one. Run in a child
+    // process of this test binary, so lowering the limit first never starves the tests running beside it.
+    #[test]
+    fn a_process_started_with_256_open_files_raises_the_limit_its_children_inherit() {
+        const CHILD: &str = "KORDLET_TEST_OPEN_FILES_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            // SAFETY: rlimit is plain data; zeroed is valid and getrlimit writes into it.
+            let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+            // SAFETY: a pointer to a local.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+            limit.rlim_cur = 256;
+            // SAFETY: a pointer to a local; lowering the soft limit is always allowed.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+            let want = 4_096.min(limit.rlim_max);
+            let (soft, hard) = raise_open_files(want).unwrap();
+            assert_eq!((soft, hard), (want, limit.rlim_max));
+            let shell = std::process::Command::new("/bin/sh")
+                .args(["-c", "ulimit -n"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&shell.stdout).trim(),
+                want.to_string(),
+                "a child inherits it"
+            );
+            assert_eq!(
+                raise_open_files(want).unwrap(),
+                (want, hard),
+                "raising again changes nothing"
+            );
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "posix::tests::a_process_started_with_256_open_files_raises_the_limit_its_children_inherit",
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     #[test]
     fn proc_stat_is_read_after_the_last_parenthesis() {

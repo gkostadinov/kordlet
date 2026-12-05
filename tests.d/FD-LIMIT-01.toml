@@ -1,0 +1,5 @@
+# Rust tests added by work package FD-LIMIT-01 (the worker raises its soft open-file limit at start, so the jobs it starts no longer inherit launchd's 256, which a card's test suite ran out of), per crate; counted on every Unix platform.
+package = "FD-LIMIT-01"
+
+[added]
+kordlet-proc = 2
