@@ -48,10 +48,12 @@ fn seed() -> Vec<kordlet_types::EntityDoc> {
             "type": "image/png", "kind": "image", "size": PNG.len(), "name": "seeded.png", "uploaded_by": "operator",
             "created_at": "2027-01-15T07:00:00+00:00"}),
     );
+    // The round holds a lease past the support clock, which never moves: without one its deadline is 0, and the
+    // controller's first tick (2 s after start) expires the round, so a fetch made after it is refused.
     let round = doc::<Step>(json!({
         "id": "job-b", "run_id": "run-1", "project": "demo", "stage": "brainstorm", "status": "running", "attempt": 1,
         "max_attempts": 2, "worker_id": "worker-1", "started_at": "2027-01-15T07:59:30+00:00", "depends_on": [],
-        "result": {}, "harness": "codex",
+        "lease_until": (NOW_S + 90) as f64, "result": {}, "harness": "codex",
         "attachments": [{"id": SEEDED, "name": "seeded.png", "type": "image/png", "kind": "image", "size": PNG.len(),
             "sha256": hex_of(PNG), "message_id": "message-1", "role": "user"}]}));
     vec![
