@@ -752,14 +752,14 @@ mod tests {
             .route(
                 "/ticks",
                 get(|| async {
-                    // A keep-alive comment first, so the headers leave at once, then five ticks 400 ms apart.
+                    // A keep-alive comment first, so the headers leave at once, then five ticks a second apart.
                     let hello =
                         futures_util::stream::once(async { Ok::<_, io::Error>(Bytes::from_static(b": hi\n\n")) });
                     let ticks = futures_util::stream::unfold(0u32, |n| async move {
                         if n == 5 {
                             return None;
                         }
-                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                         Some((
                             Ok::<_, io::Error>(Bytes::from(format!("id: {n}\ndata: tick {n}\n\n"))),
                             n + 1,
@@ -1090,8 +1090,10 @@ mod tests {
     #[tokio::test]
     async fn an_event_stream_outlives_the_request_timeout() {
         let (base, _stop) = local_server().await;
+        // A 3 s request timeout against 5 s of events: with 1 s against 2 s, a machine busy enough (a card's Test beside
+        // builds, 2026-12-06) took longer than the timeout to deliver even the headers.
         let policy = NetPolicy::new()
-            .with_timeout(Duration::from_secs(1))
+            .with_timeout(Duration::from_secs(3))
             .with_sse_idle_timeout(Duration::from_secs(10));
         let client = Client::new(policy);
         let mut events = client
@@ -1102,7 +1104,7 @@ mod tests {
         while let Some(event) = events.next().await {
             seen.push(event.expect("no timeout while the server keeps sending").data);
         }
-        assert_eq!(seen.len(), 5, "2 s of events through a 1 s request timeout: {seen:?}");
+        assert_eq!(seen.len(), 5, "5 s of events through a 3 s request timeout: {seen:?}");
         assert_eq!(events.last_event_id(), "4");
         let idle = Client::new(NetPolicy::new().with_sse_idle_timeout(Duration::from_millis(100)));
         let mut events = idle
