@@ -1,0 +1,5 @@
+# Rust tests added by work package EXITED-STOP-01 (a stopped child is not taken for exited on macOS), per crate.
+package = "EXITED-STOP-01"
+
+[added]
+kordlet-proc = 1

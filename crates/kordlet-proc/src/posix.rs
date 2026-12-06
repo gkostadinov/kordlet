@@ -266,8 +266,17 @@ pub fn setsid_in_child() -> io::Result<()> {
     }
 }
 
+/// The `si_code` values with which `waitid` reports a child that has ended: `CLD_EXITED`, `CLD_KILLED` and
+/// `CLD_DUMPED` (`<sys/signal.h>`, the same numbers on Linux and macOS; the libc crate names them for Linux only).
+const ENDED: [libc::c_int; 3] = [1, 2, 3];
+
 /// Whether a child has exited, without reaping it: its pid stays reserved (a zombie) so the group can still be
 /// signalled safely. `Ok(true)` once it has exited.
+///
+/// A stopped child has not exited. macOS's `waitid` reports it to `WEXITED` alone (`si_code` `CLD_STOPPED`, and
+/// `CLD_CONTINUED` once resumed), and since `WNOWAIT` leaves the report in place it comes back on every call: a
+/// command whose leader an operator paused was taken for exited on 2026-12-06, and its tree was stopped after the
+/// orphan grace with nothing in its result saying why (EXITED-STOP-01).
 pub fn exited_nowait(pid: u32) -> io::Result<bool> {
     // SAFETY: siginfo_t is plain data; zeroed is valid and waitid writes into it.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -293,7 +302,7 @@ pub fn exited_nowait(pid: u32) -> io::Result<bool> {
     let child = unsafe { info.si_pid() };
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let child = info.si_pid;
-    Ok(child != 0)
+    Ok(child != 0 && ENDED.contains(&info.si_code))
 }
 
 /// Reaps a child, blocking until it exits. For a background reaper of a leader that would not die in time.
@@ -783,6 +792,46 @@ mod tests {
             "{text}{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// Whether `waitid` reports `pid` stopped (`CLD_STOPPED`), leaving the report in place.
+    fn stop_reported(pid: u32) -> bool {
+        // SAFETY: siginfo_t is plain data; zeroed is valid and waitid writes into it.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: a pointer to a local; WNOWAIT leaves the report in place.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        rc == 0 && info.si_code == 5
+    }
+
+    // A paused child is still running: macOS's waitid reports its stop to WEXITED too, which took a paused Test's
+    // leader for exited and stopped its tree (EXITED-STOP-01). Killed while stopped, it has exited.
+    #[test]
+    fn a_stopped_child_has_not_exited_until_it_dies() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        assert!(!exited_nowait(pid).unwrap(), "running");
+        assert!(kill(pid, libc::SIGSTOP).unwrap());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !stop_reported(pid) {
+            assert!(std::time::Instant::now() < until, "the stop was never reported");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!exited_nowait(pid).unwrap(), "stopped is not exited");
+        assert!(!exited_nowait(pid).unwrap(), "nor on the next look");
+        assert!(kill(pid, libc::SIGKILL).unwrap());
+        while !exited_nowait(pid).unwrap() {
+            assert!(std::time::Instant::now() < until, "the kill was never reported");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 
     #[test]
