@@ -128,6 +128,7 @@ export async function signIn() {
 
 export const AREAS = [
   ["chat", "Chat"],
+  ["brainstorm", "Brainstorms"],
   ["inbox", "Needs you"],
   ["board", "Board"],
   ["approvals", "Approvals"],

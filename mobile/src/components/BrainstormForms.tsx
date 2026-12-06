@@ -1,12 +1,43 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import type { BrainstormDraft, PlanningPlan, PlanningTask } from "../lib/types";
-import { draftEdits, draftMessageRevision, editDraftMessage, editDraftPlan, validateEditablePlan } from "../lib/brainstorm";
+import { draftEdits, draftMessageRevision, editDraftMessage, editDraftPlan, setDraftAttachments, validateEditablePlan } from "../lib/brainstorm";
+import { attachmentsAvailable, attachmentsUploading, attachmentSummary, MAX_ATTACHMENTS, pickAttachments, PICKER_MISSING_MESSAGE, readyAttachmentIds, uploadAttachment } from "../lib/attachments.ts";
+import type { AttachmentApi, PendingAttachment, PickedFile } from "../lib/attachments.ts";
+import { errorMessage } from "../lib/security";
+import { PendingAttachmentList } from "./Attachments";
 import { Button, Choice, colors, Icon, Note, s } from "./ui";
 
-export function BrainstormAnswers({ scope, draft, busy, sending = false, transportBusy = false, section = "all", questionOnly = false, onInteract, send }: { scope: object; draft: BrainstormDraft; busy: boolean; sending?: boolean; transportBusy?: boolean; section?: "all" | "questions" | "composer"; questionOnly?: boolean; onInteract?: () => void; send: (text: string, answers: Record<string, string | string[]>, revision: number) => void }) {
+let attachmentCounter = 0;
+export function BrainstormAnswers({ scope, draft, busy, sending = false, transportBusy = false, section = "all", questionOnly = false, attachApi, onInteract, send }: { scope: object; draft: BrainstormDraft; busy: boolean; sending?: boolean; transportBusy?: boolean; section?: "all" | "questions" | "composer"; questionOnly?: boolean; attachApi?: AttachmentApi; onInteract?: () => void; send: (text: string, answers: Record<string, string | string[]>, revision: number, attachments: string[]) => void }) {
   const local = draftEdits(scope, draft.id);
   const [, redraw] = useState(0);
+  const items = local.attachments ?? [], uploads = useRef(new Map<string, AbortController>());
+  const [attachNotice, setAttachNotice] = useState<string | null>(null), [picking, setPicking] = useState(false);
+  const canAttach = !!attachApi && section === "composer" && !questionOnly;
+  const pickerPresent = canAttach && attachmentsAvailable();
+  const patch = (key: string, change: Partial<PendingAttachment>) => setDraftAttachments(scope, draft.id, list => list.map(item => item.key === key ? { ...item, ...change } : item));
+  function upload(key: string, file: PickedFile) {
+    if (!attachApi) return;
+    const abort = new AbortController(); uploads.current.set(key, abort);
+    patch(key, { status: "uploading", progress: 0, error: undefined });
+    uploadAttachment(attachApi, draft.id, file, progress => patch(key, { progress }), { signal: abort.signal })
+      .then(receipt => patch(key, { status: "ready", progress: 1, receipt, size: receipt.size, name: receipt.name }), failure => patch(key, { status: "error", error: errorMessage(failure) }))
+      .finally(() => { uploads.current.delete(key); });
+  }
+  async function attach() {
+    setAttachNotice(null); setPicking(true);
+    try {
+      const { files, rejected } = await pickAttachments(items.length);
+      if (rejected.length) setAttachNotice(rejected.join("\n"));
+      const added = files.map(file => ({ key: `attachment-${Date.now()}-${++attachmentCounter}`, file }));
+      setDraftAttachments(scope, draft.id, list => [...list, ...added.map(({ key, file }): PendingAttachment => ({ key, name: file.name, type: file.type, size: file.size, uri: file.uri, status: "uploading", progress: 0 }))]);
+      for (const { key, file } of added) upload(key, file);
+    } catch (failure) { setAttachNotice(errorMessage(failure)); } finally { setPicking(false); }
+  }
+  const remove = (key: string) => { uploads.current.get(key)?.abort(); setDraftAttachments(scope, draft.id, list => list.filter(item => item.key !== key)); };
+  const retry = (key: string) => { const item = items.find(entry => entry.key === key); if (item?.uri) upload(key, { uri: item.uri, name: item.name, type: item.type, size: item.size }); };
+  const attachmentBlocked = attachmentsUploading(items) || items.some(item => item.status === "error");
   const text = local.message?.text ?? "", answers = questionOnly ? {} : local.message?.answers ?? draft.answers;
   function change(nextText: string, nextAnswers: Record<string, string | string[]>, nextMessage = false) {
     editDraftMessage(scope, draft.id, draft.revision, nextText, nextAnswers, nextMessage); redraw(value => value + 1);
@@ -36,9 +67,18 @@ export function BrainstormAnswers({ scope, draft, busy, sending = false, transpo
     </View>)}
     </>}
     {section !== "questions" && <>
+      {canAttach && <>
+        <PendingAttachmentList items={items} onRemove={remove} onRetry={retry} />
+        <View style={[s.row, { flexWrap: "wrap", gap: 8 }]}>
+          <Button title="Attach" icon="plus" variant="quiet" busy={picking} disabled={!pickerPresent || transportBusy || items.length >= MAX_ATTACHMENTS} onPress={() => void attach()} style={{ minHeight: 44, paddingVertical: 4 }} />
+          {!pickerPresent ? <Text style={[s.tiny, { flex: 1 }]}>{PICKER_MISSING_MESSAGE}</Text> : <Text style={[s.tiny, { flex: 1 }]}>{attachmentSummary(items) ?? "Images (PNG, JPEG, WebP, GIF) or PDF · up to 10 MB each, 8 per message"}</Text>}
+        </View>
+        {!!attachNotice && <Text style={[s.tiny, { color: colors.red }]}>{attachNotice}</Text>}
+        {!!items.length && !text.trim() && !Object.keys(answers).length && <Text style={s.tiny}>Write a message to send these attachments with.</Text>}
+      </>}
       <View style={[s.row, { alignItems: "flex-end" }]}>
         <TextInput accessibilityLabel={questionOnly ? "Ask about these tasks" : "Message to the main brain"} value={text} onChangeText={value => change(value, answers, busy)} placeholder={questionOnly ? "Ask about these tasks…" : "Reply to the main brain…"} placeholderTextColor={colors.muted} multiline maxLength={12000} editable={!transportBusy} style={[s.input, { flex: 1, minHeight: 48, maxHeight: 112, textAlignVertical: "top" }]} />
-        <Button title={sending ? "Sending…" : questionOnly ? "Ask" : "Send"} icon="send" disabled={busy || !text.trim() && !Object.keys(answers).length} onPress={() => send(text, answers, questionOnly ? draft.revision : draftMessageRevision(local, draft.revision))} style={{ paddingHorizontal: 12 }} />
+        <Button title={sending ? "Sending…" : questionOnly ? "Ask" : "Send"} icon="send" disabled={busy || attachmentBlocked || !text.trim() && !Object.keys(answers).length} onPress={() => send(text, answers, questionOnly ? draft.revision : draftMessageRevision(local, draft.revision), readyAttachmentIds(items))} style={{ paddingHorizontal: 12 }} />
       </View>
       {busy && !transportBusy && <Text style={s.tiny}>You can draft your next message while this round finishes.</Text>}
     </>}

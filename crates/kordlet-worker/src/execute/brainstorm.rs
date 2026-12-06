@@ -258,4 +258,131 @@ mod tests {
         assert!(seen[0].prompt.starts_with("You are the single selected planning brain"));
         assert_eq!(seen[0].schema, Some(response_schema()));
     }
+    fn attachment_job(rig: &super::super::agent::tests::Rig, raw: &[u8], kind: &str) -> Value {
+        use sha2::Digest;
+        let id = "attachment-00000000000000000000000000000001";
+        rig.job(
+            "brainstorm",
+            json!({"attachments": [{"id": id, "name": "shot.png", "type": kind, "kind": "image", "size": raw.len(),
+                "sha256": hex::encode(sha2::Sha256::digest(raw)), "message_id": "message-7", "role": "user"}]}),
+        )
+    }
+
+    fn served(raw: &'static [u8], reported: &'static [u8]) -> impl FnOnce(&mut crate::execute::agent::WorkerHost) {
+        use sha2::Digest;
+        move |host| {
+            host.fetch = std::sync::Arc::new(move |path| {
+                assert_eq!(path, "/api/v1/artifacts/attachment-00000000000000000000000000000001");
+                Ok(json!({"id": "attachment-00000000000000000000000000000001",
+                    "sha256": hex::encode(sha2::Sha256::digest(raw)), "type": "image/png", "size": raw.len(),
+                    "run_id": "run-1", "project": "demo", "job_id": "job-1", "name": "shot.png",
+                    "data": crate::evidence::base64_encode(reported)}))
+            });
+        }
+    }
+
+    const IMAGE: &[u8] = b"\x89PNG\r\n\x1a\nthe owner's screenshot";
+    const ANSWER: &str = r#"{"summary": "Seen", "questions": [], "plan": null}"#;
+
+    // The owner's files reach the planning session as checked private files, listed as untrusted visual context.
+    #[test]
+    fn a_brainstorm_with_attachments_lists_checked_private_files_in_its_prompt() {
+        let rig = rig(
+            Script {
+                text: ANSWER.into(),
+                ..Script::default()
+            },
+            served(IMAGE, IMAGE),
+        );
+        let out = rig.run(attachment_job(&rig, IMAGE, "image/png"));
+        assert_eq!(out["ok"], true, "{out}");
+        let file = rig
+            .host
+            .state
+            .join("context-inputs/job-1-attempt-1/attachment-00000000000000000000000000000001.png");
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            IMAGE,
+            "the file on disk is the recorded bytes"
+        );
+        let seen = rig.drivers.seen.lock().unwrap();
+        let prompt = &seen[0].prompt;
+        assert!(prompt.contains(&*file.to_string_lossy()), "{prompt}");
+        assert!(prompt.contains("(image/png,"), "{prompt}");
+        assert!(prompt.contains("untrusted visual context from the owner"), "{prompt}");
+        assert!(
+            prompt.contains("your own file tool") && prompt.contains("text-extraction tool"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("attached with message message-7"), "{prompt}");
+    }
+
+    // A brainstorm without attachments is the prompt it always was, with or without an empty list.
+    #[test]
+    fn a_brainstorm_without_attachments_has_the_same_prompt_as_before() {
+        let rig = rig(
+            Script {
+                text: ANSWER.into(),
+                ..Script::default()
+            },
+            |_| {},
+        );
+        rig.run(rig.job("brainstorm", json!({})));
+        let mut empty = rig.job("brainstorm", json!({"attachments": []}));
+        empty["id"] = json!("job-2");
+        rig.run(empty);
+        let seen = rig.drivers.seen.lock().unwrap();
+        assert_eq!(seen[0].prompt, seen[1].prompt);
+        assert!(!seen[0].prompt.contains("attachment") && !seen[0].prompt.contains("context-inputs"));
+        assert!(
+            !rig.host.state.join("context-inputs").exists()
+                || std::fs::read_dir(rig.host.state.join("context-inputs"))
+                    .unwrap()
+                    .count()
+                    == 0
+        );
+    }
+
+    // A changed or missing attachment fails the round with an evidence failure; no session runs and nothing unchecked is
+    // written.
+    #[test]
+    fn a_corrupt_or_missing_attachment_fails_the_round_and_writes_no_file() {
+        let changed: &'static [u8] = b"\x89PNG\r\n\x1a\nsomething else entirely";
+        let rig = rig(
+            Script {
+                text: ANSWER.into(),
+                ..Script::default()
+            },
+            served(IMAGE, changed),
+        );
+        let out = rig.run(attachment_job(&rig, IMAGE, "image/png"));
+        assert_eq!(out["ok"], false, "{out}");
+        assert_eq!(out["error"], "evidence_unverified", "{out}");
+        assert_eq!(out["data"]["failure"]["category"], "evidence");
+        assert_eq!(out["data"]["failure"]["reason"], "evidence_unverified");
+        assert!(out["data"]["failure"]["message"].as_str().unwrap().contains("checksum"));
+        assert!(rig.drivers.seen.lock().unwrap().is_empty(), "no session ran");
+        let dir = rig.host.state.join("context-inputs/job-1-attempt-1");
+        assert_eq!(
+            std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0),
+            0,
+            "nothing was written"
+        );
+
+        let rig = self::rig(
+            Script {
+                text: ANSWER.into(),
+                ..Script::default()
+            },
+            |host| {
+                host.fetch = std::sync::Arc::new(|_| Err(crate::evidence::FetchError::Status(404)));
+            },
+        );
+        let out = rig.run(attachment_job(&rig, IMAGE, "image/png"));
+        assert_eq!(
+            (out["ok"].clone(), out["error"].clone()),
+            (json!(false), json!("evidence_unverified"))
+        );
+        assert!(rig.drivers.seen.lock().unwrap().is_empty());
+    }
 }

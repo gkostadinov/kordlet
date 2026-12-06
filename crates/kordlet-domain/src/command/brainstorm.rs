@@ -17,6 +17,11 @@ pub enum Cmd {
     Update { draft_id: String, body: Map<String, Value> },
     /// `POST /api/v1/brainstorms/<id>/messages`.
     Message { draft_id: String, body: Map<String, Value> },
+    /// `POST /api/v1/brainstorms/<id>/attachments` (owner only): records a file whose bytes the facade stored.
+    Attach {
+        draft_id: String,
+        facts: Map<String, Value>,
+    },
     /// `POST /api/v1/brainstorms/<id>/commit` (owner only).
     Commit {
         draft_id: String,
@@ -46,6 +51,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         Cmd::Create { body, context } => b::create(ctx, &body, &context),
         Cmd::Update { draft_id, body } => b::update(ctx, &draft_id, &body),
         Cmd::Message { draft_id, body } => b::message(ctx, &draft_id, &body),
+        Cmd::Attach { draft_id, facts } => b::attach(ctx, &draft_id, &facts),
         Cmd::Commit {
             draft_id,
             body,

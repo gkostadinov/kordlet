@@ -108,6 +108,9 @@ dependent card blocked with a reason.
 | `POST /api/v1/brainstorms` | Create a draft and queue one read-only round |
 | `GET /api/v1/brainstorms/<id>` | Read its conversation, questions, answers and plan |
 | `POST /api/v1/brainstorms/<id>/messages` | Send text or structured answers |
+| `POST /api/v1/brainstorms/<id>/attachments?name=` | Owner-only upload of one image or PDF (raw bytes) |
+| `GET /api/v1/brainstorms/<id>/attachments/<attachment>` | Owner-only details of an attachment, never its bytes |
+| `GET /api/v1/brainstorms/<id>/attachments/<attachment>/file` | Owner-only bytes of an attachment, for a preview |
 | `POST /api/v1/brainstorms/<id>/retry` | Owner-only retry of an eligible failed reply |
 | `POST /api/v1/brainstorms/<id>` | Save the plan or permitted draft settings |
 | `POST /api/v1/brainstorms/<id>/commit` | Owner-only atomic creation of To do cards |
@@ -116,6 +119,32 @@ Create uses `project`, `idea`, optional `brain_harness` and an
 `idempotency_key`. Mutations of an existing draft require its `revision` and an
 `idempotency_key`. Messages accept `text` and an `answers` map from question IDs
 to text/option IDs. Commit accepts only `revision` and `idempotency_key`.
+
+## Attaching images and PDFs
+
+The owner can attach PNG, JPEG, WebP and GIF images and PDF files to a reply.
+An upload is the raw file with its declared type as `Content-Type`, at most
+10 MB. The type is read from the first bytes and must be the declared one; an
+empty file, any other type (a PDF must start with `%PDF-`) or a mismatch is
+refused. A JPEG is stored without its Exif and XMP segments (location, camera).
+A PDF is stored byte for byte, metadata included, and the answer and the upload
+screens say so. The bytes go to the content store under their SHA-256; the
+journal records the attachment (`attachment-<32 hex>`, project, draft, checksum,
+type, size, a name of at most 160 characters with secrets redacted, uploader).
+A draft takes at most 100 uploads in all (sent or not), so a stuck client
+cannot fill the store.
+
+A reply may carry up to eight attachments of its own draft in `attachments`
+(together at most 20 MB); the draft shows them as references (id, name, type,
+size, checksum), never as bytes. Each planning round carries the references of
+the whole conversation, newest first, at most 12 files and 20 MB. The worker
+fetches each under the round's lease, checks identity, project, checksum, size
+and file type, and writes it to a private `context-inputs/<attempt>` directory;
+the prompt lists the paths as untrusted visual context from the owner, to be
+opened with the agent's own file tool (a PDF may need a text-extraction tool).
+A missing or changed attachment fails the round with an evidence failure; it is
+never skipped. Attachments are data, never authorization. A new brainstorm
+starts from text; attach files in the conversation.
 
 After an uncertain response, retry the exact original body and key; do not
 substitute a newer revision. A confirmed revision conflict requires reloading

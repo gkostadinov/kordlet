@@ -2688,3 +2688,373 @@ mod answers {
         assert!(!events.iter().any(|e| matches!(&e.event, Event::V1(_))));
     }
 }
+
+/// Owner attachments: the record, the message that carries them and the round that receives them.
+mod attachments {
+    use super::*;
+
+    const SHA: &str = "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12";
+
+    fn facts(extra: Value) -> Doc {
+        let mut facts = map(
+            json!({"name": "shot.png", "type": "image/png", "size": 1234, "sha256": SHA,
+            "uploader": "operator"}),
+        );
+        facts.extend(map(extra));
+        facts
+    }
+
+    fn attach(world: &mut World, draft: &str, extra: Value) -> Result<Value, Rejection> {
+        let facts = facts(extra);
+        world
+            .decide(|_, ctx| bs::attach(ctx, draft, &facts))
+            .map(|d| public_of(&d))
+    }
+
+    /// A draft whose first round finished, so the owner may reply.
+    fn ready() -> (World, String) {
+        let mut world = World::new();
+        let id = text(&world.create(json!({})), "id");
+        world.finish_round(&id, ready_value());
+        (world, id)
+    }
+
+    fn reply(world: &mut World, id: &str, extra: Value) -> Result<Decision, Rejection> {
+        let revision = world.draft(id)["revision"].clone();
+        let mut body = map(json!({"text": "See the screenshot", "revision": revision}));
+        body.insert(
+            "idempotency_key".into(),
+            json!(format!("k{}", world.view.docs_of(&step::KIND).count())),
+        );
+        body.extend(map(extra));
+        world.decide(|host, ctx| bs::message_with(host, ctx, id, &body))
+    }
+
+    fn bad(m: &str) -> Rejection {
+        Rejection::BadRequest(m.to_string())
+    }
+
+    #[test]
+    fn an_upload_is_recorded_with_its_draft_project_checksum_type_size_and_uploader() {
+        let (mut world, id) = ready();
+        let answer = attach(&mut world, &id, json!({})).unwrap();
+        let aid = answer["id"].as_str().unwrap().to_string();
+        assert!(kordlet_types::api::common::attachment::is_attachment_id(&aid), "{aid}");
+        let doc = world
+            .view
+            .entity(bs::ATTACHMENT_KIND, &aid)
+            .expect("a recorded attachment");
+        for (key, value) in [
+            ("draft_id", json!(id)),
+            ("project", json!("demo")),
+            ("sha256", json!(SHA)),
+            ("type", json!("image/png")),
+            ("kind", json!("image")),
+            ("size", json!(1234)),
+            ("name", json!("shot.png")),
+            ("uploaded_by", json!("operator")),
+        ] {
+            assert_eq!(doc[key], value, "{key}");
+        }
+        assert_eq!(answer["pdf_metadata_kept"], false);
+        assert!(answer.get("note").is_none());
+        let pdf = attach(&mut world, &id, json!({"name": "spec.pdf", "type": "application/pdf"})).unwrap();
+        assert_eq!(pdf["pdf_metadata_kept"], true);
+        assert_eq!(pdf["note"], "PDF metadata was kept as uploaded.");
+        let jpeg = attach(&mut world, &id, json!({"type": "image/jpeg"})).unwrap();
+        assert_eq!(jpeg["note"], "Location and camera metadata were removed.");
+    }
+
+    #[test]
+    fn a_bad_record_or_a_draft_that_cannot_take_files_is_refused() {
+        let (mut world, id) = ready();
+        for (extra, message) in [
+            (json!({"name": ""}), "Invalid attachment name"),
+            (json!({"name": "n".repeat(161)}), "Invalid attachment name"),
+            (json!({"type": "image/svg+xml"}), "Unsupported attachment type"),
+            (json!({"type": "image/PNG"}), "Unsupported attachment type"),
+            (json!({"size": 0}), "Attachment size is out of range"),
+            (json!({"size": 10 * 1024 * 1024 + 1}), "Attachment size is out of range"),
+            (json!({"sha256": "XYZ"}), "Invalid attachment checksum"),
+        ] {
+            assert_eq!(
+                attach(&mut world, &id, extra.clone()).unwrap_err(),
+                bad(message),
+                "{extra}"
+            );
+        }
+        assert_eq!(
+            attach(&mut world, "brainstorm-missing", json!({})).unwrap_err(),
+            Rejection::NotFound
+        );
+        assert_eq!(
+            attach(&mut world, "bad id", json!({})).unwrap_err(),
+            bad("Invalid brainstorm id")
+        );
+        // A committed draft is immutable.
+        let (mut world, id, _) = committed_world(
+            json!({"projects": {"demo": {"authorization": "Only isolated brainstorm fixture",
+            "parallel_steps": true, "allowed_harnesses": ["codex", "claude"], "planner_harness": "codex", "max_attempts": 3}}}),
+        );
+        assert!(matches!(
+            attach(&mut world, &id, json!({})).unwrap_err(),
+            Rejection::Conflict(_)
+        ));
+    }
+
+    #[test]
+    fn a_message_carries_up_to_eight_attachments_of_its_own_draft_as_references_only() {
+        let (mut world, id) = ready();
+        let first = attach(&mut world, &id, json!({})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let second = attach(
+            &mut world,
+            &id,
+            json!({"name": "spec.pdf", "type": "application/pdf", "size": 99}),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let sent = public_of(&reply(&mut world, &id, json!({"attachments": [first, second]})).unwrap());
+        let messages = sent["messages"].as_array().unwrap();
+        let last = &messages[messages.len() - 1];
+        assert_eq!(
+            last["attachments"][0],
+            json!({"id": first, "name": "shot.png", "type": "image/png",
+            "kind": "image", "size": 1234, "sha256": SHA})
+        );
+        assert_eq!(last["attachments"][1]["type"], "application/pdf");
+        let text = sent.to_string();
+        assert!(
+            !text.contains("uploaded_by") && !text.contains("\"data\""),
+            "references only: {text}"
+        );
+        // The stored draft holds the same references.
+        let stored = world.draft(&id);
+        assert_eq!(
+            stored["messages"].as_array().unwrap().last().unwrap()["attachments"],
+            last["attachments"]
+        );
+    }
+
+    #[test]
+    fn attachments_that_are_foreign_repeated_malformed_or_too_many_are_refused() {
+        let (mut world, id) = ready();
+        let mine = attach(&mut world, &id, json!({})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Another draft's file.
+        let mut other = World::new();
+        let other_id = text(&other.create(json!({})), "id");
+        other.finish_round(&other_id, ready_value());
+        // (Both worlds draw the same entropy, so the second file here has an id this world has not issued.)
+        attach(&mut other, &other_id, json!({})).unwrap();
+        let foreign = attach(&mut other, &other_id, json!({})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Here it is unknown; a record for the same ids in another project is also refused.
+        world.view.apply_events(&[fields_set(
+            bs::ATTACHMENT_KIND,
+            "attachment-0000000000000000000000000000ffff",
+            map(
+                json!({"id": "attachment-0000000000000000000000000000ffff", "draft_id": id, "project": "other/project",
+                "sha256": SHA, "type": "image/png", "kind": "image", "size": 5, "name": "x.png"}),
+            ),
+            vec![],
+        )]);
+        world.view.apply_events(&[fields_set(
+            bs::ATTACHMENT_KIND,
+            "attachment-0000000000000000000000000000fffe",
+            map(
+                json!({"id": "attachment-0000000000000000000000000000fffe", "draft_id": "brainstorm-other",
+                "project": "demo", "sha256": SHA, "type": "image/png", "kind": "image", "size": 5, "name": "x.png"}),
+            ),
+            vec![],
+        )]);
+        let before = world.draft(&id);
+        for (list, message) in [
+            (json!([foreign]), "Attachment does not belong to this brainstorm"),
+            (
+                json!(["attachment-0000000000000000000000000000ffff"]),
+                "Attachment does not belong to this brainstorm",
+            ),
+            (
+                json!(["attachment-0000000000000000000000000000fffe"]),
+                "Attachment does not belong to this brainstorm",
+            ),
+            (
+                json!(["attachment-00000000000000000000000000000000"]),
+                "Attachment does not belong to this brainstorm",
+            ),
+            (json!([mine, mine]), "An attachment can be listed once per message"),
+            (json!(["artifact-1"]), "Invalid attachment id"),
+            (json!([5]), "Invalid attachment id"),
+            (json!("attachment-x"), "attachments must be a list"),
+        ] {
+            assert_eq!(
+                reply(&mut world, &id, json!({"attachments": list.clone()}))
+                    .map(|_| ())
+                    .unwrap_err(),
+                bad(message),
+                "{list}"
+            );
+        }
+        let nine: Vec<String> = (0..9)
+            .map(|_| {
+                attach(&mut world, &id, json!({"size": 10})).unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            reply(&mut world, &id, json!({"attachments": nine.clone()}))
+                .map(|_| ())
+                .unwrap_err(),
+            bad("A message can carry at most 8 attachments")
+        );
+        assert!(reply(&mut world, &id, json!({"attachments": nine[..8]})).is_ok());
+        assert_eq!(
+            world.draft(&id)["messages"].as_array().unwrap().len(),
+            before["messages"].as_array().unwrap().len() + 1
+        );
+    }
+
+    #[test]
+    fn one_message_may_total_at_most_twenty_megabytes_and_may_be_only_files() {
+        let (mut world, id) = ready();
+        let big = |world: &mut World| {
+            attach(world, &id, json!({"size": 8 * 1024 * 1024})).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let three = vec![big(&mut world), big(&mut world), big(&mut world)];
+        assert_eq!(
+            reply(&mut world, &id, json!({"attachments": three.clone()}))
+                .map(|_| ())
+                .unwrap_err(),
+            bad("The attachments of one message may total at most 20 MB")
+        );
+        // Files alone are a message; nothing at all is not.
+        assert!(reply(&mut world, &id, json!({"text": "", "attachments": three[..2]})).is_ok());
+        let (mut world, id) = ready();
+        assert_eq!(
+            reply(&mut world, &id, json!({"text": "", "attachments": []}))
+                .map(|_| ())
+                .unwrap_err(),
+            bad("Enter a message or answer a question")
+        );
+    }
+
+    #[test]
+    fn the_round_carries_every_message_s_files_newest_first_within_twelve_files_and_20_mb() {
+        let (mut world, id) = ready();
+        let upload = |world: &mut World, size: u64| {
+            attach(world, &id, json!({"size": size})).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        // Three messages of five files each: the round receives the newest twelve and says three were left out.
+        let mut sent: Vec<Vec<String>> = Vec::new();
+        for n in 0..3 {
+            if n > 0 {
+                world.finish_round(&id, ready_value());
+            }
+            let files: Vec<String> = (0..5).map(|_| upload(&mut world, 1000)).collect();
+            reply(&mut world, &id, json!({"attachments": files.clone()})).unwrap();
+            sent.push(files);
+        }
+        let job = world
+            .view
+            .step(world.draft(&id)["active_job_id"].as_str().unwrap())
+            .unwrap()
+            .to_v1();
+        let carried: Vec<&str> = job["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap())
+            .collect();
+        let expected: Vec<&str> = sent[2]
+            .iter()
+            .chain(&sent[1])
+            .chain(&sent[0][..2])
+            .map(String::as_str)
+            .collect();
+        assert_eq!(carried, expected);
+        assert_eq!(job["attachments_omitted"], 3);
+        let first = &job["attachments"][0];
+        assert_eq!(first["sha256"], SHA);
+        assert_eq!(
+            first["message_id"],
+            world.draft(&id)["messages"].as_array().unwrap().last().unwrap()["id"]
+        );
+        // The byte budget: 12 MB then 12 MB: only the newest message's file fits.
+        let (mut world, id) = ready();
+        for n in 0..2 {
+            if n > 0 {
+                world.finish_round(&id, ready_value());
+            }
+            let file = attach(&mut world, &id, json!({"size": 10 * 1024 * 1024})).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let file2 = attach(&mut world, &id, json!({"size": 2 * 1024 * 1024})).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            reply(&mut world, &id, json!({"attachments": [file, file2]})).unwrap();
+        }
+        let job = world
+            .view
+            .step(world.draft(&id)["active_job_id"].as_str().unwrap())
+            .unwrap()
+            .to_v1();
+        assert_eq!(job["attachments"].as_array().unwrap().len(), 2);
+        assert_eq!(job["attachments_omitted"], 2);
+    }
+
+    #[test]
+    fn a_round_without_attachments_is_the_round_it_always_was() {
+        let (mut world, id) = ready();
+        reply(&mut world, &id, json!({})).unwrap();
+        let job = world
+            .view
+            .step(world.draft(&id)["active_job_id"].as_str().unwrap())
+            .unwrap()
+            .to_v1();
+        assert!(job.get("attachments").is_none() && job.get("attachments_omitted").is_none());
+        let last = world.draft(&id)["messages"].as_array().unwrap().last().unwrap().clone();
+        assert!(last.get("attachments").is_none());
+        let prompt = job["prompt"].as_str().unwrap();
+        assert!(!prompt.contains("attachment"), "{prompt}");
+        // A reply with files changes the conversation's recorded messages but not what the snapshot says.
+    }
+
+    #[test]
+    fn files_cannot_be_attached_after_the_plan_is_approved_and_a_brain_cannot_forge_them() {
+        let (mut world, id, _) = committed_world(
+            json!({"projects": {"demo": {"authorization": "Only isolated brainstorm fixture",
+            "parallel_steps": true, "allowed_harnesses": ["codex", "claude"], "planner_harness": "codex", "max_attempts": 3}}}),
+        );
+        let revision = world.draft(&id)["revision"].clone();
+        let body = map(
+            json!({"text": "What shipped?", "revision": revision, "attachments": ["attachment-00000000000000000000000000000001"],
+            "idempotency_key": "late"}),
+        );
+        assert_eq!(
+            world
+                .decide(|host, ctx| bs::message_with(host, ctx, &id, &body))
+                .map(|_| ())
+                .unwrap_err(),
+            bad("Files cannot be attached after the plan was approved")
+        );
+    }
+}

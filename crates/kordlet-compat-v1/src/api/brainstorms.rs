@@ -7,18 +7,22 @@
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
-use axum::response::Response;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use kordlet_api::auth::identity::Identity;
 use kordlet_api::errors::ApiError;
 use kordlet_api::state::AppState;
+use kordlet_domain::brainstorm::{ATTACHMENT_KIND, attachment_view};
 use kordlet_domain::command::brainstorm::Cmd;
-use kordlet_domain::{Command, Reply};
+use kordlet_domain::{Command, Reply, View};
+use kordlet_journal::cas::Sha256;
+use kordlet_types::api::common::attachment as file;
 use serde_json::{Map, Value, json};
 
 use crate::dto::board::{Frame, blocking, brain_draft, strict_query};
 use crate::dto::owner::Caller;
-use crate::dto::worker::{forbidden, json_body, ok, reply_response, submit};
+use crate::dto::worker::{forbidden, json_body, ok, parse_qs, reply_response, submit};
 use crate::render::card::drafts_view;
 
 /// The project of a stored draft: v1's `_raw` (an invalid id is a 400, an unknown draft a 404).
@@ -150,8 +154,226 @@ async fn message(
     caller.scope(&state, "runs:message", Some(&project))?;
     let (parts, body) = request.into_parts();
     let body = json_body(&state, &parts.headers, body).await?;
+    if caller.is_brain() && body.get("attachments").is_some_and(|a| a != &Value::Null) {
+        return forbidden(OWNER_ONLY);
+    }
     let command = Command::Brainstorm(Cmd::Message { draft_id: id, body });
     draft_reply(&caller, submit(&state, command, &caller.actor()).await?)
+}
+
+/// How many files one draft may have uploaded, sent or not.
+const MAX_ATTACHMENTS_PER_DRAFT: usize = 100;
+
+/// The one refusal of every attachment route for a caller that is not the owner.
+const OWNER_ONLY: &str = "Only the owner can attach files to a brainstorm";
+
+/// `POST /api/v1/brainstorms/<id>/attachments?name=`: the raw bytes of one PNG, JPEG, WebP, GIF or PDF file, at most
+/// 10 MB, with its declared type as `Content-Type`. The type is read from the first bytes and must be the declared
+/// one; a JPEG loses its Exif and XMP, a PDF is kept byte for byte (and the answer says so). The bytes go to the
+/// content store before the journal records the attachment. An attachment is data, never authorization.
+async fn attach(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let caller = Caller::of(&identity);
+    caller.require_controller()?;
+    caller.require_admin(OWNER_ONLY)?;
+    project_of(&state, &id)?;
+    let (parts, body) = request.into_parts();
+    let bad = |text: &str| ApiError::BadRequest(text.to_string());
+    if parts.headers.contains_key(header::TRANSFER_ENCODING) {
+        return Err(bad("Transfer-Encoding is not supported"));
+    }
+    // A declared length is checked before a byte is read; without one (an empty body often carries none) at most the
+    // limit and one byte more is read, so an oversized body is still refused.
+    let declared_length = match parts.headers.get(header::CONTENT_LENGTH) {
+        None => None,
+        Some(v) => Some(
+            v.to_str()
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .ok_or_else(|| bad("Content-Length is invalid"))?,
+        ),
+    };
+    if declared_length.is_some_and(|n| n > file::MAX_BYTES) {
+        return Err(ApiError::BadRequest(file::Refusal::TooLarge.message()));
+    }
+    let declared = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let query = parse_qs(parts.uri.query());
+    let name = query
+        .get("name")
+        .and_then(|values| values.first())
+        .cloned()
+        .unwrap_or_default();
+    let raw = axum::body::to_bytes(body, declared_length.unwrap_or(file::MAX_BYTES + 1))
+        .await
+        .map_err(|_| match declared_length {
+            Some(_) => bad("Incomplete request"),
+            None => ApiError::BadRequest(file::Refusal::TooLarge.message()),
+        })?;
+    if declared_length.is_some_and(|n| n != raw.len()) {
+        return Err(bad("Incomplete request"));
+    }
+    if raw.is_empty() {
+        return Err(ApiError::BadRequest(file::Refusal::Empty.message()));
+    }
+    if raw.len() > file::MAX_BYTES {
+        return Err(ApiError::BadRequest(file::Refusal::TooLarge.message()));
+    }
+    let checked = file::check_upload(&declared, &raw).map_err(|r| ApiError::BadRequest(r.message()))?;
+    let uploaded = state
+        .controller
+        .live()
+        .docs_of(&ATTACHMENT_KIND)
+        .iter()
+        .filter(|d| d.doc.get("draft_id").and_then(Value::as_str) == Some(id.as_str()))
+        .count();
+    if uploaded >= MAX_ATTACHMENTS_PER_DRAFT {
+        return Err(ApiError::Conflict(
+            "This brainstorm reached its file limit; start a new brainstorm".into(),
+        ));
+    }
+    let name = file::clean_name(
+        &name,
+        &|text| kordlet_secrets::redact::redact(text).into_owned(),
+        &format!("attachment{}", checked.kind.extension()),
+    );
+    let cas = state.controller.journal().cas();
+    let (kind, size) = (checked.kind, checked.bytes.len());
+    let digest = tokio::task::spawn_blocking(move || cas.put(&checked.bytes))
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .map_err(|_| ApiError::Internal)?;
+    let facts = json!({"name": name, "type": kind.mime(), "size": size, "sha256": digest.hex(),
+        "uploader": caller.actor()});
+    let command = Command::Brainstorm(Cmd::Attach {
+        draft_id: id,
+        facts: facts.as_object().cloned().unwrap_or_default(),
+    });
+    reply_response(submit(&state, command, &caller.actor()).await?)
+}
+
+/// The recorded document of an attachment of draft `id`; the owner's only.
+fn attachment_of(state: &AppState, caller: &Caller, id: &str, attachment: &str) -> Result<Value, ApiError> {
+    caller.require_controller()?;
+    caller.require_admin(OWNER_ONLY)?;
+    project_of(state, id)?;
+    if !file::is_attachment_id(attachment) {
+        return Err(ApiError::NotFound);
+    }
+    state
+        .controller
+        .live()
+        .entity(ATTACHMENT_KIND, attachment)
+        .filter(|doc| doc.get("draft_id").and_then(Value::as_str) == Some(id))
+        .ok_or(ApiError::NotFound)
+}
+
+/// `GET /api/v1/brainstorms/<id>/attachments/<attachment>`: the details, never the bytes.
+async fn attachment_details(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((id, attachment)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let doc = attachment_of(&state, &Caller::of(&identity), &id, &attachment)?;
+    Ok(ok(&attachment_view(&doc)))
+}
+
+/// The bytes of a recorded attachment, read from the content store, whose hash is checked again; a changed byte is a
+/// conflict, a missing blob an internal error.
+pub(crate) async fn attachment_bytes(state: &AppState, doc: &Value) -> Result<Vec<u8>, ApiError> {
+    let digest = doc
+        .get("sha256")
+        .and_then(Value::as_str)
+        .and_then(Sha256::from_hex)
+        .ok_or(ApiError::Internal)?;
+    let cas = state.controller.journal().cas();
+    tokio::task::spawn_blocking(move || cas.get(&digest))
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .map_err(|e| match e {
+            kordlet_journal::JournalError::Corrupt(_) => {
+                ApiError::Conflict("Stored attachment checksum mismatch".into())
+            }
+            _ => ApiError::Internal,
+        })?
+        .ok_or(ApiError::Internal)
+}
+
+/// `GET /api/v1/brainstorms/<id>/attachments/<attachment>/file`: the bytes under their own media type, for a preview.
+/// The browser may show them but never run them: `nosniff` and a sandboxed, empty content policy.
+async fn attachment_file(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path((id, attachment)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let doc = attachment_of(&state, &Caller::of(&identity), &id, &attachment)?;
+    let raw = attachment_bytes(&state, &doc).await?;
+    let mime = doc
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("application/octet-stream");
+    let mut response = (StatusCode::OK, raw).into_response();
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (header::CONTENT_TYPE, mime),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+        ),
+        (header::CACHE_CONTROL, "private, no-store"),
+        (header::CONTENT_DISPOSITION, "inline"),
+    ] {
+        if let Ok(value) = HeaderValue::from_str(value) {
+            headers.insert(name, value);
+        }
+    }
+    Ok(response)
+}
+
+/// What the worker holding a brainstorm job's lease may read of an attachment: only a file the running job names,
+/// bound to the checksum the job recorded. `None` when `attachment` is not an attachment at all, so the artifact
+/// route answers as it always did.
+pub(crate) async fn attachment_for_worker(
+    state: &AppState,
+    identity: &Identity,
+    attachment: &str,
+) -> Result<Option<Value>, ApiError> {
+    let live = state.controller.live();
+    let Some(Value::Object(doc)) = live.entity(ATTACHMENT_KIND, attachment) else {
+        return Ok(None);
+    };
+    let refuse = || ApiError::Forbidden("Attachment is outside the worker's brainstorm job".to_string());
+    if identity.role != kordlet_api::auth::identity::Role::Worker {
+        return Err(refuse());
+    }
+    let name = identity.name.as_deref().unwrap_or_default();
+    let holds = live.running_steps().into_iter().map(|s| s.to_v1()).find(|step| {
+        step.get("stage").and_then(Value::as_str) == Some("brainstorm")
+            && step.get("worker_id").and_then(Value::as_str) == Some(name)
+            && step.get("project") == doc.get("project")
+            && step.get("attachments").and_then(Value::as_array).is_some_and(|list| {
+                list.iter().any(|a| {
+                    a.get("id").and_then(Value::as_str) == Some(attachment) && a.get("sha256") == doc.get("sha256")
+                })
+            })
+    });
+    let Some(step) = holds else {
+        return Err(refuse());
+    };
+    let raw = attachment_bytes(state, &Value::Object(doc.clone())).await?;
+    let mut metadata = doc;
+    metadata.insert("run_id".into(), step.get("run_id").cloned().unwrap_or(Value::Null));
+    metadata.insert("job_id".into(), step.get("id").cloned().unwrap_or(Value::Null));
+    Ok(Some(crate::render::job::artifact_json(&metadata, &raw)))
 }
 
 /// An owner's action on a draft: the role is checked first, with the action's own refusal.
@@ -245,6 +467,15 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/brainstorms", get(list).post(create))
         .route("/api/v1/brainstorms/{id}", get(show).post(update))
         .route("/api/v1/brainstorms/{id}/messages", post(message))
+        .route("/api/v1/brainstorms/{id}/attachments", post(attach))
+        .route(
+            "/api/v1/brainstorms/{id}/attachments/{attachment}",
+            get(attachment_details),
+        )
+        .route(
+            "/api/v1/brainstorms/{id}/attachments/{attachment}/file",
+            get(attachment_file),
+        )
         .route("/api/v1/brainstorms/{id}/commit", post(commit))
         .route("/api/v1/brainstorms/{id}/retry", post(retry))
         .route("/api/v1/brainstorms/{id}/delete", post(delete))

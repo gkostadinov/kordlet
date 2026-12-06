@@ -4,6 +4,7 @@ import { router, useLocalSearchParams } from "expo-router";
 import * as Crypto from "expo-crypto";
 import { BrainstormAnswers, BrainstormPlanEditor } from "../../components/BrainstormForms";
 import { BrainstormReplyActivity, BrainstormSystemNotice } from "../../components/BrainstormActivity";
+import { MessageAttachmentList } from "../../components/Attachments";
 import { Markdown } from "../../components/Markdown";
 import { PlanView } from "../../components/PlanView";
 import { Sheet } from "../../components/Sheet";
@@ -56,7 +57,7 @@ export default function BrainstormScreen() {
         if (action === "mode") return api.configureBrainstorm(id, value === true, revision, key);
         if (action === "ci") return api.configureBrainstormCI(id, value === true, revision, key);
         if (action === "save") return api.saveBrainstorm(id, value as PlanningPlan, revision, key);
-        return api.answerBrainstorm(id, { ...(value as { text: string; answers: Record<string, string | string[]> }), revision }, key);
+        return api.answerBrainstorm(id, { ...(value as { text: string; answers: Record<string, string | string[]>; attachments?: string[] }), revision }, key);
       });
       const receipt = "draft" in result ? result.draft : result;
       observeBrainstorm(api, id, receipt);
@@ -69,9 +70,9 @@ export default function BrainstormScreen() {
       void resource.refresh();
     }
   }
-  const send = (text: string, answers: Record<string, string | string[]>, revision: number) => {
+  const send = (text: string, answers: Record<string, string | string[]>, revision: number, attachments: string[] = []) => {
     if (draft?.status === "committed" && api && !local.request) editDraftMessage(api, id, revision, text, {});
-    void mutate("message", { text, answers: draft?.status === "committed" ? {} : answers }, revision);
+    void mutate("message", { text, answers: draft?.status === "committed" ? {} : answers, ...(attachments.length && draft?.status !== "committed" ? { attachments } : {}) }, revision);
   };
   const planContext = draft?.plan && <View onLayout={event => { anchors.current.plan = event.nativeEvent.layout.y; }}>
           <ContextSection title="Plan" hint={`${draft.plan.tasks.length} tasks · ${draft.status === "committed" ? "Approved plan" : "Review before adding to To do"}`} onOpen={() => feed.current?.pause()}
@@ -107,7 +108,7 @@ export default function BrainstormScreen() {
       composer={draft && api ? <>
         <BrainstormReplyActivity activity={activity} compact />
         {draft.status === "committed" && !activity && <Text style={s.tiny}>{draft.committed_followup?.reason || "Ask about the approved tasks · read-only"}</Text>}
-        <BrainstormAnswers key={draft.id} questionOnly={draft.status === "committed"} section="composer" scope={api} draft={draft} transportBusy={busy} sending={busy && local.request?.action === "message"} busy={actionsLocked} send={send} />
+        <BrainstormAnswers key={draft.id} questionOnly={draft.status === "committed"} section="composer" scope={api} attachApi={api} draft={draft} transportBusy={busy} sending={busy && local.request?.action === "message"} busy={actionsLocked} send={send} />
       </> : undefined}>
       {!draft ? resource.loading ? <Loading /> : <Empty title="Draft unavailable" text={resource.error ?? "This brainstorm could not be loaded."} /> : <>
         {draft.status === "committed" && <>
@@ -117,6 +118,7 @@ export default function BrainstormScreen() {
         {draft.messages.slice(-30).map((message, index) => isBrainstormSystemMessage(message) ? <BrainstormSystemNotice key={message.id ?? index} message={message} /> : <View key={message.id ?? index} style={{ gap: 8 }}>
           <Text style={s.label}>{brainstormMessageLabel(message, draft.brain_harness)}</Text>
           {!!message.text && (message.role === "user" ? <Text selectable style={[s.body, { backgroundColor: colors.soft, padding: 12, borderRadius: 10 }]}>{message.text}</Text> : <Markdown text={message.text} />)}
+          {api && <MessageAttachmentList api={api} draftId={draft.id} items={message.attachments} />}
           {answeredQuestions(draft.questions, message.answers).map(answer => <View key={answer.question} style={{ gap: 4 }}><Text style={s.tiny}>{answer.question}</Text><Text selectable style={s.body}>{answer.answer}</Text></View>)}
         </View>)}
         {(error || local.error) && !local.request && <Note tone="error">{error || local.error}</Note>}

@@ -142,7 +142,14 @@ export interface HarnessSession {
   copy_command: string | null;
   desktop_hint?: string;
 }
+/** A file attached to a brainstorm message, as the controller lists it on the public draft. */
+export interface MessageAttachment { id: string; name: string; type: string; kind: "image" | "pdf"; size: number; sha256: string }
+/** The controller's receipt for one uploaded attachment. */
+export interface AttachmentReceipt extends MessageAttachment {
+  draft_id: string; project: string; pdf_metadata_kept?: boolean; note?: string; created_at?: string;
+}
 export interface Message {
+  attachments?: MessageAttachment[];
   answers?: Record<string, string | string[]>;
   action?: FollowupAction;
   id?: string;

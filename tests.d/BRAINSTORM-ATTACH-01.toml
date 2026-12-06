@@ -1,0 +1,8 @@
+# Rust tests added by work package BRAINSTORM-ATTACH-01 (the owner attaches images and PDFs to brainstorm messages: the type checks and JPEG metadata removal, the attachment record and the message's references, the owner's upload, detail and file routes, and the checked download and prompt section of a brainstorm job), per crate; counted on every Unix platform.
+package = "BRAINSTORM-ATTACH-01"
+
+[added]
+kordlet-types = 8
+kordlet-domain = 8
+kordlet-compat-v1 = 7
+kordlet-worker = 6

@@ -283,6 +283,11 @@ async fn artifacts(State(state): State<AppState>, identity: Identity, request: R
     };
     let live = state.controller.live();
     kordlet_domain::lease::identifier(Some(&json!(id)), "artifact id").map_err(ApiError::from)?;
+    // An owner's attachment to a brainstorm (never the owner's `/file` here): only the worker whose running
+    // brainstorm job names it.
+    if !file && let Some(answer) = crate::api::brainstorms::attachment_for_worker(&state, &identity, id).await? {
+        return Ok(ok(&answer));
+    }
     let metadata = match live.entity(ARTIFACT_KIND, id) {
         Some(Value::Object(map)) => map,
         _ => return Err(ApiError::NotFound),

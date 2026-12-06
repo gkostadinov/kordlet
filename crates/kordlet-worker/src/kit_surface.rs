@@ -24,6 +24,7 @@ pub const STATE_DIRS: &[&str] = &[
     crate::execute::modes::CLI_HOMES,
     "kit-sessions",
     "review-inputs",
+    "context-inputs",
     "integration-inputs",
     "evidence",
     "projects",

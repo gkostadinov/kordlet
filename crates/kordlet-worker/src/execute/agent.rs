@@ -2879,6 +2879,26 @@ impl WorkerHost {
                 clip(diff.text(), 24_000)
             ));
         }
+        if stage == "brainstorm" && truthy(spec.get("attachments")) {
+            // The owner's files of the conversation: checked, then written to a private per-attempt directory the
+            // session may read. A missing or changed file fails the round; none is skipped.
+            let output = self
+                .state
+                .join("context-inputs")
+                .join(evidence::attempt_name(spec).map_err(|e| e.to_result(None, &refs))?);
+            session_inputs.push(output.clone());
+            let fetch = self.fetch.clone();
+            let inputs = evidence::download_context_inputs(spec, &output, &mut |p| fetch(p)).map_err(|e| {
+                let mut out = JobResult::failure(&e.message, "evidence_unverified");
+                out.extra.insert(
+                    "data".into(),
+                    json!({"failure": {"category": "evidence", "reason": e.reason, "message": e.message}}),
+                );
+                out
+            })?;
+            let omitted = spec.get("attachments_omitted").and_then(Value::as_u64).unwrap_or(0);
+            context_text.push_str(&evidence::context_inputs_section(&inputs, omitted));
+        }
         let timeout = stage_timeout(spec, 1800.0);
         let title = spec.get("title").and_then(Value::as_str).unwrap_or(&job.id).to_string();
         // `MemoryBriefs`: the controller's labelled memory block goes between the instructions and the task, the

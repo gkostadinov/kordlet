@@ -1,0 +1,91 @@
+/* Brainstorms: the drafts beside one conversation, and the composer with its attachments. */
+.region-brainstorm[data-active] { display: flex; flex-direction: column; height: calc(100vh - 120px); min-height: 420px; }
+.region-brainstorm h2 { margin: 0 0 var(--space-3); }
+.bs-layout { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(180px, 260px) minmax(0, 1fr); gap: var(--space-4); }
+.bs-list { overflow-y: auto; }
+.bs-items { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2); }
+.bs-item { width: 100%; display: grid; gap: 2px; text-align: left; }
+.bs-item[aria-current] { border-color: var(--accent); background: var(--running-bg); }
+.bs-item-title { font-weight: 600; overflow-wrap: anywhere; }
+.bs-item-meta { color: var(--queued); font-size: var(--font-size-sm); }
+.bs-main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.bs-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: var(--space-3); }
+.bs-panel[hidden] { display: none; }
+.bs-head { display: flex; align-items: baseline; gap: var(--space-3); flex-wrap: wrap; }
+.bs-title { margin: 0; font-size: var(--font-size-lg); }
+.bs-status { color: var(--queued); font-size: var(--font-size-sm); }
+.bs-chat { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; gap: var(--space-3);
+  padding: var(--space-3); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); }
+.bs-log { flex: 1; min-height: 0; overflow-y: auto; display: grid; align-content: start; gap: var(--space-3); padding: var(--space-1); }
+.bs-msg { display: grid; gap: var(--space-2); }
+.bs-msg-meta { display: flex; gap: var(--space-2); color: var(--queued); font-size: var(--font-size-sm); }
+.bs-msg-who { font-weight: 600; }
+.bs-msg-text { overflow-wrap: anywhere; white-space: pre-wrap; }
+.msg-hub .bs-msg-text { white-space: normal; }
+.bs-msg-text > :first-child { margin-top: 0; }
+.bs-msg-text > :last-child { margin-bottom: 0; }
+.bs-composer { display: grid; gap: var(--space-2); }
+.bs-row { display: flex; gap: var(--space-2); align-items: flex-end; }
+.bs-input { flex: 1; min-width: 0; resize: vertical; max-height: 240px; }
+.bs-buttons { display: flex; gap: var(--space-2); }
+.bs-hint { margin: 0; min-height: 0; color: var(--queued); font-size: var(--font-size-sm); }
+.bs-hint:empty { display: none; }
+.bs-fault:empty { display: none; }
+.bs-fault { margin: 0; }
+
+/* Attachments being written. */
+.att-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.att-attach { display: inline-flex; align-items: center; gap: var(--space-2); }
+.att-tray { display: grid; gap: var(--space-2); }
+.att-alerts:empty { display: none; }
+.att-alerts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); padding: var(--space-2) var(--space-3);
+  background: var(--failed-bg); color: var(--failed); border: 1px solid var(--failed); border-radius: var(--radius-md); }
+.att-problem { margin: 0; flex: 1 1 100%; }
+.att-dismiss { padding: 2px var(--space-3); font-size: var(--font-size-sm); }
+.att-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.att-list[hidden] { display: none; }
+.att-item { position: relative; display: flex; gap: var(--space-3); align-items: flex-start; width: 280px; max-width: 100%;
+  padding: var(--space-2) var(--space-6) var(--space-2) var(--space-2); background: var(--bg); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md); }
+.att-item[data-state="done"] { border-color: var(--success); }
+.att-item[data-state="error"] { border-color: var(--failed); background: var(--failed-bg); }
+.att-thumb { flex: none; width: 72px; height: 72px; display: grid; place-items: center; align-content: center; gap: 2px; overflow: hidden;
+  background: var(--code-bg); border-radius: var(--radius-sm); color: var(--queued); }
+.att-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.att-type { font-size: var(--font-size-sm); font-weight: 600; letter-spacing: 0.04em; }
+.att-body { flex: 1; min-width: 0; display: grid; gap: var(--space-1); align-content: start; }
+.att-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att-meta { display: flex; gap: var(--space-2); color: var(--queued); font-size: var(--font-size-sm); }
+.att-item[data-state="done"] .att-status { color: var(--success); }
+.att-item[data-state="error"] .att-status { color: var(--failed); font-weight: 600; }
+.att-progress { width: 100%; height: 6px; accent-color: var(--accent); }
+.att-note { margin: 0; color: var(--queued); font-size: var(--font-size-sm); }
+.att-error { margin: 0; color: var(--failed); font-size: var(--font-size-sm); overflow-wrap: anywhere; }
+.att-retry { justify-self: start; padding: 2px var(--space-3); font-size: var(--font-size-sm); }
+.att-remove { position: absolute; top: var(--space-1); right: var(--space-1); display: grid; place-items: center; width: 28px; height: 28px; padding: 0;
+  border-color: transparent; background: transparent; }
+.att-remove:hover { background: var(--queued-bg); }
+
+/* The panel takes dropped files, and says so while files are over it. */
+.att-drop-hint { position: absolute; inset: 0; display: none; place-content: center; gap: var(--space-1); text-align: center; z-index: 2;
+  background: var(--running-bg); border: 2px dashed var(--accent); border-radius: var(--radius-lg); color: var(--text); opacity: 0.96; pointer-events: none; }
+.bs-chat.is-dragover .att-drop-hint { display: grid; }
+.att-drop-hint span { color: var(--queued); font-size: var(--font-size-sm); }
+
+/* Attachments of a sent message. */
+.sent-atts { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: flex-start; }
+.sent-item { display: grid; gap: var(--space-1); max-width: 100%; }
+.sent-thumb { padding: 0; border-radius: var(--radius-md); overflow: hidden; line-height: 0; }
+.sent-frame { display: grid; place-items: center; width: 200px; max-width: 100%; height: 150px; background: var(--code-bg); }
+.sent-frame[data-loading] { background: linear-gradient(90deg, var(--code-bg), var(--queued-bg), var(--code-bg)); }
+.sent-frame img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.sent-missing { color: var(--queued); font-size: var(--font-size-sm); line-height: 1.4; }
+.sent-caption { color: var(--queued); font-size: var(--font-size-sm); max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sent-chip { display: inline-flex; align-items: center; gap: var(--space-2); max-width: 280px; background: var(--bg); }
+.sent-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.sent-size { color: var(--queued); font-size: var(--font-size-sm); white-space: nowrap; }
+
+@media (max-width: 720px) {
+  .bs-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .bs-list { max-height: 140px; }
+}

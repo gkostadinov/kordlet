@@ -1,4 +1,5 @@
 import type { BrainstormDraft, BrainstormQuestion, PlanningPlan } from "./types";
+import type { PendingAttachment } from "./attachments.ts";
 
 export function readablePlan(value: unknown): PlanningPlan | null {
   if (!value || typeof value !== "object") return null;
@@ -63,10 +64,10 @@ export class DraftRequests {
 }
 export const draftRequests = new DraftRequests();
 
-export type DraftMutation = { action: "message" | "retry" | "save" | "commit" | "mode" | "ci"; revision: number; value?: { text: string; answers: Record<string, string | string[]> } | PlanningPlan | boolean };
+export type DraftMutation = { action: "message" | "retry" | "save" | "commit" | "mode" | "ci"; revision: number; value?: { text: string; answers: Record<string, string | string[]>; attachments?: string[] } | PlanningPlan | boolean };
 type LocalMessage = { revision: number; text: string; answers: Record<string, string | string[]>; followLatest?: boolean };
 type LocalPlan = { revision: number; plan: PlanningPlan };
-export interface DraftEdits { message?: LocalMessage; plan?: LocalPlan; request?: DraftMutation; error?: string; conflict?: boolean; sending?: boolean; acknowledgedRoundRevision?: number; observedDraft?: BrainstormDraft }
+export interface DraftEdits { attachments?: PendingAttachment[]; message?: LocalMessage; plan?: LocalPlan; request?: DraftMutation; error?: string; conflict?: boolean; sending?: boolean; acknowledgedRoundRevision?: number; observedDraft?: BrainstormDraft }
 interface DraftEntry { value: DraftEdits; version: number; listeners: Set<() => void> }
 const edits = new WeakMap<object, Map<string, DraftEntry>>();
 function draftEntry(scope: object, id: string): DraftEntry {
@@ -103,6 +104,11 @@ export function acceptDraftMutation(scope: object, id: string, action: DraftMuta
   delete local.request; delete local.error; delete local.conflict; local.sending = false;
   if (action === "message" || action === "retry") local.acknowledgedRoundRevision = revision;
   if (action === "message" && matches) delete local.message;
+  const sentIds = (sent as { attachments?: string[] } | undefined)?.attachments;
+  if (action === "message" && sentIds?.length && local.attachments) {
+    local.attachments = local.attachments.filter(item => !item.receipt || !sentIds.includes(item.receipt.id));
+    if (!local.attachments.length) delete local.attachments;
+  }
   if (action === "save") delete local.plan;
   notifyDraftEdits(scope, id);
 }
@@ -129,6 +135,12 @@ export function editDraftMessage(scope: object, id: string, revision: number, te
 }
 /** A next message typed during a round is unsubmitted; an uncertain request stays pinned separately. */
 export function draftMessageRevision(local: DraftEdits, latest: number): number { return local.message?.followLatest ? latest : local.message?.revision ?? latest; }
+/** Pending attachments of the next reply: login-scoped memory like the unsent text, cleared once its message is acknowledged. */
+export function setDraftAttachments(scope: object, id: string, update: (items: PendingAttachment[]) => PendingAttachment[]) {
+  const local = draftEdits(scope, id); const next = update(local.attachments ?? []);
+  if (next.length) local.attachments = next; else delete local.attachments;
+  notifyDraftEdits(scope, id);
+}
 export function editDraftPlan(scope: object, id: string, revision: number, plan: PlanningPlan) {
   const local = draftEdits(scope, id); local.plan = { revision: local.plan?.revision ?? revision, plan };
 }

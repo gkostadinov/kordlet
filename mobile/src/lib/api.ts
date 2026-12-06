@@ -23,6 +23,8 @@ import type {
   Message,
   BrainstormDraft,
   PlanningPlan,
+  AttachmentReceipt,
+  MessageAttachment,
 } from "./types";
 import { MAX_PREVIEW_BYTES, validateImageArtifact } from "./images.ts";
 
@@ -134,6 +136,60 @@ export class ApiClient {
       throw new Error("The image could not be loaded privately. Refresh or retry.");
     } finally { clearTimeout(timeout); signal?.removeEventListener("abort", cancel); }
   }
+  /** Raw-byte upload of one brainstorm attachment: same bearer credential, bounded time, no redirects. */
+  async uploadAttachment(draftId: string, name: string, mime: string, body: Blob | Uint8Array, signal?: AbortSignal): Promise<AttachmentReceipt> {
+    const abort = new AbortController();
+    const cancel = () => abort.abort();
+    if (signal?.aborted) abort.abort();
+    signal?.addEventListener("abort", cancel);
+    const timeout = setTimeout(cancel, 120000);
+    try {
+      const response = await this.transport(`${this.connection.url}/api/v1/brainstorms/${encodeURIComponent(draftId)}/attachments?name=${encodeURIComponent(name)}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.connection.token}`, Accept: "application/json", "Content-Type": mime },
+        body: body as BodyInit, signal: abort.signal, redirect: "error", cache: "no-store",
+      });
+      if (!response.ok) {
+        if (response.status === 401 || response.status === 403)
+          throw new ApiError(response.status, "Access was refused. Check your controller access key and its permissions.");
+        let message = response.status === 413 ? "This file is larger than the 10 MB attachment limit." : response.status === 415 ? "This file type cannot be attached." : "The controller could not accept this attachment.";
+        try {
+          const payload = await response.json();
+          if (payload && typeof payload.error === "string") message = payload.error.slice(0, 240);
+        } catch { /* An HTML proxy failure must not enter the conversation. */ }
+        throw new ApiError(response.status, message);
+      }
+      return (await response.json()) as AttachmentReceipt;
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      if (abort.signal.aborted) throw new Error("The upload was stopped or timed out. Remove the file or retry.");
+      throw new Error("The controller is unreachable. Check your connection or VPN, then retry the upload.");
+    } finally { clearTimeout(timeout); signal?.removeEventListener("abort", cancel); }
+  }
+  /** Bytes of a recorded attachment, fetched with the bearer credential (never a URL that carries one). */
+  async attachmentFile(draftId: string, attachment: MessageAttachment, signal?: AbortSignal): Promise<Uint8Array> {
+    const abort = new AbortController();
+    const cancel = () => abort.abort();
+    if (signal?.aborted) abort.abort();
+    signal?.addEventListener("abort", cancel);
+    const timeout = setTimeout(cancel, 30000);
+    try {
+      const response = await this.transport(`${this.connection.url}/api/v1/brainstorms/${encodeURIComponent(draftId)}/attachments/${encodeURIComponent(attachment.id)}/file`, {
+        headers: { Authorization: `Bearer ${this.connection.token}`, Accept: attachment.type },
+        signal: abort.signal, redirect: "error", cache: "no-store",
+      });
+      if (!response.ok) throw new ApiError(response.status, response.status === 401 || response.status === 403 ? "Access to this attachment was refused." : "This attachment is unavailable from the controller.");
+      if (response.redirected || response.headers.get("content-type")?.split(";")[0].trim() !== attachment.type)
+        throw new Error("The attachment response has an unexpected format.");
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.length !== attachment.size) throw new Error("The attachment data does not match its recorded size.");
+      return bytes;
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      if (abort.signal.aborted) throw new Error("Attachment loading was stopped. Tap to retry.");
+      throw error instanceof Error && /attachment/.test(error.message) ? error : new Error("The attachment could not be loaded privately. Refresh or retry.");
+    } finally { clearTimeout(timeout); signal?.removeEventListener("abort", cancel); }
+  }
   run = (id: string) =>
     this.request<RunDetail>(`/api/v1/runs/${encodeURIComponent(id)}`);
   submit = (project: string, idea: string, brain: string, key: string) =>
@@ -152,7 +208,7 @@ export class ApiClient {
     );
   brainstorm = (id: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}`);
   createBrainstorm = (project: string, idea: string, brain: Harness, key: string) => this.request<BrainstormDraft>("/api/v1/brainstorms", "POST", { project, idea, brain_harness: brain, idempotency_key: key });
-  answerBrainstorm = (id: string, body: { text?: string; answers?: Record<string, string | string[]>; revision: number }, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}/messages`, "POST", { ...body, idempotency_key: key });
+  answerBrainstorm = (id: string, body: { text?: string; answers?: Record<string, string | string[]>; attachments?: string[]; revision: number }, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}/messages`, "POST", { ...body, idempotency_key: key });
   retryBrainstorm = (id: string, revision: number, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}/retry`, "POST", { revision, idempotency_key: key });
   saveBrainstorm = (id: string, plan: PlanningPlan, revision: number, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}`, "POST", { plan, revision, idempotency_key: key });
   configureBrainstorm = (id: string, autopilot: boolean, revision: number, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}`, "POST", { autopilot, revision, idempotency_key: key });

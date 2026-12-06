@@ -49,8 +49,9 @@
 
 use std::collections::BTreeSet;
 
+use kordlet_types::api::common::attachment as file;
 use kordlet_types::hash::{sha256, to_hex};
-use kordlet_types::{IdemReceipt, NewEvent, TsUs, new_id, rfc3339};
+use kordlet_types::{EntityKind, IdemReceipt, NewEvent, TsUs, new_id, rfc3339};
 use serde_json::{Map, Value, json};
 
 use crate::attention::util::{clip, py_str};
@@ -1309,6 +1310,187 @@ pub fn public(host: &dyn Host, view: &dyn View, config: &Config, now: TsUs, draf
 }
 
 // ------------------------------------------------------------------------------------------------------------
+// Owner attachments: images and PDFs the owner attaches to a message, and what a planning round receives of them.
+
+/// An attached file: one document per upload, keyed by its id (`attachment-<32 hex>`). The bytes are in the content
+/// store under `sha256`; the document holds `draft_id`, `project`, `sha256`, `type` (the media type), `kind`
+/// (`image` or `pdf`), `size`, `name` (at most 160 characters, secrets redacted), `uploaded_by` and `created_at`.
+/// Attachments are data, never authorization.
+pub const ATTACHMENT_KIND: EntityKind = EntityKind::new("attachment");
+
+/// The most files a planning round receives.
+pub const MAX_JOB_ATTACHMENTS: usize = 12;
+/// The most bytes a planning round receives; the same budget as a review's evidence.
+pub const MAX_JOB_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+
+/// What a message and a draft's public view hold of an attachment: its details, never its bytes.
+pub fn attachment_reference(doc: &Value) -> Value {
+    let mut out = Map::new();
+    for key in ["id", "name", "type", "kind", "size", "sha256"] {
+        if let Some(value) = doc.get(key) {
+            out.insert(key.to_string(), value.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// What the upload and the details route answer: the reference, the draft and project, the uploader, and what was
+/// done with the file's metadata (`note`).
+pub fn attachment_view(doc: &Value) -> Value {
+    let mut out = match attachment_reference(doc) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    for key in ["draft_id", "project", "uploaded_by", "created_at"] {
+        if let Some(value) = doc.get(key) {
+            out.insert(key.to_string(), value.clone());
+        }
+    }
+    let pdf = doc.get("kind").and_then(Value::as_str) == Some("pdf");
+    out.insert("pdf_metadata_kept".into(), json!(pdf));
+    if let Some(kind) = doc.get("type").and_then(Value::as_str).and_then(file::Kind::from_mime) {
+        let note = match kind {
+            file::Kind::Pdf => Some(file::PDF_NOTE),
+            file::Kind::Jpeg => Some(file::JPEG_NOTE),
+            _ => None,
+        };
+        if let Some(note) = note {
+            out.insert("note".into(), json!(note));
+        }
+    }
+    Value::Object(out)
+}
+
+fn is_hex64(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Records an uploaded file whose bytes the facade already stored (it checked the type and removed a JPEG's
+/// metadata): `facts` holds `name`, `type`, `size`, `sha256` and `uploader`, which this checks again.
+pub fn attach(ctx: &mut Ctx<'_>, draft_id: &str, facts: &Doc) -> Result<Decision, Rejection> {
+    let draft = draft_of(ctx.view, draft_id)?;
+    if has(&draft, "deleted_at") {
+        return Err(Rejection::Conflict(
+            "This brainstorm is in Trash; restore it first".into(),
+        ));
+    }
+    if s(&draft, "status") == "committed" {
+        return Err(Rejection::Conflict("Committed brainstorms are immutable".into()));
+    }
+    let name = s(facts, "name");
+    if name.is_empty() || name.chars().count() > file::MAX_NAME_CHARS {
+        return bad("Invalid attachment name");
+    }
+    let mime = s(facts, "type");
+    let Some(kind) = file::Kind::from_mime(mime).filter(|k| k.mime() == mime) else {
+        return bad("Unsupported attachment type");
+    };
+    let size = facts.get("size").and_then(Value::as_u64).unwrap_or(0);
+    if !(1..=file::MAX_BYTES as u64).contains(&size) {
+        return bad("Attachment size is out of range");
+    }
+    let sha = s(facts, "sha256");
+    if !is_hex64(sha) {
+        return bad("Invalid attachment checksum");
+    }
+    let id = new_id("attachment", ctx.now, ctx.entropy);
+    let mut doc = Doc::new();
+    for (key, value) in [
+        ("id", json!(id)),
+        ("draft_id", json!(draft_id)),
+        ("project", json!(s(&draft, "project"))),
+        ("sha256", json!(sha)),
+        ("type", json!(kind.mime())),
+        ("kind", json!(kind.label())),
+        ("size", json!(size)),
+        ("name", json!(name)),
+        ("uploaded_by", json!(clip(s(facts, "uploader"), 96))),
+        ("created_at", json!(stamp(ctx.now))),
+    ] {
+        doc.insert(key.to_string(), value);
+    }
+    let view = attachment_view(&Value::Object(doc.clone()));
+    let mut decision = Decision::events(vec![fields_set(ATTACHMENT_KIND, &id, doc, vec![])]);
+    decision.reply = Reply::V1(view);
+    Ok(decision)
+}
+
+/// The references a message carries: at most [`file::MAX_PER_MESSAGE`] distinct attachments of this draft (so of its
+/// project), together at most [`MAX_JOB_ATTACHMENT_BYTES`], read from their recorded documents.
+fn message_attachments(
+    view: &dyn View,
+    draft_id: &str,
+    draft: &Doc,
+    requested: Option<&Value>,
+) -> Result<Vec<Value>, Rejection> {
+    let list = match requested {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(_) => return bad("attachments must be a list"),
+    };
+    if list.len() > file::MAX_PER_MESSAGE {
+        return bad(format!(
+            "A message can carry at most {} attachments",
+            file::MAX_PER_MESSAGE
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    let mut total = 0u64;
+    let mut out = Vec::new();
+    for item in list {
+        let id = item.as_str().filter(|id| file::is_attachment_id(id));
+        let Some(id) = id else {
+            return bad("Invalid attachment id");
+        };
+        if !seen.insert(id) {
+            return bad("An attachment can be listed once per message");
+        }
+        let doc = view.entity(ATTACHMENT_KIND, id).unwrap_or(Value::Null);
+        let same_draft = doc.get("draft_id").and_then(Value::as_str) == Some(draft_id)
+            && doc.get("project").and_then(Value::as_str) == Some(s(draft, "project"));
+        if !same_draft {
+            return bad("Attachment does not belong to this brainstorm");
+        }
+        total += doc.get("size").and_then(Value::as_u64).unwrap_or(0);
+        out.push(attachment_reference(&doc));
+    }
+    if total > MAX_JOB_ATTACHMENT_BYTES {
+        return bad("The attachments of one message may total at most 20 MB");
+    }
+    Ok(out)
+}
+
+/// The attachments of the conversation a round carries, newest message first, at most [`MAX_JOB_ATTACHMENTS`] files
+/// and [`MAX_JOB_ATTACHMENT_BYTES`] bytes, each bound to its checksum and to the message it came with; and how many
+/// older ones did not fit.
+fn job_attachments(draft: &Doc) -> (Vec<Value>, usize) {
+    let mut out: Vec<Value> = Vec::new();
+    let mut omitted = 0usize;
+    let mut bytes = 0u64;
+    let mut full = false;
+    for message in array(draft, "messages").iter().rev() {
+        let refs = message
+            .get("attachments")
+            .and_then(Value::as_array)
+            .map_or(&[][..], |a| &a[..]);
+        for reference in refs {
+            let size = reference.get("size").and_then(Value::as_u64).unwrap_or(0);
+            if full || out.len() >= MAX_JOB_ATTACHMENTS || bytes + size > MAX_JOB_ATTACHMENT_BYTES {
+                full = true;
+                omitted += 1;
+                continue;
+            }
+            bytes += size;
+            let mut item = reference.as_object().cloned().unwrap_or_default();
+            item.insert("message_id".into(), message.get("id").cloned().unwrap_or(Value::Null));
+            item.insert("role".into(), message.get("role").cloned().unwrap_or(json!("user")));
+            out.push(Value::Object(item));
+        }
+    }
+    (out, omitted)
+}
+
+// ------------------------------------------------------------------------------------------------------------
 // Writing drafts.
 
 /// The events that store `after` in place of `before`, with `updated_at` set (v1 `_put`).
@@ -1643,6 +1825,14 @@ fn queue_round(
     if has(draft, "brain_worker_id") {
         extra["brainstorm_preferred_worker"] = draft.get("brain_worker_id").cloned().unwrap_or(Value::Null);
     }
+    // The owner's files of the whole conversation, bound to their checksums; a round without any is unchanged.
+    let (attachments, omitted) = job_attachments(draft);
+    if !attachments.is_empty() {
+        extra["attachments"] = Value::Array(attachments);
+        if omitted > 0 {
+            extra["attachments_omitted"] = json!(omitted);
+        }
+    }
     put_step(events, step.id(), extra, &[]);
     draft.insert("active_job_id".into(), json!(step.id()));
     draft.insert("status".into(), json!("thinking"));
@@ -1919,7 +2109,7 @@ pub fn message(ctx: &mut Ctx<'_>, draft_id: &str, body: &Doc) -> Result<Decision
 pub fn message_with(host: &dyn Host, ctx: &mut Ctx<'_>, draft_id: &str, body: &Doc) -> Result<Decision, Rejection> {
     keys_within(
         body,
-        &["text", "answers", "revision", "idempotency_key"],
+        &["text", "answers", "revision", "attachments", "idempotency_key"],
         "Unsupported brainstorm message fields",
     )?;
     let text = bounded_text(
@@ -1947,6 +2137,9 @@ pub fn message_with(host: &dyn Host, ctx: &mut Ctx<'_>, draft_id: &str, body: &D
         if body.get("answers").is_some_and(truthy) {
             return bad("The approved plan and answers are immutable; ask a read-only question");
         }
+        if body.get("attachments").is_some_and(truthy) {
+            return bad("Files cannot be attached after the plan was approved");
+        }
         let queued = followup_queue(host, ctx, &mut draft, &text)?;
         events.extend(queued);
         put_draft(&mut events, Some(&before), &mut draft, ctx.now);
@@ -1959,7 +2152,8 @@ pub fn message_with(host: &dyn Host, ctx: &mut Ctx<'_>, draft_id: &str, body: &D
     let questions = array(&draft, "questions").to_vec();
     let answers =
         validate_answers(&questions, body.get("answers").unwrap_or(&json!({}))).map_err(Rejection::BadRequest)?;
-    if text.is_empty() && answers.is_empty() {
+    let attachments = message_attachments(ctx.view, draft_id, &before, body.get("attachments"))?;
+    if text.is_empty() && answers.is_empty() && attachments.is_empty() {
         return bad("Enter a message or answer a question");
     }
     if array(&draft, "messages").len() >= 48 {
@@ -1974,6 +2168,9 @@ pub fn message_with(host: &dyn Host, ctx: &mut Ctx<'_>, draft_id: &str, body: &D
     draft.insert("answers".into(), Value::Object(merged));
     let mut message = user_message(ctx, &text);
     message["answers"] = Value::Object(answers);
+    if !attachments.is_empty() {
+        message["attachments"] = Value::Array(attachments);
+    }
     let mut messages = array(&draft, "messages").to_vec();
     messages.push(message);
     draft.insert("messages".into(), Value::Array(messages));

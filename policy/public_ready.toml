@@ -32,6 +32,7 @@ why = "A generated lock file: registry and funding links of public npm packages,
 # (example.*, *.test, *.example, *.invalid, localhost) are always allowed and need no entry.
 [domains]
 allow = [
+  "adobe.com",
   "anthropic.com",
   "apache.org",
   "apple.com",

@@ -5,6 +5,7 @@ import { createClient, follow } from "./core/protocol.js";
 import { Store } from "./core/store.js";
 import * as shell from "./src/shell/index.js";
 import * as chat from "./src/chat/index.js";
+import * as brainstorm from "./src/brainstorm/index.js";
 import * as inbox from "./src/inbox/index.js";
 import * as board from "./src/board/index.js";
 import * as card from "./src/card/index.js";
@@ -21,7 +22,7 @@ import * as machines from "./src/machines/index.js";
 import * as settings from "./src/settings/index.js";
 
 export const AREAS = [
-  shell, chat, inbox, board, card, transcript, diff, time, landing, quota,
+  shell, chat, brainstorm, inbox, board, card, transcript, diff, time, landing, quota,
   approvals, memory, learning, campaigns, machines, settings,
 ];
 
