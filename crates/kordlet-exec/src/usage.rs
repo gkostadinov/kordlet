@@ -1040,14 +1040,19 @@ mod tests {
     /// A fake `codex` by explicit path: logs its argv and every line it reads, answers `initialize` and then asks
     /// the client for an approval, and answers the rate-limit read with `read_reply` (a line of JSON, or nothing).
     #[cfg(unix)]
+    /// A fake app server that logs every line it reads. Its approval request goes out before its `initialize` answer,
+    /// so the reader's refusal reaches it ahead of `initialized` and the read, and is logged before the read is
+    /// answered (and the reader stops it): sent after the answer, the refusal could arrive after the read's answer and
+    /// went unlogged on a busy machine (a card's Test, 2026-12-05).
     fn fake_codex(dir: &Path, read_reply: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("fake-app-server");
         let script = format!(
             "#!/bin/sh\nd=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" > \"$d/argv.log\"\n\
              while IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$d/in.log\"\n  case \"$line\" in\n    \
-             *'\"method\":\"initialize\"'*) echo '{{\"id\":0,\"result\":{{\"userAgent\":\"fake\"}}}}'; \
-             echo '{{\"id\":\"srv-1\",\"method\":\"item/commandExecution/requestApproval\",\"params\":{{}}}}' ;;\n    \
+             *'\"method\":\"initialize\"'*) \
+             echo '{{\"id\":\"srv-1\",\"method\":\"item/commandExecution/requestApproval\",\"params\":{{}}}}'; \
+             echo '{{\"id\":0,\"result\":{{\"userAgent\":\"fake\"}}}}' ;;\n    \
              *'\"method\":\"account/rateLimits/read\"'*) printf '%s\\n' '{read_reply}' ;;\n  esac\ndone\n"
         );
         std::fs::write(&bin, script).unwrap();
