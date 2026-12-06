@@ -1,0 +1,5 @@
+# Rust tests added by work package HARNESS-01 (a worker advertises a harness only when a session could find its binary: `live::resolvable` asks `kordlet_exec::probe::resolve_binary` with the configured binary and the process environment; a harness the registry does not know keeps the v1 rule), per crate.
+package = "HARNESS-01"
+
+[added]
+kordlet-cli = 6

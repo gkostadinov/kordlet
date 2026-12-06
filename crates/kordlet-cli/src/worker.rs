@@ -1344,20 +1344,42 @@ mod live {
 
     /// An executable by name on `PATH`, or by path.
     fn which(name: &str) -> Option<PathBuf> {
+        which_on(name, &std::env::var_os("PATH").unwrap_or_default())
+    }
+
+    /// An executable by name on `path`, or by path. An empty `path` (a `PATH` that is not set) finds no name.
+    fn which_on(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
         let candidate = Path::new(name);
         if candidate.components().count() > 1 {
             return candidate.is_file().then(|| candidate.to_path_buf());
         }
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path)
+        if path.is_empty() {
+            return None;
+        }
+        std::env::split_paths(path)
             .map(|dir| dir.join(name))
             .find(|p| p.is_file())
     }
 
-    /// Whether a harness enrollment names an executable this machine has (v1 `resolve_binary`). An `api-loop`
-    /// enrollment has no executable: it is offered when the worker takes its model provider
+    /// Whether a harness enrollment names an executable this machine has. A harness the registry knows is looked up
+    /// as a session looks up its binary (`kordlet_exec::probe::resolve_binary`: the configured binary, the CLI's
+    /// preferred install paths, the CLI's name on `PATH` and its fallback paths), so an enrollment is offered exactly
+    /// when a session would find the CLI. Any other harness keeps the v1 rule: the configured binary, else its name
+    /// on `PATH`. An `api-loop` enrollment has no executable: it is offered when the worker takes its model provider
     /// (`kordlet_worker::execute::agent::api_loop_route`); whether the provider answers is its route's attestation.
     pub fn resolvable(harness: &str, settings: &Value) -> bool {
+        let registry = kordlet_exec::registry::Registry::builtin();
+        let cli = registry.by_harness(harness).and_then(|spec| spec.cli.as_ref());
+        resolvable_in(harness, settings, cli, &kordlet_exec::probe::Env::current())
+    }
+
+    /// [`resolvable`] against a given CLI spec (`None`: the registry does not know the harness) and system.
+    fn resolvable_in(
+        harness: &str,
+        settings: &Value,
+        cli: Option<&kordlet_exec::registry::CliSpec>,
+        env: &kordlet_exec::probe::Env,
+    ) -> bool {
         if settings.get("enabled") == Some(&Value::Bool(false)) {
             return false;
         }
@@ -1371,7 +1393,190 @@ mod live {
             };
         }
         let configured = settings.get("binary").and_then(Value::as_str).filter(|b| !b.is_empty());
-        configured.and_then(which).or_else(|| which(harness)).is_some()
+        match cli {
+            Some(cli) => kordlet_exec::probe::resolve_binary(cli, configured, env).is_ok(),
+            None => configured
+                .and_then(|c| which_on(c, &env.path))
+                .or_else(|| which_on(harness, &env.path))
+                .is_some(),
+        }
+    }
+
+    // Fake executables in a temporary directory and an injected `Env`: neither the real `PATH`, the real home nor
+    // the developer's CLIs are consulted. `resolve_binary` also reads `STRICT_BINARY_ENV` from the process
+    // environment (only the SUT worker's child process sets it, never `cargo test`); a test that needs the lenient
+    // lookup says so and stands down when a developer has it exported.
+    #[cfg(all(test, unix))]
+    mod resolvable_tests {
+        use super::*;
+        use kordlet_exec::probe::{Env, STRICT_BINARY_ENV};
+        use kordlet_exec::registry::{CliSpec, KnownPath, Registry};
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn fake(dir: &Path, name: &str) -> PathBuf {
+            std::fs::create_dir_all(dir).unwrap();
+            let path = dir.join(name);
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+
+        fn lenient() -> bool {
+            let strict = std::env::var_os(STRICT_BINARY_ENV).is_some();
+            if strict {
+                eprintln!("{STRICT_BINARY_ENV} is set: skipping a test of the lenient lookup");
+            }
+            !strict
+        }
+
+        fn env(path: &Path, home: &Path) -> Env {
+            Env {
+                path: path.as_os_str().to_owned(),
+                home: Some(home.to_path_buf()),
+                os: "linux",
+            }
+        }
+
+        /// The built-in CLI of a harness, with a home-relative preferred install path to point into a temp dir.
+        fn spec() -> CliSpec {
+            let mut cli = Registry::builtin()
+                .by_harness("claude")
+                .and_then(|s| s.cli.clone())
+                .expect("the claude spec");
+            cli.preferred_paths = vec![KnownPath {
+                os: "linux".into(),
+                home_relative: true,
+                path: "opt/bin/fakecli".into(),
+            }];
+            cli.fallback_paths.clear();
+            cli.binary = "fakecli".into();
+            cli
+        }
+
+        #[test]
+        fn a_configured_binary_that_exists_is_resolvable() {
+            let tmp = tempfile::tempdir().unwrap();
+            let binary = fake(&tmp.path().join("elsewhere"), "my-claude");
+            let empty = tmp.path().join("empty");
+            std::fs::create_dir_all(&empty).unwrap();
+            let settings = json!({"binary": binary.to_str().unwrap()});
+            let env = env(&empty, &empty);
+            assert!(resolvable_in("claude", &settings, Some(&spec()), &env));
+            assert!(
+                !resolvable_in("claude", &json!({}), Some(&spec()), &env),
+                "only the file satisfied it"
+            );
+        }
+
+        #[test]
+        fn a_moved_configured_binary_falls_back_to_the_cli_on_path() {
+            if !lenient() {
+                return;
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let bin = tmp.path().join("bin");
+            fake(&bin, "fakecli");
+            let home = tmp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let gone = tmp.path().join("moved").join("fakecli");
+            let settings = json!({"binary": gone.to_str().unwrap()});
+            assert!(resolvable_in("claude", &settings, Some(&spec()), &env(&bin, &home)));
+            // The v1 rule found it too; with the CLI nowhere, neither does a session.
+            let empty = tmp.path().join("empty");
+            std::fs::create_dir_all(&empty).unwrap();
+            assert!(!resolvable_in("claude", &settings, Some(&spec()), &env(&empty, &home)));
+        }
+
+        #[test]
+        fn a_cli_found_only_in_a_preferred_install_path_is_resolvable() {
+            if !lenient() {
+                return;
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            fake(&home.join("opt/bin"), "fakecli");
+            let empty = tmp.path().join("empty");
+            std::fs::create_dir_all(&empty).unwrap();
+            let env = env(&empty, &home);
+            assert!(
+                resolvable_in("claude", &json!({}), Some(&spec()), &env),
+                "a session finds it too"
+            );
+            let other_os = Env { os: "macos", ..env };
+            assert!(
+                !resolvable_in("claude", &json!({}), Some(&spec()), &other_os),
+                "the path is Linux-only"
+            );
+        }
+
+        #[test]
+        fn nothing_anywhere_is_not_resolvable() {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let env = env(&tmp.path().join("no-such-dir"), &home);
+            assert!(!resolvable_in("claude", &json!({}), Some(&spec()), &env));
+            assert!(!resolvable_in(
+                "claude",
+                &json!({"binary": "nope"}),
+                Some(&spec()),
+                &env
+            ));
+            assert!(!resolvable_in("claude", &json!({"binary": ""}), Some(&spec()), &env));
+        }
+
+        #[test]
+        fn a_disabled_enrollment_is_never_resolvable() {
+            let tmp = tempfile::tempdir().unwrap();
+            let bin = tmp.path().join("bin");
+            let binary = fake(&bin, "fakecli");
+            let home = tmp.path().join("home");
+            fake(&home.join("opt/bin"), "fakecli");
+            let env = env(&bin, &home);
+            let off = json!({"enabled": false, "binary": binary.to_str().unwrap()});
+            assert!(!resolvable_in("claude", &off, Some(&spec()), &env));
+            assert!(!resolvable_in("unknown-cli", &off, None, &env));
+            let on = json!({"enabled": true, "binary": binary.to_str().unwrap()});
+            assert!(resolvable_in("claude", &on, Some(&spec()), &env));
+        }
+
+        #[test]
+        fn a_harness_the_registry_does_not_know_keeps_the_v1_rule() {
+            let tmp = tempfile::tempdir().unwrap();
+            let bin = tmp.path().join("bin");
+            fake(&bin, "unknown-cli");
+            let configured = fake(&tmp.path().join("elsewhere"), "custom");
+            let empty = tmp.path().join("empty");
+            std::fs::create_dir_all(&empty).unwrap();
+            let on_path = env(&bin, &empty);
+            let nowhere = env(&empty, &empty);
+            assert!(
+                resolvable_in("unknown-cli", &json!({}), None, &on_path),
+                "its name on PATH"
+            );
+            assert!(!resolvable_in("unknown-cli", &json!({}), None, &nowhere));
+            let by_path = json!({"binary": configured.to_str().unwrap()});
+            assert!(
+                resolvable_in("unknown-cli", &by_path, None, &nowhere),
+                "the configured path"
+            );
+            let moved = json!({"binary": tmp.path().join("moved").to_str().unwrap()});
+            assert!(
+                resolvable_in("unknown-cli", &moved, None, &on_path),
+                "v1 falls back to the name on PATH"
+            );
+            assert!(!resolvable_in("unknown-cli", &moved, None, &nowhere));
+            assert!(!resolvable_in(
+                "unknown-cli",
+                &json!({}),
+                None,
+                &Env {
+                    path: "".into(),
+                    ..nowhere
+                }
+            ));
+        }
     }
 
     /// The managed projects of the worker: what the owner approved, what is cloned, and the status reported.
