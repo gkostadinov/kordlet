@@ -29,6 +29,12 @@ use super::wtlock::{Holder, WorktreeLock};
 /// Below this much free disk a fresh checkout and its dependencies would fail with `disk_full`, so the worker
 /// claims nothing.
 pub const CLAIM_FLOOR_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// The shortest time between two pressure passes before a claim. A pass measures every kept checkout, and a card's
+/// warm worktree with a Rust build tree in it takes minutes to walk: run before every claim while the disk stayed
+/// below `min_free_bytes` (with nothing finished left to remove), it held a freshly restarted worker from claiming
+/// anything for minutes on 2026-12-06. In between, only the claim floor is checked.
+pub const PRESSURE_PASS_EVERY_US: i64 = 300 * 1_000_000;
 /// The registry field that says why a checkout is retained, when it is not uncommitted work.
 pub const RETAINED_REASON: &str = "retained_reason";
 /// [`RETAINED_REASON`] of a worktree whose `.git` no longer leads to the repository the worker made it in: no Git
@@ -883,12 +889,12 @@ impl Workspace {
         found
     }
 
-    /// Before claiming: removes finished checkouts when space is low. `capacity.disk_low` with the numbers while
-    /// another checkout would still not fit.
+    /// Before claiming: removes finished checkouts when space is low, at most once every
+    /// [`PRESSURE_PASS_EVERY_US`]. `capacity.disk_low` with the numbers while another checkout would still not fit.
     pub fn relieve_disk_pressure(&self, now: TsUs) -> Result<GcReport, FailureCode> {
         let mut report = GcReport::default();
         let min = self.cfg.min_free_bytes;
-        if self.free_or_floor(min) < min {
+        if self.free_or_floor(min) < min && self.pressure_pass_due(now) {
             report = self.gc(&GcPolicy::from_config(&self.cfg, true), now);
         }
         let free = self.free_or_floor(CLAIM_FLOOR_BYTES);
@@ -900,6 +906,16 @@ impl Workspace {
             );
         }
         Ok(report)
+    }
+
+    /// Whether a pressure pass may run at `now`; records it when it may.
+    fn pressure_pass_due(&self, now: TsUs) -> bool {
+        let mut last = self.pressure_pass.lock().unwrap_or_else(|p| p.into_inner());
+        let due = last.is_none_or(|at| now.0.saturating_sub(at.0) >= PRESSURE_PASS_EVERY_US);
+        if due {
+            *last = Some(now);
+        }
+        due
     }
 
     /// Starts the retention clock of a job's worktrees when the job ends, removes at once those with no window

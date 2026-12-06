@@ -1,0 +1,5 @@
+# Rust tests added by work package DISK-PASS-01 (the pressure pass before a claim runs at most once every five minutes, since walking a warm Rust worktree before every claim held a restarted worker from claiming for minutes), per crate.
+package = "DISK-PASS-01"
+
+[added]
+kordlet-targets = 1

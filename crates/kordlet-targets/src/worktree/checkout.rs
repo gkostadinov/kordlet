@@ -1043,6 +1043,8 @@ pub struct Workspace {
     pub(crate) registry: Registry,
     /// The enrolled projects' roots, by project id ([`Workspace::set_enrolled_roots`]).
     pub(crate) enrolled: std::sync::RwLock<BTreeMap<String, PathBuf>>,
+    /// When the last pressure pass before a claim ran ([`Workspace::relieve_disk_pressure`]).
+    pub(crate) pressure_pass: std::sync::Mutex<Option<kordlet_types::time::TsUs>>,
 }
 
 /// A prepared checkout of one attempt. Dropping it releases the worktree lock.
@@ -1140,6 +1142,7 @@ impl Workspace {
             git,
             registry,
             enrolled: std::sync::RwLock::default(),
+            pressure_pass: std::sync::Mutex::default(),
         }
     }
 
@@ -4373,6 +4376,33 @@ mod tests {
             assert_eq!(code(&low), "capacity.disk_low");
             assert_eq!(low.params["floor_bytes"], super::super::retention::CLAIM_FLOOR_BYTES);
         }
+    }
+
+    // DISK-PASS-01: under the pressure point a pass ran before every claim, and walking a warm Rust worktree took
+    // minutes each time; it now runs at most once every five minutes, and the claim floor is checked in between.
+    #[test]
+    fn the_pressure_pass_before_a_claim_runs_at_most_once_every_five_minutes() {
+        let mut rig = rig(false);
+        rig.ws.cfg.min_free_bytes = u64::MAX;
+        let path = |id: &str| rig.dir.path().join(format!("worktrees/demo/run-1/{id}-attempt-1"));
+        for id in ["f", "g"] {
+            drop(
+                rig.ws
+                    .prepare(&job(id, "implement", 1), &project(&rig), &rig.art)
+                    .unwrap(),
+            );
+        }
+        let now = kordlet_proc::clock::wall_us();
+        rig.ws.finish("f", now);
+        let _ = rig.ws.relieve_disk_pressure(now);
+        assert!(!path("f").exists(), "the first pass removes the finished checkout");
+        rig.ws.finish("g", now);
+        let _ = rig.ws.relieve_disk_pressure(TsUs(now.0 + 1_000_000));
+        assert!(path("g").is_dir(), "no second pass within five minutes");
+        let _ = rig
+            .ws
+            .relieve_disk_pressure(TsUs(now.0 + super::super::retention::PRESSURE_PASS_EVERY_US));
+        assert!(!path("g").exists(), "the next pass, five minutes on");
     }
 
     #[test]
