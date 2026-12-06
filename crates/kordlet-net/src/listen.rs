@@ -678,7 +678,12 @@ mod tests {
         let g = test_grant();
         let echo = udp_echo(SocketAddr::from(([127, 0, 0, 1], 0)), NetPolicy::new()).unwrap();
         let wait = Duration::from_secs(2);
-        assert!(crate::client::udp_round_trip(&g, echo.addr(), wait));
+        // The echo answers from its own thread, which a busy machine can leave unscheduled past one 2 s wait (a
+        // card's Test beside a build, 2026-12-06), so an open port gets five tries; a closed one never answers.
+        assert!(
+            (0..5).any(|_| crate::client::udp_round_trip(&g, echo.addr(), wait)),
+            "a datagram to the echo comes back"
+        );
         let gone = echo.addr();
         drop(echo);
         // A loopback port just freed can be taken at once by another test's socket (and a TCP connect can pick it as
