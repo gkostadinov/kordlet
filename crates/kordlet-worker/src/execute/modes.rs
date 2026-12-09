@@ -610,8 +610,10 @@ pub fn bypass_refusal(what: &str) -> String {
 
 /// The permission mode a session of `harness` and `stage` runs in on a machine in bypass mode: the harness's bypass
 /// mode (Claude Code's `bypass_permissions`, full access for Codex, omp and Paseo) for every stage, the read-only
-/// ones included; a context-only answer keeps its strict tool-free mode. `Err` for what never runs unconfined: an
-/// API-loop session and a model call's workspace.
+/// ones included; a context-only answer keeps its strict tool-free mode, and a Claude brainstorm the plan mode its
+/// CLI runs in (BRAIN-BYPASS-01: Claude Code refuses `bypass_permissions` beside the brainstorm's `--restricted`, so
+/// the driver keeps it read-only, `kordlet_exec::claude::argv::claude_mode`). `Err` for what never runs unconfined:
+/// an API-loop session and a model call's workspace.
 pub fn machine_permission_mode(harness: &str, stage: &str) -> Result<String, String> {
     if default_permission_mode(harness).is_none() {
         return Err("Unsupported permission harness".into());
@@ -624,6 +626,9 @@ pub fn machine_permission_mode(harness: &str, stage: &str) -> Result<String, Str
     }
     if stage == "evidence_answer" {
         return Ok(if harness == "claude" { "plan" } else { "read_only" }.into());
+    }
+    if stage == "brainstorm" && harness == "claude" {
+        return Ok("plan".into());
     }
     Ok(match harness {
         "claude" => "bypass_permissions",
@@ -2640,9 +2645,15 @@ mod tests {
             (imported.layer, imported.mode),
             (SandboxLayer::None, SandboxMode::ReadOnly)
         );
-        // The permission modes: every harness's bypass mode for every stage, nothing for the API loop or a model call.
+        // The permission modes: every harness's bypass mode for every stage, nothing for the API loop or a model call;
+        // a Claude brainstorm stays in the plan mode (BRAIN-BYPASS-01).
         for stage in ["plan", "implement", "review", "answer", "brainstorm"] {
-            assert_eq!(machine_permission_mode("claude", stage).unwrap(), "bypass_permissions");
+            let claude = if stage == "brainstorm" {
+                "plan"
+            } else {
+                "bypass_permissions"
+            };
+            assert_eq!(machine_permission_mode("claude", stage).unwrap(), claude, "{stage}");
             for harness in ["codex", "omp", "paseo"] {
                 assert_eq!(
                     machine_permission_mode(harness, stage).unwrap(),

@@ -70,6 +70,19 @@ pub fn session_mode(stage: &str, requested: SandboxMode, machine_bypass: bool) -
     }
 }
 
+/// The mode a Claude Code session runs in: [`session_mode`], except that a brainstorm stays read-only on a machine in
+/// bypass mode too. A brainstorm's isolation passes `--restricted`, and the CLI refuses `bypassPermissions` there
+/// ("bypassPermissions not supported in restricted mode", 2.1.312 and 2.1.337 alike): from RUN-MODE-01 on, every
+/// Claude brainstorm on a bypass machine ended before its first model call (BRAIN-BYPASS-01). A brainstorm gets only
+/// Read, Grep and Glob, so the plan mode takes nothing from it.
+pub fn claude_mode(stage: &str, requested: SandboxMode, machine_bypass: bool) -> SandboxMode {
+    if stage == "brainstorm" {
+        effective_mode(stage, requested)
+    } else {
+        session_mode(stage, requested, machine_bypass)
+    }
+}
+
 /// v1's `--json-schema` text for a plan: `json.dumps(adapters._plan_schema(), separators=(",", ":"))`, byte for byte.
 pub const V1_PLAN_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"properties":{"summary":{"type":"string","maxLength":2000},"tasks":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"title":{"type":"string","minLength":1,"maxLength":240},"prompt":{"type":"string","minLength":1,"maxLength":12000},"harness":{"enum":["codex","claude"]},"depends_on":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12},"requirements":{"type":"object","additionalProperties":false,"properties":{"worker_id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"machines":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12},"capabilities":{"type":"array","items":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},"maxItems":12}}}},"required":["id","title","prompt","harness","depends_on"]},"minItems":1,"maxItems":12}},"required":["summary","tasks"]}"#;
 /// v1's `--json-schema` text for a review verdict: `json.dumps(adapters._review_schema(), separators=(",", ":"))`.
@@ -212,7 +225,7 @@ pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
     if stage == "brainstorm" && !spec.args.is_empty() {
         return refuse("Brainstorm isolation does not accept additional harness arguments");
     }
-    let mode = session_mode(stage, spec.sandbox, spec.machine_bypass);
+    let mode = claude_mode(stage, spec.sandbox, spec.machine_bypass);
     let mut argv: Vec<String> = vec!["-p".into()];
     if let Some(resume) = spec.resume {
         argv.extend(["--resume".into(), resume.to_string()]);
@@ -398,7 +411,8 @@ mod tests {
     }
 
     // RUN-MODE-01: on a machine in bypass mode every stage the worker runs unconfined gets `bypassPermissions`: a plan,
-    // review or answer every tool (its schema kept), a brainstorm its isolation; a context-only answer stays pinned.
+    // review or answer every tool (its schema kept); a brainstorm keeps its isolation in the plan mode
+    // (BRAIN-BYPASS-01: the CLI refuses `bypassPermissions` beside `--restricted`); a context-only answer stays pinned.
     #[test]
     fn a_bypass_machine_runs_read_only_stages_with_bypass_permissions() {
         let schema = serde_json::json!({"type": "object"});
@@ -407,10 +421,13 @@ mod tests {
             s.schema = Some(&schema);
             s.machine_bypass = true;
             let argv = build(&s).unwrap();
-            assert!(
-                argv.windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]),
-                "{stage}"
-            );
+            let expected = if stage == "brainstorm" {
+                "plan"
+            } else {
+                "bypassPermissions"
+            };
+            assert!(argv.windows(2).any(|w| w == ["--permission-mode", expected]), "{stage}");
+            assert_eq!(argv.iter().filter(|a| *a == "--permission-mode").count(), 1, "{stage}");
             assert_eq!(
                 argv.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]),
                 stage == "brainstorm",
@@ -431,6 +448,41 @@ mod tests {
         let mut evidence = spec("evidence_answer");
         evidence.machine_bypass = true;
         assert_eq!(build(&evidence).unwrap(), build(&spec("evidence_answer")).unwrap());
+    }
+
+    // BRAIN-BYPASS-01: no argv carries `--restricted` beside `bypassPermissions`, which the CLI refuses at start, on
+    // any machine and for any requested mode; a brainstorm keeps its isolation flags and runs in the plan mode.
+    #[test]
+    fn restricted_mode_never_meets_bypass_permissions() {
+        for stage in ["plan", "implement", "review", "answer", "brainstorm", "evidence_answer"] {
+            for sandbox in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite, SandboxMode::Bypass] {
+                for machine_bypass in [false, true] {
+                    let mut s = spec(stage);
+                    s.sandbox = sandbox;
+                    s.machine_bypass = machine_bypass;
+                    let argv = build(&s).unwrap();
+                    let restricted = argv.iter().any(|a| a == "--restricted");
+                    let bypass = argv.iter().any(|a| a == "bypassPermissions");
+                    assert!(
+                        !(restricted && bypass),
+                        "{stage} {sandbox:?} {machine_bypass}: {argv:?}"
+                    );
+                    if stage == "brainstorm" {
+                        assert!(restricted, "{stage} {sandbox:?} {machine_bypass}");
+                        assert!(argv.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            claude_mode("brainstorm", SandboxMode::Bypass, true),
+            SandboxMode::ReadOnly
+        );
+        assert_eq!(claude_mode("plan", SandboxMode::Bypass, true), SandboxMode::Bypass);
+        assert_eq!(
+            session_mode("brainstorm", SandboxMode::Bypass, true),
+            SandboxMode::Bypass
+        );
     }
 
     #[test]

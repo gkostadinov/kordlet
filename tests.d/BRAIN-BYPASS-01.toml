@@ -1,0 +1,7 @@
+# Rust tests added by work package BRAIN-BYPASS-01 (a Claude brainstorm stays in the plan mode on a machine in bypass
+# mode, since the CLI refuses `bypassPermissions` beside `--restricted`; a CLI that refuses to start fails with its own
+# `Error:` line as a runtime failure instead of a stream that stopped early, which read as a network problem), per crate.
+package = "BRAIN-BYPASS-01"
+
+[added]
+kordlet-exec = 3

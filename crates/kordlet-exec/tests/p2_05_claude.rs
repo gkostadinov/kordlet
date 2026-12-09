@@ -140,6 +140,18 @@ async fn run_to_end(exec: &mut ClaudeCli, spec: SessionSpec) -> Vec<ExecEvent> {
     out
 }
 
+/// The failure a session ends in; it panics when the session ends any other way.
+async fn first_failure(exec: &mut ClaudeCli, spec: SessionSpec) -> kordlet_types::FailureCode {
+    let events = run_to_end(exec, spec).await;
+    events
+        .iter()
+        .find_map(|e| match e {
+            ExecEvent::Failure(code) => Some(code.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no failure: {events:?}"))
+}
+
 /// A clock whose continuous time moves 30 ms at every look, so every delta of a scripted stream is due.
 struct Ticking(std::sync::atomic::AtomicU64);
 
@@ -1195,6 +1207,58 @@ cat >/dev/null
             let failure = failure.expect("the breach is a failure");
             assert_eq!(failure.params.get("diagnostic_source"), Some(&Value::from("isolation")));
             assert_eq!(failure.params.get("diagnostic_category"), Some(&Value::from("runtime")));
+        }
+
+        /// BRAIN-BYPASS-01: a CLI that refuses its arguments says so in one `Error:` line on stderr and exits before
+        /// any stream event. The session fails as a runtime failure carrying that line, not as a stream that stopped
+        /// early (which v1's table files under `network`); the stream-json fallback to the per-turn CLI, which refuses
+        /// the same way, keeps it.
+        #[tokio::test]
+        async fn a_cli_that_refuses_to_start_fails_with_its_own_error_line() {
+            let bin = bin_dir();
+            let refusal = || Scripted {
+                stdout: Vec::new(),
+                stderr: b"Error: bypassPermissions not supported in restricted mode\n".to_vec(),
+                result: ok_result(1),
+            };
+            let runner = Arc::new(ScriptedRunner::new([refusal(), refusal()]));
+            let mut exec = ClaudeCli::new(options(bin.path(), runner, stream_config()));
+            let failure = first_failure(&mut exec, SessionSpec::new("brainstorm", std::env::temp_dir(), "q")).await;
+            assert_eq!(failure.full_code(), "env.runtime_error", "{failure:?}");
+            assert_eq!(failure.params.get("diagnostic_category"), Some(&Value::from("runtime")));
+            assert_eq!(failure.params.get("diagnostic_source"), Some(&Value::from("stderr")));
+            assert_eq!(
+                failure.params.get("diagnostic_message"),
+                Some(&Value::from(
+                    "Error: bypassPermissions not supported in restricted mode"
+                ))
+            );
+        }
+
+        /// Stderr stays private once the session ran: an `Error:` line after the first stream event may be a tool's
+        /// output, and a line before it that is not the CLI's `Error:` is not published either. Both sessions end as
+        /// the stream that stopped early they are.
+        #[tokio::test]
+        async fn stderr_after_the_first_event_or_without_error_is_not_published() {
+            let bin = bin_dir();
+            let after_init = Scripted {
+                stdout: b"{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\",\"model\":\"fake\"}\n"
+                    .to_vec(),
+                stderr: b"Error: private tool output\n".to_vec(),
+                result: ok_result(1),
+            };
+            let noise = Scripted {
+                stdout: Vec::new(),
+                stderr: b"some private warning\n".to_vec(),
+                result: ok_result(1),
+            };
+            for run in [after_init, noise] {
+                let runner = Arc::new(ScriptedRunner::new([run]));
+                let mut exec = ClaudeCli::new(options(bin.path(), runner, config()));
+                let failure = first_failure(&mut exec, SessionSpec::new("brainstorm", std::env::temp_dir(), "q")).await;
+                assert_eq!(failure.params.get("diagnostic_message"), None, "{failure:?}");
+                assert_ne!(failure.full_code(), "env.runtime_error", "{failure:?}");
+            }
         }
 
         proptest! {

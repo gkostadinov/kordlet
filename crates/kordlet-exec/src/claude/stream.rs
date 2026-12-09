@@ -330,6 +330,8 @@ struct Core {
     total_usage: BTreeMap<String, f64>,
     diagnostic: Option<(String, String)>,
     stderr_diagnostic: Option<(String, String)>,
+    /// The CLI's own `Error: ...` line, said on stderr before any stream event ([`startup_refusal`]).
+    startup_error: Option<String>,
     api_key_source: Option<String>,
     events_seen: u64,
     evidence_violation: bool,
@@ -1038,6 +1040,14 @@ impl Core {
         {
             self.stderr_diagnostic = Some((line.chars().take(4000).collect(), "stderr".into()));
         }
+        // Before the first stream event nothing has run, so an `Error:` line is the CLI's own refusal to start.
+        let trimmed = line.trim();
+        if self.events_seen == 0
+            && self.startup_error.is_none()
+            && trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("error:"))
+        {
+            self.startup_error = Some(trimmed.chars().take(4000).collect());
+        }
     }
 
     /// A steer from the owner (`send`), or with `note` a note from Kordlet (`note`): the latter only into a live
@@ -1121,12 +1131,25 @@ impl Core {
     /// The failure of a finished session, from what the stream said and how the process ended.
     fn failure(&self, run: &Result<RunResult, RunError>, map: &dyn FailureMap) -> FailureCode {
         let secrets = self.secrets_ref();
+        let diagnostic = self.diagnostic.as_ref().or(self.stderr_diagnostic.as_ref());
+        // What the stream or a recognised stderr line said comes first; a refusal counts only when nothing ran.
+        if diagnostic.is_none()
+            && !self.owner_cancelled
+            && !self.evidence_violation
+            && !self.failed
+            && !self.finished
+            && self.events_seen == 0
+            && let Some(line) = &self.startup_error
+            && let Some(refusal) = startup_refusal(line, run, &secrets)
+        {
+            return refusal;
+        }
         failure_for(
             &FailureFacts {
                 secrets: &secrets,
                 owner_cancelled: self.owner_cancelled,
                 evidence_violation: self.evidence_violation,
-                diagnostic: self.diagnostic.as_ref().or(self.stderr_diagnostic.as_ref()),
+                diagnostic,
                 failed: self.failed,
                 finished: self.finished,
             },
@@ -1254,6 +1277,31 @@ pub(crate) fn failure_for(
     }
 }
 
+/// The failure of a CLI that refused to start (BRAIN-BYPASS-01). Claude Code checks its arguments before it reads
+/// anything and exits non-zero with one `Error: ...` line on stderr, such as "bypassPermissions not supported in
+/// restricted mode". Its text matches no category, so it was dropped and the session read as a stream that stopped
+/// early, which v1's table files under `network`: the card blamed the network for what the CLI had said. `line` is
+/// the CLI's own (said before the first stream event, so no tool ran); it is published bounded and redacted, as a
+/// runtime failure, which the controller retries and fails over like the network failure it replaces. `None` when
+/// the process did not end with a plain non-zero exit (a timeout, an output limit, a stop or a spawn failure keeps
+/// its own failure).
+pub(crate) fn startup_refusal(line: &str, run: &Result<RunResult, RunError>, secrets: &[&str]) -> Option<FailureCode> {
+    let refused = matches!(run, Ok(r) if !r.timed_out
+        && !r.stdout_truncated
+        && !r.stderr_truncated
+        && r.exit_code.is_some_and(|c| c != 0));
+    if !refused {
+        return None;
+    }
+    let d = diagnose(line, "stderr", secrets)?;
+    Some(
+        code(FailureClass::Env, "runtime_error")
+            .with_param("diagnostic_category", "runtime")
+            .with_param("diagnostic_message", d.message.as_str())
+            .with_param("diagnostic_source", "stderr"),
+    )
+}
+
 /// Whether the process ended the way a good turn ends: exit code 0, or stopped by the runner after the terminal
 /// result (`completed_cleanup`). The second value says which.
 pub(crate) fn exit_ok(run: &Result<RunResult, RunError>, terminal_reported: bool) -> (bool, bool) {
@@ -1357,7 +1405,7 @@ impl ClaudeCli {
         {
             return Some("Only a provider session of a steerable stage can be resumed".into());
         }
-        let mode = argv::session_mode(&spec.stage, spec.sandbox, spec.machine_bypass);
+        let mode = argv::claude_mode(&spec.stage, spec.sandbox, spec.machine_bypass);
         if !self.spec.supports_sandbox(mode) {
             return Some("the requested sandbox mode is not supported".into());
         }
@@ -1461,7 +1509,7 @@ impl Executor for ClaudeCli {
                 .map_err(|_| code(FailureClass::Env, "tool_missing"))?;
             let program = native_launcher(&binary, &cli.binary, cfg.binary.is_some(), cfg!(windows))?;
             let stage = spec.stage.clone();
-            let mode = argv::session_mode(&stage, spec.sandbox, spec.machine_bypass);
+            let mode = argv::claude_mode(&stage, spec.sandbox, spec.machine_bypass);
             // The probes: a context-only answer and brainstorming fail closed before any model call.
             let runner = &*self.opts.probes;
             match stage.as_str() {
@@ -1569,6 +1617,7 @@ impl Executor for ClaudeCli {
                 total_usage: BTreeMap::new(),
                 diagnostic: None,
                 stderr_diagnostic: None,
+                startup_error: None,
                 api_key_source: None,
                 events_seen: 0,
                 evidence_violation: false,
@@ -2021,6 +2070,8 @@ impl Core {
         self.remote_request = None;
         self.awaiting_us = None;
         self.outstanding.clear();
+        // A refusal is the line of the process that said it: the per-turn fallback says its own or none.
+        self.startup_error = None;
         if transport == Transport::Exec {
             self.session_id = self.session_id.clone().filter(|s| valid_session_id(s));
         }
