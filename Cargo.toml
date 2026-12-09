@@ -57,8 +57,8 @@ url = "=2.5.9"
 rusqlite = { version = "=0.41.1", features = ["bundled", "backup"] }
 
 # Serialisation and schemas.
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 toml = "=1.2.1"
 schemars = "=1.2.3"
 utoipa = "=6.0.0"
