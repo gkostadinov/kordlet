@@ -1368,6 +1368,180 @@ mod brainstorm {
         );
     }
 
+    /// The whole view, to show that a refusal changed nothing: no event was applied and no receipt was stored.
+    fn snapshot(world: &World) -> String {
+        format!("{:?}", world.view)
+    }
+
+    fn in_trash() -> Result<(), Rejection> {
+        Err(Rejection::Conflict(
+            "This brainstorm is in Trash; restore it first".into(),
+        ))
+    }
+
+    fn revision_of(world: &World, id: &str) -> Value {
+        world.draft(id)["revision"].clone()
+    }
+
+    #[test]
+    fn a_draft_in_trash_takes_no_edit_message_upload_or_commit_until_it_is_restored() {
+        let mut world = World::new();
+        let id = text(&world.create(json!({})), "id");
+        world.finish_round(&id, ready_value());
+        // A settings save the owner made before moving the draft to Trash.
+        let settings = map(json!({"autopilot": true, "revision": 1, "idempotency_key": "before"}));
+        let accepted = world
+            .decide(|host, ctx| bs::update_with(host, ctx, &id, &settings))
+            .expect("saved");
+        world
+            .decide(|host, ctx| bs::delete_with(host, ctx, &id, &owner()))
+            .expect("deleted");
+        assert_eq!(
+            text(&world.draft(&id), "status"),
+            "ready",
+            "outside Trash every request below would be accepted"
+        );
+        let revision = revision_of(&world, &id);
+        let edit = map(json!({"title": "Renamed", "revision": revision, "idempotency_key": "edit"}));
+        let say = map(json!({"text": "One more thing", "revision": revision, "idempotency_key": "say"}));
+        let commit = map(json!({"revision": revision, "idempotency_key": "commit"}));
+        // A stale revision would be another conflict: Trash is named before any check of the draft's state.
+        let stale = map(json!({"plan": plan(), "revision": 0, "idempotency_key": "stale"}));
+        let facts = map(
+            json!({"name": "shot.png", "type": "image/png", "size": 1234, "sha256": "ab".repeat(32),
+            "uploader": "operator"}),
+        );
+        let before = snapshot(&world);
+        for (action, refused) in [
+            (
+                "update",
+                world
+                    .decide(|host, ctx| bs::update_with(host, ctx, &id, &edit))
+                    .map(|_| ()),
+            ),
+            (
+                "stale update",
+                world
+                    .decide(|host, ctx| bs::update_with(host, ctx, &id, &stale))
+                    .map(|_| ()),
+            ),
+            (
+                "message",
+                world
+                    .decide(|host, ctx| bs::message_with(host, ctx, &id, &say))
+                    .map(|_| ()),
+            ),
+            (
+                "commit",
+                world
+                    .decide(|host, ctx| bs::commit_with(host, ctx, &id, &commit, &owner()))
+                    .map(|_| ()),
+            ),
+            (
+                "attach",
+                world.decide(|_, ctx| bs::attach(ctx, &id, &facts)).map(|_| ()),
+            ),
+        ] {
+            assert_eq!(refused, in_trash(), "{action}");
+        }
+        assert_eq!(
+            snapshot(&world),
+            before,
+            "a refusal journals nothing and stores no receipt"
+        );
+        assert_eq!(card_count(&world), 0);
+        // The save accepted before the delete replays its receipt and changes nothing.
+        let replay = world
+            .decide(|host, ctx| bs::update_with(host, ctx, &id, &settings))
+            .expect("a replay");
+        assert!(replay.events.is_empty() && replay.idem.is_none());
+        assert_eq!(public_of(&replay), public_of(&accepted));
+        // Restored, the draft takes the same requests again; a refused key was never spent.
+        world
+            .decide(|host, ctx| bs::restore_with(host, ctx, &id, &owner()))
+            .expect("restored");
+        let renamed = world
+            .decide(|host, ctx| bs::update_with(host, ctx, &id, &edit))
+            .expect("edited");
+        assert_eq!(public_of(&renamed)["title"], "Renamed");
+        let say =
+            map(json!({"text": "One more thing", "revision": revision_of(&world, &id), "idempotency_key": "say"}));
+        let said = world
+            .decide(|host, ctx| bs::message_with(host, ctx, &id, &say))
+            .expect("messaged");
+        assert_eq!(public_of(&said)["status"], "thinking");
+        assert_eq!(step_ids(&world).len(), 2, "the message starts a new round");
+        world.finish_round(&id, ready_value());
+        let commit = map(json!({"revision": revision_of(&world, &id), "idempotency_key": "commit"}));
+        let committed = world
+            .decide(|host, ctx| bs::commit_with(host, ctx, &id, &commit, &owner()))
+            .expect("committed");
+        assert_eq!(public_of(&committed)["draft"]["status"], "committed");
+        assert_eq!(card_count(&world), 2);
+    }
+
+    #[test]
+    fn a_failed_round_in_trash_is_not_retried_until_the_draft_is_restored() {
+        let mut world = World::new();
+        let id = text(&world.create(json!({})), "id");
+        world.host.script.category = "code".into();
+        world.fail_round(
+            &id,
+            json!({"ok": false, "summary": "Unknown planning failure"}),
+            json!({}),
+        );
+        assert_eq!(text(&world.draft(&id), "status"), "blocked");
+        world
+            .decide(|host, ctx| bs::delete_with(host, ctx, &id, &owner()))
+            .expect("deleted");
+        let body = map(json!({"revision": revision_of(&world, &id), "idempotency_key": "owner-retry"}));
+        let before = snapshot(&world);
+        assert_eq!(
+            world
+                .decide(|host, ctx| bs::retry_with(host, ctx, &id, &body, &owner()))
+                .map(|_| ()),
+            in_trash()
+        );
+        assert_eq!(snapshot(&world), before, "no round, no receipt");
+        assert_eq!(step_ids(&world).len(), 1);
+        // Only the owner may retry, and that is said before anything about the draft.
+        let for_brain = ActionContext {
+            task: true,
+            ..ActionContext::default()
+        };
+        assert_eq!(
+            world
+                .decide(|host, ctx| bs::retry_with(host, ctx, &id, &body, &for_brain))
+                .map(|_| ())
+                .unwrap_err(),
+            Rejection::Forbidden("Only the owner may explicitly retry a failed planning round".into())
+        );
+        world
+            .decide(|host, ctx| bs::restore_with(host, ctx, &id, &owner()))
+            .expect("restored");
+        let retried = world
+            .decide(|host, ctx| bs::retry_with(host, ctx, &id, &body, &owner()))
+            .expect("retried");
+        assert_eq!(public_of(&retried)["status"], "thinking");
+        assert_eq!(step_ids(&world).len(), 2, "the retry is a new round");
+    }
+
+    #[test]
+    fn a_committed_draft_in_trash_takes_no_followup_question_until_it_is_restored() {
+        let (mut world, id, _) = committed_world(json!({"projects": {"demo": {"allowed_harnesses": ["codex"]}}}));
+        world
+            .decide(|host, ctx| bs::delete_with(host, ctx, &id, &owner()))
+            .expect("deleted");
+        let before = snapshot(&world);
+        assert_eq!(ask(&mut world, &id, "status", "ask").map(|_| ()), in_trash());
+        assert_eq!(snapshot(&world), before);
+        world
+            .decide(|host, ctx| bs::restore_with(host, ctx, &id, &owner()))
+            .expect("restored");
+        let answered = ask(&mut world, &id, "status", "ask").expect("answered");
+        assert_eq!(answered["status"], "committed");
+    }
+
     #[test]
     fn a_committed_draft_answers_status_from_its_records_without_new_work() {
         let (mut world, id, _) = committed_world(json!({"projects": {"demo": {"allowed_harnesses": ["codex"]}}}));

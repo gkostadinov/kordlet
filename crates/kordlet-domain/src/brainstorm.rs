@@ -46,6 +46,10 @@
 //!   caller that skips the result check cannot leave a draft thinking behind a finished step.
 //! - **The tick and an invalid answer-worker id.** v1 raises from `identifier()` in the settle pass, which stops the
 //!   whole pass; the tick here skips that answer and settles the others. The question path refuses, as v1 does.
+//! - **A draft in Trash.** v1's `update`, `message`, `retry` and `commit` never look at `deleted_at`, so a deleted
+//!   draft could still be messaged, edited, retried and added to To do. Here they refuse it, as `attach` does, with
+//!   "This brainstorm is in Trash; restore it first", until the owner restores it. A request accepted before the
+//!   delete still replays its receipt: its key is looked up before the draft is read, and the replay starts no work.
 
 use std::collections::BTreeSet;
 
@@ -1369,11 +1373,7 @@ fn is_hex64(text: &str) -> bool {
 /// metadata): `facts` holds `name`, `type`, `size`, `sha256` and `uploader`, which this checks again.
 pub fn attach(ctx: &mut Ctx<'_>, draft_id: &str, facts: &Doc) -> Result<Decision, Rejection> {
     let draft = draft_of(ctx.view, draft_id)?;
-    if has(&draft, "deleted_at") {
-        return Err(Rejection::Conflict(
-            "This brainstorm is in Trash; restore it first".into(),
-        ));
-    }
+    not_in_trash(&draft)?;
     if s(&draft, "status") == "committed" {
         return Err(Rejection::Conflict("Committed brainstorms are immutable".into()));
     }
@@ -1612,6 +1612,18 @@ fn editable(view: &dyn View, draft: &Doc, body: &Doc) -> Result<(), Rejection> {
     }
     if job_active(view, draft).is_some() {
         return Err(Rejection::Conflict("Wait for the current main-brain round".into()));
+    }
+    Ok(())
+}
+
+/// A draft in Trash takes no work until the owner restores it: no upload, message, plan or settings edit, retry or
+/// commit (a flagged difference from v1, see the module documentation). Each action checks it right after reading
+/// the draft, so no other refusal of the draft's state comes first.
+fn not_in_trash(draft: &Doc) -> Result<(), Rejection> {
+    if has(draft, "deleted_at") {
+        return Err(Rejection::Conflict(
+            "This brainstorm is in Trash; restore it first".into(),
+        ));
     }
     Ok(())
 }
@@ -2047,6 +2059,7 @@ pub fn update_with(host: &dyn Host, ctx: &mut Ctx<'_>, draft_id: &str, body: &Do
         return Ok(replayed(prior));
     }
     let before = draft_of(ctx.view, draft_id)?;
+    not_in_trash(&before)?;
     editable(ctx.view, &before, body)?;
     let mut draft = before.clone();
     if let Some(plan) = body.get("plan") {
@@ -2124,6 +2137,7 @@ pub fn message_with(host: &dyn Host, ctx: &mut Ctx<'_>, draft_id: &str, body: &D
         return Ok(replayed(prior));
     }
     let before = draft_of(ctx.view, draft_id)?;
+    not_in_trash(&before)?;
     let mut draft = before.clone();
     let mut events = Vec::new();
     if s(&draft, "status") == "committed" {
@@ -2288,6 +2302,7 @@ pub fn retry_with(
         return Ok(replayed(prior));
     }
     let before = draft_of(ctx.view, draft_id)?;
+    not_in_trash(&before)?;
     editable(ctx.view, &before, body)?;
     let previous = failed_round(ctx.view, &before);
     if let Some(reason) = retry_reason(ctx.view, ctx.config, ctx.now, &before, previous.as_ref()) {
@@ -2370,6 +2385,7 @@ pub fn commit_with(
         return Ok(replayed(prior));
     }
     let before = draft_of(ctx.view, draft_id)?;
+    not_in_trash(&before)?;
     editable(ctx.view, &before, body)?;
     if let Some(reason) = ready_reason(ctx.view, &before) {
         return bad(reason);

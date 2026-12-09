@@ -1,0 +1,7 @@
+# Rust tests added by work package BRAINSTORM-TRASH-01 (a brainstorm draft in Trash refuses plan and settings edits,
+# messages, follow-up questions, uploads, retries and the commit with the same conflict `attach` gave, until the owner
+# restores it; a request accepted before the delete still replays its receipt), per crate.
+package = "BRAINSTORM-TRASH-01"
+
+[added]
+kordlet-domain = 3
