@@ -33,6 +33,24 @@
 .bs-fault:empty { display: none; }
 .bs-fault { margin: 0; }
 
+/* Moving a draft to Trash, after a confirmation in place, and restoring it from Trash. */
+.bs-list-head { display: flex; justify-content: flex-end; margin-bottom: var(--space-2); }
+.bs-trash-toggle, .bs-delete, .bs-restore { padding: 2px var(--space-3); font-size: var(--font-size-sm); }
+.bs-trash-toggle[aria-pressed="true"] { border-color: var(--accent); background: var(--running-bg); }
+.bs-trash-item { display: grid; gap: 2px; padding: var(--space-2) var(--space-4); background: var(--surface);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-md); }
+.bs-trash-item .bs-restore { justify-self: start; margin-top: var(--space-1); }
+.bs-trash-note[hidden] { display: none; }
+.bs-head-actions { margin-left: auto; display: flex; gap: var(--space-2); }
+.bs-delete { color: var(--failed); }
+.bs-delete:hover { border-color: var(--failed); background: var(--failed-bg); }
+.bs-confirm { display: grid; gap: var(--space-2); padding: var(--space-3); background: var(--failed-bg);
+  border: 1px solid var(--failed); border-radius: var(--radius-md); }
+.bs-confirm[hidden] { display: none; }
+.bs-confirm > p { margin: 0; }
+.bs-confirm-buttons { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.bs-confirm-delete { background: var(--failed); border-color: var(--failed); color: var(--on-ink); }
+
 /* Attachments being written. */
 .att-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .att-attach { display: inline-flex; align-items: center; gap: var(--space-2); }

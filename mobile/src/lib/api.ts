@@ -48,7 +48,7 @@ export class ApiClient {
     path: string,
     method: "GET" | "POST" | "DELETE" = "GET",
     body?: unknown,
-    query?: { project: string; cursor?: string; limit?: number; history?: boolean; q?: string },
+    query?: { project: string; cursor?: string; limit?: number; history?: boolean; q?: string; deleted?: boolean },
   ): Promise<T> {
     if (!path.startsWith("/api/v1/") || /[?#]/.test(path))
       throw new Error("Unsupported controller request.");
@@ -62,6 +62,7 @@ export class ApiClient {
         if (query.limit !== undefined) endpoint.searchParams.set("limit", String(query.limit));
         if (query.history !== undefined) endpoint.searchParams.set("history", query.history ? "1" : "0");
         if (query.q) endpoint.searchParams.set("q", query.q.trim().slice(0, 200));
+        if (query.deleted) endpoint.searchParams.set("deleted", "1");
       }
       const response = await this.transport(endpoint.toString(), {
         method,
@@ -216,6 +217,10 @@ export class ApiClient {
   trash = (project: string) => this.request<{ cards: BoardCard[]; total: number }>("/api/v1/trash", "GET", undefined, { project });
   deleteCard = (id: string, key: string) => this.request<BoardCard>(`/api/v1/cards/${encodeURIComponent(id)}/delete`, "POST", { idempotency_key: key });
   restoreCard = (id: string, key: string) => this.request<BoardCard>(`/api/v1/cards/${encodeURIComponent(id)}/restore`, "POST", { idempotency_key: key });
+  /** A project's brainstorms, or with `deleted` the ones in its Trash. */
+  brainstorms = (project: string, deleted = false) => this.request<{ drafts: BrainstormDraft[] }>("/api/v1/brainstorms", "GET", undefined, { project, deleted });
+  deleteBrainstorm = (id: string, key: string) => this.request<{ draft: BrainstormDraft }>(`/api/v1/brainstorms/${encodeURIComponent(id)}/delete`, "POST", { idempotency_key: key });
+  restoreBrainstorm = (id: string, key: string) => this.request<{ draft: BrainstormDraft }>(`/api/v1/brainstorms/${encodeURIComponent(id)}/restore`, "POST", { idempotency_key: key });
   configureCardCI = (id: string, ci_autofix: boolean) => this.request<BoardCard>(`/api/v1/cards/${encodeURIComponent(id)}`, "POST", { ci_autofix });
   commitBrainstorm = (id: string, revision: number, key: string) => this.request<{ draft: BrainstormDraft; created_cards: BoardCard[]; idempotent?: boolean }>(`/api/v1/brainstorms/${encodeURIComponent(id)}/commit`, "POST", { revision, idempotency_key: key });
   cancel = (id: string) =>

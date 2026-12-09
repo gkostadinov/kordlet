@@ -1,11 +1,13 @@
 // Brainstorms: the drafts, and one draft as a conversation with the lead agent. A reply can carry attachments (PNG,
 // JPEG, WebP and GIF images and PDFs): they are added by paste, drag and drop or the file picker, upload as soon as
-// they are added, and go with the message as `attachments: [id, ...]`. Over `/api/v1/brainstorms`.
+// they are added, and go with the message as `attachments: [id, ...]`. The owner can move a draft to Trash, after a
+// confirmation, and restore it from Trash. Over `/api/v1/brainstorms`.
 
 import { renderMarkdown } from "../../core/markdown.js";
 import { newKey } from "../../core/protocol.js";
 import { el, region, toast } from "../shell/index.js";
 import { MAX_ATTACHMENTS, MAX_BYTES, formatSize } from "./attachments.js";
+import { DELETE_CONFIRM, createLifecycle, isDeleted, listPath } from "./lifecycle.js";
 import { createBlobCache, renderSent } from "./sent.js";
 import { createTray } from "./tray.js";
 
@@ -13,6 +15,7 @@ import { createTray } from "./tray.js";
 
 /** The words of a draft's status. @param {any} draft */
 export function statusText(draft) {
+  if (isDeleted(draft)) return "In Trash";
   if (isThinking(draft)) return "The lead agent is replying";
   return (
     /** @type {Record<string, string>} */ ({
@@ -41,6 +44,15 @@ function clock(iso) {
   return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+/** When a draft went to Trash, in words. @param {any} draft */
+export function deletedText(draft) {
+  const d = new Date(String(draft?.deleted_at ?? ""));
+  return Number.isNaN(d.getTime()) ? "Deleted" : `Deleted ${d.toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}`;
+}
+
+/** @param {unknown} e */
+const words = (e) => (e instanceof Error ? e.message : String(e));
+
 /** @param {App} app */
 export function register(app) {
   const host = region(app, "brainstorm");
@@ -57,15 +69,66 @@ export function register(app) {
   const cache = createBlobCache();
   /** @type {null | ReturnType<typeof setInterval>} */
   let timer = null;
+  /** Whether the list shows Trash instead of the drafts. */
+  let trashOpen = false;
+  /** The drafts in Trash; `null` until Trash is first read. @type {any[] | null} */
+  let trash = null;
+  /** The drafts whose restore is in flight. @type {Set<string>} */
+  const restoring = new Set();
+  const lifecycle = createLifecycle((method, p, o) => app.api.call(method, p, o), newKey);
 
   const list = el("ul", { class: "bs-items" });
-  const nav = el("nav", { class: "bs-list", "aria-label": "Brainstorms" }, [list]);
+  const trashToggle = el("button", { type: "button", class: "bs-trash-toggle", "aria-pressed": "false", text: "Trash" });
+  const nav = el("nav", { class: "bs-list", "aria-label": "Brainstorms" }, [el("div", { class: "bs-list-head" }, [trashToggle]), list]);
   const none = el("p", { class: "muted", text: "Pick a brainstorm, or start one from the hub.", hidden: "" });
-  const main = el("div", { class: "bs-main" }, [none]);
+  const trashNote = el("p", {
+    class: "muted bs-trash-note",
+    hidden: "",
+    text: "Deleted brainstorms keep their conversation, plan and attachments. Restore one to bring it back as it was; a planning round the delete stopped can be retried after.",
+  });
+  const main = el("div", { class: "bs-main" }, [none, trashNote]);
   const listError = el("p", { class: "error", role: "alert" });
   host.append(el("h2", { text: "Brainstorms" }), listError, el("div", { class: "bs-layout" }, [nav, main]));
 
+  trashToggle.addEventListener("click", () => {
+    trashOpen = !trashOpen;
+    listError.textContent = "";
+    show();
+    void (trashOpen ? refreshTrash() : refreshList());
+  });
+
+  /** Shows the list and the main area for the view: the drafts with the selected one, or Trash. */
+  function show() {
+    trashToggle.textContent = trashOpen ? "Back to brainstorms" : "Trash";
+    trashToggle.setAttribute("aria-pressed", String(trashOpen));
+    trashNote.hidden = !trashOpen;
+    none.hidden = trashOpen || !!selected;
+    for (const [k, p] of panels) p.node.hidden = trashOpen || k !== selected;
+    drawList();
+  }
+
+  /** @param {any} d */
+  function trashItem(d) {
+    const title = String(d.title ?? d.id);
+    const busy = restoring.has(d.id);
+    const restore = el("button", { type: "button", class: "bs-restore", "aria-label": `Restore ${title}`, text: busy ? "Restoring…" : "Restore" });
+    if (busy) restore.setAttribute("disabled", "");
+    restore.addEventListener("click", () => void restoreDraft(d.id));
+    return el("li", {}, [
+      el("div", { class: "bs-trash-item", "data-draft": d.id }, [
+        el("span", { class: "bs-item-title", text: title }),
+        el("span", { class: "bs-item-meta", text: `${d.project ?? ""} · ${deletedText(d)}` }),
+        restore,
+      ]),
+    ]);
+  }
+
   function drawList() {
+    if (trashOpen) {
+      const empty = trash === null ? "Loading Trash…" : "Trash is empty.";
+      list.replaceChildren(...(trash?.length ? trash.map(trashItem) : [el("li", { class: "muted", text: empty })]));
+      return;
+    }
     list.replaceChildren(
       ...(drafts.length
         ? drafts.map((d) => {
@@ -84,19 +147,19 @@ export function register(app) {
   /** @param {string} id */
   function select(id) {
     selected = id;
-    drawList();
-    for (const [k, p] of panels) p.node.hidden = k !== id;
     if (!panels.has(id)) {
       const p = panel(id);
       panels.set(id, p);
       main.append(p.node);
     }
+    show();
     void refresh(id);
   }
 
   /** @param {any} draft */
   function apply(draft) {
     if (!draft?.id) return;
+    lifecycle.observe(draft);
     loaded.set(draft.id, draft);
     const i = drafts.findIndex((d) => d.id === draft.id);
     if (i >= 0) drafts[i] = { ...drafts[i], ...draft };
@@ -116,15 +179,70 @@ export function register(app) {
 
   async function refreshList() {
     try {
-      const answer = /** @type {any} */ (await app.api.call("GET", "/api/v1/brainstorms"));
-      drafts = (answer?.drafts ?? []).filter((/** @type {any} */ d) => !d.deleted_at);
+      const answer = /** @type {any} */ (await app.api.call("GET", listPath()));
+      drafts = (answer?.drafts ?? []).filter((/** @type {any} */ d) => !isDeleted(d));
+      for (const d of drafts) lifecycle.observe(d);
       listError.textContent = "";
       if (!drafts.some((d) => d.id === selected)) selected = drafts[0]?.id ?? "";
-      drawList();
-      none.hidden = !!selected;
       if (selected) select(selected);
+      else show();
     } catch (e) {
-      listError.textContent = e instanceof Error ? e.message : String(e);
+      listError.textContent = words(e);
+    }
+  }
+
+  async function refreshTrash() {
+    try {
+      const answer = /** @type {any} */ (await app.api.call("GET", listPath(true)));
+      const read = /** @type {any[]} */ ((answer?.drafts ?? []).filter(isDeleted));
+      for (const d of read) lifecycle.observe(d);
+      trash = read;
+      listError.textContent = "";
+    } catch (e) {
+      trash ??= [];
+      listError.textContent = words(e);
+    }
+    drawList();
+  }
+
+  /** A draft the owner moved to Trash leaves the list, and its panel goes with what was typed in it. @param {any} gone */
+  function removed(gone) {
+    const id = String(gone.id);
+    drafts = drafts.filter((d) => d.id !== id);
+    loaded.delete(id);
+    const p = panels.get(id);
+    p?.tray.destroy();
+    p?.node.remove();
+    panels.delete(id);
+    if (trash) trash = [gone, ...trash.filter((d) => d.id !== id)];
+    toast(app, `“${String(gone.title ?? id)}” moved to Trash. You can restore it from Trash.`);
+    if (selected === id) selected = drafts[0]?.id ?? "";
+    if (selected) select(selected);
+    else show();
+    /** @type {HTMLElement} */ (list.querySelector("[aria-current]") ?? trashToggle).focus();
+  }
+
+  /** Brings a draft back from Trash; it is selected when the owner goes back to the drafts. @param {string} id */
+  async function restoreDraft(id) {
+    if (restoring.has(id)) return;
+    restoring.add(id);
+    drawList();
+    panels.get(id)?.sync();
+    try {
+      const back = await lifecycle.request(id, "restore");
+      trash = trash?.filter((d) => d.id !== id) ?? null;
+      if (!drafts.some((d) => d.id === id)) drafts = [back, ...drafts];
+      selected = id;
+      apply(back);
+      toast(app, `“${String(back.title ?? id)}” restored. It is back in Brainstorms.`);
+    } catch (e) {
+      const text = `${words(e)} Restoring again repeats the same request.`;
+      if (trashOpen) listError.textContent = text;
+      else panels.get(id)?.fail(text);
+    } finally {
+      restoring.delete(id);
+      panels.get(id)?.sync();
+      show();
     }
   }
 
@@ -147,25 +265,71 @@ export function register(app) {
       el("span", { text: `Images and PDFs, up to ${MAX_ATTACHMENTS} per message, ${formatSize(MAX_BYTES)} each` }),
     ]);
     const chat = el("section", { class: "bs-chat", "aria-label": "Conversation" }, [log, form, dropHint]);
-    const node = el("div", { class: "bs-panel", "data-panel": id }, [head, chat]);
+    // Delete asks first, in place; while the draft is in Trash the header offers Restore and nothing can be sent.
+    const remove = el("button", { type: "button", class: "bs-delete", text: "Delete" });
+    const restore = el("button", { type: "button", class: "bs-restore", text: "Restore" });
+    const confirmDelete = el("button", { type: "button", class: "bs-confirm-delete", text: "Move to Trash" });
+    const keep = el("button", { type: "button", text: "Keep" });
+    const confirmFault = el("p", { class: "error bs-fault", role: "alert" });
+    const confirm = el("div", { class: "bs-confirm", role: "group", "aria-label": "Delete this brainstorm", hidden: "" }, [
+      el("p", { text: DELETE_CONFIRM }),
+      confirmFault,
+      el("div", { class: "bs-confirm-buttons" }, [confirmDelete, keep]),
+    ]);
+    const node = el("div", { class: "bs-panel", "data-panel": id }, [head, confirm, chat]);
     tray.bindDrop(chat);
     tray.bindPaste(input);
     input.setAttribute("aria-describedby", hint.id);
 
     let sending = false;
+    let deleting = false;
     let signature = "";
     /** @type {{signature: string, key: string} | null} */
     let pending = null;
     /** @type {any} */
     let draft = loaded.get(id) ?? drafts.find((d) => d.id === id) ?? {};
 
-    /** Send is off while an upload is in flight or failed, while the agent replies, and with nothing to send. */
+    /** @param {boolean} open */
+    function asking(open) {
+      confirm.hidden = !open;
+      confirmFault.textContent = "";
+      (open ? keep : remove).focus();
+    }
+    remove.addEventListener("click", () => asking(true));
+    keep.addEventListener("click", () => asking(false));
+    confirm.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !deleting) asking(false);
+    });
+    confirmDelete.addEventListener("click", async () => {
+      if (deleting) return;
+      deleting = true;
+      confirmFault.textContent = "";
+      sync();
+      try {
+        removed(await lifecycle.request(id, "delete"));
+      } catch (err) {
+        confirmFault.textContent = `${words(err)} Moving it again repeats the same request.`;
+      } finally {
+        deleting = false;
+        sync();
+      }
+    });
+    restore.addEventListener("click", () => void restoreDraft(id));
+
+    /** Send is off while an upload is in flight or failed, while the agent replies, in Trash, and with nothing to send. */
     function sync() {
       const thinking = isThinking(draft);
+      const gone = isDeleted(draft);
       const empty = !input.value.trim() && tray.count() === 0;
       const blocker = tray.blocker();
-      send.toggleAttribute("disabled", sending || !!blocker || thinking || empty);
-      hint.textContent = blocker || (thinking ? "The lead agent is replying; you can send once it has." : "");
+      send.toggleAttribute("disabled", sending || gone || !!blocker || thinking || empty);
+      attach.toggleAttribute("disabled", gone);
+      input.toggleAttribute("disabled", gone);
+      confirmDelete.toggleAttribute("disabled", deleting);
+      keep.toggleAttribute("disabled", deleting);
+      confirmDelete.textContent = deleting ? "Moving to Trash…" : "Move to Trash";
+      restore.toggleAttribute("disabled", restoring.has(id));
+      hint.textContent = gone ? "This brainstorm is in Trash. Restore it to continue." : blocker || (thinking ? "The lead agent is replying; you can send once it has." : "");
       input.placeholder = draft.status === "committed" ? "Ask about the created tasks (read-only)…" : thinking ? "The lead agent is replying…" : "Reply to the lead agent, or ask for changes to the plan…";
     }
     input.addEventListener("input", sync);
@@ -209,13 +373,15 @@ export function register(app) {
     /** @param {any} next */
     function update(next) {
       draft = next;
-      const sig = JSON.stringify([next.title, next.status, next.messages]);
+      const sig = JSON.stringify([next.title, next.status, next.deleted_at ?? null, next.messages]);
       if (sig !== signature) {
         const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
         signature = sig;
+        if (isDeleted(next)) confirm.hidden = true;
         head.replaceChildren(
           el("h3", { class: "bs-title", text: String(next.title ?? next.id) }),
           el("span", { class: "bs-status", text: statusText(next) }),
+          el("div", { class: "bs-head-actions" }, [isDeleted(next) ? restore : remove]),
         );
         log.replaceChildren(...(next.messages ?? []).map(message));
         if (!(next.messages ?? []).length) log.append(el("p", { class: "muted", text: "No messages yet." }));
@@ -247,7 +413,7 @@ export function register(app) {
       fault.textContent = text;
     }
     update(draft);
-    return { node, update, fail, tray, input };
+    return { node, update, fail, sync, tray, input };
   }
 
   app.store.subscribe((what, name) => {
@@ -255,9 +421,9 @@ export function register(app) {
     if (timer) clearInterval(timer);
     timer = null;
     if (name !== "brainstorm") return;
-    void refreshList();
+    void (trashOpen ? refreshTrash() : refreshList());
     timer = setInterval(() => {
-      if (selected && !document.hidden) void refresh(selected);
+      if (selected && !trashOpen && !document.hidden) void refresh(selected);
     }, 5000);
   });
 }

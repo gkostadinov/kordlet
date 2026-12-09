@@ -28,7 +28,8 @@ export function validateEditablePlan(plan: PlanningPlan): PlanningPlan {
   return { summary: plan.summary.trim(), tasks: plan.tasks.map(({ id, title, prompt, depends_on, acceptance_criteria }) => ({ id, title: title.trim(), prompt: prompt.trim(), depends_on: [...new Set(depends_on)], acceptance_criteria: acceptance_criteria?.map(item => item.trim()) ?? [] })) };
 }
 export function draftEditable(draft: BrainstormDraft): boolean { return !["thinking", "committed"].includes(draft.status); }
-export function draftLabel(draft: Pick<BrainstormDraft, "status">): string {
+export function draftLabel(draft: Pick<BrainstormDraft, "status" | "deleted_at">): string {
+  if (draft.deleted_at) return "In Trash";
   return ({ thinking: "Main brain is thinking", needs_answers: "Your answers are needed", needs_plan: "Shape the plan", ready: "Ready for To do", blocked: "Needs your attention", committed: "Added to To do" })[draft.status] || "Brainstorming";
 }
 export function answeredQuestions(questions: BrainstormQuestion[], answers?: Record<string, string | string[]>): { question: string; answer: string }[] {

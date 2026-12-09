@@ -357,6 +357,8 @@ export interface BrainstormDraft {
   created_cards: string[]; autopilot: boolean; target_branch?: string | null; created_at?: string; updated_at?: string;
   created_tasks?: CreatedTask[];
   committed_followup?: { available: boolean; read_only?: true; mode?: "question"; reason?: string; active?: boolean };
+  /** Set while the draft is in Trash; absent once restored. */
+  deleted_at?: string | null;
 }
 export interface CreatedTask {
   id: string; title: string; lane: Lane | null; status: string;

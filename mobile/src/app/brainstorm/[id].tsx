@@ -21,6 +21,7 @@ import type { DraftMutation } from "../../lib/brainstorm";
 import { ApiError } from "../../lib/api";
 import { errorMessage } from "../../lib/security";
 import { taskGroupSummary } from "../../lib/taskGroup";
+import { observeBrainstormLifecycle, requestBrainstormLifecycle } from "../../lib/taskLifecycle";
 import type { BrainstormDraft, PlanningPlan } from "../../lib/types";
 
 const disconnectedScope = {};
@@ -31,6 +32,7 @@ export default function BrainstormScreen() {
   const loader = useCallback(() => api!.brainstorm(id), [api, id]);
   const resource = useResource(api && id ? loader : undefined, 3000);
   const [error, setError] = useState<string | null>(null), [editing, setEditing] = useState(false), [settings, setSettings] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false), [lifecycleBusy, setLifecycleBusy] = useState(false), lifecyclePending = useRef(false);
   const feed = useRef<ConversationFeedHandle>(null), anchors = useRef({ questions: 0, plan: 0, tasks: 0 });
   const [, redraw] = useState(0);
   const scope = api ?? disconnectedScope;
@@ -39,10 +41,11 @@ export default function BrainstormScreen() {
   useSyncExternalStore(subscribe, snapshot, snapshot);
   const local = draftEdits(scope, id), busy = !!local.sending;
   const draft = resource.data && resource.data.revision >= (local.observedDraft?.revision ?? -1) ? resource.data : local.observedDraft;
-  useEffect(() => { if (resource.data) observeBrainstorm(scope, id, resource.data); }, [scope, id, resource.data]);
+  useEffect(() => { if (resource.data) { observeBrainstorm(scope, id, resource.data); observeBrainstormLifecycle(scope, resource.data); } }, [scope, id, resource.data]);
+  const deleted = !!draft?.deleted_at;
   const activity = draft ? brainstormActivity(draft, local, !!resource.error) : null;
   const group = draft?.status === "committed" && draft.created_tasks ? taskGroupSummary(draft.created_tasks) : null;
-  const actionsLocked = busy || !!local.request || draft?.status === "thinking" || !!activity || draft?.status === "committed" && draft.committed_followup?.available !== true;
+  const actionsLocked = busy || deleted || lifecycleBusy || !!local.request || draft?.status === "thinking" || !!activity || draft?.status === "committed" && draft.committed_followup?.available !== true;
   async function mutate(action: DraftMutation["action"], value?: DraftMutation["value"], baseRevision?: number) {
     if (!api || !draft || !local.request && (draft.status === "thinking" || (local.acknowledgedRoundRevision ?? -1) > draft.revision || draft.status === "committed" && (action !== "message" || draft.committed_followup?.available !== true))) return;
     const request = beginDraftMutation(api, id, { action, revision: baseRevision ?? draft.revision, value });
@@ -69,6 +72,22 @@ export default function BrainstormScreen() {
       failDraftMutation(api, id, message, failure instanceof ApiError ? failure.status : undefined);
       void resource.refresh();
     }
+  }
+  /** Moves the draft to this project's Trash, or brings it back; a retry after an unconfirmed answer reuses the key. */
+  async function lifecycle() {
+    if (!api || !draft || lifecyclePending.current) return;
+    const action = draft.deleted_at ? "restore" : "delete";
+    lifecyclePending.current = true; setLifecycleBusy(true); setError(null);
+    try {
+      const receipt = await requestBrainstormLifecycle(api, id, action, Crypto.randomUUID, async key => {
+        const result = await (action === "restore" ? api.restoreBrainstorm(id, key) : api.deleteBrainstorm(id, key));
+        return "draft" in result ? result.draft : result as unknown as BrainstormDraft;
+      });
+      observeBrainstorm(api, id, receipt);
+      setConfirmDelete(false); setSettings(false);
+      await resource.refresh();
+    } catch (failure) { setError(errorMessage(failure)); void resource.refresh(); }
+    finally { lifecyclePending.current = false; setLifecycleBusy(false); }
   }
   const send = (text: string, answers: Record<string, string | string[]>, revision: number, attachments: string[] = []) => {
     if (draft?.status === "committed" && api && !local.request) editDraftMessage(api, id, revision, text, {});
@@ -105,12 +124,16 @@ export default function BrainstormScreen() {
         </View>
         {group && <Text style={s.tiny}>{group.completed} of {group.total} completed{group.waiting ? ` · ${group.waiting} waiting for prerequisites` : ""}</Text>}
       </ConversationContext>}
-      composer={draft && api ? <>
+      composer={draft && api ? deleted ? <Text style={s.tiny}>In Trash · restore this brainstorm to reply</Text> : <>
         <BrainstormReplyActivity activity={activity} compact />
         {draft.status === "committed" && !activity && <Text style={s.tiny}>{draft.committed_followup?.reason || "Ask about the approved tasks · read-only"}</Text>}
         <BrainstormAnswers key={draft.id} questionOnly={draft.status === "committed"} section="composer" scope={api} attachApi={api} draft={draft} transportBusy={busy} sending={busy && local.request?.action === "message"} busy={actionsLocked} send={send} />
       </> : undefined}>
       {!draft ? resource.loading ? <Loading /> : <Empty title="Draft unavailable" text={resource.error ?? "This brainstorm could not be loaded."} /> : <>
+        {deleted && <View style={{ gap: 8 }}>
+          <Note>This brainstorm is in this project’s Trash. Its conversation, plan and attachments are kept. Restore it to continue; a planning round the delete stopped can be retried after.</Note>
+          <Button title="Restore brainstorm" icon="refresh" variant="secondary" busy={lifecycleBusy} onPress={() => void lifecycle()} />
+        </View>}
         {draft.status === "committed" && <>
           {planContext}
           {!!draft.created_tasks?.length && <View onLayout={event => { anchors.current.tasks = event.nativeEvent.layout.y; }}><TaskGroupProgress tasks={draft.created_tasks} onOpen={() => feed.current?.pause()} /></View>}
@@ -136,7 +159,7 @@ export default function BrainstormScreen() {
         {draft.status !== "committed" && planContext}
       </>}
     </ConversationFeed>
-    <Sheet visible={settings && !!draft} title="Brainstorm details" onClose={() => setSettings(false)}>
+    <Sheet visible={settings && !!draft} title="Brainstorm details" onClose={() => { if (!lifecycleBusy) { setSettings(false); setConfirmDelete(false); } }}>
       {draft && <>
         <Text style={s.bodyMuted}>One main brain clarifies and plans. No implementation runs before you add the plan to To do.</Text>
         <Text selectable style={s.tiny}>Target branch: {draft.target_branch ?? "Project default"} · Draft revision {draft.revision}</Text>
@@ -146,6 +169,14 @@ export default function BrainstormScreen() {
         </>}
         <Button title="Main brain session details" variant="secondary" onPress={() => router.push({ pathname: "/run/[id]", params: { id: draft.brain_run_id, view: "details" } })} />
         <Text style={s.tiny}>Provider sessions are recorded per round. This draft keeps the conversation together without pretending every round has the same provider session.</Text>
+        {deleted ? <Button title="Restore brainstorm" variant="quiet" busy={lifecycleBusy} onPress={() => void lifecycle()} />
+          : confirmDelete ? <View style={{ gap: 8 }}>
+            <Note>This moves the brainstorm to this project’s Trash and stops a planning round in progress. Its conversation, plan and attachments are kept, and you can restore it from Trash.</Note>
+            {error && <Note tone="error">{error}</Note>}
+            <Button title="Move brainstorm to Trash" busy={lifecycleBusy} onPress={() => void lifecycle()} />
+            <Button title="Keep brainstorm" variant="quiet" disabled={lifecycleBusy} onPress={() => setConfirmDelete(false)} />
+          </View>
+          : <Button title="Delete brainstorm" variant="quiet" disabled={busy || !!local.request} onPress={() => { setError(null); setConfirmDelete(true); }} />}
       </>}
     </Sheet>
     <Sheet visible={editing && !!draft && draft.status !== "committed"} title="Edit draft plan" onClose={() => { if (!busy) setEditing(false); }}>
