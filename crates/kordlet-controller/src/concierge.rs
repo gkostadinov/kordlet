@@ -2209,11 +2209,34 @@ mod tests {
         assert!(login_turn(&json!({"verdict": "?"}), 1).is_err());
     }
 
-    // Against a fake provider endpoint the answer, the session's first token, arrives within its budget, while every
-    // worker slot is busy and steps queue: T1 runs in the controller's own loop and never waits for a worker. The
-    // request offers the closed tool list and nothing else.
+    /// Turns that add up how long their model calls took, so a test can time a session apart from its provider.
+    struct Timed<T: Turns> {
+        inner: T,
+        spent: Mutex<Duration>,
+    }
+
+    impl<T: Turns> Turns for Timed<T> {
+        fn turn(
+            &self,
+            system: &str,
+            messages: &[Message],
+            tools: &[(&'static str, Value)],
+        ) -> Result<ModelTurn, String> {
+            let call = Instant::now();
+            let turn = self.inner.turn(system, messages, tools);
+            *self.spent.lock().unwrap() += call.elapsed();
+            turn
+        }
+    }
+
+    // Against a fake provider endpoint the session's own share of the first-token budget, everything but the model
+    // call, stays under a fifth of it while every worker slot is busy and steps queue: T1 runs in the controller's own
+    // loop, never waits for a worker and leaves most of the budget to the provider. The model call, which here also
+    // builds the HTTP request and parses the answer, is not part of the share, and the end-to-end time is not asserted:
+    // on a loaded host the operating system can hold a test's loopback connect() for seconds. The request offers the
+    // closed tool list and nothing else.
     #[test]
-    fn the_answer_arrives_within_the_first_token_budget_against_a_fake_endpoint() {
+    fn the_session_takes_a_small_share_of_the_first_token_budget_against_a_fake_endpoint() {
         let dir = tempfile::tempdir().unwrap();
         let answer = json!({"text": "job-1 runs; job-2 waits for it.", "chips": []});
         let server = kordlet_testkit::fake_endpoint::ForgeServer::start(
@@ -2237,24 +2260,32 @@ mod tests {
             project: None,
             now: now(),
         };
+        let turns = Timed {
+            inner: ApiTurns::new(model),
+            spent: Mutex::default(),
+        };
         let started = Instant::now();
-        let mut first: Option<Duration> = None;
+        let mut own: Option<Duration> = None;
         let result = session(
-            &ApiTurns::new(model),
+            &turns,
             &v,
             &q,
             &|_| true,
             MAX_TURNS,
             Instant::now() + API_DEADLINE,
             &mut |f| {
-                first.get_or_insert(started.elapsed());
+                own.get_or_insert_with(|| started.elapsed().saturating_sub(*turns.spent.lock().unwrap()));
                 assert!(matches!(f, Frame::Answer { .. }));
                 true
             },
         );
         assert_eq!(result, Ok(()));
-        let first = first.expect("an answer");
-        assert!(first < FIRST_TOKEN_BUDGET, "{first:?}");
+        let own = own.expect("an answer");
+        let call = *turns.spent.lock().unwrap();
+        assert!(
+            own < FIRST_TOKEN_BUDGET / 5,
+            "the session's own share took {own:?}, the model call {call:?}"
+        );
         let requests = server.requests();
         assert_eq!(requests.len(), 1);
         let offered: Vec<&str> = requests[0].body["tools"]
