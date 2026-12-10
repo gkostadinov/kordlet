@@ -1,0 +1,6 @@
+# Rust tests added by work package ATTACH-UPLOAD-FLAKE-01 (an oversized brainstorm upload is read and dropped, up to a
+# bound, before it is refused, so the refusal is not lost to a connection reset), per crate.
+package = "ATTACH-UPLOAD-FLAKE-01"
+
+[added]
+kordlet-compat-v1 = 2

@@ -167,6 +167,35 @@ const MAX_ATTACHMENTS_PER_DRAFT: usize = 100;
 /// The one refusal of every attachment route for a caller that is not the owner.
 const OWNER_ONLY: &str = "Only the owner can attach files to a brainstorm";
 
+/// The largest declared body an oversized upload has read and dropped before it is refused. Answering with the body
+/// unread makes the closing socket reset the connection, and the reset can throw away the answer before the client
+/// reads it: the client then sees a broken connection instead of "The file is larger than 10 MB", most often under
+/// load. A body declared larger than this is refused unread.
+const DRAIN_MAX_BYTES: usize = 4 * file::MAX_BYTES;
+
+/// How long an oversized upload may take to be read and dropped before it is refused anyway.
+const DRAIN_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Reads and drops the owner's oversized body, up to its declared length, [`DRAIN_MAX_BYTES`] or [`DRAIN_FOR`],
+/// whichever comes first, so the refusal reaches the client on a connection that closes cleanly.
+async fn drain(body: axum::body::Body, declared: usize) {
+    use futures_util::StreamExt as _;
+    if declared > DRAIN_MAX_BYTES {
+        return;
+    }
+    let mut chunks = body.into_data_stream();
+    let read_all = async {
+        let mut read = 0usize;
+        while read < declared {
+            match chunks.next().await {
+                Some(Ok(chunk)) => read += chunk.len(),
+                Some(Err(_)) | None => break,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(DRAIN_FOR, read_all).await;
+}
+
 /// `POST /api/v1/brainstorms/<id>/attachments?name=`: the raw bytes of one PNG, JPEG, WebP, GIF or PDF file, at most
 /// 10 MB, with its declared type as `Content-Type`. The type is read from the first bytes and must be the declared
 /// one; a JPEG loses its Exif and XMP, a PDF is kept byte for byte (and the answer says so). The bytes go to the
@@ -186,8 +215,9 @@ async fn attach(
     if parts.headers.contains_key(header::TRANSFER_ENCODING) {
         return Err(bad("Transfer-Encoding is not supported"));
     }
-    // A declared length is checked before a byte is read; without one (an empty body often carries none) at most the
-    // limit and one byte more is read, so an oversized body is still refused.
+    // A declared length is checked before a byte is kept: a declared length over the limit is refused, after its body
+    // is read and dropped (see `drain`); without one (an empty body often carries none) at most the limit and one byte
+    // more is read, so an oversized body is still refused.
     let declared_length = match parts.headers.get(header::CONTENT_LENGTH) {
         None => None,
         Some(v) => Some(
@@ -197,7 +227,8 @@ async fn attach(
                 .ok_or_else(|| bad("Content-Length is invalid"))?,
         ),
     };
-    if declared_length.is_some_and(|n| n > file::MAX_BYTES) {
+    if let Some(n) = declared_length.filter(|&n| n > file::MAX_BYTES) {
+        drain(body, n).await;
         return Err(ApiError::BadRequest(file::Refusal::TooLarge.message()));
     }
     let declared = parts
@@ -480,4 +511,31 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/brainstorms/{id}/retry", post(retry))
         .route("/api/v1/brainstorms/{id}/delete", post(delete))
         .route("/api/v1/brainstorms/{id}/restore", post(restore))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A body that never sends a byte and never ends.
+    fn endless() -> axum::body::Body {
+        axum::body::Body::from_stream(futures_util::stream::pending::<Result<bytes::Bytes, std::io::Error>>())
+    }
+
+    #[tokio::test]
+    async fn a_body_declared_over_the_drain_bound_is_refused_unread() {
+        // Reading the endless body would wait out DRAIN_FOR; refusing it unread returns at once.
+        tokio::time::timeout(Duration::from_secs(1), drain(endless(), DRAIN_MAX_BYTES + 1))
+            .await
+            .expect("a body over the bound is not read");
+    }
+
+    #[tokio::test]
+    async fn a_body_shorter_than_declared_ends_the_drain_when_it_ends() {
+        let body = axum::body::Body::from(vec![0u8; 1024]);
+        tokio::time::timeout(Duration::from_secs(1), drain(body, file::MAX_BYTES + 1))
+            .await
+            .expect("the drain stops where the body stops");
+    }
 }
