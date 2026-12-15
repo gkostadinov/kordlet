@@ -171,7 +171,8 @@ export function editDiff(rawInput) {
 // Agents start most shell commands with `cd <their worktree> &&`, so a row cut to one line showed only the path. A
 // shell row shows the command without those prefixes, the directory they lead to beside it, and the description the
 // agent gave the call (Claude Code's Bash tool sends one) above it. The expanded input keeps the whole command. The
-// worker drops a `cd` into the session's own directory from new titles by the same grammar (`kordlet-exec` `split_cd`).
+// worker drops a `cd` into the session's own directory from new titles by the same grammar (`kordlet-exec` `split_cd`),
+// and the hub client (`swarmhub/static/hub/model.js`) has the same rules; `command.test.js` runs one table against both.
 
 /** Tool names whose title is a shell command: Claude's and Paseo's `Bash`, Codex's `shell`, and the other names the
  * worker titles as one (`kordlet-exec` `tool_title`). */

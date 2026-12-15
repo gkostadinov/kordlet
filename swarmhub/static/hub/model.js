@@ -373,15 +373,70 @@ export function toolName(entry) {
   return { shell: 'Shell', edit: 'Edit', web_search: 'Search' }[name] || name;
 }
 
-/** Compact one-line summary of a transcript entry, for tickers and tiles. */
+// Shell rows. Agents start most shell commands with `cd <their worktree> &&`, so a row cut to one line showed only the
+// path. A shell row shows the command without those prefixes, the directory they lead to beside it, and the agent's
+// description of the call (Claude Code's Bash tool sends one) above it; the expanded input keeps the whole command.
+// Mission control and the phone (`web/src/transcript/model.js`) have the same rules, and
+// `web/src/transcript/command.test.js` runs one table against both.
+
+/** Tool names whose title is a shell command (Claude's and Paseo's `Bash`, Codex's `shell`, as the worker titles them). */
+const SHELL_TOOLS = new Set(['bash', 'shell', 'exec_command', 'local_shell']);
+
+/** One plain `cd <dir> &&` (or `cd <dir>;`) at the start of a command: one bare or quoted word, nothing the shell
+ * would expand or read specially (no `$`, backquote, backslash, glob, brace, history or comment character, no
+ * redirection). */
+const CD_PREFIX = /^cd[ \t]+('[^']*'|"[^"$`\\!]*"|[^\s'"$`\\;&|<>(){}[\]*?!#]+)[ \t]*(?:&&|;)\s*/;
+
+/** A command without its plain `cd <dir> &&` prefixes, and the directory they lead to (empty when there is none). A
+ * subshell, `pushd`, `cd -`, a `cd` with `||`, in a pipeline or to a computed path is no plain prefix: the command is
+ * answered as it is. */
+export function splitCd(text) {
+  const whole = String(text ?? '');
+  let rest = whole.trimStart();
+  let dir = '';
+  for (let m = CD_PREFIX.exec(rest); m; m = CD_PREFIX.exec(rest)) {
+    const target = /^['"]/.test(m[1]) ? m[1].slice(1, -1) : m[1];
+    if (!target || target.startsWith('-')) break;
+    dir = !dir || /^[/~]/.test(target) ? target : dir.replace(/\/+$/, '') + '/' + target;
+    rest = rest.slice(m[0].length);
+  }
+  if (!dir || !rest.trim() || /^[;&|)]/.test(rest)) return { command: whole, dir: '' };
+  return { command: rest.trimEnd(), dir };
+}
+
+/** A directory as a row shows it: an absolute path by its last two parts, a shorter or relative one whole. */
+export function shortDir(dir) {
+  const parts = String(dir ?? '').split('/').filter(Boolean);
+  return /^[/~]/.test(dir) && parts.length > 2 ? '…/' + parts.slice(-2).join('/') : dir;
+}
+
+function inputObject(input) {
+  if (input && typeof input === 'object') return input;
+  try { const value = JSON.parse(String(input ?? '')); return value && typeof value === 'object' ? value : null; } catch { return null; }
+}
+
+/** How a shell call reads in its row, or null for any other entry: the command without its plain `cd` prefixes, the
+ * directory they lead to, and the agent's one-line description (empty when it gave none). A row shows the
+ * description, when there is one, above the command, and the command always. */
+export function shellView(entry) {
+  const name = String(entry?.tool?.name ?? '').toLowerCase();
+  if (entry?.kind !== 'command' && !(entry?.kind === 'tool' && SHELL_TOOLS.has(name))) return null;
+  const { command, dir } = splitCd(entry.tool?.title || entry.text || '');
+  const input = inputObject(entry.tool?.input);
+  const said = typeof input?.description === 'string' ? input.description : '';
+  return { command, dir, description: said.split(/\s+/).filter(Boolean).join(' ') };
+}
+
+/** Compact one-line summary of a transcript entry, for tickers and tiles. A shell call reads as its command. */
 export function activityLine(entry) {
   if (!entry) return null;
+  const shell = shellView(entry);
   switch (entry.kind) {
     case 'tool': {
       const files = entry.files?.length ? entry.files.map((file) => file.path).join(', ') : '';
-      return { kind: 'tool', status: entry.status, label: toolName(entry), text: short(entry.tool?.title || files || '', 160) };
+      return { kind: 'tool', status: entry.status, label: toolName(entry), text: short(shell ? shell.command : entry.tool?.title || files || '', 160) };
     }
-    case 'command': return { kind: 'tool', status: entry.status, label: 'Run', text: short(entry.tool?.title || entry.text || '', 160) };
+    case 'command': return { kind: 'tool', status: entry.status, label: 'Run', text: short(shell.command, 160) };
     case 'message': return { kind: 'message', label: '', text: firstSentence(entry.text) };
     case 'reasoning': return { kind: 'reasoning', label: 'Thinking', text: firstSentence(entry.text, 120) };
     case 'todo': {

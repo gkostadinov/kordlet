@@ -6,7 +6,7 @@
 
 import { h, icon, markdown, spinner, short, copyText } from './ui.js';
 import { state, on, openTranscript } from './store.js';
-import { toolName, usageText } from './model.js';
+import { shellView, shortDir, toolName, usageText } from './model.js';
 import { discardSteer, steerJob } from './actions.js';
 
 const OUTPUT_LINES = 12;
@@ -65,16 +65,27 @@ function statusMark(status, exitCode) {
 const CHANGE = { add: ['add', '+'], update: ['update', '~'], delete: ['delete', '−'] };
 
 // ---------------------------------------------------------------- per-kind renderers
+/** A shell call's text in its row: the command without its plain `cd` prefixes, with the directory they lead to beside
+ * it, under the agent's description when it gave one. Hovering the command shows it whole. */
+function shellText(view, title) {
+  const line = h('span', { class: 'tx-tool-cmd' },
+    h('span', { class: 'tx-tool-title mono', text: short(view.command, 220), title: title || null }),
+    view.dir ? h('span', { class: 'tx-tool-dir mono', text: 'in ' + shortDir(view.dir), title: view.dir }) : null);
+  if (!view.description) return [line];
+  return [h('span', { class: 'tx-tool-text' }, h('span', { class: 'tx-tool-desc', text: short(view.description, 220), title: view.description }), line)];
+}
+
 function renderTool(entry, ui) {
   const command = entry.kind === 'command';
   const name = command ? 'Run' : toolName(entry);
   const title = entry.tool?.title || (entry.files?.length ? '' : entry.text || '');
+  const shell = shellView(entry);
   const meta = [];
   if (Number.isInteger(entry.exit_code) && entry.exit_code !== 0) meta.push('exit ' + entry.exit_code);
-  const head = h('button', { class: 'tx-tool-head', type: 'button', 'aria-expanded': String(!!ui.open) },
+  const head = h('button', { class: 'tx-tool-head' + (shell?.description ? ' two-line' : ''), type: 'button', 'aria-expanded': String(!!ui.open) },
     statusMark(entry.status, entry.exit_code),
     h('span', { class: 'tx-tool-name', text: name }),
-    h('span', { class: 'tx-tool-title mono', text: short(title, 220), title: title || null }),
+    ...(shell ? shellText(shell, title) : [h('span', { class: 'tx-tool-title mono', text: short(title, 220), title: title || null })]),
     meta.length ? h('span', { class: 'tx-tool-meta', text: meta.join(' · ') }) : null,
     icon(ui.open ? 'up' : 'down', 'tx-chevron'));
   const box = h('div', { class: 'tx-tool ' + (entry.status || 'ok') + (command ? ' command' : '') }, head);
