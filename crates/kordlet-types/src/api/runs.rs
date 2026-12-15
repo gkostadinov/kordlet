@@ -50,4 +50,13 @@ pub struct StepView {
     /// The step's own one-line outcome, when it finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// The model its attempt ran with, when its profile named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The reasoning effort its attempt ran with, when its profile named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// The router chose a lower model or effort than the owner's profile for this attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_profile: Option<bool>,
 }

@@ -75,7 +75,9 @@ fn seeded() -> (tempfile::TempDir, AppState, Router) {
             &json!({"id": "job-1", "run_id": "run-1", "project": "demo", "stage": "implement",
             "title": "Do it", "harness": "claude", "status": "running", "worker_id": "worker-1", "attempt": 1,
             "cycle": 1, "prompt": "secret prompt", "lease_token": "secret-token", "started_at": iso(200),
-            "created_at": iso(100)}),
+            "created_at": iso(100),
+            "harness_profile": {"model": "sonnet", "reasoning_effort": "medium", "permission_mode": "bypass_permissions"},
+            "auto_profile": {"model": {"from": "claude-opus-5-5", "to": "sonnet"}}}),
         )
         .unwrap(),
     );
@@ -216,7 +218,17 @@ async fn a_card_its_runs_and_a_run_are_typed_and_keep_private_fields_out() {
     let (status, run) = Call::get("/api/v2/runs/run-1").send(&router).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(run["steps"][0]["stage"], "implement");
+    // The model and effort the step ran with, and that the router chose them; the rest of the profile stays out.
+    assert_eq!(
+        (
+            &run["steps"][0]["model"],
+            &run["steps"][0]["reasoning_effort"],
+            &run["steps"][0]["auto_profile"]
+        ),
+        (&json!("sonnet"), &json!("medium"), &json!(true))
+    );
     let text = run.to_string();
+    assert!(!text.contains("permission_mode"), "{text}");
     assert!(!text.contains("secret"), "no prompt or lease token: {text}");
     let (status, missing) = Call::get("/api/v2/cards/nope").send(&router).await;
     assert_eq!((status, envelope(&missing).0), (StatusCode::NOT_FOUND, "not_found"));

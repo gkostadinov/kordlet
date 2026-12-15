@@ -96,6 +96,15 @@ pub fn step_view(doc: &Value) -> StepView {
             .and_then(|r| r.get("summary"))
             .and_then(Value::as_str)
             .map(|s| s.chars().take(500).collect()),
+        model: doc
+            .pointer("/harness_profile/model")
+            .and_then(Value::as_str)
+            .map(|m| m.chars().take(160).collect()),
+        reasoning_effort: doc
+            .pointer("/harness_profile/reasoning_effort")
+            .and_then(Value::as_str)
+            .map(|e| e.chars().take(32).collect()),
+        auto_profile: doc.get("auto_profile").filter(|a| a.is_object()).map(|_| true),
     }
 }
 

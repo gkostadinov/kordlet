@@ -6,6 +6,22 @@ filters worker eligibility before routing; the model can only select a supplied
 worker/harness option. Planning and implementation still run through Codex or
 Claude. A routing model does not grant execution or deployment authorization.
 
+## Model and reasoning effort
+
+With the router enabled, each plan, implementation and review step also asks it which model and reasoning
+effort the step needs, in the same request as the machine. The options run from the least capable up to the
+owner's profile for that agent (the workspace default, or the machine's own setting): Claude's Haiku, Sonnet,
+Opus and Fable aliases below the owner's model, and the agent's effort levels from `low` up to the owner's. A
+choice is taken only when the router is at least `min_confidence` sure of it, and only at or below the owner's
+profile on the machine that runs the step; otherwise the owner's profile stands. Codex models carry no order of
+capability, so for Codex only the effort is chosen; a provider's model id (a Bedrock or Vertex id) is never
+swapped for an alias either, since the alias would resolve to that provider's own default. Brainstorms and
+questions keep the owner's profile. The step records what changed as `auto_profile`, each step on the card
+shows the model and effort it ran with (marked `(auto)` when the router chose them), and `route.selected`
+keeps every question's options, choice, confidence and token use. A plan step is asked by the machine the
+plan policy picked, so no other machine's claim waits on it. Set `choose_profile = false` in the `router`
+section to keep the owner's profile for every step.
+
 ## Switch by changing one endpoint
 
 Use `router` in the private controller config. Legacy `jev` settings still work;

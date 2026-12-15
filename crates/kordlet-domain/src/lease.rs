@@ -2590,6 +2590,8 @@ pub(crate) mod testing {
         pub authority_refuses: bool,
         /// More events a handled `recover_failure` writes, each time.
         pub recover_writes: Vec<NewEvent>,
+        /// The model and effort `effective_profile` adds to every profile.
+        pub profile: Option<Value>,
     }
 
     impl Fake {
@@ -2840,7 +2842,11 @@ pub(crate) mod testing {
             )])
         }
         fn effective_profile(&self, _: &dyn View, _: &Config, _: &str, harness: &str) -> Result<Value, Rejection> {
-            Ok(json!({"harness": harness, "permission_mode": "default"}))
+            let mut profile = json!({"harness": harness, "permission_mode": "default"});
+            if let (Some(Value::Object(extra)), Value::Object(map)) = (&self.profile, &mut profile) {
+                map.extend(extra.clone());
+            }
+            Ok(profile)
         }
         fn validate_profile(&self, harness: &str, profile: &Value) -> Result<Value, Rejection> {
             if profile.get("model").is_some_and(|m| m == "bad") {

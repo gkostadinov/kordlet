@@ -4,7 +4,7 @@
 // (Ctrl+K or Cmd+K), which finds cards by project and the areas of mission control.
 
 import { newKey } from "../../core/protocol.js";
-import { cardState, currentStep, laneName, stepLabel } from "../../core/model.js";
+import { cardState, currentStep, laneName, profileLabel, stepLabel } from "../../core/model.js";
 import { diffView } from "../diff/index.js";
 import { AREAS, el, toast } from "../shell/index.js";
 import { timeBar } from "../time/index.js";
@@ -187,12 +187,14 @@ function show(app, page, id) {
   let stepsDrawn = "";
   function renderSteps() {
     const list = run?.steps ?? [];
-    const key = `${stepId}|${list.map((s) => `${s.id}:${s.status}:${s.attempt}`).join(",")}`;
+    const key = `${stepId}|${list.map((s) => `${s.id}:${s.status}:${s.attempt}:${profileLabel(s)}`).join(",")}`;
     if (key === stepsDrawn) return;
     stepsDrawn = key;
     steps.replaceChildren(
       ...list.map((s) => {
-        const b = el("button", { type: "button", "data-step": s.id, text: stepLabel(s), "aria-current": String(s.id === stepId) });
+        const profile = profileLabel(s);
+        const text = profile ? `${stepLabel(s)} · ${profile}` : stepLabel(s);
+        const b = el("button", { type: "button", "data-step": s.id, text, "aria-current": String(s.id === stepId) });
         b.addEventListener("click", () => selectStep(s.id));
         return el("li", {}, [b]);
       }),

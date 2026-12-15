@@ -216,6 +216,15 @@ export function firstSentence(value, length = 150) {
   return short(match ? match[1] : text, length);
 }
 export const harnessLabel = (name) => ({ codex: 'Codex', claude: 'Claude', omp: 'OMP', paseo: 'Paseo' }[name] || (name ? String(name) : 'Agent'));
+// The model and reasoning effort a job ran with ("sonnet medium"), marked "(auto)" when the router chose them below
+// the owner's profile; empty when its profile named neither.
+export const profileLabel = (job) => {
+  const profile = job?.harness_profile || {};
+  const model = typeof profile.model === 'string' ? profile.model.replace(/^claude-/, '') : '';
+  const effort = typeof profile.reasoning_effort === 'string' ? profile.reasoning_effort : '';
+  const text = [model, effort].filter(Boolean).join(' ');
+  return text && job?.auto_profile ? text + ' (auto)' : text;
+};
 /** Every agent a project may allow or lead with; Codex and Claude are the default pair. */
 export const HARNESSES = ['codex', 'claude', 'omp', 'paseo'];
 export const human = (value) => String(value ?? '').replaceAll('_', ' ').replace(/^\w/, (c) => c.toUpperCase());

@@ -431,6 +431,13 @@
             "format": "int64",
             "type": "integer"
           },
+          "auto_profile": {
+            "description": "The router chose a lower model or effort than the owner's profile for this attempt.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "completed_at": {
             "type": [
               "string",
@@ -449,6 +456,20 @@
           },
           "id": {
             "type": "string"
+          },
+          "model": {
+            "description": "The model its attempt ran with, when its profile named one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasoning_effort": {
+            "description": "The reasoning effort its attempt ran with, when its profile named one.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "stage": {
             "description": "`plan`, `implement`, `test`, `review`, `merge`, `deploy`, `answer`, ...",

@@ -2,13 +2,14 @@
 //! (`swarmhub/routing.py`, the router's `choose` and its call).
 //!
 //! The domain does everything that is a decision. A claim that needs the scorer stores a routing ticket on the step and
-//! emits `Outbound::RouteChoice { ticket, step_id, request: {"job", "candidates"} }`; `kordlet_domain::sched::route`
-//! builds the typed choice request from it, judges the scorer's answer and writes every fallback. This service is the
-//! transport between the two, and nothing more:
+//! emits `Outbound::RouteChoice { ticket, step_id, request: {"job", "candidates", "auto"?, "fixed"?} }`;
+//! `kordlet_domain::sched::route` builds the typed choice request from it, judges the scorer's answer and writes every
+//! fallback. This service is the transport between the two, and nothing more:
 //!
-//! 1. It builds the request (`RouteRequest::build`). A request that needs no call is answered at once without opening a
-//!    socket or reading a credential: a single eligible worker, a scorer that is off (`enabled` is not `true`), or more
-//!    than 100 routes. **With the scorer off no socket is ever opened.**
+//! 1. It builds the request (`RouteRequest::build_with`). A request that needs no call is answered at once without
+//!    opening a socket or reading a credential: a scorer that is off (`enabled` is not `true`), or a route that is
+//!    already decided (a single eligible worker, more than 100 routes, a plan's policy machine) with no model or effort
+//!    question to ask. **With the scorer off no socket is ever opened.**
 //! 2. Otherwise it posts the bounded request to the configured endpoint. The endpoint must be HTTPS, or HTTP on
 //!    loopback, or HTTP to the host the owner named with `allow_http: true`; it carries no credentials, query or
 //!    fragment; redirects are refused; no proxy is used. The bearer credential comes from the file the owner named for
@@ -318,7 +319,8 @@ impl RouterService {
     fn typed_request(&self, request: &Value) -> Option<RouteRequest> {
         if let (Some(job), Some(Value::Array(candidates))) = (request.get("job"), request.get("candidates")) {
             let config = self.config.as_ref().ok()?;
-            return RouteRequest::build(job, candidates, &config.settings).ok();
+            let (auto, fixed) = (request.get("auto"), request.get("fixed"));
+            return RouteRequest::build_with(job, candidates, auto, fixed, &config.settings).ok();
         }
         RouteRequest::from_json(request)
     }
@@ -332,8 +334,8 @@ impl RouterService {
             return Value::Null;
         };
         // A request that needs no call is answered here, before any credential is read or any socket is opened.
-        if let Some(route) = typed.decided_route() {
-            return with_latency(route, took(&self.clock));
+        if typed.payload.is_none() {
+            return with_latency(typed.answer(None), took(&self.clock));
         }
         let response = match (&self.config, &typed.payload) {
             (Ok(config), Some(payload)) => self.call(config, payload).await,
@@ -649,6 +651,45 @@ mod tests {
         assert_eq!(route["reason"], json!("single_eligible_worker"));
         assert!(rig.transport.posts().is_empty());
         assert!(route["latency_ms"].as_f64().unwrap() >= 0.0);
+    }
+
+    // One eligible worker needs no route question, but the claim's model and effort questions are still sent, in one
+    // call; the answers come back under the route's `auto`, and a policy's fixed route is answered as it is.
+    #[tokio::test]
+    async fn one_worker_with_model_and_effort_questions_still_asks_them() {
+        let auto = kordlet_domain::sched::route::auto_questions(
+            "implement",
+            "claude",
+            &[json!({"model": "claude-opus-5-5", "reasoning_effort": "high"})],
+        )
+        .unwrap();
+        let body = json!({"model": "model-1", "answers": {
+            "model": {"type": "choice", "choice": "m0", "confidence": 0.9, "probabilities": {"m0": 0.9, "m1": 0.05, "m2": 0.05}},
+            "reasoning_effort": {"type": "choice", "choice": "e1", "confidence": 0.9,
+                "probabilities": {"e0": 0.05, "e1": 0.9, "e2": 0.05}}},
+            "usage": {"input_tokens": 20, "output_tokens": 5}});
+        let rig = rig(loopback(), vec![ok(&body), ok(&body)]);
+        let mut claude = job();
+        claude["harness"] = json!("claude");
+        let only = json!({"job": claude, "candidates": [workers()[1].clone()], "auto": auto});
+        let route = rig.service.choose(&only).await;
+        assert_eq!(route["worker_id"], json!("a"));
+        assert_eq!(route["reason"], json!("single_eligible_worker"));
+        assert_eq!(route["auto"]["model"], json!("haiku"));
+        assert_eq!(route["auto"]["reasoning_effort"], json!("medium"));
+        let posts = rig.transport.posts();
+        assert_eq!(posts.len(), 1);
+        let sent: Value = serde_json::from_slice(&posts[0].2).unwrap();
+        let asked: Vec<&String> = sent["questions"].as_object().unwrap().keys().collect();
+        assert_eq!(asked, ["model", "reasoning_effort"]);
+        let fixed = json!({"worker_id": "a", "harness": "claude", "source": "policy",
+            "reason": "instant_brain_dispatch", "usage": {}});
+        let mut planned = only.clone();
+        planned["fixed"] = fixed;
+        let route = rig.service.choose(&planned).await;
+        assert_eq!(route["reason"], json!("instant_brain_dispatch"));
+        assert_eq!(route["auto"]["model"], json!("haiku"));
+        assert_eq!(rig.transport.posts().len(), 2);
     }
 
     #[tokio::test]

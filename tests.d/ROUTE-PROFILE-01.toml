@@ -1,0 +1,9 @@
+# Rust tests added by work package ROUTE-PROFILE-01 (the router also chooses each plan, implementation and review
+# step's model and reasoning effort, at or below the owner's profile on the machine that runs it; a worker's
+# `[governor]` table sets its own load, memory and disk points), per crate.
+package = "ROUTE-PROFILE-01"
+
+[added]
+kordlet-controller = 1
+kordlet-domain = 7
+kordlet-worker = 3

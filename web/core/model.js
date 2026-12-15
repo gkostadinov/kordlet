@@ -169,3 +169,15 @@ export function stepLabel(step) {
   const attempt = step.attempt > 1 ? ` (attempt ${step.attempt})` : "";
   return `${stage}${attempt}: ${step.status}`;
 }
+
+/**
+ * The model and reasoning effort a step ran with ("sonnet medium"), marked "auto" when the router chose them below
+ * the owner's profile; empty when its profile named neither.
+ * @param {{ model?: string | null, reasoning_effort?: string | null, auto_profile?: boolean | null }} step
+ */
+export function profileLabel(step) {
+  const model = typeof step.model === "string" ? step.model.replace(/^claude-/, "") : "";
+  const effort = typeof step.reasoning_effort === "string" ? step.reasoning_effort : "";
+  const text = [model, effort].filter(Boolean).join(" ");
+  return text && step.auto_profile ? `${text} (auto)` : text;
+}

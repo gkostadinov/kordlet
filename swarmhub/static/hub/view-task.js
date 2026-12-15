@@ -3,7 +3,7 @@
 // transcript; Plan, Evidence and Details tabs.
 
 import { h, icon, pill, chip, markdown, elapsed, emptyState, loadingState, errorState, renderIfChanged, openMenu, toggleSwitch,
-  copyText, firstLine, harnessLabel, fmtDateTime, fmtDuration, autoGrow, stageIcon, epochMs, toast, spinner, short } from './ui.js';
+  copyText, firstLine, harnessLabel, profileLabel, fmtDateTime, fmtDuration, autoGrow, stageIcon, epochMs, toast, spinner, short } from './ui.js';
 import { state, on, loadCard, loadRun, watchRun, jobInfo, projectName, workerMachine } from './store.js';
 import { apiBlob } from './api.js';
 import { cardState, transitionLabel, primaryTransition, laneLabel, stageLabel, jobTone, jobStatusLabel, isExternal, isHistory,
@@ -399,7 +399,7 @@ export function mount(root, route, { setTitle }) {
     }
     const selected = agentJob && run.jobs?.some((job) => job.id === agentJob) ? agentJob : defaultJob(run);
     // The rows show the merged status (live, transcript, run), so a change in any of them redraws.
-    const sig = JSON.stringify([selected, (run.jobs || []).map((job) => [job.id, job.status, (jobInfo(job.id) || job).status, job.started_at, job.completed_at, job.machine]),
+    const sig = JSON.stringify([selected, (run.jobs || []).map((job) => [job.id, job.status, (jobInfo(job.id) || job).status, job.started_at, job.completed_at, job.machine, profileLabel(job)]),
       state.live.active.map((job) => job.id)]);
     renderIfChanged(jobList, sig, () => {
       if (!run.jobs?.length) return emptyState('No agents yet', 'Jobs appear here as soon as the controller queues them.');
@@ -411,7 +411,7 @@ export function mount(root, route, { setTitle }) {
           const row = h('button', { class: 'job-row' + (job.id === selected ? ' selected' : ''), type: 'button', role: 'option', 'aria-selected': String(job.id === selected), data: { navItem: '' } },
             h('span', { class: 'dot ' + tone + (info.status === 'running' ? ' pulse' : ''), title: jobStatusLabel(info.status) }),
             h('span', { class: 'job-row-main' }, h('span', { class: 'job-row-title', text: job.title || stageLabel(job.stage) }),
-              h('span', { class: 'muted small', text: [harnessLabel(job.harness), job.machine || workerMachine(job.worker_id), (job.cycle || 0) > 0 ? 'repair ' + job.cycle : '', job.attempt > 1 ? 'attempt ' + job.attempt : ''].filter(Boolean).join(' · ') })),
+              h('span', { class: 'muted small', text: [harnessLabel(job.harness), profileLabel(job), job.machine || workerMachine(job.worker_id), (job.cycle || 0) > 0 ? 'repair ' + job.cycle : '', job.attempt > 1 ? 'attempt ' + job.attempt : ''].filter(Boolean).join(' · ') })),
             job.started_at ? elapsed(job.started_at, info.status === 'running' ? null : job.completed_at || job.started_at, 'elapsed mono small') : h('span', { class: 'muted small', text: jobStatusLabel(info.status) }));
           row.addEventListener('click', () => selectJob(job.id, true));
           return row;

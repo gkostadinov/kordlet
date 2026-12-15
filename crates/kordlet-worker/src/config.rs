@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::governor::Thresholds;
+
 /// A configuration that cannot be used. The message names the key, never its value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
@@ -104,7 +106,96 @@ pub struct WorkerConfig {
     /// enrollments on this host. Without it the worker runs no replay. v1 ignores the key.
     #[serde(default)]
     pub replay: Option<ReplaySettings>,
+    /// When this machine's governor (flag `Slots`) stops starting new agent and command sessions: its load, memory
+    /// pressure and free disk points ([`GovernorSettings`]). Absent, the defaults of [`Thresholds`]. v1 ignores the key.
+    #[serde(default)]
+    pub governor: Option<GovernorSettings>,
 }
+
+/// A machine's governor points, each optional: a key left out keeps its default ([`Thresholds::default`]: load per
+/// core closes at 2.0 and reopens below 1.5, memory pressure at 85 and 75, free disk at 2048 and 4096 MiB). A close
+/// point set without its reopening point brings it along as the defaults are spaced: load reopens at three quarters of
+/// its close point, memory 10 points below it and free disk at twice it, so `load_close = 4.0` alone reopens at 3.0.
+///
+/// `load_*` is the one-minute load average divided by the machine's cores. The memory gauge is the OS pressure level
+/// read as 30 (normal), 80 (warning) or 95 (critical), so the memory points choose which level closes; the reopening
+/// point must lie above 30, or a closed governor would never reopen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernorSettings {
+    #[serde(default)]
+    pub load_close: Option<f64>,
+    #[serde(default)]
+    pub load_open: Option<f64>,
+    #[serde(default)]
+    pub memory_close_pct: Option<f64>,
+    #[serde(default)]
+    pub memory_open_pct: Option<f64>,
+    #[serde(default)]
+    pub disk_close_mib: Option<u64>,
+    #[serde(default)]
+    pub disk_open_mib: Option<u64>,
+}
+
+/// The highest load per core a close point may name.
+pub const MAX_LOAD_PER_CORE: f64 = 100.0;
+
+impl GovernorSettings {
+    /// The points these settings give, or the first one that cannot be used. A message names the key, never its value.
+    pub fn thresholds(&self) -> Result<Thresholds, ConfigError> {
+        let d = Thresholds::default();
+        let load_close = self.load_close.unwrap_or(d.load_close);
+        let load_open = self.load_open.unwrap_or(if self.load_close.is_some() {
+            load_close * 0.75
+        } else {
+            d.load_open
+        });
+        if !(load_close.is_finite() && 0.0 < load_close && load_close <= MAX_LOAD_PER_CORE) {
+            return err("governor.load_close must be above 0 and at most 100");
+        }
+        if !(load_open.is_finite() && 0.0 < load_open && load_open < load_close) {
+            return err("governor.load_open must be above 0 and below governor.load_close");
+        }
+        let memory_close = self.memory_close_pct.unwrap_or(d.memory_close_pct);
+        let memory_open = self.memory_open_pct.unwrap_or(if self.memory_close_pct.is_some() {
+            memory_close - 10.0
+        } else {
+            d.memory_open_pct
+        });
+        if !(memory_close.is_finite() && 0.0 < memory_close && memory_close <= 100.0) {
+            return err("governor.memory_close_pct must be above 0 and at most 100");
+        }
+        // The gauge reads 30 at normal pressure: a reopening point at or below it would never reopen.
+        if !(memory_open.is_finite() && 30.0 < memory_open && memory_open < memory_close) {
+            return err(
+                "governor.memory_open_pct must be above 30 (normal pressure) and below governor.memory_close_pct",
+            );
+        }
+        let disk_close = self.disk_close_mib.unwrap_or(d.disk_close_mib);
+        let disk_open = self.disk_open_mib.unwrap_or(if self.disk_close_mib.is_some() {
+            disk_close.saturating_mul(2).max(1)
+        } else {
+            d.disk_open_mib
+        });
+        if disk_close > MAX_DISK_MIB {
+            return err("governor.disk_close_mib must be at most 100000000");
+        }
+        if disk_open <= disk_close || disk_open > MAX_DISK_MIB.saturating_mul(2) {
+            return err("governor.disk_open_mib must be above governor.disk_close_mib and at most 200000000");
+        }
+        Ok(Thresholds {
+            memory_close_pct: memory_close,
+            memory_open_pct: memory_open,
+            load_close,
+            load_open,
+            disk_close_mib: disk_close,
+            disk_open_mib: disk_open,
+        })
+    }
+}
+
+/// The largest free-disk close point, in MiB (about 95 TiB).
+pub const MAX_DISK_MIB: u64 = 100_000_000;
 
 /// Where a worker runs candidate replays, and what the owner states about this host.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -232,6 +323,12 @@ impl WorkerConfig {
         }
     }
 
+    /// The governor's points for this machine: its `[governor]` table over the defaults. A loaded configuration has
+    /// passed [`WorkerConfig::validate`]; a table that would not, held by one built by hand, gives the defaults.
+    pub fn governor_thresholds(&self) -> Thresholds {
+        self.governor.and_then(|g| g.thresholds().ok()).unwrap_or_default()
+    }
+
     /// v1's admission checks.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if !identifier_ok(&self.id) {
@@ -297,6 +394,9 @@ impl WorkerConfig {
         match self.min_free_disk_gb.as_f64() {
             Some(gb) if !self.min_free_disk_gb.is_boolean() && (0.0..=100_000.0).contains(&gb) => {}
             _ => return err("min_free_disk_gb must be between 0 and 100000"),
+        }
+        if let Some(governor) = &self.governor {
+            governor.thresholds()?;
         }
         self.retention_hours("job_worktree_retention_hours")?;
         self.retention_hours("app_worktree_retention_hours")?;
@@ -524,6 +624,98 @@ mod tests {
 
     fn parse(m: serde_json::Map<String, Value>) -> Result<WorkerConfig, ConfigError> {
         WorkerConfig::from_v1_json(&Value::Object(m).to_string())
+    }
+
+    // A `[governor]` table sets this machine's points; a close point alone brings its reopening point along as the
+    // defaults are spaced, and a key left out keeps its default. No table keeps every default.
+    #[test]
+    fn the_governor_table_sets_the_machines_points() {
+        let toml = |table: &str| {
+            format!(
+                "id = \"worker-1\"\nmachine = \"host-a\"\ncontroller = \"https://ctl.example.com/\"\n\
+                 token_file = \"/tmp/token\"\nstate_dir = \"/tmp/state\"\nmanaged_projects = true\n{table}"
+            )
+        };
+        let none = WorkerConfig::from_toml(&toml("")).unwrap();
+        assert_eq!(none.governor_thresholds(), Thresholds::default());
+        let raised = WorkerConfig::from_toml(&toml("[governor]\nload_close = 4.0\n")).unwrap();
+        let t = raised.governor_thresholds();
+        assert_eq!((t.load_close, t.load_open), (4.0, 3.0));
+        assert_eq!((t.memory_close_pct, t.memory_open_pct), (85.0, 75.0));
+        assert_eq!((t.disk_close_mib, t.disk_open_mib), (2_048, 4_096));
+        let all = WorkerConfig::from_toml(&toml(
+            "[governor]\nload_close = 6\nload_open = 5\nmemory_close_pct = 96\ndisk_close_mib = 1024\n",
+        ))
+        .unwrap()
+        .governor_thresholds();
+        assert_eq!((all.load_close, all.load_open), (6.0, 5.0));
+        assert_eq!((all.memory_close_pct, all.memory_open_pct), (96.0, 86.0));
+        assert_eq!((all.disk_close_mib, all.disk_open_mib), (1_024, 2_048));
+        let mut m = base();
+        m.insert(
+            "governor".into(),
+            serde_json::json!({"load_close": 3.0, "load_open": 2.5}),
+        );
+        assert_eq!(parse(m).unwrap().governor_thresholds().load_open, 2.5);
+    }
+
+    // Points that cannot work are refused when the worker loads, by key: a reopening point at or past its close point,
+    // a close point out of range, a value that is not a number, a key the table does not know.
+    #[test]
+    fn governor_points_that_cannot_work_are_refused_by_key() {
+        let refused = |governor: Value| {
+            let mut m = base();
+            m.insert("governor".into(), governor);
+            parse(m).err().map(|e| e.0)
+        };
+        let says = |governor: Value, key: &str| {
+            let message = refused(governor).expect("refused");
+            assert!(message.contains(key), "{message} names {key}");
+        };
+        says(serde_json::json!({"load_open": 2.5}), "governor.load_open");
+        says(
+            serde_json::json!({"load_close": 3.0, "load_open": 3.0}),
+            "governor.load_open",
+        );
+        says(serde_json::json!({"load_close": 0.0}), "governor.load_close");
+        says(serde_json::json!({"load_close": 101.0}), "governor.load_close");
+        says(
+            serde_json::json!({"memory_close_pct": 120.0}),
+            "governor.memory_close_pct",
+        );
+        says(
+            serde_json::json!({"memory_close_pct": 70.0, "memory_open_pct": 75.0}),
+            "governor.memory_open_pct",
+        );
+        says(serde_json::json!({"memory_close_pct": 8.0}), "governor.memory_open_pct");
+        says(
+            serde_json::json!({"memory_close_pct": 95.0, "memory_open_pct": 30.0}),
+            "governor.memory_open_pct",
+        );
+        assert!(
+            refused(serde_json::json!({"disk_close_mib": 0})).is_none(),
+            "a zero disk point alone is allowed"
+        );
+        says(
+            serde_json::json!({"disk_close_mib": 8192, "disk_open_mib": 4096}),
+            "governor.disk_open_mib",
+        );
+        says(
+            serde_json::json!({"disk_close_mib": 200_000_000u64}),
+            "governor.disk_close_mib",
+        );
+        assert_eq!(
+            refused(serde_json::json!({"load_close": "4"})),
+            Some("Invalid worker configuration".into())
+        );
+        assert_eq!(
+            refused(serde_json::json!({"load_cloze": 4.0})),
+            Some("Invalid worker configuration".into())
+        );
+        let nan = "id = \"w\"\nmachine = \"m\"\ncontroller = \"https://c.example.com/\"\ntoken_file = \"/t\"\n\
+                   state_dir = \"/s\"\nmanaged_projects = true\n[governor]\nload_close = nan\n";
+        let message = WorkerConfig::from_toml(nan).expect_err("NaN is refused").0;
+        assert!(message.contains("governor.load_close"), "{message}");
     }
 
     #[test]

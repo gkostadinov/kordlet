@@ -1002,7 +1002,9 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     let gc_host = host.clone();
     let last_gc: Arc<std::sync::Mutex<Option<std::time::Instant>>> = Arc::new(std::sync::Mutex::new(None));
     // `Slots`' governor; it also carries what the logged retention pass found to every link beat.
-    let machine = Arc::new(kordlet_worker::governor::Machine::live(state.to_path_buf()));
+    let machine = Arc::new(
+        kordlet_worker::governor::Machine::live(state.to_path_buf()).with_thresholds(cfg.governor_thresholds()),
+    );
     let gc_machine = machine.clone();
     let deps = Deps {
         client,

@@ -128,8 +128,10 @@ pub fn route_answered(ctx: &mut Ctx<'_>, ticket: &str, answer: &Value) -> Result
     if number(&pending, "until", 0.0) <= v1_time(ctx.now) {
         return Ok(Decision::empty());
     }
+    let fixed = pending.get("fixed").and_then(Value::as_object).cloned();
     let route = match answer.as_object() {
         Some(route) if route.get("worker_id").is_some_and(Value::is_string) => route.clone(),
+        _ if fixed.is_some() => fixed.unwrap_or_default(),
         _ => {
             let first = pending
                 .get("candidates")
@@ -450,41 +452,116 @@ fn scan(
             } else {
                 first
             };
-            fallback_route(pick, harness_of(&job), "instant_brain_dispatch", "policy")
+            let mine = pick.as_str() == Some(worker_id);
+            let route = fallback_route(pick, harness_of(&job), "instant_brain_dispatch", "policy");
+            // The machine is the policy's; the router still chooses the plan's model and effort, asked by the
+            // policy's machine itself, so another machine's claim never holds the ticket while it waits.
+            let auto = auto_questions(work, &job, &found, seams);
+            match (auto, &ticket) {
+                (Some(_), Some(_)) if !mine => {
+                    let mut job = job;
+                    job.remove("routing_pending");
+                    work.put::<Step>(&id, &job);
+                    return Ok(no_job(std::mem::take(&mut work.events)));
+                }
+                (Some(auto), Some(ticket)) => {
+                    let fixed = Value::Object(route);
+                    return Ok(ask_router(
+                        work,
+                        id,
+                        job,
+                        &found,
+                        ids,
+                        ticket.clone(),
+                        Some(auto),
+                        Some(fixed),
+                    ));
+                }
+                _ => route,
+            }
         }
         None if job.get("harness").is_some_and(truthy) => {
             let Some(ticket) = ticket else {
                 return Ok(no_job(std::mem::take(&mut work.events)));
             };
-            // The external router chooses outside the writer; the answer comes back on this ticket.
-            let mut job = job;
-            let mut pending = object(&job, "routing_pending");
-            pending.insert("candidates".into(), Value::Array(ids));
-            job.insert("routing_pending".into(), Value::Object(pending));
-            work.put::<Step>(&id, &job);
-            let mut public = job.clone();
-            for key in PRIVATE_FIELDS {
-                public.remove(key);
-            }
-            let request = Value::Object(obj([
-                ("job", Value::Object(public)),
-                (
-                    "candidates",
-                    Value::Array(found.iter().map(|w| Value::Object(dict(w))).collect()),
-                ),
-            ]));
-            let mut decision = Decision::events(std::mem::take(&mut work.events));
-            decision.outbox.push(Outbound::RouteChoice {
-                ticket: ticket.clone(),
-                step_id: id,
-                request,
-            });
-            decision.reply = Reply::ClaimPending { ticket };
-            return Ok(decision);
+            let auto = auto_questions(work, &job, &found, seams);
+            return Ok(ask_router(work, id, job, &found, ids, ticket, auto, None));
         }
         None => fallback_route(first, Value::Null, "trusted_command_stage", "policy"),
     };
     grant(work, worker_id, &id, &route, ticket.as_deref(), seams)
+}
+
+/// Asks the external router outside the writer: the route among `found` unless `fixed` decided it, and the model and
+/// effort questions in `auto`. The answer comes back on `ticket`; the claim waits for it.
+#[allow(clippy::too_many_arguments)]
+fn ask_router(
+    work: &mut Work<'_, '_>,
+    id: String,
+    mut job: Map<String, Value>,
+    found: &[Worker],
+    ids: Vec<Value>,
+    ticket: String,
+    auto: Option<Value>,
+    fixed: Option<Value>,
+) -> Decision {
+    let mut pending = object(&job, "routing_pending");
+    pending.insert("candidates".into(), Value::Array(ids));
+    if let Some(fixed) = &fixed {
+        // An answer that names no worker falls back to the policy's route, not to the first candidate.
+        pending.insert("fixed".into(), fixed.clone());
+    }
+    job.insert("routing_pending".into(), Value::Object(pending));
+    work.put::<Step>(&id, &job);
+    let mut public = job.clone();
+    for key in PRIVATE_FIELDS {
+        public.remove(key);
+    }
+    let mut request = obj([
+        ("job", Value::Object(public)),
+        (
+            "candidates",
+            Value::Array(found.iter().map(|w| Value::Object(dict(w))).collect()),
+        ),
+    ]);
+    if let Some(auto) = auto {
+        request.insert("auto".into(), auto);
+    }
+    if let Some(fixed) = fixed {
+        request.insert("fixed".into(), fixed);
+    }
+    let mut decision = Decision::events(std::mem::take(&mut work.events));
+    decision.outbox.push(Outbound::RouteChoice {
+        ticket: ticket.clone(),
+        step_id: id,
+        request: Value::Object(request),
+    });
+    decision.reply = Reply::ClaimPending { ticket };
+    decision
+}
+
+/// The model and effort questions for a step (`sched::route::auto_questions`): asked when the router chooses
+/// profiles, for a plan, implementation or review step with an agent, over the owner's effective profile on each of
+/// `found`. `None` otherwise.
+fn auto_questions(
+    work: &mut Work<'_, '_>,
+    job: &Map<String, Value>,
+    found: &[Worker],
+    seams: &dyn Seams,
+) -> Option<Value> {
+    let harness = job.get("harness").filter(|h| truthy(h)).and_then(Value::as_str)?;
+    let stage = text(job, "stage");
+    if interactive_job(job) || !work.with(|c| crate::sched::route::chooses_profile(c.config)) {
+        return None;
+    }
+    let ceilings: Vec<Value> = found
+        .iter()
+        .filter_map(|w| {
+            work.with(|c| seams.effective_profile(c.view, c.config, w.id(), harness))
+                .ok()
+        })
+        .collect();
+    crate::sched::route::auto_questions(stage, harness, &ceilings)
 }
 
 /// A claim submitted again with its routing ticket.
@@ -747,7 +824,12 @@ fn grant(
     }
     if let Some(harness) = job.get("harness").filter(|h| truthy(h)).and_then(Value::as_str) {
         let harness = harness.to_string();
-        let profile = work.with(|c| seams.effective_profile(c.view, c.config, worker_id, &harness))?;
+        let mut profile = work.with(|c| seams.effective_profile(c.view, c.config, worker_id, &harness))?;
+        // The router's model and effort for this attempt, where they are at or below the owner's on this machine.
+        match crate::sched::route::with_auto_choice(&mut profile, route.get("auto"), &harness) {
+            Some(applied) => job.insert("auto_profile".into(), applied),
+            None => job.remove("auto_profile"),
+        };
         job.insert("harness_profile".into(), profile);
     }
     // The kit the attempt runs on (P7-01, P7-07): the card's kit as of its start (a workspace answer's: the project's
@@ -1249,6 +1331,116 @@ mod tests {
         let decision = take(&mut w, "worker-2", &fake);
         assert_eq!(job_of(&decision).unwrap()["worker_id"], "worker-2");
         assert!(decision.outbox.is_empty());
+    }
+
+    /// A world whose router chooses profiles, and seams whose owner's profile is Opus at `xhigh`.
+    fn choosing() -> (World, Fake) {
+        let mut w = world();
+        w.config = crate::config::Config::from_v1(
+            &json!({"projects": {"demo": {"max_attempts": 2}}, "router": {"enabled": true}}),
+        );
+        let fake = Fake {
+            profile: Some(json!({"model": "claude-opus-5-5", "reasoning_effort": "xhigh"})),
+            ..Fake::default()
+        };
+        (w, fake)
+    }
+
+    fn outbound_request(decision: &Decision) -> Value {
+        match &decision.outbox[..] {
+            [Outbound::RouteChoice { request, .. }] => request.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // With the router choosing profiles, a plan step keeps the machine its policy picks and asks only the model and
+    // effort, from the least capable up to the owner's. The grant runs the attempt with the chosen ones and records
+    // what changed; an answer that names no worker falls back to the policy's machine, never the first candidate.
+    #[test]
+    fn a_plan_step_asks_the_router_for_its_model_and_effort_and_runs_with_them() {
+        let (mut w, fake) = choosing();
+        queued(&mut w, "job-1", "plan", json!("claude"));
+        let mut step = dict(&w.view.step("job-1").unwrap());
+        step.insert("brainstorm_preferred_worker".into(), json!("worker-2"));
+        w.put_step(Value::Object(step));
+        // Another machine's claim leaves the step to the policy's machine, holding no ticket.
+        let other = take(&mut w, "worker-1", &fake);
+        assert_eq!(job_of(&other), None);
+        assert!(other.outbox.is_empty());
+        assert!(w.view.step("job-1").unwrap().routing_pending.is_absent());
+        let first = take(&mut w, "worker-2", &fake);
+        let Reply::ClaimPending { ticket } = first.reply.clone() else {
+            panic!("{first:?}")
+        };
+        let request = outbound_request(&first);
+        assert_eq!(request["fixed"]["worker_id"], "worker-2");
+        assert_eq!(request["fixed"]["reason"], "instant_brain_dispatch");
+        let models: Vec<&str> = request["auto"]["model"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(models, ["haiku", "sonnet", "claude-opus-5-5"]);
+        assert_eq!(request["auto"]["reasoning_effort"].as_array().unwrap().len(), 4);
+        // The router could not be reached: the policy's machine stands, with the owner's profile.
+        let answered = route_answered(&mut w.ctx(), &ticket, &json!({"error": "timeout"})).unwrap();
+        w.commit(&answered);
+        let pending = w.view.step("job-1").unwrap().routing_pending.get().cloned().unwrap();
+        assert_eq!(pending["answer"]["worker_id"], "worker-2");
+        assert_eq!(pending["answer"]["reason"], "instant_brain_dispatch");
+        // An answer with the model and effort chosen.
+        let mut answer = request["fixed"].clone();
+        answer["auto"] = json!({"harness": "claude", "model": "sonnet", "reasoning_effort": "medium"});
+        let mut doc = dict(&w.view.step("job-1").unwrap());
+        doc.remove("routing_pending");
+        w.put_step(Value::Object(doc));
+        let Reply::ClaimPending { ticket } = take(&mut w, "worker-2", &fake).reply else {
+            panic!()
+        };
+        let answered = route_answered(&mut w.ctx(), &ticket, &answer).unwrap();
+        w.commit(&answered);
+        let granted = take_ticket(&mut w, "worker-2", &ticket, &fake);
+        let job = job_of(&granted).unwrap();
+        assert_eq!(job["harness_profile"]["model"], "sonnet");
+        assert_eq!(job["harness_profile"]["reasoning_effort"], "medium");
+        let step = dict(&w.view.step("job-1").unwrap());
+        assert_eq!(
+            step["auto_profile"],
+            json!({"model": {"from": "claude-opus-5-5", "to": "sonnet"},
+                "reasoning_effort": {"from": "xhigh", "to": "medium"}})
+        );
+        assert!(kinds(&granted).contains(&"route.selected".to_string()));
+    }
+
+    // A choice above the owner's profile on the machine that claims the step changes nothing: the attempt runs with
+    // the owner's model and effort, and no change is recorded. With the router off, nothing is asked.
+    #[test]
+    fn a_choice_above_the_owners_profile_is_not_taken_and_an_off_router_asks_nothing() {
+        let (mut w, fake) = choosing();
+        queued(&mut w, "job-1", "implement", json!("claude"));
+        let Reply::ClaimPending { ticket } = take(&mut w, "worker-1", &fake).reply else {
+            panic!()
+        };
+        let answer = json!({"worker_id": "worker-1", "harness": "claude", "source": "router", "usage": {},
+            "auto": {"harness": "claude", "model": "fable", "reasoning_effort": "max"}});
+        let answered = route_answered(&mut w.ctx(), &ticket, &answer).unwrap();
+        w.commit(&answered);
+        let job = job_of(&take_ticket(&mut w, "worker-1", &ticket, &fake)).unwrap();
+        assert_eq!(job["harness_profile"]["model"], "claude-opus-5-5");
+        assert_eq!(job["harness_profile"]["reasoning_effort"], "xhigh");
+        assert!(dict(&w.view.step("job-1").unwrap()).get("auto_profile").is_none());
+        let mut off = world();
+        queued(&mut off, "job-2", "plan", json!("claude"));
+        let decision = take(&mut off, "worker-1", &fake);
+        assert!(
+            decision.outbox.is_empty(),
+            "the router is off: the plan step is granted at once"
+        );
+        assert_eq!(
+            job_of(&decision).unwrap()["harness_profile"]["model"],
+            "claude-opus-5-5"
+        );
     }
 
     #[test]

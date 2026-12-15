@@ -145,10 +145,16 @@ export interface SteerView {
 /** One phase instance of a run. */
 export interface StepView {
   attempt: number;
+  /** The router chose a lower model or effort than the owner's profile for this attempt. */
+  auto_profile?: boolean | null;
   completed_at?: string | null;
   cycle: number;
   harness?: string | null;
   id: string;
+  /** The model its attempt ran with, when its profile named one. */
+  model?: string | null;
+  /** The reasoning effort its attempt ran with, when its profile named one. */
+  reasoning_effort?: string | null;
   /** `plan`, `implement`, `test`, `review`, `merge`, `deploy`, `answer`, ... */
   stage: string;
   started_at?: string | null;

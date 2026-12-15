@@ -222,6 +222,17 @@ impl Machine {
         self.worktrees.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    /// The same machine closing and reopening at `thresholds` (the worker's `[governor]` table).
+    pub fn with_thresholds(mut self, thresholds: Thresholds) -> Machine {
+        self.governor = Governor::new(thresholds);
+        self
+    }
+
+    /// The thresholds this machine's governor closes and reopens at.
+    pub fn thresholds(&self) -> Thresholds {
+        self.governor.thresholds
+    }
+
     /// The same machine with `cores` cores (for its default slot counts).
     pub fn with_cores(mut self, cores: u32) -> Machine {
         self.cores = cores.max(1);
@@ -580,6 +591,54 @@ mod tests {
         };
         m.sample();
         assert!(!m.admits_batch(), "low disk closes every batch class");
+    }
+
+    // A machine given its own points (the worker's `[governor]` table) closes and reopens at them: a load of 3 per
+    // core closes the default governor but not one that closes at 4, which then reopens only below 3.
+    #[test]
+    fn a_machine_closes_and_reopens_at_its_own_load_points() {
+        let gauges = Arc::new(Mutex::new(Gauges {
+            load_per_core: 3.0,
+            ..Gauges::calm()
+        }));
+        let reading = gauges.clone();
+        let default = Machine::new(Box::new(move || *reading.lock().unwrap()), Box::new(|| None));
+        let reading = gauges.clone();
+        let raised =
+            Machine::new(Box::new(move || *reading.lock().unwrap()), Box::new(|| None)).with_thresholds(Thresholds {
+                load_close: 4.0,
+                load_open: 3.0,
+                ..Thresholds::default()
+            });
+        assert_eq!(raised.thresholds().load_close, 4.0);
+        assert_eq!(raised.thresholds().disk_close_mib, Thresholds::default().disk_close_mib);
+        for m in [&default, &raised] {
+            m.set_on(true);
+            m.sample();
+        }
+        assert_eq!(
+            default.closed_classes().into_iter().next().map(|(_, r)| r),
+            Some("capacity.load_high")
+        );
+        assert!(
+            raised.closed_classes().is_empty(),
+            "the raised machine stays open at 3 per core"
+        );
+        gauges.lock().unwrap().load_per_core = 4.5;
+        raised.sample();
+        assert_eq!(
+            raised.closed_classes().into_iter().next().map(|(_, r)| r),
+            Some("capacity.load_high")
+        );
+        gauges.lock().unwrap().load_per_core = 3.2;
+        raised.sample();
+        assert!(
+            !raised.closed_classes().is_empty(),
+            "it stays closed until the load falls below 3"
+        );
+        gauges.lock().unwrap().load_per_core = 2.9;
+        raised.sample();
+        assert!(raised.closed_classes().is_empty());
     }
 
     /// A clock whose awake-only reading stops while the machine sleeps.

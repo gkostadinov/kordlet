@@ -2,7 +2,7 @@
 // the owner's move to Plan.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { BOARD_LANES, LANES, TEMPLATE_LANES, boardRows, heldEvidence, laneCards, laneName } from "./model.js";
+import { BOARD_LANES, LANES, TEMPLATE_LANES, boardRows, heldEvidence, laneCards, laneName, profileLabel, stepLabel } from "./model.js";
 import { createClient } from "./protocol.js";
 
 const card = (/** @type {Record<string, unknown>} */ o = {}) =>
@@ -102,4 +102,12 @@ test("every card is on the board in exactly one lane, a template card in its tem
   }
   assert.deepEqual(laneCards(cards, null, "backlog").map((c) => c.id), ["c4"], "code-change is v1's row");
   assert.deepEqual(boardRows([card({ lane: "plan" })]).map((r) => r.label), ["Code changes"]);
+});
+
+test("a step names the model and effort it ran with, and says when the router chose them", () => {
+  const base = { id: "job-1", stage: "implement", status: "running", attempt: 1, cycle: 0 };
+  assert.equal(stepLabel(base), "Implement: running");
+  assert.equal(profileLabel({ ...base, model: "claude-opus-5-5", reasoning_effort: "xhigh" }), "opus-5-5 xhigh");
+  assert.equal(profileLabel({ ...base, model: "sonnet", reasoning_effort: "medium", auto_profile: true }), "sonnet medium (auto)");
+  assert.equal(profileLabel({ ...base, reasoning_effort: "high" }), "high");
 });

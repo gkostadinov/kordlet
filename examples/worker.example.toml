@@ -18,6 +18,14 @@ capacity = 1
 # The older `sandbox_default` still works: "bypass" is run_mode = "bypass", "sandboxed" is run_mode = "system".
 run_mode = "system"
 
+# When this machine stops starting new agent and command sessions (with the controller's `Slots` flag on). Every key is
+# optional and keeps its default when left out. Load is the one-minute load average per core: new sessions wait at
+# load_close (2.0) and start again below load_open (1.5; three quarters of load_close when only that is set). The
+# memory points pick the OS pressure level that closes (read as 30 normal, 80 warning, 95 critical; defaults 85 and
+# 75), and the disk points are free MiB in the state directory (2048 and 4096). Running sessions are never stopped.
+# [governor]
+# load_close = 4.0
+
 [harnesses.codex]
 binary = "/home/user/.local/bin/codex"
 
