@@ -265,7 +265,10 @@ export function toast(text, tone = 'info', { timeout = tone === 'error' ? 9000 :
 }
 
 // ---------------------------------------------------------------- dialogs
-/** Promise-based confirm dialog using <dialog>. Resolves true when confirmed. */
+/**
+ * Promise-based confirm dialog using <dialog>. Resolves true when confirmed. `body` is a sentence, or nodes when it
+ * needs more than one paragraph.
+ */
 export function confirmDialog({ title, body = '', confirm = 'Confirm', cancel = 'Cancel', tone = 'primary' }) {
   return new Promise((resolve) => {
     const dialog = h('dialog', { class: 'dialog', 'aria-labelledby': 'confirm-title' });
@@ -273,7 +276,7 @@ export function confirmDialog({ title, body = '', confirm = 'Confirm', cancel = 
     const ok = h('button', { class: 'btn ' + (tone === 'danger' ? 'danger' : 'primary'), type: 'button', text: confirm, on: { click: () => finish(true) } });
     dialog.append(h('div', { class: 'dialog-body' },
       h('h2', { id: 'confirm-title', class: 'dialog-title', text: title }),
-      body ? h('p', { class: 'muted', text: body }) : null,
+      body ? (typeof body === 'string' ? h('p', { class: 'muted', text: body }) : h('div', { class: 'muted confirm-body' }, body)) : null,
       h('div', { class: 'dialog-actions' },
         h('button', { class: 'btn', type: 'button', text: cancel, on: { click: () => finish(false) } }), ok)));
     dialog.addEventListener('cancel', (event) => { event.preventDefault(); finish(false); });

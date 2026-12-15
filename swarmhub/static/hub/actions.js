@@ -3,7 +3,7 @@
 // so retrying after an uncertain failure cannot duplicate work.
 
 import { post, get, api, idemKey, settleKey, ApiError } from './api.js';
-import { state, emit, putCard, loadBoard, loadRun, loadSnapshot, putDraft, loadNodes, loadProjects, applyTranscript } from './store.js';
+import { state, emit, putCard, loadBoard, loadCard, loadRun, loadSnapshot, putDraft, loadNodes, loadProjects, applyTranscript } from './store.js';
 import { toast, uid, short } from './ui.js';
 import { laneLabel, transitionLabel } from './model.js';
 
@@ -97,11 +97,14 @@ export async function decideApproval(runId, approval, decision) {
   } catch (error) { toast(error.message, 'error'); return null; }
 }
 
-export async function cancelRun(runId) {
+/** Stop a run (owner only). With its card, the toast says what the card offers next and the card is re-read. */
+export async function cancelRun(runId, { card = null } = {}) {
   try {
     await post('/runs/' + encodeURIComponent(runId) + '/cancel', {});
-    toast('Stop requested. Queued jobs are cancelled; running agents stop when they receive it.', 'success');
+    toast(card ? 'Run stopped. You can change the target branch, move the task to To do, or start it again with Plan.'
+      : 'Stop requested. Queued jobs are cancelled; running agents stop when they receive it.', 'success', card ? { timeout: 9000 } : undefined);
     loadBoard(); loadRun(runId);
+    if (card) await loadCard(card.id).catch(() => null);
     return true;
   } catch (error) { toast(error.message, 'error'); return false; }
 }

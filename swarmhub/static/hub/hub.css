@@ -102,7 +102,8 @@ textarea.input { resize: vertical; line-height: 1.5; }
 .select { appearance: none; padding-right: 26px; background-image: linear-gradient(45deg, transparent 50%, var(--text-3) 50%), linear-gradient(135deg, var(--text-3) 50%, transparent 50%); background-position: calc(100% - 13px) 50%, calc(100% - 9px) 50%; background-size: 4px 4px; background-repeat: no-repeat; }
 .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 14px; }
 .form > .check { margin-bottom: 16px; }
-.input[readonly] { background: var(--surface-2); color: var(--text-2); }
+.input[readonly], .input:disabled { background: var(--surface-2); color: var(--text-2); }
+.input:disabled { cursor: not-allowed; }
 .field-label { font-size: 12.5px; font-weight: 600; color: var(--text-2); }
 .check { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; cursor: pointer; }
 .check.sm { font-size: 12.5px; color: var(--text-2); }
@@ -974,6 +975,8 @@ a.stretched:focus-visible::after { outline: 2px solid var(--focus); outline-offs
 .seg-group { display: inline-flex; gap: 4px; }
 .scope-note:empty { display: none; }
 .scope-note .banner { flex-wrap: wrap; }
+.scope-note .banner-text p, .confirm-body p { margin: 0; }
+.scope-note .banner-text p + p, .confirm-body p + p { margin-top: 6px; }
 
 /* board navigation */
 .board-wrap { position: relative; flex: 1; min-height: 0; display: flex; }

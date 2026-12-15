@@ -92,8 +92,10 @@ card assignment pins those implementation tasks to the selected harness.
 Cards contain `id`, `project`, `title`, `description`, `lane`, `assignee`,
 `target_branch`, `autopilot`, `run_id`, `status`, `summary`, `created_at`,
 `updated_at`, `available_transitions`, `queued_for_auto`, `completion_action`,
-and a `completion` receipt after Done. An unavailable
-transition can include `transition_blocked`, such as a reason Done is not ready.
+and a `completion` receipt after Done. Every lane missing from
+`available_transitions` has a reason in `transition_blocked`, such as why Done is
+not ready or that a queued step must finish or the run be stopped first; a
+refused move answers that reason.
 During publication the card remains in Review with `status: "merging"` or
 `"deploying"` and `requested_lane: "done"`; it enters Done only after its
 configured completion evidence is present.
@@ -105,7 +107,14 @@ Queued work has no invented agent-start timestamp. Clients can supply an optiona
 creating a card and must reuse it after an uncertain response; repeating the
 same logical request returns the current card without duplicating work.
 
-Task scope cannot change while work is active. Move an inactive card back to
+Task scope cannot change while work is active. While any step of the card's run
+is queued or running, the card names it in `active_step` and `edit_blocked` says
+that only `autopilot` and `ci_autofix` can change; the owner can stop the run
+(`POST /api/v1/runs/<id>/cancel`), which cancels queued steps, asks running agents
+to stop, keeps finished steps and restarts nothing. An emptied `target_branch`
+becomes the project's default merge branch, as for a new card; the project list
+shows it as `default_target_branch`, with the granted `merge_branches` and the
+publishing worker in `publication.worker_id`. Move an inactive card back to
 To do before replacing its task description; its previous run remains in
 `run_history`. Completed cards are immutable; use a follow-up card for further work.
 

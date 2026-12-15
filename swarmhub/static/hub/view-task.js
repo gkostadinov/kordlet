@@ -7,14 +7,14 @@ import { h, icon, pill, chip, markdown, elapsed, emptyState, loadingState, error
 import { state, on, loadCard, loadRun, watchRun, jobInfo, projectName, workerMachine } from './store.js';
 import { apiBlob } from './api.js';
 import { cardState, transitionLabel, primaryTransition, laneLabel, stageLabel, jobTone, jobStatusLabel, isExternal, isHistory,
-  TERMINAL_RUN, deploymentChips, completionText, cardAttention } from './model.js';
+  TERMINAL_RUN, deploymentChips, completionText, cardAttention, canStopRun } from './model.js';
 import { stepper } from './cards.js';
 import { createAgentPanel } from './agent.js';
 import { messageView, pendingView } from './chat.js';
 import { moveCard, updateCard, sendMessage, steerJob } from './actions.js';
 import { renderAttention } from './attention.js';
 import { cardMenuItems } from './menus.js';
-import { editTaskDialog, confirmCancelRun } from './dialogs.js';
+import { editTaskDialog, confirmCancelRun, confirmStopRun } from './dialogs.js';
 
 const TABS = [['chat', 'Chat', 'Activity'], ['agents', 'Agents'], ['plan', 'Plan'], ['evidence', 'Evidence'], ['details', 'Details']];
 const STAGE_ORDER = ['plan', 'implement', 'test', 'review', 'merge', 'deploy', 'answer'];
@@ -168,7 +168,7 @@ export function mount(root, route, { setTitle }) {
     const source = card?.source_context?.branch || run?.source_context?.branch;
     const target = card?.target_branch || run?.target_branch;
     const sig = JSON.stringify([card?.updated_at, card?.status, card?.lane, card?.autopilot, card?.available_transitions, card?.retry, card?.pending_approvals, card?.deployments, card?.attention,
-      run?.status, run?.updated_at, run?.approvals, run?.deployments, (run?.jobs || []).map((job) => job.id + job.status), status]);
+      card?.active_step, card?.run_id, run?.status, run?.updated_at, run?.approvals, run?.deployments, (run?.jobs || []).map((job) => job.id + job.status), status]);
     if (head.dataset.sig === sig) return;
     head.dataset.sig = sig;
 
@@ -176,10 +176,22 @@ export function mount(root, route, { setTitle }) {
     const actions = h('div', { class: 'task-actions' });
     const primary = card && !attention ? primaryTransition(card) : null;
     const active = run && !TERMINAL_RUN.has(run.status);
-    if (primary) {
-      const button = h('button', { class: 'btn primary', type: 'button', text: transitionLabel(primary, card) });
-      button.addEventListener('click', async () => { button.disabled = true; await moveCard(card, primary); button.disabled = false; });
-      actions.append(button);
+    const moveButton = (lane, cls) => {
+      const button = h('button', { class: 'btn ' + cls, type: 'button', text: transitionLabel(lane, card) });
+      button.addEventListener('click', async () => { button.disabled = true; await moveCard(card, lane); button.disabled = false; });
+      return button;
+    };
+    if (primary) actions.append(moveButton(primary, 'primary'));
+    // A stopped run waits for the owner: back to To do to edit it, or a new run from Plan.
+    else if (card?.status === 'cancelled' && !attention && !card.read_only) {
+      for (const lane of ['backlog', 'plan']) if ((card.available_transitions || []).includes(lane)) actions.append(moveButton(lane, lane === 'plan' ? 'primary' : ''));
+    }
+    // A queued or running step holds the card (it can't move, and only its mode can change): say how to let go.
+    const held = run && card?.run_id === run.id ? run : null;
+    if (card && canStopRun(card, held)) {
+      const stop = h('button', { class: 'btn ghost danger', type: 'button', title: card.edit_blocked || 'Cancel queued steps and ask running agents to stop' }, icon('stop'), h('span', { text: 'Stop this run' }));
+      stop.addEventListener('click', async () => { stop.disabled = true; await confirmStopRun(card, held); stop.disabled = false; });
+      actions.append(stop);
     }
     if (card && !card.read_only && !card.deleted_at) {
       actions.append(toggleSwitch('Auto', !!card.autopilot, async (next) => !!(await updateCard(card, { autopilot: next })),

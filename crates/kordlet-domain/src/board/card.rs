@@ -190,6 +190,21 @@ pub(crate) fn project_policy(view: &dyn View, config: &Config, id: &str) -> Resu
     effective_project(view, config, id).map(|p| doc_of(p.to_v1()))
 }
 
+/// What an empty target branch means in a project that merges (v1 `board.py:496`): the default merge branch, which
+/// for an owner-managed project is one of the branches its publishing worker was privately granted
+/// (`projects::apply_publication`), else the repository's default branch. `None` for a project that does not merge.
+/// A new card takes it, an edit that clears the target takes it too, and the project's public view shows it.
+pub fn default_target_branch(project: &Doc) -> Option<Value> {
+    if !(project.get("merge_enabled").is_some_and(truthy) || project.get("auto_merge").is_some_and(truthy)) {
+        return None;
+    }
+    project
+        .get("default_target_branch")
+        .or_else(|| project.get("default_branch"))
+        .filter(|v| truthy(v))
+        .cloned()
+}
+
 /// v1 `completion_action(project)` (`board.py:17-22`): trusted project policy only.
 pub fn completion_action(project: &Doc) -> Result<&'static str, Rejection> {
     let default = if project.get("auto_deploy").is_some_and(truthy) {
@@ -593,14 +608,7 @@ pub(crate) fn create_with(
     }
     let target = match body.get("target_branch").filter(|v| truthy(v)) {
         Some(value) => Some(value.clone()),
-        None if settings.get("merge_enabled").is_some_and(truthy) || settings.get("auto_merge").is_some_and(truthy) => {
-            settings
-                .get("default_target_branch")
-                .or_else(|| settings.get("default_branch"))
-                .filter(|v| truthy(v))
-                .cloned()
-        }
-        None => None,
+        None => default_target_branch(&settings),
     };
     let target = match target {
         Some(value) => Some(branch_value(&value)?),
@@ -963,16 +971,7 @@ pub fn update(ctx: &mut Ctx<'_>, card_id: &str, body: &Map<String, Value>) -> Re
         return bad(crate::dedupe::HELD_AUTOPILOT);
     }
     let run_id = text(&card, "run_id").filter(|id| !id.is_empty()).map(str::to_string);
-    let jobs = run_id
-        .as_deref()
-        .map(|id| ctx.view.steps_of_run(id))
-        .unwrap_or_default();
-    let active = jobs.iter().any(|job| {
-        matches!(
-            doc_of(job.to_v1()).get("status").and_then(Value::as_str),
-            Some("running" | "queued")
-        )
-    });
+    let active = run_id.as_deref().is_some_and(|id| holding_step(ctx.view, id));
     if body.keys().any(|key| key != "autopilot" && key != "ci_autofix") && active {
         return bad("Wait for active card work before changing its assignment or scope");
     }
@@ -1000,10 +999,16 @@ pub fn update(ctx: &mut Ctx<'_>, card_id: &str, body: &Map<String, Value>) -> Re
         card.insert("assignment_explicit".to_string(), json!(true));
     }
     if let Some(value) = body.get("target_branch") {
-        let target = if truthy(value) {
-            json!(branch_value(value)?)
-        } else {
-            Value::Null
+        // Cleared, the target is the project's default merge branch, as for a new card: v1 stored null, which a manual
+        // Done refused ("A real target branch is not configured yet") and the autopilot filled with the repository's
+        // default branch, not the default merge branch the dialog promised.
+        let target = match Some(value)
+            .filter(|v| truthy(v))
+            .cloned()
+            .or_else(|| default_target_branch(&policy))
+        {
+            Some(branch) => json!(branch_value(&branch)?),
+            None => Value::Null,
         };
         card.insert("target_branch".to_string(), target);
     }
@@ -1307,8 +1312,13 @@ fn public_working(view: &dyn View, config: &Config, mut card: Doc, project: &Doc
         card.insert(key.to_string(), Value::Null);
     }
     card.insert("active_jobs".to_string(), json!([]));
+    let jobs: Vec<Doc> = run
+        .as_ref()
+        .and_then(|r| text(r, "id"))
+        .map(|id| view.steps_of_run(id).into_iter().map(|s| doc_of(s.to_v1())).collect())
+        .unwrap_or_default();
     if let Some(run) = &run {
-        timing(view, &mut card, run, inputs);
+        timing(&mut card, run, &jobs, inputs);
     }
     let first = card.get("first_action_at").cloned().unwrap_or(Value::Null);
     card.insert("started_at".to_string(), first);
@@ -1399,20 +1409,135 @@ fn public_working(view: &dyn View, config: &Config, mut card: Doc, project: &Doc
             }
         }
     }
+    let holding = holding_in(&jobs);
+    if let Some(step) = holding {
+        let mut shown = Map::new();
+        for key in ["id", "stage", "status", "worker_id", "harness"] {
+            shown.insert(key.to_string(), step.get(key).cloned().unwrap_or(Value::Null));
+        }
+        card.insert("active_step".to_string(), Value::Object(shown));
+    }
+    let holding = holding.map(|step| {
+        (
+            text(step, "stage").unwrap_or_default().to_string(),
+            text(step, "status").unwrap_or_default().to_string(),
+        )
+    });
+    if let Some((stage, state)) = &holding {
+        card.insert(
+            "edit_blocked".to_string(),
+            json!(format!(
+                "{}; the agent and target branch can change once it finishes or the run is stopped",
+                holding_text(stage, state)
+            )),
+        );
+    }
+    explain_blocked_moves(&mut card, run.is_some(), holding.as_ref());
     if let Some(attention) = &inputs.attention {
         card.insert("attention".to_string(), attention.clone());
     }
     card
 }
 
-/// The dispatch and first-action times of the card's current stage (`board.py:322-343`).
-fn timing(view: &dyn View, card: &mut Doc, run: &Doc, inputs: &PublicInputs) {
-    let run_id = text(run, "id").unwrap_or_default();
+/// Whether a step of the card's run holds it, as v1's `update_card` checks: any step, of any stage or cycle, that is
+/// queued or running. While one does only `autopilot` and `ci_autofix` can change ([`update`]); the public card names
+/// the step in `active_step`, says what is locked in `edit_blocked`, and the lanes it blocks say why
+/// ([`public_working`]).
+pub(crate) fn holding_step(view: &dyn View, run_id: &str) -> bool {
     let jobs: Vec<Doc> = view
         .steps_of_run(run_id)
         .into_iter()
         .map(|s| doc_of(s.to_v1()))
         .collect();
+    holding_in(&jobs).is_some()
+}
+
+/// The step that holds the run: the first running step, else the first queued one.
+fn holding_in(jobs: &[Doc]) -> Option<&Doc> {
+    ["running", "queued"]
+        .into_iter()
+        .find_map(|status| jobs.iter().find(|job| text(job, "status") == Some(status)))
+}
+
+/// A lane or a stage as the board names it.
+fn stage_name(stage: &str) -> &str {
+    match stage {
+        "backlog" => "To do",
+        "plan" => "Plan",
+        "implement" => "Implement",
+        "test" => "Test",
+        "review" => "Review",
+        "done" => "Done",
+        "merge" => "Merge",
+        "deploy" => "Deploy",
+        "answer" => "A follow-up answer",
+        "health" => "A health check",
+        "" => "A step",
+        other => other,
+    }
+}
+
+/// "Plan is queued", "Implement is running".
+fn holding_text(stage: &str, status: &str) -> String {
+    format!("{} is {status}", stage_name(stage))
+}
+
+/// "To do", "To do or Plan", "To do, Plan or Implement".
+fn or_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
+/// Gives every lane the card cannot move to a reason, keeping a reason already given (Done's completion policy, a
+/// prerequisite, an imported project), so a refused move always says why: the move's 409 answers it, and the board
+/// shows it instead of a generic "not available". v1 gave reasons only for those three.
+fn explain_blocked_moves(card: &mut Doc, has_run: bool, holding: Option<&(String, String)>) {
+    let available: Vec<String> = map_list(card, "available_transitions")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let mut blocked = map_at(card, "transition_blocked").cloned().unwrap_or_default();
+    let status = text(card, "status").unwrap_or_default().replace('_', " ");
+    let finished = status == "completed" || text(card, "lane") == Some("done");
+    let names: Vec<&str> = available.iter().map(|lane| stage_name(lane)).collect();
+    for lane in LANES {
+        if available.iter().any(|l| l == lane) || blocked.contains_key(lane) {
+            continue;
+        }
+        let reason = if finished {
+            "This task is done; create a follow-up task for more work".to_string()
+        } else if !has_run || status == "waiting dependencies" {
+            match blocked.get("plan").and_then(Value::as_str) {
+                Some(reason) => reason.to_string(),
+                None => "A task starts with Plan".to_string(),
+            }
+        } else if !names.is_empty() {
+            format!("From here this task can move only to {}", or_list(&names))
+        } else if let Some((stage, state)) = holding {
+            let what = holding_text(stage, state);
+            if matches!(stage.as_str(), "merge" | "deploy") {
+                format!("{what}; wait for it to finish")
+            } else if matches!(lane, "backlog" | "plan") {
+                format!("{what}; stop the run to move this task")
+            } else {
+                format!("{what}; stages run in order")
+            }
+        } else {
+            format!("The run is {status}; no move is available until it settles")
+        };
+        blocked.insert(lane.to_string(), json!(reason));
+    }
+    if !blocked.is_empty() {
+        card.insert("transition_blocked".to_string(), Value::Object(blocked));
+    }
+}
+
+/// The dispatch and first-action times of the card's current stage (`board.py:322-343`).
+fn timing(card: &mut Doc, run: &Doc, jobs: &[Doc], inputs: &PublicInputs) {
     let started = |job: &Doc| text(job, "started_at").filter(|s| !s.is_empty()).map(str::to_string);
     let dispatched: Vec<String> = jobs.iter().filter_map(started).collect();
     card.insert(
@@ -2518,6 +2643,201 @@ mod tests {
         assert_eq!(
             (d.volatile[0].key.as_str(), d.volatile[0].value.clone()),
             (AUTO_CHECKED, None)
+        );
+    }
+
+    // BRANCH-HONESTY-01: an emptied target branch is the project's default merge branch, as for a new card, not null
+    // (which a manual Done refused and the autopilot filled with the repository's default branch).
+    #[test]
+    fn clearing_the_target_branch_takes_the_projects_default_merge_branch() {
+        let mut w = World::new();
+        w.set_policy("default_branch", json!("main"));
+        w.set_policy("default_target_branch", json!("releases/v1.7.0"));
+        w.set_policy("merge_branches", json!(["releases/v1.7.0", "main"]));
+        let id = backlog_card(&mut w);
+        assert_eq!(w.card(&id)["target_branch"], "releases/v1.7.0");
+        assert_eq!(
+            w.update(&id, json!({"target_branch": "main"})).unwrap()["target_branch"],
+            "main"
+        );
+        for cleared in [json!(""), Value::Null] {
+            w.update(&id, json!({"target_branch": "main"})).unwrap();
+            let edited = w.update(&id, json!({"target_branch": cleared})).unwrap();
+            assert_eq!(edited["target_branch"], "releases/v1.7.0");
+        }
+        // Without a default merge branch the repository's default is used; a project that does not merge has none.
+        w.unset_policy("default_target_branch");
+        assert_eq!(
+            w.update(&id, json!({"target_branch": ""})).unwrap()["target_branch"],
+            "main"
+        );
+        w.set_policy("merge_enabled", json!(false));
+        assert_eq!(
+            w.update(&id, json!({"target_branch": ""})).unwrap()["target_branch"],
+            Value::Null
+        );
+    }
+
+    // BRANCH-HONESTY-01: while a step of the run is queued or running the card says what holds it and what it locks,
+    // every lane it cannot move to says why, and stopping the run cancels a queued step that never started, keeps the
+    // finished ones, restarts nothing and unlocks the target branch and the moves to To do and Plan.
+    #[test]
+    fn a_queued_or_running_step_locks_the_target_and_the_moves_until_the_run_is_stopped() {
+        let mut w = World::new();
+        let card = w
+            .create(json!({"description": "Retarget me", "autopilot": true, "lane": "plan", "target_branch": "main"}))
+            .unwrap();
+        let id = id_of(&card);
+        let run_id = text(&card, "run_id").unwrap().to_string();
+        let queued = w.card(&id);
+        assert_eq!(queued["active_step"]["stage"], "plan");
+        assert_eq!(queued["active_step"]["status"], "queued");
+        assert_eq!(
+            queued["edit_blocked"],
+            "Plan is queued; the agent and target branch can change once it finishes or the run is stopped"
+        );
+        assert_eq!(queued["available_transitions"], json!([]));
+        let blocked = queued["transition_blocked"].as_object().unwrap();
+        assert_eq!(blocked.len(), 6);
+        assert_eq!(blocked["backlog"], "Plan is queued; stop the run to move this task");
+        assert_eq!(blocked["plan"], "Plan is queued; stop the run to move this task");
+        assert_eq!(blocked["implement"], "Plan is queued; stages run in order");
+        assert_eq!(
+            w.mv(&id, "backlog"),
+            Err(Rejection::Conflict(
+                "Plan is queued; stop the run to move this task".into()
+            ))
+        );
+        // Only the mode can change, as the refusal of every other field says.
+        assert_eq!(
+            w.update(&id, json!({"target_branch": "dev"})),
+            refused("Wait for active card work before changing its assignment or scope")
+        );
+        assert_eq!(w.update(&id, json!({"autopilot": false})).unwrap()["autopilot"], false);
+        let job = w.claim().expect("the plan step");
+        let running = w.card(&id);
+        assert_eq!(running["active_step"]["status"], "running");
+        assert_eq!(running["active_step"]["worker_id"], "worker");
+        assert_eq!(
+            running["transition_blocked"]["backlog"],
+            "Plan is running; stop the run to move this task"
+        );
+        // Plan finishes and Implement is queued when the owner stops the run: the finished plan step is kept, and the
+        // queued step, which no worker had started, is cancelled.
+        w.finish(&job, true, &World::plan_json("claude"), json!({}));
+        assert!(w.card(&id).get("edit_blocked").is_none());
+        w.update(&id, json!({"autopilot": true})).unwrap();
+        w.mv(&id, "implement").unwrap();
+        assert_eq!(
+            w.card(&id)["edit_blocked"],
+            "Implement is queued; the agent and target branch can change once it finishes or the run is stopped"
+        );
+        w.run(|_, ctx| {
+            let run = ctx.view.run(&run_id).ok_or(Rejection::NotFound)?;
+            crate::operator::cancel(ctx, &run)
+        })
+        .unwrap();
+        let steps: Vec<(String, String)> = w
+            .steps(&run_id)
+            .iter()
+            .map(|s| {
+                (
+                    text(s, "stage").unwrap().to_string(),
+                    text(s, "status").unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                ("plan".into(), "succeeded".into()),
+                ("implement".into(), "cancelled".into())
+            ]
+        );
+        let after = w.card(&id);
+        assert_eq!(after["status"], "cancelled");
+        assert!(after.get("active_step").is_none() && after.get("edit_blocked").is_none());
+        assert_eq!(after["available_transitions"], json!(["backlog", "plan"]));
+        assert_eq!(
+            after["transition_blocked"]["implement"],
+            "From here this task can move only to To do or Plan"
+        );
+        assert!(w.claim().is_none(), "a stopped run restarts nothing, autopilot or not");
+        assert_eq!(
+            w.update(&id, json!({"target_branch": "dev"})).unwrap()["target_branch"],
+            "dev"
+        );
+        // Plan starts a new run with the new target; the stopped one is kept in the card's history.
+        let restarted = w.mv(&id, "plan").unwrap();
+        assert_ne!(text(&restarted, "run_id"), Some(run_id.as_str()));
+        assert_eq!(restarted["run_history"], json!([run_id]));
+        assert_eq!(w.run_doc(text(&restarted, "run_id").unwrap())["target_branch"], "dev");
+    }
+
+    #[test]
+    fn every_lane_a_card_cannot_move_to_says_why() {
+        use crate::entities::run::RunStatus;
+        let mut w = World::new();
+        let fresh = backlog_card(&mut w);
+        let card = w.card(&fresh);
+        assert_eq!(card["transition_blocked"]["implement"], "A task starts with Plan");
+        assert!(card["transition_blocked"].get("plan").is_none());
+        let card = w
+            .create(json!({"description": "Status table", "autopilot": false, "lane": "plan"}))
+            .unwrap();
+        let id = id_of(&card);
+        let run_id = text(&card, "run_id").unwrap().to_string();
+        let step = text(&w.steps(&run_id)[0], "id").unwrap().to_string();
+        for step_status in ["queued", "running", "succeeded"] {
+            w.patch(crate::entities::step::KIND, &step, json!({"status": step_status}));
+            for status in RunStatus::ALL.map(RunStatus::as_str) {
+                for lane in LANES {
+                    w.patch(crate::entities::run::KIND, &run_id, json!({"status": status}));
+                    w.patch(card_entity::KIND, &id, json!({"lane": lane}));
+                    let shown = w.card(&id);
+                    for target in LANES {
+                        if map_list(&shown, "available_transitions").iter().any(|l| l == target) {
+                            continue;
+                        }
+                        let reason = shown["transition_blocked"][target].as_str().unwrap_or_default();
+                        assert!(
+                            !reason.is_empty(),
+                            "{target} from {lane} at {status}/{step_status}: {shown:?}"
+                        );
+                    }
+                }
+            }
+        }
+        w.patch(crate::entities::step::KIND, &step, json!({"status": "succeeded"}));
+        w.patch(crate::entities::run::KIND, &run_id, json!({"status": "planned"}));
+        w.patch(card_entity::KIND, &id, json!({"lane": "plan"}));
+        assert_eq!(
+            w.card(&id)["transition_blocked"]["review"],
+            "From here this task can move only to To do, Plan or Implement"
+        );
+        w.patch(crate::entities::run::KIND, &run_id, json!({"status": "completed"}));
+        w.patch(card_entity::KIND, &id, json!({"lane": "done"}));
+        assert_eq!(
+            w.card(&id)["transition_blocked"]["plan"],
+            "This task is done; create a follow-up task for more work"
+        );
+        // A step that publishes is waited for, not stopped.
+        w.patch(crate::entities::run::KIND, &run_id, json!({"status": "merging"}));
+        w.patch(card_entity::KIND, &id, json!({"lane": "review"}));
+        w.patch(
+            crate::entities::step::KIND,
+            &step,
+            json!({"status": "running", "stage": "merge"}),
+        );
+        assert_eq!(
+            w.card(&id)["transition_blocked"]["backlog"],
+            "Merge is running; wait for it to finish"
+        );
+        // A run with nothing queued or running that still offers no move says what it is waiting on.
+        w.patch(crate::entities::step::KIND, &step, json!({"status": "succeeded"}));
+        assert_eq!(
+            w.card(&id)["transition_blocked"]["plan"],
+            "The run is merging; no move is available until it settles"
         );
     }
 

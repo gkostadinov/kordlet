@@ -109,6 +109,23 @@ export function transitionLabel(lane, card) {
   }
 }
 
+/**
+ * The queued or running steps that hold a card's run (the controller's `active_step`, or every one in the loaded
+ * run). While there is one only Auto/Manual can change, and the card moves only after it finishes or the run stops.
+ */
+export function holdingSteps(card, run = null) {
+  const jobs = run && card?.run_id && run.id === card.run_id ? (run.jobs || []).filter((job) => job.status === 'running' || job.status === 'queued') : [];
+  if (jobs.length) return [...jobs.filter((job) => job.status === 'running'), ...jobs.filter((job) => job.status === 'queued')];
+  return card?.active_step ? [card.active_step] : [];
+}
+
+/** Whether the owner should be offered "Stop this run": a step holds it, and it is not one that publishes. */
+export function canStopRun(card, run = null) {
+  if (!card?.run_id || card.read_only || card.deleted_at || card.lane === 'done') return false;
+  const steps = holdingSteps(card, run);
+  return steps.length > 0 && !steps.some((step) => step.stage === 'merge' || step.stage === 'deploy');
+}
+
 /** The forward-most allowed transition, i.e. the button the owner most likely wants. */
 export function primaryTransition(card) {
   const allowed = card?.available_transitions || [];

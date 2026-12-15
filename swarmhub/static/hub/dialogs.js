@@ -2,16 +2,21 @@
 
 import { h, icon, toast, confirmDialog, autoGrow, harnessLabel } from './ui.js';
 import { get, post } from './api.js';
-import { state, putCard, loadCard, projectName } from './store.js';
-import { laneLabel } from './model.js';
+import { state, putCard, loadCard, projectName, workerMachine } from './store.js';
+import { laneLabel, stageLabel, holdingSteps, canStopRun } from './model.js';
 import { deleteCard, deleteDraft, deleteProject, moveCard, updateCard, brainstormUpdate, cancelRun } from './actions.js';
 
-const SCOPE_RE = /backlog|to do|scope/i;
+/** "Project default (releases/v1.7.0)": where an empty target branch merges, as the controller resolves it. */
+export function projectDefaultLabel(projectId) {
+  const project = state.projects.find((item) => item.id === projectId);
+  return project?.default_target_branch ? 'Project default (' + project.default_target_branch + ')' : 'Project default';
+}
 
 /**
  * Edit a task: title, description, Auto/Manual and target branch (POST /cards/<id>).
- * Title and description can change only while the task has no run (in To do); the dialog says so
- * up front and offers "Move to To do and edit", which stops the current run (kept in history).
+ * Title and description can change only while the task has no run (in To do). While a step of the run is queued or
+ * running the controller accepts only the mode, so the target branch is locked too and the dialog offers to stop the
+ * run; "Move to To do and edit" is offered only when the controller allows that move.
  */
 export function editTaskDialog(initial) {
   return new Promise((resolve) => {
@@ -31,37 +36,74 @@ export function editTaskDialog(initial) {
     modeAuto.addEventListener('click', () => { autopilot = true; syncMode(); });
     modeManual.addEventListener('click', () => { autopilot = false; syncMode(); });
     syncMode();
-    const branch = h('input', { class: 'input mono', type: 'text', value: card.target_branch || '', placeholder: 'Project default', list: 'edit-task-branches', autocomplete: 'off', spellcheck: 'false' });
+    const branch = h('input', { class: 'input mono', type: 'text', value: card.target_branch || '', placeholder: projectDefaultLabel(card.project), list: 'edit-task-branches', autocomplete: 'off', spellcheck: 'false' });
     const branches = h('datalist', { id: 'edit-task-branches' });
     get('/projects/' + encodeURIComponent(card.project) + '/branches').then((value) => {
       if (value?.available) branches.replaceChildren(...value.branches.map((item) => h('option', { value: item.name })));
     }).catch(() => {});
+    const branchNote = h('p', { class: 'muted small' });
+    const syncBranchNote = () => {
+      const project = state.projects.find((item) => item.id === card.project);
+      const merges = project?.merge_branches || [];
+      const publisher = project?.publication?.worker_id;
+      branchNote.textContent = 'Where the verified work merges. Leave empty for the project default'
+        + (project?.default_target_branch ? ', ' + project.default_target_branch : '') + '.'
+        + (merges.length ? ' It can merge only into ' + merges.join(', ') + (publisher ? ', the branches ' + workerMachine(publisher) + ' is granted to publish.' : '.') : '');
+    };
+    syncBranchNote();
     const scopeNote = h('div', { class: 'scope-note' });
     const error = h('p', { class: 'auth-error', role: 'alert' });
-    const errorActions = h('div', { class: 'form-actions' });
     const save = h('button', { class: 'btn primary', type: 'submit', text: 'Save' });
     const close = (value) => { dialog.close(); resolve(value); };
 
-    const scopeLocked = () => !!card.run_id || card.lane === 'done';
     function renderScope() {
-      const locked = scopeLocked();
-      title.readOnly = description.readOnly = locked;
+      const done = card.lane === 'done';
+      const held = !done && !!card.edit_blocked;
+      title.readOnly = description.readOnly = !!card.run_id || done;
+      modeAuto.disabled = modeManual.disabled = done;
+      branch.readOnly = done;
+      branch.disabled = held;
+      branch.placeholder = projectDefaultLabel(card.project);
+      syncBranchNote();
       scopeNote.replaceChildren();
-      if (card.lane === 'done') {
+      if (done) {
         scopeNote.append(h('div', { class: 'banner queued' }, icon('alert'), h('div', { class: 'banner-text', text: 'Completed tasks can’t change. Create a follow-up task for further work.' })));
-        modeAuto.disabled = modeManual.disabled = branch.readOnly = true;
-      } else if (locked) {
-        scopeNote.append(h('div', { class: 'banner queued' }, icon('alert'),
-          h('div', { class: 'banner-text' }, h('strong', { text: 'Title and description are locked while this task has a run. ' }),
-            h('span', { text: 'Mode and target branch can change now. To change what the task should do, move it back to To do.' })),
-          moveAndEditButton()));
+        return;
       }
+      if (!card.run_id) return;
+      const canMoveBack = (card.available_transitions || []).includes('backlog');
+      const lines = [];
+      if (held) {
+        lines.push(h('p', null, h('strong', { text: card.edit_blocked + '. ' }), h('span', { text: 'Mode can change now.' })));
+      }
+      const stoppable = !canMoveBack && canStopRun(card);
+      lines.push(h('p', null, h('strong', { text: 'Title and description are locked while this task has a run. ' }),
+        h('span', { text: canMoveBack ? 'To change what the task should do, move it back to To do.'
+          : stoppable ? 'To change what it should do, stop the run, then move it back to To do.'
+            : (card.transition_blocked?.backlog || 'It can’t move back to To do right now') + '.' })));
+      const actions = [];
+      if (canMoveBack) actions.push(moveAndEditButton());
+      else if (stoppable) actions.push(stopButton());
+      scopeNote.append(h('div', { class: 'banner queued' }, icon('alert'), h('div', { class: 'banner-text' }, lines), ...actions));
+    }
+    function stopButton() {
+      const button = h('button', { class: 'btn sm', type: 'button', text: 'Stop this run' });
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        const stopped = await confirmStopRun(card);
+        if (stopped) {
+          try { card = await loadCard(card.id); } catch { /* the board refresh brings it */ }
+          error.textContent = '';
+          renderScope();
+        } else button.disabled = false;
+      });
+      return button;
     }
     function moveAndEditButton() {
       const button = h('button', { class: 'btn sm', type: 'button', text: 'Move to To do and edit' });
       button.addEventListener('click', async () => {
         const ok = await confirmDialog({ title: 'Move to To do and edit?', confirm: 'Move to To do',
-          body: 'The current run stops and stays in the task history, and the task goes back to To do so you can change what it should do. Start it again with Plan when ready.' });
+          body: 'The task goes back to To do so you can change what it should do. Its current run ends and stays in the task history. Start it again with Plan when ready.' });
         if (!ok) return;
         button.disabled = true;
         // Pause Auto first so the scheduler doesn't pick the task up again while it is being edited;
@@ -73,7 +115,7 @@ export function editTaskDialog(initial) {
           modeNote.textContent = 'Auto is paused while you edit. Save applies the mode selected here.';
         }
         const moved = await moveCard(card, 'backlog');
-        if (moved) { card = moved; renderScope(); errorActions.replaceChildren(); error.textContent = ''; title.focus(); }
+        if (moved) { card = moved; renderScope(); error.textContent = ''; title.focus(); }
         else button.disabled = false;
       });
       return button;
@@ -87,9 +129,8 @@ export function editTaskDialog(initial) {
       h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Title' }), title),
       h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Description' }), description),
       h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Mode' }), h('div', { class: 'seg-group', role: 'radiogroup', 'aria-label': 'Mode' }, modeAuto, modeManual), modeNote),
-      h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Target branch' }), branch, branches,
-        h('p', { class: 'muted small', text: 'Where the verified work merges. Leave empty for the project default.' })),
-      error, errorActions,
+      h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Target branch' }), branch, branches, branchNote),
+      error,
       h('div', { class: 'dialog-actions' }, h('button', { class: 'btn', type: 'button', text: 'Cancel', on: { click: () => close(null) } }), save));
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
@@ -98,9 +139,9 @@ export function editTaskDialog(initial) {
       if (!description.readOnly && description.value.trim() !== (card.description || '')) fields.description = description.value.trim();
       if (autopilot !== !!card.autopilot) fields.autopilot = autopilot;
       const target = branch.value.trim() || null;
-      if (target !== (card.target_branch || null)) fields.target_branch = target;
+      if (!branch.disabled && !branch.readOnly && target !== (card.target_branch || null)) fields.target_branch = target;
       if (!Object.keys(fields).length) { close(card); return; }
-      save.disabled = true; error.textContent = ''; errorActions.replaceChildren();
+      save.disabled = true; error.textContent = '';
       try {
         const result = await post('/cards/' + encodeURIComponent(card.id), fields);
         const value = result.card || result;
@@ -109,8 +150,8 @@ export function editTaskDialog(initial) {
         close(value);
       } catch (failure) {
         error.textContent = failure.message;
-        if (SCOPE_RE.test(failure.message) && card.lane !== 'done') errorActions.append(moveAndEditButton());
-        loadCard(card.id).then((fresh) => { card = fresh; }).catch(() => {});
+        // The card may have changed under the dialog (a step was queued, the run stopped): show what holds now.
+        loadCard(card.id).then((fresh) => { card = fresh; renderScope(); }).catch(() => {});
       } finally { save.disabled = false; }
     });
     dialog.append(form);
@@ -119,7 +160,7 @@ export function editTaskDialog(initial) {
     dialog.showModal();
     renderScope();
     autoGrow(description, 360);
-    (title.readOnly ? branch : title).focus();
+    (title.readOnly ? (branch.disabled ? modeAuto : branch) : title).focus();
   });
 }
 
@@ -177,6 +218,29 @@ export async function confirmDeleteProject(project) {
   return !!(await deleteProject(project));
 }
 
+/**
+ * Stop a card's run (POST /runs/<id>/cancel), saying first what stops: a queued step has not started and loses
+ * nothing; a running step's agent is asked to stop. Finished steps keep their results and nothing restarts on its own.
+ */
+export async function confirmStopRun(card, run = null) {
+  const steps = holdingSteps(card, run);
+  const line = (step) => {
+    const stage = stageLabel(step.stage);
+    if (step.status === 'queued') return stage + ' is queued and has not started, so cancelling it loses no work.';
+    const who = [step.harness ? harnessLabel(step.harness) : '', step.worker_id ? workerMachine(step.worker_id) : ''].filter(Boolean).join(' on ');
+    return stage + ' is running' + (who ? ' (' + who + ')' : '') + '; its agent is asked to stop, and this stage does not finish.';
+  };
+  const ok = await confirmDialog({ title: 'Stop this run?', tone: 'danger', confirm: 'Stop run',
+    cancel: steps.every((step) => step.status === 'queued') ? 'Keep it queued' : 'Keep running',
+    body: [
+      ...(steps.length ? steps.map((step) => h('p', { text: line(step) })) : [h('p', { text: 'Queued steps are cancelled and running agents are asked to stop.' })]),
+      h('p', { text: 'Stages that already finished keep their results and evidence in the task’s history, and nothing restarts on its own.' }),
+      h('p', { text: 'Afterwards you can change the target branch, move the task to To do to edit what it should do, or start it again with Plan, which begins a new run.' }),
+    ] });
+  return ok ? cancelRun(card.run_id, { card }) : false;
+}
+
+/** Cancel a run that has no card (a question or a history follow-up). */
 export async function confirmCancelRun(runId) {
   const ok = await confirmDialog({ title: 'Cancel this run?', confirm: 'Cancel run', cancel: 'Keep running', tone: 'danger',
     body: 'Queued jobs are cancelled and running agents are asked to stop. Evidence is kept; the task stays on the board.' });

@@ -1872,6 +1872,11 @@ pub fn public(view: &dyn View, config: &Config, now: TsUs, project_id: &str, pro
     }
     if matches!(mode.as_str(), Some("manual_merge" | "auto_merge")) {
         let publisher = project.get("merge_worker").and_then(Value::as_str).unwrap_or_default();
+        // The machine whose private publication scope granted the merge branches, so the owner can tell where the
+        // project's default merge branch comes from.
+        if !publisher.is_empty() {
+            publication.insert("worker_id".to_string(), json!(publisher));
+        }
         let worker = view.worker(publisher).map(|w| w.to_v1()).unwrap_or(Value::Null);
         let worker_map = worker.as_object().cloned().unwrap_or_default();
         let repo = project.get("github_repo").and_then(Value::as_str);
@@ -1929,6 +1934,16 @@ pub fn public(view: &dyn View, config: &Config, now: TsUs, project_id: &str, pro
     out.insert("kind".to_string(), json!(kind));
     out.insert("github_repo".to_string(), field("github_repo", Value::Null));
     out.insert("default_branch".to_string(), field("default_branch", Value::Null));
+    // Where a card with an empty target branch merges (not v1's): read-only here, it follows the branches the
+    // publishing worker was granted (`apply_publication`), which can differ from the repository's default branch.
+    out.insert(
+        "default_target_branch".to_string(),
+        project
+            .as_object()
+            .and_then(crate::board::card::default_target_branch)
+            .unwrap_or(Value::Null),
+    );
+    out.insert("merge_branches".to_string(), field("merge_branches", json!([])));
     out.insert("planner_harness".to_string(), field("planner_harness", json!("codex")));
     out.insert(
         "allowed_harnesses".to_string(),
@@ -4996,6 +5011,35 @@ mod publication_tests {
         let listed = list(&world.view, &world.config, world.now, false);
         assert_eq!(listed["projects"][0]["publication"]["status"], json!("ready"));
         assert_eq!(listed["projects"][0]["publication"]["mode"], json!("auto_merge"));
+    }
+
+    // BRANCH-HONESTY-01: the owner sees where a card with an empty target merges, the merge branches the publishing
+    // worker was granted, and which worker granted them, next to the repository's own default branch.
+    #[test]
+    fn the_public_project_shows_its_default_merge_branch_and_who_granted_its_merge_branches() {
+        let mut merging = world();
+        capable(
+            &mut merging,
+            "one",
+            json!([{"repo": "owner/repo", "branches": ["main", "preview"], "policy": "pull_request"}]),
+        );
+        let created = create(
+            &mut merging,
+            json!({"mode": "auto_merge", "branches": ["preview", "main"]}),
+        )
+        .expect("created");
+        let shown = &created["project"];
+        assert_eq!(shown["default_branch"], json!("main"));
+        assert_eq!(shown["default_target_branch"], json!("preview"));
+        assert_eq!(shown["merge_branches"], json!(["preview", "main"]));
+        assert_eq!(shown["publication"]["worker_id"], json!("one"));
+        // A verify-only project merges nowhere and names no publisher.
+        let mut verifying = world();
+        let created = create(&mut verifying, json!({"mode": "verify"})).expect("created");
+        let shown = &created["project"];
+        assert_eq!(shown["default_target_branch"], Value::Null);
+        assert_eq!(shown["merge_branches"], json!([]));
+        assert!(shown["publication"].get("worker_id").is_none());
     }
 
     #[test]

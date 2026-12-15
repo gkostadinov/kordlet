@@ -16,6 +16,20 @@ const PUBLICATION = {
   manual_merge: ['Manual merge (current policy)', 'Keeps the existing manual merge policy.'],
 };
 
+/** Where tasks merge: the default merge branch and the branches the publishing machine is granted (read-only). */
+function mergeRows(project) {
+  const branches = project.merge_branches || [];
+  if (!project.default_target_branch && !branches.length) return [];
+  const publisher = project.publication?.worker_id;
+  const machine = publisher ? state.nodes.list.find((node) => node.id === publisher)?.machine || publisher : null;
+  return [
+    project.default_target_branch ? [h('dt', { text: 'Merges into' }), h('dd', null, h('span', { class: 'mono', text: project.default_target_branch }),
+      h('span', { class: 'muted small', text: 'when a task leaves its target branch empty' }))] : null,
+    branches.length ? [h('dt', { text: 'Merge branches' }), h('dd', null, ...branches.map((name) => chip(name, 'mono')),
+      h('span', { class: 'muted small', text: machine ? 'granted by ' + machine + '’s publishing access' : 'granted by the publishing machine' }))] : null,
+  ].filter(Boolean);
+}
+
 function tabsNav(active) {
   const item = (id, label, href) => h('a', { class: 'tab-btn' + (active === id ? ' active' : ''), href, 'aria-current': active === id ? 'page' : null, text: label });
   return h('nav', { class: 'tabs settings-tabs', 'aria-label': 'Settings' }, item('projects', 'Projects', '#/settings/projects'), item('access', 'Sign-in & devices', '#/settings/access'), item('trash', 'Trash', '#/trash'));
@@ -61,7 +75,8 @@ export function mount(root, route, { setTitle }) {
             h('dl', { class: 'kv compact' },
               h('dt', { text: 'Lead' }), h('dd', { text: harnessLabel(project.planner_harness) + ' · ' + (project.allowed_harnesses || []).map(harnessLabel).join(', ') }),
               h('dt', { text: 'When done' }), h('dd', { text: (PUBLICATION[project.publication?.mode]?.[0] || human(project.completion_action)) + (project.publication?.reason ? ' — ' + project.publication.reason : '') }),
-              project.default_branch ? [h('dt', { text: 'Default branch' }), h('dd', { class: 'mono', text: project.default_branch })] : null,
+              project.default_branch ? [h('dt', { text: project.default_target_branch ? 'GitHub default' : 'Default branch' }), h('dd', { class: 'mono', text: project.default_branch })] : null,
+              ...mergeRows(project),
               project.test_command ? [h('dt', { text: 'Checks' }), h('dd', null, h('pre', { class: 'tx-pre compact', text: project.test_command }))] : null,
               project.selected_workers?.length ? [h('dt', { text: 'Machines' }), h('dd', null, project.selected_workers.map((id) => chip(state.nodes.list.find((n) => n.id === id)?.machine || id, 'chip-machine')))] : null));
           return panel;
@@ -147,6 +162,9 @@ export function mount(root, route, { setTitle }) {
       field('Verification commands', checks, h('p', { class: 'muted small', text: 'One command per line. These trusted checks run after implementation.' })),
       h('label', { class: 'check' }, install, h('span', { text: 'Install dependencies automatically before checks' })),
       field('When a task is done', publication, publicationNote),
+      existing && mergeRows(existing).length ? h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Where tasks merge' }),
+        h('dl', { class: 'kv compact' }, mergeRows(existing)),
+        h('p', { class: 'muted small', text: 'Read-only: these come from the publishing machine’s own GitHub access. A task’s target branch must be one of them to merge.' })) : null,
       h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Machines that may work on it' }), workers),
       error,
       h('div', { class: 'form-actions' },

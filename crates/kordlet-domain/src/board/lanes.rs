@@ -1088,9 +1088,12 @@ mod tests {
         w.plan("claude");
         is(&w.card(&id), "status", json!("planned"));
         assert!(w.claim().is_none(), "nothing starts on its own");
+        // The refusal names where the card can go instead of v1's "Card is not ready for that lane".
         assert_eq!(
             w.mv(&id, "review"),
-            Err(Rejection::Conflict("Card is not ready for that lane".to_string()))
+            Err(Rejection::Conflict(
+                "From here this task can move only to To do, Plan or Implement".to_string()
+            ))
         );
         w.mv(&id, "implement").unwrap();
         let job = w.claim().expect("implement");

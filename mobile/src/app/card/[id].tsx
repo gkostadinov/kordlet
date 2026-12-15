@@ -347,10 +347,11 @@ export default function CardScreen() {
           </View>
           {!external && !card.deleted_at && !card.restore_paused && card.lane !== "done" && <View style={s.spread}><View style={{ flex: 1 }}><Text style={s.body}>Automatically fix failed PR checks</Text><Text style={s.tiny}>Applies to the next eligible CI recovery decision.</Text></View><Switch accessibilityLabel="Automatically fix failed PR checks" value={card.ci_autofix !== false} disabled={busy} onValueChange={value => void configureCI(value)} trackColor={{ true: colors.accent }} /></View>}
           <Button title={card.deleted_at ? "Restore task" : external ? "Hide session" : "Delete task"} variant="quiet" busy={busy} onPress={() => { setError(null); if (card.deleted_at) void lifecycle(); else setSheet("delete"); }} />
-          {card.transition_blocked?.done && (
+          {/* The controller explains every lane a card cannot take; only a verified card's Done is news. */}
+          {card.status === "verified" && card.transition_blocked?.done && (
             <Note>{card.transition_blocked.done}</Note>
           )}
-          {!readOnly && !card.available_transitions.length && !card.transition_blocked?.done && <Note>{card.dependency_blocked_reason || card.transition_blocked?.plan || "No move is available while the controller completes this stage. Refresh to check its latest state."}</Note>}
+          {!readOnly && !card.available_transitions.length && !(card.status === "verified" && card.transition_blocked?.done) && <Note>{card.dependency_blocked_reason || card.transition_blocked?.plan || "No move is available while the controller completes this stage. Refresh to check its latest state."}</Note>}
           {error && !sheet && <Note tone="error">{error}</Note>}
           <Text selectable style={s.monospaced}>
             {card.id}

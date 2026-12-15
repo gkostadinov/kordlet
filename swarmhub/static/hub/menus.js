@@ -2,15 +2,15 @@
 // Items are rebuilt on every open from the latest state, and every lane move is server-checked.
 
 import { state, setProject } from './store.js';
-import { transitionLabel, laneLabel, cardAttention, draftAttention, isExternal, isHistory, stageLabel } from './model.js';
+import { transitionLabel, laneLabel, cardAttention, draftAttention, isExternal, isHistory, stageLabel, canStopRun } from './model.js';
 import { stageIcon } from './ui.js';
 import { moveCard, retryStage } from './actions.js';
-import { editTaskDialog, renameDraftDialog, confirmDeleteCard, confirmDeleteDraft, confirmDeleteProject, confirmCancelRun } from './dialogs.js';
+import { editTaskDialog, renameDraftDialog, confirmDeleteCard, confirmDeleteDraft, confirmDeleteProject, confirmStopRun } from './dialogs.js';
 import { runAction } from './attention.js';
 
 const ACTIVE = new Set(['planning', 'implementing', 'testing', 'reviewing', 'merging', 'deploying', 'queued']);
 
-/** Open / Edit… / Move to ▸ / Retry / Cancel run / Delete for a task card. */
+/** Open / Edit… / Move to ▸ / Retry / Stop this run / Delete for a task card. */
 export function cardMenuItems(input, { onOpenPage = false, client = null } = {}) {
   const card = state.cards.get(input.id) || input;
   const items = [];
@@ -18,7 +18,10 @@ export function cardMenuItems(input, { onOpenPage = false, client = null } = {})
   const readOnly = card.read_only || isExternal(card) || isHistory(card) || card.deleted_at;
   if (!readOnly) items.push({ label: 'Edit…', icon: 'file', run: () => editTaskDialog(card), disabled: card.lane === 'done', title: card.lane === 'done' ? 'Completed tasks can’t change' : '' });
   const lanes = (card.available_transitions || []).filter((lane) => lane !== card.lane || card.status === 'failed');
-  const blocked = Object.entries(card.transition_blocked || {}).filter(([lane]) => !lanes.includes(lane) && lane !== card.lane);
+  // The controller explains every lane it refuses; the menu shows the ones an owner picks by hand (To do and Plan,
+  // and Done once the work is verified), with the reason as their tooltip.
+  const blocked = Object.entries(card.transition_blocked || {}).filter(([lane]) => !lanes.includes(lane) && lane !== card.lane
+    && (lane === 'backlog' || lane === 'plan' || (lane === 'done' && card.status === 'verified')));
   if (!readOnly && (lanes.length || blocked.length)) {
     items.push('sep', { header: 'Move to' });
     for (const lane of lanes) items.push({ label: lane === card.lane ? transitionLabel(lane, card) : laneLabel(lane), icon: stageIcon(lane), indent: true, run: () => moveCard(card, lane) });
@@ -26,10 +29,11 @@ export function cardMenuItems(input, { onOpenPage = false, client = null } = {})
   }
   const attention = cardAttention(card);
   const extra = (attention?.actions || []).filter((action) => action.path && !['retry', 'restart'].includes(action.id));
-  if (card.retry?.available || extra.length || (card.run_id && ACTIVE.has(card.status))) items.push('sep');
+  const stoppable = !readOnly && card.run_id && (canStopRun(card) || ACTIVE.has(card.status));
+  if (card.retry?.available || extra.length || stoppable) items.push('sep');
   if (card.retry?.available) items.push({ label: 'Retry ' + stageLabel(card.retry.stage || card.lane), icon: 'refresh', run: () => retryStage(card) });
   for (const action of extra) items.push({ label: action.label, icon: 'spark', run: () => runAction(action, { card, client }) });
-  if (card.run_id && ACTIVE.has(card.status)) items.push({ label: 'Cancel run', icon: 'stop', tone: 'danger', run: () => confirmCancelRun(card.run_id) });
+  if (stoppable) items.push({ label: 'Stop this run', icon: 'stop', tone: 'danger', run: () => confirmStopRun(state.cards.get(card.id) || card) });
   if (!card.deleted_at) items.push('sep', { label: isExternal(card) || isHistory(card) ? 'Hide' : 'Delete', icon: 'trash', tone: 'danger', run: () => confirmDeleteCard(card) });
   return items;
 }

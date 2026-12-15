@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { activityLabel, completionLabel, externalProvider, matchesCardMetadata } from "../src/lib/board.ts";
 
 test("current stage receipts distinguish dispatch from real execution", () => {
@@ -64,4 +65,11 @@ test("history pages deduplicate and survive refresh while ordinary cards stay au
   assert.equal(mergeBoardPage(exhausted,first,false,true).next_cursor,null);
   const switched = mergeBoardPage(null,{...first,cards:[history("another-project")],next_cursor:"1"});
   assert.deepEqual(switched.cards.map(c=>c.id),["another-project"]);
+});
+
+test("the card screen shows the controller's Done reason only for a verified card", () => {
+  // The controller now explains every lane a card cannot take, so most cards carry a Done reason.
+  const screen = fs.readFileSync(new URL("../src/app/card/[id].tsx", import.meta.url), "utf8");
+  assert.match(screen, /card\.status === "verified" && card\.transition_blocked\?\.done && \(/);
+  assert.doesNotMatch(screen, /\{card\.transition_blocked\?\.done && \(/);
 });
