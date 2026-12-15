@@ -1,0 +1,6 @@
+# Rust tests added by work package HUB-ROSTER-01 (a confirmed hub registration is reused without reading the whole
+# roster, and the hub client reads verb answers up to 16 MiB), per crate.
+package = "HUB-ROSTER-01"
+
+[added]
+kordlet-worker = 1

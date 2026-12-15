@@ -391,6 +391,13 @@ impl HubBridge {
         }
         let intended = identifier(record.get("agent_id").and_then(Value::as_str))?;
         self.run(&["protocol"])?;
+        // A confirmed registration needs no discovery, and a heartbeat validates it directly: the hub's whole roster
+        // can outgrow what one answer carries (2,048 agents, 1.1 MB, on 2026-12-15), and a failed listing then kept
+        // this worker off the hub, withholding every project that needs a hub lock.
+        if record.get("phase").and_then(Value::as_str) == Some("confirmed") {
+            self.agent_id = Some(intended.clone());
+            return Ok(intended);
+        }
         let agents = self.run(&["agents"])?;
         let Some(agents) = agents.as_array() else {
             return Err(err("Hub registration discovery returned an invalid response"));
@@ -418,18 +425,10 @@ impl HubBridge {
             self.agent_id = Some(intended.clone());
             return Ok(intended);
         }
-        match record.get("phase").and_then(Value::as_str) {
-            // The registry listing can lag; a heartbeat validates directly and never creates a registration.
-            Some("confirmed") => {
-                self.agent_id = Some(intended.clone());
-                return Ok(intended);
-            }
-            Some("intent") => {
-                return Err(err(
-                    "Hub registration outcome is unconfirmed; read-only reconciliation required before any retry",
-                ));
-            }
-            _ => {}
+        if record.get("phase").and_then(Value::as_str) == Some("intent") {
+            return Err(err(
+                "Hub registration outcome is unconfirmed; read-only reconciliation required before any retry",
+            ));
         }
         record.insert("phase".into(), json!("intent"));
         save_receipt(&path, &record)?;
@@ -969,6 +968,26 @@ esac
         assert_eq!(registered(&mut third, "SwarmHub", "x", &receipt).unwrap(), id);
         let registers = calls(dir.path()).iter().filter(|c| c.starts_with("[register]")).count();
         assert_eq!(registers, 1);
+    }
+
+    #[test]
+    fn a_confirmed_registration_is_reused_without_reading_the_whole_roster() {
+        let (dir, path) = launcher();
+        let receipt = dir.path().join("hub-registration.json");
+        let mut first = bridge(&path, None);
+        let id = registered(&mut first, "SwarmHub", "worker-w-1", &receipt).unwrap();
+        // The roster is now more than one answer may carry: listing it fails.
+        std::fs::write(dir.path().join("mode"), "big").unwrap();
+        let before = calls(dir.path()).len();
+        let mut again = bridge(&path, None);
+        assert_eq!(registered(&mut again, "SwarmHub", "worker-w-2", &receipt).unwrap(), id);
+        let made: Vec<String> = calls(dir.path()).split_off(before);
+        assert_eq!(made, ["[protocol]"], "no listing and no second registration");
+        // An unconfirmed intent still has to be reconciled from the listing, which fails closed.
+        let mut record: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+        record["phase"] = json!("intent");
+        kordlet_proc::atomic_write(&receipt, record.to_string().as_bytes(), true).unwrap();
+        assert!(registered(&mut bridge(&path, None), "SwarmHub", "x", &receipt).is_err());
     }
 
     #[test]

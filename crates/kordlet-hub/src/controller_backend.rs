@@ -755,6 +755,10 @@ pub struct Remote {
 /// The endpoint's path under the base URL.
 pub const VERB_PATH: &str = "/api/v2/hub/verb";
 
+/// The largest verb answer read: the roster `agents` lists every session ever registered (2,048 of them, 1.1 MB, on
+/// 2026-12-15), past the client's 1 MiB default, which made the listing fail as "unavailable".
+pub const MAX_VERB_ANSWER: usize = 16 * 1024 * 1024;
+
 /// Why a call to the controller has no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteError {
@@ -807,6 +811,7 @@ pub fn call_remote(
             .and_then(|r| r.bearer(&remote.token))
             .map_err(|e| classify_net_error(&e))?
             .json(&body)
+            .max_body(MAX_VERB_ANSWER)
             .timeout(remote.timeout);
         let response = client.send(grant, request).await.map_err(|e| classify_net_error(&e))?;
         if !response.is_success() {
