@@ -1,0 +1,8 @@
+# Rust tests added by work package SHELL-CD-TITLE-01 (a shell call's title drops a plain `cd` into the session's own
+# directory, keeps one below it as a relative `cd`, and leaves any other command as it is; the session preamble says
+# the shell starts in the job's worktree), per crate.
+package = "SHELL-CD-TITLE-01"
+
+[added]
+kordlet-exec = 3
+kordlet-worker = 1

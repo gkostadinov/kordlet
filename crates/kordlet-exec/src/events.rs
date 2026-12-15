@@ -712,7 +712,7 @@ impl TranscriptState {
                     low.as_str(),
                     "bash" | "shell" | "exec_command" | "local_shell" | "bashoutput"
                 ) {
-                    value = shell_title(map.get("command").or_else(|| map.get("cmd")));
+                    value = self.command_title(map.get("command").or_else(|| map.get("cmd")));
                 } else if matches!(
                     name,
                     "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "NotebookRead"
@@ -745,6 +745,36 @@ impl TranscriptState {
         }
         let text = value.filter(|v| !v.is_empty()).unwrap_or_else(|| name.to_string());
         self.one_line(&text, TITLE_CHARS)
+    }
+
+    /// The title of a shell command: its script (see [`shell_title`]) without the plain `cd <dir> &&` prefixes agents
+    /// put before it when they lead into the session's own directory, which say nothing the row needs. Prefixes that
+    /// lead below it stay as one `cd` with the path relative to the directory, as file titles are; any other command
+    /// is its script as it is. The input keeps the whole command, and the clients split what is left the same way
+    /// (`splitCd` in `web/src/transcript/model.js`), showing the directory beside the command.
+    pub fn command_title(&self, command: Option<&Value>) -> Option<String> {
+        let script = shell_title(command)?;
+        Some(self.without_own_cd(&script).unwrap_or(script))
+    }
+
+    fn without_own_cd(&self, script: &str) -> Option<String> {
+        let root = self.cwd.as_deref()?.trim_end_matches('/');
+        if root.is_empty() {
+            return None;
+        }
+        let (dir, rest) = split_cd(script)?;
+        let dir = dir.trim_end_matches('/');
+        if dir == root {
+            return Some(rest.to_string());
+        }
+        let below = dir.strip_prefix(root)?.strip_prefix('/')?.trim_start_matches('/');
+        if below.chars().all(bare_dir_char) {
+            Some(format!("cd {below} && {rest}"))
+        } else if !below.contains('\'') {
+            Some(format!("cd '{below}' && {rest}"))
+        } else {
+            None
+        }
     }
 
     /// The entries of a changed-files list (`adapters._files`).
@@ -941,6 +971,92 @@ pub fn shell_title(command: Option<&Value>) -> Option<String> {
     }
 }
 
+/// Whether `c` may stand in a bare `cd` directory: not a blank, and nothing the shell would expand or read specially
+/// (a quote, `$`, backquote, backslash, separator, redirection, paren, brace, glob, history or comment character).
+fn bare_dir_char(c: char) -> bool {
+    !c.is_whitespace()
+        && !matches!(
+            c,
+            '\'' | '"'
+                | '$'
+                | '`'
+                | '\\'
+                | ';'
+                | '&'
+                | '|'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | '*'
+                | '?'
+                | '!'
+                | '#'
+        )
+}
+
+/// One plain `cd <dir> &&` (or `cd <dir>;`) at the start of `text`: the directory word, unquoted, and what follows
+/// the separator and its blanks. The word is bare (see [`bare_dir_char`]), single-quoted, or double-quoted with no
+/// `$`, backquote, backslash or `!` inside.
+fn cd_prefix(text: &str) -> Option<(&str, &str)> {
+    let after = text.strip_prefix("cd")?;
+    let word = after.trim_start_matches([' ', '\t']);
+    if word.len() == after.len() {
+        return None;
+    }
+    let (dir, rest) = match word.chars().next()? {
+        '\'' => {
+            let end = word[1..].find('\'')? + 1;
+            (&word[1..end], &word[end + 1..])
+        }
+        '"' => {
+            let end = word[1..].find(['"', '$', '`', '\\', '!'])? + 1;
+            if !word[end..].starts_with('"') {
+                return None;
+            }
+            (&word[1..end], &word[end + 1..])
+        }
+        _ => {
+            let end = word.find(|c: char| !bare_dir_char(c)).unwrap_or(word.len());
+            if end == 0 {
+                return None;
+            }
+            (&word[..end], &word[end..])
+        }
+    };
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let rest = rest.strip_prefix("&&").or_else(|| rest.strip_prefix(';'))?;
+    Some((dir, rest.trim_start()))
+}
+
+/// A shell script without the plain `cd <dir> &&` prefixes at its start, and the directory they lead to (a relative
+/// `cd` after another is joined to it); `None` when there is no such prefix or nothing that reads as a command
+/// follows it. A subshell, `pushd`, `cd -`, a `cd` with `||`, in a pipeline or to a computed path is no plain prefix.
+/// The clients read titles by the same rules (`splitCd` in `web/src/transcript/model.js`).
+pub fn split_cd(script: &str) -> Option<(String, &str)> {
+    let mut rest = script.trim_start();
+    let mut dir = String::new();
+    while let Some((word, after)) = cd_prefix(rest) {
+        if word.is_empty() || word.starts_with('-') {
+            break;
+        }
+        dir = if dir.is_empty() || word.starts_with(['/', '~']) {
+            word.to_string()
+        } else {
+            format!("{}/{word}", dir.trim_end_matches('/'))
+        };
+        rest = after;
+    }
+    if dir.is_empty() || rest.trim().is_empty() || rest.starts_with([';', '&', '|', ')']) {
+        return None;
+    }
+    Some((dir, rest.trim_end()))
+}
+
 fn value_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -1108,6 +1224,95 @@ mod tests {
         assert_eq!(shell_title(Some(&v)).as_deref(), Some("cargo test -q"));
         assert_eq!(shell_title(Some(&json!(["ls", "-la"]))).as_deref(), Some("ls -la"));
         assert_eq!(shell_split("a 'b"), None);
+    }
+
+    #[test]
+    fn split_cd_takes_only_plain_cd_prefixes() {
+        let split = |s: &str| split_cd(s).map(|(dir, rest)| (dir, rest.to_string()));
+        let some = |dir: &str, rest: &str| Some((dir.to_string(), rest.to_string()));
+        assert_eq!(split("cd /w && cargo test"), some("/w", "cargo test"));
+        assert_eq!(split("  cd /w;git status  "), some("/w", "git status"));
+        assert_eq!(split("cd /w&&ls"), some("/w", "ls"));
+        assert_eq!(split("cd /w/ && cd a && cd b && make"), some("/w/a/b", "make"));
+        assert_eq!(split("cd /a && cd /b && make"), some("/b", "make"));
+        assert_eq!(split("cd \"/my dir\" && ls"), some("/my dir", "ls"));
+        assert_eq!(split("cd '/x $y' && ls"), some("/x $y", "ls"));
+        assert_eq!(split("cd ~/src && make"), some("~/src", "make"));
+        assert_eq!(split("cd /w && make || echo failed"), some("/w", "make || echo failed"));
+        assert_eq!(split("cd /w && cd - && make"), some("/w", "cd - && make"));
+        for kept in [
+            "cargo test",
+            "(cd /w && make)",
+            "pushd /w && make",
+            "cd - && make",
+            "cd -P /w && make",
+            "cd $HOME && ls",
+            "cd \"$DIR\" && ls",
+            "cd `pwd` && ls",
+            "cd ~/x* && ls",
+            "cd /a/{b,c} && ls",
+            "cd /a\\ b && ls",
+            "cd /w || exit 1; make",
+            "cd /w | cat",
+            "cd /w & make",
+            "cd /w 2>/dev/null && make",
+            "ls && cd /w && make",
+            "cd /w",
+            "cd /w && ",
+            "cd /w && && make",
+            "cd /w ; ; make",
+            "cd '' && ls",
+            "cd && ls",
+            "cdx /w && ls",
+            "cd 'open && ls",
+        ] {
+            assert_eq!(split(kept), None, "{kept}");
+        }
+    }
+
+    #[test]
+    fn a_shell_title_drops_a_cd_into_the_session_directory_only() {
+        let state = TranscriptState::new(&[], Some("/work/demo/"), 0);
+        let title = |command: &str| state.tool_title("Bash", &json!({"command": command, "description": "Run it"}));
+        assert_eq!(
+            title("cd /work/demo && cargo test --workspace"),
+            "cargo test --workspace"
+        );
+        assert_eq!(title("cd /work/demo/; git status"), "git status");
+        assert_eq!(title("cd /tmp && cd /work/demo && make"), "make");
+        assert_eq!(
+            title("cd /work/demo && cargo build\ncargo test"),
+            "cargo build cargo test"
+        );
+        assert_eq!(
+            title("cd /work/demo/crates/x && cargo test"),
+            "cd crates/x && cargo test"
+        );
+        assert_eq!(title("cd /work/demo && cd crates && make"), "cd crates && make");
+        assert_eq!(title("cd \"/work/demo/my dir\" && ls"), "cd 'my dir' && ls");
+        assert_eq!(title("cd /work/demo//x && ls"), "cd x && ls");
+        for kept in [
+            "cd /elsewhere && rm -rf build",
+            "cd /work/demo-2 && make",
+            "cd /work && make",
+            "(cd /work/demo && make)",
+            "cd /work/demo || exit 1; make",
+            "cd /work/demo",
+            "cd \"/work/demo/it's\" && ls",
+        ] {
+            assert_eq!(title(kept), kept, "{kept}");
+        }
+        let codex = json!({"cmd": "/bin/zsh -lc 'cd /work/demo && npm test'"});
+        assert_eq!(state.tool_title("exec_command", &codex), "npm test");
+        let elsewhere = TranscriptState::new(&[], None, 0);
+        let command = json!({"command": "cd /work/demo && make"});
+        assert_eq!(
+            elsewhere.tool_title("Bash", &command),
+            "cd /work/demo && make",
+            "no directory, no change"
+        );
+        let root = TranscriptState::new(&[], Some("/"), 0);
+        assert_eq!(root.tool_title("Bash", &json!({"command": "cd / && ls"})), "cd / && ls");
     }
 
     struct Panics;

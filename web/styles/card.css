@@ -29,7 +29,8 @@
 .tx { position: relative; }
 .tx-scroll { max-height: 60vh; overflow-y: auto; background: var(--surface); border: 1px solid var(--border);
   border-radius: var(--radius-md); padding: var(--space-3); }
-.tx-list { display: grid; gap: var(--space-2); }
+/* One column no wider than the transcript, so a long tool title is cut with an ellipsis rather than widening it. */
+.tx-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
 .tx-msg.provisional { opacity: 0.8; }
 .tx-pre { margin: 0; padding: var(--space-2); background: var(--code-bg); border-radius: var(--radius-sm);
   font-family: var(--font-mono); font-size: var(--font-size-sm); white-space: pre-wrap; overflow-x: auto; }
@@ -37,7 +38,14 @@
 .tx-diff .del { color: var(--diff-del); }
 .tx-tool { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-1) var(--space-2); }
 .tx-tool-head { display: flex; gap: var(--space-2); width: 100%; text-align: left; border: none; background: transparent; }
-.tx-tool-title { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tx-tool-title { min-width: 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A shell row: the agent's description over the command, and the directory its `cd` prefixes lead to, muted. */
+.tx-tool-dir { flex: none; max-width: 40%; color: var(--muted); opacity: 0.75; font-size: var(--font-size-sm);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tx-tool-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.tx-tool-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tx-tool-cmd { flex: 1; display: flex; align-items: baseline; gap: var(--space-2); min-width: 0; }
+.tx-tool-head.two-line { align-items: flex-start; }
 .tx-mark.running { color: var(--running); }
 .tx-mark.error { color: var(--failed); }
 .tx-mark.ok { color: var(--success); }

@@ -2,7 +2,7 @@
 // the web client's (`web/src/transcript/model.js`), so both apply stored entries and token deltas the same way; this
 // module adds what the phone shows of each entry and how a steer is sent.
 
-import { TranscriptModel, type Entry } from "../../../../web/src/transcript/model.js";
+import { TranscriptModel, shellView, shortDir, type Entry } from "../../../../web/src/transcript/model.js";
 
 export { TranscriptModel };
 
@@ -37,11 +37,18 @@ export function deliveryWords(delivery: string, mode: SteerMode): string {
   }
 }
 
-/** One transcript entry as a line on the phone: a label, the text, and whether it is still running. */
+/**
+ * One transcript entry as a line on the phone: a label, the text, and whether it is still running. A shell call also
+ * has its command (`code`, without the plain `cd <dir> &&` prefixes agents put before it) and the directory those
+ * prefixes lead to (`dir`, shortened); its text is the agent's description of the call, empty when it gave none. The
+ * rules are mission control's (`shellView` in `web/src/transcript/model.js`).
+ */
 export interface Line {
   id: string;
   label: string;
   text: string;
+  code?: string;
+  dir?: string;
   running: boolean;
   tone: "normal" | "muted" | "error" | "you";
 }
@@ -62,6 +69,13 @@ export function lineOf(e: Entry): Line {
     case "tool":
     case "command": {
       const name = e.kind === "command" ? "Run" : (e.tool?.name ?? "Tool");
+      const tone = e.status === "error" ? "error" : "muted";
+      const shell = shellView(e);
+      if (shell) {
+        const line: Line = { id: e.id, label: name, text: clip(shell.description, 240), code: clip(shell.command, 240), running, tone };
+        if (shell.dir) line.dir = shortDir(shell.dir);
+        return line;
+      }
       const files = e.files?.length ? ` · ${e.files.length} file${e.files.length === 1 ? "" : "s"}` : "";
       return { id: e.id, label: name, text: clip(e.tool?.title || e.text, 240) + files, running, tone: e.status === "error" ? "error" : "muted" };
     }

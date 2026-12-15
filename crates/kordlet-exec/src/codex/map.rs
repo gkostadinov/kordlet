@@ -10,8 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::events::{
     EntryKind, EntryStatus, EventMapper, FileChange, INPUT_CHARS, LIST_ITEMS, OUTPUT_CHARS, TEXT_CHARS, TodoItem,
-    ToolInfo, TranscriptEntry, TranscriptState, clip_value, entry_id, json_text, result_text, shell_title,
-    usage_fields,
+    ToolInfo, TranscriptEntry, TranscriptState, clip_value, entry_id, json_text, result_text, usage_fields,
 };
 use crate::session_links::valid_session_id;
 
@@ -172,7 +171,7 @@ impl CodexMapper {
                 } else {
                     settled
                 };
-                let title = shell_title(command).unwrap_or_default();
+                let title = state.command_title(command).unwrap_or_default();
                 let mut entry = state.entry(EntryKind::Tool, &id);
                 entry.status = Some(status);
                 entry.exit_code = exit_code;
@@ -387,6 +386,21 @@ mod tests {
         assert_eq!(out[0].status, Some(EntryStatus::Error));
         assert_eq!(out[0].exit_code, Some(1));
         assert_eq!(out[0].tool.as_ref().map(|t| t.title.as_str()), Some("npm test"));
+    }
+
+    #[test]
+    fn a_command_titles_without_a_cd_into_the_session_directory_and_keeps_its_input() {
+        let mut state = TranscriptState::new(&[], Some("/work/demo"), 0);
+        let command = "/bin/zsh -lc 'cd /work/demo && cargo test -q'";
+        let out = map(
+            false,
+            json!({"type": "item.started", "item": {"id": "c", "type": "command_execution", "command": command,
+                "status": "in_progress"}}),
+            &mut state,
+        );
+        let tool = out[0].tool.as_ref().unwrap();
+        assert_eq!(tool.title, "cargo test -q");
+        assert_eq!(tool.input, command, "the input keeps the whole command");
     }
 
     #[test]

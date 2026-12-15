@@ -8,7 +8,7 @@
 
 import { renderMarkdown } from "../../core/markdown.js";
 import { el } from "../shell/index.js";
-import { TranscriptModel, editDiff, parseInput } from "./model.js";
+import { TranscriptModel, editDiff, parseInput, shellView, shortDir } from "./model.js";
 
 /** @typedef {import("./model.js").Entry} Entry */
 
@@ -79,14 +79,33 @@ const CHANGE_MARK = /** @type {Record<string, string>} */ ({ add: "+", update: "
 
 /** @typedef {{open: boolean, output: {all?: boolean}, rerender: () => void}} RowUi */
 
+/**
+ * A shell call's text in its row: the command without its plain `cd` prefixes, with the directory they lead to beside
+ * it, under the agent's description when it gave one. Hovering the command shows it whole.
+ * @param {{command: string, dir: string, description: string}} view @param {string} title
+ */
+function shellText(view, title) {
+  const parts = [el("span", { class: "tx-tool-title mono", text: short(view.command, 220), title })];
+  if (view.dir) parts.push(el("span", { class: "tx-tool-dir mono", text: `in ${shortDir(view.dir)}`, title: view.dir }));
+  const line = el("span", { class: "tx-tool-cmd" }, parts);
+  if (!view.description) return [line];
+  return [
+    el("span", { class: "tx-tool-text" }, [
+      el("span", { class: "tx-tool-desc", text: short(view.description, 220), title: view.description }),
+      line,
+    ]),
+  ];
+}
+
 /** @param {Entry} e @param {RowUi} ui */
 function toolRow(e, ui) {
   const command = e.kind === "command";
   const title = e.tool?.title || (e.files?.length ? "" : e.text || "");
-  const head = el("button", { type: "button", class: "tx-tool-head", "aria-expanded": String(ui.open) }, [
+  const shell = shellView(e);
+  const head = el("button", { type: "button", class: `tx-tool-head${shell?.description ? " two-line" : ""}`, "aria-expanded": String(ui.open) }, [
     mark(e.status),
     el("span", { class: "tx-tool-name", text: command ? "Run" : e.tool?.name ?? "Tool" }),
-    el("span", { class: "tx-tool-title mono", text: short(title, 220) }),
+    ...(shell ? shellText(shell, title) : [el("span", { class: "tx-tool-title mono", text: short(title, 220) })]),
   ]);
   if (Number.isInteger(e.exit_code) && e.exit_code !== 0) head.append(el("span", { class: "tx-tool-meta", text: `exit ${e.exit_code}` }));
   const box = el("div", { class: `tx-tool ${e.status ?? "ok"}` }, [head]);

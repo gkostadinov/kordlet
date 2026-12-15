@@ -165,3 +165,68 @@ export function editDiff(rawInput) {
   if (input.new_string) for (const text of String(input.new_string).split("\n")) lines.push({ sign: "+", text });
   return { path: typeof input.file_path === "string" ? input.file_path : null, lines };
 }
+
+// ---------------------------------------------------------------------------------------------- shell rows
+//
+// Agents start most shell commands with `cd <their worktree> &&`, so a row cut to one line showed only the path. A
+// shell row shows the command without those prefixes, the directory they lead to beside it, and the description the
+// agent gave the call (Claude Code's Bash tool sends one) above it. The expanded input keeps the whole command. The
+// worker drops a `cd` into the session's own directory from new titles by the same grammar (`kordlet-exec` `split_cd`).
+
+/** Tool names whose title is a shell command: Claude's and Paseo's `Bash`, Codex's `shell`, and the other names the
+ * worker titles as one (`kordlet-exec` `tool_title`). */
+const SHELL_TOOLS = new Set(["bash", "shell", "exec_command", "local_shell"]);
+
+/**
+ * One plain `cd <dir> &&` (or `cd <dir>;`) at the start of a command. The directory is one word, bare or quoted,
+ * with nothing the shell would expand or read specially: no `$`, backquote, backslash, glob, brace, history or comment
+ * character, and no redirection.
+ */
+const CD_PREFIX = /^cd[ \t]+('[^']*'|"[^"$`\\!]*"|[^\s'"$`\;&|<>(){}[\]*?!#]+)[ \t]*(?:&&|;)\s*/;
+
+/**
+ * A command without the plain `cd <dir> &&` prefixes before it, and the directory they lead to (empty when there is
+ * none). Anything else that moves (a subshell, `pushd`, `cd -`, a `cd` with `||`, in a pipeline or to a computed path)
+ * is no plain prefix, and the command is answered as it is.
+ * @param {string} text
+ * @returns {{command: string, dir: string}}
+ */
+export function splitCd(text) {
+  const whole = String(text ?? "");
+  let rest = whole.trimStart();
+  let dir = "";
+  for (let m = CD_PREFIX.exec(rest); m; m = CD_PREFIX.exec(rest)) {
+    const word = m[1];
+    const target = /^['"]/.test(word) ? word.slice(1, -1) : word;
+    if (!target || target.startsWith("-")) break;
+    dir = !dir || /^[/~]/.test(target) ? target : `${dir.replace(/\/+$/, "")}/${target}`;
+    rest = rest.slice(m[0].length);
+  }
+  if (!dir || !rest.trim() || /^[;&|)]/.test(rest)) return { command: whole, dir: "" };
+  return { command: rest.trimEnd(), dir };
+}
+
+/**
+ * A directory as a row shows it: an absolute path by its last two parts, a shorter or relative one whole.
+ * @param {string} dir
+ */
+export function shortDir(dir) {
+  const parts = String(dir ?? "").split("/").filter(Boolean);
+  return /^[/~]/.test(dir) && parts.length > 2 ? `…/${parts.slice(-2).join("/")}` : dir;
+}
+
+/**
+ * How a shell call reads in its row, or `null` for any other entry: the command without its plain `cd` prefixes, the
+ * directory they lead to, and the agent's one-line description of the call (empty when it gave none). A row shows
+ * the description, when there is one, above the command, and the command always.
+ * @param {Entry} e
+ * @returns {{command: string, dir: string, description: string} | null}
+ */
+export function shellView(e) {
+  const name = String(e?.tool?.name ?? "").toLowerCase();
+  if (e?.kind !== "command" && !(e?.kind === "tool" && SHELL_TOOLS.has(name))) return null;
+  const { command, dir } = splitCd(e.tool?.title || e.text || "");
+  const input = /** @type {any} */ (parseInput(e.tool?.input));
+  const said = input && typeof input === "object" && typeof input.description === "string" ? input.description : "";
+  return { command, dir, description: said.split(/\s+/).filter(Boolean).join(" ") };
+}

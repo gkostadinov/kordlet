@@ -233,9 +233,11 @@ export default function LiveCard() {
             <View key={l.id} style={{ gap: 2 }}>
               <Text style={[s.tiny, { color: tone(l.tone) }]}>
                 {l.label}
+                {l.dir ? ` · in ${l.dir}` : ""}
                 {l.running ? " · running" : ""}
               </Text>
               {!!l.text && <Text style={[s.body, { color: tone(l.tone) }]}>{l.text}</Text>}
+              {!!l.code && <Text style={[s.monospaced, { fontSize: 13, lineHeight: 20, color: tone(l.tone) }]}>{l.code}</Text>}
             </View>
           ))
       )}

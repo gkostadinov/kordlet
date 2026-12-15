@@ -88,6 +88,9 @@ pub const OBSERVE_COMMANDS_FIELD: &str = "observe_commands";
 const OBSERVE_LINES: usize = 20_000;
 /// The longest prompt a job may carry.
 pub const MAX_PROMPT: usize = 30_000;
+/// What a session's preamble says of its directory. The session starts in the job's worktree, and an agent that does
+/// not know it starts every shell command with `cd <worktree> &&`, which is all the board's one-line row then shows.
+pub const SESSION_CWD: &str = "Your shell starts in this job's worktree: run commands there without a cd to it first.";
 /// The longest a stage may run (v1 `min(14400, ...)`).
 pub const MAX_TIMEOUT_S: f64 = 14_400.0;
 
@@ -2734,7 +2737,7 @@ impl WorkerHost {
                  access credentials, change harness settings, merge/push, deploy, or contact people. Leave \
                  implementation changes uncommitted; the worker will record the source snapshot. Finish or cancel \
                  any background processes you started before the final response; use bounded waits. The controller \
-                 runs trusted tests and deployment separately.\nStage: {stage}\nRun base: {base}\n\n"
+                 runs trusted tests and deployment separately. {SESSION_CWD}\nStage: {stage}\nRun base: {base}\n\n"
             )
         };
         if let Some(i) = &integration {
@@ -6268,6 +6271,34 @@ pub(crate) mod tests {
             assert_eq!(memory_brief(&json!({"memory": bad})), None, "{bad}");
         }
         assert_eq!(memory_brief(&json!({})), None);
+    }
+
+    // The preamble tells the session it already runs in the job's worktree, and it does, so agents need not start
+    // every shell command with a `cd` to it (the board's rows showed only that `cd`).
+    #[test]
+    fn the_preamble_says_the_session_starts_in_its_worktree() {
+        let rig = rig(
+            Script {
+                write: vec![("feature.txt".into(), "done\n".into())],
+                text: "Implemented.".into(),
+                session_id: Some(session_id()),
+                ..Script::default()
+            },
+            |_| {},
+        );
+        let out = rig.run(rig.job("implement", json!({})));
+        assert_eq!(out["ok"], true, "{out}");
+        let seen = rig.drivers.seen.lock().unwrap();
+        let prompt = &seen[0].prompt;
+        let at = prompt
+            .find(SESSION_CWD)
+            .expect("the preamble names the session's directory");
+        assert!(at < prompt.find("\nStage: implement\n").unwrap(), "in the preamble");
+        assert!(
+            seen[0].cwd.starts_with(&rig.host.worktrees),
+            "the session runs in a job worktree: {:?}",
+            seen[0].cwd
+        );
     }
 
     // P7-01, P7-07: the worker reports the kit the controller recorded on the attempt; a claim without one (the

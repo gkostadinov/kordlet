@@ -271,6 +271,21 @@ test("the phone shows the web client's transcript model and steers within bounds
   assert.equal(deliveryWords("applied", "queue"), "Delivered");
 });
 
+test("the phone shows a shell call's command without the cd before it, under the agent's description", () => {
+  const wt = "/Users/user/.config/kordlet/worker-state/worktrees/.warm/repo-x/cards/c-1";
+  const command = `cd ${wt} && cargo test -p kordlet-exec`;
+  const m = new TranscriptModel();
+  m.applyPage([
+    { id: "b1", kind: "tool", ts: 1, seq: 1, status: "ok", tool: { name: "Bash", title: command, input: JSON.stringify({ command, description: "Run the exec tests" }) } },
+    { id: "b2", kind: "tool", ts: 2, seq: 2, status: "error", tool: { name: "shell", title: "(cd /tmp && rm -f x)", input: "[]" } },
+    { id: "c1", kind: "command", ts: 3, seq: 3, status: "running", tool: { title: "cd crates && cargo fmt --check" } },
+  ]);
+  const [bash, codex, run] = m.ordered().map(lineOf);
+  assert.deepEqual(bash, { id: "b1", label: "Bash", text: "Run the exec tests", code: "cargo test -p kordlet-exec", dir: "…/cards/c-1", running: false, tone: "muted" });
+  assert.deepEqual(codex, { id: "b2", label: "shell", text: "", code: "(cd /tmp && rm -f x)", running: false, tone: "error" }, "a subshell is shown as it is");
+  assert.deepEqual(run, { id: "c1", label: "Run", text: "", code: "cargo fmt --check", dir: "crates", running: true, tone: "muted" });
+});
+
 import { draftKey, loadDraft, MAX_DRAFT, saveDraft } from "../src/lib/drafts.ts";
 
 test("a draft is kept per controller and place, bounded, and dropped when emptied", async () => {
