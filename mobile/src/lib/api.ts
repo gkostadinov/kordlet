@@ -217,6 +217,8 @@ export class ApiClient {
   trash = (project: string) => this.request<{ cards: BoardCard[]; total: number }>("/api/v1/trash", "GET", undefined, { project });
   deleteCard = (id: string, key: string) => this.request<BoardCard>(`/api/v1/cards/${encodeURIComponent(id)}/delete`, "POST", { idempotency_key: key });
   restoreCard = (id: string, key: string) => this.request<BoardCard>(`/api/v1/cards/${encodeURIComponent(id)}/restore`, "POST", { idempotency_key: key });
+  /** The card stops waiting for a prerequisite in Trash or a cancelled one, and starts from its target branch. */
+  startWithoutWaiting = (id: string, prerequisite: string, key: string) => this.request<BoardCard>(`/api/v1/cards/${encodeURIComponent(id)}/start-without-waiting`, "POST", { prerequisite, idempotency_key: key });
   /** A project's brainstorms, or with `deleted` the ones in its Trash. */
   brainstorms = (project: string, deleted = false) => this.request<{ drafts: BrainstormDraft[] }>("/api/v1/brainstorms", "GET", undefined, { project, deleted });
   deleteBrainstorm = (id: string, key: string) => this.request<{ draft: BrainstormDraft }>(`/api/v1/brainstorms/${encodeURIComponent(id)}/delete`, "POST", { idempotency_key: key });

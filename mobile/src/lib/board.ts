@@ -64,10 +64,11 @@ export function externalProvider(card: Pick<BoardCard, "origin" | "assignee">): 
   return ["codex", "codex-subagent"].includes(name || "") ? "Codex" : ["claude", "claude-code", "claude_code", "claude-subagent"].includes(name || "") ? "Claude" : name || "Agent not reported";
 }
 
-export function activityLabel(card: Pick<BoardCard, "status" | "current_stage_dispatched_at" | "current_stage_started_at" | "managed_externally" | "external_status" | "recovery" | "ci_recovery">): string | undefined {
+export function activityLabel(card: Pick<BoardCard, "status" | "current_stage_dispatched_at" | "current_stage_started_at" | "managed_externally" | "external_status" | "recovery" | "ci_recovery"> & Partial<Pick<BoardCard, "attention">>): string | undefined {
   if (card.status === "deleted") return "In Trash";
   if (card.status === "restored_paused") return "Restored · paused";
-  if (card.status === "waiting_dependencies") return "Waiting for prerequisite";
+  // An earlier task in Trash or cancelled never finishes: the card needs the owner, not more waiting.
+  if (card.status === "waiting_dependencies") return card.attention?.actions?.some(action => action.id === "start-without-waiting") ? "Earlier task stopped" : "Waiting for prerequisite";
   if (card.status === "imported_history") return "Imported history · unverified";
   if (card.managed_externally) return ({ active: "Reported active", queued: "Reported queued", blocked: "Reported blocked", failed: "Reported failed", cancelled: "Reported stopped", done: "Reported complete · unverified" } as Record<string, string>)[card.external_status || ""] || "External session";
   if (card.ci_recovery?.status !== "recovered" && ciRecoveryLabel(card.ci_recovery)) return ciRecoveryLabel(card.ci_recovery)!;

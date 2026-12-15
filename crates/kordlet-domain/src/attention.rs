@@ -11,13 +11,15 @@
 //! view: it never reads the clock (the time-dependent values, the retry advice and how long a queued step has
 //! waited for an agent, are measured against the `now` the caller passes).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::OnceLock;
 
 use kordlet_types::TsUs;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::board::card::raw_in;
+use crate::board::deps::{Stuck, stuck};
 use crate::config::Config;
 use crate::entities::run::{Run, V1Entity, truthy};
 use crate::entities::step::Step;
@@ -755,27 +757,45 @@ fn stopped_steps(run: &Run, jobs: &[Step], failed: Option<&Step>) -> Vec<Step> {
     }
 }
 
-/// The earlier task, direct or further up the chain, that is in Trash or restored paused, so nothing ever starts
-/// this one (v1 `_held_prerequisite`).
-fn held_prerequisite(view: &dyn View, card: &Value) -> Option<Value> {
-    let mut seen: BTreeSet<String> = BTreeSet::from([text(card, "id").to_string()]);
-    let mut queue: Vec<String> = string_list(card.get("depends_on_cards"));
-    while !queue.is_empty() {
-        let card_id = queue.remove(0);
+/// An earlier task that will not finish as it stands, and the card that waits on it directly.
+struct Held {
+    /// The earlier task, with its Trash state applied.
+    card: Value,
+    why: Stuck,
+    /// The card whose `depends_on_cards` names it: the one shown, or one between them in the chain.
+    waiter: Value,
+}
+
+/// The earlier task, direct or further up the chain, that will not finish as it stands, so nothing ever starts this
+/// one (v1 `_held_prerequisite`, which looks for Trash and a paused restore; a cancelled run is not v1's).
+fn held_prerequisite(view: &dyn View, card: &Value) -> Option<Held> {
+    let own = text(card, "id").to_string();
+    let mut seen: BTreeSet<String> = BTreeSet::from([own.clone()]);
+    let mut queue: VecDeque<(String, Value)> = string_list(card.get("depends_on_cards"))
+        .into_iter()
+        .map(|id| (id, card.clone()))
+        .collect();
+    while let Some((card_id, waiter)) = queue.pop_front() {
         if !seen.insert(card_id.clone()) {
             continue;
         }
-        let Some(prior) = view.card(&card_id) else {
+        let Ok(prior) = raw_in(view, &card_id) else {
             continue;
         };
-        let prior = prior.to_v1();
-        if truthy(prior.get("deleted_at").unwrap_or(&Value::Null))
-            || truthy(prior.get("restore_paused").unwrap_or(&Value::Null))
-        {
-            return Some(prior);
+        if let Some(why) = stuck(view, &prior) {
+            return Some(Held {
+                card: Value::Object(prior),
+                why,
+                waiter,
+            });
         }
+        let prior = Value::Object(prior);
         if text(&prior, "lane") != "done" {
-            queue.extend(string_list(prior.get("depends_on_cards")));
+            queue.extend(
+                string_list(prior.get("depends_on_cards"))
+                    .into_iter()
+                    .map(|id| (id, prior.clone())),
+            );
         }
     }
     None
@@ -790,31 +810,69 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
 
 fn waiting(view: &dyn View, card: &Value) -> Value {
     let delete = json!({"id": "delete", "label": "Delete task", "client": "delete-task", "danger": true});
-    let Some(held) = held_prerequisite(view, card) else {
+    let Some(Held {
+        card: held,
+        why,
+        waiter,
+    }) = held_prerequisite(view, card)
+    else {
         return json!({"level": "info", "title": "Waiting for earlier tasks",
             "explanation": "This task starts when the tasks it depends on are done.",
             "actions": [{"id": "edit", "label": "Edit task", "client": "edit-task"}]});
     };
     let title = first(text(&held, "title"), 120);
-    let path = format!("/api/v1/cards/{}", text(&held, "id"));
-    let direct = string_list(card.get("depends_on_cards"))
-        .iter()
-        .any(|id| id == text(&held, "id"));
+    let held_id = text(&held, "id");
+    let path = format!("/api/v1/cards/{held_id}");
+    let direct = text(&waiter, "id") == text(card, "id");
     let builds = if direct {
         "This task builds on "
     } else {
         "This task waits on a task that builds on "
     };
-    if truthy(held.get("deleted_at").unwrap_or(&Value::Null)) {
+    if why == Stuck::Paused {
+        return json!({"level": "warning", "title": "An earlier task is paused",
+            "explanation": format!("{builds}“{title}”, which came back from Trash paused, so it can't start. Restart that task to continue."),
+            "actions": [{"id": "restart-prerequisite", "label": "Restart the earlier task", "primary": true, "method": "POST",
+                "path": format!("{path}/move"), "body": {"lane": "plan"}}, delete]});
+    }
+    // Going on without it: the card that names it stops waiting and builds on its target branch as that is now.
+    let base = match waiter
+        .get("target_branch")
+        .and_then(Value::as_str)
+        .filter(|b| !b.is_empty())
+    {
+        Some(branch) => format!("`{branch}`"),
+        None => "its project's branch".to_string(),
+    };
+    let (label, start) = if direct {
+        (
+            "Start without waiting".to_string(),
+            format!(
+                "Start without waiting builds it on {base} as it is now, without anything that task left unmerged."
+            ),
+        )
+    } else {
+        let name = first(text(&waiter, "title"), 60);
+        (
+            format!("Start “{name}” without waiting"),
+            format!(
+                "Starting “{name}” without waiting builds it on {base} as it is now, without anything that task left unmerged."
+            ),
+        )
+    };
+    let skip = json!({"id": "start-without-waiting", "label": label, "primary": true, "method": "POST",
+        "path": format!("/api/v1/cards/{}/start-without-waiting", text(&waiter, "id")), "body": {"prerequisite": held_id},
+        "confirm": format!("Kordlet stops waiting for “{title}” and plans the task from {base} as it is now. Anything “{title}” left unmerged is not included, and the link can't be put back."),
+        "success": format!("No longer waits for “{title}”")});
+    if why == Stuck::Trash {
         return json!({"level": "warning", "title": "An earlier task is in Trash",
-            "explanation": format!("{builds}“{title}”, which is in Trash, so it can't start. Restore that task and restart it, or delete this one too."),
-            "actions": [{"id": "restore-prerequisite", "label": "Restore the earlier task", "primary": true, "method": "POST",
+            "explanation": format!("{builds}“{title}”, which is in Trash, so it can't start. {start} You can also restore that task and restart it, or delete this one too."),
+            "actions": [skip, {"id": "restore-prerequisite", "label": "Restore the earlier task", "method": "POST",
                 "path": format!("{path}/restore"), "body": {}, "success": "Restored paused; restart it to continue"}, delete]});
     }
-    json!({"level": "warning", "title": "An earlier task is paused",
-        "explanation": format!("{builds}“{title}”, which came back from Trash paused, so it can't start. Restart that task to continue."),
-        "actions": [{"id": "restart-prerequisite", "label": "Restart the earlier task", "primary": true, "method": "POST",
-            "path": format!("{path}/move"), "body": {"lane": "plan"}}, delete]})
+    json!({"level": "warning", "title": "An earlier task was cancelled",
+        "explanation": format!("{builds}“{title}”, which was cancelled, so it can't start. {start}"),
+        "actions": [skip, delete]})
 }
 
 /// A step that has waited past the rehome window for an agent no online machine of its project runs: without this
@@ -1913,7 +1971,16 @@ mod tests {
                 .unwrap_or_default()
                 .starts_with("This task waits on a task that builds on “Earlier”")
         );
-        assert_eq!(a["actions"][0]["path"], "/api/v1/cards/card-a/restore");
+        // The task between them is the one that goes on without it; restoring the earlier task is the other way.
+        assert_eq!(
+            (a["actions"][0]["id"].as_str(), a["actions"][0]["label"].as_str()),
+            (Some("start-without-waiting"), Some("Start “Middle” without waiting"))
+        );
+        assert_eq!(a["actions"][0]["path"], "/api/v1/cards/card-b/start-without-waiting");
+        assert_eq!(a["actions"][0]["body"], json!({"prerequisite": "card-a"}));
+        assert_eq!(a["actions"][0]["primary"], true);
+        assert_eq!(a["actions"][1]["path"], "/api/v1/cards/card-a/restore");
+        assert!(a["actions"][1].get("primary").is_none());
         // An empty chain just waits.
         let plain = json!({"id": "card-d", "status": "waiting_dependencies", "depends_on_cards": ["card-missing"]});
         let a = for_card(&view, &Config::default(), &plain, None, TsUs(0), &advice).expect("attention");
@@ -1929,6 +1996,78 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_waiting_card_whose_earlier_task_was_cancelled_offers_to_start_without_waiting() {
+        let mut view = MemView::new();
+        let put_card = |view: &mut MemView, doc: Value| {
+            view.put(&crate::entities::card::Card::from_v1(&doc).expect("card"));
+        };
+        let put_run = |view: &mut MemView, id: &str, status: &str| {
+            view.put(&Run::from_v1(&json!({"id": id, "project": "demo", "status": status})).expect("run"));
+        };
+        put_card(
+            &mut view,
+            json!({"id": "card-a", "title": "Earlier", "lane": "implement", "run_id": "run-a"}),
+        );
+        put_run(&mut view, "run-a", "cancelled");
+        let card = json!({"id": "card-c", "title": "Later", "status": "waiting_dependencies", "target_branch": "main",
+            "depends_on_cards": ["card-a"]});
+        let a = for_card(&view, &Config::default(), &card, None, TsUs(0), &advice).expect("attention");
+        assert_eq!(
+            (a["level"].as_str(), a["title"].as_str()),
+            (Some("warning"), Some("An earlier task was cancelled"))
+        );
+        assert_eq!(
+            a["explanation"],
+            "This task builds on “Earlier”, which was cancelled, so it can't start. Start without waiting builds it on \
+             `main` as it is now, without anything that task left unmerged."
+        );
+        let start = &a["actions"][0];
+        assert_eq!(
+            (start["id"].as_str(), start["label"].as_str(), start["method"].as_str()),
+            (
+                Some("start-without-waiting"),
+                Some("Start without waiting"),
+                Some("POST")
+            )
+        );
+        assert_eq!(start["path"], "/api/v1/cards/card-c/start-without-waiting");
+        assert_eq!(start["body"], json!({"prerequisite": "card-a"}));
+        assert_eq!(start["primary"], true);
+        assert!(
+            start["confirm"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("can't be put back")
+        );
+        assert_eq!(a["actions"][1]["id"], "delete");
+        assert_eq!(a["actions"].as_array().map(Vec::len), Some(2));
+        // Without a target branch the card builds on its project's branch.
+        let mut loose = card.clone();
+        loose["target_branch"] = Value::Null;
+        let a = for_card(&view, &Config::default(), &loose, None, TsUs(0), &advice).expect("attention");
+        assert!(
+            a["explanation"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("on its project's branch as it is now")
+        );
+        // A Done card is not held, whatever its run says; nor is one whose run goes on.
+        put_card(
+            &mut view,
+            json!({"id": "card-a", "title": "Earlier", "lane": "done", "run_id": "run-a"}),
+        );
+        let a = for_card(&view, &Config::default(), &card, None, TsUs(0), &advice).expect("attention");
+        assert_eq!(a["title"], "Waiting for earlier tasks");
+        put_card(
+            &mut view,
+            json!({"id": "card-a", "title": "Earlier", "lane": "implement", "run_id": "run-a"}),
+        );
+        put_run(&mut view, "run-a", "implementing");
+        let a = for_card(&view, &Config::default(), &card, None, TsUs(0), &advice).expect("attention");
+        assert_eq!(a["title"], "Waiting for earlier tasks");
     }
 
     #[test]

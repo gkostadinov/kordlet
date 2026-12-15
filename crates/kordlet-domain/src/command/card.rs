@@ -27,6 +27,9 @@ pub enum Cmd {
     Delete { card_id: String, body: Map<String, Value> },
     /// `POST /api/v1/cards/<id>/restore` (owner only).
     Restore { card_id: String, body: Map<String, Value> },
+    /// `POST /api/v1/cards/<id>/start-without-waiting` (owner only, not v1): the card stops waiting for a prerequisite
+    /// that is in Trash or was cancelled (`board::deps::start_without_waiting`).
+    StartWithoutWaiting { card_id: String, body: Map<String, Value> },
     /// `WorkflowTemplates`: a template run's phase approval was decided or expired; the run records the verified
     /// approval and moves on, or fails at the phase (`workflow::engine::resume`). Submitted by [`react`].
     WorkflowResume { run_id: String },
@@ -66,6 +69,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         Cmd::Move { card_id, body } => crate::board::lanes::move_card(ctx, &card_id, &body),
         Cmd::Delete { card_id, body } => crate::board::trash::delete(ctx, &card_id, &body),
         Cmd::Restore { card_id, body } => crate::board::trash::restore(ctx, &card_id, &body),
+        Cmd::StartWithoutWaiting { card_id, body } => crate::board::deps::start_without_waiting(ctx, &card_id, &body),
         Cmd::WorkflowResume { run_id } => crate::workflow::engine::resume(ctx, &run_id),
         Cmd::WorkflowAccept {
             card_id,

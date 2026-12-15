@@ -1,0 +1,6 @@
+# Rust tests added by work package DEPS-CANCELLED-01 (a card that waits on a cancelled prerequisite or one in Trash says so and offers "Start without waiting": the dependency reason, the attention and its action for a direct and a chained wait, the owner's drop of the prerequisite with its refusals, the autopilot and manual start after it, a dependent whose own run Trash cancelled or that failed, and the owner-only route), per crate; counted on every Unix platform.
+package = "DEPS-CANCELLED-01"
+
+[added]
+kordlet-domain = 8
+kordlet-compat-v1 = 1

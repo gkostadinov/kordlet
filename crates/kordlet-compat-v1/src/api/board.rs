@@ -321,6 +321,23 @@ async fn card_restore(
     .await
 }
 
+/// `POST /api/v1/cards/<id>/start-without-waiting` (not v1): the owner lets a card that waits on a prerequisite in
+/// Trash or a cancelled one go on without it.
+async fn card_start_without_waiting(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let caller = Caller::of(&identity);
+    caller.require_controller()?;
+    caller.require_admin("Starting a task without waiting for an earlier one requires an explicit owner action")?;
+    let (parts, body) = request.into_parts();
+    let body = json_body(&state, &parts.headers, body).await?;
+    let command = Command::Card(Cmd::StartWithoutWaiting { card_id: id, body });
+    reply_response(submit(&state, command, "operator").await?)
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -341,4 +358,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/cards/{id}/move", post(card_move))
         .route("/api/v1/cards/{id}/delete", post(card_delete))
         .route("/api/v1/cards/{id}/restore", post(card_restore))
+        .route(
+            "/api/v1/cards/{id}/start-without-waiting",
+            post(card_start_without_waiting),
+        )
 }

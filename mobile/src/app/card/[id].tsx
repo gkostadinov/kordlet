@@ -32,6 +32,7 @@ import { relativeTime } from "../../lib/format";
 import { firstAgentEvidence } from "../../lib/evidence";
 import type { CardDraft, Lane } from "../../lib/types";
 import { observeTask, requestTaskLifecycle } from "../../lib/taskLifecycle";
+import { waitSkip } from "../../lib/dependencies";
 
 export default function CardScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -42,8 +43,10 @@ export default function CardScreen() {
   const [sheet, setSheet] = useState<"edit" | "move" | "delete" | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmSkip, setConfirmSkip] = useState(false);
   const pending = useRef(false);
   const card = resource.data;
+  const skip = card ? waitSkip(card) : null;
   if (api && card) observeTask(api, card);
   const external = !!card?.managed_externally;
   const history = card?.origin?.source === "session_history";
@@ -117,6 +120,15 @@ export default function CardScreen() {
     } catch (failure) { setError(errorMessage(failure)); void resource.refresh(); }
     finally { pending.current = false; setBusy(false); }
   }
+  async function startWithoutWaiting() {
+    if (!api || !skip || pending.current || readOnly) return;
+    pending.current = true; setBusy(true); setError(null);
+    try {
+      await api.startWithoutWaiting(skip.cardId, skip.prerequisite, Crypto.randomUUID());
+      setConfirmSkip(false); await resource.refresh();
+    } catch (failure) { setError(errorMessage(failure)); void resource.refresh(); }
+    finally { pending.current = false; setBusy(false); }
+  }
   async function configureCI(value: boolean) {
     if (!api || !card || pending.current || readOnly || card.restore_paused) return;
     pending.current = true; setBusy(true); setError(null);
@@ -170,7 +182,14 @@ export default function CardScreen() {
           {card.origin?.source === "brainstorm" && card.origin.draft_id && <Button title="Back to plan conversation" variant="secondary" onPress={() => router.push({ pathname: "/brainstorm/[id]", params: { id: card.origin!.draft_id! } })} />}
           {(card.deleted_at || card.restore_paused) && <Note>{card.deleted_at ? "This task is in Trash. Its source, evidence, pull requests and provider history are retained." : "Restored paused. Restart creates a new manual run; the previous run and evidence stay recorded."}</Note>}
           {card.deletion?.status === "cancellation_requested" && <Note>Cancellation requested. The previous worker has not yet acknowledged stopping.</Note>}
-          {card.status === "waiting_dependencies" && <Note>{card.dependency_blocked_reason || card.transition_blocked?.plan || "A prerequisite card must finish before this card can start."}</Note>}
+          {card.status === "waiting_dependencies" && !skip && <Note>{card.dependency_blocked_reason || card.transition_blocked?.plan || "A prerequisite card must finish before this card can start."}</Note>}
+          {skip && !readOnly && <>
+            <SectionTitle>{skip.title}</SectionTitle>
+            <Note>{confirmSkip ? skip.confirm : skip.explanation}</Note>
+            {confirmSkip
+              ? <><Button title={skip.label} icon="play" busy={busy} disabled={busy} onPress={() => void startWithoutWaiting()} /><Button title="Keep waiting" variant="quiet" disabled={busy} onPress={() => setConfirmSkip(false)} /></>
+              : <Button title={skip.label} icon="play" variant="secondary" disabled={busy} onPress={() => setConfirmSkip(true)} />}
+          </>}
           {!!card.depends_on_cards?.length && <><SectionTitle>Prerequisite cards</SectionTitle>{card.depends_on_cards.map((dependency, index) => <Button key={dependency} title={`Open prerequisite ${index + 1}`} variant="quiet" onPress={() => router.push({ pathname: "/card/[id]", params: { id: dependency } })} />)}</>}
           {!external && <RecoveryStatus recovery={visibleRecovery(card, recovery)} runId={runId} refresh={() => Promise.all([resource.refresh(), run.refresh()])} onHistory={runId ? () => router.push({ pathname: "/run/[id]", params: { id: runId, view: "details" } }) : undefined} />}
           {!external && !card.deleted_at && !card.restore_paused && <CIRecoveryStatus recovery={card.ci_recovery ?? run.data?.ci_recovery} runId={runId} onActivity={runId ? () => router.push({ pathname: "/run/[id]", params: { id: runId, view: "details" } }) : undefined} />}

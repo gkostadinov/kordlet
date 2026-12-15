@@ -176,6 +176,69 @@ mod api {
         }
 
         #[tokio::test]
+        async fn the_owner_starts_a_card_without_waiting_for_a_cancelled_earlier_one() {
+            use kordlet_domain::entities::{card::Card, run::Run};
+            let mut docs = seed();
+            docs.push(doc::<Run>(
+                json!({"id": "run-early", "project": "demo", "status": "cancelled", "card_id": "card-early",
+                "cycle": 0, "summary": "Cancelled by the operator"}),
+            ));
+            docs.push(doc::<Card>(
+                json!({"id": "card-early", "project": "demo", "title": "Attach files", "description": "Attach files",
+                "lane": "implement", "run_id": "run-early", "autopilot": false, "revision": 1,
+                "created_at": "2027-01-15T06:00:00+00:00", "updated_at": "2027-01-15T06:00:00+00:00"}),
+            ));
+            docs.push(doc::<Card>(
+                json!({"id": "card-later", "project": "demo", "title": "Show the files", "description": "Show the files",
+                "lane": "backlog", "run_id": null, "autopilot": false, "revision": 1, "depends_on_cards": ["card-early"],
+                "created_at": "2027-01-15T06:00:01+00:00", "updated_at": "2027-01-15T06:00:01+00:00"}),
+            ));
+            let server = Server::start(docs).await;
+            let waiting = json_of(&server.get("/api/v1/cards/card-later", ADMIN).await);
+            assert_eq!(waiting["status"], "waiting_dependencies");
+            assert_eq!(
+                waiting["dependency_blocked_reason"],
+                "The task this waits for was cancelled: Attach files"
+            );
+            let action = &waiting["attention"]["actions"][0];
+            assert_eq!(waiting["attention"]["title"], "An earlier task was cancelled");
+            assert_eq!(
+                (action["path"].as_str(), action["body"].clone()),
+                (
+                    Some("/api/v1/cards/card-later/start-without-waiting"),
+                    json!({"prerequisite": "card-early"})
+                )
+            );
+            let path = "/api/v1/cards/card-later/start-without-waiting";
+            let refused = server.post(path, json!({"prerequisite": "card-early"}), BRAIN).await;
+            assert_eq!(
+                error_of(&refused),
+                "Starting a task without waiting for an earlier one requires an explicit owner action"
+            );
+            let unknown = server
+                .post(
+                    "/api/v1/cards/card-nope/start-without-waiting",
+                    json!({"prerequisite": "card-early"}),
+                    ADMIN,
+                )
+                .await;
+            assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+            let started = server
+                .post(
+                    path,
+                    json!({"prerequisite": "card-early", "idempotency_key": "skip-1"}),
+                    ADMIN,
+                )
+                .await;
+            assert_eq!(started.status, StatusCode::OK, "{}", text(&started));
+            let card = json_of(&started);
+            assert_eq!(card["depends_on_cards"], json!([]));
+            assert_eq!(card["dropped_prerequisites"][0]["because"], "cancelled");
+            assert_eq!(card["status"], "planning", "its autopilot is off, so it starts now");
+            server.stop().await;
+        }
+
+        #[tokio::test]
         async fn a_brain_writes_cards_only_inside_its_scope() {
             let server = Server::start(seed()).await;
             let none = server.post("/api/v1/cards", json!({"description": "x"}), BRAIN).await;

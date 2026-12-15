@@ -279,6 +279,10 @@ export interface BoardCard {
   deletion?: { status: "cancellation_requested" | "hidden" | "restored"; active_job_ids: string[] };
   dependency_blocked_reason?: string | null;
   depends_on_cards?: string[];
+  /** Prerequisites the owner stopped waiting for (in Trash or cancelled), oldest first. */
+  dropped_prerequisites?: DroppedPrerequisite[];
+  /** What needs the owner, with the actions that resolve it. */
+  attention?: CardAttention | null;
   publication?: PublicationReceipt;
   retry?: RetryInfo;
   recovery?: RecoveryInfo;
@@ -319,6 +323,22 @@ export interface BoardCard {
   external_progress?: string;
   external_reported_at?: string;
 }
+export interface DroppedPrerequisite { card_id: string; title: string; because: "cancelled" | "trash"; at: string }
+/** One way to resolve what needs the owner: an API call (`method`, `path`, `body`) or a local `client` action. */
+export interface AttentionAction {
+  id: string;
+  label: string;
+  primary?: boolean;
+  danger?: boolean;
+  method?: "POST";
+  path?: string;
+  body?: Record<string, unknown>;
+  client?: string;
+  /** Said before the call when it can't be undone. */
+  confirm?: string;
+  success?: string;
+}
+export interface CardAttention { level: "info" | "warning" | "error"; title: string; explanation: string; actions: AttentionAction[] }
 export interface SessionOrigin {
   source: "agent_hub" | "session_history" | "brainstorm";
   draft_id?: string;

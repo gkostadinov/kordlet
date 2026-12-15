@@ -9,6 +9,7 @@ import { diffView } from "../diff/index.js";
 import { AREAS, el, toast } from "../shell/index.js";
 import { timeBar } from "../time/index.js";
 import { createTranscript, deliveryText } from "../transcript/index.js";
+import { waitingPanel } from "./waiting.js";
 
 /** @typedef {import("../../core/types").CardView} CardView */
 /** @typedef {import("../../core/types").RunView} RunView */
@@ -132,7 +133,8 @@ function show(app, page, id) {
   }
   const steer = steerForm(app, id);
   const agent = agentPicker(app, id);
-  page.replaceChildren(el("header", { class: "card-head" }, [el("div", {}, [title, meta]), close]), agent, steps, tabs, panes, steer.el);
+  const waiting = waitingPanel(app, id);
+  page.replaceChildren(el("header", { class: "card-head" }, [el("div", {}, [title, meta]), close]), waiting.el, agent, steps, tabs, panes, steer.el);
   close.addEventListener("click", () => {
     history.pushState(null, "", globalThis.location.pathname + globalThis.location.search);
     globalThis.dispatchEvent(new HashChangeEvent("hashchange"));
@@ -241,6 +243,7 @@ function show(app, page, id) {
       const card = app.store.cards.get(id);
       if (card) renderHead(card);
       if (card?.run_id && card.run_id !== run?.id) void loadRun();
+      void waiting.refresh();
     }
     if (what === "run" && changed === run?.id) {
       run = app.store.runs.get(changed) ?? run;
@@ -257,6 +260,7 @@ function show(app, page, id) {
   return () => {
     closed = true;
     unsubscribe();
+    waiting.close();
     transcript?.destroy();
   };
 }

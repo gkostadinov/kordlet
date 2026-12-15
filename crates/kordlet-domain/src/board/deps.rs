@@ -5,25 +5,30 @@
 //! the prerequisites' verified source: their bundles are copied to its run, or, when it publishes, their merge
 //! commits become required ancestors.
 //!
+//! A prerequisite that will not finish as it stands ([`stuck`]: in Trash, restored paused, or cancelled) would hold
+//! its dependents for ever. Not v1: a dependent of a cancelled one says so, and the owner can start it without
+//! waiting ([`start_without_waiting`]), which drops that prerequisite and builds on the target branch as it is.
+//!
 //! The artifact store is I/O. A source bundle is described by an artifact document (`ARTIFACT_KIND`, the metadata
 //! v1 keeps in `<id>.json`); that document exists only after the bytes were stored and their hash checked, and the
 //! content store re-verifies the hash when the bytes are read (`ARCHITECTURE.md` 3.6), so the file checks of v1's
 //! `verified_source` (a regular file of 1 byte to 20 MiB) become checks of the document's `size`.
 
 use kordlet_types::{EntityKind, NewEvent, new_id};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::board::card::{
-    Doc, Work, branch_value, clip, doc_of, inner, is_commit, is_true, map_at, now_text, path, project_policy, py_dumps,
-    raw_in, text, truthy_at,
+    Doc, EXTERNAL_REASON, Work, branch_value, clip, doc_of, identifier, inner, is_commit, is_true, map_at, now_text,
+    path, project_policy, public_pure_on, py_dumps, raw_in, text, truthy_at,
 };
 use crate::board::completion::{Live, Seams};
 use crate::board::trash;
 use crate::config::Config;
-use crate::engine::{Ctx, Rejection};
+use crate::engine::{Ctx, Decision, Rejection};
 use crate::entities::card::Card;
 use crate::entities::run::{BlockCause, Run, RunStatus, truthy};
 use crate::entities::step::Step;
+use crate::reply::Reply;
 use crate::view::{View, fields_set};
 
 /// The kind of the artifact metadata documents (`UploadArtifactMeta`'s rows).
@@ -626,6 +631,10 @@ pub(crate) fn dependency_reason_with(
         let done = text(&prior, "lane") == Some("done")
             && truthy_at(&prior, "completion")
             && run.as_ref().is_some_and(|r| text(r, "status") == Some("completed"));
+        if !done && cancelled(&prior, run.as_ref()) {
+            // Not v1, which says it waits for the card to finish: a cancelled run never finishes.
+            return Some(format!("The task this waits for was cancelled: {title}"));
+        }
         let Some(run) = run.filter(|_| done) else {
             return Some(format!("Waiting for prerequisite card to finish: {title}"));
         };
@@ -660,6 +669,177 @@ pub(crate) fn dependency_reason_with(
         );
     }
     None
+}
+
+// --- a prerequisite that will not finish --------------------------------------------------------------------------
+
+/// Why a prerequisite will not finish as it stands, so every card that waits on it waits for ever unless the owner
+/// acts. Not v1: v1 tells only Trash and a paused restore apart, and a card that waits on a cancelled one says it
+/// waits for it to finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stuck {
+    /// The prerequisite is in Trash.
+    Trash,
+    /// It came back from Trash paused: it runs again only when the owner restarts it.
+    Paused,
+    /// Its run was cancelled and it is not Done.
+    Cancelled,
+}
+
+/// Whether `prior`'s run (`run`, the run it links) was cancelled and the card is not Done.
+fn cancelled(prior: &Doc, run: Option<&Doc>) -> bool {
+    text(prior, "lane") != Some("done") && run.is_some_and(|r| text(r, "status") == Some("cancelled"))
+}
+
+/// Whether `prior`, a card with its Trash state applied (as [`raw_in`] gives it), will not finish as it stands.
+pub fn stuck(view: &dyn View, prior: &Doc) -> Option<Stuck> {
+    if truthy_at(prior, "deleted_at") {
+        return Some(Stuck::Trash);
+    }
+    if truthy_at(prior, "restore_paused") {
+        return Some(Stuck::Paused);
+    }
+    let run = text(prior, "run_id")
+        .filter(|r| !r.is_empty())
+        .and_then(|r| view.run(r))
+        .map(|r| doc_of(r.to_v1()));
+    cancelled(prior, run.as_ref()).then_some(Stuck::Cancelled)
+}
+
+/// The record of a prerequisite the owner stopped waiting for: `dropped_prerequisites` on the card that waited.
+pub const DROPPED: &str = "dropped_prerequisites";
+
+/// `POST /api/v1/cards/<id>/start-without-waiting` (owner only, not v1): the card stops waiting for a prerequisite
+/// that will not finish as it stands, one in Trash or one whose run was cancelled, and starts from its target branch
+/// as that is now. Whatever the prerequisite did and did not merge stays out of it.
+///
+/// The body names the prerequisite (`{"prerequisite": <card id>}`, with the optional `idempotency_key` a client sends
+/// with every owner action). It leaves `depends_on_cards` and is recorded, with why, in [`DROPPED`]; a card that
+/// still waits on other prerequisites goes on waiting for them. When nothing holds the card any more, a card that never
+/// started is left to the board tick when it is on autopilot, which plans it as soon as a worker can take it, and
+/// moves to Plan now when its autopilot is off (deleting a prerequisite turns it off on every dependent), since the
+/// owner asked to start it; so does a card whose own run was cancelled. A refused move keeps the drop and answers the
+/// refusal after its commit. The same request again after the drop changes nothing and answers the card.
+pub fn start_without_waiting(
+    ctx: &mut Ctx<'_>,
+    card_id: &str,
+    body: &Map<String, Value>,
+) -> Result<Decision, Rejection> {
+    start_without_waiting_with(&Live, ctx, card_id, body)
+}
+
+pub(crate) fn start_without_waiting_with(
+    seams: &dyn Seams,
+    ctx: &mut Ctx<'_>,
+    card_id: &str,
+    body: &Doc,
+) -> Result<Decision, Rejection> {
+    if body
+        .keys()
+        .any(|key| !matches!(key.as_str(), "prerequisite" | "idempotency_key"))
+    {
+        return reject("Starting without waiting takes only the prerequisite and an idempotency_key");
+    }
+    let Some(prerequisite) = body.get("prerequisite").and_then(Value::as_str) else {
+        return reject("Name the prerequisite card to stop waiting for");
+    };
+    identifier(prerequisite, "card id")?;
+    let card = raw_in(ctx.view, card_id)?;
+    if truthy_at(&card, "deleted_at") || truthy_at(&card, "restore_paused") {
+        return reject("Restore and explicitly restart the task before editing it");
+    }
+    if truthy_at(&card, "managed_externally") {
+        return reject(EXTERNAL_REASON);
+    }
+    project_policy(ctx.view, ctx.config, text(&card, "project").unwrap_or_default())?;
+    let waits_on: Vec<String> = card
+        .get("depends_on_cards")
+        .and_then(Value::as_array)
+        .map(|l| l.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    if !waits_on.iter().any(|id| id == prerequisite) {
+        let dropped = card.get(DROPPED).and_then(Value::as_array).is_some_and(|l| {
+            l.iter()
+                .any(|d| d.get("card_id").and_then(Value::as_str) == Some(prerequisite))
+        });
+        if dropped {
+            return answer_now(Work::new(ctx), card_id);
+        }
+        return reject("That card is not a prerequisite of this task");
+    }
+    if text(&card, "lane") == Some("done") {
+        return reject("Completed cards are immutable; create a follow-up card");
+    }
+    let active = text(&card, "run_id").filter(|id| !id.is_empty()).is_some_and(|id| {
+        ctx.view
+            .steps_of_run(id)
+            .iter()
+            .any(|s| matches!(text(&doc_of(s.to_v1()), "status"), Some("running" | "queued")))
+    });
+    if active {
+        return reject("Wait for active card work before changing what it waits for");
+    }
+    let prior = raw_in(ctx.view, prerequisite)?;
+    let title = clip(text(&prior, "title").unwrap_or_default(), 180);
+    let because = match stuck(ctx.view, &prior) {
+        Some(Stuck::Trash) => "trash",
+        Some(Stuck::Cancelled) => "cancelled",
+        Some(Stuck::Paused) | None => {
+            return Err(Rejection::Conflict(format!(
+                "The earlier task can still finish, so this task keeps waiting for it: {title}"
+            )));
+        }
+    };
+    let mut after = card.clone();
+    let remaining: Vec<&String> = waits_on.iter().filter(|id| *id != prerequisite).collect();
+    after.insert("depends_on_cards".to_string(), json!(remaining));
+    let mut dropped = after
+        .get(DROPPED)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    dropped.push(json!({"card_id": prerequisite, "title": title, "because": because, "at": now_text(ctx.now)}));
+    after.insert(DROPPED.to_string(), Value::Array(dropped));
+    after.remove("dependency_preflight_error");
+    let mut work = Work::new(ctx);
+    work.clear_auto_checked(card_id);
+    work.put_card(after);
+    let now = work.raw(card_id)?;
+    let free = dependency_reason_with(seams, &work.view(), work.ctx.config, &now).is_none();
+    // A card that never started is planned by the tick when it is on autopilot, and now when it is not. One whose own
+    // run was cancelled (deleting a prerequisite cancels its dependents' runs) only starts again from Plan, which keeps
+    // nothing of a cancelled run either way. One whose run failed or is blocked keeps its finished steps for a retry.
+    let own_run = text(&now, "run_id")
+        .filter(|id| !id.is_empty())
+        .map(|id| work.run(id).and_then(|r| text(&r, "status").map(str::to_string)));
+    let start_now = match own_run {
+        None => !truthy_at(&now, "autopilot"),
+        Some(status) => status.as_deref() == Some("cancelled"),
+    };
+    if free && start_now {
+        let moved =
+            work.seam(|c| crate::board::lanes::move_card_with(seams, c, card_id, &doc_of(json!({"lane": "plan"}))));
+        match moved {
+            Ok(decision) => {
+                let reply = decision.reply.clone();
+                work.absorb(decision);
+                work.d.reply = reply;
+                return Ok(work.finish());
+            }
+            Err(rejection) => {
+                work.d.reply = Reply::RejectedAfterCommit(rejection);
+                return Ok(work.finish());
+            }
+        }
+    }
+    answer_now(work, card_id)
+}
+
+/// The card as the API shows it after `work`, as the reply.
+fn answer_now(mut work: Work<'_, '_>, card_id: &str) -> Result<Decision, Rejection> {
+    let shown = public_pure_on(&work.view(), work.ctx.config, work.ctx.now, work.raw(card_id)?)?;
+    work.d.reply = Reply::V1(Value::Object(shown));
+    Ok(work.finish())
 }
 
 /// The text of a refusal, as v1's `ValueError` message.
@@ -1783,6 +1963,303 @@ mod tests {
             Ok(crate::engine::Decision::events(Vec::new()))
         });
         assert!(result.is_ok());
+    }
+
+    /// A card that was started and then cancelled: its run is cancelled and it never reaches Done.
+    fn cancelled_prerequisite(w: &mut World, title: &str) -> String {
+        let id = id_of(
+            &w.create(json!({"description": title, "autopilot": false, "start_immediately": false}))
+                .unwrap(),
+        );
+        let started = w.mv(&id, "plan").unwrap();
+        let run = w.view.run(text(&started, "run_id").unwrap()).unwrap();
+        w.run(|fake, ctx| fake.cancel(ctx, &run)).unwrap();
+        assert_eq!(w.card(&id)["status"], "cancelled");
+        id
+    }
+
+    fn go_on_without(w: &mut World, card: &str, body: Value) -> Result<Doc, Rejection> {
+        let body = obj(body);
+        let decision = w.run(|fake, ctx| start_without_waiting_with(fake, ctx, card, &body))?;
+        crate::board::completion::fixtures::reply_card(&decision)
+    }
+
+    #[test]
+    fn a_dependent_of_a_cancelled_prerequisite_says_so_and_starts_without_waiting() {
+        let mut w = World::with_policy(verify_policy());
+        let prior = cancelled_prerequisite(&mut w, "Prerequisite");
+        let dep = dependent(&mut w, &prior, json!({}));
+        let waiting = w.card(&dep);
+        assert_eq!(waiting["status"], "waiting_dependencies");
+        assert_eq!(
+            waiting["dependency_blocked_reason"],
+            "The task this waits for was cancelled: Prerequisite"
+        );
+        assert_eq!(waiting["available_transitions"], json!([]));
+        // What the request may say.
+        let bad = |m: &str| Err::<Doc, _>(Rejection::BadRequest(m.to_string()));
+        assert_eq!(
+            go_on_without(&mut w, &dep, json!({"prerequisite": prior, "lane": "plan"})),
+            bad("Starting without waiting takes only the prerequisite and an idempotency_key")
+        );
+        assert_eq!(
+            go_on_without(&mut w, &dep, json!({"idempotency_key": "k"})),
+            bad("Name the prerequisite card to stop waiting for")
+        );
+        assert_eq!(
+            go_on_without(&mut w, &dep, json!({"prerequisite": "bad id"})),
+            bad("Invalid card id")
+        );
+        assert_eq!(
+            go_on_without(&mut w, &dep, json!({"prerequisite": dep})),
+            bad("That card is not a prerequisite of this task")
+        );
+        assert_eq!(
+            go_on_without(&mut w, "card-ghost", json!({"prerequisite": prior})),
+            Err(Rejection::NotFound)
+        );
+        // The owner starts it: its autopilot is off, so it moves to Plan now, from the target branch alone.
+        let submitted = w.fake.called("submit");
+        let started = go_on_without(
+            &mut w,
+            &dep,
+            json!({"prerequisite": prior, "idempotency_key": "skip-1"}),
+        )
+        .unwrap();
+        assert_eq!(w.fake.called("submit"), submitted + 1);
+        assert_eq!(started["status"], "planning");
+        let raw = raw_in(&w.view, &dep).unwrap();
+        assert_eq!(raw["depends_on_cards"], json!([]));
+        assert_eq!(raw[DROPPED][0]["card_id"], json!(prior));
+        assert_eq!(
+            (raw[DROPPED][0]["title"].clone(), raw[DROPPED][0]["because"].clone()),
+            (json!("Prerequisite"), json!("cancelled"))
+        );
+        let run = w.run_doc(text(&started, "run_id").unwrap());
+        assert!(
+            run.get("prerequisite_seed").is_none(),
+            "nothing is copied from the cancelled task"
+        );
+        assert_eq!(run["target_branch"], "main");
+        // The same request again changes nothing.
+        let again = go_on_without(
+            &mut w,
+            &dep,
+            json!({"prerequisite": prior, "idempotency_key": "skip-1"}),
+        );
+        assert_eq!(again.unwrap()["run_id"], started["run_id"]);
+        assert_eq!(w.fake.called("submit"), submitted + 1);
+        assert_eq!(
+            raw_in(&w.view, &dep).unwrap()[DROPPED].as_array().map(Vec::len),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_dependent_of_a_trashed_prerequisite_starts_without_waiting() {
+        let mut w = World::with_policy(verify_policy());
+        let prior = id_of(
+            &w.create(json!({"description": "In Trash", "autopilot": false, "start_immediately": false}))
+                .unwrap(),
+        );
+        let dep = dependent(&mut w, &prior, json!({"autopilot": true}));
+        let key = obj(json!({"idempotency_key": "del-1"}));
+        w.run(|fake, ctx| trash::delete_with(fake, ctx, &prior, &key)).unwrap();
+        let waiting = w.card(&dep);
+        assert_eq!(
+            waiting["dependency_blocked_reason"],
+            "Prerequisite card is in Trash: In Trash"
+        );
+        assert_eq!(
+            raw_in(&w.view, &dep).unwrap()["autopilot"],
+            false,
+            "deleting the prerequisite stopped its dependents"
+        );
+        let started = go_on_without(&mut w, &dep, json!({"prerequisite": prior})).unwrap();
+        assert_eq!(started["status"], "planning");
+        let raw = raw_in(&w.view, &dep).unwrap();
+        assert_eq!(raw["depends_on_cards"], json!([]));
+        assert_eq!(raw[DROPPED][0]["because"], "trash");
+    }
+
+    #[test]
+    fn a_dependent_whose_own_run_was_cancelled_starts_again_and_a_failed_one_keeps_its_run() {
+        let mut w = World::with_policy(verify_policy());
+        let prior = id_of(
+            &w.create(json!({"description": "In Trash", "autopilot": false, "start_immediately": false}))
+                .unwrap(),
+        );
+        // A dependent already under way: deleting its prerequisite cancels its run.
+        let dep = dependent(&mut w, &prior, json!({}));
+        w.patch(card_entity::KIND, &dep, json!({"depends_on_cards": []}));
+        let old_run = text(&w.mv(&dep, "plan").unwrap(), "run_id").unwrap().to_string();
+        w.patch(card_entity::KIND, &dep, json!({"depends_on_cards": [prior]}));
+        let key = obj(json!({"idempotency_key": "del-2"}));
+        w.run(|fake, ctx| trash::delete_with(fake, ctx, &prior, &key)).unwrap();
+        assert_eq!(w.run_doc(&old_run)["status"], "cancelled");
+        assert_eq!(w.run_doc(&old_run)["task_dependency_blocked"], true);
+        let started = go_on_without(&mut w, &dep, json!({"prerequisite": prior})).unwrap();
+        assert_eq!(started["status"], "planning");
+        assert_ne!(
+            started["run_id"],
+            json!(old_run),
+            "a cancelled run starts again from Plan"
+        );
+        assert_eq!(raw_in(&w.view, &dep).unwrap()["depends_on_cards"], json!([]));
+        // A dependent whose own run failed keeps it, with its finished steps, for a retry.
+        let gone = cancelled_prerequisite(&mut w, "Gone");
+        let kept = dependent(&mut w, &gone, json!({}));
+        w.patch(card_entity::KIND, &kept, json!({"depends_on_cards": []}));
+        let failed = text(&w.mv(&kept, "plan").unwrap(), "run_id").unwrap().to_string();
+        w.patch(card_entity::KIND, &kept, json!({"depends_on_cards": [gone]}));
+        w.patch(run_entity::KIND, &failed, json!({"status": "failed"}));
+        for step in w.steps(&failed) {
+            w.patch(
+                step_entity::KIND,
+                text(&step, "id").unwrap(),
+                json!({"status": "failed"}),
+            );
+        }
+        let answered = go_on_without(&mut w, &kept, json!({"prerequisite": gone})).unwrap();
+        assert_eq!(answered["run_id"], json!(failed));
+        assert_eq!(w.run_doc(&failed)["status"], "failed");
+        assert_eq!(raw_in(&w.view, &kept).unwrap()["depends_on_cards"], json!([]));
+    }
+
+    #[test]
+    fn a_dependent_on_autopilot_is_left_to_the_board_tick() {
+        let mut w = World::with_policy(verify_policy());
+        let prior = cancelled_prerequisite(&mut w, "Prerequisite");
+        let dep = dependent(&mut w, &prior, json!({"autopilot": true}));
+        assert_eq!(w.card(&dep)["status"], "waiting_dependencies");
+        w.tick();
+        assert!(
+            w.card(&dep)["run_id"].is_null(),
+            "the tick does not start a waiting card"
+        );
+        let submitted = w.fake.called("submit");
+        let shown = go_on_without(&mut w, &dep, json!({"prerequisite": prior})).unwrap();
+        assert_eq!(w.fake.called("submit"), submitted, "nothing starts it but the tick");
+        assert_eq!(
+            (shown["status"].clone(), shown["queued_for_auto"].clone()),
+            (json!("queued"), json!(true))
+        );
+        w.tick();
+        let card = w.card(&dep);
+        assert_eq!(card["status"], "planning");
+        assert!(
+            w.run_doc(text(&card, "run_id").unwrap())
+                .get("prerequisite_seed")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_dependent_that_waits_on_another_prerequisite_keeps_waiting_for_it() {
+        let mut w = World::with_policy(verify_policy());
+        let prior = cancelled_prerequisite(&mut w, "Cancelled");
+        let other = id_of(
+            &w.create(json!({"description": "Unfinished", "autopilot": false, "start_immediately": false}))
+                .unwrap(),
+        );
+        let dep = dependent(&mut w, &prior, json!({}));
+        w.patch(card_entity::KIND, &dep, json!({"depends_on_cards": [prior, other]}));
+        let submitted = w.fake.called("submit");
+        let shown = go_on_without(&mut w, &dep, json!({"prerequisite": prior})).unwrap();
+        assert_eq!(w.fake.called("submit"), submitted);
+        assert_eq!(shown["status"], "waiting_dependencies");
+        assert_eq!(
+            shown["dependency_blocked_reason"],
+            "Waiting for prerequisite card to finish: Unfinished"
+        );
+        assert_eq!(raw_in(&w.view, &dep).unwrap()["depends_on_cards"], json!([other]));
+        // A prerequisite that can still finish stays.
+        assert_eq!(
+            go_on_without(&mut w, &dep, json!({"prerequisite": other})),
+            Err(Rejection::Conflict(
+                "The earlier task can still finish, so this task keeps waiting for it: Unfinished".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn only_a_prerequisite_that_cannot_finish_is_dropped_and_never_under_running_work() {
+        let mut w = World::with_policy(verify_policy());
+        let prior = id_of(
+            &w.create(json!({"description": "Planning", "autopilot": false, "start_immediately": false}))
+                .unwrap(),
+        );
+        w.mv(&prior, "plan").unwrap();
+        let dep = dependent(&mut w, &prior, json!({}));
+        let still = Rejection::Conflict(
+            "The earlier task can still finish, so this task keeps waiting for it: Planning".into(),
+        );
+        assert_eq!(
+            go_on_without(&mut w, &dep, json!({"prerequisite": prior})),
+            Err(still.clone())
+        );
+        // Restored paused, it finishes once the owner restarts it.
+        let lifecycle = trash::lifecycle_key(&prior);
+        w.view.put_setting(&lifecycle, json!({"restore_paused": true}));
+        assert_eq!(
+            w.card(&dep)["dependency_blocked_reason"],
+            "Prerequisite card was restored paused; explicitly restart it first: Planning"
+        );
+        assert_eq!(go_on_without(&mut w, &dep, json!({"prerequisite": prior})), Err(still));
+        w.view.put_setting(&lifecycle, json!({}));
+        // Cancelled, but the waiting card has work in flight: that finishes first.
+        let run_id = text(&run_doc_of(&w, &prior), "id").unwrap().to_string();
+        w.patch(run_entity::KIND, &run_id, json!({"status": "cancelled"}));
+        w.view.apply_events(&[
+            crate::board::completion::fixtures::patch(
+                run_entity::KIND,
+                "run-d",
+                json!({"id": "run-d", "project": "demo", "status": "implementing", "card_id": dep, "cycle": 0}),
+            ),
+            crate::board::completion::fixtures::patch(
+                step_entity::KIND,
+                "job-d",
+                json!({"id": "job-d", "run_id": "run-d", "project": "demo", "stage": "implement", "status": "running"}),
+            ),
+        ]);
+        w.patch(card_entity::KIND, &dep, json!({"run_id": "run-d", "lane": "implement"}));
+        assert_eq!(
+            go_on_without(&mut w, &dep, json!({"prerequisite": prior})),
+            Err(Rejection::BadRequest(
+                "Wait for active card work before changing what it waits for".into()
+            ))
+        );
+        // A card in Trash, or one Done, is not changed here.
+        w.patch(step_entity::KIND, "job-d", json!({"status": "succeeded"}));
+        w.patch(card_entity::KIND, &dep, json!({"lane": "done"}));
+        assert_eq!(
+            go_on_without(&mut w, &dep, json!({"prerequisite": prior})),
+            Err(Rejection::BadRequest(
+                "Completed cards are immutable; create a follow-up card".into()
+            ))
+        );
+        w.view.put_setting(
+            &trash::lifecycle_key(&dep),
+            json!({"deleted_at": "2026-12-15T00:00:00Z"}),
+        );
+        assert_eq!(
+            go_on_without(&mut w, &dep, json!({"prerequisite": prior})),
+            Err(Rejection::BadRequest(
+                "Restore and explicitly restart the task before editing it".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_cancelled_prerequisite_in_another_scope_still_needs_reconciliation() {
+        let mut w = World::with_policy(verify_policy());
+        let prior = cancelled_prerequisite(&mut w, "Elsewhere");
+        let dep = dependent(&mut w, &prior, json!({}));
+        w.patch(card_entity::KIND, &dep, json!({"origin": {"draft_id": "other"}}));
+        assert_eq!(
+            w.card(&dep)["dependency_blocked_reason"],
+            "Prerequisite scope requires owner reconciliation"
+        );
     }
 
     #[test]
