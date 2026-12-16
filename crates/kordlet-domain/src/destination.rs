@@ -551,7 +551,8 @@ pub fn update_reads_with(
     owner_body(body)?;
     let (run, job, expected) = checkpoint(view, config, run_id, body, now, seams)?;
     let target = gs(&expected, "target_branch").unwrap_or_default();
-    let source = format!("codex/kordlet/{run_id}");
+    // PR-BRANCH-NAME-01: the run's stored publication branch, else `codex/kordlet/<run id>`.
+    let source = crate::publication::state::source_branch(&run);
     let owner = gs(&expected, "repo")
         .unwrap_or_default()
         .split('/')

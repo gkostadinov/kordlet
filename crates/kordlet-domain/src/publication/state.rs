@@ -65,6 +65,50 @@ pub const POLLING_KEY: &str = "publication_polling";
 pub const MERGE_CAPABILITY: &str = "github-pr-merge-v1";
 /// The source branch of a run's pull request (`publication.py:82`).
 pub const SOURCE_BRANCH_PREFIX: &str = "codex/kordlet/";
+/// PR-BRANCH-NAME-01: the prefix of the readable publication branch a run stores (`publication_branch`,
+/// `kordlet/<words of the card title>`), which its pull request comes from in place of `codex/kordlet/<run id>`.
+pub const PUBLICATION_BRANCH_PREFIX: &str = "kordlet/";
+/// The run and merge-step field that holds the readable publication branch.
+pub const PUBLICATION_BRANCH_KEY: &str = "publication_branch";
+/// EMPTY-TARGET-PR-01: the run and merge-step field that says how the merge step publishes.
+pub const PUBLISH_MODE_KEY: &str = "publish_mode";
+/// EMPTY-TARGET-PR-01: the publish mode of a card without a target branch: its verified work goes to its own branch
+/// and a pull request into the branch the task started from, and nothing is merged.
+pub const PULL_REQUEST_ONLY: &str = "pull_request_only";
+
+/// Whether `name` is a readable publication branch a run may store: `kordlet/` and lowercase ASCII words joined by
+/// `-`, at most 64 characters, optionally ending in `-<number>`.
+pub fn publication_branch_ok(name: &str) -> bool {
+    let Some(slug) = name.strip_prefix(PUBLICATION_BRANCH_PREFIX) else {
+        return false;
+    };
+    name.len() <= 64
+        && !slug.is_empty()
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && !slug.contains("--")
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// PR-BRANCH-NAME-01: the source branch of a run's pull request: the readable name the run stores
+/// ([`PUBLICATION_BRANCH_KEY`]), else `codex/kordlet/<run id>`, which every run that published before it had a stored
+/// name used, so a publication in flight still finds its pull request.
+pub fn source_branch(run: &Value) -> String {
+    match get(run, PUBLICATION_BRANCH_KEY).and_then(Value::as_str) {
+        Some(name) if publication_branch_ok(name) => name.to_string(),
+        _ => format!(
+            "{SOURCE_BRANCH_PREFIX}{}",
+            py_str(get(run, "id").unwrap_or(&Value::Null))
+        ),
+    }
+}
+
+/// EMPTY-TARGET-PR-01: whether a run or merge step publishes in [`PULL_REQUEST_ONLY`] mode.
+pub fn pull_request_only(doc: &Value) -> bool {
+    get(doc, PUBLISH_MODE_KEY).and_then(Value::as_str) == Some(PULL_REQUEST_ONLY)
+}
 
 /// The poll counters of a step: the volatile row, else the imported v1 document's `publication_polling`, else
 /// `None` (v1's `{}`).
@@ -611,6 +655,41 @@ pub fn verify_bundle_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // PR-BRANCH-NAME-01: a run's stored readable branch is its pull request's source; without one, or with one that is
+    // not a readable `kordlet/` name, the source is `codex/kordlet/<run id>` as before.
+    #[test]
+    fn the_source_branch_is_the_runs_stored_name_or_its_run_id_branch() {
+        assert_eq!(
+            source_branch(&json!({"id": "run-1", "publication_branch": "kordlet/fix-the-parser-2"})),
+            "kordlet/fix-the-parser-2"
+        );
+        assert_eq!(source_branch(&json!({"id": "run-1"})), "codex/kordlet/run-1");
+        for bad in [
+            json!(null),
+            json!(""),
+            json!("kordlet/"),
+            json!("kordlet/Fix"),
+            json!("kordlet/-fix"),
+            json!("kordlet/fix-"),
+            json!("kordlet/fix--it"),
+            json!("kordlet/fix/it"),
+            json!("codex/kordlet/run-1"),
+            json!("main"),
+            json!(format!("kordlet/{}", "a".repeat(57))),
+            json!(7),
+        ] {
+            assert_eq!(
+                source_branch(&json!({"id": "run-1", "publication_branch": bad})),
+                "codex/kordlet/run-1",
+                "{bad}"
+            );
+        }
+        assert!(publication_branch_ok(&format!("kordlet/{}", "a".repeat(56))));
+        assert!(pull_request_only(&json!({"publish_mode": "pull_request_only"})));
+        assert!(!pull_request_only(&json!({"publish_mode": "merge"})));
+        assert!(!pull_request_only(&json!({})));
+    }
 
     #[test]
     fn python_equality_crosses_numbers_and_booleans() {

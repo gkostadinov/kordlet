@@ -2263,6 +2263,34 @@ pub fn check_evidence(
             return Err("Deployed revision does not match tested source".into());
         }
     }
+    if stage == "merge" && crate::publication::state::pull_request_only(&Value::Object(job.clone())) {
+        // EMPTY-TARGET-PR-01: a step that only opens a pull request proves an open, unmerged pull request of the run's
+        // own branch at the exact tested head into its destination, re-read from GitHub; a merge proof never stands
+        // in for it, and it never stands in for a merge.
+        let merge = data.get("merge").cloned().unwrap_or(json!({}));
+        let enabled = py::truthy(gv(&p, "merge_enabled")) || py::truthy(gv(&p, "auto_merge"));
+        let expected_head = if leased_on {
+            gv(&leased, "head").clone()
+        } else {
+            expected_commit(view, &job)
+        };
+        let source = crate::publication::state::source_branch(&run);
+        let opened = crate::publication::authority::pull_request_proof_verified(
+            &p,
+            &merge,
+            text(g(&job, "target_branch")),
+            text(&expected_head),
+            &source,
+        );
+        if gv(&p, "merge_policy") == &json!("never")
+            || !enabled
+            || !crate::publication::state::pull_request_only(&run)
+            || !opened
+        {
+            return Err("A pull request publication requires a GitHub-verified open pull request receipt".into());
+        }
+        return Ok(());
+    }
     if stage == "merge" {
         let merge = data.get("merge").cloned().unwrap_or(json!({}));
         let enabled = py::truthy(gv(&p, "merge_enabled")) || py::truthy(gv(&p, "auto_merge"));
@@ -3561,6 +3589,93 @@ mod tests {
             check_evidence(&world.view, &world.config, &test, &ok(tests_ok()), world.now),
             Err("Trusted project commands are not configured".into())
         );
+    }
+
+    // EMPTY-TARGET-PR-01: a step that only opens a pull request is evidenced by GitHub's word that the pull request of
+    // the run's own branch at the tested head into its destination is open and unmerged; a merge receipt does not
+    // stand in for it, nor it for a merge, and a step the run does not agree is a pull request proves nothing.
+    #[test]
+    fn a_pull_request_only_step_proves_an_open_pull_request_of_the_runs_branch() {
+        let mut world = World::new();
+        world.view.put(
+            &Run::from_v1(&json!({"id": "run-1", "project": "demo", "base_commit": A40,
+                "publish_mode": "pull_request_only", "publication_branch": "kordlet/fix-it"}))
+            .unwrap(),
+        );
+        world.view.put(
+            &Step::from_v1(
+                &json!({"id": "job-t", "run_id": "run-1", "stage": "test", "status": "succeeded",
+            "result": {"data": {"git": {"head": B40}}}}),
+            )
+            .unwrap(),
+        );
+        let p = world.project_mut();
+        p.insert("github_repo".into(), json!("acme/demo"));
+        p.insert("merge_enabled".into(), json!(true));
+        p.insert("merge_policy".into(), json!("pull_request"));
+        p.insert("merge_commands".into(), json!([["@adapter:github-merge"]]));
+        let merge = Step::from_v1(
+            &json!({"id": "job-m", "run_id": "run-1", "project": "demo", "stage": "merge",
+            "target_branch": "main", "publish_mode": "pull_request_only"}),
+        )
+        .unwrap();
+        let receipt = |proof: Value| {
+            json!({"ok": true, "summary": "s", "data": {"commands": [{"argv": ["@adapter:github-merge"],
+                "returncode": 0}], "merge": proof}})
+            .as_object()
+            .cloned()
+            .unwrap()
+        };
+        let opened = json!({"verified_via": "github_api", "method": "pull_request_only", "pull_request_opened": true,
+            "merged": false, "target_branch": "main", "head": B40, "source_branch": "kordlet/fix-it", "pr_number": 7,
+            "pr_url": "https://github.com/acme/demo/pull/7"});
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &merge, &receipt(opened.clone()), world.now),
+            Ok(())
+        );
+        let refused =
+            Err("A pull request publication requires a GitHub-verified open pull request receipt".to_string());
+        let changed = |key: &str, value: Value| {
+            let mut proof = opened.clone();
+            proof[key] = value;
+            proof
+        };
+        for proof in [
+            changed("merged", json!(true)),
+            changed("pull_request_opened", json!(false)),
+            changed("verified_via", json!("worker")),
+            changed("head", json!(A40)),
+            changed("target_branch", json!("release")),
+            changed("source_branch", json!("codex/kordlet/run-1")),
+            changed("pr_number", json!(0)),
+            changed("pr_url", json!("https://github.com/acme/other/pull/7")),
+            changed("method", json!("merge")),
+            json!({"verified_via": "github_api", "merged": true, "target_branch": "main", "head": B40,
+                "pr_number": 7, "pr_url": "https://github.com/acme/demo/pull/7"}),
+        ] {
+            assert_eq!(
+                check_evidence(&world.view, &world.config, &merge, &receipt(proof.clone()), world.now),
+                refused,
+                "{proof}"
+            );
+        }
+        // The run must be a pull-request-only run too.
+        world.view.put(
+            &Run::from_v1(&json!({"id": "run-1", "project": "demo", "base_commit": A40,
+                "publication_branch": "kordlet/fix-it"}))
+            .unwrap(),
+        );
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &merge, &receipt(opened.clone()), world.now),
+            refused
+        );
+        // A merge step without the mode is not satisfied by an opened pull request.
+        let merging = Step::from_v1(
+            &json!({"id": "job-m", "run_id": "run-1", "project": "demo", "stage": "merge",
+            "target_branch": "main"}),
+        )
+        .unwrap();
+        assert!(check_evidence(&world.view, &world.config, &merging, &receipt(opened), world.now).is_err());
     }
 
     #[test]

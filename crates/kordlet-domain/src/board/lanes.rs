@@ -16,10 +16,88 @@ use crate::engine::{Ctx, Decision, Rejection, VolatileOp};
 use crate::entities::run::{BlockCause, Run, RunStatus, truthy};
 use crate::entities::step::Step;
 use crate::pipeline::StepOptions;
+use crate::publication::state::{
+    PUBLICATION_BRANCH_KEY, PUBLICATION_BRANCH_PREFIX, PUBLISH_MODE_KEY, PULL_REQUEST_ONLY, publication_branch_ok,
+};
 use crate::reply::Reply;
 use crate::routing_policy;
 use crate::view::{Overlay, View};
 use kordlet_types::TsUs;
+
+/// PR-BRANCH-NAME-01: the longest slug of a publication branch, before a numeric suffix.
+const BRANCH_SLUG_MAX: usize = 50;
+
+/// PR-BRANCH-NAME-01: the readable part of a publication branch: the title's ASCII letters and digits, lowercased,
+/// as words joined by `-`, cut at a word boundary to at most [`BRANCH_SLUG_MAX`] characters (`task` when nothing is
+/// left).
+pub fn branch_slug(title: &str) -> String {
+    let mut slug = String::new();
+    let words = title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase);
+    for word in words {
+        let extra = usize::from(!slug.is_empty()) + word.len();
+        if slug.len() + extra > BRANCH_SLUG_MAX {
+            if slug.is_empty() {
+                slug = word[..BRANCH_SLUG_MAX].to_string();
+            }
+            break;
+        }
+        if !slug.is_empty() {
+            slug.push('-');
+        }
+        slug.push_str(&word);
+    }
+    if slug.is_empty() { "task".to_string() } else { slug }
+}
+
+/// PR-BRANCH-NAME-01: `kordlet/<slug>`, with `-2`, `-3`, ... when the name is taken: by a branch last seen on the
+/// repository or by another run of the project.
+pub fn branch_name_for(title: &str, taken: &std::collections::BTreeSet<String>) -> String {
+    let base = format!("{PUBLICATION_BRANCH_PREFIX}{}", branch_slug(title));
+    if !taken.contains(&base) {
+        return base;
+    }
+    (2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|name| !taken.contains(name))
+        .unwrap_or(base)
+}
+
+/// The branch a run publishes from: the name it stored, or a new one from the card's title, stored when the merge
+/// step is queued so every retry reuses it. A run that queued a merge before runs stored a name keeps publishing
+/// from `codex/kordlet/<run id>` (`None`), so a pull request it may already have opened is found again.
+fn publication_branch(work: &Work<'_, '_>, run: &Doc, card: &Doc) -> Option<String> {
+    if let Some(name) = text(run, PUBLICATION_BRANCH_KEY).filter(|n| publication_branch_ok(n)) {
+        return Some(name.to_string());
+    }
+    let run_id = text(run, "id").unwrap_or_default();
+    let view = work.view();
+    if view.steps_of_run(run_id).iter().any(|s| s.stage() == "merge") {
+        return None;
+    }
+    let project = text(card, "project").unwrap_or_default();
+    let mut taken = std::collections::BTreeSet::new();
+    if let Some(observed) = view.setting(&format!("github:{project}")) {
+        for row in observed.get("branches").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(name) = row.get("name").and_then(Value::as_str) {
+                taken.insert(name.to_string());
+            }
+        }
+    }
+    for other in view.query("run_project", &[kordlet_types::IndexArg::from(project)]) {
+        if other.doc.get("id").and_then(Value::as_str) != Some(run_id)
+            && let Some(name) = other.doc.get(PUBLICATION_BRANCH_KEY).and_then(Value::as_str)
+        {
+            taken.insert(name.to_string());
+        }
+    }
+    let title = text(card, "title")
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| text(card, "description").unwrap_or_default());
+    Some(branch_name_for(title, &taken))
+}
 
 fn bad<T>(message: &str) -> Result<T, Rejection> {
     Err(Rejection::BadRequest(message.to_string()))
@@ -332,6 +410,19 @@ fn merge(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -
     if let Some(reason) = completion::merge_reason(&work.view(), work.ctx.config, card, Some(&run))? {
         return Err(Rejection::BadRequest(reason));
     }
+    let project = completion::project_of(work, card)?;
+    // EMPTY-TARGET-PR-01: a card without a target branch is published to its own branch with a pull request into
+    // the branch its source came from, and nothing is merged (`merge_reason` allowed it only for a merge card).
+    let pr_only = !truthy_at(card, "target_branch");
+    let target = if pr_only {
+        crate::publication::authority::pull_request_base(&Value::Object(project.clone()), &Value::Object(run.clone()))
+            .map(Value::String)
+            .ok_or_else(|| Rejection::BadRequest("The repository's default branch is unknown".to_string()))?
+    } else {
+        card.get("target_branch").cloned().unwrap_or(Value::Null)
+    };
+    // PR-BRANCH-NAME-01: the readable branch the run publishes from, named once and kept for its retries.
+    let branch = publication_branch(work, &run, card);
     let review_job = text(&run, "review_job_id").unwrap_or_default().to_string();
     let mut job = queue(
         seams,
@@ -344,34 +435,41 @@ fn merge(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -
             ..StepOptions::default()
         },
     )?;
-    job.insert(
-        "target_branch".to_string(),
-        card.get("target_branch").cloned().unwrap_or(Value::Null),
-    );
+    job.insert("target_branch".to_string(), target.clone());
+    if pr_only {
+        job.insert(PUBLISH_MODE_KEY.to_string(), json!(PULL_REQUEST_ONLY));
+    }
+    if let Some(branch) = &branch {
+        job.insert(PUBLICATION_BRANCH_KEY.to_string(), json!(branch));
+    }
     let mut requirements = job
         .get("requirements")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let project = completion::project_of(work, card)?;
     if let Some(worker) = project.get("merge_worker").filter(|v| truthy(v)) {
         requirements.insert("worker_id".to_string(), worker.clone());
     }
     job.insert("requirements".to_string(), Value::Object(requirements));
     work.put_step(&job);
-    let target = card.get("target_branch").cloned().unwrap_or(Value::Null);
     let mut set = Map::new();
     set.insert("target_branch".to_string(), target.clone());
     set.insert("requested_lane".to_string(), json!("done"));
+    if pr_only {
+        set.insert(PUBLISH_MODE_KEY.to_string(), json!(PULL_REQUEST_ONLY));
+    } else if run.contains_key(PUBLISH_MODE_KEY) {
+        set.insert(PUBLISH_MODE_KEY.to_string(), Value::Null);
+    }
+    if let Some(branch) = &branch {
+        set.insert(PUBLICATION_BRANCH_KEY.to_string(), json!(branch));
+    }
     let label = target.as_str().unwrap_or_default();
-    state(
-        work,
-        run_id,
-        set,
-        "merging",
-        &format!("Merging the verified card into {label}"),
-        Some("review"),
-    )?;
+    let summary = match (&branch, pr_only) {
+        (Some(branch), true) => format!("Opening a pull request from {branch} into {label}; nothing will be merged"),
+        (None, true) => format!("Opening a pull request into {label}; nothing will be merged"),
+        _ => format!("Merging the verified card into {label}"),
+    };
+    state(work, run_id, set, "merging", &summary, Some("review"))?;
     // `LandingTrain`: the card joins its target's train (the controller-side form); its merge step is claimed when
     // the train lets it into the target's critical section. Off, nothing is written and the merge is v1's.
     if work.ctx.flags.on(kordlet_types::Flag::LandingTrain) {
@@ -381,6 +479,65 @@ fn merge(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -
         work.extend(events);
     }
     Ok(())
+}
+
+/// EMPTY-TARGET-PR-01: a pull-request-only merge step finished. The card is Done when GitHub confirmed the open pull
+/// request of exactly the run's branch at its verified head into its destination; nothing was merged, and the
+/// completion evidence and the card say so. Without that proof the run blocks as a merge without proof does.
+#[allow(clippy::too_many_arguments)]
+fn pull_request_opened(
+    seams: &dyn Seams,
+    work: &mut Work<'_, '_>,
+    run_id: &str,
+    card_id: &str,
+    job: &Doc,
+    project: &Doc,
+    run: &Doc,
+    proof: Value,
+) -> Result<(), Rejection> {
+    let run_value = Value::Object(run.clone());
+    let target = text(run, "target_branch").unwrap_or_default().to_string();
+    let head = text(run, "verified_commit").unwrap_or_default().to_string();
+    let source = crate::publication::state::source_branch(&run_value);
+    let project_value = Value::Object(project.clone());
+    if !crate::publication::authority::pull_request_proof_verified(&project_value, &proof, &target, &head, &source) {
+        let typed = Run::from_v1(&run_value).map_err(|_| Rejection::NotFound)?;
+        let events = work.seam(|c| {
+            seams.finish_run(
+                c,
+                &typed,
+                RunStatus::Blocked,
+                "Pull request completion lacks exact branch, head and pull request evidence; inspect before retrying",
+                Some(BlockCause::MergeProofMissing),
+            )
+        });
+        work.extend(events);
+        return Ok(());
+    }
+    let mut stored = work.raw(card_id)?;
+    stored.insert("pull_request".to_string(), proof.clone());
+    work.put_card(stored);
+    let mut fresh = work.run(run_id).ok_or(Rejection::NotFound)?;
+    let job_id = text(job, "id").unwrap_or_default().to_string();
+    fresh.insert("merge_job_id".to_string(), json!(job_id));
+    work.put_run(&fresh);
+    let number = proof.get("pr_number").cloned().unwrap_or(Value::Null);
+    let url = proof.get("pr_url").cloned().unwrap_or(Value::Null);
+    let mut evidence = Map::new();
+    evidence.insert("action".to_string(), json!("pull_request"));
+    evidence.insert("head".to_string(), json!(head));
+    evidence.insert("target_branch".to_string(), json!(target));
+    evidence.insert("source_branch".to_string(), json!(source));
+    evidence.insert("pr_number".to_string(), number.clone());
+    evidence.insert("pr_url".to_string(), url);
+    evidence.insert("merged".to_string(), json!(false));
+    evidence.insert("merge_job_id".to_string(), json!(job_id));
+    evidence.insert("completed_at".to_string(), json!(now_text(work.now())));
+    let summary = format!(
+        "Pull request #{} opened from {source} into {target}; nothing was merged",
+        crate::publication::state::py_str(&number)
+    );
+    attempt(work, |w| completion::complete(seams, w, run_id, &summary, evidence))
 }
 
 /// What a lane state change writes besides the run: the card's lane and the reset of the autopilot throttle.
@@ -701,14 +858,28 @@ fn to_stage(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str, lane: &st
             }
             let project = text(&raw, "project").unwrap_or_default().to_string();
             let branches = board_card::branches(&work.view(), work.ctx.config, &project, work.now())?;
-            let target = raw.get("target_branch").and_then(Value::as_str).unwrap_or_default();
-            let verified = branches.get("available") == Some(&json!(true))
-                && branches.get("branches").and_then(Value::as_array).is_some_and(|list| {
-                    list.iter()
-                        .any(|b| b.get("name").and_then(Value::as_str) == Some(target))
-                });
-            if !verified {
-                return bad("Requested target branch could not be verified through GitHub");
+            let target = raw
+                .get("target_branch")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            // EMPTY-TARGET-PR-01: a card without a target opens its pull request into the branch its source came from,
+            // which must exist as a target would; when that branch is unknown, `merge_reason` says so below.
+            let checked = if target.is_empty() {
+                let policy = completion::project_of(work, &raw)?;
+                crate::publication::authority::pull_request_base(&Value::Object(policy), &Value::Object(run.clone()))
+            } else {
+                Some(target)
+            };
+            if let Some(target) = checked {
+                let verified = branches.get("available") == Some(&json!(true))
+                    && branches.get("branches").and_then(Value::as_array).is_some_and(|list| {
+                        list.iter()
+                            .any(|b| b.get("name").and_then(Value::as_str) == Some(target.as_str()))
+                    });
+                if !verified {
+                    return bad("Requested target branch could not be verified through GitHub");
+                }
             }
             let run = work.run(&run_id);
             if let Some(reason) = completion::completion_reason(&work.view(), work.ctx.config, &raw, run.as_ref())? {
@@ -927,6 +1098,10 @@ fn advance(seams: &dyn Seams, work: &mut Work<'_, '_>, run: &Doc, job: &Doc, str
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let verified = work.run(&run_id).and_then(|r| r.get("verified_commit").cloned());
+            let current = work.run(&run_id).ok_or(Rejection::NotFound)?;
+            if crate::publication::state::pull_request_only(&Value::Object(current.clone())) {
+                return pull_request_opened(seams, work, &run_id, &card_id, job, &project, &current, proof);
+            }
             let exact = proof.get("merged") == Some(&json!(true))
                 && same(proof.get("target_branch"), card.get("target_branch"))
                 && same(proof.get("head"), verified.as_ref());
@@ -1250,6 +1425,220 @@ mod tests {
         assert_eq!(done["completion"]["merge_job_id"], job["id"]);
         assert_eq!(done["merge"]["head"], BASE);
         assert_eq!(w.run_doc(text(&done, "run_id").unwrap())["merge_job_id"], job["id"]);
+    }
+
+    /// EMPTY-TARGET-PR-01: a verified card whose target branch was cleared, in a project whose default branch is
+    /// `main`, moved to Done: its merge step, claimed.
+    fn pull_request_card(w: &mut World) -> (String, Doc) {
+        let card = w.verified();
+        let id = id_of(&card);
+        w.update(&id, json!({"target_branch": ""})).unwrap();
+        w.set_policy("default_branch", json!("main"));
+        w.observe_branches(&["main"]);
+        let merging = w.mv(&id, "done").unwrap();
+        is(&merging, "status", json!("merging"));
+        is(&merging, "target_branch", Value::Null);
+        (id, w.claim().unwrap())
+    }
+
+    fn opened(source: &str, number: u64) -> Value {
+        json!({"pull_request_opened": true, "merged": false, "method": "pull_request_only", "target_branch": "main",
+            "head": BASE, "source_branch": source, "pr_number": number,
+            "pr_url": format!("https://github.com/owner/repo/pull/{number}"), "verified_via": "github_api"})
+    }
+
+    #[test]
+    fn a_card_without_a_target_opens_a_pull_request_and_is_done_without_merging() {
+        let mut w = World::new();
+        let (id, job) = pull_request_card(&mut w);
+        assert_eq!(job["stage"], "merge");
+        assert_eq!(job["target_branch"], "main");
+        assert_eq!(job["publish_mode"], "pull_request_only");
+        assert_eq!(job["publication_branch"], "kordlet/add-csv-export");
+        let run = w.run_doc(&run_of(&w, &id));
+        assert_eq!(
+            (
+                run["target_branch"].clone(),
+                run["publish_mode"].clone(),
+                run["publication_branch"].clone()
+            ),
+            (
+                json!("main"),
+                json!("pull_request_only"),
+                json!("kordlet/add-csv-export")
+            )
+        );
+        assert!(
+            text(&run, "summary")
+                .unwrap()
+                .starts_with("Opening a pull request from kordlet/add-csv-export into main")
+        );
+        w.finish(
+            &job,
+            true,
+            "Finished",
+            json!({"merge": opened("kordlet/add-csv-export", 7)}),
+        );
+        let done = w.card(&id);
+        is(&done, "lane", json!("done"));
+        assert_eq!(done["completion"]["action"], "pull_request");
+        assert_eq!(done["completion"]["merged"], false);
+        assert_eq!(done["completion"]["target_branch"], "main");
+        assert_eq!(done["completion"]["source_branch"], "kordlet/add-csv-export");
+        assert_eq!(done["completion"]["pr_number"], 7);
+        assert_eq!(done["completion"]["pr_url"], "https://github.com/owner/repo/pull/7");
+        assert_eq!(done["completion"]["merge_job_id"], job["id"]);
+        assert_eq!(done["pull_request"]["pr_number"], 7);
+        assert!(done.get("merge").is_none_or(Value::is_null), "nothing was merged");
+        assert_eq!(w.fake.called("finish:completed"), 1);
+    }
+
+    #[test]
+    fn a_pull_request_proof_never_completes_a_merge_and_a_merge_never_completes_a_pull_request() {
+        for proof in [
+            json!({"merged": true, "target_branch": "main", "head": BASE, "verified_via": "github_api"}),
+            opened("kordlet/other-branch", 7),
+            opened("codex/kordlet/run-1", 7),
+            {
+                let mut p = opened("kordlet/add-csv-export", 7);
+                p["head"] = json!("b".repeat(40));
+                p
+            },
+            {
+                let mut p = opened("kordlet/add-csv-export", 7);
+                p["pr_url"] = json!("https://github.com/owner/other/pull/7");
+                p
+            },
+            {
+                let mut p = opened("kordlet/add-csv-export", 7);
+                p["merged"] = json!(true);
+                p
+            },
+        ] {
+            let mut w = World::new();
+            let (id, job) = pull_request_card(&mut w);
+            w.finish(&job, true, "Finished", json!({"merge": proof.clone()}));
+            assert_eq!(w.fake.called("finish:blocked:Some(MergeProofMissing)"), 1, "{proof}");
+            assert_ne!(w.card(&id)["lane"], "done", "{proof}");
+        }
+        // A card with a target merges, and a pull request that was only opened does not complete it.
+        let mut w = World::new();
+        let card = w.verified();
+        let id = id_of(&card);
+        w.observe_branches(&["main"]);
+        w.mv(&id, "done").unwrap();
+        let job = w.claim().unwrap();
+        assert!(job.get("publish_mode").is_none(), "a card with a target merges");
+        w.finish(
+            &job,
+            true,
+            "Finished",
+            json!({"merge": opened("kordlet/add-csv-export", 7)}),
+        );
+        assert_eq!(w.fake.called("finish:blocked:Some(MergeProofMissing)"), 1);
+        assert_ne!(w.card(&id)["lane"], "done");
+    }
+
+    #[test]
+    fn publication_branch_names_are_readable_ascii_words() {
+        assert_eq!(branch_slug("Fix the login bug!"), "fix-the-login-bug");
+        assert_eq!(branch_slug("  Add CSV export (v2) "), "add-csv-export-v2");
+        assert_eq!(branch_slug("Über café 42"), "ber-caf-42");
+        assert_eq!(branch_slug("🚀 ✨"), "task");
+        assert_eq!(branch_slug(""), "task");
+        let long = branch_slug(&"word ".repeat(30));
+        assert!(
+            long.len() <= BRANCH_SLUG_MAX && long.ends_with("word") && !long.ends_with('-'),
+            "{long}"
+        );
+        let one = branch_slug(&"a".repeat(80));
+        assert_eq!(one.len(), BRANCH_SLUG_MAX);
+        for title in [
+            "Fix the login bug!",
+            "Über café 42",
+            "🚀",
+            &"word ".repeat(30),
+            &"a".repeat(80),
+        ] {
+            let name = branch_name_for(title, &std::collections::BTreeSet::new());
+            assert!(crate::publication::state::publication_branch_ok(&name), "{name}");
+            assert!(
+                crate::publication::authority::branch_name(&json!(name)).is_ok(),
+                "{name}"
+            );
+        }
+        let taken: std::collections::BTreeSet<String> = ["kordlet/fix-it".to_string(), "kordlet/fix-it-2".to_string()]
+            .into_iter()
+            .collect();
+        assert_eq!(branch_name_for("Fix it", &taken), "kordlet/fix-it-3");
+        assert_eq!(branch_name_for("Fix that", &taken), "kordlet/fix-that");
+        let name = branch_name_for(
+            &"a".repeat(80),
+            &(2..=9)
+                .map(|n| format!("kordlet/{}-{n}", "a".repeat(50)))
+                .chain([format!("kordlet/{}", "a".repeat(50))])
+                .collect(),
+        );
+        assert_eq!(name, format!("kordlet/{}-10", "a".repeat(50)));
+        assert!(crate::publication::state::publication_branch_ok(&name));
+    }
+
+    // PR-BRANCH-NAME-01: a run names its branch once, from its card's title, avoiding a branch seen on the repository
+    // and another run's name, and keeps it for its retries; a run that queued a merge before it stored a name keeps
+    // `codex/kordlet/<run id>`.
+    #[test]
+    fn a_run_names_its_publication_branch_once_and_keeps_it() {
+        let mut w = World::new();
+        let first = w.verified();
+        let first_id = id_of(&first);
+        w.observe_branches(&["main", "kordlet/add-csv-export"]);
+        w.mv(&first_id, "done").unwrap();
+        let job = w.claim().unwrap();
+        assert_eq!(
+            job["publication_branch"], "kordlet/add-csv-export-2",
+            "taken on the repository"
+        );
+        w.finish(
+            &job,
+            true,
+            "Finished",
+            json!({"merge": {"merged": true, "target_branch": "main", "head": BASE}}),
+        );
+        assert_eq!(w.card(&first_id)["lane"], "done");
+        let second = w.verified();
+        let second_id = id_of(&second);
+        w.observe_branches(&["main", "kordlet/add-csv-export"]);
+        w.mv(&second_id, "done").unwrap();
+        let run_id = run_of(&w, &second_id);
+        assert_eq!(
+            w.run_doc(&run_id)["publication_branch"],
+            "kordlet/add-csv-export-3",
+            "taken by the first run"
+        );
+        // The stored name is what a later merge step of the run uses.
+        let decide = |w: &mut World, run_id: &str, card_id: &str| -> Option<String> {
+            let run = w.run_doc(run_id);
+            let card = board_card::raw_in(&w.view, card_id).unwrap();
+            let mut out = None;
+            w.run(|_, ctx| {
+                let work = Work::new(ctx);
+                out = publication_branch(&work, &run, &card);
+                Ok(Decision::empty())
+            })
+            .unwrap();
+            out
+        };
+        assert_eq!(
+            decide(&mut w, &run_id, &second_id).as_deref(),
+            Some("kordlet/add-csv-export-3")
+        );
+        // A run whose merge was queued before it stored a name keeps the run-id branch.
+        w.patch(crate::entities::run::KIND, &run_id, json!({"publication_branch": null}));
+        assert_eq!(decide(&mut w, &run_id, &second_id), None);
+        assert_eq!(
+            crate::publication::state::source_branch(&Value::Object(w.run_doc(&run_id))),
+            format!("codex/kordlet/{run_id}")
+        );
     }
 
     #[test]

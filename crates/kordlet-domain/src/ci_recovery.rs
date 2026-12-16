@@ -1399,7 +1399,7 @@ pub fn validate_controller(
         gs(&expected, "repo").unwrap_or_default(),
         gs(&expected, "head").unwrap_or_default(),
         g(&expected, "target_branch"),
-        &format!("codex/kordlet/{}", run.id()),
+        &crate::publication::state::source_branch(&run.to_v1()),
         (!expected_pr.is_null()).then_some(&expected_pr),
         now,
     )?;

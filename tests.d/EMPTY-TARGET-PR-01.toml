@@ -1,0 +1,9 @@
+# Rust tests added by work package EMPTY-TARGET-PR-01 (a card without a target branch is published to its own branch
+# with a pull request into the branch it started from and is Done without merging: the merge step and its completion,
+# the proofs that never stand in for each other, the evidence check, the eligibility and the authority of a
+# pull-request-only step, the worker's enrollment checks and its confirmed publication, and the GitHub adapter's
+# pull-request-only publication), per crate; the adapter and worker publication tests run on Unix.
+package = "EMPTY-TARGET-PR-01"
+
+[added]
+kordlet-domain = 5

@@ -1,0 +1,7 @@
+# Rust tests added by work package PR-BRANCH-NAME-01 (a run publishes from a readable `kordlet/<words>` branch named
+# once from its card's title, with a numeric suffix when taken, else from `codex/kordlet/<run id>`; the adapter accepts
+# only those names), per crate.
+package = "PR-BRANCH-NAME-01"
+
+[added]
+kordlet-domain = 3

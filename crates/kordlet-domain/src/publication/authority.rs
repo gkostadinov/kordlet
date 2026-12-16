@@ -15,8 +15,8 @@ use crate::entities::run::{Run, truthy};
 use crate::entities::step::{self, Step};
 use crate::entities::worker::Worker;
 use crate::publication::state::{
-    DomainSeams, MERGE_CAPABILITY, PyError, Seams, bad, casefold, get, get_or_empty, is_sha40, py_eq, py_eq_opt, py_in,
-    py_in_key, py_str, seconds, text, truthy_opt,
+    DomainSeams, MERGE_CAPABILITY, PULL_REQUEST_ONLY, PyError, Seams, bad, casefold, get, get_or_empty, is_sha40,
+    pull_request_only, py_eq, py_eq_opt, py_in, py_in_key, py_str, seconds, text, truthy_opt,
 };
 use crate::sched::workspace::WorkspaceDecision;
 use crate::view::View;
@@ -94,6 +94,49 @@ pub fn merge_proof_verified_json(project: &Value, proof: &Value) -> Result<bool,
 /// [`merge_proof_verified_json`] for the domain; an error is `false`.
 pub fn merge_proof_verified(project: &Value, proof: &Value) -> bool {
     merge_proof_verified_json(project, proof).unwrap_or(false)
+}
+
+/// EMPTY-TARGET-PR-01: the branch a [`PULL_REQUEST_ONLY`] publication opens its pull request into: the branch the
+/// run's source was taken from (for a card that never had a target, the project's default branch, see
+/// `pipeline::select_source`), else the enrolled source default, else the repository's default branch.
+pub fn pull_request_base(project: &Value, run: &Value) -> Option<String> {
+    let source = get(get_or_empty(run, "source_context"), "branch");
+    let synced = get(get_or_empty(project, "source_sync"), "default_branch");
+    [source, synced, get(project, "default_branch")]
+        .into_iter()
+        .flatten()
+        .find(|v| truthy(v))
+        .and_then(Value::as_str)
+        .filter(|b| branch_name(&json!(b)).is_ok())
+        .map(str::to_string)
+}
+
+/// EMPTY-TARGET-PR-01: GitHub confirmed the pull request of a [`PULL_REQUEST_ONLY`] publication: an open, unmerged
+/// pull request of the project's repository from exactly `source` at the tested `head` into `target`, re-read by the
+/// worker with its own credential. Never a merge proof: a run that merges needs [`merge_proof_verified`].
+pub fn pull_request_proof_verified(project: &Value, proof: &Value, target: &str, head: &str, source: &str) -> bool {
+    if !proof.is_object()
+        || text(proof, "verified_via") != Some("github_api")
+        || text(proof, "method") != Some(PULL_REQUEST_ONLY)
+        || get(proof, "pull_request_opened") != Some(&Value::Bool(true))
+        || get(proof, "merged") != Some(&Value::Bool(false))
+        || text(proof, "target_branch") != Some(target)
+        || text(proof, "head") != Some(head)
+        || text(proof, "source_branch") != Some(source)
+        || target.is_empty()
+        || !is_sha40(Some(&json!(head)))
+    {
+        return false;
+    }
+    let number = match get(proof, "pr_number") {
+        Some(Value::Number(n)) => n.as_u64().filter(|v| *v > 0),
+        _ => None,
+    };
+    let Some(number) = number else {
+        return false;
+    };
+    let repo = text(project, "github_repo").unwrap_or_default();
+    !repo.is_empty() && text(proof, "pr_url") == Some(format!("https://github.com/{repo}/pull/{number}").as_str())
 }
 
 /// v1 `github_api.branch_name` (`swarmhub/github_api.py:21-28`): a branch name GitHub and git both accept.
@@ -331,13 +374,26 @@ pub fn authority_with(
     if !action_ok(Some(completion_action(&p)?.as_str())) {
         return Err(outside());
     }
+    // EMPTY-TARGET-PR-01: a card without a target branch opens a pull request into the branch its source came from
+    // and merges nothing. The run and its merge step must agree on that mode, and its destination is exactly that
+    // branch, which need not be a merge branch: nothing is merged into it.
+    let pr_only = pull_request_only(&r);
+    if pr_only != pull_request_only(&job) {
+        return Err(outside());
+    }
+    let destination_ok = if pr_only {
+        text(&r, "completion_action") == Some("merge")
+            && pull_request_base(&p, &r).is_some_and(|base| target.as_str() == Some(base.as_str()))
+    } else {
+        py_in_key(&target, &p, "merge_branches").map_err(|_| outside())?
+    };
     if terminal_merge != Value::Bool(true)
         || get(&p, "merge_enabled") != Some(&Value::Bool(true))
         || !text(&p, "merge_policy").is_some_and(|m| PR_POLICIES.contains(&m))
         || !truthy_opt(get(&p, "merge_commands"))
         || !truthy(&target)
         || !py_eq_opt(Some(&target), get(&r, "target_branch"))
-        || !py_in_key(&target, &p, "merge_branches").map_err(|_| outside())?
+        || !destination_ok
     {
         return Err(outside());
     }
@@ -454,9 +510,11 @@ pub fn authority_with(
                 None => admission_worker.last_seen.remove(),
             }
         }
+        // A pull request that merges nothing needs the worker's publication scope for the repository and policy; a
+        // merge needs it for the destination branch too.
         let in_scope = scope
             .as_ref()
-            .is_some_and(|s| py_in_key(&target, s, "branches").unwrap_or(false));
+            .is_some_and(|s| pr_only || py_in_key(&target, s, "branches").unwrap_or(false));
         let capable = py_in_key(&json!(MERGE_CAPABILITY), &worker_doc, "capabilities").unwrap_or(false);
         if !in_scope || !capable {
             return false;

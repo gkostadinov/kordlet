@@ -426,11 +426,8 @@ pub fn merge_expectation(
             number,
             merge_commit: String::new(),
             head: Some(head.to_string()),
-            source_branch: Some(format!(
-                "{}{}",
-                crate::publication::state::SOURCE_BRANCH_PREFIX,
-                run.id()
-            )),
+            // PR-BRANCH-NAME-01: the run's stored branch, else `codex/kordlet/<run id>`.
+            source_branch: Some(crate::publication::state::source_branch(&run.to_v1())),
             target_branch: Some(target.clone()),
         }
     };

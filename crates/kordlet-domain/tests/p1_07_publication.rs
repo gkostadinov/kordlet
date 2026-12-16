@@ -845,6 +845,51 @@ mod publication {
         assert_eq!(w.authority(&Fake::default(), true, false), Err(unhealthy));
     }
 
+    // EMPTY-TARGET-PR-01: a run that only opens a pull request publishes into the branch its source came from, which
+    // need not be a merge branch, by a worker whose scope covers the repository and policy; the run and its step must
+    // agree on the mode, and another destination is refused.
+    #[test]
+    fn a_pull_request_only_run_publishes_into_its_source_branch() {
+        let pr_world = || {
+            let mut w = World::new();
+            let mut p = project();
+            p["merge_branches"] = json!(["release"]);
+            p["source_sync"] = json!({"branches": ["main", "release"], "default_branch": "main"});
+            w.config = Config::from_v1(&json!({"projects": {"demo": p}}));
+            w.patch(
+                kordlet_domain::entities::worker::KIND,
+                "worker-1",
+                json!({"publication_scopes": [{"repo": "acme/demo", "branches": ["release"], "policy": "pull_request"}]}),
+            );
+            w.patch_run(json!({"publish_mode": "pull_request_only", "publication_branch": "kordlet/fix-the-parser"}));
+            w.patch_step("job-merge", json!({"publish_mode": "pull_request_only"}));
+            w
+        };
+        let w = pr_world();
+        assert!(w.authority(&Fake::default(), true, false).is_ok());
+        let outside = Rejection::BadRequest("Publication is outside current owner authorization".into());
+        // The step and the run must agree on the mode.
+        let mut w = pr_world();
+        w.patch_step("job-merge", json!({"publish_mode": null}));
+        assert_eq!(w.authority(&Fake::default(), true, false), Err(outside.clone()));
+        let mut w = pr_world();
+        w.patch_run(json!({"publish_mode": null}));
+        assert_eq!(w.authority(&Fake::default(), true, false), Err(outside.clone()));
+        // Only into the branch the run's source came from.
+        let mut w = pr_world();
+        w.patch_run(json!({"target_branch": "release"}));
+        w.patch_step("job-merge", json!({"target_branch": "release"}));
+        assert_eq!(w.authority(&Fake::default(), true, false), Err(outside));
+        // A worker without a scope for the repository does not publish.
+        let mut w = pr_world();
+        w.patch(
+            kordlet_domain::entities::worker::KIND,
+            "worker-1",
+            json!({"publication_scopes": [{"repo": "acme/other", "branches": ["main"], "policy": "pull_request"}]}),
+        );
+        assert!(w.authority(&Fake::default(), true, false).is_err());
+    }
+
     #[test]
     fn a_completed_receipt_is_admitted_without_the_ci_recovery_root() {
         let mut w = World::new();

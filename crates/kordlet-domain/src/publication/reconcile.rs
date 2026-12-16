@@ -125,7 +125,12 @@ pub fn reconcile_with(
         .ok_or_else(|| bad("Invalid publication observation"))?;
     let repo = py_str(get(&expected, "repo").unwrap_or(&Value::Null));
     let canonical = format!("https://github.com/{repo}/pull/{number}");
-    let source = format!("{SOURCE_BRANCH_PREFIX}{run_id}");
+    // PR-BRANCH-NAME-01: the branch the run's pull request came from (its stored name, else the run id's).
+    let source = ctx
+        .view
+        .run(run_id)
+        .map(|run| crate::publication::state::source_branch(&run.to_v1()))
+        .unwrap_or_else(|| format!("{SOURCE_BRANCH_PREFIX}{run_id}"));
     let row = observation.get("pull").cloned().unwrap_or(Value::Null);
     if !pull_matches(&row, number, &canonical, &source, &expected, &repo) {
         return Err(conflict("The known PR does not match this exact publication"));

@@ -193,7 +193,8 @@ pub(crate) fn project_policy(view: &dyn View, config: &Config, id: &str) -> Resu
 /// What an empty target branch means in a project that merges (v1 `board.py:496`): the default merge branch, which
 /// for an owner-managed project is one of the branches its publishing worker was privately granted
 /// (`projects::apply_publication`), else the repository's default branch. `None` for a project that does not merge.
-/// A new card takes it, an edit that clears the target takes it too, and the project's public view shows it.
+/// A new card takes it and the project's public view shows it; an edit that clears the target leaves it empty, and
+/// such a card is published to its own branch with a pull request instead (EMPTY-TARGET-PR-01).
 pub fn default_target_branch(project: &Doc) -> Option<Value> {
     if !(project.get("merge_enabled").is_some_and(truthy) || project.get("auto_merge").is_some_and(truthy)) {
         return None;
@@ -1005,15 +1006,10 @@ pub fn update(ctx: &mut Ctx<'_>, card_id: &str, body: &Map<String, Value>) -> Re
         card.insert("assignment_explicit".to_string(), json!(true));
     }
     if let Some(value) = body.get("target_branch") {
-        // Cleared, the target is the project's default merge branch, as for a new card: v1 stored null, which a manual
-        // Done refused ("A real target branch is not configured yet") and the autopilot filled with the repository's
-        // default branch, not the default merge branch the dialog promised.
-        let target = match Some(value)
-            .filter(|v| truthy(v))
-            .cloned()
-            .or_else(|| default_target_branch(&policy))
-        {
-            Some(branch) => json!(branch_value(&branch)?),
+        // EMPTY-TARGET-PR-01: cleared, the target stays empty, and Done publishes the verified work to the card's own
+        // branch with a pull request into the branch it started from, merging nothing (`lanes::merge`).
+        let target = match Some(value).filter(|v| truthy(v)) {
+            Some(branch) => json!(branch_value(branch)?),
             None => Value::Null,
         };
         card.insert("target_branch".to_string(), target);
@@ -2851,10 +2847,11 @@ mod tests {
         );
     }
 
-    // BRANCH-HONESTY-01: an emptied target branch is the project's default merge branch, as for a new card, not null
-    // (which a manual Done refused and the autopilot filled with the repository's default branch).
+    // EMPTY-TARGET-PR-01 (owner, 2026-12-16): a new card still takes the project's default merge branch, but an
+    // emptied target stays empty, whatever the project's default: Done then opens a pull request from the card's own
+    // branch instead of merging (BRANCH-HONESTY-01 had stored the default merge branch here).
     #[test]
-    fn clearing_the_target_branch_takes_the_projects_default_merge_branch() {
+    fn clearing_the_target_branch_leaves_it_empty() {
         let mut w = World::new();
         w.set_policy("default_branch", json!("main"));
         w.set_policy("default_target_branch", json!("releases/v1.7.0"));
@@ -2868,19 +2865,18 @@ mod tests {
         for cleared in [json!(""), Value::Null] {
             w.update(&id, json!({"target_branch": "main"})).unwrap();
             let edited = w.update(&id, json!({"target_branch": cleared})).unwrap();
-            assert_eq!(edited["target_branch"], "releases/v1.7.0");
+            assert_eq!(edited["target_branch"], Value::Null);
         }
-        // Without a default merge branch the repository's default is used; a project that does not merge has none.
         w.unset_policy("default_target_branch");
-        assert_eq!(
-            w.update(&id, json!({"target_branch": ""})).unwrap()["target_branch"],
-            "main"
-        );
-        w.set_policy("merge_enabled", json!(false));
         assert_eq!(
             w.update(&id, json!({"target_branch": ""})).unwrap()["target_branch"],
             Value::Null
         );
+        assert_eq!(
+            w.update(&id, json!({"target_branch": "releases/v1.7.0"})).unwrap()["target_branch"],
+            "releases/v1.7.0"
+        );
+        assert!(w.update(&id, json!({"target_branch": "-bad"})).is_err());
     }
 
     // BRANCH-HONESTY-01: while a step of the run is queued or running the card says what holds it and what it locks,

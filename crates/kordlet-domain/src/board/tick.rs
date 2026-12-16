@@ -210,8 +210,9 @@ pub(crate) fn tick_with(seams: &dyn Seams, ctx: &mut Ctx<'_>) -> Decision {
     work.finish()
 }
 
-/// One card's attempt: the target branch is filled in from the repository's default when Done needs one, then the
-/// card moves.
+/// One card's attempt: the card moves to its next lane. Done waits for the project's auto-merge, and a card without a
+/// target branch keeps none (EMPTY-TARGET-PR-01: v1 filled in the repository's default branch here and merged into it;
+/// now such a card gets its own branch and a pull request, see `lanes::merge`).
 fn pass(seams: &dyn Seams, work: &mut Work<'_, '_>, card: &Doc, lane: &str) -> Result<(), Rejection> {
     let id = text(card, "id").unwrap_or_default().to_string();
     if lane == "done" {
@@ -220,25 +221,6 @@ fn pass(seams: &dyn Seams, work: &mut Work<'_, '_>, card: &Doc, lane: &str) -> R
         let action = card.get("completion_action").and_then(Value::as_str).unwrap_or("merge");
         if action != "verify" && !truthy_at(&project, "auto_merge") {
             return Ok(());
-        }
-        if action != "verify" && !truthy_at(card, "target_branch") {
-            let branches = board_card::branches(
-                &work.view(),
-                work.ctx.config,
-                text(card, "project").unwrap_or_default(),
-                work.now(),
-            )?;
-            if let Some(default) = branches
-                .get("default_branch")
-                .filter(|v| crate::entities::run::truthy(v))
-            {
-                let body = json!({"target_branch": default})
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
-                let updated = work.seam(|c| board_card::update(c, &id, &body))?;
-                work.absorb(updated);
-            }
         }
     }
     let body = json!({"lane": lane}).as_object().cloned().unwrap_or_default();
@@ -485,8 +467,10 @@ mod tests {
         assert_eq!(merging["target_branch"], "main");
     }
 
+    // EMPTY-TARGET-PR-01: the tick no longer fills in the repository's default branch for a card without a target:
+    // the card keeps none, and its Done opens a pull request from its own branch into the default branch.
     #[test]
-    fn done_by_autopilot_fills_in_the_default_branch_when_the_card_has_none() {
+    fn done_by_autopilot_opens_a_pull_request_for_a_card_without_a_target() {
         let mut w = World::new();
         w.set_policy("auto_merge", json!(true));
         let card = w
@@ -505,17 +489,30 @@ mod tests {
         let job = w.claim().unwrap();
         w.finish(&job, true, "{\"approved\":true,\"summary\":\"ok\"}", json!({}));
         w.update(&id, json!({"autopilot": true})).unwrap();
-        // Unknown default branch: nothing is invented, the card stays verified.
+        // Unknown default branch: no pull request can be opened, the card stays verified.
+        w.observe_branches(&["main"]);
         w.tick();
         assert_eq!(w.card(&id)["status"], "verified");
         w.advance(31);
-        w.observe_branches(&["main"]);
+        w.set_policy("default_branch", json!("main"));
         w.tick();
         let after = w.card(&id);
+        assert_eq!(after["status"], "merging");
+        assert!(after["target_branch"].is_null(), "the tick fills in no target");
+        let run = w.run_doc(text(&after, "run_id").unwrap());
+        assert_eq!(run["target_branch"], "main");
+        assert_eq!(run["publish_mode"], "pull_request_only");
+        assert_eq!(run["publication_branch"], "kordlet/no-target");
+        let merge = w.claim().expect("the merge step");
         assert_eq!(
-            (after["target_branch"].clone(), after["status"].clone()),
-            (json!("main"), json!("merging"))
+            (
+                merge["stage"].clone(),
+                merge["target_branch"].clone(),
+                merge["publish_mode"].clone()
+            ),
+            (json!("merge"), json!("main"), json!("pull_request_only"))
         );
+        assert_eq!(merge["publication_branch"], "kordlet/no-target");
     }
 
     #[test]

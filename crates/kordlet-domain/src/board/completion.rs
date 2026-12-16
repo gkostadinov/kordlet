@@ -353,7 +353,24 @@ pub fn merge_reason(
         return Ok(Some("Merge execution is not enrolled for this project".to_string()));
     }
     if !truthy_at(card, "target_branch") {
-        return Ok(Some("A real target branch is not configured yet".to_string()));
+        // EMPTY-TARGET-PR-01: a card that merges but names no target branch publishes its verified work to its own
+        // branch and opens a pull request into the branch it started from, merging nothing (`lanes::merge`). A
+        // deploy still needs a real destination to deploy from.
+        if card.get("completion_action").and_then(Value::as_str).unwrap_or("merge") != "merge" {
+            return Ok(Some("A real target branch is not configured yet".to_string()));
+        }
+        if let Some(reason) = verified_reason(view, run) {
+            return Ok(Some(reason));
+        }
+        let project_doc = Value::Object(project.clone());
+        let run_doc = Value::Object(run.cloned().unwrap_or_default());
+        if crate::publication::authority::pull_request_base(&project_doc, &run_doc).is_none() {
+            return Ok(Some(
+                "The repository's default branch is unknown, so no pull request can be opened; set a target branch"
+                    .to_string(),
+            ));
+        }
+        return Ok(None);
     }
     if let Some(reason) = verified_reason(view, run) {
         return Ok(Some(reason));
@@ -1361,12 +1378,23 @@ mod tests {
         );
         denied.remove("terminal_permissions");
         assert_eq!(merge(&w, &denied), None, "a card without a record is allowed, as in v1");
+        // EMPTY-TARGET-PR-01: a merge card without a target opens a pull request into the repository's default
+        // branch, which must be known; a deploy card still needs a real target.
         let mut no_target = raw(&w);
         no_target.insert("target_branch".into(), Value::Null);
         assert_eq!(
             merge(&w, &no_target).as_deref(),
+            Some("The repository's default branch is unknown, so no pull request can be opened; set a target branch")
+        );
+        w.set_policy("default_branch", json!("main"));
+        assert_eq!(merge(&w, &no_target), None);
+        let mut deploying = no_target.clone();
+        deploying.insert("completion_action".into(), json!("deploy"));
+        assert_eq!(
+            merge(&w, &deploying).as_deref(),
             Some("A real target branch is not configured yet")
         );
+        w.unset_policy("default_branch");
         let mut elsewhere = raw(&w);
         elsewhere.insert("target_branch".into(), json!("dev"));
         assert_eq!(

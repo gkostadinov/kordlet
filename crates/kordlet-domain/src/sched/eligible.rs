@@ -471,7 +471,12 @@ impl<'a> Pool<'a> {
         if stage == "merge" && truthy(field(&policy, "managed")) {
             let policy_name = field(&policy, "merge_policy");
             let scope = publication_scope(w, field(&policy, "github_repo"), policy_name.as_str());
-            let allowed = scope.is_some_and(|s| contains(field(&s, "branches"), field(job, "target_branch")));
+            // EMPTY-TARGET-PR-01: a step that only opens a pull request merges into nothing, so the worker's scope
+            // for the repository and policy is enough; the run's publication authority checks its destination.
+            let pr_only = crate::publication::state::pull_request_only(job)
+                && crate::publication::state::pull_request_only(&self.run);
+            let allowed =
+                scope.is_some_and(|s| pr_only || contains(field(&s, "branches"), field(job, "target_branch")));
             if !allowed {
                 return Err("the worker has no publication scope for this repository and branch".to_string());
             }
@@ -1796,6 +1801,45 @@ mod tests {
         assert_eq!(ids(&view, &config, &deploy), ["worker-2"]);
         deploy["environment"] = json!("staging");
         assert_eq!(ids(&view, &config, &deploy), ["worker-1"]);
+    }
+
+    // PUBLISHER-ANY-01: an unpinned merge step goes to every worker whose publication scope covers the repository,
+    // destination and policy, and to none other; a pinned one only to its publisher.
+    // EMPTY-TARGET-PR-01: a step of a run that only opens a pull request needs a scope for the repository and policy,
+    // not the destination, and only when the run and the step agree on the mode.
+    #[test]
+    fn merge_steps_go_to_any_publisher_in_scope_and_pull_requests_need_the_repository_only() {
+        let publisher = |id: &str, branches: Value| {
+            let mut w = worker(id, &["codex"]);
+            w["capabilities"] = json!([PR_MERGE_CAPABILITY]);
+            w["publication_scopes"] = json!([{"repo": "acme/demo", "branches": branches, "policy": "pull_request"}]);
+            w
+        };
+        let workers = vec![
+            publisher("worker-1", json!(["main"])),
+            publisher("worker-2", json!(["main", "release"])),
+            publisher("worker-3", json!(["release"])),
+            worker("worker-4", &["codex"]),
+        ];
+        let config = fixture::config(json!({"demo": {"managed": true, "github_repo": "acme/demo",
+            "merge_policy": "pull_request"}}));
+        let mut merge = job("job-1", "merge", None);
+        merge["target_branch"] = json!("main");
+        let view = fixture::view(&state(vec![merge.clone()], workers.clone()));
+        assert_eq!(ids(&view, &config, &merge), ["worker-1", "worker-2"]);
+        merge["requirements"] = json!({"worker_id": "worker-2"});
+        assert_eq!(ids(&view, &config, &merge), ["worker-2"]);
+        merge["requirements"] = json!({});
+        // A pull request into a branch no scope names: every worker that may publish the repository.
+        merge["target_branch"] = json!("develop");
+        merge["publish_mode"] = json!("pull_request_only");
+        let mut pr_run = run();
+        pr_run["publish_mode"] = json!("pull_request_only");
+        let view = fixture::view(&json!({"runs": [pr_run], "jobs": [merge.clone()], "workers": workers.clone()}));
+        assert_eq!(ids(&view, &config, &merge), ["worker-1", "worker-2", "worker-3"]);
+        // The step alone does not make it a pull request.
+        let view = fixture::view(&state(vec![merge.clone()], workers));
+        assert!(ids(&view, &config, &merge).is_empty());
     }
 
     #[test]
