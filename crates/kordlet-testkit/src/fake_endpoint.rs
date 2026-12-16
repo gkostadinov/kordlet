@@ -51,7 +51,7 @@
 //!
 //! # Status: not yet wired into the scenario runner
 //!
-//! No conformance scenario starts the forge yet. The runner (`scenario.rs`, `python_sut.rs`) has no way to: the
+//! No conformance scenario starts the forge yet. The runner (`scenario.rs`, `rust_worker_sut.rs`) has no way to: the
 //! scenarios that need a forge answer `gh api` through `[[provider_script]]` turns of the fake CLI instead, and the v1
 //! tests that need a real `gh` on a worker's `PATH`, a git `insteadOf` redirect to a bare repository, or a reply that
 //! carries the run id or the head of a run that does not exist yet are listed as dropped in `conformance/inventory`,

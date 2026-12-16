@@ -8,38 +8,28 @@
 //! single-use and expiring challenges, the owner-only registration, and session lifetime and revocation as the owner
 //! sees them through the device list.
 //!
-//! The system comes from [`make_sut`], the same factory shape as `p0_05_conformance`, so the Rust controller joins
-//! by adding its arm there and these checks then run against its verifier unchanged. Against the Python oracle
-//! (v1 installed with its optional `passkeys` extra, `webauthn==3.0.1`) they are the `auth` area's ceremonies.
-//!
-//! The tests run only when `KORDLET_CONFORMANCE_SUT` is set, and they are not run by anything else yet:
-//! `cargo xtask conformance --sut python --area auth` runs the TOML scenarios of the area through
-//! `p0_05_conformance` and does not know this file, so `cargo test --workspace` and `cargo xtask ci` skip every test
-//! below (each says so on standard error) and the counter, user-verification and origin rules are checked only when
-//! someone runs the command below. The change that closes this is `scenarios()` in `xtask/src/conformance.rs`
-//! (work package P0-05), which has to run this file with `KORDLET_CONFORMANCE_SUT` and `KORDLET_PYTHON` set when the
-//! area is `auth`; until it does, run the tests by hand. Against the oracle they fail loudly when the interpreter
-//! named by `KORDLET_PYTHON` (default `python3`) lacks the extra, so a missing dependency can never pass for a green
-//! run:
+//! The system comes from [`make_sut`], the same factory as `p0_05_conformance`: `rust`, the Rust controller. The
+//! tests run only when `KORDLET_CONFORMANCE_SUT` is set, and nothing sets it for this file yet: `cargo xtask
+//! conformance --sut rust --area auth` runs the TOML scenarios of the area through `p0_05_conformance` and does not
+//! know this file, so `cargo test --workspace` and `cargo xtask ci` skip every test below (each says so on standard
+//! error). Run them by hand:
 //!
 //! ```text
-//! python3 -m venv .venv && .venv/bin/pip install 'webauthn==3.0.1'
-//! KORDLET_CONFORMANCE_SUT=python KORDLET_PYTHON=$PWD/.venv/bin/python \
-//!     cargo test -p kordlet-testkit --test p0_14_passkeys
+//! KORDLET_CONFORMANCE_SUT=rust cargo test -p kordlet-testkit --test p0_14_passkeys
 //! ```
 //!
 //! Not covered: that the session cookie authenticates later requests and that logout ends the session (v1's
-//! `test_real_registration_login_logout_and_key_revocation` checks both). The oracle's HTTP relay returns no response
-//! headers (`HttpResponse` carries the status, the body and the content type), so the `Set-Cookie` of a ceremony is
-//! never seen. Session behaviour is read from the owner's device list instead. Closing the gap needs headers on
+//! `test_real_registration_login_logout_and_key_revocation` checked both). The runner's `HttpResponse` carries no
+//! response headers (only the status, the body and the content type), so the `Set-Cookie` of a ceremony is never
+//! seen. Session behaviour is read from the owner's device list instead. Closing the gap needs headers on
 //! `HttpResponse` (work package P0-05); `conformance/inventory/auth.toml` lists what stays uncovered until then.
 
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use kordlet_testkit::python_sut::PythonSut;
-use kordlet_testkit::scenario::{Fixture, Runtime, python_executable};
+use kordlet_testkit::rust_worker_sut::RustWorkerSut;
+use kordlet_testkit::scenario::{Fixture, Runtime};
 use kordlet_testkit::soft_passkey::{Alg, Ceremony, Counter, SoftPasskey};
 use kordlet_testkit::sut::{HttpRequest, Sut};
 use serde_json::{Map, Value, json};
@@ -49,28 +39,12 @@ const HOST: &str = "app.example.com";
 const ORIGIN: &str = "https://app.example.com";
 const ADMIN: &str = "admin-credential-for-passkey-tests-0123456789";
 
-/// The system under test named `name`, as `p0_05_conformance` makes it. A Rust system under test adds its arm here
-/// when its package lands.
+/// The system under test named `name`, as `p0_05_conformance` makes it.
 fn make_sut(name: &str) -> Box<dyn Sut + Send> {
     match name {
-        "python" => Box::new(PythonSut::new(&kordlet_testkit::repo_root())),
-        other => panic!("system under test `{other}` is not built yet"),
+        "rust" => Box::new(RustWorkerSut::new(&kordlet_testkit::repo_root())),
+        other => panic!("unknown system under test `{other}`: the only one is `rust`"),
     }
-}
-
-/// Fails unless the interpreter of the Python oracle has the optional `passkeys` extra of v1.
-fn require_the_oracles_passkey_extra() {
-    let python = python_executable();
-    let has_extra = std::process::Command::new(&python)
-        .args(["-c", "import webauthn, cbor2"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    assert!(
-        has_extra,
-        "`{python}` lacks the optional passkeys extra of v1. Install `webauthn==3.0.1` into a virtual \
-         environment and point KORDLET_PYTHON at its interpreter"
-    );
 }
 
 /// A running controller with passkeys enabled, and the calls the ceremonies need.
@@ -93,9 +67,6 @@ impl Rig {
             eprintln!("KORDLET_CONFORMANCE_SUT is not set; the passkey ceremonies are skipped");
             return None;
         };
-        if name == "python" {
-            require_the_oracles_passkey_extra();
-        }
         let mut sut = make_sut(&name);
         let dir = tempfile::tempdir().expect("temporary directory");
         let mut controller = Map::new();

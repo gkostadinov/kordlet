@@ -5,10 +5,10 @@ No step of this card was granted computer use, so every Codex coding turn starts
 (SCREEN-GUARD-01): the plan, the implementation and the review each disable the three screen features the CLI lists
 (`computer_use`, `browser_use`, `in_app_browser`) and switch the four bundled screen plugins off with the bare dotted
 key (`-c plugins.<id>.enabled=false`), and nothing else is added. The worker opted in to context-only answers but
-opted its isolation-capable Codex CLI out of them, as in a-context-only-opt-out-leaves-the-coding-stage-commands-unchanged,
-whose Rust form this is: the coding commands are the default ones of those stages plus the screen-off flags (the
-read-only sandbox for the plan and the review, the single full-access flag for the implementation), and no isolation
-flag of the context-only command appears. v1 has no screen guard; the matrix skips this scenario for it."""
+opted its isolation-capable Codex CLI out of them: the coding commands are the default ones of those stages plus the
+screen-off flags (the read-only sandbox for the plan and the review, the single full-access flag for the
+implementation), and no isolation flag of the context-only command appears. v1, which had no screen guard, checked the
+same opt-out with exactly the default commands."""
 guarantees = [9]
 covers = ["swarmhub/adapters.py::build_command"]
 

@@ -86,7 +86,7 @@ scenarios = ["a-context-only-opt-out-withholds-only-that-harness-and-only-true-k
 
 [[test]]
 test = "tests/test_context_capability.py::test_normal_coding_stages_keep_identical_commands"
-scenarios = ["a-context-only-opt-out-leaves-the-coding-stage-commands-unchanged"]
+dropped = "v1 pinned Codex's exact default coding commands, and the worker now adds the screen-off flags to every session not granted computer use (SCREEN-GUARD-01). The same opt-out is checked with those flags by codex-coding-stages-start-with-screen-control-off in the adapters area."
 
 [[test]]
 test = "tests/test_context_capability.py::test_disabled_context_command_is_rejected_without_relaxing_isolation"

@@ -9,7 +9,7 @@
 //! cargo xtask public-ready [--history <rev-range>] [--stdin] [--denylist <path>]
 //! cargo xtask gen [--check]
 //! cargo xtask dist
-//! cargo xtask conformance --sut <python|rust-controller|rust-worker|rust> --area <area>
+//! cargo xtask conformance --sut rust --area <area>
 //! cargo xtask card --plan <file> --package <id>
 //! cargo xtask demo [--out <dir>] [--open]
 //! ```

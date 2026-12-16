@@ -1,9 +1,9 @@
 //! The system-under-test seam of the conformance runner.
 //!
-//! A [`Sut`] is a controller (and, for some scenarios, worker processes) that the runner drives over the v1 HTTP API.
-//! The Python oracle ([`crate::python_sut::PythonSut`]) is the first implementation; the Rust controller and worker
-//! implement the same trait later. Every system under test reads one clock: the [`ControlClock`] file named by
-//! `KORDLET_TEST_CLOCK_FILE`, which holds the offset from the real wall clock in microseconds.
+//! A [`Sut`] is a controller (and, for some scenarios, worker processes) that the runner drives over the v1 HTTP API:
+//! [`crate::rust_worker_sut::RustWorkerSut`], the Rust controller with Rust workers. Every process of a system under
+//! test reads one clock: the [`ControlClock`] file named by `KORDLET_TEST_CLOCK_FILE`, which holds the offset from the
+//! real wall clock in microseconds.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::scenario::Fixture;
 
-/// The environment variable that names the clock control file, for Python and Rust alike.
+/// The environment variable that names the clock control file, for the controller and the workers alike.
 pub const CLOCK_ENV: &str = "KORDLET_TEST_CLOCK_FILE";
 
 /// A command for a process of the system under test, with every `KORDLET_*` variable this process inherited taken
@@ -126,7 +126,7 @@ impl From<std::io::Error> for SutError {
 /// Workers of kind `scripted` are played by the runner itself over [`Sut::http`]; workers of kind `process` are real
 /// worker processes that the system under test starts in [`Sut::start`] and stops in [`Sut::kill_worker`].
 pub trait Sut {
-    /// A short name for reports: `python`, `rust-controller`, ...
+    /// A short name for reports: `rust`.
     fn name(&self) -> &str;
     /// Starts the controller and the process workers of the fixture.
     fn start(&mut self, fx: &Fixture) -> Result<Endpoints, SutError>;
@@ -146,13 +146,6 @@ pub trait Sut {
     fn state_dirs(&self) -> Vec<PathBuf>;
     /// Stops everything. Safe to call twice.
     fn stop(&mut self);
-    /// Called by the runner at every step boundary: before step `index` (0-based) of `steps`, and with `index ==
-    /// steps` once more before the final expectations. A drill moves authority from one controller to the other here
-    /// (`crate::rust_controller_sut::Drill`); every other system under test does nothing.
-    fn at_boundary(&mut self, index: usize, steps: usize) -> Result<(), SutError> {
-        let _ = (index, steps);
-        Ok(())
-    }
 }
 
 /// The clock control file: one decimal integer, the offset from the real wall clock in microseconds.

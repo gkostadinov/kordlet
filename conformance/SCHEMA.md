@@ -1,16 +1,16 @@
 # Conformance scenarios
 
-A conformance scenario is a black-box description of one guarantee of the controller and worker. The same scenario
-runs against the Python v1 package (the oracle) and, later, against the Rust controller and worker. The runner lives
-in `crates/kordlet-testkit` (`scenario.rs`); this file is the reference for authors.
+A conformance scenario is a black-box description of one guarantee of the controller and worker. The scenarios were
+written against v1, the Python controller and worker this workspace replaced, which was their oracle until it left the
+repository: each scenario's expectations are what v1 did. They run against the Rust controller with Rust workers. The
+runner lives in `crates/kordlet-testkit` (`scenario.rs`); this file is the reference for authors.
 
 ```
-cargo xtask conformance --sut python --area core              # run one area against v1
-cargo xtask conformance --sut python --area core --filter lease --keep
-cargo xtask conformance --in-scope                            # what `cargo xtask ci` runs
-cargo xtask conformance --pure recovery                       # differential property tests of one policy
-cargo xtask conformance --sut rust-controller --area pipeline --drill flip [--seed <n>] [--flags <a,b>]
-cargo xtask conformance --sut rust --area leases --drill handback [--seed <n>]   # with Rust workers
+cargo xtask conformance --sut rust --area core                # run one area
+cargo xtask conformance --sut rust --area core --filter lease --keep
+cargo xtask conformance --sut rust --area publication --flags effect_reconcile,waits_stops
+cargo xtask conformance --in-scope                            # every area of conformance/matrix.toml
+cargo xtask conformance --pure recovery                       # differential tests of one policy
 ```
 
 `--keep` keeps each scenario's working directory (the system under test's configuration, data, logs, fixture
@@ -22,8 +22,8 @@ repositories and fake CLI logs) and prints where it is. `--jobs <n>` runs that m
 |---|---|
 | `scenarios/<area>/<name>.toml` | One scenario; `name` equals the file stem and `area` the directory |
 | `inventory/<area>.toml` | The v1 test functions the area draws from, each with the scenarios that cover it or the area that converts it |
-| `python/sut_shim.py` | Runs v1's controller or worker, unmodified, on the shared clock |
-| `python/pure_shim.py` | Calls one of v1's pure policy functions on JSON input, for the differential tests |
+| `fixtures/recorded/<function>.jsonl` | v1's recorded decisions for the differential tests, and `v1_definitions.jsonl`, the definitions of the v1 files that scenarios and inventories name |
+| `matrix.toml` | The areas the system under test runs and the scenarios it skips, each with its reason |
 
 The areas are those of the build plan: `core leases pipeline recovery scheduler board publication ci destination
 environments brainstorm answers projects management auth http brain live hub_intake history portability worker
@@ -38,9 +38,8 @@ description = "What the scenario shows, in plain sentences."
 guarantees = [1]                       # ranked critical guarantees (1 to 17) it protects
 covers = ["tests/test_failover.py::test_read_only_expiry_moves_to_another_worker_and_fences_old_lease"]
 forbidden_strings = ["CANARY..."]      # optional canaries, at least 8 characters each
-memory_steps = [1, 14]                 # optional: steps that rely on state v1 keeps only in memory
 
-[fixture.projects.demo]                # v1 project configuration, verbatim
+[fixture.projects.demo]                # project configuration in v1's JSON keys
 authorization = "Local fixture only"
 allowed_harnesses = ["codex", "claude"]
 
@@ -61,14 +60,14 @@ equals = "planning"
 
 `covers` names the v1 tests whose behaviour the scenario checks (`tests/<file>.py::<test>`). When no v1 test checks a
 behaviour directly, an entry may name the v1 function instead (`swarmhub/<file>.py::<function>`); only `tests/`
-entries are inventoried.
+entries are inventoried. Both must name a definition recorded in `fixtures/recorded/v1_definitions.jsonl`.
 
 ## Fixture
 
 | Key | Meaning |
 |---|---|
 | `[fixture.controller]` | Extra controller configuration keys, merged into the generated configuration (for example `router`, `worker_projects`) |
-| `[fixture.projects.<id>]` | v1 project configuration |
+| `[fixture.projects.<id>]` | Project configuration in v1's keys, which the runner translates as `kordlet admin import` does |
 | `[[fixture.workers]]` | `id`; `kind` (`scripted`, the default, or `process`); `machine` (defaults to the id); `harnesses` (default both); `projects`; `capacity` (default 1); `register` (scripted workers register before the first step unless false); `extra` (more registration fields, or worker configuration keys for a process worker) |
 | `[[fixture.brains]]` | A brain credential: `name`, `scopes`, `projects` |
 | `[[fixture.repos]]` | A Git repository: `name`, `branch` (default `main`), `files` (path to content of the first commit), `commits` (further commits). A bare origin is created beside it. A process worker enrolls the project of the same name at this checkout |
@@ -96,7 +95,7 @@ A `[[provider_script]]` entry is one recorded provider turn that the fake CLI of
 | `on_request` | `[[provider_script.on_request]]` entries of a stateful session: `method` (a Codex app-server method such as `turn/interrupt`, `turn/steer`, `thread/start` or a rate-limit read; or a Claude control request subtype such as `interrupt` or `remote_control`), `result` or `error`, and `notify` lines written after the answer. A run whose arguments match the turn's `when_argv` takes them, each once, in order, before the default answer |
 
 The fake Claude CLI's `--help` lacks the stream-json input flags, and process workers enroll their harnesses with
-`transport = "exec"`, so v1 drives one process per turn. The fake Codex CLI offers `app-server` only when a turn names
+`transport = "exec"`, so the worker drives one process per turn. The fake Codex CLI offers `app-server` only when a turn names
 `app-server` in `when_argv`.
 
 `[provider_help.<cli>]` adds `lines` to a fake's help (Claude's `--help`, Codex's `exec --help`) and, for Codex,
@@ -129,7 +128,7 @@ Each `[[step]]` has exactly one action.
 |---|---|
 | HTTP request | `path`; `method` (default `POST` with a body, else `GET`); `as` (`admin`, the default; `worker:<id>`; `brain:<name>`; `none`; or `bearer:<token>`); `body` or `raw_body`; `headers`; `status` (expected, default 200); `expect` (assertions on the response); `save` (variable to JSON pointer); `id` (so `[[expect]]` can refer to the response) |
 | `advance_clock = "95s"` | Moves the shared clock (`ms`, `s`, `m`, `h`, `d`, combinable: `1h30m`). `keep_fresh = ["<id>"]` names scripted workers that keep polling meanwhile: the clock then moves in steps of at most 30 s and each of them heartbeats after every step, so a background tick never sees them as gone |
-| `tick = true` | Runs one controller tick now (v1 also ticks every two seconds of real time) |
+| `tick = true` | Runs one controller tick now (the controller also ticks every two seconds of real time) |
 | `kill_worker = "<id>"` | Kills a process worker; a scripted worker stops heartbeating (requests made as it still work, for late-call checks) |
 | `restart_controller = true` | Stops the controller and starts it again on the same data and address |
 | `move_destination = { repo, branch, files, message, save_head }` | Commits on a branch of a fixture repository's origin, as another contributor would |
@@ -138,8 +137,8 @@ Each `[[step]]` has exactly one action.
 ### The clock rule
 
 Every system under test reads one clock: the file named by `KORDLET_TEST_CLOCK_FILE`, which holds one decimal integer,
-the offset from the real wall clock in microseconds. The runner writes it; v1's `time.time` and the `datetime.now` its
-modules use read it through the shim.
+the offset from the real wall clock in microseconds. The runner writes it; the controller (built with the `test-clock`
+feature and started with `--test-clock`) and the workers read it.
 
 The clock jumps freely only while no lease is live (a running step whose lease has not ended and whose worker was not
 killed). Otherwise it advances in steps of at most 30 s and a heartbeat is driven between steps: the runner heartbeats
@@ -181,65 +180,21 @@ state directories. A report names the string by its position only.
 
 ## The differential harness
 
-`kordlet_testkit::pyfunc::differential(function, strategy, rust_fn)` sends every proptest-generated request to v1's
-function through `python/pure_shim.py` and to the Rust port, and requires equal decisions: `{"value": ...}`, or
-`{"raises": "<exception class>"}`. Requests are `{"args": [...], "kwargs": {...}}`, or an adapter's fields for v1
-functions that need a controller (`controller.eligible`, `ci_recovery.validate_destination`,
-`ci_recovery.caught_up_mechanically` take `state`, `now`, `run_id`, `job_id` and, for validation, `result`).
-`KORDLET_PYFUNC_CASES` sets the number of cases (default 64).
+`kordlet_testkit::recorded::differential(name, function, port)` replays v1's recorded decisions: every line of
+`fixtures/recorded/<name>.jsonl` holds a request that was sent to v1's `function` and v1's reply, `{"value": ...}` or
+`{"raises": "<exception class>"}`, and the Rust port must give the same decision for the same request. Requests are
+`{"args": [...], "kwargs": {...}}`, or an adapter's fields for v1 functions that needed a controller
+(`controller.eligible`, `ci_recovery.validate_destination`, `ci_recovery.caught_up_mechanically` take `state`, `now`,
+`run_id`, `job_id` and, for validation, `result`). A line may carry `request_sha256` in place of a large request that
+a test builds itself (`recorded::reply`).
 
-## Systems under test
+## The system under test
 
-| `--sut` | Controller | Worker |
-|---|---|---|
-| `python` | v1 | v1 |
-| `rust-controller` | Rust | v1 |
-| `rust-worker` | v1 | Rust |
-| `rust` | Rust | Rust |
+`--sut rust` is the only one: the Rust controller (`kordlet`, built with the `test-clock` feature) with Rust workers
+(`kordlet worker run`), each a process the runner starts. It needs `git` on the path, and `python3` (or
+`KORDLET_PYTHON`) for scenarios whose commands use `@python`.
 
-The Python system under test needs `python3` (or `KORDLET_PYTHON`) and `git` on the path.
-
-`conformance/matrix.toml` says which areas each system runs and which scenarios it skips: a `[[flagged-difference]]`
+`conformance/matrix.toml` says which areas it runs and which scenarios it skips: a `[[flagged-difference]]`
 (v1's behaviour is the defect), an `[[open-gap]]` (a known parity defect), a `[[flag-difference]]` (skipped while the
-named flag is on) and a `[[flag-only]]` (a behaviour that exists only behind flags: it runs only against a system with
-the Rust controller, or the `systems` it names, and only with every one of its `flags` on, as in
-`cargo xtask conformance --sut rust-controller --area publication --flags effect_reconcile,waits_stops`).
-
-## Drills
-
-`--drill flip` and `--drill handback` run every selected scenario across an authority move (`ARCHITECTURE.md` 11.5,
-"Drills"); they run with `--sut rust-controller` (the process workers are v1's Python worker) or `--sut rust` (they
-are the Rust worker, `kordlet worker run`), and combine with `--flags`, `--filter`, `--jobs` and `--keep`. With
-`--sut rust` the runner starts the Rust workers itself against the first controller, with that controller's
-credentials and clock file; they keep running across the move and speak the v1 protocol with capacity 1 on both
-sides, which is how a handback after M3 leaves them. A flip with Rust workers is the re-flip after such a handback.
-
-| Drill | Starts on | Moves with | Finishes on |
-|---|---|---|---|
-| `flip` | v1's controller | `kordlet admin flip --exec-hooks` (its `stop_v1`, `start_v1` and `bind_rust` hooks call back into the runner) | the Rust controller, on v1's port and imported data |
-| `handback` | the Rust controller, holding authority | pause, stop, `kordlet admin handback --install-to <v1 data dir>` | v1's controller, on the installed mirror and the same port |
-
-A handback drill's Rust controller starts as a flipped one: before its first start the runner journals what the
-flip's acquire step does (`system.authority_acquired`, epoch 1, by `admin:flip`), so the services that run only under
-authority run, and the handback releases that epoch and runs the mirror maps' `at_handback` of every flag that is on.
-Before either move the runner waits (up to 60 s) until every process worker that still runs has registered with the
-first controller, as a fleet has before an owner moves authority: v1's worker registers once and exits when that
-finds no controller, which its service restarts in production but the runner does not.
-
-The move happens at one step boundary: before step `i` for `i` in `1..=steps`, or after the last step, before the
-final expectations. The boundary comes from the seed and the scenario's name, so one seed moves different scenarios
-at different steps and replays exactly. `--seed <n>` sets it; without one the run draws a seed from the clock and
-prints it. Every scenario prints the boundary chosen, and a failed one adds a line with the procedure's notes and the
-command that replays it. The process workers keep running across the move, and the two controllers share one clock.
-Both procedures pause the controller (v1 records `controller.paused` and `controller.resumed` events); the runner
-resumes it afterwards unless the scenario had paused it itself. A boundary where a job is in its publication or
-deploy critical section (a merge or deploy step runs) is passed over, because the flip waits for such a job, the
-handback refuses while one runs, and a scripted worker cannot finish it while the runner waits; the move happens at
-the next boundary without one, and the report says so. A drill skips every `[[flag-only]]` scenario and reports it:
-part of each drilled scenario runs on v1's controller, which has none of their behaviours. A scenario whose
-steps rely on state v1's controller keeps only in memory (its authentication rate windows, which any restart of
-either controller clears) names them with `memory_steps = [first, last]`; a boundary before any step from `first + 1`
-to `last` moves to the one before step `last + 1`.
-
-The runner reads `KORDLET_CONFORMANCE_DRILL` (`flip` or `handback`) and `KORDLET_CONFORMANCE_DRILL_SEED`, which
-`cargo xtask conformance` sets.
+named flag is on) and a `[[flag-only]]` (a behaviour that exists only behind flags: it runs only with every one of its
+`flags` on, as in `cargo xtask conformance --sut rust --area publication --flags effect_reconcile,waits_stops`).

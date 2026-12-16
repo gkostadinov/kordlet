@@ -12,8 +12,8 @@ a later package starts with a fixed word, so that nothing is lost between the or
 | anything else | Nothing can cover it, and the text says why. |
 
 `cargo test -p kordlet-testkit --test p0_13_golden_cases` fails when a `BLOCKED`, `HAND-OFF` or `GOLDEN` reason names
-nothing from this file, when a golden file is not named by an inventory, and when v1 no longer decides what a golden
-file records (it runs `conformance/fixtures/golden/golden.py --check`).
+nothing from this file, when a golden file is not named by an inventory, and when a golden file holds a case without
+a name or a decision.
 
 ## Changes for the orchestrator (D-n), all in the files of P0-05
 
@@ -114,7 +114,8 @@ fails the step as `process_start_failed` and no child process is ever started.
 (P1-20, `private_history.rs`: the reference digest, project path normalisation and grant matching) and
 `golden/quote_guard.json` (P2-10, `execute/evidence_answer.rs`). A case is `{name, args | kwargs, expect}` under a
 function name of v1, and `expect` is `{"value": ...}` or `{"raises": "<exception class>"}`; the Rust port must decide
-the same value or refuse the same input. `python3 conformance/fixtures/golden/golden.py --write` regenerates them.
+the same value or refuse the same input. They were recorded from v1 while it was in the repository and cannot be
+regenerated.
 
 ## Wire fixtures
 

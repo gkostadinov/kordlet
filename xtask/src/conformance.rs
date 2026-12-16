@@ -4,22 +4,14 @@
 //! test `p0_05_conformance`, with the selection passed in the environment:
 //!
 //! ```text
-//! cargo xtask conformance --sut python --area core [--filter <text>] [--jobs <n>] [--keep]
-//! cargo xtask conformance --sut rust-controller --area pipeline --drill flip [--seed <n>] [--flags <a,b>]
-//! cargo xtask conformance --sut rust --area leases --drill handback [--seed <n>]   # with Rust workers
+//! cargo xtask conformance --sut rust --area core [--filter <text>] [--jobs <n>] [--keep] [--flags <a,b>]
 //! cargo xtask conformance --in-scope        # what `cargo xtask ci` runs
-//! cargo xtask conformance --pure <policy>   # the differential property tests of one policy
+//! cargo xtask conformance --pure <policy>   # the differential tests of one policy
 //! ```
 //!
-//! `--in-scope` runs every area that has scenarios against every system under test that is built: today the Python
-//! oracle. `--pure <policy>` runs the tests named `differential_<policy>` in the workspace (the domain packages add
-//! them).
-//!
-//! `--drill flip` starts each scenario on the Python controller and flips authority to the Rust controller at a step
-//! boundary chosen from the seed; `--drill handback` starts on Rust and hands authority back to Python
-//! (`kordlet_testkit::rust_controller_sut::Drill`). With `--sut rust-controller` the process workers are v1's Python
-//! worker; with `--sut rust` they are the Rust worker, which keeps running across the move. Without `--seed` one is
-//! drawn from the clock; it is printed, and a failed scenario's report names the command that replays it.
+//! The system under test is `rust`: the Rust controller with Rust workers. `--in-scope` runs it on every area that
+//! `conformance/matrix.toml` lists for it. `--pure <policy>` runs the tests named `differential_<policy>` in the
+//! workspace (the domain packages add them; they replay v1's recorded decisions).
 
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -27,12 +19,7 @@ use std::process::{Command, ExitCode};
 use crate::{cargo, repo_root, run_inherit};
 
 /// The systems under test and whether each is built.
-const SUTS: &[(&str, bool)] = &[
-    ("python", true),
-    ("rust-controller", true),
-    ("rust-worker", true),
-    ("rust", true),
-];
+const SUTS: &[(&str, bool)] = &[("rust", true)];
 
 /// The areas of build plan section 3.8.
 pub const AREAS: &[&str] = &[
@@ -71,19 +58,6 @@ pub const AREAS: &[&str] = &[
 
 const POLICIES: &[&str] = &["recovery", "publication", "eligibility", "destination"];
 
-/// The drills, and the systems under test that have them.
-const DRILLS: &[&str] = &["flip", "handback"];
-/// `rust-controller` drills with Python workers, `rust` with Rust workers.
-const DRILL_SUTS: &[&str] = &["rust-controller", "rust"];
-
-/// An authority drill: which one and its seed.
-#[derive(Debug, PartialEq)]
-pub struct Drill {
-    pub kind: String,
-    /// `None` until [`run`] draws one from the clock.
-    pub seed: Option<u64>,
-}
-
 /// What to run.
 #[derive(Debug, PartialEq)]
 pub enum Selection {
@@ -95,8 +69,6 @@ pub enum Selection {
         keep: bool,
         /// Flags turned on in the Rust controller under test (`all` for every flag).
         flags: Option<String>,
-        /// Move authority between the controllers at a step boundary of every scenario.
-        drill: Option<Drill>,
     },
     InScope,
     Pure(String),
@@ -112,8 +84,6 @@ pub fn parse_args(args: &[String]) -> Result<Selection, String> {
     let mut flags = None;
     let mut in_scope = false;
     let mut pure = None;
-    let mut drill = None;
-    let mut seed = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
@@ -132,19 +102,8 @@ pub fn parse_args(args: &[String]) -> Result<Selection, String> {
             "--flags" => flags = Some(value("--flags")?),
             "--in-scope" => in_scope = true,
             "--pure" => pure = Some(value("--pure")?),
-            "--drill" => drill = Some(value("--drill")?),
-            "--seed" => {
-                seed = Some(
-                    value("--seed")?
-                        .parse::<u64>()
-                        .map_err(|_| "--seed needs a non-negative number".to_string())?,
-                )
-            }
             other => return Err(format!("unknown argument `{other}`")),
         }
-    }
-    if (in_scope || pure.is_some()) && (drill.is_some() || seed.is_some()) {
-        return Err("--drill and --seed go with --sut, not with --in-scope or --pure".to_string());
     }
     if in_scope {
         return Ok(Selection::InScope);
@@ -155,7 +114,7 @@ pub fn parse_args(args: &[String]) -> Result<Selection, String> {
         }
         return Ok(Selection::Pure(policy));
     }
-    let sut = sut.ok_or("--sut is required (python, rust-controller, rust-worker or rust)")?;
+    let sut = sut.ok_or("--sut is required (rust)")?;
     match SUTS.iter().find(|(name, _)| *name == sut) {
         None => return Err(format!("unknown system under test `{sut}`")),
         Some((_, false)) => return Err(format!("system under test `{sut}` is not built yet")),
@@ -165,22 +124,6 @@ pub fn parse_args(args: &[String]) -> Result<Selection, String> {
     if area != "all" && !AREAS.contains(&area.as_str()) {
         return Err(format!("unknown area `{area}`"));
     }
-    let drill = match (drill, seed) {
-        (None, None) => None,
-        (None, Some(_)) => return Err("--seed needs --drill".to_string()),
-        (Some(kind), seed) => {
-            if !DRILLS.contains(&kind.as_str()) {
-                return Err(format!("unknown drill `{kind}`; one of {}", DRILLS.join(", ")));
-            }
-            if !DRILL_SUTS.contains(&sut.as_str()) {
-                return Err(format!(
-                    "--drill runs with --sut {}; `{sut}` has no drill yet",
-                    DRILL_SUTS.join(", ")
-                ));
-            }
-            Some(Drill { kind, seed })
-        }
-    };
     Ok(Selection::Scenarios {
         sut,
         area,
@@ -188,7 +131,6 @@ pub fn parse_args(args: &[String]) -> Result<Selection, String> {
         jobs,
         keep,
         flags,
-        drill,
     })
 }
 
@@ -218,18 +160,12 @@ pub fn run(args: &[String]) -> ExitCode {
             jobs,
             keep,
             flags,
-            drill,
         } => {
-            let drill = drill.map(|d| Drill {
-                seed: Some(d.seed.unwrap_or_else(clock_seed)),
-                kind: d.kind,
-            });
             let options = Options {
                 filter: filter.as_deref(),
                 jobs,
                 keep,
                 flags: flags.as_deref(),
-                drill: drill.as_ref(),
             };
             scenarios(&root, &sut, &area, &options)
         }
@@ -296,14 +232,6 @@ fn matrix_areas(root: &Path) -> std::collections::BTreeMap<String, Vec<String>> 
     out
 }
 
-/// A seed from the clock, for a drill run without `--seed`.
-fn clock_seed() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros() as u64)
-        .unwrap_or(0)
-}
-
 /// The options of one scenario run besides the system and the area.
 #[derive(Debug, Default)]
 struct Options<'a> {
@@ -311,7 +239,6 @@ struct Options<'a> {
     jobs: Option<u32>,
     keep: bool,
     flags: Option<&'a str>,
-    drill: Option<&'a Drill>,
 }
 
 fn scenarios(root: &Path, sut: &str, area: &str, options: &Options<'_>) -> Result<(), String> {
@@ -320,13 +247,9 @@ fn scenarios(root: &Path, sut: &str, area: &str, options: &Options<'_>) -> Resul
         jobs,
         keep,
         flags,
-        drill,
     } = *options;
-    let drill_text = drill
-        .map(|d| format!(" --drill {} --seed {}", d.kind, d.seed.unwrap_or_default()))
-        .unwrap_or_default();
     println!(
-        "conformance: --sut {sut} --area {area} --flags {}{drill_text}",
+        "conformance: --sut {sut} --area {area} --flags {}",
         flags.unwrap_or("none")
     );
     let mut cmd = Command::new(cargo());
@@ -358,12 +281,6 @@ fn scenarios(root: &Path, sut: &str, area: &str, options: &Options<'_>) -> Resul
     if let Some(f) = flags {
         cmd.env("KORDLET_CONFORMANCE_FLAGS", f);
     }
-    if let Some(d) = drill {
-        cmd.env("KORDLET_CONFORMANCE_DRILL", &d.kind);
-        if let Some(seed) = d.seed {
-            cmd.env("KORDLET_CONFORMANCE_DRILL_SEED", seed.to_string());
-        }
-    }
     run_inherit(&mut cmd)
 }
 
@@ -393,15 +310,14 @@ mod tests {
     #[test]
     fn arguments_select_scenarios_scope_or_policy() {
         assert_eq!(
-            parse_args(&args(&["--sut", "python", "--area", "core", "--keep"])),
+            parse_args(&args(&["--sut", "rust", "--area", "core", "--keep"])),
             Ok(Selection::Scenarios {
-                sut: "python".into(),
+                sut: "rust".into(),
                 area: "core".into(),
                 filter: None,
                 jobs: None,
                 keep: true,
                 flags: None,
-                drill: None,
             })
         );
         assert_eq!(parse_args(&args(&["--in-scope"])), Ok(Selection::InScope));
@@ -415,68 +331,36 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown system under test")
         );
-        assert!(parse_args(&args(&["--sut", "python", "--area", "nowhere"])).is_err());
+        assert!(parse_args(&args(&["--sut", "rust", "--area", "nowhere"])).is_err());
         assert!(parse_args(&args(&["--area", "core"])).is_err());
     }
 
+    // v1 left the repository with its controller and worker: the Rust system is the only one, and the authority
+    // drills between v1's controller and the Rust one are gone with it.
     #[test]
-    fn a_drill_takes_its_kind_and_seed_and_runs_with_python_or_rust_workers() {
-        assert_eq!(
-            parse_args(&args(&[
-                "--sut",
-                "rust-controller",
-                "--area",
-                "pipeline",
-                "--drill",
-                "flip",
-                "--flags",
-                "waits_stops",
-            ])),
-            Ok(Selection::Scenarios {
-                sut: "rust-controller".into(),
-                area: "pipeline".into(),
-                filter: None,
-                jobs: None,
-                keep: false,
-                flags: Some("waits_stops".into()),
-                drill: Some(Drill {
-                    kind: "flip".into(),
-                    seed: None,
-                }),
-            })
-        );
-        let Ok(Selection::Scenarios { drill, .. }) = parse_args(&args(&[
+    fn the_rust_system_is_the_only_one_and_there_are_no_drills() {
+        assert_eq!(SUTS, &[("rust", true)]);
+        let Ok(Selection::Scenarios { sut, flags, .. }) = parse_args(&args(&[
             "--sut",
-            "rust-controller",
-            "--drill",
-            "handback",
-            "--seed",
-            "42",
+            "rust",
+            "--area",
+            "pipeline",
+            "--flags",
+            "waits_stops",
         ])) else {
-            panic!("a handback drill with a seed parses");
+            panic!("a run of the Rust system with flags parses");
         };
-        assert_eq!(
-            drill,
-            Some(Drill {
-                kind: "handback".into(),
-                seed: Some(42),
-            })
-        );
+        assert_eq!((sut.as_str(), flags.as_deref()), ("rust", Some("waits_stops")));
         let error = |list: &[&str]| parse_args(&args(list)).unwrap_err();
-        assert!(error(&["--sut", "rust-controller", "--drill", "sideways"]).contains("unknown drill"));
-        assert!(error(&["--sut", "python", "--drill", "flip"]).contains("has no drill"));
-        assert!(error(&["--sut", "rust-worker", "--drill", "handback"]).contains("has no drill"));
-        let Ok(Selection::Scenarios { sut, drill, .. }) =
-            parse_args(&args(&["--sut", "rust", "--drill", "handback", "--seed", "7"]))
-        else {
-            panic!("a handback drill with Rust workers parses");
-        };
-        assert_eq!(sut, "rust");
-        assert_eq!(drill.map(|d| d.kind), Some("handback".to_string()));
-        assert!(error(&["--sut", "rust-controller", "--seed", "1"]).contains("--seed needs --drill"));
-        assert!(error(&["--sut", "rust-controller", "--drill", "flip", "--seed", "-1"]).contains("--seed"));
-        assert!(error(&["--in-scope", "--drill", "flip"]).contains("--drill"));
-        assert!(error(&["--sut", "rust-controller", "--drill"]).contains("needs a value"));
+        for gone in ["python", "rust-controller", "rust-worker"] {
+            assert!(
+                error(&["--sut", gone, "--area", "core"]).contains("unknown system under test"),
+                "{gone}"
+            );
+        }
+        assert!(error(&["--sut", "rust", "--drill", "flip"]).contains("unknown argument `--drill`"));
+        assert!(error(&["--sut", "rust", "--seed", "7"]).contains("unknown argument `--seed`"));
+        assert!(error(&["--sut", "rust", "--flags"]).contains("needs a value"));
     }
 
     #[test]
@@ -484,11 +368,11 @@ mod tests {
         let dir = crate::TempDir::new("conformance-matrix");
         dir.write(
             "conformance/matrix.toml",
-            "schema = 1\n[systems.python]\nareas = [\"core\", \"leases\"]\n[systems.rust-controller]\nareas = [\"leases\"]\n",
+            "schema = 1\n[systems.rust]\nareas = [\"core\", \"leases\"]\n[systems.other]\nareas = [\"leases\"]\n",
         );
         let areas = matrix_areas(dir.path());
-        assert_eq!(areas["python"], vec!["core".to_string(), "leases".to_string()]);
-        assert_eq!(areas["rust-controller"], vec!["leases".to_string()]);
+        assert_eq!(areas["rust"], vec!["core".to_string(), "leases".to_string()]);
+        assert_eq!(areas["other"], vec!["leases".to_string()]);
         assert!(matrix_areas(&dir.path().join("nowhere")).is_empty());
     }
 

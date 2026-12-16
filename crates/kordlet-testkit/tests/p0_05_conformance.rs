@@ -4,8 +4,7 @@
 //! inventory matches its scenarios. `conformance` runs the scenarios against a system under test only when
 //! `KORDLET_CONFORMANCE_SUT` is set; `cargo xtask conformance --sut <s> --area <a>` sets it:
 //!
-//! * `KORDLET_CONFORMANCE_SUT`: `python` (the v1 oracle), `rust-controller` (the Rust controller with Python
-//!   workers), `rust-worker` (v1's controller with Rust workers) or `rust` (both in Rust).
+//! * `KORDLET_CONFORMANCE_SUT`: `rust`, the Rust controller with Rust workers (the only system under test).
 //! * `KORDLET_CONFORMANCE_AREA`: an area, or `all`.
 //! * `KORDLET_CONFORMANCE_FILTER`: run only scenarios whose name contains this text.
 //! * `KORDLET_CONFORMANCE_JOBS`: scenarios run at the same time (default 4).
@@ -16,8 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use kordlet_testkit::python_sut::PythonSut;
-use kordlet_testkit::rust_controller_sut::{Matrix, RustControllerSut};
+use kordlet_testkit::rust_controller_sut::Matrix;
 use kordlet_testkit::rust_worker_sut::RustWorkerSut;
 use kordlet_testkit::scenario::{self, Inventory, RunEnv, ScenarioReport};
 use kordlet_testkit::sut::Sut;
@@ -141,23 +139,6 @@ fn conformance() {
         }
         None => true,
     });
-    // A drill runs part of every scenario on v1's controller (the start of a flip, the rest after a handback), which
-    // has none of the behaviours a flag-only scenario shows, so a drill skips them all.
-    let drill = std::env::var(kordlet_testkit::rust_controller_sut::DRILL_ENV)
-        .ok()
-        .filter(|d| !d.trim().is_empty());
-    if let Some(drill) = drill {
-        scenarios.retain(|s| match matrix.flag_only.iter().find(|f| f.scenario == s.name) {
-            Some(f) => {
-                eprintln!(
-                    "skip {} (flag-only: the {drill} drill runs part of it on v1's controller): {}",
-                    s.name, f.reason
-                );
-                false
-            }
-            None => true,
-        });
-    }
     let gaps = matrix.gaps_for(&sut_name);
     scenarios.retain(|s| match gaps.iter().find(|g| g.scenario == s.name) {
         Some(g) => {
@@ -179,22 +160,15 @@ fn conformance() {
     };
     let make = |name: &str| -> Box<dyn Sut + Send> {
         match name {
-            "python" => Box::new(PythonSut::new(&root())),
-            "rust-controller" => Box::new(RustControllerSut::new(&root())),
-            "rust-worker" => Box::new(RustWorkerSut::new(&root())),
-            "rust" => Box::new(RustWorkerSut::with_rust_controller(&root())),
-            other => panic!("system under test `{other}` is not built yet"),
+            "rust" => Box::new(RustWorkerSut::new(&root())),
+            other => panic!("unknown system under test `{other}`: the only one is `rust`"),
         }
     };
     make(&sut_name); // fail fast on an unknown name
     // The Rust binaries are built before any scenario runs: a build inside the first scenarios ate into their
     // request time limits.
-    if matches!(sut_name.as_str(), "rust-controller" | "rust") {
-        kordlet_testkit::rust_controller_sut::prepare(&root()).expect("the controller builds");
-    }
-    if matches!(sut_name.as_str(), "rust-worker" | "rust") {
-        kordlet_testkit::rust_worker_sut::prepare(&root()).expect("the worker builds");
-    }
+    kordlet_testkit::rust_controller_sut::prepare(&root()).expect("the controller builds");
+    kordlet_testkit::rust_worker_sut::prepare(&root()).expect("the worker builds");
     let queue = Mutex::new(scenarios.iter().collect::<Vec<_>>());
     let reports: Mutex<Vec<ScenarioReport>> = Mutex::new(Vec::new());
     std::thread::scope(|scope| {

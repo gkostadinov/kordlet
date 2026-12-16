@@ -46,6 +46,12 @@ pub fn main() -> i32 {
         }
         return 0;
     }
+    // The worker reads the version of every enrolled CLI (its computer-use report); as `fake-claude` does, the fake
+    // answers without counting it as a turn.
+    if argv.iter().any(|a| a == "--version") {
+        println!("codex-cli 0.0.0 (fake)");
+        return 0;
+    }
     if argv.first().map(String::as_str) == Some("features") && argv.get(1).map(String::as_str) == Some("list") {
         for name in Script::beside(&exe).map(|s| s.features).unwrap_or_default() {
             println!("{name} stable true");

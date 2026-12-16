@@ -1,10 +1,10 @@
-//! The Rust worker as a system under test: `kordlet worker run` processes against v1's controller (`rust-worker`) or
-//! against the Rust controller (`rust`).
+//! The system under test of the conformance scenarios (`rust`): the Rust controller with Rust workers, as
+//! `kordlet worker run` processes.
 //!
-//! The controller side is the Python oracle's or the Rust controller's system under test, started on a copy of the fixture whose process workers are marked as
-//! scripted, so the oracle starts no Python worker of its own but still writes their credentials. This module then
-//! writes each process worker's v1 `worker.json` (the same keys the oracle's worker reads; the worker's own reader
-//! takes v1's format as an imported enrollment) and starts the `kordlet` binary on it. Every worker names its fake
+//! The controller side is [`RustControllerSut`], started on a copy of the fixture whose process workers are marked as
+//! scripted, so it starts no worker of its own but still writes their credentials. This module then writes each
+//! process worker's v1 `worker.json` (the worker's own reader takes v1's format as an imported enrollment) and starts
+//! the `kordlet` binary on it. Every worker names its fake
 //! provider binaries by explicit path, so no real provider CLI is ever resolved.
 //!
 //! The binary comes from `KORDLET_WORKER_BIN` when that names a file, else from one build per test process:
@@ -19,7 +19,6 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
-use crate::python_sut::PythonSut;
 use crate::rust_controller_sut::RustControllerSut;
 use crate::scenario::Fixture;
 use crate::sut::{CLOCK_ENV, Endpoints, HttpRequest, HttpResponse, Sut, SutError};
@@ -83,32 +82,21 @@ fn build_binary(repo_root: &Path) -> Result<PathBuf, String> {
     found.ok_or_else(|| "cargo built no `kordlet` executable".to_string())
 }
 
-/// A controller with Rust workers.
+/// The Rust controller with Rust workers.
 pub struct RustWorkerSut {
-    name: &'static str,
     repo_root: PathBuf,
-    controller: Box<dyn Sut + Send>,
+    controller: RustControllerSut,
     workdir: PathBuf,
     port: u16,
     workers: BTreeMap<String, Child>,
 }
 
 impl RustWorkerSut {
-    /// A system under test that runs the v1 controller and the Rust worker of this repository.
-    pub fn new(repo_root: &Path) -> RustWorkerSut {
-        RustWorkerSut::over("rust-worker", repo_root, Box::new(PythonSut::new(repo_root)))
-    }
-
     /// A system under test that runs the Rust controller and the Rust worker of this repository.
-    pub fn with_rust_controller(repo_root: &Path) -> RustWorkerSut {
-        RustWorkerSut::over("rust", repo_root, Box::new(RustControllerSut::new(repo_root)))
-    }
-
-    fn over(name: &'static str, repo_root: &Path, controller: Box<dyn Sut + Send>) -> RustWorkerSut {
+    pub fn new(repo_root: &Path) -> RustWorkerSut {
         RustWorkerSut {
-            name,
             repo_root: repo_root.to_path_buf(),
-            controller,
+            controller: RustControllerSut::new(repo_root),
             workdir: PathBuf::new(),
             port: 0,
             workers: BTreeMap::new(),
@@ -126,9 +114,8 @@ impl RustWorkerSut {
 
 /// Writes one process worker's v1 `worker.json` under `<workdir>/workers/<id>` and starts `kordlet worker run` on it,
 /// against the controller on loopback `port`, with the token file `<workdir>/keys/worker-<id>.key` that the
-/// controller's system under test wrote, reading the clock control file `clock`. A drill with Rust workers
-/// (`crate::rust_controller_sut::Drill`) starts them through this as well.
-pub(crate) fn spawn_worker(
+/// controller's system under test wrote, reading the clock control file `clock`.
+fn spawn_worker(
     repo_root: &Path,
     fx: &Fixture,
     id: &str,
@@ -228,13 +215,12 @@ pub(crate) fn spawn_worker(
 
 impl Sut for RustWorkerSut {
     fn name(&self) -> &str {
-        self.name
+        "rust"
     }
 
     fn start(&mut self, fx: &Fixture) -> Result<Endpoints, SutError> {
         self.workdir = fx.runtime.workdir.join("sut");
-        // The oracle starts the controller and writes every worker's credentials; for a fixture whose workers are
-        // all scripted it starts no worker.
+        // The controller's system under test writes every worker's credentials and starts no worker.
         let mut scripted = fx.clone();
         for w in &mut scripted.workers {
             w.kind = "scripted".to_string();

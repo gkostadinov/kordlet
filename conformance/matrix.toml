@@ -1,48 +1,26 @@
-# The conformance matrix: which systems under test run which areas, and where the Rust side differs on purpose.
+# The conformance matrix: which areas the system under test runs, and where it differs from v1's recorded expectations
+# on purpose.
 #
-#   cargo xtask conformance --sut rust-controller --area <area>
+#   cargo xtask conformance --sut rust --area <area>
 #
-# `cargo xtask conformance --in-scope` (part of `cargo xtask ci`) runs, for every built system under test, the
-# areas this file lists for it. The areas of the Rust controller are the controller-side ones of build plan P1-24; the
-# areas of the Rust worker arrive with P2-11 and P3-09. The Python oracle runs every area that has scenarios.
+# The system under test is `rust`: the Rust controller with Rust workers. `cargo xtask conformance --in-scope` runs it
+# on every area this file lists for it. The scenarios were written against v1's Python controller and worker, which
+# were the oracle until they left the repository; each scenario's expectations are what v1 did.
 #
 # A `[[flagged-difference]]` is a scenario whose v1 behaviour is itself the defect: the Rust system under test does
 # something else on purpose, so the scenario is not run against it (the runner reports it as skipped, with the
-# reason). `flag` names the `Flag` of `kordlet-types` that will change the behaviour (it is off by default, so the
-# Rust controller still behaves as v1 does until the owner turns it on). An entry with `flag = ""` records a
-# difference that no flag guards yet; the build plan does not allow one to stay, so each such entry needs a flag
-# (or the Rust behaviour needs to change) before milestone M2.
+# reason). `flag` names the `Flag` of `kordlet-types` that changes the behaviour; an entry with `flag = ""` records a
+# difference that no flag guards. An `[[open-gap]]` is a scenario the Rust system fails today for a known defect:
+# it is skipped and listed in every report until the defect is fixed.
 
 schema = 1
 
-[systems.python]
-# The oracle: every area that has scenarios.
+[systems.rust]
 areas = [
   "core", "leases", "pipeline", "recovery", "scheduler", "board", "publication", "ci", "destination",
   "environments", "brainstorm", "answers", "projects", "management", "auth", "http", "brain", "live",
   "hub_intake", "history", "portability", "worker", "worktrees", "deps", "runtime", "adapters", "evidence",
   "private_history", "release", "services", "hub_bridge",
-]
-
-[systems.rust-controller]
-# The controller side: a Python worker against the Rust controller. `core` holds the cross-cutting scenarios that
-# the other areas do not take.
-areas = [
-  "core", "leases", "pipeline", "recovery", "scheduler", "board", "publication", "ci", "destination",
-  "environments", "brainstorm", "answers", "projects", "management", "auth", "http", "brain", "live",
-  "hub_intake", "history", "portability",
-]
-
-[systems.rust-worker]
-# The worker side: the Rust worker against v1's controller (build plan P2-11).
-areas = [
-  "worker", "worktrees", "deps", "runtime", "adapters", "evidence", "private_history", "hub_bridge",
-]
-
-[systems.rust]
-# Both sides in Rust: the same areas as the Rust worker's.
-areas = [
-  "worker", "worktrees", "deps", "runtime", "adapters", "evidence", "private_history", "hub_bridge",
 ]
 
 # A `[[flag-difference]]` is a scenario whose v1 expectation a flag changes on purpose. In a run with the flag on
@@ -351,8 +329,8 @@ flag = "change_required"
 reason = "the fixture's implementation writes nothing, so with a Rust controller and worker the unchanged base fails as no_source_change instead of being tested and reviewed; the next turn starts as v1's does"
 
 # A `[[flag-only]]` scenario shows a behaviour that exists only behind flags, so v1 has no expectation for it. It runs
-# only against a system with the Rust controller (`systems` narrows that) and only in a run with every flag it names
-# on (`cargo xtask conformance --flags a,b` or `--flags all`); everywhere else it is skipped and reported.
+# only in a run with every flag it names on (`cargo xtask conformance --flags a,b` or `--flags all`); everywhere else
+# it is skipped and reported.
 
 [[flag-only]]
 scenario = "a-merge-whose-answer-was-lost-is-read-back-merged-and-verified"
@@ -380,27 +358,3 @@ scenario = "a-qa-visual-card-captures-reviews-and-completes-on-the-owners-accept
 flags = ["workflow_templates"]
 systems = ["rust"]
 reason = "a qa-visual card runs its template's phases: the Rust worker's capture stage stores screenshot receipts for the head under test, the reviewer gets them, and the owner's acceptance completes the run"
-
-# SCREEN-GUARD-01: the Rust worker starts every agent session not granted computer use with screen control off,
-# through per-session flags (Codex `--disable <feature>` and `-c plugins.<id>.enabled=false`, Claude Code
-# `--no-chrome`); v1 passes none, and no flag guards the difference (the screen guard is always on). The v1 scenario
-# that pins Codex's exact coding commands is not run against the Rust worker, and the Rust scenarios that pin the
-# screen-off flags are not run against v1.
-
-[[flagged-difference]]
-scenario = "a-context-only-opt-out-leaves-the-coding-stage-commands-unchanged"
-systems = ["rust-worker", "rust"]
-flag = ""
-reason = "v1 starts Codex's coding stages with screen control on, so its exact commands carry no `--disable`; the Rust worker adds the screen-off flags to every session not granted computer use, and codex-coding-stages-start-with-screen-control-off checks the same opt-out with them"
-
-[[flagged-difference]]
-scenario = "codex-coding-stages-start-with-screen-control-off"
-systems = ["python"]
-flag = ""
-reason = "v1 has no screen guard: its Codex coding commands carry no screen-off flags"
-
-[[flagged-difference]]
-scenario = "claude-coding-stages-start-with-chrome-off"
-systems = ["python"]
-flag = ""
-reason = "v1 has no screen guard: its Claude Code coding commands carry no `--no-chrome`"

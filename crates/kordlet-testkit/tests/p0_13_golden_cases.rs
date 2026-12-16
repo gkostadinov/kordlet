@@ -1,17 +1,16 @@
 //! The golden cases and the follow-ups of the inventories of work package P0-13.
 //!
-//! `conformance/fixtures/golden/*.json` hold v1's decisions on inputs that no scenario can reach, and
-//! `conformance/inventory/FOLLOW_UPS.md` says what the Rust port still owes: the changes to the fake CLIs that the
-//! orchestrator must apply (D-n) and the packages that port the tests without a scenario. These tests keep both
-//! honest: a golden file must still be what v1 decides, and an inventory reason that promises a follow-up must name
-//! something that exists.
+//! `conformance/fixtures/golden/*.json` hold v1's decisions on inputs that no scenario can reach, recorded while v1
+//! was in the repository, and `conformance/inventory/FOLLOW_UPS.md` says what the Rust port still owes: the changes to
+//! the fake CLIs that the orchestrator must apply (D-n) and the packages that port the tests without a scenario. These
+//! tests keep both honest: a golden file must hold named cases with decisions, and an inventory reason that promises a
+//! follow-up must name something that exists.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::process::Command;
 
 use kordlet_testkit::repo_root;
-use kordlet_testkit::scenario::{Inventory, python_executable};
+use kordlet_testkit::scenario::Inventory;
 use serde_json::Value;
 
 const AREAS: [&str; 4] = ["adapters", "live", "evidence", "private_history"];
@@ -88,22 +87,6 @@ fn package_ids(text: &str) -> BTreeSet<String> {
         }
     }
     out
-}
-
-#[test]
-fn golden_files_are_still_what_v1_decides() {
-    let script = golden_dir().join("golden.py");
-    let output = Command::new(python_executable())
-        .arg(&script)
-        .arg("--check")
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .output()
-        .expect("run golden.py");
-    assert!(
-        output.status.success(),
-        "golden.py --check:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 #[test]

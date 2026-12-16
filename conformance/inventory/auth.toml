@@ -6,10 +6,10 @@
 # `cargo xtask conformance --area auth` runs the TOML scenarios alone until it is changed to run that file too.
 #
 # NOT COVERED: that a session cookie authenticates later requests, and that logout ends a session. v1 checks both
-# (`session_identity(cookie)` and `logout(cookie)` in the two tests below), but the oracle's HTTP relay returns no
-# response headers, so the `Set-Cookie` of a ceremony is never seen. The change belongs to work package P0-05: add
-# `headers: Vec<(String, String)>` to `sut::HttpResponse` (filled by `conformance/python/sut_shim.py`, which returns only
-# the content type today, and by `python_sut.rs`) and let a step's `save` read one header. A step can already send a
+# (`session_identity(cookie)` and `logout(cookie)` in the two tests below), but the runner's `sut::HttpResponse` keeps no
+# response headers, so the `Set-Cookie` of a ceremony is never seen. The change: add `headers: Vec<(String, String)>` to
+# `sut::HttpResponse` (filled by `rust_controller_sut.rs`, which keeps only the content type today) and let a step's
+# `save` read one header. A step can already send a
 # `Cookie` request header, so nothing else is missing; the passkey test file then gets a cookie-authentication and a
 # logout check. Until then sessions are read through the owner's device list only, and only the malformed-or-unknown-cookie
 # half of the cookie rules has a scenario.

@@ -4,8 +4,8 @@ description = """
 No step of this card was granted computer use, so every Claude Code coding turn starts with Claude in Chrome off
 (SCREEN-GUARD-01): the plan, the review and the implementation each carry `--no-chrome`, beside the permission mode and
 tools of their stage (plan mode with read-only tools for the plan and the review, the owner's default of bypassing
-permissions for the implementation), and none turns Chrome on. v1 has no screen guard; the matrix skips this scenario
-for it."""
+permissions for the implementation), and none turns Chrome on. v1 had no screen guard, so no v1 expectation stands
+behind this scenario."""
 guarantees = [9]
 covers = ["swarmhub/adapters.py::build_command"]
 

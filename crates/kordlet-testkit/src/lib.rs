@@ -11,7 +11,6 @@ pub mod fake_router;
 pub mod fake_ssh;
 pub mod fixture_repo;
 pub mod load;
-pub mod python_sut;
 pub mod recorded;
 pub mod rust_controller_sut;
 pub mod rust_worker_sut;
