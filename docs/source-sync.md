@@ -1,17 +1,16 @@
 # Keep branch selection and source commits consistent
 
-Enable source synchronization explicitly in the controller's trusted project
-configuration and each eligible worker's private project enrollment:
+Enable source synchronization explicitly for the project in the controller's
+`kordlet.toml` and in each eligible worker's `worker.toml`:
 
-```json
-{
-  "github_repo": "owner/repository",
-  "source_sync": {
-    "remote": "origin",
-    "branches": ["main", "preview"],
-    "default_branch": "main"
-  }
-}
+```toml
+[projects.demo]
+github_repo = "owner/repository"
+
+[projects.demo.source_sync]
+remote = "origin"
+branches = ["main", "preview"]
+default_branch = "main"
 ```
 
 The repository must already exist on the worker. Its configured `origin` fetch
@@ -50,13 +49,8 @@ normal failure/recovery policy applies. Enrollment does not grant push, merge
 or deployment authorization. Those remain separate trusted project policies.
 
 Projects without `source_sync` retain their existing local `base_ref`/HEAD
-behavior and perform no source fetch. For these legacy projects, a target branch
-continues to describe the publication destination. Offline acceptance fixtures
-do not need synchronization and remain unchanged.
-
-The offline tests exercise real Git fetches, shallow history, ancestry and
-worktrees against local repository fixtures; only GitHub remote identity is
-stubbed. No GitHub credentials or model calls are used.
+behavior and perform no source fetch. For these projects, a target branch
+continues to describe the publication destination.
 
 Git behavior is based on the official [fetch](https://git-scm.com/docs/git-fetch),
 [ref format](https://git-scm.com/docs/git-check-ref-format), and

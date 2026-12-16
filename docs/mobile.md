@@ -115,14 +115,11 @@ signed installer has been produced by this implementation step.
 
 Validated locally: strict TypeScript, Expo lint, twenty-three API/evidence/security
 tests, Expo Doctor (20/20 checks), dependency compatibility checks, and iOS/Android
-Metro/Hermes export. The real TypeScript client was also checked against an
-isolated actual Python controller: Manual To do stayed idle without a run; Auto
-immediately created a planning run; queued jobs had no reported start time; all
-six lanes matched; absent branch metadata stayed unavailable. No worker or paid
-model ran in that API check. The API client never automatically retries mutations
-and reports missing/stale quotas as unknown. Card creation preserves a UUID for the same logical draft across uncertain retries.
-Legacy direct-run submission also preserves its provided idempotency key.
-Account-limit observations and task token counts remain separate.
+Metro/Hermes export. The API client never automatically retries mutations and
+reports missing/stale quotas as unknown. Card creation preserves a UUID for the
+same logical draft across uncertain retries. Legacy direct-run submission also
+preserves its provided idempotency key. Account-limit observations and task token
+counts remain separate.
 
 Run Details shows the controller's actual capture and receipt metadata, including
 machine, source commit and SHA256. Images load only after **View image**. The
@@ -149,11 +146,6 @@ creates new work without erasing the retained run. Imported sessions use **Hide*
 and **Restore**, with no upstream task mutation. The per-task **Automatically fix
 failed PR checks** switch defaults on and is sent as the bounded CI recovery
 policy; it does not bypass verification or publication checks.
-
-Phone-sized browser rendering (390×844) was also verified against the actual
-isolated controller, including Manual draft creation and Auto planning dispatch.
-There were zero page errors. That checks the shared React Native UI and API flow;
-it does not replace real iOS/Android device verification.
 
 Physical-device navigation, keyboard behavior, biometric prompts, native TLS/VPN
 connection, signed builds and push delivery still need real-device verification.

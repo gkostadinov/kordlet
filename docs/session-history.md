@@ -2,11 +2,21 @@
 
 This feature is optional. It needs a conversation archive, a separate local
 service (not part of this repository) that answers read-only requests on
-`http://127.0.0.1:8785` with a reader credential. Enable it on each worker with
-`private_history: {"enabled": true, "token_file": "/private/archive-reader-token",
-"node": "studio-pc"}`. `node` is the machine's name in the archive; it defaults
-to the worker's `machine`. List the same names in the controller's
-`session_history.worker_nodes`, keyed by worker ID.
+`http://127.0.0.1:8785` with a reader credential. Enable it on each worker in
+its `worker.toml`:
+
+```toml
+[private_history]
+enabled = true
+token_file = "/private/archive-reader-token"
+node = "studio-pc"
+```
+
+`node` is the machine's name in the archive. List the same name for each worker
+in the controller's `kordlet.toml` under `[policy.session_history.worker_nodes]`,
+keyed by worker ID. The controller refuses a worker's registration when its
+`node` is missing or differs from that entry, and reads no history for a worker
+that has no entry.
 
 Earlier Codex and Claude sessions can appear in their project's **Done** lane as
 **Imported history · unverified**. This placement organizes historical work; it

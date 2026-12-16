@@ -1,8 +1,7 @@
 # Kordlet v2
 
-Kordlet v2 is a Rust rewrite of the orchestration core. This directory holds its documentation; the code is in the
-Cargo workspace at the repository root. The Python package `swarmhub` is v1 and stays in place, unchanged, until the
-v1 compatibility window closes.
+Kordlet v2 is the Rust orchestration core that replaced v1, a Python controller. This directory holds its
+documentation; the code is in the Cargo workspace at the repository root.
 
 ## Documents
 
@@ -15,13 +14,14 @@ v1 compatibility window closes.
 | [Agents](agents.md) | The agents a worker runs (Claude Code, Codex, Paseo, omp, the API loop) and MCP participants: how to enroll each, and how run modes apply |
 | [Providers](providers.md) | Providers, drivers, attested routes, keys, quota and routing |
 | [Hub compatibility](hub-compat.md) | How Kordlet keeps and takes over the agent-hub v1 contract |
-| [Migration](migration.md) | From the Python controller to the Rust one: sidecar, flip, workers, flags |
+| [Migration](migration.md) | Moving a v1 installation to the Rust controller: import, flip, workers, flags |
 
 ## Layout
 
 | Path | What it holds |
 |---|---|
 | `crates/kordlet-*` | The library crates, the `kordlet` binary (`kordlet-cli`) and the development-only test kit (`kordlet-testkit`) |
+| `hub/`, `web/`, `mobile/` | The hub UI the controller serves at `/` (built into the binary), the web client at `/app/`, and the phone app |
 | `xtask/` | Repository tasks: `cargo xtask ci` and the checks it runs |
 | `conformance/`, `kits/builtin/`, `templates/`, `policy/`, `packaging/`, `examples/` | Scenarios, the built-in kit, workflow templates, policy tables, packaging and example configuration |
 | `frozen.d/`, `tests.d/` | Ratchet fragments, one file per frozen surface and per work package |

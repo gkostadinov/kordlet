@@ -5,13 +5,14 @@ session: assistant messages, reasoning, tool calls with arguments and results,
 file edits, todo lists and trusted test output. The owner can steer a running
 agent and gets an immediate answer to progress questions.
 
-Transcripts are stored only in the controller's private SQLite database. Known
-credential patterns are redacted on the worker and again on the controller.
+Transcripts are stored only in the controller's private transcript database
+(`transcript.db` in its data directory). Known credential patterns are redacted
+on the worker and again on the controller.
 
 ## Transcript entry
 
-Workers normalize Claude `stream-json` and Codex `exec --json` events into one
-shape. Entries are upserted by `(job_id, id)`, so a tool call that starts and
+Workers normalize each harness's events (Claude `stream-json`, Codex
+`exec --json` and the other harnesses' streams) into one shape. Entries are upserted by `(job_id, id)`, so a tool call that starts and
 later completes is one entry whose `status` changes.
 
 ```json
@@ -117,7 +118,8 @@ The worker acknowledges each delivered steer with a transcript entry
 A stage that cannot be steered (trusted commands, no provider session,
 context-only answers) emits
 `{"kind": "system", "id": "steer-<id>", "steer_id": "<id>", "status": "error", "text": "Steering unavailable: <reason>"}`.
-A job accepts at most 10 steering turns.
+A job accepts at most 10 steering turns; with the `steer_limit` flag on,
+`steer_limit` in `[policy]` sets the cap (1 to 100).
 
 `POST /api/v1/workers/<id>/claim` accepts `{"lane": "interactive"}`. That lane
 returns only context-only answer jobs and has its own capacity of one per

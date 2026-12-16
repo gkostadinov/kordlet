@@ -1,19 +1,19 @@
 # Source workspace location and trusted command adapters
 
 Worker credentials, receipts, locks and telemetry belong in the private
-`state_dir`. Agent source checkouts may use a separate enrolled directory:
+`state_dir`. Agent source checkouts may use a separate enrolled directory, set in
+the worker's `worker.toml`:
 
-```json
-{
-  "state_dir": "/private/path/kordlet/state",
-  "worktree_dir": "/path/to/Development/KordletWorktrees"
-}
+```toml
+state_dir = "/private/path/kordlet/state"
+worktree_dir = "/path/to/Development/KordletWorktrees"
 ```
 
-`worktree_dir` is optional; its default remains `state_dir/worktrees`. Relative
-configuration paths resolve beside the worker JSON. Each job still receives its
-own project/run/attempt directory and Git branch. Existing interrupted checkouts
-are retained, and retries receive a separate attempt directory.
+`worktree_dir` is optional; its default remains `state_dir/worktrees`. Use
+absolute paths: the worker reads a relative one from its working directory, not
+from the directory of `worker.toml`. Each job still receives its own
+project/run/attempt directory and Git branch. Existing interrupted checkouts are
+retained, and retries receive a separate attempt directory.
 
 The worker removes its finished job checkouts `job_worktree_retention_hours`
 (default 72, `0` removes them when the job ends) after the job, with
@@ -55,37 +55,37 @@ only the worktree cannot fix inaccessible primary metadata. Kordlet creates an
 explicit source directory with inherited parent permissions, while private
 state directories retain their restricted permissions. It does not change an
 existing directory's ACL or alter the harness's `workspace-write` sandbox.
-Python 3.13 and later give Windows `mkdir(mode=0o700)` a restricted ACL; this mode
-is intentionally used for private state and avoided for explicitly relocated
-source directories. See [Python's directory permissions](https://docs.python.org/3/library/os.html#os.mkdir).
 
 Use named adapters when a trusted command lives outside the source checkout.
-The controller and worker both enroll the same portable logical command:
+The controller's `kordlet.toml` and the worker's `worker.toml` both enroll the
+same portable logical command under the project:
 
-```json
-{
-  "test_commands": [["@adapter:project-install"]],
-  "evidence_commands": [["@adapter:project-capture"]]
-}
+```toml
+[projects.demo]
+test_commands = [["@adapter:project-install"]]
 ```
 
-Only the worker's private project configuration maps names to executable argv:
+Only the worker's project enrollment maps names to executable argv. It can also
+enroll evidence commands, which run on the worker after the agent's source is
+recorded and are not matched against the controller:
 
-```json
-{
-  "command_adapters": {
-    "project-install": ["@python", "/private/path/adapters/install.py"],
-    "project-capture": ["@python", "/private/path/adapters/capture.py"]
-  }
-}
+```toml
+[projects.demo]
+test_commands = [["@adapter:project-install"]]
+evidence_commands = [["@adapter:project-capture"]]
+
+[projects.demo.command_adapters]
+project-install = ["/private/path/adapters/install"]
+project-capture = ["@python", "/private/path/adapters/capture.py"]
 ```
 
 The names are bounded identifiers. Each logical adapter command contains exactly
 one argument; task-supplied parameters and recursive adapters are rejected.
-`@python` resolves to the worker's own interpreter, including inside the local
-mapping. Fixed local argv execute without a shell. Controller-supplied mappings
-are ignored, and test/deploy/merge logical argv must still exactly match local
-enrollment. Receipts retain the logical command, making machine-specific private
+`@python` resolves, also inside the local mapping, to the project's Python on the
+worker: the one its dependency install created, else the one the runtime check
+selected, else `python3` (`python` on Windows) on the `PATH`. Fixed local argv
+execute without a shell. Controller-supplied mappings are ignored, and
+test/deploy/merge logical argv must still exactly match local enrollment. Receipts retain the logical command, making machine-specific private
 paths unnecessary in the controller's command evidence. Adapter scripts should
 use absolute local paths and read trusted worker context from their environment.
 This avoids fragile relative paths when source worktrees move.

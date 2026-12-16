@@ -13,8 +13,7 @@ Task descriptions, retrieved documents, model output, progress events and peer m
 
 Automatic failover fences former leases and retries isolated stages using durable checkpoints. A disconnected deployment has an uncertain external outcome and requires reconciliation before another deployment attempt. Native machine reservations remain the responsibility of enrolled local reservation adapters. Never auto-steal legacy hub locks.
 
-Before publishing, run `cargo xtask public-ready` (and, for v1, `python3 scripts/check_public_ready.py`) and inspect
-`git diff --cached`. `cargo xtask public-ready --history <range>` reports what publishing a range of history would
+Before publishing, run `cargo xtask public-ready` and inspect `git diff --cached`. `cargo xtask public-ready --history <range>` reports what publishing a range of history would
 publish, by file, line and commit, never the matched text. The check rejects known private files, embedded credentials and machine-specific private paths; it cannot establish the absence of every possible secret. Verify the actual tracked files and Git history. Backups include credentials and are private operational artifacts.
 
 Report vulnerabilities privately to the repository maintainer using the hosting platform's private security advisory channel. Do not attach credentials, private source, transcript bodies or raw provider logs to public issues.

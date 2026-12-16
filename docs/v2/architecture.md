@@ -3,8 +3,7 @@
 Kordlet runs human-authorized coding and operations work across your machines and agent harnesses. You describe
 the work as a card; a single controller decides what runs where, workers run agent sessions and trusted commands
 on enrolled machines, and every change of state is written to an append-only journal. This page describes the Rust
-core (v2). The Python package `swarmhub` is v1 and keeps running until its compatibility window closes; see
-[migration](migration.md).
+core (v2), which replaced v1's Python controller; [migration](migration.md) moves a v1 installation over.
 
 ## Processes
 
@@ -101,4 +100,4 @@ pass.
 ## Interaction
 
 All clients use one contract: `/api/v2` with typed commands, idempotency keys and one resumable event stream. See
-[the API](api.md). The v1 API stays served unchanged by a compatibility facade while v1 clients still use it.
+[the API](api.md). The `/api/v1` routes, which the hub UI and the phone app use, are served by `kordlet-compat-v1`.

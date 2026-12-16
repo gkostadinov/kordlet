@@ -1,8 +1,10 @@
 # Existing agent sessions on the board
 
-The Agent Hub is an optional, separate coordination CLI; it is not part of this
-repository. Without `hub` (worker) and `hub_intake` (controller) settings,
-workers take no hub locks and no hub cards appear.
+The Agent Hub is an optional coordination CLI that agent sessions call; see
+[hub compatibility](v2/hub-compat.md) for how Kordlet keeps its contract.
+Without a worker's `hub` settings (in `worker.toml`) and the controller's
+`[policy.hub_intake]` table (in `kordlet.toml`), workers take no hub locks and
+no hub cards appear.
 
 Kordlet can observe tasks already coordinated through the Agent Hub. The original
 Codex, Claude, or other agent session remains responsible for that work. Intake
@@ -27,14 +29,14 @@ requirement. The repository is immutable. Start waits for project readiness;
 **Add to To do** can save a task while setup is unfinished.
 Existing controller fixtures cannot be edited through the managed-project form.
 
-The owner must separately configure intake on the controller. The private
-`hub_intake` configuration includes:
+The owner must separately configure intake on the controller. The
+`[policy.hub_intake]` table includes:
 
 - `enabled`: opt in to observation.
 - `command`: the trusted local Agent Hub CLI prefix, as an argument array.
 - `project_map`: exact Agent Hub project strings mapped to managed Kordlet
   project IDs. These explicit mappings take precedence.
-- Optional `auto_map_projects: true`: match an exact canonical `owner/repository`
+- Optional `auto_map_projects = true`: match an exact canonical `owner/repository`
   against enrolled managed repositories, or match a plain name or Windows/POSIX
   path basename to a uniquely named repository. Comparisons ignore case. The
   default is `false`, which requires an explicit mapping.

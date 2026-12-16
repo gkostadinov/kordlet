@@ -1,11 +1,11 @@
 # Automatic recovery
 
 Managed projects recover automatically within their existing authorization. A
-project with static enrollment can opt in with `recovery: {"enabled": true}` in its private
-controller enrollment. An explicit `enabled: false` disables this policy.
-Private enrollment files belong outside the repository.
+project configured in `kordlet.toml` can opt in with `recovery = { enabled = true }`
+under its `[projects.<id>]` table. An explicit `enabled = false` disables this
+policy. Private configuration files belong outside the repository.
 
-The controller records each recovery decision in local SQLite in the same
+The controller records each recovery decision in its journal in the same
 transaction as the job transition. Repeated completion requests and controller
 restarts cannot apply the same decision twice. A wait retains its first deadline
 and is reconsidered when eligible workers or other facts change.
@@ -92,8 +92,8 @@ waiting on checks is a known pending outcome, so deferred publication can poll i
 every 120 seconds for at most 90 polls or three hours. It preserves the original
 PR, tested source, first wait and deadline across restarts; it does not spend the
 code-repair budget or start another implementation. Exhausting that wait leaves
-the task unfinished with a recorded reason. See [publication](github-publication.md)
-for adapter enrollment and exact proof requirements.
+the task unfinished with a recorded reason. See [Kanban](kanban.md#done-means-the-configured-completion-action-succeeded)
+for publication enrollment and its proof requirements.
 
 Recovery never guesses whether an external operation succeeded. An owner can
 reconcile a known interrupted publication by reading its exact PR first; this is
@@ -101,7 +101,7 @@ separate from general stage retry and cannot authorize a new PR or different
 source. After the automatic publication budget expires, a fresh controller read
 that confirms the PR is already merged permits one owner-requested verification
 attempt within 300 seconds. This does not renew the poll budget, and Done still
-requires the enrolled helper's exact merged-tree proof. Invalid configuration, revoked scope,
+requires the worker's exact merged-tree proof. Invalid configuration, revoked scope,
 unverified source, exhausted budgets and unresolved execution outcomes display
 **Needs your attention** with the recorded reason. Stop and Pause retain their
 meaning during recovery.
@@ -120,14 +120,8 @@ reason codes and a requirements digest, never an environment dump.
 
 The worker uses existing tools from enrolled or recognized runtime locations.
 It does not download arbitrary runtimes, change account authentication, edit
-shell profiles or weaken project pins. Static worker projects can opt in with
-private `runtime_preflight: {"enabled": true}` settings. Unsupported provisioning
+shell profiles or weaken project pins. Managed projects run this check by
+default; a project enrolled in a worker's `worker.toml` opts in with
+`runtime_preflight = { enabled = true }` under its `[projects.<id>]` table (or
+for every project with a top-level `runtime_preflight`). Unsupported provisioning
 requires an explicit trusted installation adapter or owner setup.
-
-## Verification
-
-Policy tests cover budgets, authorization, Manual lanes, stale cycles, private
-history, finite waits and exact checkpoints. Integration tests use isolated Git
-repositories, real CLI fixture processes, actual trusted checks, HTTP worker
-traffic and reopened SQLite state. Deterministic CLI fixtures test orchestration;
-they do not claim model quality or native application validation.

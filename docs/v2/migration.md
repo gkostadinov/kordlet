@@ -1,8 +1,9 @@
 # Migration from v1
 
-The Rust controller takes over from the Python controller without stopping the work and without changing any
-client. v1's API is served unchanged by the compatibility facade, so the v1 web client, mobile app, workers and
-brain bridge keep working against the Rust controller throughout.
+The Rust controller takes over from an installation of v1, the Python controller, without stopping the work and
+without changing any client. v1's code is no longer in this repository; the installation brings its own. v1's API is
+served unchanged by `kordlet-compat-v1`, so the hub UI, the mobile app, v1's workers and its brain bridge keep working
+against the Rust controller throughout.
 
 ## 1. Sidecar
 
@@ -75,8 +76,8 @@ the owner can accept it, with a passkey, on the web or mobile app; an agent can 
 command with the same reason within 15 minutes of the acceptance then journals `system.compat_window_closed` and sets
 `compat_window_open` to `false` in one transaction, spending the approval. From then on retention prunes, build mode
 ends, the v1 mirror is no longer rebuilt, `kordlet admin handback` is refused, and the plaintext lease-token vault is
-wiped while the v1 claim route stops writing to it. The `/api/v1` facade stays until the release that removes the v1
-code.
+wiped while the v1 claim route stops writing to it. The `/api/v1` routes stay: the hub UI, the phone app and the
+workers use them.
 
 Transcripts stay in full after the close too, unless the owner sets `[retention] transcripts =
 "compact_after_days:<n>"` in `kordlet.toml`. Then the controller compacts, in bounded passes, the entries of runs that

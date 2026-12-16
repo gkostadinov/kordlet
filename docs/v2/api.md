@@ -1,8 +1,8 @@
 # API
 
 Every client (web, mobile, CLI, MCP) uses one contract: `/api/v2`. The typed routes are described in
-[`openapi.json`](openapi.json), generated from the code and checked for drift by `cargo xtask gen --check`. The v1
-API (`/api/v1`) stays served unchanged by the compatibility facade while v1 clients use it; see
+[`openapi.json`](openapi.json), generated from the code and checked for drift by `cargo xtask gen --check`. The
+`/api/v1` routes, which the hub UI and the phone app use, are served by `kordlet-compat-v1`; see
 [`CONTRACT.md`](../../CONTRACT.md).
 
 ## Conventions

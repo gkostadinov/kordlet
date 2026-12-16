@@ -186,18 +186,18 @@ is done when it is green. The crates, their dependency order and the ratchets ar
 [Overview](docs/v2/README.md) · [Agents](docs/v2/agents.md) · [Architecture](docs/v2/architecture.md) ·
 [Security](docs/v2/security.md) · [Configuration](docs/v2/configuration.md) ([every key](docs/v2/configuration-reference.md)) ·
 [API, stream and MCP](docs/v2/api.md) · [Providers](docs/v2/providers.md) ·
-[Hub compatibility](docs/v2/hub-compat.md) · [Migration from v1](docs/v2/migration.md) · [Security policy](SECURITY.md)
+[Hub compatibility](docs/v2/hub-compat.md) · [Migration from v1](docs/v2/migration.md) ·
+[Mobile companion](docs/mobile.md) · [Security policy](SECURITY.md)
 
-### v1
-
-The Python package `swarmhub` is Kordlet v1. It stays in this repository, unchanged, until the v1 compatibility
-window closes; the Rust controller serves v1's API through a compatibility facade meanwhile, and
-[migration](docs/v2/migration.md) moves a v1 installation over without stopping the work. The v1 guides:
-[architecture](docs/architecture.md) · [Kanban API](docs/kanban.md) · [live feed](docs/live.md) ·
-[environments](docs/environments.md) · [brainstorming](docs/brainstorming.md) · [sessions](docs/sessions.md) ·
-[external brains](docs/external-brains.md) · [passkeys](docs/auth.md) · [recovery](docs/recovery.md).
+Guides: [execution boundaries](docs/architecture.md) · [board and card API](docs/kanban.md) ·
+[brainstorming](docs/brainstorming.md) · [live feed and steering](docs/live.md) · [environments](docs/environments.md) ·
+[recovery](docs/recovery.md) · [owner repair](docs/operator-repair.md) · [Trash](docs/task-lifecycle.md) ·
+[source sync](docs/source-sync.md) · [workspaces](docs/workspaces.md) · [worker sessions](docs/sessions.md) ·
+[session history](docs/session-history.md) · [agent hub intake](docs/agent-hub-intake.md) ·
+[external brains](docs/external-brains.md) · [routers](docs/router.md) · [passkeys](docs/auth.md) ·
+[interface review](docs/design-review.md)
 
 ## Licence
 
 The Rust workspace and the web client are `MIT OR Apache-2.0` ([LICENSE](LICENSE), [LICENSE-APACHE](LICENSE-APACHE));
-v1 is MIT.
+the hub UI in `hub/`, which came from v1, is MIT.

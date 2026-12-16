@@ -19,46 +19,40 @@ swapped for an alias either, since the alias would resolve to that provider's ow
 questions keep the owner's profile. The step records what changed as `auto_profile`, each step on the card
 shows the model and effort it ran with (marked `(auto)` when the router chose them), and `route.selected`
 keeps every question's options, choice, confidence and token use. A plan step is asked by the machine the
-plan policy picked, so no other machine's claim waits on it. Set `choose_profile = false` in the `router`
-section to keep the owner's profile for every step.
+plan policy picked, so no other machine's claim waits on it. Set `choose_profile = false` in `[policy.router]`
+to keep the owner's profile for every step.
 
 ## Switch by changing one endpoint
 
-Use `router` in the private controller config. Legacy `jev` settings still work;
-when both exist, `router` takes precedence. Bind each endpoint's credentials,
-model and context settings once, then change only `router.endpoint` and restart
-the controller to compare providers:
+Use the `[policy.router]` table of the controller's `kordlet.toml`. A legacy
+`[policy.jev]` table still works; when both exist, `router` takes precedence.
+Bind each endpoint's credentials, model and context settings once, then change
+only `endpoint` and restart the controller to compare providers:
 
-```json
-{
-  "router": {
-    "enabled": true,
-    "endpoint": "https://api.typesafe.ai/v1/systemone",
-    "min_confidence": 0.65,
-    "timeout_s": 15,
-    "endpoint_options": {
-      "https://api.typesafe.ai/v1/systemone": {
-        "name": "jev",
-        "model": "jev-1.14.0",
-        "key_file": "/private/path/jev.key"
-      },
-      "http://127.0.0.1:8000/v1/systemone": {
-        "name": "laya",
-        "model": "multilingual",
-        "key_file": null,
-        "request_options": {"max_len": 8192, "head_max_len": 2048}
-      }
-    }
-  }
-}
+```toml
+[policy.router]
+enabled = true
+endpoint = "https://api.typesafe.ai/v1/systemone"
+min_confidence = 0.65
+timeout_s = 15
+
+[policy.router.endpoint_options."https://api.typesafe.ai/v1/systemone"]
+name = "jev"
+model = "jev-1.14.0"
+key_file = "/private/path/jev.key"
+
+[policy.router.endpoint_options."http://127.0.0.1:8000/v1/systemone"]
+name = "laya"
+model = "multilingual"
+request_options = { max_len = 8192, head_max_len = 2048 }
 ```
 
-The Laya entry can instead reference its own private key file when the inference
-server requires authentication. Endpoint settings prevent the Jev key from being
-reused for another backend. Secret files must be regular files owned by the
+The Laya entry sends no key because it is on loopback; it can instead reference
+its own private `key_file` when the inference server requires authentication.
+Endpoint settings prevent the Jev key from being reused for another backend. Secret files must be regular files owned by the
 current user with no group/world access on POSIX. No credentials belong in URLs,
 source, traces or shared storage. Non-loopback HTTP requires the explicit trusted config
-setting `allow_http: true`; use HTTPS across machines. Redirects are refused.
+setting `allow_http = true`; use HTTPS across machines. Redirects are refused.
 
 `request_options` supports only `max_len`, `head_max_len`, `lang` and `task`.
 Those are optional Laya controls, scoped to its endpoint here; they are not sent
@@ -118,55 +112,9 @@ A single eligible worker skips inference. Disabled routing, provider failures,
 malformed results, uncertainty and truncation choose a deterministic eligible
 worker; reasons needing escalation begin `escalation_required:`. This fallback
 does not expand worker permissions. No unvalidated provider option is executed.
-Transient `429`, `503` and `529` responses receive at most one capped retry.
-
-## Measure performance and accuracy
-
-`python3 -m swarmhub.router_eval cases.jsonl` replays recorded responses without
-network access. Each JSONL case contains:
-
-```json
-{
-  "id": "mac-build",
-  "job": {"title": "Build macOS app", "harness": "codex"},
-  "workers": [
-    {"id": "mac", "machine": "macbook", "harnesses": ["codex"]},
-    {"id": "vm", "machine": "ubuntu", "harnesses": ["codex"]}
-  ],
-  "expected_worker_id": "mac",
-  "expected_harness": "codex",
-  "responses": {
-    "jev": {"response": {}, "latency_ms": 120},
-    "laya": {"response": {}, "latency_ms": 35}
-  }
-}
-```
-
-Replace each empty `response` with that backend's recorded System One response.
-This is a format example, not a benchmark. Candidate keys `w000`, `w001`, etc.
-are assigned in worker ID/harness sort order, so record the response for exactly
-the listed worker set. Prefer representative labeled cases with clear eligibility
-and varied platforms, workload sizes, worker capacity and ambiguity.
-
-Reports separate overall selected accuracy (including deterministic fallback)
-from accepted model accuracy and coverage. They also include multiclass Brier
-score, fallback counts, token use and mean/p50/p95 latency. Recorded replay
-latency is reported as such; replay CPU time is not inference performance. Use
-`--details` for bounded per-case decisions.
-
-For an explicitly requested live comparison, provide a private JSON object
-mapping backend labels to complete router settings and pass `--live`:
-
-```sh
-python3 -m swarmhub.router_eval cases.jsonl --profiles /private/path/backends.json --live --details
-```
-
-Live mode queries every listed backend per case, can incur charges, and never
-launches workers or deploys anything. It measures client wall time. Keep cold
-and warm runs separate and report sample size; no provider is declared better
-until held-out tasks have been measured. Calibration testing requires correct
-human labels and enough independent examples; the synthetic tests shipped with
-this project verify measurement behavior only.
+Each call may take `timeout_s` (1 to 30 seconds), and one choice takes at most
+15 seconds in all. Transient `429`, `503` and `529` responses receive at most one
+capped retry.
 
 Primary references inspected October 24, 2026:
 

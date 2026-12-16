@@ -18,19 +18,14 @@ Create a private client JSON outside the source tree and shared storage:
 
 The key file contains a Kordlet brain token, with mode `0600` on POSIX.
 Do not put the value in the client config, MCP arguments, prompts or URLs.
-Enroll its file in the controller's private config using only the projects and
+Enroll its file in the controller's `kordlet.toml` using only the projects and
 scopes this brain needs:
 
-```json
-{
-  "brain_tokens": {
-    "personal-codex": {
-      "token_file": "/private/path/brain.key",
-      "projects": ["demo"],
-      "scopes": ["runs:create", "runs:read", "runs:message", "usage:read"]
-    }
-  }
-}
+```toml
+[brains.personal-codex]
+token_file = "/private/path/brain.key"
+projects = ["demo"]
+scopes = ["runs:create", "runs:read", "runs:message", "usage:read"]
 ```
 
 Add `nodes:manage` when the human also authorizes this session to enroll,
@@ -47,12 +42,14 @@ publication, including when its execution mode changes.
 Register this command as a stdio MCP server in the chosen harness:
 
 ```sh
-python3 -m swarmhub.brain_mcp --config /private/path/brain-client.json
+kordlet mcp --config /private/path/brain-client.json
 ```
 
-Use the absolute Python executable from an environment where Kordlet is
-installed. The process speaks newline-delimited JSON-RPC on stdin/stdout and
-negotiates MCP `2024-11-05` or `2025-03-26`; startup and errors never print a token.
+Use the absolute path of the `kordlet` binary. Without `--profile`, it serves the
+`brain-v1` tools described here; `--profile kordlet` serves the participant tools
+instead (see [the v2 API](v2/api.md#mcp)). The process speaks newline-delimited
+JSON-RPC on stdin/stdout and negotiates MCP `2024-11-05` or `2025-03-26`; startup
+and errors never print a token.
 The bridge supports `initialize`, `notifications/initialized`, `ping`,
 `tools/list`, and `tools/call`. It exposes no shell, file-reading or arbitrary
 HTTP tool. Remote controllers require HTTPS or a local SSH tunnel by default.
@@ -177,10 +174,9 @@ evidence. See [Task lifecycle](task-lifecycle.md).
 
 ## Account quota observations
 
-`swarmhub.usage.collect(harnesses)` gathers bounded read-only observations for
-configured local harnesses. Worker integration should cache these readings and
-refresh them periodically outside the lease heartbeat critical path. Each
-provider read has a 15-second budget. Workers send normalized observations to
+Workers gather bounded read-only observations for their configured local
+harnesses, cache them and refresh them periodically outside the lease heartbeat
+critical path. Each provider read has a 15-second budget. Workers send normalized observations to
 the controller; they do not forward raw account responses.
 
 For Codex the collector launches the configured executable's app-server, sends
@@ -218,19 +214,20 @@ account interface:
 }
 ```
 
-Configure an argument array in the harness's private worker settings, for example
-`"usage_command": ["/private/path/approved-quota-helper"]`. Commands execute
-without a shell, with bounded output/time and no credentials in arguments. Swarm
-Hub validates and copies only the quota fields. A collector failure, missing
+Configure an argument array in the harness's table of the worker's `worker.toml`,
+for example `usage_command = ["/private/path/approved-quota-helper"]` under
+`[harnesses.claude]`. Commands execute without a shell, with bounded output/time
+and no credentials in arguments. Kordlet validates and copies only the quota
+fields. A collector failure, missing
 window, malformed metric, unsupported authentication mode or unavailable
 provider remains explicitly unavailable. Null reset/window metadata stays null.
-Set `usage_enabled: false` to disable collection for a harness.
+Set `usage_enabled = false` to disable collection for a harness.
 
 Observations include an explicit `fresh_until` timestamp, at most fifteen
 minutes after observation and no later than the reported reset. A failed idle
 poll cannot erase or refresh a valid stream reading. Expired readings become
-unavailable. `enabled: false` disables a harness executor in its private worker
-enrollment; `unavailable_reason: "login_required"` can retain an honest account
+unavailable. `enabled = false` disables a harness executor in its worker
+enrollment; `unavailable_reason = "login_required"` can retain an honest account
 status while its owner renews authentication.
 
 These observations measure account quota windows. Per-job token counts and

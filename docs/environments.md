@@ -6,30 +6,25 @@ When staging reports a healthy revision, the hub asks you to approve
 production. Nothing reaches production without your tap or your own chat
 request.
 
-```json
-{
-  "environments": {
-    "staging": {
-      "auto": true,
-      "deploy_commands": [["/opt/deploy/web-app", "staging"]],
-      "health_url": "https://staging.example.com/health",
-      "health_commit_field": "revision",
-      "deploy_worker": "ubuntu-worker"
-    },
-    "production": {
-      "approval": true,
-      "deploy_commands": [["/opt/deploy/web-app", "production"]],
-      "health_url": "https://example.com/health",
-      "health_commit_field": "revision",
-      "deploy_worker": "ubuntu-worker"
-    }
-  }
-}
+```toml
+[projects.web-app.environments.staging]
+auto = true
+deploy_commands = [["/opt/deploy/web-app", "staging"]]
+health_url = "https://staging.example.com/health"
+health_commit_field = "revision"
+deploy_worker = "ubuntu-worker"
+
+[projects.web-app.environments.production]
+approval = true
+deploy_commands = [["/opt/deploy/web-app", "production"]]
+health_url = "https://example.com/health"
+health_commit_field = "revision"
+deploy_worker = "ubuntu-worker"
 ```
 
-Enroll the same `environments` block in the controller's project and in the
-deploying worker's local project enrollment. The worker runs only commands that
-match both. `approval` defaults to `true` for `production` and `false` for any
+Enroll the same environments under the project in the controller's
+`kordlet.toml` and under the same project in the deploying worker's
+`worker.toml`. The worker runs only commands that match both. `approval` defaults to `true` for `production` and `false` for any
 other environment.
 
 ## Asking for a deploy

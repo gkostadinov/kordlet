@@ -27,8 +27,8 @@ are ephemeral and have no resume command. They do not revive a cleaned-up test
 checkout, alter the original result or claim that a new verification ran.
 
 A worker can privately withhold this capability for one harness by setting
-`harnesses.codex.context_only_enabled` to `false` in its enrolled worker
-configuration (the same setting is available for Claude). The default is `true`;
+`context_only_enabled = false` under `[harnesses.codex]` in its `worker.toml`
+(the same setting is available for Claude). The default is `true`;
 non-boolean values withhold context-only capability. This opt-out skips the
 capability probe and leaves normal planning, implementation and review enabled.
 Use it when an installed CLI cannot run with every required context-only
@@ -49,15 +49,18 @@ for the installed harness’s supported UI and CLI behavior.
 By default each job runs in the worker's own worktree, so the Codex app and
 Claude Desktop each list it as a separate project. Those worktrees are removed
 `job_worktree_retention_hours` (default 72) after the job; see
-[workspaces](workspaces.md). Set `"app_projects": true`
-in a worker's config to file sessions under the project you already have open
-in those apps for the same repository:
+[workspaces](workspaces.md). To file a project's sessions under the checkout you
+already have open in those apps, name that checkout in the project's table of the
+worker's `worker.toml`:
 
-- The worker finds your checkout of the repository on that machine from the
-  Codex app's saved projects and Claude Desktop's sessions, matching the
-  `origin` URL. It accepts only a main checkout, never a linked worktree. Set
-  `app_project_root` per project to choose it explicitly, or `false` to opt one
-  project out.
+```toml
+[projects.demo]
+app_project_root = "/path/to/your/checkout"
+```
+
+- The path must be absolute and name a main checkout of the same repository,
+  never a symlink or a linked worktree; otherwise the job runs in the worker's
+  own worktree as usual.
 - **Claude:** the job runs in `<checkout>/.claude/worktrees/kordlet-<job>-attempt-N`
   (`git worktree add --detach --lock`). Claude Desktop files sessions there
   under your project. This is used only where `.claude/worktrees` is already

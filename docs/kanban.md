@@ -178,7 +178,7 @@ shows which files each step received.
 
 ## Real branch metadata, local credentials
 
-The controller accepts trusted `github_repo: "owner/repo"` and optional
+The controller accepts trusted `github_repo = "owner/repo"` and optional
 `github_token_file` on the project. A configured private scoped token uses fixed
 HTTPS GitHub API calls with redirects disabled. No repository/host/token can be
 supplied by card text. A local authenticated `gh api` read-only adapter is also
@@ -214,8 +214,10 @@ card instead of silently changing its outcome.
 
 An isolated acceptance project should explicitly enroll:
 
-```json
-{"completion_action":"verify","merge_policy":"never"}
+```toml
+[projects.acceptance]
+completion_action = "verify"
+merge_policy = "never"
 ```
 
 Verification-only completion never merges or deploys and does not require
@@ -227,16 +229,15 @@ as soon as independent review succeeds.
 
 A normal code project can enroll protected merging:
 
-```json
-{
-  "completion_action": "merge",
-  "merge_enabled": true,
-  "auto_merge": false,
-  "merge_policy": "protected_pr",
-  "github_repo": "owner/repository",
-  "merge_branches": ["approved-target"],
-  "merge_commands": [["/absolute/path/to/trusted-merge-helper"]]
-}
+```toml
+[projects.demo]
+completion_action = "merge"
+merge_enabled = true
+auto_merge = false
+merge_policy = "protected_pr"
+github_repo = "owner/repository"
+merge_branches = ["approved-target"]
+merge_commands = [["/absolute/path/to/trusted-merge-helper"]]
 ```
 
 `merge_enabled` permits an explicit manual Done request. `auto_merge: true` also
@@ -244,14 +245,19 @@ permits Auto cards to request that terminal action. Controller and worker
 policy, repository and enrolled commands must agree. Card terminal permission
 caps still apply; switching to Auto cannot grant publication authority.
 
-The trusted helper must preserve normal PR protection, use the exact verified
-head, and fail or wait when the target base changes. It must not use a bypass,
-force push or silent rebase. If the source changes, it needs new tests and review.
-For `protected_pr`, the worker independently calls the GitHub API after the helper
-and verifies that the PR is actually merged from the expected head into the
-expected target. A queued merge, helper claim, wrong head or unavailable API is
-insufficient. The controller requires successful enrolled commands and the
-matching Git/PR receipt, including `pr_number`, canonical `pr_url`, and
+For a project with `github_repo`, the worker publishes through Kordlet's own
+GitHub adapter; the enrolled `merge_commands` must still match on controller and
+worker, and the adapter reads its options (`--allow-unprotected`,
+`--defer-pending`, `--wait-seconds`) from them. A project without a GitHub
+repository runs its enrolled commands instead, and they must leave a bounded
+merge receipt. Publication preserves normal PR protection, uses the exact
+verified head, and fails or waits when the target base changes. It never uses a
+bypass, force push or silent rebase. If the source changes, it needs new tests
+and review. For `protected_pr`, the worker independently reads the GitHub API
+after publishing and verifies that the PR is actually merged from the expected
+head into the expected target. A queued merge, a receipt alone, a wrong head or
+an unavailable API is insufficient. The controller requires the matching Git/PR
+receipt, including `pr_number`, canonical `pr_url`, and
 `verified_via: "github_api"`.
 
 For `completion_action: "deploy"`, additionally enroll `auto_deploy`,
