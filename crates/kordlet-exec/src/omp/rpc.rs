@@ -24,6 +24,12 @@
 //! private directory of the session (0700, the file 0600) and starts omp with `--config=<overlay>`, which omp lays
 //! over every other settings layer for that run; the directory is removed when the session ends. An overlay that
 //! cannot be written fails the session before omp starts.
+//!
+//! # Subagents
+//!
+//! omp's own subagents run from its `task` tool. A writing stage whose step may not use them gets the overlay setting
+//! that turns them off (`frames::SUBAGENTS_OFF`, written with the screen-off settings into the same private file); a
+//! read-only stage lists its tools without `task` and its transcript says so when the step allows subagents.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -181,6 +187,8 @@ struct Core {
     token_deltas: bool,
     /// The live text of the entries being written ([`LiveEntries`]).
     live: LiveEntries,
+    /// IDEAS-01: why this session runs without the subagents its step allows; told once, after the session starts.
+    subagents_note: Option<String>,
 }
 
 /// The most entries whose live text is kept at once; the oldest goes first, for good.
@@ -258,6 +266,9 @@ impl Core {
         if !self.started_sent {
             self.started_sent = true;
             self.out.push(ExecEvent::SessionStarted(self.start.clone()));
+            if let Some(note) = self.subagents_note.take() {
+                self.system_entry("subagents", EntryStatus::Ok, &note);
+            }
         }
     }
 
@@ -1042,11 +1053,27 @@ impl Executor for OmpRpc {
             let persistent = STEERABLE_STAGES.contains(&stage.as_str());
             let cwd_text = spec.cwd.to_string_lossy().into_owned();
             // Screen control stays off unless the session was granted computer use and holds the screen lease.
-            let screen_off = if spec.computer_use || cli.screen_features.is_empty() {
+            let mut overlay = String::new();
+            if !(spec.computer_use || cli.screen_features.is_empty()) {
+                overlay.push_str(
+                    &frames::screen_off_overlay(&cli.screen_features)
+                        .ok_or_else(|| code(FailureClass::Env, "preflight_failed"))?,
+                );
+            }
+            // IDEAS-01: a writing stage whose step may not use subagents turns omp's off; a read-only stage has no
+            // subagent tool, and its transcript says so when the step allows them.
+            let task_tool = frames::has_task_tool(&stage, mode);
+            if task_tool && !spec.subagents {
+                overlay.push_str(frames::SUBAGENTS_OFF);
+            }
+            let subagents_note = (spec.subagents_on() && !task_tool).then(|| {
+                crate::contract::subagents_note(
+                    "omp's subagents may change files, so a read-only step runs without them",
+                )
+            });
+            let screen_off = if overlay.is_empty() {
                 None
             } else {
-                let overlay = frames::screen_off_overlay(&cli.screen_features)
-                    .ok_or_else(|| code(FailureClass::Env, "preflight_failed"))?;
                 Some(
                     write_overlay(&self.opts.scratch, &self.opts.entropy, &overlay)
                         .map_err(|_| code(FailureClass::Env, "preflight_failed"))?,
@@ -1114,6 +1141,7 @@ impl Executor for OmpRpc {
                 replacing: false,
                 token_deltas: cfg.token_deltas && stage != "evidence_answer",
                 live: LiveEntries::default(),
+                subagents_note,
             }));
             let ctx = Ctx {
                 runner: self.opts.runner.clone(),

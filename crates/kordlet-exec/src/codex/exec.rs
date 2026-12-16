@@ -174,6 +174,8 @@ pub(crate) struct CodexCore {
     evidence_violation: bool,
     /// Lines over the line cap the runner dropped, across every process of the session (v1 `skipped_lines`).
     skipped_lines: u64,
+    /// IDEAS-01: why this session runs without the subagents its step allows; told once, after the session starts.
+    subagents_note: Option<String>,
 }
 
 impl CodexCore {
@@ -216,6 +218,9 @@ impl CodexCore {
             .into(),
         );
         self.out.push(ExecEvent::SessionStarted(start));
+        if let Some(note) = self.subagents_note.take() {
+            self.system_entry("subagents", EntryStatus::Ok, &note);
+        }
     }
 
     /// Folds the finished turn into the totals and starts a clean one.
@@ -529,6 +534,10 @@ struct Ctx {
     /// COMPUTER-USE-REQUEST-01: the requested level's flags of a session granted computer use
     /// (`ComputerUseSpec::session_args`); empty otherwise.
     level_args: Vec<String>,
+    /// IDEAS-01: the step may use Codex's own subagents (`SessionSpec::subagents_on`).
+    subagents: bool,
+    /// The multi-agent features the installed CLI lists (`probe::listed_features`).
+    subagent_features: Vec<String>,
     stage: String,
     prompt: String,
     model: Option<String>,
@@ -557,6 +566,8 @@ fn build_exec(ctx: &Ctx, resume: Option<&str>) -> Result<Vec<String>, FailureCod
         computer_use: ctx.computer_use,
         screen_features: Some(&ctx.screen_features),
         level_args: &ctx.level_args,
+        subagents: ctx.subagents,
+        subagent_features: &ctx.subagent_features,
     })
     .map_err(|_| code(FailureClass::Env, "preflight_failed"))
 }
@@ -598,6 +609,7 @@ fn supervise(core: &Arc<Mutex<CodexCore>>, ctx: &Ctx, emit: &Emitter, map: &dyn 
                     ctx.computer_use,
                     Some(&ctx.screen_features),
                     &ctx.level_args,
+                    &argv::subagent_flags(ctx.subagents, &ctx.subagent_features, &[]),
                 )),
                 Transport::Exec => build_exec(ctx, resume.as_deref()),
             };
@@ -924,6 +936,18 @@ impl<K: Kind> Executor for CodexDriver<K> {
             } else {
                 probe::screen_features(&cli, &binary, runner)
             };
+            // IDEAS-01: the step's subagents, through the multi-agent feature this CLI lists; a CLI that lists none
+            // runs the step without them, and the transcript says so.
+            let subagents = spec.subagents_on();
+            let listed = probe::listed_features(&cli, &binary, runner, &argv::SUBAGENT_FEATURES);
+            let subagents_note = (subagents && listed.as_ref().is_none_or(Vec::is_empty)).then(|| {
+                crate::contract::subagents_note(if listed.is_none() {
+                    "the Codex CLI's features listing could not be read"
+                } else {
+                    "the installed Codex CLI has no multi-agent feature"
+                })
+            });
+            let subagent_features = listed.unwrap_or_default();
             let native = K::NATIVE
                 && spec.resume.is_none()
                 && probe::transport_for(&cli, &cfg, &stage, &self.opts.env, runner) == "app-server";
@@ -975,6 +999,8 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 computer_use: spec.computer_use,
                 screen_features,
                 level_args,
+                subagents,
+                subagent_features,
                 stage: stage.clone(),
                 prompt: spec.prompt.clone(),
                 model: model.clone(),
@@ -1044,6 +1070,7 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 events_seen: 0,
                 evidence_violation: false,
                 skipped_lines: 0,
+                subagents_note,
             };
             let core = Arc::new(Mutex::new(core));
             let tx = self

@@ -360,7 +360,13 @@ mod tests {
                     }
                 }
                 if computer_use {
-                    assert_eq!(calls[0].len(), 2, "the bare app-server: {:?}", calls[0]);
+                    // IDEAS-01: its only flags are the step's subagents (the listing names `multi_agent`).
+                    assert_eq!(
+                        calls[0][2..],
+                        ["--enable", "multi_agent"],
+                        "the bare app-server: {:?}",
+                        calls[0]
+                    );
                 }
             }
         }
@@ -406,6 +412,74 @@ mod tests {
                     .map(|w| w[1].as_str())
                     .collect();
                 assert_eq!(disabled, expected, "{listing:?}");
+            }
+        }
+
+        /// IDEAS-01: a step that may use subagents turns on the multi-agent feature the listing names; a step that may
+        /// not turns it off; a CLI that lists none runs the step without them and its transcript says so, once.
+        #[tokio::test]
+        async fn subagents_follow_the_listing_and_a_cli_without_them_says_so() {
+            struct Listing(Option<&'static str>);
+            impl ProbeRunner for Listing {
+                fn output(&self, _: &Path, args: &[&str]) -> Option<String> {
+                    if args.first() == Some(&"features") {
+                        return self.0.map(str::to_string);
+                    }
+                    Some("Usage: codex exec\n".to_string())
+                }
+            }
+            let bin = bin_dir();
+            let both = "multi_agent stable true\nmulti_agent_v2 stable true\n";
+            for (listing, subagents, enabled, disabled, note) in [
+                (Some(both), true, vec!["multi_agent_v2"], vec![], false),
+                (Some(both), false, vec![], vec!["multi_agent_v2", "multi_agent"], false),
+                (Some("other stable true\n"), true, vec![], vec![], true),
+                (None, true, vec![], vec![], true),
+                (None, false, vec![], vec![], false),
+            ] {
+                let runner = Arc::new(ScriptedRunner::new([scripted(&recorded("exec-resumed-turn.jsonl"), 0)]));
+                let mut opts = options(bin.path(), runner.clone(), "exec");
+                opts.probes = Arc::new(Listing(listing));
+                let mut exec = CodexExec::new(opts);
+                let mut stream = exec.events();
+                let mut spec = SessionSpec::new("implement", std::env::temp_dir(), "go");
+                spec.subagents = subagents;
+                exec.start(&test_grant(), spec).await.unwrap();
+                let events = drain(&mut exec, &mut stream).await;
+                let argv: Vec<String> = runner.calls()[0]
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                let flagged = |flag: &str| -> Vec<String> {
+                    argv.windows(2)
+                        .filter(|w| w[0] == flag && w[1].starts_with("multi_agent"))
+                        .map(|w| w[1].clone())
+                        .collect()
+                };
+                let case = format!("{listing:?} {subagents}");
+                assert_eq!(flagged("--enable"), enabled, "{case}");
+                assert_eq!(flagged("--disable"), disabled, "{case}");
+                let notes: Vec<_> = events
+                    .iter()
+                    .filter_map(|e| match e {
+                        ExecEvent::Entry(en) if en.id == "subagents" => en.text.clone(),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(notes.len(), usize::from(note), "{case}: {notes:?}");
+                assert!(
+                    notes
+                        .iter()
+                        .all(|t| t.starts_with("This step runs without subagents: ")),
+                    "{notes:?}"
+                );
+                let started = events.iter().position(|e| matches!(e, ExecEvent::SessionStarted(_)));
+                let noted = events
+                    .iter()
+                    .position(|e| matches!(e, ExecEvent::Entry(en) if en.id == "subagents"));
+                if note {
+                    assert!(started < noted, "{case}: told after the session starts");
+                }
             }
         }
 

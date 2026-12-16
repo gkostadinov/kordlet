@@ -85,6 +85,49 @@ real dependencies, and make tasks that edit the same file (shared docs, styles, 
 pub const PLAN_SHAPE_SINGLE: &str = "Return ONE task with a complete prompt: one agent implements the whole request and \
 runs its own subagents in parallel for independent parts. That is faster than separate steps, which each wait for a \
 machine and set up a checkout, and whose changes to shared files then need combining. ";
+/// IDEAS-01: the paragraph an implement step's task ends with when the step may use its harness's own subagents
+/// ([`implement_task`]); a step that may not gets none. It goes into the task value rather than a template field, so
+/// every kit's implement template, a promoted variant's included, places it where it places the task.
+pub const IMPLEMENT_SUBAGENTS: &str = "\n\nSplit independent parts of this task across your own subagents: give each \
+part to a subagent working in this same worktree, with its own files that no other part edits. Then integrate their \
+work and check it (the parts fit together, the project's checks pass) before you finish.";
+
+/// IDEAS-01: whether a run's steps may use their harness's own subagents: the run's `subagents` (its card's or its
+/// idea's copy), else the project's `publication.subagents`, else on (`docs/v2/ideas.md`, Subagents).
+pub fn run_subagents(run: &Map<String, Value>, project: &Value) -> bool {
+    [g(run, "subagents"), gv(gv(project, "publication"), "subagents")]
+        .into_iter()
+        .find_map(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// IDEAS-01: whether a run's agent steps may use their harness's own subagents: the run's own `subagents`, else its
+/// card's idea, its brainstorm and its project ([`crate::ideas::step_subagents`]); on unless one says off.
+pub fn subagents_allowed(view: &dyn View, run: &Map<String, Value>, project: &Value) -> bool {
+    g(run, "subagents")
+        .as_bool()
+        .or_else(|| crate::ideas::step_subagents(view, project, run))
+        .unwrap_or(true)
+}
+
+/// [`implement_task`] with the run's idea and brainstorm read too ([`subagents_allowed`]).
+pub fn implement_task_in(view: &dyn View, task: &str, run: &Map<String, Value>, project: &Value) -> String {
+    if subagents_allowed(view, run, project) {
+        format!("{task}{IMPLEMENT_SUBAGENTS}")
+    } else {
+        task.to_string()
+    }
+}
+
+/// The `task` of an implement prompt: the plan's task, then [`IMPLEMENT_SUBAGENTS`] when the run's steps may use
+/// their harness's own subagents.
+pub fn implement_task(task: &str, run: &Map<String, Value>, project: &Value) -> String {
+    if run_subagents(run, project) {
+        format!("{task}{IMPLEMENT_SUBAGENTS}")
+    } else {
+        task.to_string()
+    }
+}
 
 static NULL: Value = Value::Null;
 
@@ -913,12 +956,11 @@ pub fn job(
             doc.insert("computer_use".into(), Value::Bool(true));
         }
     }
-    // IDEAS-01: whether the step may use its harness's own subagents (the idea of the run's card, else its
-    // brainstorm, else the project; on unless one says off).
-    doc.insert(
-        "subagents".into(),
-        Value::Bool(crate::ideas::step_subagents(ctx.view, &p, &run.cur).unwrap_or(true)),
-    );
+    // IDEAS-01: a run whose agent steps may not use subagents ([`subagents_allowed`]) tells each agent step so; a step
+    // without the field may use them, so every other step stays as it was.
+    if !matches!(stage, "merge" | "deploy") && !subagents_allowed(ctx.view, &run.cur, &p) {
+        doc.insert("subagents".into(), Value::Bool(false));
+    }
     let mut row = Row::new(step::KIND, doc);
     row.put(out);
     event(
@@ -1537,7 +1579,7 @@ pub fn try_advance(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<NewE
                     &run_row.cur,
                     text(g(task, "harness")),
                     &PromptVars::ImplementTask(ImplementTaskVars {
-                        task: text(g(task, "prompt")).to_string(),
+                        task: implement_task_in(ctx.view, text(g(task, "prompt")), &run_row.cur, &p),
                     }),
                 );
                 let prompt = rendered.text;
@@ -3041,6 +3083,52 @@ mod tests {
     use super::testing::*;
     use super::*;
 
+    // IDEAS-01: an implement step's task ends with the subagents paragraph unless the run, or else its project's
+    // publication, turns subagents off; the run's own value wins.
+    #[test]
+    fn an_implement_task_asks_for_subagents_unless_the_run_or_project_turns_them_off() {
+        let run = |v: Value| v.as_object().cloned().unwrap_or_default();
+        let with = format!("Add the page.{IMPLEMENT_SUBAGENTS}");
+        assert_eq!(implement_task("Add the page.", &run(json!({})), &json!({})), with);
+        let off = json!({"publication": {"subagents": false}});
+        assert_eq!(implement_task("Add the page.", &run(json!({})), &off), "Add the page.");
+        assert_eq!(
+            implement_task("Add the page.", &run(json!({"subagents": true})), &off),
+            with
+        );
+        assert_eq!(
+            implement_task("Add the page.", &run(json!({"subagents": false})), &json!({})),
+            "Add the page."
+        );
+        assert!(run_subagents(
+            &run(json!({"subagents": "no"})),
+            &json!({"publication": {"subagents": "no"}})
+        ));
+        assert!(IMPLEMENT_SUBAGENTS.starts_with("\n\nSplit independent parts"));
+    }
+
+    // IDEAS-01: a run whose subagents are off marks every agent step it queues `subagents: false`, and its implement
+    // task has no subagents paragraph; a run with them on leaves its steps without the field.
+    #[test]
+    fn a_run_without_subagents_tells_its_steps() {
+        let mut world = World::new();
+        let on = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        assert!(world.step_of(&on, "plan").to_v1().get("subagents").is_none());
+        world.plan(&on, one_task());
+        assert!(world.step_of(&on, "implement").to_v1().get("subagents").is_none());
+        let publication = world.project_mut().entry("publication").or_insert(json!({}));
+        publication["subagents"] = json!(false);
+        let off = world.submit(json!({"idempotency_key": "two"})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(world.step_of(&off, "plan").to_v1()["subagents"], json!(false));
+        world.plan(&off, one_task());
+        let step = world.step_of(&off, "implement");
+        assert_eq!(step.to_v1()["subagents"], json!(false));
+        assert_eq!(step.prompt.as_deref(), Some("Implement CSV"));
+    }
+
     // A replan supersedes the replaced plan's implementations in the same cycle (`recovery::wrapper`): Test starts once
     // the implementations that still count succeeded, and depends on those alone.
     #[test]
@@ -3096,7 +3184,10 @@ mod tests {
         assert_eq!(state.summary.as_deref(), Some("CSV export"));
         assert_eq!(state.base_commit.as_deref(), Some(A40));
         let code = world.step_of(&run_id, "implement");
-        assert_eq!(code.prompt.as_deref(), Some("Implement CSV"));
+        assert_eq!(
+            code.prompt.as_deref(),
+            Some(format!("Implement CSV{IMPLEMENT_SUBAGENTS}").as_str())
+        );
         assert_eq!(code.title.as_deref(), Some("CSV"));
         world.finish(code.id(), json!({"ok": true, "summary": "CSV implemented"}));
         let test = world.step_of(&run_id, "test");
@@ -3410,7 +3501,10 @@ mod tests {
         let planner = world.step_of(&run_id, "plan");
         assert_eq!(planner.status(), Some(StepStatus::Succeeded));
         assert_eq!(planner.external.get(), Some(&true));
-        assert_eq!(world.step_of(&run_id, "implement").prompt.as_deref(), Some("Do x"));
+        assert_eq!(
+            world.step_of(&run_id, "implement").prompt.as_deref(),
+            Some(format!("Do x{IMPLEMENT_SUBAGENTS}").as_str())
+        );
     }
 
     #[test]

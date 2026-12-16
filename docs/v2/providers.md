@@ -74,6 +74,26 @@ An agent whose approvals happen outside Kordlet (an executor that asks its owner
 configured on the worker's harness with `approvals = "external"`. Kordlet then never answers such an approval on the
 owner's behalf and records none.
 
+### Native subagents
+
+A step may use its harness's own subagents unless its job says `"subagents": false` (the run's, else the project's
+`publication.subagents`, default on; `docs/v2/ideas.md`, Subagents). A brainstorm and a context-only answer never get
+them. Each driver uses its CLI's own switch:
+
+| Driver | Subagents on | Subagents off |
+|---|---|---|
+| `claude-cli` | A plan and a review get `Task` beside their read-only tools (`--tools Read,Grep,Glob,Task`); the session's plan mode and tool list bind the subagents too. Writing stages have `Task` already. | `--disallowedTools Task` on a stage that would have it. |
+| `codex-appserver`, `codex-exec` | `--enable multi_agent_v2` (or `multi_agent` on an older CLI), only when `codex features list` names it. The session's sandbox binds the subagents. | `--disable` for each listed multi-agent feature. |
+| `omp-rpc` | A writing stage keeps omp's own setting (its `task` tool). A read-only stage lists its tools without `task`, because omp's bundled subagents may change files. | The session's private settings overlay adds `task.maxRecursionDepth: 0`. |
+| `paseo-bridge` | The agent Paseo runs keeps its own setting; Kordlet does not switch it. | Not switched. |
+| `api-loop` | None: Kordlet's own loop has no subagents. | None. |
+
+A session whose step allows subagents but whose CLI has none for that stage (a Codex CLI that lists no multi-agent
+feature or whose listing cannot be read, an omp read-only stage) runs without them, and its transcript starts with a
+system entry `subagents` saying why. The implement prompt asks for subagents only when the step may use them: the
+domain appends the paragraph `kordlet_domain::pipeline::IMPLEMENT_SUBAGENTS` to the task, so every kit's implement
+template places it where it places `{{task}}`.
+
 ### Paseo
 
 A `paseo` harness runs its agent (Claude Code, Codex or oh-my-pi) in the owner's local Paseo daemon, so the agent

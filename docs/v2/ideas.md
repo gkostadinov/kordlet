@@ -190,10 +190,18 @@ default `true`). Every step's job carries `subagents: bool`: the idea's setting 
 setting of the run's brainstorm draft, else the project's. Kordlet does not imitate subagents; it lets the harness use
 its own:
 
-- Plan and review sessions get read-only subagents, with the same read-only tools as the session.
+- Plan and review sessions get read-only subagents, with the same read-only tools as the session (Claude Code's
+  `Task`; Codex's multi-agent feature, bound by the session's read-only sandbox). omp's bundled subagents may change
+  files, so an omp plan or review runs without them.
 - The implement prompt asks the agent to split independent parts of its task across subagents working in the same
-  worktree, each with its own files, and to integrate and check their work before it finishes.
-- A driver whose CLI has no subagents runs the step without them; the card says so.
+  worktree, each with its own files, and to integrate and check their work before it finishes. The domain appends
+  this paragraph to the task only when the step may use subagents.
+- A driver whose CLI has no subagents runs the step without them; the step's transcript starts with a `subagents`
+  system entry that says why, which the card shows with the rest of the transcript.
+- Off: the run's steps carry `"subagents": false`, and each driver turns its CLI's subagents off (Claude Code
+  `--disallowedTools Task`, Codex `--disable` of its multi-agent features, omp `task.maxRecursionDepth: 0`). The run's
+  `subagents` wins over the project's `publication.subagents`. See
+  [providers](providers.md#native-subagents).
 
 ## On the board
 

@@ -199,6 +199,28 @@ pub struct ArgvSpec<'a> {
     /// `--chrome` for a browser request, `--no-chrome` for any other), passed only with `computer_use` and never in a
     /// context-only answer or a brainstorm, whose hardened flags keep Chrome off; empty for a grant without a request.
     pub level_args: &'a [String],
+    /// The step may use Claude Code's own subagents (`SessionSpec::subagents_on`): a plan or a review gets
+    /// `Task` in its read-only tools ([`read_only_tools`]); off, every stage that has `Task` loses it.
+    pub subagents: bool,
+}
+
+/// Claude Code's subagent tool (`Task`; 2.1.x also takes `Agent` for it in `--tools`).
+pub const SUBAGENT_TOOL: &str = "Task";
+
+/// The read-only stages that may run read-only subagents: a plan and a review. A follow-up answer, a brainstorm and a
+/// context-only answer stay without them.
+pub fn read_only_subagents(stage: &str) -> bool {
+    matches!(stage, "plan" | "review")
+}
+
+/// The tools of a read-only stage outside bypass mode: Read, Grep and Glob, and `Task` for a plan or a review that
+/// may use subagents, which then run read-only too: the session's permission mode and tool list bind them.
+pub fn read_only_tools(stage: &str, subagents: bool) -> String {
+    if subagents && read_only_subagents(stage) {
+        format!("Read,Grep,Glob,{SUBAGENT_TOOL}")
+    } else {
+        "Read,Grep,Glob".to_string()
+    }
 }
 
 /// The settings a stage passes the CLI inline (`--settings <json>`), when it passes any: under Kordlet's OS layer the
@@ -292,12 +314,10 @@ pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
     } else if read_only_stage(stage) {
         // On a machine in bypass mode a plan, review or answer gets every tool; a brainstorm keeps its isolation.
         if mode != SandboxMode::Bypass || stage == "brainstorm" {
-            argv.extend([
-                "--tools".into(),
-                "Read,Grep,Glob".into(),
-                "--allowedTools".into(),
-                "Read,Grep,Glob".into(),
-            ]);
+            let tools = read_only_tools(stage, spec.subagents);
+            argv.extend(["--tools".into(), tools.clone(), "--allowedTools".into(), tools]);
+        } else if !spec.subagents {
+            argv.extend(["--disallowedTools".into(), SUBAGENT_TOOL.into()]);
         }
         let schema = spec.schema.map(schema_text);
         if matches!(stage, "plan" | "review")
@@ -312,6 +332,9 @@ pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
                 argv.extend(["--json-schema".into(), schema]);
             }
         }
+    } else if !spec.subagents {
+        // A writing stage has every tool; a step that may not use subagents loses only `Task`.
+        argv.extend(["--disallowedTools".into(), SUBAGENT_TOOL.into()]);
     }
     if !spec.computer_use {
         // A context-only answer's and a brainstorm's hardened flags carry them already: none is passed twice.
@@ -381,6 +404,7 @@ mod tests {
             computer_use: false,
             screen_off_flags: &SCREEN_OFF,
             level_args: &[],
+            subagents: true,
         }
     }
 
@@ -456,8 +480,72 @@ mod tests {
             s.schema = Some(&schema);
             let argv = build(&s).unwrap();
             assert!(argv.windows(2).any(|w| w == ["--permission-mode", "plan"]), "{stage}");
-            assert!(argv.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]), "{stage}");
+            let tools = if matches!(stage, "plan" | "review") {
+                "Read,Grep,Glob,Task"
+            } else {
+                "Read,Grep,Glob"
+            };
+            assert!(argv.windows(2).any(|w| w == ["--tools", tools]), "{stage}");
+            assert!(argv.windows(2).any(|w| w == ["--allowedTools", tools]), "{stage}");
         }
+    }
+
+    // IDEAS-01: a plan and a review get Claude Code's own subagents (`Task`) beside their read-only tools, which bind
+    // the subagents too; a writing stage has them already. A step whose `subagents` is off loses `Task` everywhere,
+    // and a brainstorm and a context-only answer never get it.
+    #[test]
+    fn subagents_follow_the_step_and_never_reach_an_isolated_stage() {
+        let tools = |argv: &[String]| argv.windows(2).find(|w| w[0] == "--tools").map(|w| w[1].clone());
+        let denied = |argv: &[String]| argv.windows(2).any(|w| w == ["--disallowedTools", "Task"]);
+        let off = |stage| ArgvSpec {
+            subagents: false,
+            sandbox: SandboxMode::WorkspaceWrite,
+            ..spec(stage)
+        };
+        let on = |stage| ArgvSpec {
+            sandbox: SandboxMode::WorkspaceWrite,
+            ..spec(stage)
+        };
+        for stage in ["plan", "review"] {
+            assert_eq!(
+                tools(&build(&on(stage)).unwrap()).as_deref(),
+                Some("Read,Grep,Glob,Task"),
+                "{stage}"
+            );
+            let argv = build(&off(stage)).unwrap();
+            assert_eq!(tools(&argv).as_deref(), Some("Read,Grep,Glob"), "{stage}");
+            assert!(!denied(&argv), "{stage}: the tool list leaves Task out already");
+        }
+        for stage in ["implement", "test", "capture"] {
+            let with = build(&on(stage)).unwrap();
+            assert!(
+                tools(&with).is_none() && !denied(&with),
+                "{stage}: every tool, Task included"
+            );
+            let mut without = build(&off(stage)).unwrap();
+            assert!(denied(&without), "{stage}");
+            without.retain(|a| a != "--disallowedTools" && a != "Task");
+            assert_eq!(without, with, "{stage}: the deny is the only difference");
+        }
+        // On a machine in bypass mode a read-only stage has every tool: off, it loses Task.
+        let bypass = |subagents| ArgvSpec {
+            machine_bypass: true,
+            subagents,
+            ..spec("review")
+        };
+        assert!(tools(&build(&bypass(true)).unwrap()).is_none());
+        assert!(denied(&build(&bypass(false)).unwrap()));
+        assert!(!denied(&build(&bypass(true)).unwrap()));
+        for stage in ["brainstorm", "evidence_answer", "answer"] {
+            let argv = build(&on(stage)).unwrap();
+            assert!(!tools(&argv).unwrap_or_default().contains("Task"), "{stage}");
+        }
+        assert_eq!(
+            build(&spec("evidence_answer")).unwrap(),
+            build(&off("evidence_answer")).unwrap()
+        );
+        // The kit surface names the same tool for its `subagent` class.
+        assert_eq!(crate::claude::surface::tools_of("subagent"), [SUBAGENT_TOOL]);
     }
 
     // RUN-MODE-01: on a machine in bypass mode every stage the worker runs unconfined gets `bypassPermissions`: a plan,
@@ -649,6 +737,7 @@ mod tests {
             computer_use: false,
             screen_off_flags: &SCREEN_OFF,
             level_args: &[],
+            subagents: true,
         };
         let has = |argv: &[String]| argv.windows(2).any(|w| w == ["--permission-prompt-tool", "stdio"]);
         assert!(has(&build(&spec("implement", Transport::StreamJson)).unwrap()));

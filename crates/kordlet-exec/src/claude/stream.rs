@@ -329,6 +329,8 @@ struct Ctx {
     /// COMPUTER-USE-REQUEST-01: the requested level's flags of a session granted computer use
     /// (`ComputerUseSpec::session_args`); empty otherwise.
     level_args: Vec<String>,
+    /// The step may use Claude Code's own subagents (`SessionSpec::subagents_on`).
+    subagents: bool,
     /// Told the leader of each process the session starts (`ExecutorConfig::on_spawn`).
     on_spawn: crate::registry::SpawnObserver,
 }
@@ -1688,6 +1690,7 @@ impl Executor for ClaudeCli {
                     .computer_use_level()
                     .map(|level| self.spec.computer_use.session_args(level))
                     .unwrap_or_default(),
+                subagents: spec.subagents_on(),
                 on_spawn: cfg.on_spawn.clone(),
             };
             // A resumed session continues the turn count of its provider session: it starts at turn 1.
@@ -2000,6 +2003,7 @@ fn argv_spec<'a>(ctx: &'a Ctx, session_id: Option<&'a str>, resume: Option<&'a s
         computer_use: ctx.computer_use,
         screen_off_flags: &ctx.cli.screen_off_flags,
         level_args: &ctx.level_args,
+        subagents: ctx.subagents,
     }
 }
 
@@ -2289,6 +2293,7 @@ mod kit_args_tests {
             computer_use: false,
             screen_off_flags: &[],
             level_args: &[],
+            subagents: true,
         })
         .unwrap()
     }

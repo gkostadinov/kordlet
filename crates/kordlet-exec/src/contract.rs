@@ -124,6 +124,11 @@ pub struct SessionSpec {
     /// apps and sites against its lists. `None` with `computer_use` (the owner's live check) leaves the provider's
     /// screen control as its own configuration has it; ignored without `computer_use`.
     pub computer_use_request: Option<kordlet_types::link::ComputerUseRequest>,
+    /// The step may use the provider's own subagents (the job's `subagents`, default on; `docs/v2/ideas.md`). A
+    /// driver turns them on or off through the CLI's own tool, feature or setting, and leaves a note in the
+    /// transcript where its CLI has none for the stage ([`subagents_note`]). A brainstorm and a context-only answer
+    /// never get them, whatever this says.
+    pub subagents: bool,
     /// The learning fields of the session (rule R9), filled by the caller with everything it knows and `Unknown`
     /// elsewhere. A driver emits it as `ExecEvent::SessionStarted` after filling what only it knows.
     pub start: SessionStart,
@@ -149,6 +154,7 @@ impl SessionSpec {
             machine_bypass: false,
             computer_use: false,
             computer_use_request: None,
+            subagents: true,
             start: unknown_start(),
         }
     }
@@ -170,6 +176,18 @@ impl SessionSpec {
     pub fn computer_use_policy(&self) -> Option<&kordlet_types::link::ComputerUseRequest> {
         self.computer_use_level().and(self.computer_use_request.as_ref())
     }
+
+    /// Whether this session gets the provider's own subagents: [`SessionSpec::subagents`], never in a brainstorm or
+    /// a context-only answer, which stay isolated.
+    pub fn subagents_on(&self) -> bool {
+        self.subagents && !matches!(self.stage.as_str(), "brainstorm" | "evidence_answer")
+    }
+}
+
+/// The transcript note of a session that runs without subagents although its step allows them, because the CLI has
+/// none for the stage: `why` names what is missing. The card shows it with the session's transcript.
+pub fn subagents_note(why: &str) -> String {
+    format!("This step runs without subagents: {why}.")
 }
 
 /// A [`SessionStart`] whose every field is `Unknown` (rule R9: written explicitly, never defaulted silently).

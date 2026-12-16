@@ -12,6 +12,9 @@
 //! `BrainstormRound`, `CombineParallel`, `DestinationUpdate`, `CiRepair`) build prompts from records that hold ids
 //! and timestamps (question evidence, linked CI and destination tasks, brainstorm conversations), which differ
 //! between two runs; their builders are pinned against v1's text by the tests of the packages that own them.
+//!
+//! An implement step's subagents paragraph (`kordlet_domain::pipeline::IMPLEMENT_SUBAGENTS`, IDEAS-01) is the one
+//! deliberate addition to v1's text; the comparison takes it out after checking the plan's implement steps have it.
 
 use kordlet_domain::command::{run as run_cmd, worker as worker_cmd};
 use kordlet_domain::config::Config;
@@ -283,9 +286,24 @@ fn every_prompt_of_a_whole_run_is_byte_equal_to_v1() {
                 .collect()
         };
         assert_eq!(stages(&ours), stages(&v1), "{name}: the same steps");
+        // IDEAS-01: an implement step the plan queued ends its task with the subagents paragraph v1 never wrote (the
+        // projects here leave `publication.subagents` on); a repair quotes it or not as it quotes the original task.
+        let subagents = kordlet_domain::pipeline::IMPLEMENT_SUBAGENTS;
+        let first = ours.iter().find(|s| s["stage"] == "implement");
+        assert!(
+            first.is_some_and(|s| s["prompt"].as_str().unwrap_or_default().contains(subagents)),
+            "{name}"
+        );
         for (i, (mine, theirs)) in ours.iter().zip(&v1).enumerate() {
+            let prompt = mine["prompt"].as_str().unwrap_or_default();
+            assert!(
+                mine["stage"] == "implement" || !prompt.contains(subagents),
+                "{name}: step {i} ({})",
+                mine["stage"]
+            );
             assert_eq!(
-                mine["prompt"], theirs["prompt"],
+                json!(prompt.replace(subagents, "")),
+                theirs["prompt"],
                 "{name}: step {i} ({}) renders v1's prompt byte for byte",
                 mine["stage"]
             );

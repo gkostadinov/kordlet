@@ -146,6 +146,18 @@ pub fn screen_off_overlay(sections: &[String]) -> Option<String> {
     Some(sections.iter().map(|s| format!("{s}:\n  enabled: false\n")).collect())
 }
 
+/// IDEAS-01: the settings overlay lines that turn omp's own subagents off for one session: a task recursion depth of
+/// 0, which omp documents as disabling subagents entirely. A step that may use them keeps omp's own setting, under
+/// which the session may start subagents (omp's default).
+pub const SUBAGENTS_OFF: &str = "task:\n  maxRecursionDepth: 0\n";
+
+/// Whether a session of `stage` in `mode` (its effective sandbox mode) has omp's subagent tool, `task`: a writing
+/// stage does. A read-only stage, a brainstorm and a context-only answer list their tools without it, since omp's
+/// bundled subagents may change files, so they run without subagents.
+pub fn has_task_tool(stage: &str, mode: SandboxMode) -> bool {
+    !matches!(stage, "evidence_answer" | "brainstorm") && mode != SandboxMode::ReadOnly
+}
+
 /// Words in an enrollment argument that would change what the stage may do or how Kordlet reads the session.
 const FORBIDDEN: [&str; 16] = [
     "--mode",
@@ -436,6 +448,27 @@ mod tests {
             ..spec
         });
         assert!(!granted.iter().any(|x| x.starts_with("--config")));
+    }
+
+    // IDEAS-01: only a writing stage has omp's subagent tool; its overlay line turns subagents off.
+    #[test]
+    fn only_a_writing_stage_has_the_subagent_tool() {
+        for stage in ["implement", "repair", "capture"] {
+            assert!(has_task_tool(stage, SandboxMode::WorkspaceWrite), "{stage}");
+            assert!(has_task_tool(stage, SandboxMode::Bypass), "{stage}");
+        }
+        for stage in ["plan", "review", "answer"] {
+            assert!(!has_task_tool(stage, SandboxMode::ReadOnly), "{stage}");
+            assert!(
+                has_task_tool(stage, SandboxMode::Bypass),
+                "{stage} on a bypass machine has every tool"
+            );
+        }
+        for stage in ["brainstorm", "evidence_answer"] {
+            assert!(!has_task_tool(stage, SandboxMode::Bypass), "{stage}");
+        }
+        assert!(!READ_ONLY_TOOLS.split(',').any(|t| t == "task"));
+        assert_eq!(SUBAGENTS_OFF, "task:\n  maxRecursionDepth: 0\n");
     }
 
     #[test]

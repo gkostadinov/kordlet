@@ -1,0 +1,7 @@
+# Rust tests added by work package IDEAS-UI-01 (native subagents: each driver turns its CLI's own subagents on or off per step, read-only plan and review subagents, the implement prompt's subagents paragraph, and a transcript note where a CLI has none), per crate. See docs/v2/README.md.
+package = "IDEAS-UI-01"
+
+[added]
+kordlet-domain = 2
+kordlet-exec = 6
+kordlet-worker = 1

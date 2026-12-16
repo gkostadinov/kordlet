@@ -740,7 +740,9 @@ fn launch(
                             ctx,
                             &run.cur,
                             &harness,
-                            &crate::prompts::PromptVars::ImplementTask(crate::prompts::ImplementTaskVars { task }),
+                            &crate::prompts::PromptVars::ImplementTask(crate::prompts::ImplementTaskVars {
+                                task: pipeline::implement_task_in(ctx.view, &task, &run.cur, &p),
+                            }),
                         );
                         (rendered.text, kit_executor)
                     } else {

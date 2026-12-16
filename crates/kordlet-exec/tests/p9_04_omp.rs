@@ -455,6 +455,58 @@ async fn an_omp_session_starts_with_screen_control_off_unless_granted() {
     }
 }
 
+// IDEAS-01: a writing step that may not use subagents turns omp's off in its overlay, granted computer use or not;
+// one that may keeps omp's own setting. A read-only step has no subagent tool and its transcript says so, once.
+#[tokio::test]
+async fn omp_subagents_follow_the_step_and_a_read_only_step_says_it_has_none() {
+    let bin = bin_dir();
+    let scratch = tempfile::tempdir().unwrap();
+    let screen_off = "browser:\n  enabled: false\ncomputer:\n  enabled: false\n";
+    let off = kordlet_exec::omp::frames::SUBAGENTS_OFF;
+    for (stage, computer_use, subagents, overlay, note) in [
+        ("implement", false, true, Some(screen_off.to_string()), false),
+        ("implement", false, false, Some(format!("{screen_off}{off}")), false),
+        ("implement", true, false, Some(off.to_string()), false),
+        ("implement", true, true, None, false),
+        ("review", false, true, Some(screen_off.to_string()), true),
+        ("review", false, false, Some(screen_off.to_string()), false),
+    ] {
+        let runner = Arc::new(SeesOverlay {
+            inner: ScriptedRunner::new([scripted(&turn("Done"), 0)]),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut opts = options(bin.path(), runner.clone(), Approvals::Kordlet);
+        opts.scratch = scratch.path().to_path_buf();
+        let mut exec = OmpRpc::new(opts);
+        let mut spec = SessionSpec::new(stage, std::env::temp_dir(), "Add the feature");
+        spec.sandbox = if stage == "review" {
+            SandboxMode::ReadOnly
+        } else {
+            SandboxMode::Bypass
+        };
+        spec.computer_use = computer_use;
+        spec.subagents = subagents;
+        let events = run_to_end(&mut exec, spec).await;
+        let _ = exec.close(kordlet_exec::contract::Close::Graceful).await;
+        let case = format!("{stage} {computer_use} {subagents}");
+        let seen = runner.seen.lock().unwrap().clone();
+        assert_eq!(seen[0].1, overlay, "{case}");
+        let notes: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ExecEvent::Entry(en) if en.id == "subagents" => en.text.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), usize::from(note), "{case}: {notes:?}");
+        assert!(
+            notes
+                .iter()
+                .all(|t| t.starts_with("This step runs without subagents: "))
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_steer_with_files_reaches_the_running_turn_as_text_with_the_file_list() {

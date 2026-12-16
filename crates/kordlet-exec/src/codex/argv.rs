@@ -50,6 +50,35 @@ pub struct ExecArgv<'a> {
     /// COMPUTER-USE-REQUEST-01: the flags of the requested level (`ComputerUseSpec::session_args`), passed only with
     /// `computer_use`; empty for a grant without a request (the owner's live check).
     pub level_args: &'a [String],
+    /// IDEAS-01: the step may use Codex's own subagents (`SessionSpec::subagents_on`).
+    pub subagents: bool,
+    /// The multi-agent features of [`SUBAGENT_FEATURES`] the installed CLI lists (`crate::probe::listed_features`);
+    /// empty when none is listed or the listing could not be read, which passes no multi-agent flag.
+    pub subagent_features: &'a [String],
+}
+
+/// Codex's own multi-agent features, the preferred first: `multi_agent_v2` (stable in 0.176.0) and the older
+/// `multi_agent`.
+pub const SUBAGENT_FEATURES: [&str; 2] = ["multi_agent_v2", "multi_agent"];
+
+/// IDEAS-01: the flags that give a session Codex's own subagents or take them away, each only for a feature the
+/// installed CLI lists (`listed`). On: `--enable` the first listed of [`SUBAGENT_FEATURES`]. Off: `--disable` each
+/// listed one that `already` does not disable (an isolated stage's feature set). Subagents run in the session's
+/// sandbox, so a read-only stage's subagents are read-only too.
+pub fn subagent_flags(on: bool, listed: &[String], already: &[String]) -> Vec<String> {
+    let mut flags = Vec::new();
+    if on {
+        if let Some(feature) = SUBAGENT_FEATURES.iter().find(|f| listed.iter().any(|l| l == *f)) {
+            flags.extend(["--enable".to_string(), (*feature).to_string()]);
+        }
+        return flags;
+    }
+    for feature in SUBAGENT_FEATURES {
+        if listed.iter().any(|l| l == feature) && !already.iter().any(|a| a == feature) {
+            flags.extend(["--disable".to_string(), feature.to_string()]);
+        }
+    }
+    flags
 }
 
 /// The sandbox mode a session of `stage` really runs in (a read-only stage stays read-only).
@@ -127,17 +156,19 @@ pub fn level_flags(cli: &CliSpec, computer_use: bool, level_args: &[String], kno
 }
 
 /// The flags that follow the program for the app-server transport: the subcommand, then [`screen_off`]'s flags, or a
-/// granted session's [`level_flags`]. The app-server takes its sandbox, approvals, model and effort as thread and turn
-/// parameters.
+/// granted session's [`level_flags`], then the session's [`subagent_flags`]. The app-server takes its sandbox,
+/// approvals, model and effort as thread and turn parameters.
 pub fn app_server(
     cli: &CliSpec,
     computer_use: bool,
     screen_features: Option<&[String]>,
     level_args: &[String],
+    subagents: &[String],
 ) -> Vec<String> {
     let mut argv = vec!["app-server".to_string()];
     argv.extend(screen_off(cli, computer_use, screen_features, &[]));
     argv.extend(level_flags(cli, computer_use, level_args, screen_features));
+    argv.extend(subagents.iter().cloned());
     argv
 }
 
@@ -250,6 +281,12 @@ pub fn exec(spec: &ExecArgv<'_>) -> Result<Vec<String>, ArgvError> {
             spec.screen_features,
         ));
     }
+    // IDEAS-01: the step's subagents; an isolated stage never has them, whatever the step says.
+    argv.extend(subagent_flags(
+        spec.subagents && !(evidence || brainstorm),
+        spec.subagent_features,
+        stage_features,
+    ));
     if let Some(model) = spec.model.filter(|m| !m.is_empty()) {
         argv.extend(["--model".into(), model.to_string()]);
     }
@@ -308,6 +345,8 @@ mod tests {
             computer_use: false,
             screen_features: None,
             level_args: &[],
+            subagents: true,
+            subagent_features: &[],
         };
         f(&mut a);
         exec(&a).unwrap()
@@ -411,6 +450,8 @@ mod tests {
             computer_use: false,
             screen_features: None,
             level_args: &[],
+            subagents: true,
+            subagent_features: &[],
         });
         assert!(refused.is_err());
     }
@@ -571,13 +612,13 @@ mod tests {
     fn the_app_server_starts_with_screen_control_off_unless_granted() {
         let spec = codex();
         let cli = spec.cli.as_ref().unwrap();
-        let off = app_server(cli, false, None, &[]);
+        let off = app_server(cli, false, None, &[], &[]);
         let mut expected = vec!["app-server".to_string()];
         expected.extend(screen_pairs().into_iter().flatten());
         assert_eq!(off, expected);
-        assert_eq!(app_server(cli, true, None, &[]), ["app-server"]);
+        assert_eq!(app_server(cli, true, None, &[], &[]), ["app-server"]);
         let listed = ["browser_use".to_string()];
-        let filtered = app_server(cli, false, Some(&listed), &[]);
+        let filtered = app_server(cli, false, Some(&listed), &[], &[]);
         assert_eq!(&filtered[..3], ["app-server", "--disable", "browser_use"]);
         assert_eq!(filtered.iter().filter(|x| *x == "--disable").count(), 1);
     }
@@ -641,11 +682,14 @@ mod tests {
         for plugin in &cli.screen_plugins {
             expected.extend(["-c".into(), format!("plugins.{plugin}.enabled=false")]);
         }
-        assert_eq!(app_server(cli, true, None, browser), expected);
-        assert_eq!(app_server(cli, false, None, browser), app_server(cli, false, None, &[]));
+        assert_eq!(app_server(cli, true, None, browser, &[]), expected);
+        assert_eq!(
+            app_server(cli, false, None, browser, &[]),
+            app_server(cli, false, None, &[], &[])
+        );
         // A CLI that does not list the other level's feature is not told to disable it.
         let listed = ["browser_use".to_string()];
-        let filtered = app_server(cli, true, Some(&listed), browser);
+        let filtered = app_server(cli, true, Some(&listed), browser, &[]);
         assert_eq!(&filtered[..3], ["app-server", "--enable", "browser_use"]);
         assert!(!filtered.iter().any(|a| a == "--disable"));
         for plugin in &cli.screen_plugins {
@@ -660,5 +704,53 @@ mod tests {
             a.level_args = browser;
         });
         assert_eq!(count(&isolated, &pair("--enable", "browser_use")), 0);
+    }
+
+    // IDEAS-01: a step that may use subagents turns on Codex's own multi-agent feature (the newest one the CLI lists);
+    // one that may not turns off each listed one. An isolated stage never has them; an unlisted feature is never
+    // named, since the CLI refuses to start on a feature it does not know.
+    #[test]
+    fn subagents_turn_on_the_listed_multi_agent_feature_and_never_reach_an_isolated_stage() {
+        // The helper's argv borrows for the whole test: the listings live as long.
+        let both: &'static [String] = Vec::leak(SUBAGENT_FEATURES.iter().map(|f| f.to_string()).collect());
+        let old: &'static [String] = Vec::leak(vec!["multi_agent".to_string()]);
+        let pairs = |a: &[String], flag: &str| -> Vec<String> {
+            a.windows(2)
+                .filter(|w| w[0] == flag && w[1].starts_with("multi_agent"))
+                .map(|w| w[1].clone())
+                .collect()
+        };
+        for stage in ["implement", "plan", "review", "answer"] {
+            let on = argv(stage, |a| a.subagent_features = both);
+            assert_eq!(pairs(&on, "--enable"), ["multi_agent_v2"], "{stage}");
+            assert!(pairs(&on, "--disable").is_empty(), "{stage}");
+            let older = argv(stage, |a| a.subagent_features = old);
+            assert_eq!(pairs(&older, "--enable"), ["multi_agent"], "{stage}");
+            let off = argv(stage, |a| {
+                a.subagents = false;
+                a.subagent_features = both;
+            });
+            assert_eq!(pairs(&off, "--disable"), ["multi_agent_v2", "multi_agent"], "{stage}");
+            assert!(pairs(&off, "--enable").is_empty());
+            let unknown = argv(stage, |a| a.subagents = false);
+            assert!(pairs(&unknown, "--disable").is_empty() && pairs(&unknown, "--enable").is_empty());
+        }
+        for stage in ["evidence_answer", "brainstorm", kordlet_types::model_call::STAGE] {
+            let a = argv(stage, |a| a.subagent_features = both);
+            assert!(pairs(&a, "--enable").is_empty(), "{stage}");
+            let disabled = pairs(&a, "--disable");
+            assert_eq!(
+                disabled.iter().filter(|f| *f == "multi_agent").count(),
+                1,
+                "{stage}: not twice"
+            );
+            assert!(disabled.contains(&"multi_agent_v2".to_string()), "{stage}");
+        }
+        let cli = codex().cli.unwrap();
+        let flags = subagent_flags(true, both, &[]);
+        assert_eq!(
+            app_server(&cli, true, None, &[], &flags),
+            ["app-server", "--enable", "multi_agent_v2"]
+        );
     }
 }

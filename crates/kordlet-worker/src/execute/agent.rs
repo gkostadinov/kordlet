@@ -2889,6 +2889,8 @@ impl WorkerHost {
         // COMPUTER-USE-REQUEST-01: such a session turns on only its request's level and answers its prompts for apps and
         // sites against the request's lists.
         spec.computer_use_request = screen.as_ref().and(request.clone());
+        // IDEAS-01: the step's own subagents, unless the project or the idea turned them off.
+        spec.subagents = job_subagents(call.evidence_job.as_ref());
         spec.schema = call.schema;
         // The egress proxy's credential is a secret of this session: redacted wherever its text goes.
         let proxy_secret: Option<String> = proxy.as_ref().and_then(|h| h.credential()).map(str::to_string);
@@ -4489,6 +4491,13 @@ pub fn job_computer_use(spec: &Value) -> Option<String> {
             .unwrap_or_default()
             .to_string()
     })
+}
+
+/// IDEAS-01: whether a step's sessions may use their harness's own subagents: the job's `subagents`, on unless it is
+/// `false` (a step without the field, or a session without a job, keeps them on). The driver leaves them out of a
+/// brainstorm and a context-only answer whatever this says.
+pub fn job_subagents(job: Option<&Value>) -> bool {
+    job.and_then(|job| job.get("subagents")) != Some(&Value::Bool(false))
 }
 
 /// COMPUTER-USE-REQUEST-01: the error of a job whose session did not start because its computer-use request was not
@@ -6871,6 +6880,20 @@ pub(crate) mod tests {
         ] {
             assert_eq!(schema_text(&stage_schema(stage).unwrap()), literal, "{stage}");
         }
+    }
+
+    // IDEAS-01: a step's sessions keep their harness's own subagents unless the job turns them off.
+    #[test]
+    fn a_step_keeps_its_subagents_unless_the_job_turns_them_off() {
+        use serde_json::json;
+        assert!(super::job_subagents(None));
+        assert!(super::job_subagents(Some(&json!({"stage": "implement"}))));
+        assert!(super::job_subagents(Some(&json!({"subagents": true}))));
+        assert!(
+            super::job_subagents(Some(&json!({"subagents": "no"}))),
+            "only false turns them off"
+        );
+        assert!(!super::job_subagents(Some(&json!({"subagents": false}))));
     }
 
     #[test]

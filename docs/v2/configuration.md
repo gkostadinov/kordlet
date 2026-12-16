@@ -64,6 +64,10 @@ auto-fix and subagents) is set from the hub's project settings or `POST /api/v1/
 see [ideas](ideas.md#settings). A project defined only in this file publishes as its merge keys say
 (`completion_action`, `merge_enabled`, `auto_merge`, `ci_autofix`, ...), and its steps may use subagents.
 
+`publication.subagents` (default `true`) lets every agent step of the project use its harness's own subagents; `false`
+turns them off for every run that does not set its own `subagents` ([ideas](ideas.md#subagents),
+[providers](providers.md#native-subagents)).
+
 ## Policy and flags
 
 `[policy]` holds the controller-wide keys the scheduler and services read (router, session history, hub intake,

@@ -216,6 +216,15 @@ A card of an idea carries `idea_id` (the draft id) and `idea`, `{draft_id, branc
 total, pr}`, in `GET /api/v2/cards[/<id>]` and in the hub's card reads. The plan's `contracts` reach each card in
 `approved_plan_task.contracts`. Journal kind: `brainstorm.idea_changed`.
 
+## Subagents
+
+A run's agent steps may use their harness's own subagents (IDEAS-01, [ideas](ideas.md#subagents)). The run's
+`subagents`, else its project's `publication.subagents`, else `true` decides. When it is `false`, every step the run
+queues except a merge or a deploy carries `"subagents": false` and its implement task has no subagents paragraph; a step
+without the field may use them. The worker turns them on or off through each CLI's own switch
+([providers](providers.md#native-subagents)); a session that cannot have them starts its transcript with a system
+entry `subagents` that says why.
+
 ## MCP
 
 Kordlet is an MCP server in two ways:

@@ -364,6 +364,25 @@ pub fn screen_features(cli: &CliSpec, binary: &Path, runner: &dyn ProbeRunner) -
     }
 }
 
+/// Which of `wanted` the installed CLI's features listing names, in `wanted`'s order (IDEAS-01: Codex's multi-agent
+/// features). `None` when the spec has no listing command or the listing cannot be read: then nothing is known, and a
+/// caller passes no flag for these features, since the CLI refuses to start on a feature it does not know.
+pub fn listed_features(cli: &CliSpec, binary: &Path, runner: &dyn ProbeRunner, wanted: &[&str]) -> Option<Vec<String>> {
+    if cli.features_args.is_empty() {
+        return None;
+    }
+    let args: Vec<&str> = cli.features_args.iter().map(String::as_str).collect();
+    let listing = runner.output(binary, &args)?;
+    let names = feature_names(&listing);
+    Some(
+        wanted
+            .iter()
+            .filter(|f| names.contains(**f))
+            .map(|f| (*f).to_string())
+            .collect(),
+    )
+}
+
 /// Whether a context-only answer is supported (`adapters.evidence_supported`): not switched off, not disabled, no
 /// extra enrollment argv (it could weaken the isolation), and the isolation probe passes. Any error is `false`.
 /// Whether a CLI can run a model call's workspace session (`kordlet_types::model_call`): a context-only answer's
@@ -1146,6 +1165,33 @@ mod tests {
         for call in r.calls.borrow().iter() {
             assert!(call.last().is_some_and(|a| a == "--help" || a == "list"), "{call:?}");
         }
+    }
+
+    // IDEAS-01: the multi-agent features a session turns on or off are those the listing names, in the order asked;
+    // without a listing nothing is known.
+    #[test]
+    fn listed_features_follow_the_listing() {
+        let cli = codex().cli.unwrap();
+        let listing = "multi_agent  deprecated  true\nmulti_agent_v2  stable  true\nother  stable  true\n".to_string();
+        let r = fake(vec![(vec!["features", "list"], Some(listing))]);
+        let wanted = ["multi_agent_v2", "multi_agent", "missing"];
+        assert_eq!(
+            listed_features(&cli, Path::new("codex"), &r, &wanted),
+            Some(vec!["multi_agent_v2".to_string(), "multi_agent".to_string()])
+        );
+        let broken = fake(vec![(vec!["features", "list"], None)]);
+        assert_eq!(listed_features(&cli, Path::new("codex"), &broken, &wanted), None);
+        let old = fake(vec![(vec!["features", "list"], Some("other  stable  true\n".into()))]);
+        assert_eq!(
+            listed_features(&cli, Path::new("codex"), &old, &wanted),
+            Some(Vec::new())
+        );
+        let mut unlisted = cli.clone();
+        unlisted.features_args.clear();
+        assert_eq!(
+            listed_features(&unlisted, Path::new("codex"), &fake(vec![]), &wanted),
+            None
+        );
     }
 
     // SCREEN-GUARD-01: the screen features a session switches off are those the features listing names; a listing that
