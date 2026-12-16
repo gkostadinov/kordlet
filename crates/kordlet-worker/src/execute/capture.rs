@@ -413,8 +413,268 @@ pub fn execute(
     result
 }
 
+// ---- COMPUTER-USE-01: is this a real screenshot? ---------------------------------------------------------------------
+//
+// Canonical events replace images with "[image]", so a live computer-use check cannot read what the agent saw from its
+// transcript: the file it saved is judged from its bytes.
+
+/// The reason when no image came back (no file, an empty one, or a file that is not an image).
+pub const NO_SCREENSHOT: &str = "The live check returned no screenshot";
+/// The reason when the image is blank, solid or too small to be a screen.
+pub const BLANK_SCREENSHOT: &str = "The live check's screenshot is blank";
+/// The smallest screenshot judged real, in pixels.
+pub const MIN_SHOT_WIDTH: u32 = 320;
+pub const MIN_SHOT_HEIGHT: u32 = 200;
+/// A PNG whose pixels take no more than this many distinct values is blank or solid.
+pub const BLANK_MAX_DISTINCT: usize = 4;
+/// The most a PNG may inflate to, so a crafted file cannot take the worker's memory.
+const MAX_INFLATED: u64 = 192 * 1024 * 1024;
+/// Judges the PNG bytes returned by a live check, rather than the agent's claim. Only bounded,
+/// non-interlaced, 8-bit grayscale/RGB images (with optional alpha) are supported. Other formats fail
+/// closed: no installed decoder can validate their pixels. The check explicitly requests PNG.
+/// Chunk checksums, ordering, complete zlib data and visible pixel variation must all pass.
+pub fn judge_screenshot(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() as u64 > MAX_IMAGE || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(NO_SCREENSHOT.into());
+    }
+    judge_png(bytes)
+}
+
+/// PNG's IEEE CRC-32, without an additional dependency.
+fn png_crc(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+
+fn big_enough(width: u32, height: u32) -> Result<(), String> {
+    if width < MIN_SHOT_WIDTH || height < MIN_SHOT_HEIGHT {
+        return Err(BLANK_SCREENSHOT.into());
+    }
+    Ok(())
+}
+
+fn judge_png(bytes: &[u8]) -> Result<(), String> {
+    use std::io::Read;
+    let unreadable = || "The live check's screenshot could not be read".to_string();
+    let mut at = 8usize;
+    let (mut width, mut height, mut color) = (0u32, 0u32, 0u8);
+    let (mut seen_header, mut seen_end, mut data_ended) = (false, false, false);
+    let mut data = Vec::new();
+    while at < bytes.len() {
+        let prefix = bytes.get(at..at + 8).ok_or_else(unreadable)?;
+        let len = u32::from_be_bytes(prefix[..4].try_into().map_err(|_| unreadable())?) as usize;
+        let kind = &prefix[4..];
+        let body = at + 8;
+        let end = body
+            .checked_add(len)
+            .filter(|e| *e <= bytes.len().saturating_sub(4))
+            .ok_or_else(unreadable)?;
+        let chunk = &bytes[body..end];
+        let crc = u32::from_be_bytes(bytes[end..end + 4].try_into().map_err(|_| unreadable())?);
+        if png_crc(&bytes[at + 4..end]) != crc || (!seen_header && kind != b"IHDR") {
+            return Err(unreadable());
+        }
+        if !data.is_empty() && kind != b"IDAT" {
+            data_ended = true;
+        }
+        match kind {
+            b"IHDR" => {
+                if seen_header || len != 13 || chunk[8] != 8 || chunk[10..13] != [0, 0, 0] {
+                    return Err(unreadable());
+                }
+                width = u32::from_be_bytes(chunk[..4].try_into().map_err(|_| unreadable())?);
+                height = u32::from_be_bytes(chunk[4..8].try_into().map_err(|_| unreadable())?);
+                color = chunk[9];
+                seen_header = true;
+            }
+            b"IDAT" if !data_ended => data.extend_from_slice(chunk),
+            b"IEND" => {
+                if len != 0 || data.is_empty() || end + 4 != bytes.len() {
+                    return Err(unreadable());
+                }
+                seen_end = true;
+            }
+            // PLTE is optional suggested display metadata for RGB, never a palette of pixel values here.
+            b"PLTE" if data.is_empty() && matches!(color, 2 | 6) && len > 0 && len <= 768 && len.is_multiple_of(3) => {}
+            // Transparency tables/animation would change which pixels are visible; unsupported, fail closed.
+            b"tRNS" | b"acTL" | b"fcTL" | b"fdAT" => return Err(unreadable()),
+            _ if kind[0] & 0x20 != 0 => {}
+            _ => return Err(unreadable()),
+        }
+        at = end + 4;
+    }
+    if !seen_header || !seen_end {
+        return Err(unreadable());
+    }
+    big_enough(width, height)?;
+    let channels = match color {
+        0 => 1usize,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return Err(unreadable()),
+    };
+    let stride = u64::from(width) * channels as u64;
+    let expected = (stride + 1).checked_mul(u64::from(height)).ok_or_else(unreadable)?;
+    if expected > MAX_INFLATED {
+        return Err(unreadable());
+    }
+    let stride = stride as usize;
+    let mut raw = Vec::with_capacity(expected as usize);
+    let mut decoder = flate2::bufread::ZlibDecoder::new(&data[..]);
+    (&mut decoder)
+        .take(expected + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| unreadable())?;
+    if raw.len() as u64 != expected || decoder.total_in() != data.len() as u64 {
+        return Err(unreadable());
+    }
+    let mut prev = vec![0u8; stride];
+    let mut distinct = std::collections::HashSet::<[u8; 3]>::new();
+    for row in raw.chunks_exact_mut(stride + 1) {
+        let (filter, line) = row.split_first_mut().ok_or_else(unreadable)?;
+        for i in 0..stride {
+            let left = if i >= channels { line[i - channels] } else { 0 };
+            let up = prev[i];
+            let up_left = if i >= channels { prev[i - channels] } else { 0 };
+            let add = match *filter {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                4 => paeth(left, up, up_left),
+                _ => return Err(unreadable()),
+            };
+            line[i] = line[i].wrapping_add(add);
+        }
+        prev.copy_from_slice(line);
+        if distinct.len() <= BLANK_MAX_DISTINCT {
+            for px in line.chunks_exact(channels) {
+                let rgb = match color {
+                    0 | 4 => [px[0]; 3],
+                    _ => [px[0], px[1], px[2]],
+                };
+                let alpha = match color {
+                    4 => px[1],
+                    6 => px[3],
+                    _ => 255,
+                };
+                // Count rendered colors against white. Invisible RGB noise cannot make a blank image pass.
+                let visible =
+                    rgb.map(|c| ((u32::from(c) * u32::from(alpha) + 255 * u32::from(255 - alpha) + 127) / 255) as u8);
+                distinct.insert(visible);
+                if distinct.len() > BLANK_MAX_DISTINCT {
+                    break;
+                }
+            }
+        }
+    }
+    if distinct.len() <= BLANK_MAX_DISTINCT {
+        return Err(BLANK_SCREENSHOT.into());
+    }
+    Ok(())
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (ia, ib, ic) = (i32::from(a), i32::from(b), i32::from(c));
+    let p = ia + ib - ic;
+    let (pa, pb, pc) = ((p - ia).abs(), (p - ib).abs(), (p - ic).abs());
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// Reads and judges the file a live check was told to save its screenshot at: a missing, empty or oversized file is
+/// "no screenshot".
+pub fn judge_screenshot_file(path: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Err(NO_SCREENSHOT.into());
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE {
+        return Err(NO_SCREENSHOT.into());
+    }
+    let file = std::fs::File::open(path).map_err(|_| NO_SCREENSHOT.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| NO_SCREENSHOT.to_string())?;
+    judge_screenshot(&bytes)
+}
+
+/// COMPUTER-USE-01: images for tests, here and in the agent host's tests.
+#[cfg(test)]
+pub(crate) mod test_png {
+    pub(crate) fn png(width: u32, height: u32, color: u8, pixel: &dyn Fn(u32, u32) -> Vec<u8>, filter: u8) -> Vec<u8> {
+        use std::io::Write;
+        let channels = match color {
+            0 => 1,
+            2 => 3,
+            6 => 4,
+            _ => unreachable!(),
+        };
+        let mut raw = Vec::new();
+        for y in 0..height {
+            raw.push(filter);
+            for x in 0..width {
+                let px = pixel(x, y);
+                assert_eq!(px.len(), channels);
+                raw.extend(px);
+            }
+        }
+        if filter == 2 {
+            // Up filter: store each row as the difference from the row above.
+            let stride = width as usize * channels;
+            for y in (1..height as usize).rev() {
+                for i in 0..stride {
+                    let above = raw[(y - 1) * (stride + 1) + 1 + i];
+                    let at = y * (stride + 1) + 1 + i;
+                    raw[at] = raw[at].wrapping_sub(above);
+                }
+            }
+        }
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&raw).unwrap();
+        let idat = z.finish().unwrap();
+        let chunk = |kind: &[u8], body: &[u8]| {
+            let mut c = (body.len() as u32).to_be_bytes().to_vec();
+            c.extend_from_slice(kind);
+            c.extend_from_slice(body);
+            let crc = super::png_crc(&c[4..]);
+            c.extend_from_slice(&crc.to_be_bytes());
+            c
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, color, 0, 0, 0]);
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        out.extend(chunk(b"IHDR", &ihdr));
+        out.extend(chunk(b"IDAT", &idat));
+        out.extend(chunk(b"IEND", &[]));
+        out
+    }
+
+    pub(crate) fn page(x: u32, y: u32) -> Vec<u8> {
+        // A page with text-like structure: a few dozen distinct values.
+        let v = ((x / 7 + y / 5) % 40) as u8 * 6;
+        vec![v, 255 - v, v / 2, 255]
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_png::{page, png};
     use super::*;
 
     fn spec() -> Value {
@@ -553,5 +813,125 @@ mod tests {
             !done(&all(&[findings]), "abc1234", false, &unstored),
             "the image is not stored"
         );
+    }
+
+    // ---- COMPUTER-USE-01 ----
+
+    #[test]
+    fn a_real_screenshot_passes_and_a_solid_or_nearly_solid_one_is_blank() {
+        assert_eq!(judge_screenshot(&png(640, 400, 6, &page, 0)), Ok(()));
+        assert_eq!(
+            judge_screenshot(&png(640, 400, 6, &page, 2)),
+            Ok(()),
+            "the up filter is undone"
+        );
+        let white = png(640, 400, 6, &|_, _| vec![255, 255, 255, 255], 0);
+        assert_eq!(judge_screenshot(&white), Err(BLANK_SCREENSHOT.into()));
+        let black = png(640, 400, 2, &|_, _| vec![0, 0, 0], 2);
+        assert_eq!(judge_screenshot(&black), Err(BLANK_SCREENSHOT.into()));
+        // Four colours is still a blank-looking image; five is not.
+        let four = png(640, 400, 0, &|x, _| vec![(x % 4) as u8], 0);
+        assert_eq!(judge_screenshot(&four), Err(BLANK_SCREENSHOT.into()));
+        let five = png(640, 400, 0, &|x, _| vec![(x % 5) as u8], 0);
+        assert_eq!(judge_screenshot(&five), Ok(()));
+    }
+
+    #[test]
+    fn a_tiny_or_unreadable_or_foreign_file_is_not_a_screenshot() {
+        assert_eq!(
+            judge_screenshot(&png(64, 64, 6, &page, 0)),
+            Err(BLANK_SCREENSHOT.into())
+        );
+        assert_eq!(judge_screenshot(b""), Err(NO_SCREENSHOT.into()));
+        assert_eq!(judge_screenshot(b"not an image"), Err(NO_SCREENSHOT.into()));
+        let mut cut = png(640, 400, 6, &page, 0);
+        cut.truncate(cut.len() / 2);
+        assert!(judge_screenshot(&cut).is_err());
+        let mut header_only = b"\x89PNG\r\n\x1a\n".to_vec();
+        header_only.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(judge_screenshot(&header_only).is_err());
+    }
+
+    #[test]
+    fn a_png_requires_intact_checksums_complete_chunks_and_exact_zlib_data() {
+        let valid = png(640, 400, 6, &page, 0);
+        for offset in [29, 41] {
+            let mut bad = valid.clone();
+            bad[offset] ^= 1;
+            assert!(judge_screenshot(&bad).is_err(), "corrupt chunk at {offset}");
+        }
+        let mut bad = valid.clone();
+        bad.truncate(bad.len() - 12);
+        assert!(judge_screenshot(&bad).is_err(), "missing IEND");
+        let mut bad = valid.clone();
+        bad.extend_from_slice(b"trailing");
+        assert!(judge_screenshot(&bad).is_err(), "data after IEND");
+        let mut bad = valid.clone();
+        bad.splice(33..33, valid[8..33].iter().copied());
+        assert!(judge_screenshot(&bad).is_err(), "duplicate IHDR");
+        let mut bad = valid;
+        let len = u32::from_be_bytes(bad[33..37].try_into().unwrap()) as usize;
+        bad[41 + len - 1] ^= 1;
+        let crc = png_crc(&bad[37..41 + len]);
+        bad[41 + len..45 + len].copy_from_slice(&crc.to_be_bytes());
+        assert!(
+            judge_screenshot(&bad).is_err(),
+            "invalid zlib checksum despite intact PNG CRC"
+        );
+    }
+
+    #[test]
+    fn invisible_pixel_noise_and_unsupported_palette_data_cannot_pass_as_a_screen() {
+        let transparent = png(
+            640,
+            400,
+            6,
+            &|x, y| {
+                let mut px = page(x, y);
+                px[3] = 0;
+                px
+            },
+            0,
+        );
+        assert_eq!(judge_screenshot(&transparent), Err(BLANK_SCREENSHOT.into()));
+        let mut palette = png(640, 400, 0, &|x, _| vec![(x % 40) as u8], 0);
+        palette[25] = 3;
+        let crc = png_crc(&palette[12..29]);
+        palette[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(
+            judge_screenshot(&palette).is_err(),
+            "palette indices are not rendered colors"
+        );
+        assert!(judge_screenshot(&png(640, 400, 6, &page, 5)).is_err(), "unknown filter");
+    }
+
+    fn jpeg(width: u16, height: u16, scan_bytes: usize) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8];
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        out.extend_from_slice(&[0xFF, 0xDA, 0, 12, 3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0]);
+        out.extend(std::iter::repeat_n(0x55, scan_bytes));
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    #[test]
+    fn an_undecoded_jpeg_never_passes_based_on_its_compressed_size() {
+        assert_eq!(judge_screenshot(&jpeg(1280, 800, 200_000)), Err(NO_SCREENSHOT.into()));
+        assert_eq!(judge_screenshot(&jpeg(1280, 800, 20_000)), Err(NO_SCREENSHOT.into()));
+        assert_eq!(judge_screenshot(&jpeg(100, 100, 200_000)), Err(NO_SCREENSHOT.into()));
+    }
+
+    #[test]
+    fn the_file_a_check_saved_is_read_and_judged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot.png");
+        assert_eq!(judge_screenshot_file(&path), Err(NO_SCREENSHOT.into()));
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(judge_screenshot_file(&path), Err(NO_SCREENSHOT.into()));
+        std::fs::write(&path, png(640, 400, 6, &page, 0)).unwrap();
+        assert_eq!(judge_screenshot_file(&path), Ok(()));
+        assert_eq!(judge_screenshot_file(dir.path()), Err(NO_SCREENSHOT.into()));
     }
 }

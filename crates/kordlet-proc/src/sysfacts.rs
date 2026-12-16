@@ -291,6 +291,133 @@ mod presence_imp {
     }
 }
 
+/// COMPUTER-USE-01: the name of the executable of this process, the one that starts sessions. macOS asks Screen
+/// Recording and Accessibility of exactly this process (or the app that launched it), so a reason names it.
+pub fn process_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "the worker".to_string())
+}
+
+#[cfg(target_os = "macos")]
+mod macos_gui {
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        /// `SessionGetInfo(callerSecuritySession, &id, &attributes)`: the caller's security session.
+        fn SessionGetInfo(session: u32, session_id: *mut u32, attributes: *mut u32) -> i32;
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        /// Whether this process may capture the screen; never shows the system prompt.
+        fn CGPreflightScreenCaptureAccess() -> bool;
+    }
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        /// Whether this process is a trusted accessibility client; the plain form never prompts.
+        fn AXIsProcessTrusted() -> bool;
+    }
+
+    const CALLER_SECURITY_SESSION: u32 = u32::MAX;
+    const SESSION_HAS_GRAPHIC_ACCESS: u32 = 0x0010;
+
+    pub fn has_graphic_access() -> Option<bool> {
+        let mut id = 0u32;
+        let mut attributes = 0u32;
+        // SAFETY: both out-pointers are valid for writes for the call; the function only fills them.
+        let status = unsafe { SessionGetInfo(CALLER_SECURITY_SESSION, &mut id, &mut attributes) };
+        (status == 0).then_some(attributes & SESSION_HAS_GRAPHIC_ACCESS != 0)
+    }
+
+    pub fn screen_recording() -> bool {
+        // SAFETY: a plain query with no arguments and no side effect.
+        unsafe { CGPreflightScreenCaptureAccess() }
+    }
+
+    pub fn accessibility() -> bool {
+        // SAFETY: a plain query with no arguments and no side effect.
+        unsafe { AXIsProcessTrusted() }
+    }
+}
+
+/// Local GUI server sockets named by the session environment. A forwarded SSH display is not a local GUI login,
+/// and a variable alone is no evidence that a display server actually exists.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn gui_socket_candidates(env: impl Fn(&str) -> Option<String>) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let (Some(runtime), Some(display)) = (env("XDG_RUNTIME_DIR"), env("WAYLAND_DISPLAY")) {
+        let runtime = std::path::PathBuf::from(runtime);
+        let display = Path::new(&display);
+        if runtime.is_absolute() && display.components().count() == 1 && display.file_name().is_some() {
+            paths.push(runtime.join(display));
+        }
+    }
+    if let Some(display) = env("DISPLAY")
+        && let Some(local) = display.strip_prefix(':').or_else(|| display.strip_prefix("unix:"))
+        && let Some(number) = local.split('.').next().and_then(|n| n.parse::<u32>().ok())
+    {
+        paths.push(std::path::PathBuf::from(format!("/tmp/.X11-unix/X{number}")));
+    }
+    paths
+}
+
+/// COMPUTER-USE-01: whether this process runs in a GUI login session, so a screen exists for it to capture. `Err`
+/// is the plain reason when not.
+pub fn gui_session() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        match macos_gui::has_graphic_access() {
+            Some(true) => Ok(()),
+            Some(false) => Err("No GUI login session: the worker runs over SSH or as a LaunchDaemon".into()),
+            None => Err("No GUI login session: the worker cannot read its security session".into()),
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let sockets = gui_socket_candidates(|key| std::env::var(key).ok());
+        if sockets
+            .iter()
+            .any(|path| std::fs::metadata(path).is_ok_and(|m| m.file_type().is_socket()))
+        {
+            Ok(())
+        } else {
+            Err("No GUI login session: no local display server socket is available to the worker".into())
+        }
+    }
+    #[cfg(windows)]
+    {
+        Err("No GUI login session check exists on Windows yet, so computer use reads as none".into())
+    }
+}
+
+/// COMPUTER-USE-01: whether macOS Screen Recording is granted to this process, asked without the system prompt
+/// (`CGPreflightScreenCaptureAccess`). `None` where the permission does not exist (not macOS).
+pub fn screen_recording_granted() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(macos_gui::screen_recording())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// COMPUTER-USE-01: whether macOS Accessibility is granted to this process, asked without the system prompt
+/// (`AXIsProcessTrusted`). `None` where the permission does not exist (not macOS).
+pub fn accessibility_granted() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(macos_gui::accessibility())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +435,36 @@ mod tests {
         assert_eq!(level_from_commit(0.9), MemoryPressure::Warn);
         assert_eq!(parse_loadavg("0.52 0.58 0.59 1/467 12345\n"), Some([0.52, 0.58, 0.59]));
         assert_eq!(parse_loadavg("x"), None);
+    }
+
+    #[test]
+    fn the_gui_and_permission_preflights_answer_without_a_prompt() {
+        // Only the preflight calls, which never prompt; their values depend on the machine and are not asserted.
+        let _ = gui_session();
+        let _ = screen_recording_granted();
+        let _ = accessibility_granted();
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!((screen_recording_granted(), accessibility_granted()), (None, None));
+        assert!(!process_name().is_empty());
+        let paths = |display: &str, wayland: &str| {
+            gui_socket_candidates(|key| match key {
+                "DISPLAY" => Some(display.into()),
+                "WAYLAND_DISPLAY" => Some(wayland.into()),
+                "XDG_RUNTIME_DIR" => Some("/run/user/1000".into()),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            paths(":0.0", "wayland-0"),
+            [
+                std::path::PathBuf::from("/run/user/1000/wayland-0"),
+                std::path::PathBuf::from("/tmp/.X11-unix/X0")
+            ]
+        );
+        assert!(
+            paths("localhost:10.0", "../outside").is_empty(),
+            "SSH forwarding and traversing paths are not local GUI proof"
+        );
     }
 
     #[test]

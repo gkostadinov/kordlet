@@ -210,6 +210,8 @@ fn seed_attachments(journal: &Journal, added_at: &str) -> Result<(Value, Value, 
     let implement = json!([refs[2], refs[0]]);
     Ok((Value::Array(entries), plan, implement))
 }
+/// The reason the demo's machine `orion` gives for what it cannot do on the screen.
+const SCREEN_REASON: &str = "Screen Recording is not granted to kordlet-worker";
 
 /// A fresh random token for the demo's one worker.
 fn random_token() -> Result<String, String> {
@@ -467,6 +469,30 @@ async fn run(args: Args) -> Result<(), String> {
 
     // Four made-up machines: one in bypass mode with Paseo beside Claude Code and Codex (Paseo runs only where
     // sessions are unconfined), three in system mode, one of them with an omp agent that writes only its workspace.
+    // COMPUTER-USE-01: what each agent last reported it can do on the screen, as a worker's registration carries it
+    // (Unix seconds): desktop, browser only with why, none with why, and one agent that reported nothing.
+    let secs = |back_s: i64| (now.0 / TsUs::SECOND) - back_s;
+    let screen = SCREEN_REASON;
+    let computer_use: [(&str, Value); 3] = [
+        (
+            "atlas",
+            json!({
+                "codex": {"level": "desktop", "reason": null, "verified_at": secs(5_400), "checked_at": secs(240)},
+                "claude": {"level": "none", "reason": "Chrome extension not connected", "verified_at": null, "checked_at": secs(240)},
+            }),
+        ),
+        (
+            "orion",
+            json!({
+                "codex": {"level": "browser", "reason": null, "verified_at": secs(7_200), "checked_at": secs(7_200)},
+                "claude": {"level": "none", "reason": screen, "verified_at": null, "checked_at": secs(7_200)},
+            }),
+        ),
+        (
+            "vega",
+            json!({"codex": {"level": "desktop", "reason": null, "verified_at": secs(600), "checked_at": secs(45)}}),
+        ),
+    ];
     for (id, machine, harnesses, mode, capacity) in [
         ("atlas", "atlas", vec!["claude", "codex", "paseo"], "bypass", 3),
         ("orion", "orion", vec!["codex", "claude"], "system", 2),
@@ -477,7 +503,8 @@ async fn run(args: Args) -> Result<(), String> {
             "projects": PROJECTS.iter().map(|p| p.0).collect::<Vec<_>>(), "capacity": capacity,
             "version": env!("CARGO_PKG_VERSION"), "run_mode": mode, "last_seen": epoch(5),
             "registered_at": iso(86_400),
-            "local_harness_profiles": {"omp": {"permission_mode": "workspace_write"}}}))
+            "local_harness_profiles": {"omp": {"permission_mode": "workspace_write"}},
+            "computer_use": computer_use.iter().find(|(c, _)| *c == id).map(|(_, v)| v.clone()).unwrap_or(Value::Null)}))
         .map_err(|e| e.to_string())?;
         put(&journal, &worker)?;
     }
@@ -598,6 +625,17 @@ async fn run(args: Args) -> Result<(), String> {
             .await
             .map_err(|e| format!("the approval was not requested: {e:?}"))?;
     }
+
+    // The owner has asked `orion` to check computer use again, and its worker has not answered yet.
+    let _ = handle
+        .submit(Submission::new(
+            Command::System(kordlet_domain::command::system::Cmd::RequestComputerUseCheck {
+                worker_id: "orion".into(),
+            }),
+            Actor::new(kordlet_domain::command::system::OWNER_ACTOR),
+        ))
+        .await
+        .map_err(|e| format!("the computer-use check was not requested: {e:?}"))?;
 
     // The machines report in as a worker would, so every view (the Machines page, a status answer) has them online.
     // SCREEN-GUARD-01: each also beats with what its screen guard would see, one state per machine: atlas's screen is in

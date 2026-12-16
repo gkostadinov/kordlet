@@ -1,7 +1,9 @@
 // Machines (BUILD_PLAN P10-04): every worker, online or not, with its slots per class, its harnesses and the
 // permission mode each runs in. A machine in bypass mode carries a badge (`GET /api/v2/machines`), and the owner
 // switches a machine between bypass and system mode here (RUN-MODE-01, `POST /api/v2/machines/<id>/run-mode`); the
-// worker applies the change from its next job on. Attested routes are shown once the controller records them.
+// worker applies the change from its next job on. Per agent it shows what the agent can do on the screen: Desktop,
+// Browser only, or Not available with why, when that was last checked, and the owner's Check again (COMPUTER-USE-01,
+// `POST /api/v2/machines/<id>/computer-use-check`). Attested routes are shown once the controller records them.
 // Each machine's screen (SCREEN-GUARD-01) says whether a card may use its display: Free, In use by <card>, Owner active,
 // Locked, Lent until <time> or Unknown, from the `screen` the listing answers (an older controller answers none, and
 // the line is left out). The owner lends the screen (for an hour, until a time, until taken back) and takes it back
@@ -19,6 +21,7 @@ import {
   screenStatus,
 } from "../../core/screen.js";
 import { el, region, toast } from "../shell/index.js";
+import { checkAria, checkButtonText, checkPending, checkedText, computerUseCheckRequest, computerUseRows } from "../../core/computer-use.js";
 
 export {
   LEND_CHOICES,
@@ -241,12 +244,60 @@ export function screenView(m, onScreen, nowMs = Date.now()) {
 }
 
 /**
- * One machine as the route answers it, with its run-mode control when `onRunMode` is given and its screen's lend
- * controls when `onScreen` is given.
+ * The computer-use block of a machine: one line per agent (Desktop, Browser only or Not available, why, when it was
+ * last checked) and, only when `onCheck` is given (the owner), one Check again for the whole machine.
+ * @param {any} m @param {((id: string) => Promise<void>) | null} onCheck @param {number} [now] unix seconds
+ */
+export function computerUseView(m, onCheck, now = Date.now() / 1000) {
+  const rows = computerUseRows(m);
+  const items = rows.map((r) =>
+    el("li", { class: "computer-use-row", "data-harness": r.harness, "data-level": r.level }, [
+      el("span", { class: "computer-use-agent", text: r.harness }),
+      el("span", { class: r.level === "desktop" ? "pill ok" : r.level === "browser" ? "pill" : "pill warn", text: r.label }),
+      ...(r.reason ? [el("span", { class: r.level === "none" ? "computer-use-reason" : "computer-use-reason muted", text: r.reason })] : []),
+      el("span", {
+        class: "muted computer-use-checked",
+        text: checkedText(r.checkedAt, now),
+        ...(r.verifiedAt ? { title: `Verified ${new Date(r.verifiedAt * 1000).toLocaleString()}` } : {}),
+      }),
+    ]),
+  );
+  const parts = [
+    el("h4", { text: "Computer use" }),
+    items.length ? el("ul", { class: "computer-use" }, items) : el("p", { class: "muted", text: "Not available: nothing is reported for this machine yet." }),
+  ];
+  if (onCheck && m.status !== "pending") {
+    const said = el("p", { class: "error", role: "alert" });
+    const button = el("button", { type: "button", "aria-label": checkAria(m), text: checkButtonText(m) });
+    const lock = () => {
+      button.setAttribute("disabled", "");
+      button.textContent = "Check requested";
+    };
+    if (checkPending(m)) lock();
+    button.addEventListener("click", async () => {
+      lock();
+      said.textContent = "";
+      try {
+        await onCheck(String(m.id));
+      } catch (e) {
+        said.textContent = e instanceof Error ? e.message : String(e);
+        button.removeAttribute("disabled");
+        button.textContent = checkButtonText(m);
+      }
+    });
+    parts.push(el("div", { class: "computer-use-check" }, [button, said]));
+  }
+  return el("div", { class: "computer-use-block", "data-computer-use": String(m.id) }, parts);
+}
+
+/**
+ * One machine as the route answers it, with its run-mode control when `onRunMode` is given, its screen's lend
+ * controls when `onScreen` is given and its computer-use Check again when `onCheck` is given.
  * @param {any} m @param {((id: string, choice: string) => Promise<void>) | null} [onRunMode]
  * @param {((id: string, change: import("../../core/screen.js").ScreenChange) => Promise<void>) | null} [onScreen]
+ * @param {((id: string) => Promise<void>) | null} [onCheck]
  */
-export function machineView(m, onRunMode = null, onScreen = null) {
+export function machineView(m, onRunMode = null, onScreen = null, onCheck = null) {
   const routes = routeCount(m);
   return el("article", { class: `machine${m.online ? " online" : ""}`, "data-machine": String(m.id) }, [
     el("header", {}, [
@@ -275,6 +326,7 @@ export function machineView(m, onRunMode = null, onScreen = null) {
       { class: "machine-harnesses" },
       Object.entries(m.permission_modes ?? {}).map(([h, mode]) => el("li", { text: `${h}: ${modeText(String(mode))}` })),
     ),
+    computerUseView(m, onCheck),
     el("p", { class: "muted", text: routes === null ? "Attested routes: not recorded yet." : `Attested routes: ${routes}` }),
   ]);
 }
@@ -402,22 +454,57 @@ export function register(app) {
     toast(app, change.action === "take_back" ? `The screen of ${id} is taken back` : `The screen of ${id}: ${lentText(screen) ?? "updated"}`);
     void refresh();
   }
-  async function refresh() {
-    void refreshHub();
+  /** The key of a Check again not yet confirmed, per machine: a retry of the same click is the same request. */
+  const checkKeys = new Map();
+  /** Asks a machine's worker to check its computer use again and shows the machines again. @param {string} id */
+  async function checkAgain(id) {
+    const r = computerUseCheckRequest(id);
+    if (!checkKeys.has(id)) checkKeys.set(id, newKey());
+    await app.api.call(r.method, r.path, { body: r.body, key: checkKeys.get(id) });
+    checkKeys.delete(id);
+    toast(app, `${id} will check computer use again`);
+    void refresh();
+  }
+  let refreshing = false;
+  async function refresh(withHub = true) {
+    if (refreshing) return;
+    refreshing = true;
+    if (withHub) void refreshHub();
     try {
       const answer = /** @type {any} */ (await app.api.call("GET", "/api/v2/machines"));
       const items = answer?.items ?? [];
       for (const m of items) screens.observe(m);
       list.replaceChildren(
         ...(items.length
-          ? items.map((/** @type {any} */ m) => machineView(m, setRunMode, setScreen))
+          ? items.map((/** @type {any} */ m) => machineView(m, setRunMode, setScreen, checkAgain))
           : [el("p", { class: "muted", text: "No machines have registered." })]),
       );
     } catch (e) {
       list.replaceChildren(el("p", { class: "error", text: e instanceof Error ? e.message : String(e) }));
+    } finally {
+      refreshing = false;
     }
   }
+  // Workers answer Check again asynchronously, without a card-stream event. While Machines is visible, reload
+  // their reports so the pending action clears, last-check times advance, and expired checks read as unavailable.
+  /** @type {ReturnType<typeof setInterval> | null} */
+  let timer = null;
+  function stopRefresh() {
+    if (timer !== null) clearInterval(timer);
+    timer = null;
+  }
+  function startRefresh() {
+    stopRefresh();
+    void refresh();
+    timer = setInterval(() => {
+      if (!document.hidden) void refresh(false);
+    }, 15_000);
+  }
   app.store.subscribe((what, id) => {
-    if (what === "area" && id === "machines") void refresh();
+    if (what === "signed-out") stopRefresh();
+    if (what !== "area") return;
+    if (id === "machines") startRefresh();
+    else stopRefresh();
   });
+  if (host.hasAttribute("data-active")) startRefresh();
 }

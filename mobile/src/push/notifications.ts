@@ -68,6 +68,7 @@ export async function enablePush(): Promise<PushSetup> {
  * Answers the function that stops listening.
  */
 export function onNotificationTap(open: (target: PushTarget) => void): () => void {
+  // Expo Notifications is native-only. The web build uses its web client's notification lifecycle.
   if (Platform.OS === "web") return () => {};
   const handle = (response: Notifications.NotificationResponse | null | undefined) => {
     if (!response || response.actionIdentifier !== Notifications.DEFAULT_ACTION_IDENTIFIER) return;

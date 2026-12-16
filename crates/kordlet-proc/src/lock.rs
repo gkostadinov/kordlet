@@ -525,9 +525,21 @@ mod tests {
         }
     }
 
+    /// A temporary directory the screen lease accepts: private to this user whatever the umask (`tempdir` makes one
+    /// with the umask's mode, which a lease rightly refuses when it lets others in).
+    fn private_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir
+    }
+
     #[test]
     fn a_display_lease_excludes_a_second_taker_until_it_is_dropped() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let held = DisplayLease::try_acquire(dir.path(), "main").unwrap().unwrap();
         assert_eq!(held.display(), "main");
         assert!(DisplayLease::try_acquire(dir.path(), "main").unwrap().is_none());
@@ -549,7 +561,7 @@ mod tests {
 
     #[test]
     fn different_displays_do_not_exclude_each_other() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let main = DisplayLease::try_acquire(dir.path(), "main").unwrap().unwrap();
         let second = DisplayLease::try_acquire(dir.path(), "display-2").unwrap().unwrap();
         main.write_record(&serde_json::json!({"job_id": "a"})).unwrap();
@@ -564,7 +576,7 @@ mod tests {
 
     #[test]
     fn an_unconfirmed_holder_can_keep_its_record_for_recovery() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let mut lease = DisplayLease::try_acquire(dir.path(), "main").unwrap().unwrap();
         let record = serde_json::json!({"job_id": "still-running"});
         lease.write_record(&record).unwrap();
@@ -581,7 +593,7 @@ mod tests {
     #[test]
     fn a_screen_lease_refuses_a_public_or_symlink_directory() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let public = dir.path().join("public");
         std::fs::create_dir(&public).unwrap();
         std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -604,7 +616,7 @@ mod tests {
 
     #[test]
     fn a_display_name_that_is_not_a_short_token_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_tempdir();
         let long = "a".repeat(MAX_DISPLAY_LEN + 1);
         for bad in ["", "../main", "main.lock", "ma in", "dísplay", long.as_str()] {
             assert!(

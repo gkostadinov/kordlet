@@ -279,6 +279,31 @@ impl JobCtx {
         }
     }
 
+    /// COMPUTER-USE-01: a context for a session the worker starts for itself (a live computer-use check), whose
+    /// transcript entries are kept in the returned buffer instead of going to a controller. It never has a deadline of
+    /// its own and no steering.
+    pub fn recording(runtime: tokio::runtime::Handle) -> (JobCtx, Arc<TranscriptBuffer>) {
+        let (events, _) = sync_channel(1);
+        let transcript = Arc::new(TranscriptBuffer::default());
+        let ctx = JobCtx {
+            runtime,
+            cancel: CancelSignal::new(
+                Arc::new(kordlet_proc::clock::SystemClock),
+                9.0e9,
+                Arc::new(AtomicBool::new(false)),
+            ),
+            emitter: Emitter {
+                transcript: transcript.clone(),
+                posting: Arc::new(AtomicBool::new(true)),
+                events,
+                deltas: None,
+            },
+            steering: None,
+            run_mode: None,
+        };
+        (ctx, transcript)
+    }
+
     /// The same context with the job's run mode decided ([`JobCtx::run_mode`]).
     pub fn with_run_mode(&self, mode: crate::execute::modes::RunMode) -> JobCtx {
         JobCtx {
@@ -411,6 +436,8 @@ pub struct Deps {
     /// The disk check; a job is claimed only when it passes.
     pub disk_ok: Arc<dyn Fn() -> bool + Send + Sync>,
     pub heartbeat_fields: HeartbeatFields,
+    /// Computer-use checks are independent of whether the worker negotiated link v2.
+    pub computer_use: Option<Arc<ComputerUseAttester>>,
     /// The registration body ([`advertise`]).
     pub register_body: Value,
     /// Values redacted from transcript text, the worker token among them.
@@ -440,6 +467,8 @@ pub struct LinkDeps {
     pub replay: Option<Arc<ReplayAttester>>,
     /// What the worker attests of its routes in its beats (P5-01).
     pub routes: Option<Arc<RouteAttester>>,
+    /// What the worker reports per agent of whether computer use really works here (COMPUTER-USE-01).
+    pub computer_use: Option<Arc<ComputerUseAttester>>,
     /// The capacity the controller should hold for this worker, shared with whatever registers the worker again
     /// later (a managed project's sync, a hub readiness change): the link's slots while it speaks link v2, 1 after a
     /// fallback. A later registration that sent its own capacity 1 would otherwise take every slot but one away.
@@ -1136,6 +1165,360 @@ impl RouteAttester {
     }
 }
 
+// ---- COMPUTER-USE-01: does computer use really work on this machine, per agent? --------------------------------------
+
+/// Whether a live computer-use check may try for the screen now.
+///
+/// A live check's session holds the display's screen lease like a card's session granted computer use (SCREEN-GUARD-01,
+/// [`crate::execute::agent::WorkerHost::computer_use_live`]): it never starts while the owner is at the machine or the
+/// screen is locked, unless the owner lent it, and the owner's input stops it. This gate decides only when a check
+/// tries: [`OwnerRequestOnly`] tries only when the owner asked ("Check again"), so no check runs on a schedule.
+pub trait ScreenGate: Send + Sync {
+    /// `Ok` when a live check may run now; `Err` is the plain reason it may not. `owner_asked` is whether the owner
+    /// asked for this check.
+    fn admit(&self, owner_asked: bool) -> Result<(), String>;
+}
+
+/// Only the owner's request starts a live check.
+pub struct OwnerRequestOnly;
+
+impl ScreenGate for OwnerRequestOnly {
+    fn admit(&self, owner_asked: bool) -> Result<(), String> {
+        if owner_asked {
+            Ok(())
+        } else {
+            Err(kordlet_exec::probe::LIVE_NOT_RUN.to_string())
+        }
+    }
+}
+
+/// What a [`ComputerUseAttester`] asks: the token-free part for one agent (by v1 harness name) now, `None` for an agent
+/// that is not enrolled.
+pub type ComputerUseCheckFn = Box<dyn Fn(&str, i64) -> Option<kordlet_exec::probe::TokenFreeRun> + Send + Sync>;
+/// What a [`ComputerUseAttester`] asks: one live check of an agent's level (a short session that takes one screenshot,
+/// through the launch context and sandbox layer card sessions use). `Err` is the plain reason it failed.
+pub type ComputerUseLiveFn =
+    Box<dyn Fn(&str, kordlet_types::link::ComputerUseLevel) -> Result<(), String> + Send + Sync>;
+/// What a [`ComputerUseAttester`] asks to tell that an agent's CLI or settings changed: the fingerprint
+/// ([`kordlet_exec::probe::fingerprint`]) of an agent now.
+pub type ComputerUsePrintFn = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// The file in the worker's private state directory that keeps what the live checks found and the owner's last
+/// handled request, across restarts.
+pub const COMPUTER_USE_FILE: &str = "computer-use.json";
+
+#[derive(Debug, Default)]
+struct ComputerUseState {
+    runs: BTreeMap<String, kordlet_exec::probe::TokenFreeRun>,
+    live: BTreeMap<(String, kordlet_types::link::ComputerUseLevel), kordlet_exec::probe::LiveRecord>,
+    /// The revision of the last owner request handled.
+    handled: u64,
+    /// The highest revision the controller's beat answers asked for.
+    requested: u64,
+    versions_at: Option<i64>,
+    running: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredLive {
+    harness: String,
+    level: kordlet_types::link::ComputerUseLevel,
+    record: kordlet_exec::probe::LiveRecord,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct StoredComputerUse {
+    #[serde(default)]
+    handled: u64,
+    #[serde(default)]
+    live: Vec<StoredLive>,
+}
+
+/// What the worker reports, per agent it offers, of whether computer use really works on this machine, sent in its
+/// registration and every link beat as `computer_use` (`{"<harness>": {"level", "verified_at", "checked_at",
+/// "reason"}}`) with the revision of the owner's last handled request as `computer_use_check`.
+///
+/// A level comes only from a passed check ([`kordlet_exec::probe::decide`]): the token-free part (a GUI session, the
+/// macOS permissions, the agent's own report, the browser extension), and the live part (one real screenshot), both for
+/// the same CLI and settings. The token-free part runs when the worker starts, when an agent's CLI version or settings
+/// changed (versions are read at most every [`VERSION_CHECK_S`]), when the owner asks, and every
+/// [`kordlet_types::link::COMPUTER_USE_RECHECK_S`]. The live part runs only when the [`ScreenGate`] admits it (today:
+/// only on the owner's request), and its result is kept in the worker's state directory. Everything runs on a thread of
+/// its own, off the beat's.
+pub struct ComputerUseAttester {
+    harnesses: Vec<String>,
+    check: ComputerUseCheckFn,
+    live: Option<ComputerUseLiveFn>,
+    prints: Option<ComputerUsePrintFn>,
+    gate: Box<dyn ScreenGate>,
+    store: Option<std::path::PathBuf>,
+    state: Mutex<ComputerUseState>,
+}
+
+impl ComputerUseAttester {
+    /// An attester for `harnesses` (the agents that have computer-use data in their spec), keeping its live results
+    /// in `store` (a file in the private state directory) when given.
+    pub fn new(
+        harnesses: Vec<String>,
+        check: ComputerUseCheckFn,
+        live: Option<ComputerUseLiveFn>,
+        prints: Option<ComputerUsePrintFn>,
+        gate: Box<dyn ScreenGate>,
+        store: Option<std::path::PathBuf>,
+    ) -> Arc<ComputerUseAttester> {
+        let mut state = ComputerUseState::default();
+        if let Some(path) = &store
+            && let Ok(bytes) = kordlet_proc::fs::read_regular(path, 1 << 20)
+            && let Ok(saved) = serde_json::from_slice::<StoredComputerUse>(&bytes)
+        {
+            state.handled = saved.handled;
+            state.requested = saved.handled;
+            for item in saved.live {
+                if harnesses.contains(&item.harness) {
+                    state.live.insert((item.harness, item.level), item.record);
+                }
+            }
+        }
+        Arc::new(ComputerUseAttester {
+            harnesses,
+            check,
+            live,
+            prints,
+            gate,
+            store,
+            state: Mutex::new(state),
+        })
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, ComputerUseState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The revision of the owner's last "Check again" request handled (0 when none), reported in every beat.
+    pub fn handled_revision(&self) -> u64 {
+        self.state().handled
+    }
+
+    /// The owner's request of this revision arrived in a beat's answer. A revision not above the handled one is an old
+    /// request, already answered.
+    pub fn note_request(&self, revision: u64) {
+        let mut s = self.state();
+        if revision > s.handled && revision > s.requested {
+            s.requested = revision;
+        }
+    }
+
+    /// Whether anything is due at `now_s`: an agent never checked, one checked a day ago (or in the future), the
+    /// owner's request, or the versions last read [`VERSION_CHECK_S`] ago.
+    fn is_due(&self, s: &ComputerUseState, now_s: i64) -> bool {
+        let stale = |at: i64| now_s - at >= kordlet_types::link::COMPUTER_USE_RECHECK_S || at > now_s;
+        self.harnesses.iter().any(|h| s.runs.get(h).is_none_or(|r| stale(r.at)))
+            || s.requested > s.handled
+            || (self.prints.is_some() && s.versions_at.is_none_or(|t| now_s - t >= VERSION_CHECK_S || t > now_s))
+    }
+
+    /// Checks on a thread of its own when something is due (see [`ComputerUseAttester::check`]).
+    pub fn refresh_if_due(self: &Arc<Self>, now_s: i64) {
+        {
+            let mut s = self.state();
+            if s.running || !self.is_due(&s, now_s) {
+                return;
+            }
+            s.running = true;
+        }
+        let me = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("kordlet-computer-use".into())
+            .spawn(move || me.check(now_s));
+        if spawned.is_err() {
+            self.state().running = false;
+        }
+    }
+
+    /// Runs the checks that are due, now: the token-free part of each agent that was never checked, is a day old, whose
+    /// CLI or settings changed or when the owner asked (every agent); and, when the owner asked and the gate admits it,
+    /// the live check of each level that passed its token-free part. The owner's request is then handled. A check that
+    /// panics counts as a failed one and never stops the others.
+    pub fn check(&self, now_s: i64) {
+        // `running` is set by the caller; it is released however this ends.
+        struct Release<'a>(&'a ComputerUseAttester);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.state().running = false;
+            }
+        }
+        self.state().running = true;
+        let _release = Release(self);
+        let (asked, request, due, read_versions) = {
+            let s = self.state();
+            let stale = |at: i64| now_s - at >= kordlet_types::link::COMPUTER_USE_RECHECK_S || at > now_s;
+            let asked = s.requested > s.handled;
+            let read_versions =
+                self.prints.is_some() && s.versions_at.is_none_or(|t| now_s - t >= VERSION_CHECK_S || t > now_s);
+            let due: Vec<String> = self
+                .harnesses
+                .iter()
+                .filter(|h| asked || s.runs.get(*h).is_none_or(|r| stale(r.at)))
+                .cloned()
+                .collect();
+            (asked, s.requested, due, read_versions)
+        };
+        let mut to_check = due;
+        if read_versions && let Some(prints) = &self.prints {
+            for h in &self.harnesses {
+                if to_check.contains(h) {
+                    continue;
+                }
+                let now_print = catch_unwind(AssertUnwindSafe(|| prints(h))).ok().flatten();
+                let before = self.state().runs.get(h).map(|r| r.fingerprint.clone());
+                if before.is_some() && before != now_print {
+                    to_check.push(h.clone());
+                }
+            }
+            self.state().versions_at = Some(now_s);
+        }
+        for h in &to_check {
+            let run = catch_unwind(AssertUnwindSafe(|| (self.check)(h, now_s))).ok().flatten();
+            let mut s = self.state();
+            match run {
+                Some(run) => {
+                    s.runs.insert(h.clone(), run);
+                }
+                None => {
+                    s.runs.insert(
+                        h.clone(),
+                        kordlet_exec::probe::TokenFreeRun {
+                            at: now_s,
+                            fingerprint: String::new(),
+                            levels: vec![(
+                                kordlet_types::link::ComputerUseLevel::Browser,
+                                Err(format!("The {h} check could not run")),
+                            )],
+                        },
+                    );
+                }
+            }
+            s.versions_at.get_or_insert(now_s);
+        }
+        if asked {
+            for h in &self.harnesses {
+                let Some(run) = self.state().runs.get(h).cloned() else {
+                    continue;
+                };
+                for (level, outcome) in &run.levels {
+                    if outcome.is_err() {
+                        continue;
+                    }
+                    let record = match (self.gate.admit(true), &self.live) {
+                        (Err(reason), _) => kordlet_exec::probe::LiveRecord {
+                            at: now_s,
+                            fingerprint: run.fingerprint.clone(),
+                            failure: Some(reason),
+                        },
+                        (Ok(()), None) => kordlet_exec::probe::LiveRecord {
+                            at: now_s,
+                            fingerprint: run.fingerprint.clone(),
+                            failure: Some("The session launcher cannot run the live screenshot check".into()),
+                        },
+                        (Ok(()), Some(live)) => {
+                            let found = catch_unwind(AssertUnwindSafe(|| live(h, *level)))
+                                .unwrap_or_else(|_| Err("The live check stopped unexpectedly".to_string()));
+                            kordlet_exec::probe::LiveRecord {
+                                at: now_s,
+                                fingerprint: run.fingerprint.clone(),
+                                failure: found.err(),
+                            }
+                        }
+                    };
+                    self.state().live.insert((h.clone(), *level), record);
+                }
+            }
+            self.state().handled = request;
+        }
+        self.persist();
+    }
+
+    fn persist(&self) {
+        let Some(path) = &self.store else {
+            return;
+        };
+        let saved = {
+            let s = self.state();
+            StoredComputerUse {
+                handled: s.handled,
+                live: s
+                    .live
+                    .iter()
+                    .map(|((harness, level), record)| StoredLive {
+                        harness: harness.clone(),
+                        level: *level,
+                        record: record.clone(),
+                    })
+                    .collect(),
+            }
+        };
+        if let Ok(bytes) = serde_json::to_vec(&saved)
+            && let Err(e) = kordlet_proc::fs::atomic_write(path, &bytes, true)
+        {
+            tracing::warn!(error = %e, "the computer-use check results could not be saved");
+        }
+    }
+
+    /// The report entry of one agent now ([`kordlet_exec::probe::decide`]).
+    pub fn entry(&self, harness: &str, now_s: i64) -> kordlet_exec::probe::Entry {
+        let s = self.state();
+        let live: Vec<_> = s
+            .live
+            .iter()
+            .filter(|((h, _), _)| h == harness)
+            .map(|((_, level), record)| (*level, record.clone()))
+            .collect();
+        kordlet_exec::probe::decide(s.runs.get(harness), &live, now_s)
+    }
+
+    /// The `computer_use` value of the registration and the beats: an entry per agent, within
+    /// [`kordlet_types::link::COMPUTER_USE_BUDGET`] bytes and [`kordlet_types::link::COMPUTER_USE_MAX_HARNESSES`] agents.
+    /// When the reasons are too long for the budget they are cut shorter before an agent is left out.
+    pub fn telemetry(&self, now_s: i64) -> Value {
+        use kordlet_types::link::{COMPUTER_USE_BUDGET, COMPUTER_USE_MAX_HARNESSES};
+        let entries: Vec<(String, kordlet_exec::probe::Entry)> = self
+            .harnesses
+            .iter()
+            .take(COMPUTER_USE_MAX_HARNESSES)
+            .map(|h| (h.clone(), self.entry(h, now_s)))
+            .collect();
+        for reason_chars in [kordlet_types::link::COMPUTER_USE_REASON_CHARS, 80, 40, 0] {
+            let mut out = Map::new();
+            for (harness, entry) in &entries {
+                let mut entry = entry.clone();
+                if let Some(reason) = &mut entry.reason {
+                    *reason = reason.chars().take(reason_chars).collect();
+                }
+                let value = serde_json::to_value(&entry).unwrap_or(Value::Null);
+                let mut candidate = out.clone();
+                candidate.insert(harness.clone(), value);
+                if Value::Object(candidate.clone()).to_string().len() > COMPUTER_USE_BUDGET {
+                    break;
+                }
+                out = candidate;
+            }
+            if out.len() == entries.len() || reason_chars == 0 {
+                return Value::Object(out);
+            }
+        }
+        json!({})
+    }
+
+    /// Blocks up to `wait` for a running check to finish: the worker waits a short time at start, so its first
+    /// registration already carries the token-free result.
+    pub fn wait_idle(&self, wait: Duration) {
+        let end = std::time::Instant::now() + wait;
+        while self.state().running && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 /// A job the worker holds over link v2: from its claim until the controller acknowledged its completion.
 struct HeldJob {
     lease: Lease,
@@ -1152,6 +1535,8 @@ pub(crate) struct Linked {
     replay: Option<Arc<ReplayAttester>>,
     /// What the beats attest of the node's routes.
     routes: Option<Arc<RouteAttester>>,
+    /// What the beats report of computer use per agent, and the owner's "Check again" requests they carry.
+    computer_use: Option<Arc<ComputerUseAttester>>,
     /// The owner opted this worker in to model calls: the beats attest its OS user and host
     /// (`crate::execute::model_call::attestation`).
     model_calls: bool,
@@ -1418,6 +1803,19 @@ pub fn advertise(
     version: &str,
     hub_ready: bool,
 ) -> Value {
+    advertise_with(cfg, available, evidence, version, hub_ready, json!({}))
+}
+
+/// [`advertise`] with the per-agent computer-use report (`computer_use`, [`ComputerUseAttester::telemetry`]) the
+/// registration carries (COMPUTER-USE-01). [`advertise`] sends an empty report: an agent not named reads as none.
+pub fn advertise_with(
+    cfg: &WorkerConfig,
+    available: &[String],
+    evidence: &[String],
+    version: &str,
+    hub_ready: bool,
+    computer_use: Value,
+) -> Value {
     let projects: Vec<&String> = cfg
         .projects
         .iter()
@@ -1464,6 +1862,7 @@ pub fn advertise(
         // RUN-MODE-01: the machine's configured run mode, so the controller, the scheduler and the Machines page know it
         // before any owner override.
         "run_mode": cfg.run_mode(),
+        kordlet_types::link::COMPUTER_USE_KEY: computer_use,
         "version": version,
         "private_history": private_history,
         // The owner's enrollment names the machine whose archive this worker reads; v1 sends it whenever private
@@ -1497,6 +1896,7 @@ pub struct Supervisor {
     pub receipts: Arc<Receipts>,
     pub stop: Arc<AtomicBool>,
     pub heartbeat_fields: HeartbeatFields,
+    pub computer_use: Option<Arc<ComputerUseAttester>>,
     pub secrets: Vec<String>,
 }
 
@@ -1596,10 +1996,11 @@ impl<'a> JobState<'a> {
 
     /// One lease heartbeat.
     pub fn beat(&self) {
-        let mut body = (self.sup.heartbeat_fields)();
+        let mut body = self.sup.heartbeat_body();
         body.extend(self.lease.body());
         let result = self.sup.client.heartbeat(&Value::Object(body));
         if let Ok(reply) = &result {
+            self.sup.heartbeat_answer(reply);
             self.inbox.offer(reply.get("steer"));
         }
         absorb_heartbeat(&self.cancel, &result);
@@ -1666,6 +2067,32 @@ impl<'a> JobState<'a> {
 }
 
 impl Supervisor {
+    fn heartbeat_body(&self) -> Map<String, Value> {
+        let mut body = (self.heartbeat_fields)();
+        if let Some(attester) = &self.computer_use {
+            let now = self.clock.now().0.div_euclid(1_000_000);
+            attester.refresh_if_due(now);
+            body.insert(kordlet_types::link::COMPUTER_USE_KEY.into(), attester.telemetry(now));
+            body.insert(
+                kordlet_types::link::COMPUTER_USE_CHECK_KEY.into(),
+                json!(attester.handled_revision()),
+            );
+        }
+        body
+    }
+
+    fn heartbeat_answer(&self, reply: &Value) {
+        if let (Some(attester), Some(revision)) = (
+            &self.computer_use,
+            reply
+                .get(kordlet_types::link::COMPUTER_USE_CHECK_KEY)
+                .and_then(Value::as_u64),
+        ) {
+            attester.note_request(revision);
+            attester.refresh_if_due(self.clock.now().0.div_euclid(1_000_000));
+        }
+    }
+
     fn now_ns(&self) -> i64 {
         self.clock.now().0.saturating_mul(1000)
     }
@@ -1874,6 +2301,7 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
         stop,
         disk_ok,
         heartbeat_fields,
+        computer_use,
         register_body,
         secrets,
         once,
@@ -1900,6 +2328,7 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
         receipts,
         stop,
         heartbeat_fields,
+        computer_use,
         secrets,
     };
     let poll = cfg.poll();
@@ -1926,6 +2355,7 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
                     capacity,
                     replay: l.replay,
                     routes: l.routes,
+                    computer_use: l.computer_use,
                     model_calls: cfg.model_calls(),
                     v1: AtomicBool::new(false),
                     held: Mutex::new(BTreeMap::new()),
@@ -1996,7 +2426,7 @@ fn idle_loop(
 /// kept, rather than having the flush set every waiting receipt aside as refused. Any other failed heartbeat (a
 /// refused observation, a transport error) still lets the receipts go out before its error is answered.
 fn idle_heartbeat(sup: &Supervisor, announced: &mut Option<String>) -> Result<(), ControllerError> {
-    let beat = match sup.client.heartbeat(&Value::Object((sup.heartbeat_fields)())) {
+    let beat = match sup.client.heartbeat(&Value::Object(sup.heartbeat_body())) {
         Ok(beat) => beat,
         Err(e) if matches!(e.status, Some(403 | 404)) => return Err(e),
         Err(e) => {
@@ -2004,6 +2434,7 @@ fn idle_heartbeat(sup: &Supervisor, announced: &mut Option<String>) -> Result<()
             return Err(e);
         }
     };
+    sup.heartbeat_answer(&beat);
     sup.receipts.flush(&sup.client, sup.now_ns())?;
     if let Some(release) = reported_release(&beat)
         && announced.as_deref() != Some(release)
@@ -2262,10 +2693,11 @@ fn renew(sup: &Supervisor, linked: &Linked) {
     let held = linked.snapshot();
     if linked.fell_back() {
         for (lease, cancel, inbox) in held {
-            let mut body = (sup.heartbeat_fields)();
+            let mut body = sup.heartbeat_body();
             body.extend(lease.body());
             let result = sup.client.heartbeat(&Value::Object(body));
             if let Ok(reply) = &result {
+                sup.heartbeat_answer(reply);
                 inbox.offer(reply.get("steer"));
             }
             absorb_heartbeat(&cancel, &result);
@@ -2322,6 +2754,12 @@ fn renew(sup: &Supervisor, linked: &Linked) {
     if let Some(screen) = &linked.screen {
         telemetry["screen"] = screen.report();
     }
+    let now_s = sup.clock.now().0.div_euclid(1_000_000);
+    if let Some(cu) = &linked.computer_use {
+        cu.refresh_if_due(now_s);
+        telemetry[kordlet_types::link::COMPUTER_USE_KEY] = cu.telemetry(now_s);
+        telemetry[kordlet_types::link::COMPUTER_USE_CHECK_KEY] = json!(cu.handled_revision());
+    }
     match linked.client.beat(free, telemetry, &tokens) {
         Ok(reply) => {
             // SCREEN-GUARD-01: the owner's lend and idle threshold for this screen. When they cannot be read, the
@@ -2335,6 +2773,11 @@ fn renew(sup: &Supervisor, linked: &Linked) {
             if let Some(machine) = &linked.machine {
                 machine.beat_answered();
                 machine.set_on(reply.slots);
+            }
+            // The owner's "Check again" travels only in the beat's answer; it never wakes a conversation.
+            if let (Some(cu), Some(revision)) = (&linked.computer_use, reply.computer_use_check) {
+                cu.note_request(revision);
+                cu.refresh_if_due(now_s);
             }
             for (lease, cancel, _) in &held {
                 let result = if reply.renewed.contains(&lease.job_id) {
@@ -3280,6 +3723,7 @@ pub(crate) mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             disk_ok: Arc::new(|| true),
             heartbeat_fields: Arc::new(Map::new),
+            computer_use: None,
             register_body: json!({"id": "worker-1"}),
             secrets: vec!["secret-token-value".into()],
             once,
@@ -3565,6 +4009,7 @@ pub(crate) mod tests {
             receipts: Arc::new(Receipts::open(&state_dir).unwrap()),
             stop: Arc::new(AtomicBool::new(false)),
             heartbeat_fields: Arc::new(Map::new),
+            computer_use: None,
             secrets: vec![],
         };
         let j = Job::from_claim(job("j1", "test")).unwrap();
@@ -3710,6 +4155,7 @@ pub(crate) mod tests {
             health: None,
             replay: None,
             routes: None,
+            computer_use: None,
             registered_capacity: Arc::new(AtomicUsize::new(1)),
             machine: Some(machine),
             screen: None,
@@ -3748,6 +4194,7 @@ pub(crate) mod tests {
             health: None,
             replay: None,
             routes: None,
+            computer_use: None,
             registered_capacity: Arc::new(AtomicUsize::new(1)),
             machine: None,
             screen: Some(guard.clone()),
@@ -3809,6 +4256,7 @@ pub(crate) mod tests {
             health: None,
             replay: None,
             routes: None,
+            computer_use: None,
             registered_capacity: registered,
             machine: None,
             screen: None,
@@ -3886,6 +4334,7 @@ pub(crate) mod tests {
             health: Some(health.clone()),
             replay: None,
             routes: None,
+            computer_use: None,
             registered_capacity: Arc::new(AtomicUsize::new(1)),
             machine: None,
             screen: None,
@@ -3971,6 +4420,7 @@ pub(crate) mod tests {
             health: None,
             replay: None,
             routes: Some(attester.clone()),
+            computer_use: None,
             registered_capacity: Arc::new(AtomicUsize::new(1)),
             machine: None,
             screen: None,
@@ -4519,5 +4969,380 @@ pub(crate) mod tests {
         stop.store(true, Ordering::SeqCst);
         assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
         assert_eq!(*gate.ran.lock().unwrap(), ["j1", "j2"]);
+    }
+
+    // ---- COMPUTER-USE-01: the attester ----
+
+    use kordlet_exec::probe::TokenFreeRun;
+    use kordlet_types::link::ComputerUseLevel;
+
+    /// Doubles for a [`ComputerUseAttester`]: the CLI's fingerprint per agent (set by the test), each agent's level
+    /// results, and a log of every token-free and live check run.
+    #[derive(Default)]
+    struct CuRig {
+        prints: Mutex<BTreeMap<String, String>>,
+        failing: Mutex<BTreeMap<(String, ComputerUseLevel), String>>,
+        live_failing: Mutex<BTreeMap<(String, ComputerUseLevel), String>>,
+        log: Mutex<Vec<String>>,
+    }
+
+    fn cu_attester(
+        rig: &Arc<CuRig>,
+        harnesses: &[&str],
+        store: Option<std::path::PathBuf>,
+    ) -> Arc<ComputerUseAttester> {
+        for h in harnesses {
+            rig.prints
+                .lock()
+                .unwrap()
+                .entry((*h).to_string())
+                .or_insert_with(|| "v1".into());
+        }
+        let (check_rig, live_rig, print_rig) = (rig.clone(), rig.clone(), rig.clone());
+        ComputerUseAttester::new(
+            harnesses.iter().map(|h| (*h).to_string()).collect(),
+            Box::new(move |h, now| {
+                check_rig.log.lock().unwrap().push(format!("check:{h}@{now}"));
+                let levels = [ComputerUseLevel::Desktop, ComputerUseLevel::Browser]
+                    .into_iter()
+                    .map(|l| {
+                        let outcome = match check_rig.failing.lock().unwrap().get(&(h.to_string(), l)) {
+                            Some(reason) => Err(reason.clone()),
+                            None => Ok(()),
+                        };
+                        (l, outcome)
+                    })
+                    .collect();
+                Some(TokenFreeRun {
+                    at: now,
+                    fingerprint: check_rig.prints.lock().unwrap()[h].clone(),
+                    levels,
+                })
+            }),
+            Some(Box::new(move |h, level| {
+                live_rig
+                    .log
+                    .lock()
+                    .unwrap()
+                    .push(format!("live:{h}:{}", level.as_str()));
+                match live_rig.live_failing.lock().unwrap().get(&(h.to_string(), level)) {
+                    Some(reason) => Err(reason.clone()),
+                    None => Ok(()),
+                }
+            })),
+            Some(Box::new(move |h| print_rig.prints.lock().unwrap().get(h).cloned())),
+            Box::new(OwnerRequestOnly),
+            store,
+        )
+    }
+
+    fn cu_entry(a: &ComputerUseAttester, h: &str, now: i64) -> Value {
+        a.telemetry(now)[h].clone()
+    }
+
+    #[test]
+    fn an_agent_is_reported_as_none_until_a_check_has_run_and_a_live_check_has_passed() {
+        let rig = Arc::new(CuRig::default());
+        let a = cu_attester(&rig, &["codex"], None);
+        assert_eq!(
+            cu_entry(&a, "codex", 100),
+            json!({"level": "none", "verified_at": null, "checked_at": null, "reason": "Not checked yet"})
+        );
+        a.check(100);
+        assert_eq!(
+            cu_entry(&a, "codex", 101),
+            json!({"level": "none", "verified_at": null, "checked_at": 100,
+                   "reason": "The live check has not run yet; ask for Check again"})
+        );
+        assert_eq!(*rig.log.lock().unwrap(), ["check:codex@100"], "no live check unasked");
+        assert_eq!(a.handled_revision(), 0);
+    }
+
+    #[test]
+    fn the_owners_request_runs_the_live_check_once_and_is_handled_once() {
+        let rig = Arc::new(CuRig::default());
+        let a = cu_attester(&rig, &["codex"], None);
+        a.check(100);
+        a.note_request(3);
+        {
+            let s = a.state();
+            assert!(a.is_due(&s, 101));
+        }
+        a.check(101);
+        assert_eq!(a.handled_revision(), 3);
+        assert_eq!(
+            cu_entry(&a, "codex", 102),
+            json!({"level": "desktop", "verified_at": 101, "checked_at": 101, "reason": null})
+        );
+        let live = |r: &CuRig| r.log.lock().unwrap().iter().filter(|l| l.starts_with("live:")).count();
+        assert_eq!(live(&rig), 2, "desktop and browser");
+        // The same revision again, and an older one, ask for nothing; a newer one does.
+        a.note_request(3);
+        a.note_request(2);
+        assert!(!a.is_due(&a.state(), 102));
+        a.note_request(4);
+        a.check(103);
+        assert_eq!((a.handled_revision(), live(&rig)), (4, 4));
+    }
+
+    #[test]
+    fn a_failed_live_check_or_a_failed_token_free_part_gives_none_with_its_reason() {
+        let rig = Arc::new(CuRig::default());
+        rig.live_failing.lock().unwrap().insert(
+            ("codex".into(), ComputerUseLevel::Desktop),
+            "The live check's screenshot is blank".into(),
+        );
+        for level in [ComputerUseLevel::Desktop, ComputerUseLevel::Browser] {
+            rig.failing
+                .lock()
+                .unwrap()
+                .insert(("claude".into(), level), "Chrome extension not installed".into());
+        }
+        let a = cu_attester(&rig, &["claude", "codex"], None);
+        a.note_request(1);
+        a.check(100);
+        let codex = cu_entry(&a, "codex", 101);
+        assert_eq!(
+            (codex["level"].as_str(), codex["reason"].as_str()),
+            (Some("browser"), Some("The live check's screenshot is blank"))
+        );
+        let claude = cu_entry(&a, "claude", 101);
+        assert_eq!(claude["level"], "none");
+        assert_eq!(claude["reason"], "Chrome extension not installed");
+        assert!(
+            !rig.log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("live:claude:browser")),
+            "no live check without the token-free part"
+        );
+    }
+
+    #[test]
+    fn the_token_free_part_runs_again_when_the_cli_changes_and_after_a_day_not_between() {
+        let rig = Arc::new(CuRig::default());
+        let a = cu_attester(&rig, &["codex", "claude"], None);
+        a.check(1_000);
+        let checks = |r: &CuRig| r.log.lock().unwrap().iter().filter(|l| l.starts_with("check:")).count();
+        assert_eq!(checks(&rig), 2);
+        // Nothing is due before the versions are looked at again.
+        assert!(!a.is_due(&a.state(), 1_000 + VERSION_CHECK_S - 1));
+        // The CLI of one agent changed: only it is checked again.
+        rig.prints.lock().unwrap().insert("codex".into(), "v2".into());
+        assert!(a.is_due(&a.state(), 1_000 + VERSION_CHECK_S));
+        a.check(1_000 + VERSION_CHECK_S);
+        assert_eq!(
+            *rig.log.lock().unwrap().last().unwrap(),
+            format!("check:codex@{}", 1_000 + VERSION_CHECK_S)
+        );
+        assert_eq!(checks(&rig), 3);
+        // Versions unchanged: looked at, not checked.
+        let t = 1_000 + 2 * VERSION_CHECK_S;
+        assert!(a.is_due(&a.state(), t));
+        a.check(t);
+        assert_eq!(checks(&rig), 3);
+        // A day after an agent's last check it is checked again.
+        let day = 1_000 + kordlet_types::link::COMPUTER_USE_RECHECK_S;
+        assert!(a.is_due(&a.state(), day));
+        a.check(day);
+        assert_eq!(
+            *rig.log
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|l| l.starts_with("check:claude"))
+                .unwrap(),
+            format!("check:claude@{day}")
+        );
+        assert_eq!(cu_entry(&a, "claude", day)["checked_at"], day);
+    }
+
+    #[test]
+    fn a_live_pass_survives_a_restart_and_a_changed_cli_invalidates_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join(COMPUTER_USE_FILE);
+        let rig = Arc::new(CuRig::default());
+        let a = cu_attester(&rig, &["codex"], Some(store.clone()));
+        a.note_request(5);
+        a.check(100);
+        assert!(store.is_file());
+        // A restarted worker has the live pass and the handled revision, and runs the token-free part again.
+        let b = cu_attester(&rig, &["codex"], Some(store.clone()));
+        assert_eq!(b.handled_revision(), 5);
+        b.note_request(5);
+        {
+            let s = b.state();
+            assert_eq!((s.requested, s.handled), (5, 5), "an old request asks for nothing");
+        }
+        b.check(200);
+        assert_eq!(cu_entry(&b, "codex", 201)["level"], "desktop");
+        assert_eq!(
+            rig.log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.starts_with("live:"))
+                .count(),
+            2,
+            "not run again"
+        );
+        // The CLI changed while the worker was down.
+        rig.prints.lock().unwrap().insert("codex".into(), "v9".into());
+        let c = cu_attester(&rig, &["codex"], Some(store));
+        c.check(300);
+        let e = cu_entry(&c, "codex", 301);
+        assert_eq!(e["level"], "none");
+        assert_eq!(
+            e["reason"],
+            "The CLI or its settings changed since the last live check; ask for Check again"
+        );
+    }
+
+    #[test]
+    fn the_screen_gate_of_today_admits_only_the_owners_request() {
+        assert!(OwnerRequestOnly.admit(true).is_ok());
+        assert_eq!(
+            OwnerRequestOnly.admit(false),
+            Err("The live check has not run yet; ask for Check again".to_string())
+        );
+    }
+
+    #[test]
+    fn the_computer_use_report_stays_within_its_budget_and_agent_limit() {
+        use kordlet_types::link::{COMPUTER_USE_BUDGET, COMPUTER_USE_MAX_HARNESSES};
+        let rig = Arc::new(CuRig::default());
+        let names: Vec<String> = (0..12).map(|i| format!("agent{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let a = cu_attester(&rig, &refs, None);
+        let long = "x".repeat(400);
+        for n in &names {
+            for l in [ComputerUseLevel::Desktop, ComputerUseLevel::Browser] {
+                rig.failing.lock().unwrap().insert((n.clone(), l), long.clone());
+            }
+        }
+        a.check(100);
+        let report = a.telemetry(101);
+        assert!(
+            report.to_string().len() <= COMPUTER_USE_BUDGET,
+            "{}",
+            report.to_string().len()
+        );
+        assert!(report.as_object().unwrap().len() <= COMPUTER_USE_MAX_HARNESSES);
+        assert!(!report.as_object().unwrap().is_empty());
+        for (_, e) in report.as_object().unwrap() {
+            assert_eq!(e["level"], "none");
+            assert!(e["reason"].as_str().unwrap().chars().count() <= 160);
+        }
+        // A few agents with ordinary reasons all fit.
+        let rig = Arc::new(CuRig::default());
+        let b = cu_attester(&rig, &["codex", "claude", "paseo"], None);
+        b.check(100);
+        assert_eq!(b.telemetry(101).as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn legacy_heartbeats_report_computer_use_and_answer_the_owner_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = Arc::new(CuRig::default());
+        let attester = cu_attester(&rig, &["codex"], None);
+        let clock = ManualClock::at_secs(1_000_000);
+        attester.check(1_000_000);
+        let fake = FakeController::new();
+        let sup = Supervisor {
+            client: V1Client::new(fake.clone(), "worker-1"),
+            clock: clock.clone(),
+            waiter: Arc::new(ManualWaiter(clock)),
+            runtime: runtime().handle().clone(),
+            receipts: Arc::new(Receipts::open(dir.path()).unwrap()),
+            stop: Arc::new(AtomicBool::new(false)),
+            heartbeat_fields: Arc::new(Map::new),
+            computer_use: Some(attester.clone()),
+            secrets: vec![],
+        };
+        fake.answer("/heartbeat", Ok(json!({"ok": true, "computer_use_check": 2})));
+        idle_heartbeat(&sup, &mut None).unwrap();
+        attester.wait_idle(Duration::from_secs(3));
+        assert_eq!(attester.handled_revision(), 2);
+        idle_heartbeat(&sup, &mut None).unwrap();
+        let bodies = fake.bodies("/heartbeat");
+        assert_eq!(bodies[0]["computer_use"]["codex"]["level"], "none");
+        assert_eq!(bodies[1]["computer_use"]["codex"]["level"], "desktop");
+        assert_eq!(bodies[1]["computer_use_check"], 2);
+        sup.heartbeat_answer(&json!({"computer_use_check": 2}));
+        attester.wait_idle(Duration::from_secs(3));
+        assert_eq!(
+            rig.log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.starts_with("live:"))
+                .count(),
+            2,
+            "one live check per level, no replay of the handled revision"
+        );
+    }
+
+    #[test]
+    fn the_registration_carries_the_computer_use_report() {
+        let rig = Arc::new(CuRig::default());
+        let a = cu_attester(&rig, &["codex"], None);
+        a.check(100);
+        let cfg = config(std::path::Path::new("/tmp/cu-registration"));
+        let body = advertise_with(&cfg, &[], &[], "v", false, a.telemetry(101));
+        assert_eq!(body["computer_use"]["codex"]["checked_at"], 100);
+        assert_eq!(advertise(&cfg, &[], &[], "v", false)["computer_use"], json!({}));
+    }
+
+    // The beat carries the report and the handled revision; the controller's answer carries the owner's request,
+    // which runs the live check and is reported handled in the next beat.
+    #[test]
+    fn over_link_v2_beats_carry_the_computer_use_report_and_answer_the_owners_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeController::new();
+        let net = Arc::new(crate::link::fake::FakeLink::new());
+        let rig = Arc::new(CuRig::default());
+        let attester = cu_attester(&rig, &["codex"], None);
+        let time = linked_time();
+        let gate = Gate::default();
+        let mut d = deps(&fake, &time.clock, Box::new(gate), false);
+        d.waiter = time.waiter();
+        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1)
+            .unwrap()
+            .in_memory();
+        d.link = Some(LinkDeps {
+            client: LinkClient::new("worker-1", net.clone(), spool),
+            runners: Vec::new(),
+            health: None,
+            replay: None,
+            routes: None,
+            computer_use: Some(attester.clone()),
+            registered_capacity: Arc::new(AtomicUsize::new(1)),
+            machine: None,
+            screen: None,
+        });
+        let stop = d.stop.clone();
+        let cfg = config(dir.path());
+        let worker = std::thread::spawn(move || run(&cfg, d));
+        assert!(time.wait_until(10, || {
+            net.bodies("/beat")
+                .iter()
+                .any(|b| b["telemetry"]["computer_use"]["codex"]["checked_at"].is_i64())
+        }));
+        assert!(
+            net.bodies("/beat")
+                .iter()
+                .all(|b| b["telemetry"]["computer_use_check"] == 0)
+        );
+        net.computer_use_check.store(2, Ordering::SeqCst);
+        assert!(time.wait_until(10, || {
+            net.bodies("/beat").iter().any(|b| {
+                b["telemetry"]["computer_use"]["codex"]["level"] == "desktop"
+                    && b["telemetry"]["computer_use_check"] == 2
+            })
+        }));
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(worker.join().unwrap(), ExitReason::Stopped);
     }
 }

@@ -140,6 +140,7 @@ mod tests {
             receipts: Arc::new(crate::receipts::Receipts::open(dir.path()).unwrap()),
             stop: Arc::new(AtomicBool::new(false)),
             heartbeat_fields: Arc::new(serde_json::Map::new),
+            computer_use: None,
             secrets: vec![],
         };
         let handoff: Handoff = Arc::default();

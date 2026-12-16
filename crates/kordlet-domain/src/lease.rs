@@ -1774,6 +1774,16 @@ pub(crate) fn heartbeat_with(
             result.insert("steer".into(), pending_steer(&dict(&step)));
         }
     }
+    // Rust workers retaining the legacy wire protocol report and receive owner-requested checks just like link v2.
+    let (computer_use_events, handled) =
+        work.with(|ctx| crate::command::link::computer_use_absorb(ctx, worker_id, &Value::Object(body.clone())));
+    work.events.extend(computer_use_events);
+    if let Some(revision) = crate::command::system::pending_computer_use_check(work.ctx.view, worker_id, handled, now) {
+        result.insert(
+            kordlet_types::link::COMPUTER_USE_CHECK_KEY.into(),
+            serde_json::json!(revision),
+        );
+    }
     let mut decision = Decision::events(work.events);
     decision.leases = leases;
     decision.reply = Reply::V1(Value::Object(result));
@@ -3014,6 +3024,39 @@ mod tests {
             ))
         );
         assert!(check(&w.view, "worker-1", "job-1", "nope", now, true).is_err());
+    }
+
+    #[test]
+    fn a_legacy_heartbeat_keeps_computer_use_and_delivers_only_a_pending_owner_request() {
+        let mut w = world();
+        let now_s = w.now.0 / 1_000_000;
+        w.view.put_setting(
+            crate::command::system::COMPUTER_USE_CHECK_REQUESTS,
+            json!({"worker-1": {"rev": 2, "at": w.now.0}}),
+        );
+        let b = body(
+            json!({"computer_use": {"codex": {"level": "browser", "verified_at": now_s,
+            "checked_at": now_s, "reason": null}}, "computer_use_check": 1}),
+        );
+        let decision = heartbeat_with(&mut w.ctx(), "worker-1", &b, &Fake::default()).unwrap();
+        let Reply::V1(reply) = &decision.reply else { panic!() };
+        assert_eq!(reply["computer_use_check"], 2);
+        w.commit(&decision);
+        assert_eq!(
+            dict(&w.view.worker("worker-1").unwrap())["computer_use"]["codex"]["level"],
+            "browser"
+        );
+        let ack = body(json!({"computer_use_check": 2, "update": {"status": "current"}}));
+        let decision = heartbeat_with(&mut w.ctx(), "worker-1", &ack, &Fake::default()).unwrap();
+        let Reply::V1(reply) = &decision.reply else { panic!() };
+        assert!(reply.get("computer_use_check").is_none());
+        w.commit(&decision);
+        let doc = dict(&w.view.worker("worker-1").unwrap());
+        assert_eq!(doc["computer_use_handled"], 2);
+        assert_eq!(
+            doc["computer_use"]["codex"]["level"], "browser",
+            "an update keeps the report"
+        );
     }
 
     #[test]

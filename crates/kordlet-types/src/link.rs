@@ -308,6 +308,63 @@ impl ReplayOracle {
     }
 }
 
+/// COMPUTER-USE-01: how far an agent on a machine can use the computer, as a passed check found it. Ordered: `None` <
+/// `Browser` < `Desktop`. On the wire in lower snake case (`"desktop"`, `"browser"`, `"none"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerUseLevel {
+    /// No check passed, or the report is missing, malformed or stale.
+    None,
+    /// The agent can drive a browser page (Claude in Chrome, Codex's `browser_use`).
+    Browser,
+    /// The agent can see and drive the desktop (Codex's `computer_use` with its plugin).
+    Desktop,
+}
+
+impl ComputerUseLevel {
+    /// The wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ComputerUseLevel::None => "none",
+            ComputerUseLevel::Browser => "browser",
+            ComputerUseLevel::Desktop => "desktop",
+        }
+    }
+
+    /// The level of a wire name; anything else is `None` (an unknown level reads as none).
+    pub fn parse(name: &str) -> Option<ComputerUseLevel> {
+        match name {
+            "none" => Some(ComputerUseLevel::None),
+            "browser" => Some(ComputerUseLevel::Browser),
+            "desktop" => Some(ComputerUseLevel::Desktop),
+            _ => None,
+        }
+    }
+}
+
+/// COMPUTER-USE-01: the key of the per-harness computer-use report in a worker's registration body and in its link
+/// beats' telemetry: `{"<harness>": {"level", "verified_at", "checked_at", "reason"}}`, times in Unix seconds.
+pub const COMPUTER_USE_KEY: &str = "computer_use";
+/// COMPUTER-USE-01: the key of the owner's last "Check again" request the worker has handled (its revision), in beat
+/// telemetry; and the key of a pending request's revision in the beat answer.
+pub const COMPUTER_USE_CHECK_KEY: &str = "computer_use_check";
+/// COMPUTER-USE-01: the staleness limit of a computer-use report, in seconds, shared by the worker and the controller.
+/// The worker re-runs its token-free checks at most once a day (and on start, on a CLI or configuration change and on
+/// the owner's request). Those checks cannot renew screenshot verification: the controller reads a live result
+/// older than a day and a half as none until another owner-requested live check passes.
+pub const COMPUTER_USE_STALE_S: i64 = 36 * 3600;
+/// COMPUTER-USE-01: how often the worker re-runs its token-free checks when nothing asked for them sooner.
+pub const COMPUTER_USE_RECHECK_S: i64 = 24 * 3600;
+/// COMPUTER-USE-01: the most characters of one reason a report carries.
+pub const COMPUTER_USE_REASON_CHARS: usize = 160;
+/// COMPUTER-USE-01: the most harnesses one report names; the rest are dropped.
+pub const COMPUTER_USE_MAX_HARNESSES: usize = 8;
+/// COMPUTER-USE-01: the most bytes the report takes in a beat's telemetry.
+pub const COMPUTER_USE_BUDGET: usize = 1024;
+/// COMPUTER-USE-01: how long the owner's "Check again" stays pending at the controller, in seconds: a worker that was
+/// away longer does not run an old request's live check when it comes back.
+pub const COMPUTER_USE_REQUEST_FRESH_S: i64 = 15 * 60;
+
 #[cfg(test)]
 mod tests {
     use super::*;

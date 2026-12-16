@@ -7,6 +7,14 @@
 //! reported (`command::link::MACHINE`), and the answer adds `in_use` (its running steps per class) and `closed` (each
 //! class its governor closed, with why, as the beats or its document say). With `Slots` off the answer is unchanged.
 //!
+//! `computer_use` (COMPUTER-USE-01) is what each advertised harness can do on the machine, as its worker's last report
+//! reads now: `{"<harness>": {"level": "desktop" | "browser" | "none", "reason", "verified_at", "checked_at"}}`, times
+//! in Unix seconds or null. Only a passed check gives a level: a harness with no report is none ("Not checked yet"),
+//! and a malformed report, or a passed check older than 36 hours, reads as none with its reason. `computer_use_check`
+//! is `{"requested_at": <Unix s> | null, "pending": bool}`: the owner's last "Check again" request
+//! (`POST /api/v2/machines/<id>/computer-use-check`) and whether the worker has yet to handle it. A node that has not
+//! registered has `computer_use` `{}`.
+//!
 //! `routes` are the routes the node attested (P5-01, journaled with `QuotaDispatch`), keyed
 //! `account|provider|model|effort`, each with whether it is eligible and why not; `null` when it never attested any,
 //! rather than an empty list.
@@ -167,6 +175,18 @@ pub fn machine_json(
         "enabled"
     };
     let online = status == "enabled" && kordlet_domain::projects::is_fresh(view, config, now, &id);
+    // COMPUTER-USE-01: per advertised harness, read at the controller's now; a request is pending while it is fresh
+    // and above the revision the worker reports handled.
+    let computer_use = kordlet_domain::worker_reg::computer_use_view(doc, now.0 / 1_000_000);
+    let request = kordlet_domain::command::system::computer_use_request(view, &id);
+    let handled = doc
+        .get(kordlet_domain::command::system::COMPUTER_USE_HANDLED)
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let computer_use_check = json!({
+        "requested_at": request.map(|(_, at)| at / 1_000_000),
+        "pending": kordlet_domain::command::system::pending_computer_use_check(view, &id, handled, now).is_some(),
+    });
     let mut answer = json!({
         "id": id,
         "machine": doc.get("machine").and_then(Value::as_str).unwrap_or(&id),
@@ -185,6 +205,8 @@ pub fn machine_json(
         // SCREEN-GUARD-01: the machine's screen, as its worker reports it and the owner set it.
         "screen": screen_json(view, config, now, &id, online),
         "slots": slot_map,
+        "computer_use": computer_use,
+        "computer_use_check": computer_use_check,
         "projects": doc.get("projects").cloned().unwrap_or_else(|| json!([])),
         // P5-01: the routes the node attested (`node.route_attested`, journaled with `QuotaDispatch`), by
         // `account|provider|model|effort`; null when it never attested any.
@@ -405,6 +427,35 @@ async fn post_screen(
     }
 }
 
+/// `POST /api/v2/machines/<worker id>/computer-use-check` (COMPUTER-USE-01): the owner asks that enrolled worker to run
+/// its computer-use checks again, the live ones included. Owner only, a mutation (exact `Origin` for a browser, an
+/// `Idempotency-Key`), decided as the owner's command (no worker, brain, participant or hub principal can submit it).
+/// The request reaches the worker only in the answer to its next beat (`computer_use_check`, the request's revision),
+/// never by waking a conversation; it lapses after 15 minutes. Answers `{ok, worker_id, rev, requested_at}`; 404 for
+/// a worker the controller does not know.
+async fn post_computer_use_check(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, crate::errors::V2Error> {
+    require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    use kordlet_domain::command::system::{Cmd, OWNER_ACTOR};
+    let cmd = Cmd::RequestComputerUseCheck { worker_id: id };
+    let reply = state
+        .controller
+        .submit(kordlet_domain::Submission::new(
+            kordlet_domain::Command::System(cmd),
+            kordlet_domain::Actor::new(OWNER_ACTOR),
+        ))
+        .await?;
+    match reply {
+        kordlet_domain::Reply::V1(answer) => Ok(json_reply(StatusCode::OK, &answer)),
+        _ => Err(ApiError::Internal.into()),
+    }
+}
+
 /// `GET /api/v2/machines/queue` (`Slots`, P4-10): the lane scheduler's pass over the live state, so the owner sees
 /// why each ready step waits. `{"slots": true, "assignments": [{step_id, worker_id, slot, lane}], "waiting":
 /// [{step_id, code, detail, lifts}]}`: where each step would go now, and for every ready step left unassigned the
@@ -471,6 +522,10 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .route("/api/v2/machines/{id}/run-mode", axum::routing::post(post_run_mode))
         .route("/api/v2/machines/{id}/screen", axum::routing::post(post_screen))
         .route("/api/v2/workers/{id}/screen", get(get_worker_screen))
+        .route(
+            "/api/v2/machines/{id}/computer-use-check",
+            axum::routing::post(post_computer_use_check),
+        )
 }
 
 #[cfg(test)]
@@ -583,6 +638,64 @@ mod tests {
             silent["bypass"], true,
             "an older worker keeps the badge of its permission modes"
         );
+    }
+
+    // COMPUTER-USE-01: every advertised harness shows its level and reason, read now: a passed check holds its level, a
+    // stale one, a malformed one and a missing one read as none, and a node that never registered shows none at all.
+    #[test]
+    fn a_machine_shows_the_computer_use_of_every_harness_with_a_stale_check_reading_as_none() {
+        let config = kordlet_domain::config::Config::default();
+        let view = MemView::default();
+        let now_s: i64 = 1_800_000_000;
+        let at = kordlet_types::TsUs::from_secs(now_s);
+        let doc = json!({"id": "mac", "harnesses": ["codex", "claude", "omp", "paseo"], "computer_use": {
+            "codex": {"level": "desktop", "verified_at": now_s - 60, "checked_at": now_s - 30, "reason": null},
+            "claude": {"level": "browser", "verified_at": now_s - 40 * 3600, "checked_at": now_s - 40 * 3600, "reason": null},
+            "omp": {"level": "desktop"}}});
+        let m = machine_json(&view, &config, &Flags::none(), at, &doc);
+        assert_eq!(
+            m["computer_use"]["codex"],
+            json!({"level": "desktop", "reason": null, "verified_at": now_s - 60, "checked_at": now_s - 30})
+        );
+        assert_eq!(m["computer_use"]["claude"]["level"], "none");
+        assert_eq!(
+            m["computer_use"]["claude"]["reason"],
+            "The last passed check is more than 36 hours old"
+        );
+        assert_eq!(m["computer_use"]["omp"]["level"], "none");
+        assert_eq!(m["computer_use"]["omp"]["reason"], "The worker's report was malformed");
+        assert_eq!(
+            m["computer_use"]["paseo"],
+            json!({"level": "none", "reason": "Not checked yet", "verified_at": null, "checked_at": null})
+        );
+        assert_eq!(m["computer_use_check"], json!({"requested_at": null, "pending": false}));
+        let pending = machine_json(&view, &config, &Flags::none(), at, &json!({"id": "n"}));
+        assert_eq!(pending["computer_use"], json!({}));
+    }
+
+    // COMPUTER-USE-01: a request shows when it was made and is pending while it is fresh and above what the worker
+    // reports handled.
+    #[test]
+    fn a_machine_shows_whether_the_owners_check_request_is_pending() {
+        let config = kordlet_domain::config::Config::default();
+        let now_s: i64 = 1_800_000_000;
+        let at = kordlet_types::TsUs::from_secs(now_s);
+        let mut view = MemView::default();
+        view.put_setting(
+            kordlet_domain::command::system::COMPUTER_USE_CHECK_REQUESTS,
+            json!({"mac": {"rev": 2, "at": (now_s - 120) * 1_000_000}}),
+        );
+        let doc = json!({"id": "mac", "harnesses": ["codex"]});
+        let check =
+            |doc: &Value, at| machine_json(&view, &config, &Flags::none(), at, doc)["computer_use_check"].clone();
+        assert_eq!(check(&doc, at), json!({"requested_at": now_s - 120, "pending": true}));
+        let handled = json!({"id": "mac", "harnesses": ["codex"], "computer_use_handled": 2});
+        assert_eq!(
+            check(&handled, at),
+            json!({"requested_at": now_s - 120, "pending": false})
+        );
+        let later = kordlet_types::TsUs::from_secs(now_s + 3600);
+        assert_eq!(check(&doc, later)["pending"], false, "a lapsed request is not pending");
     }
 
     // omp and Paseo run with the worker's own settings: their default full access counts toward the badge, and a

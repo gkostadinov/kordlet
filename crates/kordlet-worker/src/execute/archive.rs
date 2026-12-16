@@ -1385,6 +1385,7 @@ mod tests {
             receipts: Arc::new(Receipts::open(dir.path()).unwrap()),
             stop: Arc::new(AtomicBool::new(false)),
             heartbeat_fields: Arc::new(Map::new),
+            computer_use: None,
             secrets: vec![],
         };
         sup.run_job(job, &mut Runner(host)).unwrap();

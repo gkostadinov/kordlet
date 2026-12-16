@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::engine::{Ctx, Decision, Rejection};
 use crate::entities::run::{V1Entity, truthy};
@@ -15,6 +15,136 @@ use crate::reply::Reply;
 /// The harnesses a worker may advertise and a project may allow: v1's two, then the ones only Kordlet's workers run
 /// (`api-loop` is Kordlet's own API tool loop on a local model, offered only by a worker that enrolled one).
 pub const HARNESSES: [&str; 5] = ["codex", "claude", "omp", "paseo", "api-loop"];
+
+/// COMPUTER-USE-01: how far in the future a report's times may lie, in seconds, before the report is malformed (the
+/// worker's clock may run ahead of the controller's a little).
+pub const COMPUTER_USE_SKEW_S: i64 = 300;
+/// The reason a malformed entry of the report carries.
+pub const COMPUTER_USE_MALFORMED: &str = "The worker's report was malformed";
+/// The reason an entry whose passed check is past [`kordlet_types::link::COMPUTER_USE_STALE_S`] reads with.
+pub const COMPUTER_USE_STALE: &str = "The last passed check is more than 36 hours old";
+/// The reason of a harness the worker offers but reported nothing for.
+pub const COMPUTER_USE_UNCHECKED: &str = "Not checked yet";
+/// The reason of a `none` entry whose report gave none.
+const COMPUTER_USE_NO_REASON: &str = "No check has passed";
+
+fn computer_use_entry(level: &str, verified_at: Option<i64>, checked_at: Option<i64>, reason: Option<&str>) -> Value {
+    json!({"level": level, "verified_at": verified_at, "checked_at": checked_at, "reason": reason})
+}
+
+/// One reported time: `None` when absent or null, `Err` when not an integer or past `now` by more than the skew.
+fn computer_use_time(value: Option<&Value>, now_s: i64) -> Result<Option<i64>, ()> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .filter(|t| *t >= 0 && *t <= now_s.saturating_add(COMPUTER_USE_SKEW_S))
+            .map(Some)
+            .ok_or(()),
+    }
+}
+
+/// One entry of a computer-use report, cleaned: `{level, verified_at, checked_at, reason}`. An entry that is not an
+/// object, names an unknown level, has a time that is not an integer or lies in the future, has a reason that is not
+/// text, or claims a level above none without `verified_at` is malformed and reads as none.
+fn clean_computer_use_entry(entry: &Value, now_s: i64) -> Value {
+    use kordlet_types::link::{COMPUTER_USE_REASON_CHARS, ComputerUseLevel};
+    let malformed = || computer_use_entry("none", None, None, Some(COMPUTER_USE_MALFORMED));
+    let Some(map) = entry.as_object() else {
+        return malformed();
+    };
+    if map
+        .keys()
+        .any(|key| !matches!(key.as_str(), "level" | "verified_at" | "checked_at" | "reason"))
+    {
+        return malformed();
+    }
+    let Some(level) = map
+        .get("level")
+        .and_then(Value::as_str)
+        .and_then(ComputerUseLevel::parse)
+    else {
+        return malformed();
+    };
+    let (Ok(verified_at), Ok(checked_at)) = (
+        computer_use_time(map.get("verified_at"), now_s),
+        computer_use_time(map.get("checked_at"), now_s),
+    ) else {
+        return malformed();
+    };
+    let reason = match map.get("reason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text),
+        Some(_) => return malformed(),
+    };
+    if level != ComputerUseLevel::None && verified_at.is_none() {
+        return malformed();
+    }
+    let reason: String = reason
+        .map(|r| {
+            let plain: String = r.chars().filter(|c| !c.is_control()).collect();
+            clip(plain.trim(), COMPUTER_USE_REASON_CHARS)
+        })
+        .unwrap_or_default();
+    let reason = if reason.is_empty() {
+        (level == ComputerUseLevel::None).then_some(COMPUTER_USE_NO_REASON)
+    } else {
+        Some(reason.as_str())
+    };
+    computer_use_entry(level.as_str(), verified_at, checked_at, reason)
+}
+
+/// COMPUTER-USE-01: a worker's per-harness computer-use report, cleaned for storage (`now_s` in Unix seconds): not an
+/// object is empty; only the worker's own `harnesses` are kept, at most
+/// [`kordlet_types::link::COMPUTER_USE_MAX_HARNESSES`]; a malformed entry is kept as none with a reason, never a
+/// refusal.
+pub fn clean_computer_use(report: Option<&Value>, harnesses: &[&str], now_s: i64) -> Map<String, Value> {
+    let Some(Value::Object(map)) = report else {
+        return Map::new();
+    };
+    map.iter()
+        .filter(|(harness, _)| harnesses.contains(&harness.as_str()))
+        .take(kordlet_types::link::COMPUTER_USE_MAX_HARNESSES)
+        .map(|(harness, entry)| (harness.clone(), clean_computer_use_entry(entry, now_s)))
+        .collect()
+}
+
+/// COMPUTER-USE-01: what the controller reads from one stored entry at `now_s`: the entry itself, except that a level
+/// above none whose `verified_at` is older than [`kordlet_types::link::COMPUTER_USE_STALE_S`] reads as none with the
+/// reason [`COMPUTER_USE_STALE`], and anything that does not read as a cleaned entry reads as none (malformed). No
+/// entry reads as none, "Not checked yet".
+pub fn computer_use_read(entry: Option<&Value>, now_s: i64) -> Value {
+    let Some(entry) = entry else {
+        return computer_use_entry("none", None, None, Some(COMPUTER_USE_UNCHECKED));
+    };
+    let cleaned = clean_computer_use_entry(entry, now_s);
+    let stale = cleaned["verified_at"]
+        .as_i64()
+        .is_some_and(|t| now_s.saturating_sub(t) > kordlet_types::link::COMPUTER_USE_STALE_S);
+    if cleaned["level"] != "none" && stale {
+        return computer_use_entry(
+            "none",
+            cleaned["verified_at"].as_i64(),
+            cleaned["checked_at"].as_i64(),
+            Some(COMPUTER_USE_STALE),
+        );
+    }
+    cleaned
+}
+
+/// COMPUTER-USE-01: the computer-use state of every harness a worker document advertises, read at `now_s`: a harness
+/// with no report reads as none, "Not checked yet".
+pub fn computer_use_view(worker_doc: &Value, now_s: i64) -> Map<String, Value> {
+    let report = worker_doc.get(kordlet_types::link::COMPUTER_USE_KEY);
+    worker_doc
+        .get("harnesses")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|h| (h.to_string(), computer_use_read(report.and_then(|r| r.get(h)), now_s)))
+        .collect()
+}
 
 /// v1 `register_worker` (`controller.py:385-444`), including the reconciliation of fenced jobs at 438-443.
 /// `worker_id` is the id the worker credential authenticated.
@@ -154,6 +284,11 @@ pub(crate) fn register_with(
         Some(_) => return Err(bad("Invalid worker run mode")),
     };
     let now = ctx.now;
+    let computer_use = clean_computer_use(
+        body.get(kordlet_types::link::COMPUTER_USE_KEY),
+        &harness_names,
+        now.0 / 1_000_000,
+    );
     let mut worker = obj([
         ("id", Value::from(worker_id.as_str())),
         ("machine", Value::from(machine.as_str())),
@@ -190,6 +325,14 @@ pub(crate) fn register_with(
     ]);
     if let Some(mode) = run_mode {
         worker.insert("run_mode".into(), Value::String(mode));
+    }
+    // COMPUTER-USE-01: what the worker reports for computer use per harness, cleaned; a worker that reports nothing
+    // (an older one) keeps no key.
+    if body.contains_key(kordlet_types::link::COMPUTER_USE_KEY) {
+        worker.insert(
+            kordlet_types::link::COMPUTER_USE_KEY.into(),
+            Value::Object(computer_use),
+        );
     }
     if let Some(node) = ctx.view.node(&worker_id) {
         let node = dict(&node);
@@ -440,6 +583,107 @@ mod tests {
         let worker = w.view.worker("worker-1").unwrap();
         assert!(worker.update.is_absent());
         assert!(worker.version.is_null());
+    }
+
+    // COMPUTER-USE-01: a registration keeps the worker's per-harness computer-use report on the worker, cleaned.
+    #[test]
+    fn registration_keeps_a_valid_computer_use_report_for_the_harnesses_it_offers() {
+        let mut w = World::new();
+        let now = 1_700_000_000;
+        let body = with(
+            "computer_use",
+            json!({"codex": {"level": "desktop", "verified_at": now - 60, "checked_at": now - 30,
+                    "reason": "All\u{7} good\n"},
+                "claude": {"level": "none", "verified_at": null, "checked_at": now - 5, "reason": null},
+                "omp": {"level": "browser", "verified_at": now}}),
+        );
+        let decision = reg(&mut w, body).unwrap();
+        let Reply::V1(reply) = &decision.reply else { panic!() };
+        assert_eq!(
+            reply["worker"]["computer_use"],
+            json!({"codex": {"level": "desktop", "verified_at": now - 60, "checked_at": now - 30, "reason": "All good"}}),
+            "only the harnesses the worker offers are kept"
+        );
+        w.commit(&decision);
+        let stored = dict(&w.view.worker("worker-1").unwrap());
+        assert_eq!(stored["computer_use"]["codex"]["level"], "desktop");
+        // A worker that reports nothing keeps no key; one that reports a non-object keeps an empty report.
+        let decision = reg(&mut w, base()).unwrap();
+        let Reply::V1(reply) = &decision.reply else { panic!() };
+        assert!(reply["worker"].get("computer_use").is_none());
+        let decision = reg(&mut w, with("computer_use", json!(["desktop"]))).unwrap();
+        let Reply::V1(reply) = &decision.reply else { panic!() };
+        assert_eq!(reply["worker"]["computer_use"], json!({}));
+    }
+
+    // COMPUTER-USE-01: a malformed entry never refuses the registration; it reads as none with a plain reason.
+    #[test]
+    fn a_malformed_computer_use_entry_reads_as_none() {
+        let now = 1_700_000_000;
+        let malformed = json!({"level": "none", "verified_at": null, "checked_at": null,
+            "reason": COMPUTER_USE_MALFORMED});
+        for entry in [
+            json!("desktop"),
+            json!(["desktop"]),
+            json!({"level": "root", "verified_at": now}),
+            json!({"verified_at": now}),
+            json!({"level": "desktop", "verified_at": "yesterday"}),
+            json!({"level": "desktop", "verified_at": 1.5}),
+            json!({"level": "desktop", "verified_at": now + 86_400}),
+            json!({"level": "desktop", "verified_at": now, "checked_at": -3}),
+            json!({"level": "desktop", "verified_at": null}),
+            json!({"level": "browser"}),
+            json!({"level": "none", "reason": 7}),
+            json!({"level": "desktop", "verified_at": now, "assumed": true}),
+        ] {
+            let cleaned = clean_computer_use(Some(&json!({"codex": entry.clone()})), &["codex"], now);
+            assert_eq!(cleaned["codex"], malformed, "{entry}");
+        }
+        // Not an object at all, an unknown harness and a ninth harness are dropped.
+        assert!(clean_computer_use(Some(&json!("desktop")), &["codex"], now).is_empty());
+        assert!(clean_computer_use(None, &["codex"], now).is_empty());
+        let report = json!({"gemini": {"level": "none"}, "codex": {"level": "none"}});
+        assert_eq!(
+            clean_computer_use(Some(&report), &["codex"], now)["codex"],
+            json!({"level": "none", "verified_at": null, "checked_at": null, "reason": "No check has passed"})
+        );
+        assert_eq!(clean_computer_use(Some(&report), &["codex"], now).len(), 1);
+        let long = "x".repeat(500);
+        let cleaned = clean_computer_use(
+            Some(&json!({"codex": {"level": "none", "reason": long}})),
+            &["codex"],
+            now,
+        );
+        assert_eq!(cleaned["codex"]["reason"].as_str().unwrap().chars().count(), 160);
+        // The registration still succeeds.
+        let mut w = World::new();
+        let decision = reg(&mut w, with("computer_use", json!({"codex": "desktop"}))).unwrap();
+        let Reply::V1(reply) = &decision.reply else { panic!() };
+        assert_eq!(reply["worker"]["computer_use"]["codex"], malformed);
+    }
+
+    // COMPUTER-USE-01: a passed check older than the staleness limit reads as none; a fresh one keeps its level; a
+    // harness the worker never reported reads as not checked.
+    #[test]
+    fn a_stale_computer_use_check_reads_as_none() {
+        let now = 1_700_000_000;
+        let stale_s = kordlet_types::link::COMPUTER_USE_STALE_S;
+        let passed =
+            |age: i64| json!({"level": "desktop", "verified_at": now - age, "checked_at": now - 5, "reason": null});
+        assert_eq!(computer_use_read(Some(&passed(stale_s - 1)), now)["level"], "desktop");
+        let stale = computer_use_read(Some(&passed(stale_s + 1)), now);
+        assert_eq!(
+            (&stale["level"], &stale["reason"], &stale["verified_at"]),
+            (&json!("none"), &json!(COMPUTER_USE_STALE), &json!(now - stale_s - 1))
+        );
+        let doc = json!({"harnesses": ["codex", "claude"], "computer_use": {"codex": passed(stale_s + 1)}});
+        let view = computer_use_view(&doc, now);
+        assert_eq!(view["codex"]["level"], "none");
+        assert_eq!(view["claude"]["reason"], COMPUTER_USE_UNCHECKED);
+        assert_eq!(
+            computer_use_read(Some(&json!({"level": "desktop"})), now)["reason"],
+            COMPUTER_USE_MALFORMED
+        );
     }
 
     // A worker running omp or Paseo advertises them, with their local profiles, and is accepted like any other.

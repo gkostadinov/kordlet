@@ -341,6 +341,10 @@ pub struct BeatReply {
     pub lease_until: Option<f64>,
     /// The controller has `Slots` on (`"slots": true`): the worker's machine governor and power assertion act.
     pub slots: bool,
+    /// COMPUTER-USE-01: the revision of the owner's pending "Check again" request for computer use
+    /// (`"computer_use_check"`); the worker runs the full check, live part included, once for each revision it has not
+    /// handled.
+    pub computer_use_check: Option<u64>,
 }
 
 /// A journaled frame that left the spool, with what the controller answered for it.
@@ -426,6 +430,9 @@ impl LinkClient {
                 .unwrap_or_default(),
             lease_until: reply.get("lease_until").and_then(Value::as_f64),
             slots: reply.get("slots").and_then(Value::as_bool) == Some(true),
+            computer_use_check: reply
+                .get(kordlet_types::link::COMPUTER_USE_CHECK_KEY)
+                .and_then(Value::as_u64),
         })
     }
 
@@ -653,7 +660,7 @@ pub fn offer_standing(received_us: u64, now_us: u64, data: &Value) -> bool {
 #[cfg(test)]
 pub(crate) mod fake {
     use std::collections::BTreeMap;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
 
     use super::*;
 
@@ -681,6 +688,8 @@ pub(crate) mod fake {
         pub slots: AtomicBool,
         /// What `GET .../screen` answers of the owner's screen settings (SCREEN-GUARD-01); 404 when `None`.
         pub screen: Mutex<Option<Value>>,
+        /// Beat answers carry the owner's pending computer-use "Check again" revision, when not 0.
+        pub computer_use_check: AtomicU64,
     }
 
     impl FakeLink {
@@ -813,6 +822,10 @@ pub(crate) mod fake {
                 if self.slots.load(Ordering::SeqCst) {
                     answer["slots"] = json!(true);
                 }
+                let asked = self.computer_use_check.load(Ordering::SeqCst);
+                if asked != 0 {
+                    answer[kordlet_types::link::COMPUTER_USE_CHECK_KEY] = json!(asked);
+                }
                 answer
             } else if path.ends_with("/accept") {
                 let mut offers = self.offers.lock().unwrap();
@@ -936,6 +949,19 @@ mod tests {
             .collect();
         assert_eq!(order, ["events", "transcript", "transcript", "complete"]);
         assert_eq!(net.applied_kinds(), 1, "nothing reached both controllers");
+    }
+
+    // COMPUTER-USE-01: the owner's "Check again" revision travels only in the beat's answer; an answer without it, or
+    // with something else, asks for nothing.
+    #[test]
+    fn a_beat_answer_carries_the_owners_computer_use_request_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = Arc::new(FakeLink::new());
+        let boot = Spool::next_boot(dir.path(), 0).unwrap();
+        let link = LinkClient::new("w1", net.clone(), Spool::open(dir.path(), boot).unwrap());
+        assert_eq!(link.beat(1, json!({}), &[]).unwrap().computer_use_check, None);
+        net.computer_use_check.store(7, Ordering::SeqCst);
+        assert_eq!(link.beat(1, json!({}), &[]).unwrap().computer_use_check, Some(7));
     }
 
     #[test]

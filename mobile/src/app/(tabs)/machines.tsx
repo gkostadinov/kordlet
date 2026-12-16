@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useCallback, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Pressable,
@@ -26,6 +26,8 @@ import { Sheet } from "../../components/Sheet";
 import { WorkerPermissions } from "../../components/WorkerPermissions";
 import { ExecutionDefaults } from "../../components/ExecutionSettings";
 import { useSession } from "../../lib/session";
+import { useLive } from "../../stream/useLive";
+import { computerUseView, machinesById, newCheckKeys, requestCheck } from "../../screens/machines/computerUse";
 import { useResource } from "../../lib/useResource";
 import { errorMessage, safeIdentifier } from "../../lib/security";
 import { relativeTime } from "../../lib/format";
@@ -204,6 +206,40 @@ function MachineScreen({
   );
 }
 
+/** Per agent: Desktop, Browser only or Not available with why, when it was last checked; then the owner's Check again. */
+function ComputerUse({ view, error, onCheck, busy }: { view: ReturnType<typeof computerUseView>; error: string | null; onCheck: () => void; busy: boolean }) {
+  return (
+    <View style={{ gap: 8 }}>
+      <Text style={s.label}>COMPUTER USE</Text>
+      {view.lines.length === 0 && <Text style={s.tiny}>Not available: nothing is reported for this machine yet.</Text>}
+      {view.lines.map((line) => (
+        <View key={line.harness} style={{ gap: 2 }} accessible accessibilityLabel={`${line.harness}: ${line.label}${line.reason ? `. ${line.reason}` : ""}. ${line.checked}`}>
+          <View style={[s.row, { flexWrap: "wrap" }]}>
+            <Text style={[s.body, { fontWeight: "600" }]}>{line.harness === "codex" ? "Codex" : line.harness === "claude" ? "Claude" : line.harness}</Text>
+            <View style={{ backgroundColor: line.level === "desktop" ? colors.greenSoft : colors.soft, borderRadius: 5, paddingVertical: 3, paddingHorizontal: 8 }}>
+              <Text style={{ color: line.level === "desktop" ? colors.green : line.level === "none" ? colors.red : colors.ink, fontSize: 12, fontWeight: "600" }}>{line.label}</Text>
+            </View>
+            <Text style={s.tiny}>{line.checked}</Text>
+          </View>
+          {!!line.reason && <Text style={s.tiny}>{line.reason}</Text>}
+        </View>
+      ))}
+      {view.check && (
+        <Button
+          title={view.check.label}
+          accessibilityLabel={view.check.accessibilityLabel}
+          variant="quiet"
+          disabled={view.check.disabled}
+          busy={busy}
+          onPress={onCheck}
+          style={{ minHeight: 34, alignSelf: "flex-start", paddingVertical: 5 }}
+        />
+      )}
+      {!!error && <Note tone="error">{error}</Note>}
+    </View>
+  );
+}
+
 export default function Machines() {
   const { api } = useSession();
   const resource = useResource(api?.machines);
@@ -217,6 +253,27 @@ export default function Machines() {
         await screens.refresh();
       }
     : null;
+  // COMPUTER-USE-01: what each agent can do on the screen. The route is the owner's, so a list that loaded is theirs.
+  const { live } = useLive();
+  const loadCu = useCallback(() => live!.api.call("GET", "/api/v2/machines"), [live]);
+  const computerUse = useResource(live ? loadCu : undefined, 15000);
+  const cuMachines = machinesById(computerUse.data, computerUse.error);
+  const checkKeys = useRef(newCheckKeys());
+  const [checking, setChecking] = useState<string | null>(null);
+  const [checkError, setCheckError] = useState<{ id: string; text: string } | null>(null);
+  async function checkAgain(id: string) {
+    if (!live || checking) return;
+    setChecking(id);
+    setCheckError(null);
+    try {
+      await requestCheck(live.api, id, checkKeys.current, () => `k-${Crypto.randomUUID()}`);
+      await computerUse.refresh();
+    } catch (failure) {
+      setCheckError({ id, text: errorMessage(failure) });
+    } finally {
+      setChecking(null);
+    }
+  }
   const [showEnroll, setShowEnroll] = useState(false);
   const [nodeId, setNodeId] = useState("");
   const [machine, setMachine] = useState("");
@@ -312,6 +369,7 @@ export default function Machines() {
             void resource.refresh();
             void snapshot.refresh();
             void screens.refresh();
+            void computerUse.refresh();
           }}
           tintColor={colors.accent}
         />
@@ -412,7 +470,7 @@ export default function Machines() {
                   }}
                 >
                   <Text style={{ color: colors.ink, fontSize: 11 }}>
-                    {harness === "codex" ? "Codex" : "Claude"}
+                    {harness === "codex" ? "Codex" : harness === "claude" ? "Claude" : harness}
                   </Text>
                 </View>
               ))}
@@ -427,6 +485,13 @@ export default function Machines() {
             </Text>
             {node.status !== "revoked" && (
               <>
+                <View style={s.divider} />
+                <ComputerUse
+                  view={computerUseView(node, cuMachines?.get(node.id), checking === node.id)}
+                  error={checkError?.id === node.id ? checkError.text : computerUse.error ? `Cannot refresh computer use: ${computerUse.error}` : null}
+                  onCheck={() => void checkAgain(node.id)}
+                  busy={checking === node.id}
+                />
                 <View style={s.divider} />
                 <WorkerPermissions node={node} settings={execution.data} refresh={resource.refresh} />
                 <MachineScreen node={node} machine={screens.screens[node.id]} send={sendScreen} />

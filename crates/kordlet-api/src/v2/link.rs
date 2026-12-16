@@ -262,14 +262,19 @@ async fn post_beat(
     )
     .await?;
     hub.beat(&id, free, Instant::now());
-    let (renewed, until) = match reply {
+    let (renewed, until, check) = match reply {
         Reply::Link(LinkReply::Beat {
             renewed,
             lease_until_us,
-        }) => (renewed, Some(lease_until_us as f64 / 1_000_000.0)),
-        _ => (Vec::new(), None),
+            computer_use_check,
+        }) => (renewed, Some(lease_until_us as f64 / 1_000_000.0), computer_use_check),
+        _ => (Vec::new(), None, None),
     };
     let mut answer = json!({"ok": true, "renewed": renewed, "lease_until": until});
+    // COMPUTER-USE-01: the owner's pending "Check again" request, as the revision the worker answers back.
+    if let Some(rev) = check {
+        answer[kordlet_types::link::COMPUTER_USE_CHECK_KEY] = json!(rev);
+    }
     // `Slots` (P4-10): the worker's machine governor and power assertion act only while the controller says so; with
     // the flag off the answer is as before.
     if state.controller.config().flags.on(kordlet_types::Flag::Slots) {

@@ -81,6 +81,10 @@ pub enum Cmd {
         /// HTTP mutations carry a key; internal callers may omit one.
         key: Option<String>,
     },
+    /// The owner asks one enrolled worker to run its computer-use checks again, live ones included
+    /// ([`COMPUTER_USE_CHECK_REQUESTS`], COMPUTER-USE-01). Decided by [`request_computer_use_check`]; only the actor
+    /// [`OWNER_ACTOR`] submits it. It reaches the worker only in its next beat's answer.
+    RequestComputerUseCheck { worker_id: String },
     /// The eval role files a backlog card for a weakness no kit can address (P7-08, `kordlet_eval::mine`), decided by
     /// [`file_source_card`]; it reaches the controller over the eval channel (`kordlet_controller::admin_sock`,
     /// `file-source-card`). Only the actor [`EVAL_ACTOR`] submits it.
@@ -157,6 +161,54 @@ pub const MACHINE_RUN_MODE_REVS: &str = "machine_run_mode_revs";
 /// ever changed it.
 pub fn owner_run_mode_rev(view: &dyn View, worker_id: &str) -> Option<u64> {
     view.setting(MACHINE_RUN_MODE_REVS)?.get(worker_id)?.as_u64()
+}
+
+/// The owner's "Check again" requests for computer use (COMPUTER-USE-01): `{"<worker id>": {"rev": n, "at": <us>}}`,
+/// `rev` raised by one with every request ([`Cmd::RequestComputerUseCheck`]).
+pub const COMPUTER_USE_CHECK_REQUESTS: &str = "computer_use_check_requests";
+
+/// The field of a worker's document holding the revision of the owner's request it last reported handled.
+pub const COMPUTER_USE_HANDLED: &str = "computer_use_handled";
+
+/// The owner's last "Check again" request for a worker: its revision and when it was made (microseconds).
+pub fn computer_use_request(view: &dyn View, worker_id: &str) -> Option<(u64, i64)> {
+    let set = view.setting(COMPUTER_USE_CHECK_REQUESTS)?;
+    let one = set.get(worker_id)?;
+    Some((one.get("rev")?.as_u64()?, one.get("at")?.as_i64()?))
+}
+
+/// The revision of the owner's request the worker has not handled (`handled` is the revision it reported), when it is
+/// younger than [`kordlet_types::link::COMPUTER_USE_REQUEST_FRESH_S`]: the one a beat's answer carries.
+pub fn pending_computer_use_check(view: &dyn View, worker_id: &str, handled: u64, now: TsUs) -> Option<u64> {
+    let (rev, at) = computer_use_request(view, worker_id)?;
+    let fresh = now.0.saturating_sub(at) <= kordlet_types::link::COMPUTER_USE_REQUEST_FRESH_S.saturating_mul(1_000_000);
+    (rev > handled && fresh).then_some(rev)
+}
+
+/// [`Cmd::RequestComputerUseCheck`]: records a new request for the enrolled worker `worker_id` and answers
+/// `{ok, worker_id, rev, requested_at}` (Unix seconds). Every request is a new revision, so asking again after a
+/// request lapsed asks again.
+pub fn request_computer_use_check(ctx: &mut Ctx<'_>, worker_id: &str) -> Result<Decision, Rejection> {
+    if ctx.view.worker(worker_id).is_none() {
+        return Err(Rejection::NotFound);
+    }
+    let mut requests = ctx
+        .view
+        .setting(COMPUTER_USE_CHECK_REQUESTS)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let rev = computer_use_request(ctx.view, worker_id)
+        .map_or(0, |(rev, _)| rev)
+        .saturating_add(1);
+    requests.insert(worker_id.to_string(), serde_json::json!({"rev": rev, "at": ctx.now.0}));
+    let mut decision = Decision::events(vec![crate::entities::settings::put(
+        COMPUTER_USE_CHECK_REQUESTS,
+        Value::Object(requests),
+    )]);
+    decision.reply = AnyReply::V1(serde_json::json!({
+        "ok": true, "worker_id": worker_id, "rev": rev, "requested_at": ctx.now.0 / 1_000_000,
+    }));
+    Ok(decision)
 }
 
 /// The run modes a machine can be in: `bypass` (every session unconfined, every CLI in its bypass permission mode)
@@ -615,6 +667,7 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         Cmd::SetMachineScreen { worker_id, change, key } => {
             set_machine_screen_keyed(ctx, &worker_id, &change, key.as_deref())
         }
+        Cmd::RequestComputerUseCheck { worker_id } => request_computer_use_check(ctx, &worker_id),
         Cmd::PinReceiptKey { key } => pin_receipt_key(ctx, &key),
         Cmd::FileSourceCard { body } => file_source_card(ctx, &body),
         Cmd::QueueModelCall { body } => crate::model_call::queue(ctx, &body),
@@ -2774,6 +2827,55 @@ mod tests {
             panic!("{:?}", claimed.reply)
         };
         assert!(job.get(crate::claim::RUN_MODE_KEY).is_none(), "{job}");
+    }
+
+    // COMPUTER-USE-01: only the owner asks a worker to check computer use again; an unknown worker is not found; each
+    // request raises the revision and carries its time.
+    #[test]
+    fn only_the_owner_asks_for_a_computer_use_check_and_an_unknown_worker_is_not_found() {
+        use crate::engine::{Actor, Command, Submission, decide};
+        use crate::lease::testing::World;
+        let mut w = World::new();
+        w.put_worker("worker-1");
+        let ask = |w: &mut World, actor: &str, worker: &str| {
+            let cmd = Cmd::RequestComputerUseCheck {
+                worker_id: worker.into(),
+            };
+            decide(&mut w.ctx(), Submission::new(Command::System(cmd), Actor::new(actor)))
+        };
+        for actor in [
+            "node:worker-1",
+            "worker-1",
+            "eval",
+            CUSTODY_ACTOR,
+            "brain:a",
+            "participant:p",
+            "hub",
+        ] {
+            assert!(
+                matches!(ask(&mut w, actor, "worker-1"), Err(Rejection::Forbidden(_))),
+                "{actor}"
+            );
+        }
+        assert_eq!(ask(&mut w, OWNER_ACTOR, "worker-9").unwrap_err(), Rejection::NotFound);
+        assert_eq!(
+            w.view.setting(COMPUTER_USE_CHECK_REQUESTS),
+            None,
+            "nothing refused was kept"
+        );
+        let d = ask(&mut w, OWNER_ACTOR, "worker-1").unwrap();
+        let AnyReply::V1(answer) = &d.reply else { panic!() };
+        assert_eq!(
+            (&answer["ok"], &answer["worker_id"], &answer["rev"]),
+            (&json!(true), &json!("worker-1"), &json!(1))
+        );
+        w.commit(&d);
+        assert_eq!(computer_use_request(&w.view, "worker-1"), Some((1, w.now.0)));
+        let d = ask(&mut w, OWNER_ACTOR, "worker-1").unwrap();
+        w.commit(&d);
+        assert_eq!(computer_use_request(&w.view, "worker-1").map(|r| r.0), Some(2));
+        assert_eq!(pending_computer_use_check(&w.view, "worker-1", 1, w.now), Some(2));
+        assert_eq!(pending_computer_use_check(&w.view, "worker-1", 2, w.now), None);
     }
 
     // RUN-MODE-REVIEW-01: every change of the owner's run mode for a machine, a clear included, raises its revision,

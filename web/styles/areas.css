@@ -54,3 +54,9 @@
 .preference-status.error { color: var(--failed); }
 .learning-notice { border-left: 3px solid var(--attention); padding-left: var(--space-3); }
 .scope-observed { margin: var(--space-1) 0 0; padding-left: var(--space-4); }
+.computer-use { list-style: none; padding: 0; margin: var(--space-1) 0; display: grid; gap: var(--space-1); }
+.computer-use-row { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2); align-items: baseline; }
+.computer-use-agent { font-weight: 600; }
+.computer-use-reason { flex-basis: 100%; }
+.machine h4 { margin: var(--space-2) 0 var(--space-1); }
+.computer-use-check { display: flex; gap: var(--space-2); align-items: baseline; flex-wrap: wrap; }

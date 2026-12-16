@@ -84,6 +84,19 @@ pub const STAGES: [&str; 10] = [
 /// The step field that carries the controller's copy of the project's observation commands
 /// (`kordlet_domain::workflow::engine::OBSERVE_COMMANDS_FIELD` holds the same literal).
 pub const OBSERVE_COMMANDS_FIELD: &str = "observe_commands";
+/// COMPUTER-USE-01: the longest a live computer-use check session runs (the bound is under three minutes).
+pub const LIVE_CHECK_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// A tool's display title can contain an agent-supplied shell command. Only its canonical name identifies
+/// the tool that actually ran; a command mentioning computer use cannot establish that capability.
+fn computer_use_tool_matches(tool: &Value, names: &[String]) -> bool {
+    tool.get("name").and_then(Value::as_str).is_some_and(|name| {
+        let name = name.to_lowercase();
+        names
+            .iter()
+            .any(|wanted| !wanted.is_empty() && name.contains(&wanted.to_lowercase()))
+    })
+}
 /// The most output lines an observation keeps per command for its fact.
 const OBSERVE_LINES: usize = 20_000;
 /// The longest prompt a job may carry.
@@ -104,6 +117,66 @@ pub trait DriverFactory: Send + Sync {
         config: ExecutorConfig,
         sandbox: &SessionSandbox,
     ) -> Result<Box<dyn Executor>, String>;
+
+    /// Token-free commands in the same process environment and OS layer as this factory's sessions.
+    /// A factory without this seam fails closed, rather than checking the unrestricted worker context.
+    fn computer_use_probes(
+        &self,
+        _sandbox: &SessionSandbox,
+        _cwd: &Path,
+    ) -> Result<Box<dyn kordlet_exec::probe::ProbeRunner>, String> {
+        Err("The session launcher cannot run computer use checks in its sandbox".into())
+    }
+}
+
+struct SessionProbeRunner {
+    helper: PathBuf,
+    sandbox: SessionSandbox,
+    cwd: PathBuf,
+}
+
+impl kordlet_exec::probe::ProbeRunner for SessionProbeRunner {
+    fn output(&self, binary: &Path, args: &[&str]) -> Option<String> {
+        self.collect(binary, args, None)
+    }
+
+    fn output_with_input(&self, binary: &Path, args: &[&str], input: &[u8]) -> Option<String> {
+        self.collect(binary, args, Some(input))
+    }
+}
+
+impl SessionProbeRunner {
+    fn collect(&self, binary: &Path, args: &[&str], input: Option<&[u8]>) -> Option<String> {
+        use kordlet_proc::run::{BoundedCommand, CancelToken, StdinSpec};
+        use kordlet_proc::sandbox::exec::{ProfileFile, support, wrap};
+        let mut argv = vec![binary.as_os_str().to_os_string()];
+        argv.extend(args.iter().map(std::ffi::OsString::from));
+        let mut cmd = BoundedCommand::new(argv, &self.cwd, kordlet_exec::probe::PROBE_TIMEOUT);
+        cmd.env = self.sandbox.env.clone();
+        cmd.caps.general = kordlet_exec::probe::PROBE_OUTPUT_CHARS;
+        cmd.caps.line = kordlet_exec::probe::PROBE_OUTPUT_CHARS;
+        if let Some(input) = input {
+            cmd.stdin = StdinSpec::Bytes(input.to_vec());
+        }
+        let profile = if self.sandbox.layer == SandboxLayer::KordletOs {
+            let profile = self.sandbox.profile.as_ref()?;
+            support(profile).ok()?;
+            Some(ProfileFile::write(profile).ok()?)
+        } else {
+            None
+        };
+        if let Some(file) = &profile {
+            cmd = wrap(&self.helper, file, &cmd);
+        }
+        if input.is_some() {
+            return kordlet_exec::probe::stdio_probe_output(&cmd);
+        }
+        let mut sink = kordlet_proc::run::CollectSink::default();
+        let result = kordlet_proc::run::run(&cmd, &mut sink, &CancelToken::new()).ok()?;
+        result
+            .success()
+            .then(|| String::from_utf8_lossy(&sink.stdout).into_owned())
+    }
 }
 
 /// The installed CLIs, started through the sandbox helper (`kordlet sandbox-exec`) under the `kordlet_os` layer.
@@ -117,6 +190,21 @@ pub struct SystemDrivers {
 }
 
 impl DriverFactory for SystemDrivers {
+    fn computer_use_probes(
+        &self,
+        sandbox: &SessionSandbox,
+        cwd: &Path,
+    ) -> Result<Box<dyn kordlet_exec::probe::ProbeRunner>, String> {
+        if sandbox.layer == SandboxLayer::KordletOs && sandbox.profile.is_none() {
+            return Err("The session's sandbox profile is missing".into());
+        }
+        Ok(Box::new(SessionProbeRunner {
+            helper: self.helper.clone(),
+            sandbox: sandbox.clone(),
+            cwd: cwd.to_path_buf(),
+        }))
+    }
+
     fn driver(
         &self,
         harness: &str,
@@ -2332,6 +2420,173 @@ impl WorkerHost {
         Ok((harness.to_string(), settings))
     }
 
+    /// Runs token-free inspections with the implementation session's launcher, sandbox layer, private CLI home and
+    /// environment. Host permission preflights still ask the worker process that starts those sessions. The stable
+    /// launch key belongs in the check fingerprint, so a change of machine run mode invalidates a prior live pass.
+    pub fn with_computer_use_probes<T>(
+        &self,
+        runtime: tokio::runtime::Handle,
+        harness: &str,
+        inspect: impl FnOnce(&kordlet_exec::probe::ProbeCtx<'_>, &str) -> T,
+    ) -> Result<T, String> {
+        use kordlet_exec::probe::{Env, HostFacts, ProbeCtx, RealFs};
+        let settings = self.harnesses.get(harness).ok_or("The agent is not enrolled")?;
+        let settings = modes::harness_settings(settings, harness, None)?;
+        let dir = self
+            .worktrees
+            .join(format!("computer-use-probe-{}-{}", std::process::id(), now_ms() as u64));
+        kordlet_proc::fs::private_dir(&dir).map_err(|_| "The check's directory could not be made")?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let local = json!({});
+        let call = SessionCall::computer_use(harness, &settings, &local, &dir, String::new(), String::new(), None);
+        let (ctx, _) = JobCtx::recording(runtime);
+        let node = self.sandbox_node(&ctx);
+        let effective = if node.machine_bypass {
+            modes::machine_permission_mode(harness, "implement")?
+        } else {
+            modes::effective_permission_mode(harness, settings.get("permission_mode"), "implement")?
+        };
+        let mut sandbox = modes::session_sandbox(
+            &local,
+            self.imported,
+            "implement",
+            modes::sandbox_mode(&effective),
+            &dir,
+            Vec::new(),
+            node,
+        )?;
+        let places = self
+            .session_places(&mut sandbox, &call)
+            .map_err(|_| "The check's session places could not be prepared")?;
+        if let Some(places) = &places {
+            sandbox.env = sandbox.env.clone().with_job(
+                places
+                    .job_vars(harness, kordlet_proc::env::JobVars::default())
+                    .map_err(|_| "The check's session environment could not be prepared")?,
+            );
+        }
+        let runner = self.drivers.computer_use_probes(&sandbox, &dir)?;
+        let key = format!("{}:{effective}:{}", sandbox.label, places.is_some());
+        let (env, host, fs) = (Env::current(), HostFacts::current(), RealFs);
+        Ok(inspect(
+            &ProbeCtx {
+                env: &env,
+                host: &host,
+                fs: &fs,
+                runner: runner.as_ref(),
+            },
+            &key,
+        ))
+    }
+
+    /// COMPUTER-USE-01: the live check of one level of an agent's computer use. A short session of the agent, built as a
+    /// card's implementation session is ([`WorkerHost::session`]: the same driver factory, launch context, sandbox layer
+    /// and private places), in a private directory of its own, given the level's `on_args`, the spec's prompt with
+    /// `{path}` filled and the lowest effort the provider accepts, and ended after [`LIVE_CHECK_TIMEOUT`]. It passes only
+    /// if the session ended well, its transcript shows a tool whose name holds one of the spec's `live_tools`, and the
+    /// file at `{path}` is a real, non-blank image ([`super::capture::judge_screenshot_file`]). `Err` is the plain reason.
+    ///
+    /// It takes the screen, so only a [`crate::run_loop::ScreenGate`] decides when it runs; this method only runs it.
+    pub fn computer_use_live(
+        &self,
+        runtime: tokio::runtime::Handle,
+        harness: &str,
+        spec: &kordlet_exec::registry::ProviderSpec,
+        level: kordlet_types::link::ComputerUseLevel,
+    ) -> Result<(), String> {
+        use kordlet_types::link::ComputerUseLevel;
+        let data = match level {
+            ComputerUseLevel::Desktop => spec.computer_use.desktop.as_ref(),
+            ComputerUseLevel::Browser => spec.computer_use.browser.as_ref(),
+            ComputerUseLevel::None => None,
+        }
+        .ok_or_else(|| format!("The {harness} agent has no {} computer use to check", level.as_str()))?;
+        let local = self
+            .harnesses
+            .get(harness)
+            .ok_or_else(|| format!("The {harness} agent is not enrolled on this worker"))?;
+        let mut settings = modes::harness_settings(local, harness, None)?;
+        // The level's `on_args` follow what the enrollment passes; the lowest effort the provider takes (a model that
+        // is told to reason not at all may not use its tool) keeps the check short.
+        let mut args: Vec<Value> = settings
+            .get("args")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        args.extend(data.on_args.iter().map(|a| json!(a)));
+        settings["args"] = Value::Array(args);
+        if let Some(effort) = spec.caps.efforts.iter().find(|e| !matches!(e.as_str(), "off" | "none")) {
+            settings["reasoning_effort"] = json!(effort);
+        }
+        let dir = self
+            .worktrees
+            .join(format!("computer-use-check-{}-{}", std::process::id(), now_ms() as u64));
+        kordlet_proc::fs::private_dir(&dir).map_err(|e| format!("The live check could not make its directory: {e}"))?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let shot = dir.join("computer-use-check.png");
+        let prompt = data.live_prompt.replace("{path}", &shot.to_string_lossy());
+        let (ctx, transcript) = JobCtx::recording(runtime);
+        let local = json!({});
+        // SCREEN-GUARD-01: the check drives the screen, so it starts with screen control on only while it holds the
+        // display's lease, as a card's session granted computer use does; the owner's input stops it.
+        let mut call = SessionCall::computer_use(
+            harness,
+            &settings,
+            &local,
+            &dir,
+            prompt,
+            format!("Kordlet computer use check ({})", level.as_str()),
+            Some(LIVE_CHECK_SCREEN_ID),
+        );
+        call.job_id = LIVE_CHECK_SCREEN_ID.to_string();
+        let run = self.session(call, &ctx).map_err(|e| {
+            let reason: String = e.message.chars().take(100).collect();
+            format!("The live check session could not start: {reason}")
+        })?;
+        if let Some(reason) = run.screen_stop {
+            return Err(format!(
+                "The live check did not get the screen: {}. Lend the screen to check while you are at the machine",
+                reason.message()
+            ));
+        }
+        if let Some(reason) = &run.start_failure {
+            let reason: String = reason.chars().take(100).collect();
+            return Err(format!("The live check session could not start: {reason}"));
+        }
+        if let Some(error) = run.error {
+            return Err(format!("The live check session ended early: {error}"));
+        }
+        if let Some(code) = &run.failure {
+            return Err(format!("The live check session failed: {}", code.full_code()));
+        }
+        if !run.ok {
+            return Err("The live check session did not finish".into());
+        }
+        let used = transcript
+            .take(TsUs(0))
+            .iter()
+            .any(|entry| computer_use_tool_matches(&entry["tool"], &data.live_tools));
+        if !used {
+            return Err(format!(
+                "The live check did not use the agent's {} tool",
+                level.as_str()
+            ));
+        }
+        super::capture::judge_screenshot_file(&shot)
+    }
+
     /// One provider session of a stage: the sandbox, the driver, `attempt.started`, the run.
     pub(crate) fn session(&self, call: SessionCall<'_>, ctx: &JobCtx) -> Result<AgentRun, StageError> {
         // RUN-MODE-REVIEW-01: the machine's run mode for this job, as its context carries it.
@@ -3396,6 +3651,56 @@ pub(crate) struct SessionCall<'a> {
     pub computer_use: Option<String>,
 }
 
+impl<'a> SessionCall<'a> {
+    /// A computer-use check's session. `screen`: the id the live check takes the screen's lease under (SCREEN-GUARD-01;
+    /// `None` for the token-free inspection, which starts no session).
+    fn computer_use(
+        harness: &'a str,
+        settings: &'a Value,
+        local: &'a Value,
+        cwd: &'a Path,
+        prompt: String,
+        title: String,
+        screen: Option<&str>,
+    ) -> Self {
+        SessionCall {
+            harness,
+            settings,
+            local,
+            stage: "implement",
+            cwd,
+            prompt,
+            title,
+            schema: None,
+            timeout: LIVE_CHECK_TIMEOUT,
+            steerable: false,
+            private: false,
+            extra_secrets: Vec::new(),
+            permission: None,
+            retrieval_id: None,
+            kit: None,
+            route: None,
+            account: None,
+            job: kordlet_proc::env::JobVars::default(),
+            app_root: None,
+            token_deltas: false,
+            stall: None,
+            tree: None,
+            job_id: String::new(),
+            broker: None,
+            confine: None,
+            resume: None,
+            env_allowlist: false,
+            steer_cap: None,
+            subagents: BTreeMap::new(),
+            inputs: Vec::new(),
+            git_roots: Vec::new(),
+            writes: Vec::new(),
+            computer_use: screen.map(str::to_string),
+        }
+    }
+}
+
 /// Paths a session's OS profile denies besides its standard ones, and denied ones it may read after all (the
 /// provider's own login store, which the CLI reads to sign in).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -3733,6 +4038,10 @@ const MAX_STEER_LIMIT: u64 = 100;
 pub fn job_env_allowlist(spec: &Value) -> bool {
     spec.get(ENV_ALLOWLIST_KEY) == Some(&Value::Bool(true))
 }
+
+/// The job and run id a live computer-use check holds the screen's lease under (SCREEN-GUARD-01), shown as the
+/// screen's user while it runs.
+pub const LIVE_CHECK_SCREEN_ID: &str = "computer-use-check";
 
 /// The step field that grants a step computer use (SCREEN-GUARD-01, `kordlet_domain`'s step `computer_use`).
 pub const COMPUTER_USE_KEY: &str = "computer_use";
@@ -5889,6 +6198,8 @@ pub(crate) mod tests {
         pub home_write: Vec<(String, String)>,
         /// What else the session does in its directory once started.
         pub act: Option<Act>,
+        /// Tools the session uses (a `tool` entry each, by name), before its answer.
+        pub tools: Vec<String>,
         /// A kill waits out the driver's grace without the process ending (`workspace.cleanup_failed`).
         pub close_unconfirmed: bool,
         /// A provider shutdown handshake that never finishes.
@@ -5927,6 +6238,8 @@ pub(crate) mod tests {
         pub profiles: Mutex<Vec<Option<kordlet_proc::sandbox::profile::SandboxProfile>>>,
         /// Each session's kit settings file (`--settings`) as it read when the session started.
         pub kit_settings: Mutex<Vec<Option<Value>>>,
+        /// Each session's extra CLI arguments (`ExecutorConfig::args`).
+        pub args: Mutex<Vec<Vec<String>>>,
     }
 
     impl FakeDrivers {
@@ -5942,11 +6255,28 @@ pub(crate) mod tests {
                 homes: Mutex::default(),
                 profiles: Mutex::default(),
                 kit_settings: Mutex::default(),
+                args: Mutex::default(),
             })
         }
     }
 
     impl DriverFactory for FakeDrivers {
+        fn computer_use_probes(
+            &self,
+            sandbox: &SessionSandbox,
+            _cwd: &Path,
+        ) -> Result<Box<dyn kordlet_exec::probe::ProbeRunner>, String> {
+            self.envs.lock().unwrap().push(sandbox.env.clone());
+            self.profiles.lock().unwrap().push(sandbox.profile.clone());
+            struct FakeProbe;
+            impl kordlet_exec::probe::ProbeRunner for FakeProbe {
+                fn output(&self, _binary: &Path, _args: &[&str]) -> Option<String> {
+                    Some("fake-probe".into())
+                }
+            }
+            Ok(Box::new(FakeProbe))
+        }
+
         fn driver(
             &self,
             harness: &str,
@@ -6008,6 +6338,7 @@ pub(crate) mod tests {
                 .and_then(|w| std::fs::read(&w[1]).ok())
                 .and_then(|b| serde_json::from_slice(&b).ok());
             self.kit_settings.lock().unwrap().push(settings);
+            self.args.lock().unwrap().push(config.args.clone());
             self.token_deltas.lock().unwrap().push(config.token_deltas);
             if let Some(leader) = self.script.lock().unwrap().leader {
                 config.on_spawn.observe(leader);
@@ -6124,6 +6455,16 @@ pub(crate) mod tests {
                                 text: text.clone(),
                             }))
                             .await;
+                    }
+                    for (n, name) in s.tools.iter().enumerate() {
+                        let mut entry = TranscriptEntry::new(EntryKind::Tool, format!("tool-{n}"), 0.0, 0);
+                        entry.status = Some(kordlet_exec::events::EntryStatus::Ok);
+                        entry.tool = Some(kordlet_exec::events::ToolInfo {
+                            name: name.clone(),
+                            title: name.clone(),
+                            input: String::new(),
+                        });
+                        self.tx.send(ExecEvent::Entry(entry)).await;
                     }
                     if let Some(text) = s.entry {
                         let mut entry = TranscriptEntry::new(EntryKind::Message, "e1", 0.0, 0);
@@ -6369,6 +6710,7 @@ pub(crate) mod tests {
                 receipts: Arc::new(Receipts::open(&self.host.state).unwrap()),
                 stop: Arc::new(AtomicBool::new(false)),
                 heartbeat_fields: Arc::new(Map::new),
+                computer_use: None,
                 secrets: self.host.secrets.clone(),
             };
             let mut runner = self.host.clone();
@@ -10888,5 +11230,213 @@ exit $fail
             crate::run_loop::driver_attest(&bare, API_LOOP, &settings, &grant).unwrap_err(),
             "policy.scope_denied"
         );
+    }
+
+    // ---- COMPUTER-USE-01: the live check ----
+
+    #[test]
+    fn token_free_and_live_checks_use_the_session_launcher_layer_and_private_environment() {
+        let shot = crate::execute::capture::test_png::png(640, 400, 6, &crate::execute::capture::test_png::page, 0);
+        let rig = live_rig(live_script(&["mcp__claude-in-chrome__computer"], Some(shot)), |host| {
+            host.imported = false;
+            host.node.kordlet_os_supported = true;
+        });
+        let first = rig
+            .host
+            .with_computer_use_probes(rig.rt.handle().clone(), "claude", |ctx, key| {
+                assert_eq!(
+                    ctx.runner.output(Path::new("/fake/agent"), &["--help"]).as_deref(),
+                    Some("fake-probe")
+                );
+                key.to_string()
+            })
+            .unwrap();
+        assert!(first.starts_with("kordlet_os:"), "{first}");
+        assert_eq!(
+            live(&rig, "claude", kordlet_types::link::ComputerUseLevel::Browser),
+            Ok(())
+        );
+        let profiles = rig.drivers.profiles.lock().unwrap();
+        let envs = rig.drivers.envs.lock().unwrap();
+        assert_eq!(profiles.len(), 2);
+        for (profile, env) in profiles.iter().zip(envs.iter()) {
+            assert!(matches!(
+                profile.as_ref().map(|p| &p.fs),
+                Some(kordlet_proc::sandbox::profile::FsPolicy::WorkspaceWrite { .. })
+            ));
+            let kordlet_proc::EnvSpec::WithJob { job, .. } = env else {
+                panic!("a private session environment")
+            };
+            assert!(!job.cli_home.is_empty());
+        }
+        drop(profiles);
+        drop(envs);
+        rig.host.run_mode.set_default(modes::RunMode::Bypass);
+        let bypass = rig
+            .host
+            .with_computer_use_probes(rig.rt.handle().clone(), "claude", |_, key| key.to_string())
+            .unwrap();
+        assert!(bypass.starts_with("none:bypass"), "{bypass}");
+        assert_ne!(first, bypass, "a mode change invalidates prior live passes");
+    }
+
+    /// A rig for live computer-use checks: its host's screen is free (the owner away for 15 minutes), so a check may
+    /// take the screen's lease (SCREEN-GUARD-01), and `f` sets the rest.
+    fn live_rig(script: Script, f: impl FnOnce(&mut WorkerHost)) -> Rig {
+        let owner = Arc::new(crate::governor::screen_testing::FakePresence::idle(
+            Duration::from_secs(900),
+        ));
+        let leases = tempfile::tempdir().unwrap().keep();
+        let guard = Arc::new(crate::governor::ScreenGuard::new(
+            &leases,
+            crate::governor::MAIN_DISPLAY,
+            owner,
+            Arc::new(kordlet_proc::clock::SystemClock),
+        ));
+        rig(script, move |host| {
+            host.screen = guard;
+            f(host);
+        })
+    }
+
+    fn live_script(tools: &[&str], image: Option<Vec<u8>>) -> Script {
+        Script {
+            text: "done".into(),
+            tools: tools.iter().map(|t| (*t).to_string()).collect(),
+            act: image.map(|bytes| -> Act {
+                Arc::new(move |cwd: &Path| {
+                    std::fs::write(cwd.join("computer-use-check.png"), &bytes).unwrap();
+                })
+            }),
+            ..Script::default()
+        }
+    }
+
+    fn live(rig: &Rig, harness: &str, level: kordlet_types::link::ComputerUseLevel) -> Result<(), String> {
+        let spec = match harness {
+            "claude" => kordlet_exec::registry::claude_code(),
+            _ => kordlet_exec::registry::codex(),
+        };
+        rig.host
+            .computer_use_live(rig.rt.handle().clone(), harness, &spec, level)
+    }
+
+    #[test]
+    fn a_live_check_passes_with_the_levels_tool_used_and_a_real_screenshot_saved() {
+        use kordlet_types::link::ComputerUseLevel;
+        let shot = crate::execute::capture::test_png::png(640, 400, 6, &crate::execute::capture::test_png::page, 0);
+        let rig = live_rig(
+            live_script(&["mcp__claude-in-chrome__navigate"], Some(shot.clone())),
+            |_| {},
+        );
+        assert_eq!(live(&rig, "claude", ComputerUseLevel::Browser), Ok(()));
+        // The session is a card's implementation session: the same factory, the level's `--chrome`, the lowest effort,
+        // a private directory, and the prompt names the path inside it.
+        let seen = rig.drivers.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].stage, "implement");
+        assert_eq!(seen[0].effort.as_deref(), Some("low"));
+        assert!(
+            seen[0]
+                .prompt
+                .contains(&format!("{}/computer-use-check.png", seen[0].cwd.display())),
+            "{}",
+            seen[0].prompt
+        );
+        assert!(!seen[0].prompt.contains("{path}"));
+        assert!(seen[0].deadline.unwrap() <= Duration::from_secs(180));
+        assert_eq!(rig.drivers.args.lock().unwrap()[0], ["--chrome"]);
+        assert!(!seen[0].cwd.exists(), "the check's directory is removed");
+        // Codex's desktop level gets its own feature switch.
+        let rig = rig_codex(&["computer_use"], shot);
+        assert_eq!(live(&rig, "codex", ComputerUseLevel::Desktop), Ok(()));
+        assert_eq!(rig.drivers.args.lock().unwrap()[0], ["--enable", "computer_use"]);
+        assert_eq!(rig.drivers.seen.lock().unwrap()[0].effort.as_deref(), Some("minimal"));
+    }
+
+    fn rig_codex(tools: &[&str], shot: Vec<u8>) -> Rig {
+        live_rig(live_script(tools, Some(shot)), |_| {})
+    }
+
+    #[test]
+    fn a_live_check_fails_with_a_reason_for_a_blank_missing_or_shell_made_screenshot() {
+        use crate::execute::capture::test_png::png;
+        use kordlet_types::link::ComputerUseLevel;
+        let tool = ["mcp__claude-in-chrome__computer"];
+        let blank = png(640, 400, 6, &|_, _| vec![255, 255, 255, 255], 0);
+        let rig_blank = live_rig(live_script(&tool, Some(blank)), |_| {});
+        assert_eq!(
+            live(&rig_blank, "claude", ComputerUseLevel::Browser),
+            Err("The live check's screenshot is blank".to_string())
+        );
+        let rig_none = live_rig(live_script(&tool, None), |_| {});
+        assert_eq!(
+            live(&rig_none, "claude", ComputerUseLevel::Browser),
+            Err("The live check returned no screenshot".to_string())
+        );
+        // A shell `screencapture` makes a real image, but not through the agent's tool: it does not count.
+        let shot = png(640, 400, 6, &crate::execute::capture::test_png::page, 0);
+        let rig_shell = live_rig(live_script(&["Bash"], Some(shot.clone())), |_| {});
+        assert_eq!(
+            live(&rig_shell, "claude", ComputerUseLevel::Browser),
+            Err("The live check did not use the agent's browser tool".to_string())
+        );
+        // A level the agent has no data for, and an agent that is not enrolled, are refused with a reason.
+        let rig_ok = live_rig(live_script(&tool, Some(shot)), |_| {});
+        assert!(
+            live(&rig_ok, "claude", ComputerUseLevel::Desktop)
+                .unwrap_err()
+                .contains("no desktop computer use")
+        );
+        assert!(
+            live(&rig_ok, "omp", ComputerUseLevel::Browser)
+                .unwrap_err()
+                .contains("not enrolled")
+        );
+        // A session that fails is a failed check.
+        let mut failing = live_script(&tool, None);
+        failing.is_error = true;
+        let rig_err = live_rig(failing, |_| {});
+        assert!(live(&rig_err, "claude", ComputerUseLevel::Browser).is_err());
+    }
+
+    // SCREEN-GUARD-01 with COMPUTER-USE-01: the live check drives the screen, so it runs with screen control on only
+    // while it holds the display's lease. With the owner at the machine it starts no session and says why; with the
+    // screen free its session starts with screen control on and gives the screen back when it ends.
+    #[test]
+    fn a_live_check_takes_the_screen_lease_and_starts_nothing_while_the_owner_is_at_the_machine() {
+        use kordlet_types::link::ComputerUseLevel;
+        let shot = crate::execute::capture::test_png::png(640, 400, 6, &crate::execute::capture::test_png::page, 0);
+        let tool = ["mcp__claude-in-chrome__navigate"];
+        let (busy, _guard, _owner) = screen_rig(live_script(&tool, Some(shot.clone())), Duration::from_secs(5));
+        let why = live(&busy, "claude", ComputerUseLevel::Browser).unwrap_err();
+        assert!(why.contains("The owner is using the screen"), "{why}");
+        assert!(why.contains("Lend the screen"), "{why}");
+        assert!(busy.drivers.seen.lock().unwrap().is_empty(), "no session started");
+        let (free, guard, _owner) = screen_rig(live_script(&tool, Some(shot)), Duration::from_secs(900));
+        assert_eq!(live(&free, "claude", ComputerUseLevel::Browser), Ok(()));
+        assert!(
+            free.drivers.seen.lock().unwrap()[0].computer_use,
+            "screen control is on"
+        );
+        assert_eq!(guard.report()["state"], "free", "the screen is given back");
+    }
+
+    #[test]
+    fn a_shell_command_title_cannot_claim_to_be_a_computer_use_tool() {
+        let names = vec!["computer_use".into(), "cua_repl".into()];
+        assert!(!computer_use_tool_matches(
+            &json!({"name":"shell", "title":"computer_use screenshot"}),
+            &names
+        ));
+        assert!(!computer_use_tool_matches(&json!({"title":"computer_use"}), &names));
+        assert!(computer_use_tool_matches(
+            &json!({"name":"mcp__computer_use__capture", "title":"capture"}),
+            &names
+        ));
+        assert!(computer_use_tool_matches(
+            &json!({"name":"mcp__cua_repl__js", "title":"capture"}),
+            &names
+        ));
     }
 }

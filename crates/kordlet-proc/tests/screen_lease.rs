@@ -32,7 +32,13 @@ fn helper() {
 
 #[test]
 fn a_lease_whose_holder_is_killed_is_free_again() {
+    // The lease refuses a directory others may enter; `tempdir` makes one with the umask's mode.
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "helper", "--nocapture", "--test-threads=1", "-q"])
         .env(DIR_VAR, dir.path())

@@ -7,6 +7,25 @@ or an API speaking messages, chat or responses), its driver, its capabilities (n
 resume, subagents, structured output, sandbox modes, efforts), where its usage comes from, its cost basis
 (`subscription`, `metered` or `local`), its transport, and the roles it may take.
 
+## Computer-use reports
+
+Each provider spec describes desktop and browser support as data: session on/off arguments, token-free requirements,
+and the live tool names that must accompany a capture. Codex desktop requires both `computer_use` and the
+`computer-use@openai-bundled` plugin; its browser level requires `browser_use`. Claude has browser support only,
+through `--chrome`/`--no-chrome`, with the Chrome extension installed and its connection verified. Paseo reports
+each configured provider's daemon-advertised level. An unknown feature or connection never counts as working.
+
+At startup and at most daily otherwise, workers check the GUI login session, non-prompting macOS Screen Recording
+and Accessibility permissions, and provider requirements. CLI/config or launch-context changes invalidate cached
+passes. Probes and live sessions use the card-session launch context and sandbox. Registration and link beats
+carry each agent's result; only a validated non-blank screenshot plus passed prerequisites establishes a level.
+The shared `COMPUTER_USE_STALE_S` limit is 36 hours, measured from the actual live check, not a token-free refresh.
+
+Until screen leases exist, a live check runs only after the owner chooses **Check again** on Machines. The
+`ScreenGate` seam is where lease admission will plug in. A live check can use the screen, so the owner should ask
+while it is free. Checks never change which ordinary sessions run with computer use. Both apps show Desktop,
+Browser only or Not available, the failure reason and last check time.
+
 ## Drivers
 
 | Driver | Transport | Used for |

@@ -156,6 +156,142 @@ pub struct KnownPath {
     pub path: String,
 }
 
+/// COMPUTER-USE-01: what a session of the agent needs from the machine to use the computer at one level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostNeed {
+    /// A GUI login session: not SSH-only, not a LaunchDaemon.
+    GuiSession,
+    /// macOS Screen Recording granted to the process that starts sessions.
+    ScreenRecording,
+    /// macOS Accessibility granted to the process that starts sessions.
+    Accessibility,
+}
+
+/// A read-only MCP tool call that proves a browser extension's connection, without a model call or screen access.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpConnectionProbe {
+    /// Arguments starting the agent's built-in MCP stdio server.
+    pub args: Vec<String>,
+    pub tool: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+    /// The successful tool response must carry an array with this name; error text is never a pass.
+    pub result_array: String,
+}
+
+/// COMPUTER-USE-01: one token-free check of a level. Each carries the plain `reason` that is reported when it fails,
+/// so a new agent's checks and their words are data. A check never runs a model; it reads `--help`, a listing, a
+/// file or a daemon's report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Check {
+    /// `<binary> --help` names the flag (Claude's `--chrome`).
+    HelpFlag { flag: String, reason: String },
+    /// The CLI's `features_args` listing names the feature in its first column. It may be disabled in the default
+    /// configuration: `on_args` enables it only for the owner-requested check session.
+    Feature { name: String, reason: String },
+    /// `<binary> <args>` prints a line that starts with `name` and contains `marker` (Codex's plugin listing).
+    ListedLine {
+        args: Vec<String>,
+        name: String,
+        marker: String,
+        reason: String,
+    },
+    /// A browser extension is installed and connected. Installed: one of the native-messaging-host manifests exists
+    /// and its `allowed_origins` names `origin`. A live `<pid>.sock` in `bridge_dir` (`{user}` is the login name)
+    /// locates a candidate bridge; a verified connection response is still required.
+    BrowserExtension {
+        manifests: Vec<KnownPath>,
+        origin: String,
+        bridge_dir: String,
+        reason_missing: String,
+        reason_not_connected: String,
+        #[serde(default)]
+        reason_unverified: String,
+        #[serde(default)]
+        connection_probe: Option<McpConnectionProbe>,
+    },
+    /// A daemon reports the level: `<binary> <args>` prints a JSON array; the item whose `provider_key` field is the
+    /// enrolled provider carries the level (`desktop`, `browser` or `none`) in `level_key`. `{provider}` and
+    /// `{level}` in `reason` are filled.
+    DaemonReport {
+        binary: String,
+        args: Vec<String>,
+        provider_key: String,
+        level_key: String,
+        reason: String,
+    },
+}
+
+/// COMPUTER-USE-01: how one level (desktop or browser) of computer use is turned on, turned off, checked and proven.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LevelSpec {
+    /// Arguments that turn the level on for a session (`--enable computer_use`). A live check session gets them;
+    /// card sessions do not (the screen guard, SCREEN-GUARD-01, decides which sessions keep screen control on).
+    #[serde(default)]
+    pub on_args: Vec<String>,
+    /// Arguments that turn it off again; the card sessions' off lists (`evidence_flags`, the evidence features)
+    /// still hold these.
+    #[serde(default)]
+    pub off_args: Vec<String>,
+    /// What the machine must have.
+    #[serde(default)]
+    pub host_needs: Vec<HostNeed>,
+    /// The token-free checks; all must pass.
+    #[serde(default)]
+    pub checks: Vec<Check>,
+    /// What the live check session is told; `{path}` is the absolute path where it must save one screenshot.
+    #[serde(default)]
+    pub live_prompt: String,
+    /// Substrings of the tool name the live session's transcript must show was used, so a shell `screencapture`
+    /// does not count.
+    #[serde(default)]
+    pub live_tools: Vec<String>,
+}
+
+/// A relevant configuration file whose modification time and length invalidate an earlier live result. The file's
+/// contents are never read. An absolute directory in `directory_env` overrides `directory`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComputerUseConfigFile {
+    pub directory: KnownPath,
+    #[serde(default)]
+    pub directory_env: String,
+    pub file: String,
+}
+
+/// COMPUTER-USE-01: computer use of an agent, per level, as data. An agent without an entry never reports a level.
+/// It sits on [`ProviderSpec`], not [`CliSpec`], so a provider that is not a CLI can carry it later.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ComputerUseSpec {
+    #[serde(default)]
+    pub config_files: Vec<ComputerUseConfigFile>,
+    #[serde(default)]
+    pub desktop: Option<LevelSpec>,
+    #[serde(default)]
+    pub browser: Option<LevelSpec>,
+}
+
+impl ComputerUseSpec {
+    /// The levels the spec describes, highest first.
+    pub fn levels(&self) -> Vec<(kordlet_types::link::ComputerUseLevel, &LevelSpec)> {
+        use kordlet_types::link::ComputerUseLevel;
+        let mut out = Vec::new();
+        if let Some(l) = &self.desktop {
+            out.push((ComputerUseLevel::Desktop, l));
+        }
+        if let Some(l) = &self.browser {
+            out.push((ComputerUseLevel::Browser, l));
+        }
+        out
+    }
+
+    /// Whether the agent has any computer use data.
+    pub fn is_empty(&self) -> bool {
+        self.desktop.is_none() && self.browser.is_none()
+    }
+}
+
 /// Everything specific to an agent CLI that a capability probe, a resume link or a transport choice needs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CliSpec {
@@ -234,6 +370,9 @@ pub struct ProviderSpec {
     /// Who runs the agent's process.
     #[serde(default)]
     pub agent_host: AgentHost,
+    /// COMPUTER-USE-01: what computer use the agent can have, per level, and how it is checked.
+    #[serde(default)]
+    pub computer_use: ComputerUseSpec,
 }
 
 /// Who runs an agent's process, and so whether Kordlet's isolation reaches it.
@@ -524,6 +663,52 @@ pub fn validate_spec(spec: &ProviderSpec) -> Result<(), RegistryError> {
             return Err(bad("the resume command has no `{id}`"));
         }
     }
+    for (level, data) in spec.computer_use.levels() {
+        let name = level.as_str();
+        if data.checks.is_empty() {
+            return Err(bad(&format!("the {name} computer use level has no check")));
+        }
+        if !data.live_prompt.contains("{path}") {
+            return Err(bad(&format!("the {name} live prompt has no `{{path}}`")));
+        }
+        if data.live_tools.iter().all(|t| t.is_empty()) {
+            return Err(bad(&format!("the {name} level names no live tool")));
+        }
+        if data
+            .on_args
+            .iter()
+            .chain(&data.off_args)
+            .any(|a| a.is_empty() || a.contains('\0'))
+        {
+            return Err(bad(&format!("the {name} level has an empty argument")));
+        }
+        for check in &data.checks {
+            if let Check::BrowserExtension {
+                manifests,
+                bridge_dir,
+                connection_probe,
+                ..
+            } = check
+            {
+                if manifests.is_empty() || !bridge_dir.contains("{user}") {
+                    return Err(bad(
+                        "a browser extension check needs manifest paths and a `{user}` bridge directory",
+                    ));
+                }
+                if let Some(probe) = connection_probe
+                    && (probe.args.is_empty()
+                        || probe.args.iter().any(|arg| arg.is_empty() || arg.contains('\0'))
+                        || probe.tool.is_empty()
+                        || probe.result_array.is_empty()
+                        || !probe.params.is_object())
+                {
+                    return Err(bad(
+                        "a browser connection probe needs explicit server arguments, a tool, object parameters and a positive result field",
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -600,6 +785,7 @@ pub fn claude_code() -> ProviderSpec {
             screen_off_flags: strings(&["--no-chrome"]),
         }),
         agent_host: AgentHost::Session,
+        computer_use: claude_computer_use(),
     }
 }
 
@@ -651,6 +837,7 @@ pub fn omp() -> ProviderSpec {
             screen_off_flags: Vec::new(),
         }),
         agent_host: AgentHost::Session,
+        computer_use: ComputerUseSpec::default(),
     }
 }
 
@@ -736,6 +923,7 @@ pub fn paseo() -> ProviderSpec {
             screen_off_flags: Vec::new(),
         }),
         agent_host: AgentHost::ExternalDaemon,
+        computer_use: paseo_computer_use(),
     }
 }
 
@@ -830,6 +1018,150 @@ pub fn codex() -> ProviderSpec {
             screen_off_flags: Vec::new(),
         }),
         agent_host: AgentHost::Session,
+        computer_use: codex_computer_use(),
+    }
+}
+
+/// The screenshot prompt of a desktop live check (`{path}` is filled by the worker).
+const DESKTOP_LIVE_PROMPT: &str = "This is a computer-use check. Use your computer-use tool to take exactly one \
+screenshot of the screen and save that image as a PNG file at {path}. Do not click, type, open or change anything, \
+and do not run other commands. Reply with the single word done.";
+
+/// The screenshot prompt of a browser live check.
+const BROWSER_LIVE_PROMPT: &str = "This is a computer-use check. Use your browser tool to open https://example.com/ \
+in a browser tab, take exactly one screenshot of that page and save that image as a PNG file at {path}. Do not \
+click, type or change anything, and do not run other commands. Reply with the single word done.";
+
+fn plain_check_failures() -> LevelSpec {
+    LevelSpec {
+        on_args: Vec::new(),
+        off_args: Vec::new(),
+        host_needs: Vec::new(),
+        checks: Vec::new(),
+        live_prompt: String::new(),
+        live_tools: Vec::new(),
+    }
+}
+
+/// Codex: desktop is the `computer_use` feature with the `computer-use@openai-bundled` plugin; browser is the
+/// `browser_use` feature. `--disable` is how a context-only answer and a brainstorm switch them off
+/// ([`CODEX_EVIDENCE_FEATURES`]).
+fn codex_computer_use() -> ComputerUseSpec {
+    ComputerUseSpec {
+        config_files: vec![ComputerUseConfigFile {
+            directory: home_path("", ".codex"),
+            directory_env: "CODEX_HOME".into(),
+            file: "config.toml".into(),
+        }],
+        desktop: Some(LevelSpec {
+            on_args: strings(&["--enable", "computer_use"]),
+            off_args: strings(&["--disable", "computer_use"]),
+            host_needs: vec![HostNeed::GuiSession, HostNeed::ScreenRecording, HostNeed::Accessibility],
+            checks: vec![
+                Check::Feature {
+                    name: "computer_use".into(),
+                    reason: "Codex does not report the computer_use feature".into(),
+                },
+                Check::ListedLine {
+                    args: strings(&["plugin", "list"]),
+                    name: "computer-use@openai-bundled".into(),
+                    marker: "installed, enabled".into(),
+                    reason: "The Codex computer-use plugin (computer-use@openai-bundled) is not installed and enabled"
+                        .into(),
+                },
+            ],
+            live_prompt: DESKTOP_LIVE_PROMPT.into(),
+            live_tools: strings(&["computer_use", "computer-use", "cua_repl"]),
+        }),
+        browser: Some(LevelSpec {
+            on_args: strings(&["--enable", "browser_use"]),
+            off_args: strings(&["--disable", "browser_use"]),
+            host_needs: vec![HostNeed::GuiSession, HostNeed::ScreenRecording, HostNeed::Accessibility],
+            checks: vec![Check::Feature {
+                name: "browser_use".into(),
+                reason: "Codex does not report the browser_use feature".into(),
+            }],
+            live_prompt: BROWSER_LIVE_PROMPT.into(),
+            live_tools: strings(&["browser_use", "browser-use", "browser", "cua_repl"]),
+        }),
+    }
+}
+
+/// Claude Code: browser only, through `--chrome` (Claude in Chrome), off with `--no-chrome`. Claude never reports
+/// desktop (the owner's decision), so there is no desktop entry.
+fn claude_computer_use() -> ComputerUseSpec {
+    ComputerUseSpec {
+        config_files: vec![ComputerUseConfigFile {
+            directory: home_path("", ".claude"),
+            directory_env: "CLAUDE_CONFIG_DIR".into(),
+            file: "settings.json".into(),
+        }],
+        desktop: None,
+        browser: Some(LevelSpec {
+            on_args: strings(&["--chrome"]),
+            off_args: strings(&["--no-chrome"]),
+            host_needs: vec![HostNeed::GuiSession, HostNeed::ScreenRecording, HostNeed::Accessibility],
+            checks: vec![
+                Check::HelpFlag {
+                    flag: "--chrome".into(),
+                    reason: "This Claude CLI does not offer --chrome".into(),
+                },
+                Check::BrowserExtension {
+                    manifests: vec![
+                        home_path(
+                            "macos",
+                            "Library/Application Support/Google/Chrome/NativeMessagingHosts/com.anthropic.claude_code_browser_extension.json",
+                        ),
+                        home_path(
+                            "linux",
+                            ".config/google-chrome/NativeMessagingHosts/com.anthropic.claude_code_browser_extension.json",
+                        ),
+                    ],
+                    origin: "chrome-extension://fcoeoabgfenejglbffodgkkbkcdhcgfn/".into(),
+                    bridge_dir: "/tmp/claude-mcp-browser-bridge-{user}".into(),
+                    reason_missing: "Chrome extension not installed".into(),
+                    reason_not_connected: "Chrome extension not connected".into(),
+                    reason_unverified: "Chrome extension connection could not be verified".into(),
+                    connection_probe: Some(McpConnectionProbe {
+                        args: strings(&["--claude-in-chrome-mcp"]),
+                        tool: "tabs_context_mcp".into(),
+                        params: serde_json::json!({"createIfEmpty": false}),
+                        result_array: "availableTabs".into(),
+                    }),
+                },
+            ],
+            live_prompt: BROWSER_LIVE_PROMPT.into(),
+            live_tools: strings(&["claude-in-chrome", "chrome"]),
+        }),
+    }
+}
+
+/// Paseo: both levels, at whatever level the Paseo daemon reports for the enrolled provider. The daemon today
+/// reports no such field, so Paseo reads as none, honestly.
+fn paseo_computer_use() -> ComputerUseSpec {
+    let daemon = || Check::DaemonReport {
+        binary: "paseo".into(),
+        args: strings(&["provider", "ls", "--json"]),
+        provider_key: "provider".into(),
+        level_key: "computerUse".into(),
+        reason: "The Paseo daemon reports no {level} computer use for {provider}".into(),
+    };
+    ComputerUseSpec {
+        config_files: Vec::new(),
+        desktop: Some(LevelSpec {
+            host_needs: vec![HostNeed::GuiSession, HostNeed::ScreenRecording, HostNeed::Accessibility],
+            checks: vec![daemon()],
+            live_prompt: DESKTOP_LIVE_PROMPT.into(),
+            live_tools: strings(&["computer_use", "computer-use"]),
+            ..plain_check_failures()
+        }),
+        browser: Some(LevelSpec {
+            host_needs: vec![HostNeed::GuiSession, HostNeed::ScreenRecording, HostNeed::Accessibility],
+            checks: vec![daemon()],
+            live_prompt: BROWSER_LIVE_PROMPT.into(),
+            live_tools: strings(&["browser_use", "browser-use", "browser", "chrome"]),
+            ..plain_check_failures()
+        }),
     }
 }
 
@@ -873,6 +1205,7 @@ fn api(
         ],
         cli: None,
         agent_host: AgentHost::Session,
+        computer_use: ComputerUseSpec::default(),
     }
 }
 

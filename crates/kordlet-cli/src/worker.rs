@@ -382,6 +382,147 @@ fn install_archive(
     }));
 }
 
+/// The agents whose spec carries computer-use data, among the enrolled harnesses: the ones the worker checks and
+/// reports. An agent without data (omp) is left out and reads as none at the controller. No agent is named here: the
+/// registry's specs decide (COMPUTER-USE-01).
+fn computer_use_harnesses<'a>(
+    registry: &kordlet_exec::registry::Registry,
+    enrolled: impl Iterator<Item = &'a String>,
+) -> Vec<String> {
+    enrolled
+        .filter(|h| registry.by_harness(h).is_some_and(|spec| !spec.computer_use.is_empty()))
+        .cloned()
+        .collect()
+}
+
+/// The enrollment of one harness as the executor configuration the probes and the fingerprint read (its binary,
+/// arguments and driver settings), whatever the harness: an enrollment the host cannot build (a harness name its driver
+/// table does not know) is read from its own keys, so a new agent needs only its spec.
+fn computer_use_config(
+    spec: &kordlet_exec::registry::ProviderSpec,
+    harness: &str,
+    settings: &Value,
+) -> kordlet_exec::registry::ExecutorConfig {
+    agent::executor_config(harness, settings).unwrap_or_else(|_| {
+        let mut cfg = kordlet_exec::registry::ExecutorConfig::new(&spec.id);
+        cfg.binary = settings
+            .get("binary")
+            .and_then(Value::as_str)
+            .filter(|b| !b.is_empty())
+            .map(str::to_string);
+        cfg.args = settings
+            .get("args")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        cfg.driver_settings = settings.as_object().cloned().unwrap_or_default();
+        if let Some(provider) = settings.get("provider").and_then(Value::as_str) {
+            cfg.driver_settings.insert("provider".into(), provider.into());
+        }
+        cfg
+    })
+}
+
+/// How long the worker waits at start for the first token-free computer-use check before it registers.
+const COMPUTER_USE_START_WAIT: Duration = Duration::from_secs(8);
+
+fn unix_now_s() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// The computer-use attester of this node (COMPUTER-USE-01): per enrolled agent whose spec has computer-use data, does
+/// computer use really work here. Nothing is assumed:
+/// - the token-free part ([`kordlet_exec::probe::token_free_run`]) reads the host (a GUI session, and on macOS the Screen
+///   Recording and Accessibility grants of this process, asked without any system prompt), the agent's own report
+///   (`features list`, `--help`, the plugin listing, the Paseo daemon's provider list) and the Chrome extension's files,
+///   afresh at every run. It runs as this process, which is the one that starts every session;
+/// - the live part ([`WorkerHost::computer_use_live`]) is a short session through the same driver factory, launch
+///   context and sandbox layer card sessions use, that takes one screenshot and passes only with a real capture. It runs
+///   only when the owner asked ([`run_loop::OwnerRequestOnly`]) and only while it holds the screen's lease
+///   (SCREEN-GUARD-01); its passes are kept in the worker's state directory, keyed by the agent's CLI and settings.
+fn install_computer_use(
+    cfg: &WorkerConfig,
+    host: Arc<WorkerHost>,
+    runtime: tokio::runtime::Handle,
+    state: &Path,
+) -> Arc<run_loop::ComputerUseAttester> {
+    use kordlet_exec::probe::resolve_binary;
+    let registry = Arc::new(kordlet_exec::registry::Registry::builtin());
+    let harnesses = computer_use_harnesses(&registry, cfg.harnesses.keys());
+    let settings_of = {
+        let enrolled = cfg.harnesses.clone();
+        Arc::new(move |h: &str| enrolled.get(h).cloned())
+    };
+    let check: run_loop::ComputerUseCheckFn = {
+        let (registry, settings_of, host, runtime) =
+            (registry.clone(), settings_of.clone(), host.clone(), runtime.clone());
+        Box::new(move |harness, now| {
+            let spec = registry.by_harness(harness)?;
+            let settings = settings_of(harness)?;
+            let mut config = computer_use_config(spec, harness, &settings);
+            let result = host.with_computer_use_probes(runtime.clone(), harness, |ctx, launch_key| {
+                config
+                    .driver_settings
+                    .insert("computer_use_launch".into(), launch_key.into());
+                kordlet_exec::probe::token_free_run(spec, &config, ctx, now)
+            });
+            Some(result.unwrap_or_else(|reason| {
+                kordlet_exec::probe::TokenFreeRun {
+                    at: now,
+                    fingerprint: String::new(),
+                    levels: spec
+                        .computer_use
+                        .levels()
+                        .into_iter()
+                        .map(|(level, _)| (level, Err(reason.clone())))
+                        .collect(),
+                }
+            }))
+        })
+    };
+    let live: run_loop::ComputerUseLiveFn = {
+        let (registry, host, runtime) = (registry.clone(), host.clone(), runtime.clone());
+        Box::new(move |harness, level| {
+            let spec = registry
+                .by_harness(harness)
+                .ok_or_else(|| format!("The {harness} agent is not known"))?;
+            host.computer_use_live(runtime.clone(), harness, spec, level)
+        })
+    };
+    let prints: run_loop::ComputerUsePrintFn = {
+        let (registry, settings_of) = (registry, settings_of);
+        Box::new(move |harness| {
+            let spec = registry.by_harness(harness)?;
+            let settings = settings_of(harness)?;
+            let mut config = computer_use_config(spec, harness, &settings);
+            host.with_computer_use_probes(runtime.clone(), harness, |ctx, launch_key| {
+                config
+                    .driver_settings
+                    .insert("computer_use_launch".into(), launch_key.into());
+                let binary = spec
+                    .cli
+                    .as_ref()
+                    .and_then(|cli| resolve_binary(cli, config.binary.as_deref(), ctx.env).ok());
+                kordlet_exec::probe::fingerprint(spec, &config, binary.as_deref(), ctx)
+            })
+            .ok()
+        })
+    };
+    run_loop::ComputerUseAttester::new(
+        harnesses,
+        check,
+        Some(live),
+        Some(prints),
+        Box::new(run_loop::OwnerRequestOnly),
+        Some(state.join(run_loop::COMPUTER_USE_FILE)),
+    )
+}
+
 /// The route attester of this node (P5-01): one route per enrolled harness ([`run_loop::RouteAttester::routes_of`]).
 /// It probes only while the controller asks (`QuotaDispatch`, in its claim replies), and each probe reads afresh:
 /// - the driver's own check (`Executor::attest` through [`run_loop::driver_attest`]): it resolves the CLI as a
@@ -971,6 +1112,11 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         )
     });
     agent::install(host.clone());
+    // COMPUTER-USE-01: the token-free part runs now, so the first registration already says what it found (bounded: a
+    // check that takes longer is reported as "Not checked yet" and the beats carry its result).
+    let computer_use = install_computer_use(&cfg, host.clone(), runtime.handle().clone(), &state);
+    computer_use.refresh_if_due(unix_now_s());
+    computer_use.wait_idle(COMPUTER_USE_START_WAIT);
     install_archive(&cfg, &grant, runtime.handle(), &client, host.clone());
     // The reader runs in an empty directory of its own, never beside the worker's state and credentials.
     let reader_dir = state.join("account-reader");
@@ -980,6 +1126,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
         tracing::warn!("account observations unavailable: the reader's directory could not be made");
     }
     let live = live::Live::new(&cfg, host.clone(), client.clone(), &state, &worktrees);
+    live.set_computer_use(computer_use.clone());
     // The hub is tried before the first registration, so the worker advertises what it can really do.
     live.hub_heartbeat("active", false);
     let register_body = live.startup_body();
@@ -1071,6 +1218,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
                 live.heartbeat_fields()
             })
         },
+        computer_use: Some(computer_use.clone()),
         register_body,
         secrets,
         once,
@@ -1092,6 +1240,7 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
             health: Some(Arc::new(NetHealth::new(grant.clone(), runtime.handle().clone()))),
             replay: replay_attester,
             routes: route_attester,
+            computer_use: Some(computer_use.clone()),
             registered_capacity: live.registered_capacity(),
             // `Slots`: the governor reads this machine's memory pressure, load and the state directory's free space,
             // and keeps the machine awake while a job is held, once the controller's beats say the flag is on.
@@ -2118,6 +2267,8 @@ mod live {
         /// The capacity the run loop registered (`LinkDeps::registered_capacity`): every later registration sends it,
         /// so a project sync or a hub change never takes a link v2 worker's slots back to 1 (live, 2026-11-18).
         registered_capacity: Arc<AtomicUsize>,
+        /// COMPUTER-USE-01: what every registration reports of computer use, per agent.
+        computer_use: Mutex<Option<Arc<run_loop::ComputerUseAttester>>>,
     }
 
     /// The hub link's status and readiness, without waiting for the link while something holds it: a job holds it for
@@ -2197,7 +2348,13 @@ mod live {
                 hub_seen: Mutex::new(None),
                 advertised_hub: Mutex::new((None, None)),
                 registered_capacity: Arc::new(AtomicUsize::new(1)),
+                computer_use: Mutex::new(None),
             })
+        }
+
+        /// The attester every registration reports computer use from.
+        pub fn set_computer_use(&self, attester: Arc<run_loop::ComputerUseAttester>) {
+            *self.computer_use.lock().unwrap_or_else(|p| p.into_inner()) = Some(attester);
         }
 
         /// The capacity the run loop registers and every later registration sends, shared with the run loop.
@@ -2252,12 +2409,19 @@ mod live {
         /// The registration body.
         pub fn advertise(&self) -> Value {
             let hub_ready = self.hub_ready();
-            let mut body = run_loop::advertise(
+            let report = self
+                .computer_use
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map_or_else(|| json!({}), |a| a.telemetry(super::unix_now_s()));
+            let mut body = run_loop::advertise_with(
                 &self.cfg,
                 &self.available,
                 &self.evidence,
                 super::this_version(),
                 hub_ready,
+                report,
             );
             body["capacity"] = json!(sent_capacity(&self.registered_capacity));
             let projects: Vec<String> = self
@@ -2362,6 +2526,10 @@ mod live {
         /// keep the hub informed.
         pub fn tick(self: &Arc<Self>) {
             self.start_sync();
+            // COMPUTER-USE-01: the checks that are due (a day old, a changed CLI) run off this thread.
+            if let Some(a) = self.computer_use.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                a.refresh_if_due(super::unix_now_s());
+            }
             let due = self
                 .last_hub
                 .lock()
@@ -4624,5 +4792,49 @@ mod drain_tests {
         until(&|| stop.load(Ordering::SeqCst));
         watch.join().unwrap();
         assert!(draining.load(Ordering::SeqCst), "it took no new work until it stopped");
+    }
+}
+
+#[cfg(test)]
+mod computer_use_tests {
+    use super::*;
+    use serde_json::json;
+
+    // COMPUTER-USE-01: which agents the worker checks and reports is read from the registry's specs, not from a list of
+    // agent names in the worker.
+    #[test]
+    fn the_agents_checked_are_the_enrolled_ones_whose_spec_has_computer_use_data() {
+        let registry = kordlet_exec::registry::Registry::builtin();
+        let enrolled: Vec<String> = ["claude", "codex", "omp", "paseo", "api-loop", "nobody"]
+            .iter()
+            .map(|h| (*h).to_string())
+            .collect();
+        assert_eq!(
+            computer_use_harnesses(&registry, enrolled.iter()),
+            ["claude", "codex", "paseo"]
+        );
+        assert!(computer_use_harnesses(&registry, std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn an_enrollment_the_hosts_driver_table_does_not_know_is_read_from_its_own_keys() {
+        let registry = kordlet_exec::registry::Registry::from_toml(
+            "[[provider]]\nid = \"newagent\"\nkind = \"agent_cli\"\ndriver = \"claude-cli\"\nusage_source = \"stream\"\n\
+cost_basis = \"subscription\"\ntransport = \"https\"\nroles_allowed = [\"implementer\"]\n[provider.caps]\n\
+steer = \"native\"\ndeltas = true\nresume = true\nsubagents = false\nper_turn_permission = false\n\
+structured_output = \"post_hoc\"\nsandbox = [\"bypass\"]\ntools = \"native\"\nvision = true\nefforts = []\n\
+[provider.cli]\nharness = \"newagent\"\nbinary = \"newagent\"\npersistence_off_flag = \"--x\"\n\
+resume_argv = [\"newagent\", \"{id}\"]\nresume_hint = \"r\"\nevidence_flags = []\nbrainstorm_flags = []\n\
+[provider.computer_use.browser]\nlive_prompt = \"save {path}\"\nlive_tools = [\"web\"]\n\
+[[provider.computer_use.browser.checks]]\nkind = \"help_flag\"\nflag = \"--web\"\nreason = \"no web\"\n",
+        )
+        .unwrap();
+        let spec = registry.by_harness("newagent").unwrap();
+        let cfg = computer_use_config(spec, "newagent", &json!({"binary": "/opt/newagent", "provider": "p"}));
+        assert_eq!(cfg.provider, "newagent");
+        assert_eq!(cfg.binary.as_deref(), Some("/opt/newagent"));
+        assert_eq!(cfg.driver_settings["provider"], "p");
+        let enrolled = ["newagent".to_string()];
+        assert_eq!(computer_use_harnesses(&registry, enrolled.iter()), ["newagent"]);
     }
 }

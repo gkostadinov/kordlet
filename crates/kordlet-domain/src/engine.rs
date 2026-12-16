@@ -613,6 +613,10 @@ fn refuse_wrong_actor(command: &Command, actor: &str) -> Result<(), Rejection> {
             command::system::OWNER_ACTOR,
             "Only the owner sets how a machine runs its sessions",
         ),
+        Command::System(Cmd::RequestComputerUseCheck { .. }) => (
+            command::system::OWNER_ACTOR,
+            "Only the owner asks a machine to check computer use again",
+        ),
         Command::Hub(command::hub::Cmd::ReopenAdoption { .. }) => (
             command::system::OWNER_ACTOR,
             "Only the owner reopens the hub's adoption window",

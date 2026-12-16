@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { RUN_MODE_CHOICES, ageText, hubSummary, routeCount, runModeOptions, runModeRequest, runModeText, slotsText } from "./index.js";
+import { RUN_MODE_CHOICES, computerUseView, machineView, register, ageText, hubSummary, routeCount, runModeOptions, runModeRequest, runModeText, slotsText } from "./index.js";
 
 test("the run-mode line says the mode, what it does and who chose it", () => {
   assert.match(runModeText({ run_mode: "bypass", run_mode_source: "owner" }), /^Bypass mode \(set by you\): .*without Kordlet's sandbox/);
@@ -102,4 +102,154 @@ test("the machines view shares the screen helpers, colours a screen by its state
   for (const state of ["owner_active", "locked", "lent"]) assert.equal(view.screenTone(state), "pill warn", state);
   for (const state of ["in_use", "unknown"]) assert.equal(view.screenTone(state), "pill", state);
   assert.deepEqual(view.screenView({ id: "worker-1", status: "enabled" }, async () => {}), [], "an older controller: no screen line, no actions");
+});
+
+// ----------------------------------------------------------------------------------- computer use (COMPUTER-USE-01)
+// A small stand-in for the DOM: enough of an element to build the view and click its button.
+class FakeEl {
+  /** @param {string} tag */
+  constructor(tag) {
+    this.tag = tag;
+    /** @type {Record<string, string>} */ this.attrs = {};
+    /** @type {any[]} */ this.kids = [];
+    this.textContent = "";
+    /** @type {Record<string, () => any>} */ this.handlers = {};
+  }
+  /** @param {string} k @param {string} v */
+  setAttribute(k, v) { this.attrs[k] = v; }
+  /** @param {string} k */
+  removeAttribute(k) { delete this.attrs[k]; }
+  /** @param {string} k */
+  hasAttribute(k) { return k in this.attrs; }
+  /** @param {any[]} kids */
+  replaceChildren(...kids) { this.kids = kids; }
+  /** @param {any[]} kids */
+  append(...kids) { this.kids.push(...kids); }
+  /** @param {string} e @param {() => any} f */
+  addEventListener(e, f) { this.handlers[e] = f; }
+  /** @returns {string} */
+  get text() { return this.textContent + this.kids.map((k) => (typeof k === "string" ? k : k.text)).join(" "); }
+  /** @param {(e: FakeEl) => boolean} f @returns {FakeEl[]} */
+  find(f) { return [...(f(this) ? [this] : []), ...this.kids.flatMap((k) => (typeof k === "string" ? [] : k.find(f)))]; }
+}
+globalThis.document = /** @type {any} */ ({ createElement: (/** @type {string} */ t) => new FakeEl(t) });
+
+const NOW = 1_800_000_000;
+const machine = (/** @type {any} */ o = {}) => ({
+  id: "w1", machine: "studio", status: "active", online: true, harnesses: ["codex", "claude"],
+  computer_use: {
+    codex: { level: "desktop", reason: null, verified_at: NOW - 600, checked_at: NOW - 300 },
+    claude: { level: "none", reason: "Chrome extension not connected", verified_at: null, checked_at: null },
+  },
+  computer_use_check: { requested_at: null, pending: false },
+  ...o,
+});
+const rowOf = (/** @type {any} */ v, /** @type {string} */ h) => /** @type {FakeEl} */ (v).find((e) => e.attrs["data-harness"] === h)[0];
+const buttons = (/** @type {any} */ v) => /** @type {FakeEl} */ (v).find((e) => e.tag === "button");
+
+test("each agent shows Desktop, Browser only or Not available, its reason and when it was last checked", () => {
+  const m = machine({
+    harnesses: ["codex", "claude", "omp"],
+    computer_use: {
+      codex: { level: "desktop", reason: null, verified_at: NOW - 600, checked_at: NOW - 300 },
+      claude: { level: "browser", reason: "Screen Recording is not granted to kordlet-worker", checked_at: NOW - 7200 },
+      omp: { level: "none", reason: "Chrome extension not connected", checked_at: null },
+    },
+  });
+  const v = computerUseView(m, null, NOW);
+  const codex = rowOf(v, "codex"), claude = rowOf(v, "claude"), omp = rowOf(v, "omp");
+  assert.match(codex.text, /codex Desktop Checked 5 min ago/);
+  assert.equal(codex.find((e) => e.attrs.title?.startsWith("Verified")).length, 1);
+  assert.match(claude.text, /claude Browser only Screen Recording is not granted to kordlet-worker Checked 2 h ago/);
+  assert.ok(claude.find((e) => e.attrs.class === "computer-use-reason muted").length, "the browser's reason is secondary");
+  assert.match(omp.text, /omp Not available Chrome extension not connected Not checked yet/);
+  assert.ok(omp.find((e) => e.attrs.class === "pill warn").length);
+});
+
+test("a malformed or missing entry reads as Not available, not checked yet", () => {
+  const v = computerUseView(machine({ harnesses: ["codex", "claude"], computer_use: { codex: "desktop" } }), null, NOW);
+  assert.match(rowOf(v, "codex").text, /codex Not available Not checked yet Not checked yet/);
+  assert.match(rowOf(v, "claude").text, /claude Not available Not checked yet/);
+  assert.match(computerUseView({ id: "p", status: "pending" }, null, NOW).text, /Not available: nothing is reported/);
+});
+
+test("Check again is there for the owner (a handler) and absent without one", () => {
+  assert.equal(buttons(computerUseView(machine(), null, NOW)).length, 0);
+  assert.equal(buttons(machineView(machine())).length, 0);
+  const [b] = buttons(computerUseView(machine(), async () => {}, NOW));
+  assert.equal(b.textContent, "Check again");
+  assert.equal(b.attrs["aria-label"], "Check computer use again on studio");
+  assert.equal(buttons(computerUseView({ ...machine(), status: "pending" }, async () => {}, NOW)).length, 0);
+});
+
+test("a pending check disables the button and says Check requested", () => {
+  const [b] = buttons(computerUseView(machine({ computer_use_check: { requested_at: NOW, pending: true } }), async () => {}, NOW));
+  assert.equal(b.textContent, "Check requested");
+  assert.ok("disabled" in b.attrs);
+});
+
+test("a click asks for one check of the machine; a refusal is shown and the button can be used again", async () => {
+  /** @type {string[]} */ const asked = [];
+  let fail = true;
+  const v = computerUseView(machine(), async (id) => {
+    asked.push(id);
+    if (fail) throw new Error("Only the owner can do this");
+  }, NOW);
+  const [b] = buttons(v);
+  const click = b.handlers.click();
+  assert.ok("disabled" in b.attrs && b.textContent === "Check requested", "locked while the request is in flight");
+  await click;
+  assert.deepEqual(asked, ["w1"]);
+  assert.equal(v.find((e) => e.attrs.role === "alert")[0].textContent, "Only the owner can do this");
+  assert.ok(!("disabled" in b.attrs));
+  assert.equal(b.textContent, "Check again");
+  fail = false;
+  await b.handlers.click();
+  assert.deepEqual(asked, ["w1", "w1"]);
+  assert.equal(v.find((e) => e.attrs.role === "alert")[0].textContent, "");
+});
+
+test("an open Machines view picks up the worker's completed check and stops polling after leaving or signing out", async () => {
+  const savedSet = globalThis.setInterval, savedClear = globalThis.clearInterval;
+  const host = new FakeEl("section");
+  // The shell restores the active area before this region registers.
+  host.setAttribute("data-active", "");
+  let onStore;
+  let tick = null;
+  let completed = false;
+  let reads = 0;
+  globalThis.setInterval = (f, delay) => {
+    assert.equal(delay, 15_000);
+    tick = f;
+    return 17;
+  };
+  globalThis.clearInterval = (id) => { assert.equal(id, 17); tick = null; };
+  try {
+    register({
+      root: { querySelector: () => host },
+      store: { subscribe: (f) => { onStore = f; } },
+      api: { call: async (_method, path) => {
+        if (path !== "/api/v2/machines") throw { status: 404 };
+        reads += 1;
+        return { items: [machine({ computer_use_check: { pending: !completed } })] };
+      } },
+    });
+    await new Promise(setImmediate);
+    assert.equal(reads, 1, "restoring Machines loads its reports");
+    assert.equal(host.find((e) => e.attrs["aria-label"] === "Check computer use again on studio")[0].textContent, "Check requested");
+    completed = true;
+    tick();
+    await new Promise(setImmediate);
+    assert.equal(reads, 2);
+    assert.equal(host.find((e) => e.attrs["aria-label"] === "Check computer use again on studio")[0].textContent, "Check again");
+    onStore("area", "board");
+    assert.equal(tick, null);
+    onStore("area", "machines");
+    assert.ok(tick);
+    onStore("signed-out", "*");
+    assert.equal(tick, null);
+  } finally {
+    globalThis.setInterval = savedSet;
+    globalThis.clearInterval = savedClear;
+  }
 });

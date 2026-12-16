@@ -1,0 +1,10 @@
+# Rust tests added by work package COMPUTER-USE-01 (per machine and agent, whether computer use really works: the spec data of each level, the token-free checks, the live screenshot check, the worker's report and its owner-requested recheck), per crate. The controller side adds its own crates' lines.
+package = "COMPUTER-USE-01"
+
+[added]
+kordlet-api = 2
+kordlet-domain = 7
+kordlet-exec = 25
+kordlet-proc = 1
+kordlet-worker = 22
+kordlet-cli = 2

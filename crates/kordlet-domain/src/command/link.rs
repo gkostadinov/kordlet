@@ -92,7 +92,14 @@ pub enum Cmd {
 pub enum Reply {
     /// The steps whose leases the beat renewed, and the deadline they were renewed to (wall-clock microseconds), so
     /// the worker moves its own deadline as a v1 heartbeat's `lease_until` does.
-    Beat { renewed: Vec<String>, lease_until_us: u64 },
+    ///
+    /// `computer_use_check` is the revision of the owner's pending "Check again" request for this worker, when a fresh
+    /// one is above what the worker has handled (COMPUTER-USE-01); the answer carries it so the worker runs the check.
+    Beat {
+        renewed: Vec<String>,
+        lease_until_us: u64,
+        computer_use_check: Option<u64>,
+    },
     /// The frame's acknowledgement; `duplicate` when it had been applied before. `answer` is the v1 route's answer.
     Frame {
         sequence: u64,
@@ -454,6 +461,58 @@ pub fn route_attestations(view: &dyn View, worker_id: &str, telemetry: &Value, n
     out
 }
 
+/// COMPUTER-USE-01: absorbs a beat's `computer_use` report (cleaned against the worker's own harnesses) and
+/// `computer_use_check` (the revision of the owner's request the worker last handled) into the worker's document:
+/// the field change to journal, which is empty when neither differs from what the document holds, and the revision
+/// the worker has now handled. A beat without either key (an older worker) changes nothing.
+pub(crate) fn computer_use_absorb(ctx: &Ctx<'_>, worker_id: &str, telemetry: &Value) -> (Vec<NewEvent>, u64) {
+    use kordlet_types::link::{COMPUTER_USE_CHECK_KEY, COMPUTER_USE_KEY};
+    let doc = ctx
+        .view
+        .worker(worker_id)
+        .map(|w| crate::entities::run::V1Entity::to_v1(&w))
+        .unwrap_or(Value::Null);
+    let stored_handled = doc
+        .get(crate::command::system::COMPUTER_USE_HANDLED)
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut set = Map::new();
+    let mut handled = stored_handled;
+    let requested = crate::command::system::computer_use_request(ctx.view, worker_id).map_or(0, |(rev, _)| rev);
+    if let Some(reported) = telemetry.get(COMPUTER_USE_CHECK_KEY).and_then(Value::as_u64)
+        && reported > stored_handled
+        && reported <= requested
+    {
+        handled = reported;
+        set.insert(
+            crate::command::system::COMPUTER_USE_HANDLED.into(),
+            Value::from(reported),
+        );
+    }
+    if let Some(report) = telemetry.get(COMPUTER_USE_KEY) {
+        let harnesses: Vec<&str> = doc
+            .get("harnesses")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let cleaned = Value::Object(crate::worker_reg::clean_computer_use(
+            Some(report),
+            &harnesses,
+            ctx.now.0 / 1_000_000,
+        ));
+        if doc.get(COMPUTER_USE_KEY) != Some(&cleaned) {
+            set.insert(COMPUTER_USE_KEY.into(), cleaned);
+        }
+    }
+    if set.is_empty() {
+        return (Vec::new(), handled);
+    }
+    let event = crate::view::fields_set(crate::entities::worker::KIND, worker_id, set, Vec::new());
+    (vec![event], handled)
+}
+
 fn beat(
     ctx: &mut Ctx<'_>,
     worker_id: &str,
@@ -585,6 +644,11 @@ fn beat(
             value: Some(json!({"jobs": jobs, "at": ctx.now.0})),
         });
     }
+    // COMPUTER-USE-01: what the worker reports for computer use and the owner's request it last handled, journaled
+    // on the worker only when either changed; and the owner's pending request, if any, for the answer.
+    let (computer_use_events, handled) = computer_use_absorb(ctx, worker_id, &telemetry);
+    d.events.extend(computer_use_events);
+    let computer_use_check = crate::command::system::pending_computer_use_check(ctx.view, worker_id, handled, ctx.now);
     let mut telemetry = telemetry.to_string();
     if telemetry.len() > MAX_TELEMETRY {
         telemetry = "null".into();
@@ -603,6 +667,7 @@ fn beat(
     d.reply = crate::Reply::Link(Reply::Beat {
         renewed,
         lease_until_us: until,
+        computer_use_check,
     });
     Ok(d)
 }
@@ -791,6 +856,7 @@ mod tests {
             crate::Reply::Link(Reply::Beat {
                 renewed: vec!["s1".into()],
                 lease_until_us: u64::try_from(NOW).unwrap() + 90_000_000,
+                computer_use_check: None,
             })
         );
         let renew = d.leases.iter().find_map(|l| match l {
@@ -821,6 +887,7 @@ mod tests {
             crate::Reply::Link(Reply::Beat {
                 renewed: vec![],
                 lease_until_us: u64::try_from(NOW).unwrap() + 90_000_000,
+                computer_use_check: None,
             })
         );
         assert!(decide(&view, &flags, beat(7, 2)).is_ok());
@@ -1007,6 +1074,100 @@ mod tests {
             }
         }
         d.events
+    }
+
+    // COMPUTER-USE-01: a beat's computer-use report is cleaned against the worker's harnesses and journaled on the
+    // worker only when it differs from what the worker holds; a beat of an older worker that reports nothing
+    // journals nothing.
+    #[test]
+    fn a_beat_absorbs_the_computer_use_report_and_journals_only_a_change() {
+        let flags = Flags::from_iter([Flag::LinkV2]);
+        let mut view = world();
+        let secs = NOW / 1_000_000;
+        let report = json!({"computer_use": {"codex": {"level": "desktop", "verified_at": secs - 10,
+            "checked_at": secs - 10, "reason": null}, "gemini": {"level": "desktop", "verified_at": secs}}});
+        assert!(beat_into(&mut view, &flags, 1, json!({"free_slots": 1})).is_empty());
+        let events = beat_into(&mut view, &flags, 2, report.clone());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].stream, "worker:w1");
+        let stored = crate::entities::run::V1Entity::to_v1(&view.worker("w1").unwrap());
+        assert_eq!(
+            stored["computer_use"],
+            json!({"codex": {"level": "desktop", "verified_at": secs - 10, "checked_at": secs - 10, "reason": null}}),
+            "the harness the worker does not offer is dropped"
+        );
+        assert!(
+            beat_into(&mut view, &flags, 3, report).is_empty(),
+            "the same report is not journaled again"
+        );
+        assert!(beat_into(&mut view, &flags, 4, json!({"free_slots": 1})).is_empty());
+        let malformed = beat_into(
+            &mut view,
+            &flags,
+            5,
+            json!({"computer_use": {"codex": {"level": "desktop"}}}),
+        );
+        assert_eq!(malformed.len(), 1);
+        let stored = crate::entities::run::V1Entity::to_v1(&view.worker("w1").unwrap());
+        assert_eq!(stored["computer_use"]["codex"]["level"], "none");
+    }
+
+    // COMPUTER-USE-01: the beat answer carries the owner's pending "Check again" revision to the worker named, until
+    // the worker reports it handled or the request is older than it stays fresh.
+    #[test]
+    fn the_beat_answer_carries_a_pending_check_until_it_is_handled_or_lapses() {
+        let flags = Flags::from_iter([Flag::LinkV2]);
+        let mut view = world();
+        let asked = |view: &MemView, telemetry: Value, sequence: u64| {
+            let cmd = Cmd::Beat {
+                worker_id: "w1".into(),
+                boot: 1,
+                sequence,
+                telemetry,
+                held: Vec::new(),
+            };
+            let d = decide(view, &flags, cmd).expect("a beat");
+            let crate::Reply::Link(Reply::Beat { computer_use_check, .. }) = d.reply else {
+                panic!("not a beat answer")
+            };
+            computer_use_check
+        };
+        assert_eq!(asked(&view, Value::Null, 1), None, "no request, nothing carried");
+        view.put_setting(
+            crate::command::system::COMPUTER_USE_CHECK_REQUESTS,
+            json!({"w1": {"rev": 2, "at": NOW - 60_000_000}, "w2": {"rev": 9, "at": NOW}}),
+        );
+        assert_eq!(asked(&view, json!({"free_slots": 1}), 2), Some(2));
+        assert_eq!(
+            asked(&view, json!({"computer_use_check": u64::MAX}), 2),
+            Some(2),
+            "a worker cannot acknowledge an owner request that does not exist"
+        );
+        assert_eq!(asked(&view, json!({"computer_use_check": 1}), 3), Some(2));
+        assert_eq!(
+            asked(&view, json!({"computer_use_check": 2}), 4),
+            None,
+            "handled: not carried again"
+        );
+        // The worker's report of what it handled is kept on its document, once.
+        let events = beat_into(&mut view, &flags, 5, json!({"computer_use_check": 2}));
+        assert_eq!(events.len(), 1);
+        assert!(beat_into(&mut view, &flags, 6, json!({"computer_use_check": 2})).is_empty());
+        assert!(
+            beat_into(&mut view, &flags, 7, json!({"computer_use_check": 1})).is_empty(),
+            "an older report cannot regress the handled revision"
+        );
+        assert_eq!(
+            asked(&view, json!({"free_slots": 1}), 8),
+            None,
+            "its stored count holds"
+        );
+        // A request older than it stays fresh is not carried.
+        view.put_setting(
+            crate::command::system::COMPUTER_USE_CHECK_REQUESTS,
+            json!({"w1": {"rev": 3, "at": NOW - 16 * 60 * 1_000_000}}),
+        );
+        assert_eq!(asked(&view, json!({"free_slots": 1}), 9), None, "lapsed");
     }
 
     // P5-01: with `QuotaDispatch` a beat's route attestations are journaled on the enrolled node when they change (or

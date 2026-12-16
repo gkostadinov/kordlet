@@ -218,7 +218,9 @@ export function Button({
   disabled = false,
   busy = false,
   style,
+  accessibilityLabel,
 }: {
+  accessibilityLabel?: string;
   title: string;
   onPress: () => void;
   icon?: IconName;
@@ -236,6 +238,7 @@ export function Button({
   return (
     <Pressable
       accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
       accessibilityState={{ disabled: disabled || busy, busy }}
       disabled={disabled || busy}
       onPress={onPress}
