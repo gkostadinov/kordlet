@@ -1491,7 +1491,7 @@ mod tests {
         let card = w
             .create(
                 json!({"title": title, "description": title, "autopilot": false, "lane": "plan",
-                "target_branch": BRANCH}),
+                "target_branch": BRANCH, "publish_mode": "per_card"}),
             )
             .expect("card");
         let id = text(&card, "id").unwrap().to_string();

@@ -144,7 +144,7 @@ A card created with `POST /api/v1/cards` publishes in its body's `publish_mode`,
 | Mode | The card |
 |---|---|
 | `idea_branch` | Becomes an idea of one (below). |
-| `per_card` | Publishes on its own, as the project does. In an `idea_branch` project it never merges: the project's `auto_merge` follows the ideas' `pr_auto_merge`, so the card instead opens a pull request from its own branch into its target and merges nothing (EMPTY-TARGET-PR-01: the card keeps no `target_branch`, and `source_branch` names the requested target, which its run starts from and its pull request goes into). The owner merges it on GitHub, or switches the project to `auto_merge` or `manual_merge` to merge card by card. |
+| `per_card` | Publishes on its own into its target, as the project does. In an `idea_branch` project it merges by itself only when its own `pr_auto_merge` is on (else the project's); otherwise it waits for the owner's merge, as in `manual_merge` (`ideas::card_auto_merge`). Only the owner can send `pr_auto_merge: true` for such a card; anyone else's is refused. |
 | `verify` | `completion_action: verify`: nothing is published. |
 
 **An idea of one** is held, as a plan's idea is, by a brainstorm draft, so landing, the finish card, the pull request
@@ -160,8 +160,8 @@ finish run must test and review the head it publishes and write the pull request
 
 A card is an idea of one only when the project can merge, the card is on no workflow template and its creator may
 merge (an MCP participant's or an eval source card may not). A body that asks for `idea_branch` otherwise is refused
-with the reason. A project default of `idea_branch` that cannot apply leaves the card a card of its own, which in an
-`idea_branch` project opens a pull request and merges nothing, as `per_card` does.
+with the reason. A project default of `idea_branch` that cannot apply leaves the card a card of its own, which publishes as `per_card`
+does.
 
 The draft of an idea of one is not listed by `GET /api/v1/brainstorms` unless `cards=1` is given (Trash,
 `deleted=1`, lists it). It takes no question (`committed_followup` says why) and cannot be re-planned: when its card

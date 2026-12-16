@@ -1128,7 +1128,10 @@ pub(crate) mod fixtures {
         /// Brings a manual card to Verified: plan, implement, test and review each finish.
         pub fn verified(&mut self) -> Doc {
             let card = self
-                .create(json!({"description": "Add CSV export", "autopilot": false, "lane": "plan", "target_branch": "main"}))
+                .create(
+                    json!({"description": "Add CSV export", "autopilot": false, "lane": "plan", "target_branch": "main",
+                    "publish_mode": "per_card"}),
+                )
                 .expect("card");
             let id = text(&card, "id").expect("id").to_string();
             self.plan("claude");

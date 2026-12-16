@@ -222,10 +222,10 @@ plan ([ideas](ideas.md)). The routes are the hub's (`/api/v1`):
   else the project's) a card whose project merges and whose creator may merge becomes an idea of one: a committed
   draft with `origin: {"source": "card", "card_id"}` holds its idea, and the card gets the idea branch as
   `target_branch` and the draft id as `idea_id`. A body that asks for `idea_branch` for a card that cannot be one is
-  refused. `per_card` in an `idea_branch` project opens a pull request into the card's target and merges nothing
-  (`target_branch: null`, `source_branch` = the requested target); `verify` makes `completion_action: verify`.
-  `pr_auto_merge: true` from anyone but the owner waits for the owner as on a draft, and through the engine only as
-  its submitter. A card's `subagents` reaches its run's steps ([below](#subagents)).
+  refused. `per_card` in an `idea_branch` project merges into the card's target by itself only when its own
+  `pr_auto_merge` (else the project's) is on, and otherwise waits for the owner's merge; `verify` makes
+  `completion_action: verify`. For an idea of one, `pr_auto_merge: true` from anyone but the owner waits for the owner
+  as on a draft, and through the engine only as its submitter; for a `per_card` card it is refused. A card's `subagents` reaches its run's steps ([below](#subagents)).
 - `GET /api/v1/brainstorms` leaves out the drafts of single-card ideas unless `cards=1` is given; `deleted=1` lists
   them in Trash. Such a draft shows `origin`, takes no question and refuses `replan` (409).
 - `POST /api/v1/brainstorms/<id>/idea` (owner only): `{"action": "retry" | "finish_without" | "replan" |

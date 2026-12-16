@@ -727,22 +727,23 @@ pub(crate) fn create_with(
     } else {
         action
     };
-    // IDEAS-01: in an idea_branch project a card that is not an idea of one never merges into its target on its own
-    // (the project's auto-merge follows the ideas' `pr_auto_merge`): it opens a pull request from its own branch into
-    // the branch it starts from, its requested target, and merges nothing (EMPTY-TARGET-PR-01).
-    let pull_request_only = !idea
-        && action != "verify"
-        && workflow.is_none()
-        && crate::ideas::project_mode(&policy) == crate::ideas::IDEA_MODE;
-    let action = if pull_request_only { "merge" } else { action };
-    if pull_request_only && let Some(Value::String(branch)) = card.get("target_branch").cloned() {
-        card.insert(crate::idea_finish::SOURCE_BRANCH_KEY.to_string(), json!(branch));
-        card.insert("target_branch".to_string(), Value::Null);
-    }
-    let mut put = |key: &str, value: Value| {
-        card.insert(key.to_string(), value);
+    // IDEAS-01: in an idea_branch project a card published on its own merges into its target by itself only when its
+    // own `pr_auto_merge` says so (else the project's), and otherwise waits for the owner's merge
+    // (`ideas::card_auto_merge`). Only the owner turns that on for a card.
+    let own_auto_merge = match body.get("pr_auto_merge") {
+        Some(flag) if !idea && crate::ideas::project_mode(&policy) == crate::ideas::IDEA_MODE => {
+            let owner = matches!(actor, crate::command::system::OWNER_ACTOR | OWNER_V1_ACTOR);
+            if flag == &Value::Bool(true) && !owner {
+                return bad("Only the owner can turn on auto-merge for a card published on its own");
+            }
+            Some(flag.clone())
+        }
+        _ => None,
     };
     put("completion_action", json!(action));
+    if let Some(flag) = own_auto_merge {
+        put("pr_auto_merge", flag);
+    }
     put("autopilot", json!(autopilot));
     put("ci_autofix", json!(ci_autofix));
     put("run_id", Value::Null);
@@ -5854,23 +5855,44 @@ mod tests {
             (&verify["completion_action"], verify.get(crate::ideas::IDEA_ID_KEY)),
             (&json!("verify"), None)
         );
-        for body in [
-            json!({"description": "One card", "publish_mode": "per_card", "autopilot": false}),
-            json!({"description": "One card", "publish_mode": "per_card", "target_branch": "main", "autopilot": false}),
-        ] {
-            let card = w.create(body).unwrap();
-            assert_eq!(
-                (
-                    &card["target_branch"],
-                    &card["source_branch"],
-                    &card["completion_action"]
-                ),
-                (&Value::Null, &json!("main"), &json!("merge")),
-                "a pull request into main that merges nothing"
-            );
-            assert!(card.get(crate::ideas::IDEA_ID_KEY).is_none());
-        }
-        // A creator who may not merge keeps a card of its own, which merges nothing either; asking for an idea is
+        // per_card is a card of its own that merges into its target, by itself only when its own auto-merge says so
+        // (else the project's ideas' `pr_auto_merge`, off here); only the owner turns that on.
+        let card = w
+            .create(
+                json!({"description": "One card", "publish_mode": "per_card", "target_branch": "main",
+                "autopilot": false}),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                &card["target_branch"],
+                card.get("source_branch"),
+                &card["completion_action"]
+            ),
+            (&json!("main"), None, &json!("merge"))
+        );
+        assert!(card.get(crate::ideas::IDEA_ID_KEY).is_none());
+        let policy = w.config.projects.get("demo").cloned().expect("demo");
+        let auto = |w: &World, card: &Doc| {
+            let raw = raw_in(&w.view, text(card, "id").expect("id")).expect("card");
+            crate::ideas::card_auto_merge(&w.view, &policy, &raw)
+        };
+        assert!(!auto(&w, &card), "waits for the owner's merge");
+        let owner_auto = w
+            .create(
+                json!({"description": "One card", "publish_mode": "per_card", "target_branch": "main",
+                "pr_auto_merge": true, "autopilot": false}),
+            )
+            .unwrap();
+        assert!(auto(&w, &owner_auto));
+        let refused = create_as(
+            &mut w,
+            json!({"description": "x", "publish_mode": "per_card", "pr_auto_merge": true}),
+            "mcp:someone",
+            true,
+        );
+        assert!(matches!(refused, Err(Rejection::BadRequest(m)) if m.contains("Only the owner")));
+        // A creator who may not merge keeps a card of its own, which it may not merge; asking for an idea is
         // refused.
         let brain = create_as(
             &mut w,
@@ -5879,10 +5901,8 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(
-            (&brain["target_branch"], brain.get(crate::ideas::IDEA_ID_KEY)),
-            (&Value::Null, None)
-        );
+        assert!(brain.get(crate::ideas::IDEA_ID_KEY).is_none());
+        assert_eq!(brain["terminal_permissions"]["merge"], json!(false));
         let refused = create_as(
             &mut w,
             json!({"description": "x", "publish_mode": "idea_branch"}),
