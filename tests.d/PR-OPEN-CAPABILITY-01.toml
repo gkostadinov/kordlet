@@ -1,0 +1,7 @@
+# Rust tests added by work package PR-OPEN-CAPABILITY-01 (a step that only opens a pull request goes only to a worker
+# that advertises `github-pr-open-v1`, at scheduling and at the claim-time publication authority, so a worker built
+# before that mode, which would ignore it and merge, never gets one), per crate.
+package = "PR-OPEN-CAPABILITY-01"
+
+[added]
+kordlet-domain = 2

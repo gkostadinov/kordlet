@@ -859,7 +859,8 @@ mod publication {
             w.patch(
                 kordlet_domain::entities::worker::KIND,
                 "worker-1",
-                json!({"publication_scopes": [{"repo": "acme/demo", "branches": ["release"], "policy": "pull_request"}]}),
+                json!({"publication_scopes": [{"repo": "acme/demo", "branches": ["release"], "policy": "pull_request"}],
+                       "capabilities": ["github-pr-merge-v1", "github-pr-open-v1"]}),
             );
             w.patch_run(json!({"publish_mode": "pull_request_only", "publication_branch": "kordlet/fix-the-parser"}));
             w.patch_step("job-merge", json!({"publish_mode": "pull_request_only"}));
@@ -888,6 +889,43 @@ mod publication {
             json!({"publication_scopes": [{"repo": "acme/other", "branches": ["main"], "policy": "pull_request"}]}),
         );
         assert!(w.authority(&Fake::default(), true, false).is_err());
+    }
+
+    // PR-OPEN-CAPABILITY-01: at claim time, a worker that advertises only the merge capability (built before
+    // pull-request-only publication, or v1) is not admitted to a step that only opens a pull request; it still is to a
+    // merge.
+    #[test]
+    fn only_a_worker_that_can_open_a_pull_request_without_merging_publishes_one() {
+        let pr_world = |capabilities: Value| {
+            let mut w = World::new();
+            let mut p = project();
+            p["source_sync"] = json!({"branches": ["main"], "default_branch": "main"});
+            w.config = Config::from_v1(&json!({"projects": {"demo": p}}));
+            w.patch(
+                kordlet_domain::entities::worker::KIND,
+                "worker-1",
+                json!({"capabilities": capabilities}),
+            );
+            w.patch_run(json!({"publish_mode": "pull_request_only", "publication_branch": "kordlet/fix-the-parser"}));
+            w.patch_step("job-merge", json!({"publish_mode": "pull_request_only"}));
+            w
+        };
+        let unhealthy =
+            Rejection::BadRequest("The exact publication worker is not currently authorized and healthy".into());
+        let w = pr_world(json!(["github-pr-merge-v1"]));
+        assert_eq!(w.authority(&Fake::default(), true, false), Err(unhealthy.clone()));
+        let w = pr_world(json!(["github-pr-open-v1"]));
+        assert_eq!(w.authority(&Fake::default(), true, false), Err(unhealthy));
+        let w = pr_world(json!(["github-pr-merge-v1", "github-pr-open-v1"]));
+        assert!(w.authority(&Fake::default(), true, false).is_ok());
+        // A merge needs only the merge capability.
+        let mut w = World::new();
+        w.patch(
+            kordlet_domain::entities::worker::KIND,
+            "worker-1",
+            json!({"capabilities": ["github-pr-merge-v1"]}),
+        );
+        assert!(w.authority(&Fake::default(), true, false).is_ok());
     }
 
     #[test]

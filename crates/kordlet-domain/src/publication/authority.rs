@@ -15,8 +15,8 @@ use crate::entities::run::{Run, truthy};
 use crate::entities::step::{self, Step};
 use crate::entities::worker::Worker;
 use crate::publication::state::{
-    DomainSeams, MERGE_CAPABILITY, PULL_REQUEST_ONLY, PyError, Seams, bad, casefold, get, get_or_empty, is_sha40,
-    pull_request_only, py_eq, py_eq_opt, py_in, py_in_key, py_str, seconds, text, truthy_opt,
+    DomainSeams, MERGE_CAPABILITY, PR_OPEN_CAPABILITY, PULL_REQUEST_ONLY, PyError, Seams, bad, casefold, get,
+    get_or_empty, is_sha40, pull_request_only, py_eq, py_eq_opt, py_in, py_in_key, py_str, seconds, text, truthy_opt,
 };
 use crate::sched::workspace::WorkspaceDecision;
 use crate::view::View;
@@ -515,7 +515,9 @@ pub fn authority_with(
         let in_scope = scope
             .as_ref()
             .is_some_and(|s| pr_only || py_in_key(&target, s, "branches").unwrap_or(false));
-        let capable = py_in_key(&json!(MERGE_CAPABILITY), &worker_doc, "capabilities").unwrap_or(false);
+        // PR-OPEN-CAPABILITY-01: a pull request that merges nothing needs a worker that implements that mode.
+        let capable = py_in_key(&json!(MERGE_CAPABILITY), &worker_doc, "capabilities").unwrap_or(false)
+            && (!pr_only || py_in_key(&json!(PR_OPEN_CAPABILITY), &worker_doc, "capabilities").unwrap_or(false));
         if !in_scope || !capable {
             return false;
         }

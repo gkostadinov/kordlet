@@ -39,6 +39,10 @@ pub const DEFAULT_MAX_PARALLEL: i64 = 2;
 pub const CI_RECOVERY_WINDOW_S: f64 = 72.0 * 60.0 * 60.0;
 /// The capability a worker needs to publish pull requests (`swarmhub/management.py:44`).
 pub const PR_MERGE_CAPABILITY: &str = "github-pr-merge-v1";
+/// PR-OPEN-CAPABILITY-01: the capability of a worker that can open a pull request and merge nothing (a step whose
+/// `publish_mode` is `pull_request_only`). A worker built before that mode existed advertises only
+/// [`PR_MERGE_CAPABILITY`] and would ignore the mode and merge, so it is never sent such a step.
+pub const PR_OPEN_CAPABILITY: &str = "github-pr-open-v1";
 
 /// Whether one worker may take one step now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -479,6 +483,13 @@ impl<'a> Pool<'a> {
                 scope.is_some_and(|s| pr_only || contains(field(&s, "branches"), field(job, "target_branch")));
             if !allowed {
                 return Err("the worker has no publication scope for this repository and branch".to_string());
+            }
+            // PR-OPEN-CAPABILITY-01: a step or run that only opens a pull request goes only to a worker that
+            // implements that mode; an older one would ignore the mode and merge.
+            let opens_only = crate::publication::state::pull_request_only(job)
+                || crate::publication::state::pull_request_only(&self.run);
+            if opens_only && !strs(field(w, "capabilities")).contains(&PR_OPEN_CAPABILITY) {
+                return Err("the worker cannot open a pull request without merging".to_string());
             }
         }
         let target = field(map_of(field(job, "recovery_target")), "worker_id");
@@ -1811,7 +1822,7 @@ mod tests {
     fn merge_steps_go_to_any_publisher_in_scope_and_pull_requests_need_the_repository_only() {
         let publisher = |id: &str, branches: Value| {
             let mut w = worker(id, &["codex"]);
-            w["capabilities"] = json!([PR_MERGE_CAPABILITY]);
+            w["capabilities"] = json!([PR_MERGE_CAPABILITY, PR_OPEN_CAPABILITY]);
             w["publication_scopes"] = json!([{"repo": "acme/demo", "branches": branches, "policy": "pull_request"}]);
             w
         };
@@ -1840,6 +1851,50 @@ mod tests {
         // The step alone does not make it a pull request.
         let view = fixture::view(&state(vec![merge.clone()], workers));
         assert!(ids(&view, &config, &merge).is_empty());
+    }
+
+    // PR-OPEN-CAPABILITY-01: a worker that advertises only the merge capability (built before pull-request-only
+    // publication existed, or v1) is never offered a step that only opens a pull request, whether the step or its run
+    // says so; it still takes a merge.
+    #[test]
+    fn a_pull_request_only_step_goes_only_to_a_worker_that_can_open_one_without_merging() {
+        let publisher = |id: &str, capabilities: Value| {
+            let mut w = worker(id, &["codex"]);
+            w["capabilities"] = capabilities;
+            w["publication_scopes"] = json!([{"repo": "acme/demo", "branches": ["main"], "policy": "pull_request"}]);
+            w
+        };
+        let workers = vec![
+            publisher("worker-old", json!([PR_MERGE_CAPABILITY])),
+            publisher("worker-new", json!([PR_MERGE_CAPABILITY, PR_OPEN_CAPABILITY])),
+            publisher("worker-open-only", json!([PR_OPEN_CAPABILITY])),
+        ];
+        let config = fixture::config(json!({"demo": {"managed": true, "github_repo": "acme/demo",
+            "merge_policy": "pull_request"}}));
+        let mut merge = job("job-1", "merge", None);
+        merge["target_branch"] = json!("main");
+        let view = fixture::view(&state(vec![merge.clone()], workers.clone()));
+        assert_eq!(ids(&view, &config, &merge), ["worker-new", "worker-old"], "a merge");
+        let mut pr_run = run();
+        pr_run["publish_mode"] = json!("pull_request_only");
+        let mut pr_step = merge.clone();
+        pr_step["publish_mode"] = json!("pull_request_only");
+        for (run_doc, step) in [
+            (pr_run.clone(), pr_step.clone()),
+            (pr_run, merge.clone()),
+            (run(), pr_step),
+        ] {
+            let view = fixture::view(&json!({"runs": [run_doc], "jobs": [step.clone()], "workers": workers.clone()}));
+            assert_eq!(ids(&view, &config, &step), ["worker-new"], "{step}");
+            let old = view.worker("worker-old").unwrap();
+            let typed = fixture::step(&step);
+            assert_eq!(
+                eligible(&view, &typed, &old, &config, fixture::now()),
+                Eligibility::Ineligible {
+                    reason: "the worker cannot open a pull request without merging".to_string()
+                }
+            );
+        }
     }
 
     #[test]

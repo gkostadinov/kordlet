@@ -2260,7 +2260,10 @@ mod live {
             if !scopes.is_empty()
                 && let Some(list) = body["capabilities"].as_array_mut()
             {
-                list.push(json!("github-pr-merge-v1"));
+                list.push(json!(kordlet_domain::sched::eligible::PR_MERGE_CAPABILITY));
+                // PR-OPEN-CAPABILITY-01: this worker opens a pull request and merges nothing for a step that asks
+                // only for that (`kordlet_worker::execute::merge`), so it may be sent one.
+                list.push(json!(kordlet_domain::sched::eligible::PR_OPEN_CAPABILITY));
             }
             body["publication_scopes"] = json!(scopes);
             body

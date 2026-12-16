@@ -63,6 +63,9 @@ pub const COMPLETION_RECEIPT_PREFIX: &str = "publication-completion:";
 pub const POLLING_KEY: &str = "publication_polling";
 /// The capability a publication worker advertises (`management.py:44`).
 pub const MERGE_CAPABILITY: &str = "github-pr-merge-v1";
+/// PR-OPEN-CAPABILITY-01: the capability of a publication worker that can open a pull request and merge nothing
+/// (`crate::sched::eligible::PR_OPEN_CAPABILITY`).
+pub const PR_OPEN_CAPABILITY: &str = crate::sched::eligible::PR_OPEN_CAPABILITY;
 /// The source branch of a run's pull request (`publication.py:82`).
 pub const SOURCE_BRANCH_PREFIX: &str = "codex/kordlet/";
 /// PR-BRANCH-NAME-01: the prefix of the readable publication branch a run stores (`publication_branch`,
