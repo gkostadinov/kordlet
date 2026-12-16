@@ -236,7 +236,9 @@ fn checkpoint(
         .any(|s| matches!(text(&s.to_v1(), "status"), Some("running") | Some("queued")));
     if text(&job, "stage") != Some("merge")
         || !matches!(text(&job, "status"), Some("failed") | Some("lost") | Some("blocked"))
-        || !matches!(text(&r, "status"), Some("failed") | Some("blocked"))
+        // A parked run (automatic recovery stopped, v2's `WaitsStops`) is the one that asks for this reconciliation, and
+        // is reconciled like a blocked one, as `operator::retry` retries it; resuming the wait moves it to merging.
+        || !matches!(text(&r, "status"), Some("failed") | Some("blocked") | Some("parked"))
         || !py_eq(get(&job, "cycle").unwrap_or(&zero), get(&r, "cycle").unwrap_or(&zero))
         || active
     {

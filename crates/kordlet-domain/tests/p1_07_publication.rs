@@ -1594,6 +1594,26 @@ mod publication {
         assert_eq!(w.view.setting(&key).unwrap()["response"]["next_attempt"], 2);
     }
 
+    // A run whose automatic recovery stopped because a publication needs reconciling is `parked` (v2): the owner
+    // reconciles its known PR exactly as for a blocked run, and the run goes back to merging.
+    #[test]
+    fn a_parked_run_reconciles_its_known_pr_like_a_blocked_one() {
+        let mut w = reconcile_world();
+        w.patch_run(json!({"status": "parked"}));
+        let fake = Fake::default();
+        let request = read_request(&mut w, &fake);
+        let decision = reconcile(
+            &mut w,
+            &fake,
+            &observed(&request, pull_row(), Some(branch_at(base())), 2.0),
+        )
+        .unwrap();
+        let Reply::V1(reply) = decision.reply else {
+            panic!("no reply");
+        };
+        assert_eq!((&reply["ok"], &reply["status"]), (&json!(true), &json!("merging")));
+    }
+
     #[test]
     fn a_changed_destination_requires_integration_and_fresh_tests() {
         let mut w = reconcile_world();
