@@ -1,9 +1,11 @@
 import type { FollowupAction, FollowupAvailability, FollowupKind, Message, PublicationReceipt, Run, RunDetail } from "./types";
 
-export function completionText(receipt?: { action: string; target_branch?: string }, publication?: PublicationReceipt): string {
+export function completionText(receipt?: { action: string; target_branch?: string; pr_number?: number }, publication?: PublicationReceipt): string {
   if (publication?.status === "merged") return publication.target_branch ? `Merged into ${publication.target_branch}` : "Merged";
   return receipt?.action === "verify" ? "Verified only · not merged"
     : receipt?.action === "merge" ? receipt.target_branch ? `Merged into ${receipt.target_branch}` : "Merged"
+    // EMPTY-TARGET-PR-01: a task without a target branch opened a pull request and merged nothing.
+    : receipt?.action === "pull_request" ? receipt.pr_number ? `Pull request opened · #${receipt.pr_number}` : "Pull request opened"
     : receipt?.action === "deploy" ? "Deployed" : "Complete";
 }
 export function hasPublishedTarget(run: Pick<Run, "completion" | "publication" | "followup_actions" | "verified_commit">, target?: string | null): boolean {

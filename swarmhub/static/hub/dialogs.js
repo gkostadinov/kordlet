@@ -6,11 +6,8 @@ import { state, putCard, loadCard, projectName, workerMachine } from './store.js
 import { laneLabel, stageLabel, holdingSteps, canStopRun } from './model.js';
 import { deleteCard, deleteDraft, deleteProject, moveCard, updateCard, brainstormUpdate, cancelRun } from './actions.js';
 
-/** "Project default (releases/v1.7.0)": where an empty target branch merges, as the controller resolves it. */
-export function projectDefaultLabel(projectId) {
-  const project = state.projects.find((item) => item.id === projectId);
-  return project?.default_target_branch ? 'Project default (' + project.default_target_branch + ')' : 'Project default';
-}
+/** What an empty target branch does (EMPTY-TARGET-PR-01): the task gets its own branch and a pull request. */
+export const EMPTY_TARGET_LABEL = 'New branch and pull request';
 
 /**
  * Edit a task: title, description, Auto/Manual and target branch (POST /cards/<id>).
@@ -36,7 +33,7 @@ export function editTaskDialog(initial) {
     modeAuto.addEventListener('click', () => { autopilot = true; syncMode(); });
     modeManual.addEventListener('click', () => { autopilot = false; syncMode(); });
     syncMode();
-    const branch = h('input', { class: 'input mono', type: 'text', value: card.target_branch || '', placeholder: projectDefaultLabel(card.project), list: 'edit-task-branches', autocomplete: 'off', spellcheck: 'false' });
+    const branch = h('input', { class: 'input mono', type: 'text', value: card.target_branch || '', placeholder: EMPTY_TARGET_LABEL, list: 'edit-task-branches', autocomplete: 'off', spellcheck: 'false' });
     const branches = h('datalist', { id: 'edit-task-branches' });
     get('/projects/' + encodeURIComponent(card.project) + '/branches').then((value) => {
       if (value?.available) branches.replaceChildren(...value.branches.map((item) => h('option', { value: item.name })));
@@ -46,9 +43,9 @@ export function editTaskDialog(initial) {
       const project = state.projects.find((item) => item.id === card.project);
       const merges = project?.merge_branches || [];
       const publisher = project?.publication?.worker_id;
-      branchNote.textContent = 'Where the verified work merges. Leave empty for the project default'
-        + (project?.default_target_branch ? ', ' + project.default_target_branch : '') + '.'
-        + (merges.length ? ' It can merge only into ' + merges.join(', ') + (publisher ? ', the branches ' + workerMachine(publisher) + ' is granted to publish.' : '.') : '');
+      branchNote.textContent = 'Where the verified work merges. Leave empty to publish it to a new branch of its own and open a pull request'
+        + (project?.default_branch ? ' into ' + project.default_branch : '') + ', merging nothing.'
+        + (merges.length ? ' A named branch must be one of ' + merges.join(', ') + (publisher ? ', the branches ' + workerMachine(publisher) + ' is granted to publish.' : ', the branches the publishing machines are granted.') : '');
     };
     syncBranchNote();
     const scopeNote = h('div', { class: 'scope-note' });
@@ -63,7 +60,7 @@ export function editTaskDialog(initial) {
       modeAuto.disabled = modeManual.disabled = done;
       branch.readOnly = done;
       branch.disabled = held;
-      branch.placeholder = projectDefaultLabel(card.project);
+      branch.placeholder = EMPTY_TARGET_LABEL;
       syncBranchNote();
       scopeNote.replaceChildren();
       if (done) {

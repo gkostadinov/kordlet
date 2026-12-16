@@ -34,7 +34,7 @@ function eventLine(event, run) {
       if (stage === 'plan') return { tone: 'success', text: 'Plan ready' + (run.plan?.tasks?.length ? ' · ' + run.plan.tasks.length + ' tasks' : '') };
       if (stage === 'test') { const n = job?.result?.data?.commands?.length; return { tone: 'success', text: 'Tests passed' + (n ? ' (' + n + ' check' + (n === 1 ? '' : 's') + ')' : '') }; }
       if (stage === 'review') return { tone: 'success', text: 'Review approved', detail: data.summary };
-      if (stage === 'merge') return { tone: 'success', text: 'Merged' };
+      if (stage === 'merge') return { tone: 'success', text: (job?.publish_mode || run.publish_mode) === 'pull_request_only' ? 'Pull request opened' : 'Merged' };
       if (stage === 'deploy') return { tone: 'success', text: 'Deployed' };
       return { tone: 'success', text: stageLabel(stage) + ' done' + (job?.title ? ' · ' + job.title : ''), detail: who };
     case 'job.failed':
@@ -224,6 +224,8 @@ export function mount(root, route, { setTitle }) {
     if (card?.mutation_blocked && (isExternal(card) || isHistory(card))) banners.push(h('div', { class: 'banner queued' }, icon('external'), h('div', { class: 'banner-text', text: card.mutation_blocked })));
     if (card?.status === 'completed' && card.completion) banners.push(h('div', { class: 'banner success' }, icon('check'), h('div', { class: 'banner-text' }, h('strong', { text: completionText(card) }),
       card.merge?.pr_url ? h('a', { href: card.merge.pr_url, target: '_blank', rel: 'noopener noreferrer', text: ' · PR #' + card.merge.pr_number }) : null,
+      card.completion.action === 'pull_request' && card.completion.pr_url ? [h('span', { text: ' · ' }), h('a', { href: card.completion.pr_url, target: '_blank', rel: 'noopener noreferrer', text: 'View pull request' }),
+        h('span', { class: 'muted', text: ' from ' }), h('span', { class: 'mono', text: card.completion.source_branch || '' }), h('span', { class: 'muted', text: ' into ' }), h('span', { class: 'mono', text: card.completion.target_branch || '' })] : null,
       card.completion.completed_at ? h('span', { class: 'muted', text: ' · ' + fmtDateTime(card.completion.completed_at) }) : null)));
 
     head.replaceChildren(...[

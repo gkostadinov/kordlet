@@ -37,7 +37,7 @@ function mergeRows(project) {
   const machine = publisher ? machineName(publisher) : null;
   return [
     project.default_target_branch ? [h('dt', { text: 'Merges into' }), h('dd', null, h('span', { class: 'mono', text: project.default_target_branch }),
-      h('span', { class: 'muted small', text: 'when a task leaves its target branch empty' }))] : null,
+      h('span', { class: 'muted small', text: 'new tasks’ target branch; a task whose target is cleared gets its own branch and a pull request' }))] : null,
     branches.length ? [h('dt', { text: 'Merge branches' }), h('dd', null, ...branches.map((name) => chip(name, 'mono')),
       h('span', { class: 'muted small', text: machine ? 'granted by ' + machine + '’s publishing access' : 'granted by the publishing machines’ access' }))] : null,
     project.publication?.mode && project.publication.mode !== 'verify' ? [h('dt', { text: 'Publisher' }), h('dd', { text: publisherText(project) })] : null,
@@ -203,7 +203,7 @@ export function mount(root, route, { setTitle }) {
       publisherField,
       existing && mergeRows(existing).length ? h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Where tasks merge' }),
         h('dl', { class: 'kv compact' }, mergeRows(existing)),
-        h('p', { class: 'muted small', text: 'Read-only: these come from the publishing machines’ own GitHub access. A task’s target branch must be one of them to merge.' })) : null,
+        h('p', { class: 'muted small', text: 'Read-only: these come from the publishing machines’ own GitHub access. A task’s target branch must be one of them to merge; a task with no target branch gets its own branch and a pull request instead.' })) : null,
       h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Machines that may work on it' }), workers),
       error,
       h('div', { class: 'form-actions' },

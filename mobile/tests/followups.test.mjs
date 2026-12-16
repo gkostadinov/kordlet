@@ -79,6 +79,8 @@ test("native completion and automatic answer recovery never infer merging", () =
   assert.equal(completionText({action:"verify"}),"Verified only · not merged");
   assert.equal(completionText({action:"deploy"}),"Deployed");
   assert.equal(completionText({action:"merge",target_branch:"trunk"}),"Merged into trunk");
+  assert.equal(completionText({action:"pull_request",target_branch:"trunk",pr_number:12}),"Pull request opened · #12");
+  assert.doesNotMatch(completionText({action:"pull_request"}),/Merged/);
   for(const publication of [{status:"merged",target_branch:"trunk",run_id:"merge-child",source_head:"original",integrated_head:"actual-merged"},{status:"queued",target_branch:"not-yet-merged"},{status:"failed",target_branch:"not-merged"}]) {
     assert.equal(completionText({action:"verify"},publication),publication.status === "merged" ? "Merged into trunk" : "Verified only · not merged");
   }

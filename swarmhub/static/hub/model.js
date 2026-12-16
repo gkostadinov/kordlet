@@ -32,6 +32,8 @@ export function completionText(card) {
   if (card?.publication?.status === 'merged') return card.publication.target_branch ? 'Merged into ' + card.publication.target_branch : 'Merged';
   if (receipt?.action === 'verify') return 'Verified';
   if (receipt?.action === 'merge') return receipt.target_branch ? 'Merged · ' + receipt.target_branch : 'Merged';
+  // EMPTY-TARGET-PR-01: a task without a target branch opened a pull request and merged nothing.
+  if (receipt?.action === 'pull_request') return 'Pull request opened' + (receipt.pr_number ? ' · #' + receipt.pr_number : '');
   if (receipt?.action === 'deploy') return 'Deployed';
   if (receipt?.action === 'externally_reported') return 'Reported done';
   return 'Done';

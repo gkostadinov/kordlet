@@ -13,7 +13,11 @@ export interface FollowupAction {
   target_branch?: string;
   reason?: string;
 }
-export interface CompletionReceipt { action: "verify" | "merge" | "deploy"; head: string; target_branch?: string }
+// EMPTY-TARGET-PR-01: `pull_request` is a task without a target branch that opened a pull request and merged nothing.
+export interface CompletionReceipt {
+  action: "verify" | "merge" | "deploy" | "pull_request"; head: string; target_branch?: string;
+  source_branch?: string; pr_number?: number; pr_url?: string;
+}
 export interface PublicationReceipt {
   status: string;
   target_branch?: string;
