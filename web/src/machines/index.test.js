@@ -91,3 +91,15 @@ test("a share that does not answer is said so, with the last snapshot kept", () 
   assert.equal(never.scannedAt, null);
   assert.deepEqual([never.agents, never.tasks, never.locks], [[], [], []]);
 });
+
+test("the machines view shares the screen helpers, colours a screen by its state and leaves out a screen it was not told", async () => {
+  const core = await import("../../core/screen.js");
+  const view = await import("./index.js");
+  for (const name of ["screenLabel", "screenStatus", "screenRequest", "createScreenSender", "LEND_CHOICES", "LOCKED_HINT"]) {
+    assert.equal(view[name], core[name], name);
+  }
+  assert.equal(view.screenTone("free"), "pill ok");
+  for (const state of ["owner_active", "locked", "lent"]) assert.equal(view.screenTone(state), "pill warn", state);
+  for (const state of ["in_use", "unknown"]) assert.equal(view.screenTone(state), "pill", state);
+  assert.deepEqual(view.screenView({ id: "worker-1", status: "enabled" }, async () => {}), [], "an older controller: no screen line, no actions");
+});

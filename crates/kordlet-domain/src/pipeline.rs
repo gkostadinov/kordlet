@@ -887,6 +887,11 @@ pub fn job(
     {
         crate::brainstorm::put_job_attachments(&mut doc, crate::brainstorm::card_job_attachments(&card));
     }
+    // SCREEN-GUARD-01: a card granted computer use grants it to the steps it queues, so each waits for a machine whose
+    // screen is free; a merge or a deploy drives no screen and never waits for one.
+    if run.get("computer_use") == &Value::Bool(true) && !matches!(stage, "merge" | "deploy") {
+        doc.insert("computer_use".into(), Value::Bool(true));
+    }
     let mut row = Row::new(step::KIND, doc);
     row.put(out);
     event(

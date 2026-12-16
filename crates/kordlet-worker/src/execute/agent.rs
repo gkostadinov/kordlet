@@ -1146,6 +1146,11 @@ pub struct WorkerHost {
     /// An authenticated GET of a controller path (its body, at most `kit_surface::MAX_KIT_ANSWER_BYTES`, `None` for
     /// 404): how a session's kit is fetched (`crate::kit_surface::for_job`). A job on the builtin kit never asks.
     pub kit_get: KitGet,
+    /// SCREEN-GUARD-01: the machine display's screen guard. A session the owner granted computer use starts with
+    /// screen control on only once it holds the display's lease ([`crate::governor::ScreenGuard::acquire`]); every
+    /// other session runs with it off. [`crate::governor::ScreenGuard::unavailable`] (never grants) unless the worker's
+    /// binary sets the machine's own.
+    pub screen: Arc<crate::governor::ScreenGuard>,
     /// Each running job's checkout, by job id: a worker with several slots runs jobs side by side.
     current: Mutex<BTreeMap<String, PathBuf>>,
     /// Each running job's event emitter and cancel signal, by job id, for the stages that run through [`StageHost`].
@@ -1214,6 +1219,7 @@ impl WorkerHost {
             fetch: Arc::new(|_| Err(FetchError::Network)),
             upload_evidence: Arc::new(|_| Err("Controller transport is unavailable".into())),
             kit_get: Arc::new(|_| Err("the controller's kit route is unavailable".into())),
+            screen: Arc::new(crate::governor::ScreenGuard::unavailable()),
             current: Mutex::new(BTreeMap::new()),
             current_ctx: Mutex::new(BTreeMap::new()),
             accounts: Mutex::new(Vec::new()),
@@ -1599,7 +1605,11 @@ impl WorkerHost {
         if ctx.cancelled() {
             return Ok(cancelled_after_stage(stage, result));
         }
-        if stage == "implement" && result.extra.get("error") == Some(&json!("timeout")) {
+        // A timed-out implementation, or one the screen guard stopped (SCREEN-GUARD-01), keeps its unfinished work.
+        if stage == "implement"
+            && (result.extra.get("error") == Some(&json!("timeout"))
+                || result.extra.get("error") == Some(&json!(SCREEN_UNAVAILABLE)))
+        {
             match checkout.keep_unfinished(&self.patient(ctx)) {
                 Ok(Some(kept)) => {
                     data(&mut result).insert("git".into(), json!(kept));
@@ -2405,16 +2415,41 @@ impl WorkerHost {
         if call.harness == API_LOOP {
             config.broker = call.broker.clone();
         }
+        // SCREEN-GUARD-01: a step the owner granted computer use asks for the display's lease before anything starts;
+        // refused (the owner at the machine, a locked screen, another card on it), the session does not start and the
+        // card waits. Every other session runs with screen control off.
+        let screen = match call.computer_use.as_deref() {
+            Some(run_id) => match self.screen.acquire(&call.job_id, run_id) {
+                Ok(hold) => Some(hold),
+                Err(reason) => {
+                    ctx.emit(
+                        "progress",
+                        json!({"harness": call.harness, "screen": "refused", "reason": reason.code()}),
+                    );
+                    return Ok(AgentRun {
+                        screen_stop: Some(reason),
+                        permission_mode: effective,
+                        ..AgentRun::default()
+                    });
+                }
+            },
+            None => None,
+        };
         // `WarmWorktrees`: the lock of the session's warm worktree names the session's own process tree, not this
         // worker, so the card's next attempt stops whatever of it is left before it reuses the worktree.
         // `StallWatchdog`: the watchdog reads the CPU time of the same trees while the stream is silent.
+        // SCREEN-GUARD-01: the screen's lease records the same trees, so one that outlives this worker still holds it.
         let cpu = call.stall.map(|_| crate::stall::CpuWatch::default());
         let recorder = call.tree.clone();
-        if recorder.is_some() || cpu.is_some() {
+        let screen_recorder = screen.as_ref().map(|hold| hold.recorder());
+        if recorder.is_some() || cpu.is_some() || screen_recorder.is_some() {
             let watch = cpu.clone();
             config.on_spawn = kordlet_exec::registry::SpawnObserver::new(move |leader| {
                 if let Some(watch) = &watch {
                     watch.record(leader);
+                }
+                if let Some(record) = &screen_recorder {
+                    record(leader);
                 }
                 if let Some(recorder) = &recorder
                     && !recorder.record(leader)
@@ -2442,6 +2477,8 @@ impl WorkerHost {
         spec.effort = config.effort.clone();
         spec.sandbox = sandbox.mode;
         spec.machine_bypass = node.machine_bypass;
+        // SCREEN-GUARD-01: screen control stays on only for a session granted computer use that holds the lease.
+        spec.computer_use = screen.is_some();
         spec.schema = call.schema;
         // The egress proxy's credential is a secret of this session: redacted wherever its text goes.
         let proxy_secret: Option<String> = proxy.as_ref().and_then(|h| h.credential()).map(str::to_string);
@@ -2512,7 +2549,10 @@ impl WorkerHost {
             call.harness,
             call.stall
                 .map(|t| (t, self.stall_clock.clone(), cpu.unwrap_or_default())),
+            screen.as_ref(),
         );
+        // The session has ended, however it ended: the screen's lease goes back.
+        drop(screen);
         run.permission_mode = effective;
         if let Some(secret) = &proxy_secret {
             run.text = kordlet_secrets::redact::redact_with(&run.text, &[secret.as_str()]).into_owned();
@@ -3046,6 +3086,7 @@ impl WorkerHost {
             subagents: crate::kit_surface::job_subagent_models(spec),
             inputs: session_inputs,
             writes: evidence_dir.iter().cloned().collect(),
+            computer_use: job_computer_use(spec),
             git_roots: [
                 spec.get("project")
                     .and_then(Value::as_str)
@@ -3350,6 +3391,9 @@ pub(crate) struct SessionCall<'a> {
     /// What the worker made for this session to write below its denied state directory (an implementation's evidence
     /// directory).
     pub writes: Vec<PathBuf>,
+    /// SCREEN-GUARD-01: the run id of a step the owner granted computer use ([`job_computer_use`]); the session asks
+    /// for the screen's lease before it starts. `None`: screen control stays off.
+    pub computer_use: Option<String>,
 }
 
 /// Paths a session's OS profile denies besides its standard ones, and denied ones it may read after all (the
@@ -3688,6 +3732,22 @@ const MAX_STEER_LIMIT: u64 = 100;
 /// today's stripped environment.
 pub fn job_env_allowlist(spec: &Value) -> bool {
     spec.get(ENV_ALLOWLIST_KEY) == Some(&Value::Bool(true))
+}
+
+/// The step field that grants a step computer use (SCREEN-GUARD-01, `kordlet_domain`'s step `computer_use`).
+pub const COMPUTER_USE_KEY: &str = "computer_use";
+/// The error of a job whose session the screen guard refused or stopped (`kordlet_domain`'s `SCREEN_UNAVAILABLE`).
+pub const SCREEN_UNAVAILABLE: &str = "screen_unavailable";
+
+/// SCREEN-GUARD-01: the run id of a step the owner granted computer use (`computer_use: true` on the step its claim
+/// carries); `None` for every other step, whose sessions run with screen control off.
+pub fn job_computer_use(spec: &Value) -> Option<String> {
+    (spec.get(COMPUTER_USE_KEY) == Some(&Value::Bool(true))).then(|| {
+        spec.get("run_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    })
 }
 
 /// `SteerLimit`: the steering cap the claim set for the job's sessions ([`STEER_LIMIT_KEY`]), 1 to 100; `None` (no key,
@@ -4350,6 +4410,10 @@ pub struct AgentRun {
     /// Transcript entries of the session's own turns (the driver's notes about its transport left out): none means no
     /// turn ran.
     pub entries: u64,
+    /// SCREEN-GUARD-01: the screen guard refused the session the screen it was granted, or stopped it while it used
+    /// it (the owner's input, a locked screen). The result is `screen_unavailable`, which the controller requeues
+    /// without spending an attempt.
+    pub screen_stop: Option<crate::governor::ScreenReason>,
 }
 
 /// Seconds an account reading stays fresh (v1 `ACCOUNT_FRESHNESS_S`).
@@ -4577,6 +4641,7 @@ pub(crate) fn drive(
     private: bool,
     harness: &str,
     stall: Option<(crate::stall::Thresholds, Arc<dyn Clock>, crate::stall::CpuWatch)>,
+    screen: Option<&crate::governor::ScreenHold>,
 ) -> AgentRun {
     let deadline = spec.deadline.unwrap_or(Duration::from_secs(1800));
     let secrets = spec.secrets.clone();
@@ -4586,10 +4651,34 @@ pub(crate) fn drive(
     let mut run = runtime.block_on(async {
         let mut run = AgentRun::default();
         let mut stream = exec.events();
-        let handle = match exec.start(grant, spec).await {
-            Ok(h) => h,
-            Err(code) => {
+        // Driver startup can wait for an app-server handshake. Keep watching the leased screen during that wait,
+        // and check an already-recorded input before polling start, so it cannot start from a stale grant.
+        let starting = tokio::select! {
+            biased;
+            reason = async {
+                loop {
+                    if let Some(reason) = screen.and_then(crate::governor::ScreenHold::interrupted) {
+                        break reason;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }, if screen.is_some() => Err(reason),
+            result = exec.start(grant, spec) => Ok(result),
+        };
+        let handle = match starting {
+            Ok(Ok(h)) => h,
+            Ok(Err(code)) => {
                 run.failure = Some(code);
+                return run;
+            }
+            Err(reason) => {
+                let closed = close_screen_session(exec).await;
+                run.screen_stop = Some(reason);
+                run.agent_stopped = closed.as_ref().is_some_and(process_ended);
+                ctx.emit(
+                    "progress",
+                    json!({"harness": harness, "screen": "stopped", "reason": reason.code()}),
+                );
                 return run;
             }
         };
@@ -4618,6 +4707,18 @@ pub(crate) fn drive(
                 let closed = exec.close(Close::Kill).await;
                 run.error = Some("timeout");
                 run.agent_stopped = process_ended(&closed);
+                return run;
+            }
+            // SCREEN-GUARD-01: the owner's input on the screen this session uses (or a locked screen) stops its
+            // computer use at once: the session is cancelled as a cancel stops it, and its work is kept.
+            if let Some(reason) = screen.and_then(crate::governor::ScreenHold::interrupted) {
+                let closed = close_screen_session(exec).await;
+                run.screen_stop = Some(reason);
+                run.agent_stopped = closed.as_ref().is_some_and(process_ended);
+                ctx.emit(
+                    "progress",
+                    json!({"harness": harness, "screen": "stopped", "reason": reason.code()}),
+                );
                 return run;
             }
             if steerable {
@@ -4786,7 +4887,26 @@ pub(crate) fn drive(
             );
             run.failure = Some(failure_code.parse().unwrap_or_else(|_| FailureCode::unclassified()));
         }
-        let record = exec.close(Close::Graceful).await;
+        // A terminal result can arrive before its process closes. The screen still belongs to this session during
+        // that protocol wait, so owner input must interrupt it just as it interrupts a running turn.
+        let closing = tokio::select! {
+            biased;
+            reason = wait_for_screen_interrupt(screen), if screen.is_some() => Err(reason),
+            record = exec.close(Close::Graceful) => Ok(record),
+        };
+        let record = match closing {
+            Ok(record) => record,
+            Err(reason) => {
+                let closed = close_screen_session(exec).await;
+                run.screen_stop = Some(reason);
+                run.agent_stopped = closed.as_ref().is_some_and(process_ended);
+                ctx.emit(
+                    "progress",
+                    json!({"harness": harness, "screen": "stopped", "reason": reason.code()}),
+                );
+                return run;
+            }
+        };
         if stalled.is_some() {
             exec.close(Close::Kill).await;
         }
@@ -4827,6 +4947,25 @@ pub(crate) fn drive(
 /// ending reports `workspace.cleanup_failed`.
 fn process_ended(closed: &kordlet_exec::contract::SessionRecord) -> bool {
     closed.failure.as_ref().is_none_or(|f| f.code != "cleanup_failed")
+}
+
+/// A provider's shutdown handshake cannot keep a screen lease after the owner has returned. The screen watcher
+/// stops the recorded process trees independently; polling this close sends the driver's cancel first, and its
+/// remaining protocol wait gets at most two seconds before the screen hold is dropped and cleanup is checked.
+async fn close_screen_session(exec: &mut dyn Executor) -> Option<kordlet_exec::contract::SessionRecord> {
+    let _ = tokio::time::timeout(Duration::from_millis(200), exec.interrupt(InterruptMode::Interrupt)).await;
+    tokio::time::timeout(Duration::from_secs(2), exec.close(Close::Kill))
+        .await
+        .ok()
+}
+
+async fn wait_for_screen_interrupt(screen: Option<&crate::governor::ScreenHold>) -> crate::governor::ScreenReason {
+    loop {
+        if let Some(reason) = screen.and_then(crate::governor::ScreenHold::interrupted) {
+            return reason;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Kordlet's note to a silent session (`StallWatchdog`), sent as Kordlet's, never as the owner's.
@@ -4936,7 +5075,16 @@ pub(crate) fn shape_result(
             .take(24_000)
             .collect()
     };
-    if let Some(error) = run.error {
+    if let Some(reason) = run.screen_stop {
+        // SCREEN-GUARD-01: not a failure of the agent: the card waits for the screen, no attempt spent.
+        out.ok = false;
+        out.extra.insert("error".into(), json!(SCREEN_UNAVAILABLE));
+        out.summary = reason.message().to_string();
+        data.insert(
+            "failure".into(),
+            json!({"category": "screen", "reason": reason.code(), "message": reason.message()}),
+        );
+    } else if let Some(error) = run.error {
         out.extra.insert("error".into(), json!(error));
     } else if let Some(code) = &run.failure {
         let v1 = render_v1(code);
@@ -5743,6 +5891,10 @@ pub(crate) mod tests {
         pub act: Option<Act>,
         /// A kill waits out the driver's grace without the process ending (`workspace.cleanup_failed`).
         pub close_unconfirmed: bool,
+        /// A provider shutdown handshake that never finishes.
+        pub close_hang: bool,
+        /// Startup never completes (an app-server handshake waiting while the owner returns).
+        pub start_hang: bool,
     }
 
     /// A provider stand-in: no process, no binary, nothing outside the session's directory.
@@ -5920,6 +6072,9 @@ pub(crate) mod tests {
                     seen.push(spec.clone());
                     seen.len()
                 };
+                if self.script.start_hang {
+                    std::future::pending::<()>().await;
+                }
                 let s = self.script.clone();
                 let hang = s.hang || s.hang_from.is_some_and(|from| nth >= from);
                 self.named = s.stream_session.clone();
@@ -6030,7 +6185,11 @@ pub(crate) mod tests {
         fn close<'a>(&'a mut self, how: Close) -> BoxFut<'a, SessionRecord> {
             self.calls.lock().unwrap().push(format!("close:{how:?}"));
             let unconfirmed = self.script.close_unconfirmed;
+            let hang = self.script.close_hang;
             Box::pin(async move {
+                if hang {
+                    std::future::pending::<()>().await;
+                }
                 let mut record = closed();
                 if unconfirmed {
                     record.failure = Some(FailureCode::new(FailureClass::Workspace, "cleanup_failed").unwrap());
@@ -7423,6 +7582,238 @@ pub(crate) mod tests {
             result["data"]["duration_s"].as_f64().is_some_and(|s| s >= 1.0),
             "{result}"
         );
+    }
+
+    /// A rig whose host has a screen guard on its own leases, with an owner the test moves by hand (SCREEN-GUARD-01).
+    fn screen_rig(
+        script: Script,
+        idle: Duration,
+    ) -> (
+        Rig,
+        Arc<crate::governor::ScreenGuard>,
+        Arc<crate::governor::screen_testing::FakePresence>,
+    ) {
+        let owner = Arc::new(crate::governor::screen_testing::FakePresence::idle(idle));
+        let leases = tempfile::tempdir().unwrap().keep();
+        let guard = Arc::new(
+            crate::governor::ScreenGuard::new(
+                &leases,
+                crate::governor::MAIN_DISPLAY,
+                owner.clone(),
+                Arc::new(kordlet_proc::clock::SystemClock),
+            )
+            .with_poll(Duration::from_millis(20)),
+        );
+        let host_guard = guard.clone();
+        let rig = rig(script, move |host| host.screen = host_guard);
+        (rig, guard, owner)
+    }
+
+    /// Runs `f` once the guard reports the screen in use, on a thread of its own.
+    fn once_in_use(
+        guard: &Arc<crate::governor::ScreenGuard>,
+        f: impl FnOnce() + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        let guard = guard.clone();
+        std::thread::spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while guard.report()["state"] != "in_use" {
+                assert!(std::time::Instant::now() < until, "the session never held the screen");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            f();
+        })
+    }
+
+    // SCREEN-GUARD-01: a step the owner did not grant computer use runs with screen control off and never asks for the
+    // screen, even on a machine whose screen is free.
+    #[test]
+    fn an_ungranted_session_runs_with_screen_control_off_and_takes_no_lease() {
+        let (rig, guard, _owner) = screen_rig(
+            Script {
+                text: "done".into(),
+                write: vec![("a.txt".into(), "a".into())],
+                ..Script::default()
+            },
+            Duration::from_secs(900),
+        );
+        let result = rig.run(rig.job("implement", json!({})));
+        assert_eq!(result["ok"], true, "{result}");
+        let seen = rig.drivers.seen.lock().unwrap();
+        assert!(!seen[0].computer_use, "screen control is off");
+        assert!(rig.events("progress").iter().all(|e| e.get("screen").is_none()));
+        assert_eq!(guard.report()["state"], "free");
+    }
+
+    // A granted step whose owner has been away for the threshold gets the screen: its session starts with screen
+    // control on, holds the display's lease while it runs, and gives it back when it ends.
+    #[test]
+    fn a_granted_session_holds_the_screen_while_it_runs_and_gives_it_back() {
+        let (rig, guard, _owner) = screen_rig(
+            Script {
+                text: "done".into(),
+                write: vec![("a.txt".into(), "a".into())],
+                ..Script::default()
+            },
+            Duration::from_secs(900),
+        );
+        let result = rig.run(rig.job("implement", json!({"computer_use": true})));
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(rig.drivers.seen.lock().unwrap()[0].computer_use, "screen control is on");
+        assert_eq!(guard.report()["state"], "free", "the lease is back");
+        drop(
+            guard
+                .acquire("job-2", "run-2")
+                .expect("and another session may take it"),
+        );
+    }
+
+    // A granted step while the owner is at the machine (or the screen is locked) does not start: no session, no
+    // attempt's failure, the card waits with the reason.
+    #[test]
+    fn a_granted_session_waits_while_the_owner_uses_the_screen_or_it_is_locked() {
+        let (rig, _guard, owner) = screen_rig(Script::default(), Duration::from_secs(30));
+        let result = rig.run(rig.job("implement", json!({"computer_use": true})));
+        assert_eq!(
+            (&result["ok"], &result["error"], &result["summary"]),
+            (
+                &json!(false),
+                &json!("screen_unavailable"),
+                &json!("The owner is using the screen")
+            ),
+            "{result}"
+        );
+        assert_eq!(
+            result["data"]["failure"],
+            json!({"category": "screen", "reason": "owner_present", "message": "The owner is using the screen"})
+        );
+        assert_eq!(rig.drivers.made.load(Ordering::SeqCst), 0, "no session was started");
+        owner.set_console(kordlet_proc::sysfacts::ConsoleState::Locked);
+        let result = rig.run(rig.job("implement", json!({"computer_use": true, "id": "job-2"})));
+        assert_eq!(result["data"]["failure"]["reason"], "screen_locked", "{result}");
+        assert_eq!(result["summary"], "The screen is locked");
+        assert_eq!(rig.drivers.made.load(Ordering::SeqCst), 0);
+    }
+
+    // The owner's keyboard or mouse during a computer-use session stops it at once: the session is interrupted and
+    // killed as a cancel would, its unfinished work is kept as a timed-out implementation's is, the lease goes back,
+    // and the result says "The owner is using the screen" (the controller requeues it without spending an attempt).
+    #[test]
+    fn real_input_stops_a_computer_use_session_keeps_its_work_and_frees_the_screen() {
+        let (rig, guard, owner) = screen_rig(
+            Script {
+                hang: true,
+                write: vec![("draft.txt".into(), "half done\n".into())],
+                ..Script::default()
+            },
+            Duration::from_secs(900),
+        );
+        let input = once_in_use(&guard, move || owner.input());
+        let begun = std::time::Instant::now();
+        let result = rig.run(rig.job("implement", json!({"computer_use": true, "limits": {"timeout_s": 120}})));
+        input.join().unwrap();
+        assert!(
+            begun.elapsed() < Duration::from_secs(20),
+            "stopped at once, not at the deadline"
+        );
+        assert_eq!(
+            (&result["ok"], &result["error"], &result["summary"]),
+            (
+                &json!(false),
+                &json!("screen_unavailable"),
+                &json!("The owner is using the screen")
+            ),
+            "{result}"
+        );
+        assert_eq!(result["data"]["failure"]["reason"], "owner_present");
+        assert_eq!(result["data"]["failure"]["category"], "screen");
+        assert_eq!(result["data"]["agent_stopped"], true, "{result}");
+        assert_ne!(
+            result["data"]["git"]["head"],
+            json!(rig.repo.head()),
+            "the unfinished work was kept: {result}"
+        );
+        let calls = rig.drivers.calls.lock().unwrap().clone();
+        assert!(calls.iter().any(|c| c == "interrupt"), "{calls:?}");
+        assert!(
+            rig.events("progress")
+                .iter()
+                .any(|e| e["screen"] == "stopped" && e["reason"] == "owner_present"),
+            "{:?}",
+            rig.events("progress")
+        );
+        assert_ne!(guard.report()["state"], "in_use", "the lease is back");
+    }
+
+    #[test]
+    fn owner_input_also_stops_a_session_waiting_for_its_start_handshake() {
+        let (rig, guard, owner) = screen_rig(
+            Script {
+                start_hang: true,
+                ..Script::default()
+            },
+            Duration::from_secs(900),
+        );
+        let input = once_in_use(&guard, move || owner.input());
+        let begun = std::time::Instant::now();
+        let result = rig.run(rig.job("implement", json!({"computer_use": true, "limits": {"timeout_s": 120}})));
+        input.join().unwrap();
+        assert!(
+            begun.elapsed() < Duration::from_secs(10),
+            "startup was stopped without waiting for the handshake"
+        );
+        assert_eq!(result["error"], "screen_unavailable", "{result}");
+        assert_eq!(result["summary"], "The owner is using the screen");
+        assert_ne!(guard.report()["state"], "in_use");
+        assert!(rig.drivers.calls.lock().unwrap().iter().any(|c| c == "close:Kill"));
+    }
+
+    #[test]
+    fn a_stalled_shutdown_handshake_does_not_keep_the_screen_after_owner_input() {
+        let (rig, guard, owner) = screen_rig(
+            Script {
+                text: "done".into(),
+                close_hang: true,
+                ..Script::default()
+            },
+            Duration::from_secs(900),
+        );
+        let input = once_in_use(&guard, move || owner.input());
+        let begun = std::time::Instant::now();
+        let result = rig.run(rig.job("implement", json!({"computer_use": true, "limits": {"timeout_s": 120}})));
+        input.join().unwrap();
+        assert!(
+            begun.elapsed() < Duration::from_secs(6),
+            "a provider grace cannot delay returning the screen"
+        );
+        assert_eq!(result["summary"], "The owner is using the screen");
+        assert_eq!(result["error"], "screen_unavailable");
+        assert_ne!(guard.report()["state"], "in_use");
+    }
+
+    // A controller's cancel during a computer-use session gives the screen back like any end of the session.
+    #[test]
+    fn a_cancelled_computer_use_session_gives_the_screen_back() {
+        let (rig, guard, _owner) = screen_rig(
+            Script {
+                hang: true,
+                ..Script::default()
+            },
+            Duration::from_secs(900),
+        );
+        let host = Arc::downgrade(&rig.host);
+        let cancel = once_in_use(&guard, move || {
+            if let Some(host) = host.upgrade() {
+                for (_, cancel) in host.current_ctx.lock().unwrap().values() {
+                    cancel.cancel(crate::lease::CancelCause::Controller);
+                }
+            }
+        });
+        let result = rig.run(rig.job("implement", json!({"computer_use": true, "limits": {"timeout_s": 120}})));
+        cancel.join().unwrap();
+        assert_eq!(result["error"], "cancelled", "{result}");
+        assert_eq!(guard.report()["state"], "free", "the lease is back");
     }
 
     #[test]

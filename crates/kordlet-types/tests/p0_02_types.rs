@@ -390,6 +390,11 @@ fn v1_samples() -> Vec<(&'static str, Option<&'static str>, Value)> {
             json!({"job_id": "job-1", "steering": [{"id": "steer-1", "status": "delivered"}]}),
         ),
         (
+            "job.screen_requeued",
+            run,
+            json!({"job_id": "job-1", "stage": "implement", "reason": "owner_present", "message": "The owner is using the screen", "attempt": 1}),
+        ),
+        (
             "route.selected",
             run,
             json!({"job_id": "job-1", "worker_id": "worker-1", "harness": "codex", "confidence": 0.8}),

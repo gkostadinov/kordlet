@@ -32,6 +32,8 @@ pub const LONG_POLL: Duration = Duration::from_secs(20);
 pub const MAX_FRAMES: usize = 256;
 /// How long a deltas post may take: a slower one is given up, and the deltas after it are coalesced meanwhile.
 pub const DELTAS_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the worker waits for the owner's screen settings (SCREEN-GUARD-01), read after each beat.
+pub const SCREEN_SETTINGS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why a link request did not do its work.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -427,6 +429,14 @@ impl LinkClient {
         })
     }
 
+    /// SCREEN-GUARD-01: the owner's settings for this machine's screen, `{"idle_threshold_s", "lent", "lent_until"}`
+    /// (`GET /api/v2/workers/<id>/screen`, for [`crate::governor::ScreenGuard::set_policy`]). `None` when the answer is
+    /// not an object.
+    pub fn screen_settings(&self) -> Result<Option<Value>, LinkError> {
+        let reply = self.transport.get(&self.path("screen"), SCREEN_SETTINGS_TIMEOUT)?;
+        Ok(Some(reply).filter(Value::is_object))
+    }
+
     /// The frames down after the last one seen, by long poll, waiting up to `wait` for the first. A `use_v1` frame
     /// ends link v2.
     pub fn poll(&self, wait: Duration) -> Result<Vec<DownFrame>, LinkError> {
@@ -669,6 +679,8 @@ pub(crate) mod fake {
         pub posts: Mutex<u64>,
         /// Beat answers say the controller has `Slots` on.
         pub slots: AtomicBool,
+        /// What `GET .../screen` answers of the owner's screen settings (SCREEN-GUARD-01); 404 when `None`.
+        pub screen: Mutex<Option<Value>>,
     }
 
     impl FakeLink {
@@ -745,6 +757,14 @@ pub(crate) mod fake {
             self.log.lock().unwrap().push((path.to_string(), Value::Null));
             if self.gone.load(Ordering::SeqCst) {
                 return Err(ControllerError::rejected(404, ""));
+            }
+            if path.ends_with("/screen") {
+                return self
+                    .screen
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(|| ControllerError::rejected(404, ""));
             }
             let after = path
                 .split("after=")

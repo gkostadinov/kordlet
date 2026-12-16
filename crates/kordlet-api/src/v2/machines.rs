@@ -10,6 +10,10 @@
 //! `routes` are the routes the node attested (P5-01, journaled with `QuotaDispatch`), keyed
 //! `account|provider|model|effort`, each with whether it is eligible and why not; `null` when it never attested any,
 //! rather than an empty list.
+//!
+//! `screen` (SCREEN-GUARD-01) is the machine's screen as its worker's last beat reported it and the owner set it:
+//! [`screen_json`]. The worker reads the owner's settings for its own screen with `GET /api/v2/workers/<id>/screen`
+//! ([`get_worker_screen`]).
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -28,6 +32,72 @@ use crate::state::AppState;
 
 /// Permission modes that skip the agent's own checks.
 pub const BYPASS_MODES: [&str; 2] = ["bypass_permissions", "full_access"];
+
+/// The title the Machines view shows for the card a screen report names: the run's `title`, else the first line of its
+/// `idea`, else the run id.
+fn card_title(view: &dyn View, run_id: &str) -> String {
+    let run = view.run(run_id).map(|r| r.to_v1()).unwrap_or(Value::Null);
+    let text = |k: &str| {
+        run.get(k)
+            .and_then(Value::as_str)
+            .and_then(|t| t.lines().map(str::trim).find(|l| !l.is_empty()))
+            .map(str::to_string)
+    };
+    text("title")
+        .or_else(|| text("idea"))
+        .unwrap_or_else(|| run_id.to_string())
+}
+
+/// A machine's `screen` (SCREEN-GUARD-01): `{"state", "card", "lent", "lent_until", "idle_threshold_s", "idle_s",
+/// "display", "reported_at"}`. `state` is, in order: `unknown` for a machine offline or without a fresh report;
+/// `locked`; `in_use` (with `card` `{run_id, job_id, title}` of the session holding the screen); `lent` while the
+/// owner's lend holds; `owner_active`; `free`; else `unknown`. `lent`, `lent_until` (wall seconds, null until taken
+/// back) and `idle_threshold_s` are the owner's settings; `idle_s`, `display` and `reported_at` the last report's.
+pub fn screen_json(
+    view: &dyn View,
+    config: &kordlet_domain::config::Config,
+    now: kordlet_types::TsUs,
+    id: &str,
+    online: bool,
+) -> Value {
+    use kordlet_domain::command::system::{screen_lend, screen_report, screen_threshold_s};
+    let report = screen_report(view, config, id, now).filter(|_| online);
+    let lend = screen_lend(view, id, now);
+    let reported = |k: &str| report.as_ref().and_then(|r| r.get(k)).cloned().unwrap_or(Value::Null);
+    let mut card = Value::Null;
+    let state = match report.as_ref().and_then(|r| r.get("state")).and_then(Value::as_str) {
+        None => "unknown",
+        Some("locked") => "locked",
+        Some("in_use") => {
+            let job_id = reported("job_id");
+            let run_id = match reported("run_id") {
+                Value::String(r) => Some(r),
+                _ => job_id
+                    .as_str()
+                    .and_then(|j| view.step(j))
+                    .map(|s| s.run_id().to_string()),
+            };
+            if let Some(run_id) = run_id {
+                card = json!({"run_id": run_id, "job_id": job_id, "title": card_title(view, &run_id)});
+            }
+            "in_use"
+        }
+        Some(_) if lend.is_some() => "lent",
+        Some("owner_active") => "owner_active",
+        Some("free") => "free",
+        Some(_) => "unknown",
+    };
+    json!({
+        "state": state,
+        "card": card,
+        "lent": lend.is_some(),
+        "lent_until": lend.flatten().map(|u| u as f64 / 1e6),
+        "idle_threshold_s": screen_threshold_s(view, id),
+        "idle_s": reported("idle_s"),
+        "display": reported("display"),
+        "reported_at": report.as_ref().and_then(|r| r.get("at")).and_then(Value::as_i64).map(|at| at as f64 / 1e6),
+    })
+}
 
 /// One worker as the view answers it.
 pub fn machine_json(
@@ -112,6 +182,8 @@ pub fn machine_json(
         "run_mode_source": run_mode.map(|m| m.1),
         "run_mode_override": kordlet_domain::command::system::owner_run_mode(view, &id),
         "configured_run_mode": doc.get("run_mode").and_then(Value::as_str),
+        // SCREEN-GUARD-01: the machine's screen, as its worker reports it and the owner set it.
+        "screen": screen_json(view, config, now, &id, online),
         "slots": slot_map,
         "projects": doc.get("projects").cloned().unwrap_or_else(|| json!([])),
         // P5-01: the routes the node attested (`node.route_attested`, journaled with `QuotaDispatch`), by
@@ -268,6 +340,71 @@ async fn post_run_mode(
     }
 }
 
+/// `POST /api/v2/machines/<worker id>/screen` (SCREEN-GUARD-01): the owner lends that enrolled worker's screen to
+/// computer-use cards, `{"action": "lend", "until": <wall seconds> | null}` (null: until taken back; otherwise in the
+/// future and at most 7 days ahead), takes it back, `{"action": "take_back"}`, or sets the owner idle time after
+/// which the screen may be used, `{"action": "idle_threshold", "seconds": <60..=86400> | null}` (null: the default,
+/// 600). The worker reads it after its next beat (`GET /api/v2/workers/<id>/screen`). A lent screen is still never used while locked, and the
+/// owner's input still stops a session at once. Owner only, a mutation (exact `Origin` for a browser, an
+/// `Idempotency-Key` for every client), decided as the owner's command and journaled as `system.machine_screen`.
+/// The durable receipt replays the original answer without reapplying a delayed lend; key reuse for another change
+/// is a conflict. Answers `{ok,
+/// worker_id, screen}`, `screen` being what the worker reads next.
+async fn post_screen(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> Result<Response, crate::errors::V2Error> {
+    use kordlet_domain::command::system::{Cmd, OWNER_ACTOR, ScreenChange};
+    require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    let bad = |why: &str| -> crate::errors::V2Error { ApiError::BadRequest(why.into()).into() };
+    let key = headers
+        .get(kordlet_types::api::common::IDEMPOTENCY_HEADER)
+        .and_then(|k| k.to_str().ok())
+        .filter(|k| kordlet_types::api::common::valid_idempotency_key(k))
+        .ok_or_else(|| bad("An Idempotency-Key header of 8–128 plain characters is required"))?;
+    let change = match body.get("action").and_then(Value::as_str) {
+        Some("lend") => ScreenChange::Lend {
+            until_us: match body.get("until") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_f64()
+                        .filter(|s| s.is_finite() && *s > 0.0 && *s < 1e11)
+                        .map(|s| (s * 1e6) as i64)
+                        .ok_or_else(|| bad("until is a time in wall-clock seconds or null"))?,
+                ),
+            },
+        },
+        Some("take_back") => ScreenChange::TakeBack,
+        Some("idle_threshold") => ScreenChange::IdleThreshold {
+            seconds: match body.get("seconds") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_u64().ok_or_else(|| bad("seconds is a whole number or null"))?),
+            },
+        },
+        _ => return Err(bad("action is \"lend\", \"take_back\" or \"idle_threshold\"")),
+    };
+    let cmd = Cmd::SetMachineScreen {
+        worker_id: id,
+        change,
+        key: Some(key.to_string()),
+    };
+    let reply = state
+        .controller
+        .submit(kordlet_domain::Submission::new(
+            kordlet_domain::Command::System(cmd),
+            kordlet_domain::Actor::new(OWNER_ACTOR),
+        ))
+        .await?;
+    match reply {
+        kordlet_domain::Reply::V1(answer) => Ok(json_reply(StatusCode::OK, &answer)),
+        _ => Err(ApiError::Internal.into()),
+    }
+}
+
 /// `GET /api/v2/machines/queue` (`Slots`, P4-10): the lane scheduler's pass over the live state, so the owner sees
 /// why each ready step waits. `{"slots": true, "assignments": [{step_id, worker_id, slot, lane}], "waiting":
 /// [{step_id, code, detail, lifts}]}`: where each step would go now, and for every ready step left unassigned the
@@ -305,6 +442,23 @@ async fn get_queue(State(state): State<AppState>, caller: Identity) -> Result<Re
     Ok(json_reply(StatusCode::OK, &answer))
 }
 
+/// `GET /api/v2/workers/<worker id>/screen` (SCREEN-GUARD-01): the owner's settings for that worker's own screen,
+/// `{"idle_threshold_s": n, "lent": bool, "lent_until": <wall seconds> | null}`
+/// (`kordlet_domain::command::system::machine_screen`), which its screen guard applies from then on. The worker reads
+/// it after each beat. Only that worker's own credential may read it (the owner sees it in `GET /api/v2/machines`); it
+/// changes nothing.
+async fn get_worker_screen(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    if caller.role != crate::auth::identity::Role::Worker || caller.name.as_deref() != Some(id.as_str()) {
+        return Err(ApiError::Forbidden("Worker credential does not match path".into()));
+    }
+    let answer = kordlet_domain::command::system::machine_screen(&*state.controller.live(), &id, state.auth.now());
+    Ok(json_reply(StatusCode::OK, &answer))
+}
+
 /// Registration point: the routes this module serves.
 pub fn routes() -> axum::Router<crate::state::AppState> {
     Router::new()
@@ -315,6 +469,8 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
             axum::routing::post(post_replay_owner),
         )
         .route("/api/v2/machines/{id}/run-mode", axum::routing::post(post_run_mode))
+        .route("/api/v2/machines/{id}/screen", axum::routing::post(post_screen))
+        .route("/api/v2/workers/{id}/screen", get(get_worker_screen))
 }
 
 #[cfg(test)]
@@ -535,5 +691,126 @@ mod tests {
         assert_eq!(answer["waiting"][0]["step_id"], "s1");
         assert_eq!(answer["waiting"][0]["code"], "queued.provider_unavailable");
         assert!(answer["waiting"][0]["lifts"].as_str().is_some_and(|l| !l.is_empty()));
+    }
+
+    // SCREEN-GUARD-01: the Machines view's `screen`, in its order: offline or no fresh report is unknown; then locked;
+    // in use with the card holding it (its title, else the first line of its idea, else its id); lent while the
+    // owner's lend holds (until a time or until taken back); owner active; free. The owner's threshold and lend and
+    // the report's idle time, display and time come with it.
+    #[test]
+    fn a_machines_screen_shows_its_state_the_card_using_it_and_the_owners_lend() {
+        use kordlet_domain::entities::run::Run;
+        let config = kordlet_domain::config::Config::default();
+        let now = kordlet_types::TsUs(1_800_000_000_000_000);
+        let doc = json!({"id": "mac", "machine": "MacBook", "harnesses": ["claude"], "capacity": 1});
+        let mut view = MemView::default();
+        for (id, title, idea) in [
+            ("run-t", json!("Check the login page"), json!("ignored")),
+            ("run-i", Value::Null, json!("\n  Click through the settings\nthen more")),
+            ("run-n", Value::Null, Value::Null),
+        ] {
+            view.put(
+                &Run::from_v1(
+                    &json!({"id": id, "project": "demo", "status": "implementing", "title": title,
+                    "idea": idea, "created_at": "2027-01-15T07:59:00+00:00"}),
+                )
+                .unwrap(),
+            );
+        }
+        let screen_of = |view: &MemView| machine_json(view, &config, &Flags::none(), now, &doc)["screen"].clone();
+        let report = |view: &mut MemView, state: &str, job: Value, run: Value, age_s: i64| {
+            view.volatile.insert(
+                ("link".into(), "mac".into(), "screen".into()),
+                json!({"display": "main", "state": state, "idle_s": 700, "job_id": job, "run_id": run,
+                       "threshold_s": 600, "lent": false, "at": now.0 - age_s * 1_000_000}),
+            );
+        };
+        // Offline, and online without a report: unknown, with the owner's default threshold.
+        report(&mut view, "free", Value::Null, Value::Null, 0);
+        assert_eq!(
+            screen_of(&view),
+            json!({"state": "unknown", "card": null, "lent": false, "lent_until": null, "idle_threshold_s": 600,
+                   "idle_s": null, "display": null, "reported_at": null})
+        );
+        view.seen.insert("mac".into(), now);
+        view.volatile.clear();
+        assert_eq!(screen_of(&view)["state"], "unknown");
+        // A fresh report of each state.
+        report(&mut view, "free", Value::Null, Value::Null, 0);
+        assert_eq!(
+            screen_of(&view),
+            json!({"state": "free", "card": null, "lent": false, "lent_until": null, "idle_threshold_s": 600,
+                   "idle_s": 700, "display": "main", "reported_at": now.0 as f64 / 1e6})
+        );
+        report(&mut view, "free", Value::Null, Value::Null, config.fresh_seconds + 1);
+        assert_eq!(screen_of(&view)["state"], "unknown", "a stale report");
+        report(&mut view, "owner_active", Value::Null, Value::Null, 0);
+        assert_eq!(screen_of(&view)["state"], "owner_active");
+        report(&mut view, "locked", Value::Null, Value::Null, 0);
+        assert_eq!(screen_of(&view)["state"], "locked");
+        report(&mut view, "unknown", Value::Null, Value::Null, 0);
+        assert_eq!(screen_of(&view)["state"], "unknown");
+        for (run, title) in [
+            ("run-t", "Check the login page"),
+            ("run-i", "Click through the settings"),
+            ("run-n", "run-n"),
+            ("run-gone", "run-gone"),
+        ] {
+            report(&mut view, "in_use", json!("job-1"), json!(run), 0);
+            let screen = screen_of(&view);
+            assert_eq!(screen["state"], "in_use");
+            assert_eq!(
+                screen["card"],
+                json!({"run_id": run, "job_id": "job-1", "title": title})
+            );
+        }
+        // Lent: until a time, then until taken back; a lend never hides a locked screen or one in use.
+        let until = now.0 + 3_600_000_000;
+        view.put_setting(
+            kordlet_domain::command::system::MACHINE_SCREENS,
+            json!({"mac": {"idle_threshold_s": 120, "lend": {"until_us": until, "at_us": now.0}}}),
+        );
+        report(&mut view, "free", Value::Null, Value::Null, 0);
+        let screen = screen_of(&view);
+        assert_eq!(
+            (
+                &screen["state"],
+                &screen["lent"],
+                &screen["lent_until"],
+                &screen["idle_threshold_s"]
+            ),
+            (&json!("lent"), &json!(true), &json!(until as f64 / 1e6), &json!(120))
+        );
+        report(&mut view, "owner_active", Value::Null, Value::Null, 0);
+        assert_eq!(screen_of(&view)["state"], "lent");
+        report(&mut view, "locked", Value::Null, Value::Null, 0);
+        assert_eq!(
+            (screen_of(&view)["state"].clone(), screen_of(&view)["lent"].clone()),
+            (json!("locked"), json!(true))
+        );
+        report(&mut view, "in_use", json!("job-1"), json!("run-t"), 0);
+        assert_eq!(screen_of(&view)["state"], "in_use");
+        view.put_setting(
+            kordlet_domain::command::system::MACHINE_SCREENS,
+            json!({"mac": {"lend": {"until_us": null, "at_us": now.0}}}),
+        );
+        report(&mut view, "free", Value::Null, Value::Null, 0);
+        let screen = screen_of(&view);
+        assert_eq!(
+            (
+                &screen["state"],
+                &screen["lent"],
+                &screen["lent_until"],
+                &screen["idle_threshold_s"]
+            ),
+            (&json!("lent"), &json!(true), &Value::Null, &json!(600))
+        );
+        // A lend that has ended is not lent.
+        view.put_setting(
+            kordlet_domain::command::system::MACHINE_SCREENS,
+            json!({"mac": {"lend": {"until_us": now.0 - 1, "at_us": now.0 - 3_600_000_000_i64}}}),
+        );
+        let screen = screen_of(&view);
+        assert_eq!((&screen["state"], &screen["lent"]), (&json!("free"), &json!(false)));
     }
 }

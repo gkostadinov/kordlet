@@ -4,7 +4,8 @@
 //! the session spec; enrollment arguments are appended last and are refused when they could weaken either. The
 //! sandbox layer decides who confines tool calls: with `provider_tool` the CLI's own sandbox does, with `kordlet_os`
 //! Kordlet's profile does and the CLI's tool sandbox is switched off for this session only (a per-session flag; no
-//! global configuration is touched).
+//! global configuration is touched). Screen and browser control is off in every session, by the spec's per-session
+//! flags (`--no-chrome`), unless the session was granted computer use and holds the screen lease.
 
 use kordlet_proc::sandbox::profile::SandboxLayer;
 use serde_json::Value;
@@ -122,11 +123,25 @@ const FORBIDDEN: [&str; 17] = [
     "--mcp",
 ];
 
+/// Words in an enrollment argument that would turn screen or browser control back on: Codex's feature switch
+/// (`--enable computer_use`) and plugin overrides, Claude Code's `--chrome`. Computer use is granted per session,
+/// never by an enrollment.
+const SCREEN_FORBIDDEN: [&str; 5] = ["--enable", "--chrome", "computer-use", "computer_use", "plugins."];
+
 /// Checks the enrollment's extra arguments (`build_command`'s `forbidden` list): an argv list of non-empty strings
-/// without NUL, none of which overrides a managed setting. Single-dash option clusters (`-c`, `-m`, ...) are refused.
+/// without NUL, none of which overrides a managed setting or turns screen control on ([`SCREEN_FORBIDDEN`]).
+/// Single-dash option clusters (`-c`, `-m`, ...) are refused.
 pub fn check_enrollment_args(args: &[String]) -> Result<(), ArgvError> {
     if args.iter().any(|a| a.is_empty() || a.contains('\0')) {
         return refuse("Harness args must be an argv list");
+    }
+    if args
+        .iter()
+        .any(|a| SCREEN_FORBIDDEN.iter().any(|w| a.to_lowercase().contains(w)))
+    {
+        return refuse(
+            "Harness args cannot turn screen or browser control on; computer use is granted per card and only while the card holds the screen",
+        );
     }
     let conflict = args.iter().any(|a| {
         let low = a.to_lowercase();
@@ -174,6 +189,11 @@ pub struct ArgvSpec<'a> {
     /// The machine runs in bypass mode (RUN-MODE-01, [`session_mode`]): a read-only stage asked to run unconfined
     /// gets `bypassPermissions` and every tool (a brainstorm keeps its isolation); off, the argv is unchanged.
     pub machine_bypass: bool,
+    /// The session was granted computer use and holds the screen lease (`SessionSpec::computer_use`): screen control
+    /// stays on. Otherwise `screen_off_flags` are added.
+    pub computer_use: bool,
+    /// The flags that switch screen control off for this session (`CliSpec::screen_off_flags`).
+    pub screen_off_flags: &'a [String],
 }
 
 /// The settings a stage passes the CLI inline (`--settings <json>`), when it passes any: under Kordlet's OS layer the
@@ -288,6 +308,14 @@ pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
             }
         }
     }
+    if !spec.computer_use {
+        // A context-only answer's and a brainstorm's hardened flags carry them already: none is passed twice.
+        for flag in spec.screen_off_flags {
+            if !argv.contains(flag) {
+                argv.push(flag.clone());
+            }
+        }
+    }
     if spec.layer == SandboxLayer::KordletOs && mode != SandboxMode::Bypass {
         // Kordlet's profile confines the tools; the CLI's own tool sandbox would stack a second profile on it.
         argv.extend(["--settings".into(), "{\"sandbox\":{\"enabled\":false}}".into()]);
@@ -313,6 +341,14 @@ pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
 mod tests {
     use super::*;
 
+    /// The built-in spec's screen-off flags, as every session gets them.
+    static SCREEN_OFF: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        crate::registry::claude_code()
+            .cli
+            .map(|c| c.screen_off_flags)
+            .unwrap_or_default()
+    });
+
     fn spec<'a>(stage: &'a str) -> ArgvSpec<'a> {
         ArgvSpec {
             stage,
@@ -331,6 +367,8 @@ mod tests {
             permission_prompts: false,
             partial_messages: false,
             machine_bypass: false,
+            computer_use: false,
+            screen_off_flags: &SCREEN_OFF,
         }
     }
 
@@ -596,6 +634,8 @@ mod tests {
             permission_prompts: true,
             partial_messages: false,
             machine_bypass: false,
+            computer_use: false,
+            screen_off_flags: &SCREEN_OFF,
         };
         let has = |argv: &[String]| argv.windows(2).any(|w| w == ["--permission-prompt-tool", "stdio"]);
         assert!(has(&build(&spec("implement", Transport::StreamJson)).unwrap()));
@@ -607,5 +647,87 @@ mod tests {
             !has(&build(&spec("review", Transport::Exec)).unwrap()),
             "a read-only stage"
         );
+    }
+
+    // SCREEN-GUARD-01: every session turns Claude in Chrome off (`--no-chrome`, once) unless it was granted computer use
+    // and holds the screen lease: a writing stage over either transport, a resumed turn and each read-only stage. A
+    // context-only answer and a brainstorm keep it in their hardened flags whatever the grant, never twice.
+    #[test]
+    fn every_session_turns_chrome_off_unless_granted() {
+        let sid = ["0c0c0c0c", "0c0c", "4c0c", "8c0c", "0c0c0c0c0c0c"].join("-");
+        let chrome = |argv: &[String]| argv.iter().filter(|a| *a == "--no-chrome").count();
+        let variants: Vec<ArgvSpec<'_>> = vec![
+            spec("implement"),
+            ArgvSpec {
+                transport: Transport::StreamJson,
+                session_id: Some(sid.as_str()),
+                ..spec("implement")
+            },
+            ArgvSpec {
+                resume: Some("abc"),
+                ..spec("implement")
+            },
+            spec("plan"),
+            spec("review"),
+            spec("answer"),
+            spec("test"),
+            spec("capture"),
+        ];
+        for s in variants {
+            let off = build(&s).unwrap();
+            assert_eq!(chrome(&off), 1, "{} {:?}", s.stage, s.transport);
+            let on = build(&ArgvSpec {
+                computer_use: true,
+                ..s.clone()
+            })
+            .unwrap();
+            assert_eq!(chrome(&on), 0, "{}", s.stage);
+            let mut without = off.clone();
+            without.retain(|a| a != "--no-chrome");
+            assert_eq!(without, on, "{}: the flag is the only difference", s.stage);
+        }
+        for stage in ["evidence_answer", "brainstorm"] {
+            for computer_use in [false, true] {
+                let argv = build(&ArgvSpec {
+                    computer_use,
+                    ..spec(stage)
+                })
+                .unwrap();
+                assert_eq!(chrome(&argv), 1, "{stage} {computer_use}");
+            }
+        }
+        assert_eq!(*SCREEN_OFF, ["--no-chrome"], "the flag is the spec's data");
+    }
+
+    // An enrollment cannot turn screen or browser control back on: not Claude's `--chrome`, not Codex's feature switch
+    // or a plugin or computer-use override in any spelling. Switching it off stays allowed.
+    #[test]
+    fn enrollment_arguments_cannot_turn_screen_control_on() {
+        for bad in [
+            "--enable",
+            "--enable=computer_use",
+            "--chrome",
+            "computer_use",
+            "computer-use@openai-bundled",
+            "plugins.browser@openai-bundled.enabled=true",
+            "--Enable",
+        ] {
+            let args = [bad.to_string()];
+            let refused = check_enrollment_args(&args).expect_err(bad);
+            assert!(refused.0.contains("screen"), "{bad}: {}", refused.0);
+            assert!(!refused.0.contains(bad), "the reason never repeats the argument");
+            assert!(
+                build(&ArgvSpec {
+                    args: &args,
+                    ..spec("implement")
+                })
+                .is_err(),
+                "{bad}"
+            );
+        }
+        assert!(check_enrollment_args(&["--enable".into(), "shell_tool".into()]).is_err());
+        for fine in ["--no-chrome", "--max-turns", "--profile", "--verbose"] {
+            assert!(check_enrollment_args(&[fine.to_string()]).is_ok(), "{fine}");
+        }
     }
 }

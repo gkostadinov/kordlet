@@ -2,8 +2,41 @@
 // permission mode each runs in. A machine in bypass mode carries a badge (`GET /api/v2/machines`), and the owner
 // switches a machine between bypass and system mode here (RUN-MODE-01, `POST /api/v2/machines/<id>/run-mode`); the
 // worker applies the change from its next job on. Attested routes are shown once the controller records them.
+// Each machine's screen (SCREEN-GUARD-01) says whether a card may use its display: Free, In use by <card>, Owner active,
+// Locked, Lent until <time> or Unknown, from the `screen` the listing answers (an older controller answers none, and
+// the line is left out). The owner lends the screen (for an hour, until a time, until taken back) and takes it back
+// here (`POST /api/v2/machines/<id>/screen`); a locked screen is never used, lent or not.
 
+import { newKey } from "../../core/protocol.js";
+import {
+  LEND_CHOICES,
+  LOCKED_HINT,
+  MAX_LEND_S,
+  createScreenSender,
+  lentText,
+  localInputValue,
+  pickedTime,
+  screenStatus,
+} from "../../core/screen.js";
 import { el, region, toast } from "../shell/index.js";
+
+export {
+  LEND_CHOICES,
+  LOCKED_HINT,
+  clockText,
+  createScreenSender,
+  idleText,
+  lentText,
+  localInputValue,
+  nextClockTime,
+  pickedTime,
+  screenBody,
+  screenLabel,
+  screenPath,
+  screenRequest,
+  screenStatus,
+  showsDone,
+} from "../../core/screen.js";
 
 /** The run modes a machine can be in, as the control offers them; `default` clears the owner's override. */
 export const RUN_MODE_CHOICES = ["bypass", "system", "default"];
@@ -115,11 +148,105 @@ function runModeControl(m, onSet) {
   return el("div", { class: "run-mode" }, [el("label", { text: "Run mode " }, [select]), set, said]);
 }
 
+/** The pill tone of a screen state. @param {string} state */
+export function screenTone(state) {
+  return state === "free" ? "pill ok" : state === "owner_active" || state === "locked" || state === "lent" ? "pill warn" : "pill";
+}
+
 /**
- * One machine as the route answers it, with its run-mode control when `onRunMode` is given.
- * @param {any} m @param {((id: string, choice: string) => Promise<void>) | null} [onRunMode]
+ * The lend controls of a machine's screen: how to lend it (and, for a time, which), Lend screen, Take back while it
+ * is lent, the locked hint, and what the controller refuses under them.
+ * @param {any} m @param {{lent: boolean}} status
+ * @param {(id: string, change: import("../../core/screen.js").ScreenChange) => Promise<void>} onScreen
  */
-export function machineView(m, onRunMode = null) {
+function screenControl(m, status, onScreen) {
+  const name = String(m.machine ?? m.id);
+  const choice = /** @type {HTMLSelectElement} */ (
+    el(
+      "select",
+      { class: "screen-lend-choice", "aria-label": `How long to lend the screen of ${name}` },
+      LEND_CHOICES.map((c) => el("option", { value: c.value, text: c.label })),
+    )
+  );
+  const now = Date.now();
+  const until = /** @type {HTMLInputElement} */ (
+    el("input", {
+      type: "datetime-local",
+      class: "screen-lend-until",
+      "aria-label": `Lend the screen of ${name} until`,
+      min: localInputValue(now),
+      max: localInputValue(now + MAX_LEND_S * 1000),
+      value: localInputValue(now + 3600 * 1000),
+    })
+  );
+  const untilLabel = el("label", { class: "screen-lend-until-label", text: "Until ", hidden: "" }, [until]);
+  choice.addEventListener("change", () => {
+    if (choice.value === "time") untilLabel.removeAttribute("hidden");
+    else untilLabel.setAttribute("hidden", "");
+  });
+  const said = el("p", { class: "error screen-error", role: "alert" });
+  const lend = el("button", { type: "button", class: "screen-lend", text: "Lend screen" });
+  const takeBack = status.lent ? el("button", { type: "button", class: "screen-take-back", text: "Take back" }) : null;
+  const buttons = [lend, ...(takeBack ? [takeBack] : [])];
+  /** @param {() => import("../../core/screen.js").ScreenChange} change */
+  const act = async (change) => {
+    for (const b of buttons) b.setAttribute("disabled", "");
+    said.textContent = "";
+    try {
+      await onScreen(String(m.id), change());
+    } catch (e) {
+      said.textContent = e instanceof Error ? e.message : String(e);
+    } finally {
+      for (const b of buttons) b.removeAttribute("disabled");
+    }
+  };
+  lend.addEventListener("click", () =>
+    act(() =>
+      choice.value === "time"
+        ? { action: "lend", choice: "time", until: pickedTime(until.value) }
+        : { action: "lend", choice: choice.value === "hour" ? "hour" : "taken_back" },
+    ),
+  );
+  takeBack?.addEventListener("click", () => act(() => ({ action: "take_back" })));
+  return el("div", { class: "screen-control" }, [
+    el("label", { text: "Lend " }, [choice]),
+    untilLabel,
+    ...buttons,
+    el("p", { class: "muted screen-lend-hint", text: LOCKED_HINT }),
+    said,
+  ]);
+}
+
+/**
+ * The screen of a machine: its state and, when the owner may act (`onScreen`), the lend controls. Nothing when the
+ * controller answers no screen.
+ * @param {any} m @param {((id: string, change: import("../../core/screen.js").ScreenChange) => Promise<void>) | null} onScreen
+ * @param {number} [nowMs]
+ */
+export function screenView(m, onScreen, nowMs = Date.now()) {
+  const status = screenStatus(m, nowMs);
+  if (!status) return [];
+  const owner = onScreen && m.status !== "pending" && m.status !== "revoked";
+  return [
+    el("div", { class: "screen", "data-screen": status.state }, [
+      el("p", { class: "screen-line" }, [
+        "Screen ",
+        el("span", { class: `${screenTone(status.state)} screen-state`, "data-screen-state": status.state, text: status.label }),
+      ]),
+      ...(status.lend ? [el("p", { class: "muted screen-lent", text: status.lend })] : []),
+      ...(status.idle ? [el("p", { class: "muted screen-idle", text: status.idle })] : []),
+      ...(owner ? [screenControl(m, status, onScreen)] : []),
+    ]),
+  ];
+}
+
+/**
+ * One machine as the route answers it, with its run-mode control when `onRunMode` is given and its screen's lend
+ * controls when `onScreen` is given.
+ * @param {any} m @param {((id: string, choice: string) => Promise<void>) | null} [onRunMode]
+ * @param {((id: string, change: import("../../core/screen.js").ScreenChange) => Promise<void>) | null} [onScreen]
+ */
+export function machineView(m, onRunMode = null, onScreen = null) {
   const routes = routeCount(m);
   return el("article", { class: `machine${m.online ? " online" : ""}`, "data-machine": String(m.id) }, [
     el("header", {}, [
@@ -141,6 +268,7 @@ export function machineView(m, onRunMode = null) {
     el("p", { class: "muted", text: `${m.id}${m.version ? ` · ${m.version}` : ""}` }),
     el("p", { class: m.run_mode === "bypass" ? "warn run-mode-text" : "muted run-mode-text", text: runModeText(m) }),
     ...(onRunMode && m.status !== "pending" ? [runModeControl(m, onRunMode)] : []),
+    ...screenView(m, onScreen),
     el("p", { class: m.closed && Object.keys(m.closed).length ? "warn" : "", text: slotsText(m) }),
     el(
       "ul",
@@ -267,14 +395,22 @@ export function register(app) {
     toast(app, `${id} runs in ${answer?.run_mode ?? choice} mode from its next job`);
     void refresh();
   }
+  const screens = createScreenSender((method, path, o) => app.api.call(method, path, o), newKey);
+  /** Lends a machine's screen or takes it back, says so and shows the machines again. @param {string} id @param {import("../../core/screen.js").ScreenChange} change */
+  async function setScreen(id, change) {
+    const screen = await screens.request(id, change);
+    toast(app, change.action === "take_back" ? `The screen of ${id} is taken back` : `The screen of ${id}: ${lentText(screen) ?? "updated"}`);
+    void refresh();
+  }
   async function refresh() {
     void refreshHub();
     try {
       const answer = /** @type {any} */ (await app.api.call("GET", "/api/v2/machines"));
       const items = answer?.items ?? [];
+      for (const m of items) screens.observe(m);
       list.replaceChildren(
         ...(items.length
-          ? items.map((/** @type {any} */ m) => machineView(m, setRunMode))
+          ? items.map((/** @type {any} */ m) => machineView(m, setRunMode, setScreen))
           : [el("p", { class: "muted", text: "No machines have registered." })]),
       );
     } catch (e) {

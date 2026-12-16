@@ -13,6 +13,9 @@
 //! v1 names its lock `.worker-runtime.lock`. When that file exists in the directory (a v1 worker's state directory,
 //! as during the bridge release), it is locked too, the same way v1 locks it, so a v1 and a v2 daemon on one state
 //! directory exclude each other. A fresh v2 directory gets only `state.lock`.
+//!
+//! A machine display's screen lease ([`DisplayLease`]) is the same kind of lock on `<dir>/screen-<display>.lock`, so
+//! one computer-use session at a time drives a display and a crashed holder's lease is free again at once.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -201,6 +204,146 @@ impl StateLock {
     }
 }
 
+// ---------------------------------------------------------------------------------------------- the screen lease
+
+/// The longest display name a lease accepts.
+pub const MAX_DISPLAY_LEN: usize = 32;
+/// The largest holder record [`DisplayLease::read_record`] reads.
+const MAX_RECORD: u64 = 64 * 1024;
+
+/// A stable local scope for every worker on this machine, independent of its configuration and state directory.
+/// macOS is the only supported presence source. Other systems have no scope and never grant computer use.
+/// `/private/var/tmp` is machine-local and does not depend on a worker's `HOME`, `TMPDIR` or XDG overrides.
+/// The scope is private to the first worker's OS user. Workers of another user fail closed on ownership/permissions,
+/// rather than getting a second lease for the same display.
+pub fn machine_display_state() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(PathBuf::from("/private/var/tmp/kordlet-machine-display"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// One machine display's screen lease: an exclusive flock on `<dir>/screen-<display>.lock` (opened, never truncated),
+/// with the holder's record in `<dir>/screen-<display>.json`. Dropping it removes the record, then releases the lock;
+/// the OS releases it when the holding process ends however it ends.
+///
+/// The lock file is never removed, so every taker locks the same inode. A crashed holder's record stays behind until
+/// the next holder writes its own or someone clears it ([`DisplayLease::clear_record`]).
+#[derive(Debug)]
+pub struct DisplayLease {
+    /// The locked file; dropping it releases the lock, after `Drop::drop` has removed the record.
+    #[allow(dead_code)] // held for its lock, never read
+    file: File,
+    dir: PathBuf,
+    display: String,
+    preserve_record: bool,
+}
+
+impl DisplayLease {
+    /// Takes the lease of `display` without blocking. `Ok(None)` when another holder has it (another process, or
+    /// another lease in this one); `LockBusy::Unavailable` when the display name is not a short token
+    /// (`[A-Za-z0-9_-]{1,32}`) or the lock cannot be taken for another reason. A missing `dir` is created private.
+    pub fn try_acquire(dir: &Path, display: &str) -> Result<Option<DisplayLease>, LockBusy> {
+        if !valid_display(display) {
+            return Err(LockBusy::Unavailable(
+                "a display name is 1 to 32 letters, digits, '_' or '-'".into(),
+            ));
+        }
+        match std::fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                crate::fs::private_dir(dir).map_err(|e| LockBusy::Unavailable(e.to_string()))?;
+            }
+            _ => {}
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = std::fs::symlink_metadata(dir).map_err(|e| LockBusy::Unavailable(e.to_string()))?;
+            if !meta.is_dir() || meta.uid() != crate::peer::current_uid() || meta.permissions().mode() & 0o077 != 0 {
+                return Err(LockBusy::Unavailable(
+                    "the screen lease directory must be private and owned by this user".into(),
+                ));
+            }
+        }
+        let path = lease_path(dir, display, "lock");
+        // A lock file removed and created again between the open and the lock leaves this lock on the old inode,
+        // which excludes nobody; the file now at the path is tried once more, then the lease counts as held.
+        for _ in 0..2 {
+            let file = open(&path)?;
+            if !try_lock_settled(&file).map_err(|e| LockBusy::Unavailable(e.to_string()))? {
+                return Ok(None);
+            }
+            if still_at(&file, &path) {
+                return Ok(Some(DisplayLease {
+                    file,
+                    dir: dir.to_path_buf(),
+                    display: display.to_string(),
+                    preserve_record: false,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The display this lease is for.
+    pub fn display(&self) -> &str {
+        &self.display
+    }
+
+    /// Keeps the holder record after the OS lock is released: a session tree whose end could not be confirmed
+    /// must keep excluding another screen session until recovery has stopped it.
+    pub fn preserve_record_on_drop(&mut self) {
+        self.preserve_record = true;
+    }
+
+    /// Replaces the holder's record, atomically and readable by this user only.
+    pub fn write_record(&self, record: &serde_json::Value) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec(record).map_err(std::io::Error::other)?;
+        crate::fs::atomic_write(&lease_path(&self.dir, &self.display, "json"), &bytes, true)
+    }
+
+    /// The record of the display's holder (or of a holder that crashed); `None` when there is none, or it is not a
+    /// regular file, too large or not JSON, or the display name is invalid.
+    pub fn read_record(dir: &Path, display: &str) -> Option<serde_json::Value> {
+        if !valid_display(display) {
+            return None;
+        }
+        let bytes = crate::fs::read_regular(&lease_path(dir, display, "json"), MAX_RECORD).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Removes the display's record, best effort (a crashed holder's, once its lease is taken).
+    pub fn clear_record(dir: &Path, display: &str) {
+        if valid_display(display) {
+            let _ = std::fs::remove_file(lease_path(dir, display, "json"));
+        }
+    }
+}
+
+impl Drop for DisplayLease {
+    fn drop(&mut self) {
+        // The record goes first; the lock is released when `file` is dropped after this.
+        if !self.preserve_record {
+            let _ = std::fs::remove_file(lease_path(&self.dir, &self.display, "json"));
+        }
+    }
+}
+
+fn valid_display(display: &str) -> bool {
+    (1..=MAX_DISPLAY_LEN).contains(&display.len())
+        && display
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn lease_path(dir: &Path, display: &str, extension: &str) -> PathBuf {
+    dir.join(format!("screen-{display}.{extension}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,5 +512,159 @@ mod tests {
         // And while v2 holds it, v1's lock is taken.
         let v1 = open(&dir.path().join(V1_LOCK_FILE)).unwrap();
         assert!(!try_lock(&v1).unwrap());
+    }
+
+    /// Takes the lease, allowing a child another test forks a moment to drop its copy of a just-released lock.
+    fn take(dir: &Path, display: &str) -> DisplayLease {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match DisplayLease::try_acquire(dir, display) {
+                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                other => return other.unwrap().expect("the lease is free"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_display_lease_excludes_a_second_taker_until_it_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = DisplayLease::try_acquire(dir.path(), "main").unwrap().unwrap();
+        assert_eq!(held.display(), "main");
+        assert!(DisplayLease::try_acquire(dir.path(), "main").unwrap().is_none());
+        held.write_record(&serde_json::json!({"job_id": "j1"})).unwrap();
+        drop(held);
+        assert_eq!(
+            DisplayLease::read_record(dir.path(), "main"),
+            None,
+            "the record goes with the lease"
+        );
+        assert!(
+            dir.path().join("screen-main.lock").exists(),
+            "the lock file is never removed"
+        );
+        let again = take(dir.path(), "main");
+        assert!(DisplayLease::try_acquire(dir.path(), "main").unwrap().is_none());
+        drop(again);
+    }
+
+    #[test]
+    fn different_displays_do_not_exclude_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = DisplayLease::try_acquire(dir.path(), "main").unwrap().unwrap();
+        let second = DisplayLease::try_acquire(dir.path(), "display-2").unwrap().unwrap();
+        main.write_record(&serde_json::json!({"job_id": "a"})).unwrap();
+        second.write_record(&serde_json::json!({"job_id": "b"})).unwrap();
+        drop(main);
+        assert_eq!(DisplayLease::read_record(dir.path(), "main"), None);
+        assert_eq!(
+            DisplayLease::read_record(dir.path(), "display-2"),
+            Some(serde_json::json!({"job_id": "b"}))
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_holder_can_keep_its_record_for_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lease = DisplayLease::try_acquire(dir.path(), "main").unwrap().unwrap();
+        let record = serde_json::json!({"job_id": "still-running"});
+        lease.write_record(&record).unwrap();
+        lease.preserve_record_on_drop();
+        drop(lease);
+        assert_eq!(DisplayLease::read_record(dir.path(), "main"), Some(record));
+        // The OS lock is free, while the record remains available for the guard's identity-checked recovery.
+        let next = DisplayLease::try_acquire(dir.path(), "main").unwrap().unwrap();
+        drop(next);
+        assert_eq!(DisplayLease::read_record(dir.path(), "main"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_screen_lease_refuses_a_public_or_symlink_directory() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let public = dir.path().join("public");
+        std::fs::create_dir(&public).unwrap();
+        std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(DisplayLease::try_acquire(&public, "main").is_err());
+        let link = dir.path().join("link");
+        symlink(dir.path(), &link).unwrap();
+        assert!(DisplayLease::try_acquire(&link, "main").is_err());
+    }
+
+    #[test]
+    fn the_live_display_scope_is_machine_local_and_independent_of_worker_configuration() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            machine_display_state(),
+            Some(PathBuf::from("/private/var/tmp/kordlet-machine-display"))
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(machine_display_state(), None);
+    }
+
+    #[test]
+    fn a_display_name_that_is_not_a_short_token_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "a".repeat(MAX_DISPLAY_LEN + 1);
+        for bad in ["", "../main", "main.lock", "ma in", "dísplay", long.as_str()] {
+            assert!(
+                matches!(
+                    DisplayLease::try_acquire(dir.path(), bad),
+                    Err(LockBusy::Unavailable(_))
+                ),
+                "{bad:?}"
+            );
+            assert_eq!(DisplayLease::read_record(dir.path(), bad), None);
+        }
+        assert!(
+            DisplayLease::try_acquire(dir.path(), &"A_z-9".repeat(6))
+                .unwrap()
+                .is_some()
+        );
+        let only: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            only,
+            vec![std::ffi::OsString::from(format!("screen-{}.lock", "A_z-9".repeat(6)))]
+        );
+    }
+
+    #[test]
+    fn a_holders_record_round_trips_and_can_be_cleared() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("screens");
+        let lease = DisplayLease::try_acquire(&dir, "main").unwrap().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        assert_eq!(DisplayLease::read_record(&dir, "main"), None);
+        let record =
+            serde_json::json!({"job_id": "j1", "run_id": "r1", "pid": 42, "since_us": 1_700_000_000_000_000_i64});
+        lease.write_record(&record).unwrap();
+        assert_eq!(DisplayLease::read_record(&dir, "main"), Some(record));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("screen-main.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        lease.write_record(&serde_json::json!({"job_id": "j2"})).unwrap();
+        assert_eq!(
+            DisplayLease::read_record(&dir, "main"),
+            Some(serde_json::json!({"job_id": "j2"}))
+        );
+        DisplayLease::clear_record(&dir, "main");
+        assert_eq!(DisplayLease::read_record(&dir, "main"), None);
+        DisplayLease::clear_record(&dir, "main");
+        std::fs::write(dir.join("screen-main.json"), b"not json").unwrap();
+        assert_eq!(DisplayLease::read_record(&dir, "main"), None);
+        drop(lease);
     }
 }

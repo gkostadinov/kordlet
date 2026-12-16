@@ -108,6 +108,10 @@ pub struct SessionSpec {
     /// The machine runs in bypass mode (RUN-MODE-01): a session asked to run unconfined does, a read-only stage included
     /// (`crate::claude::argv::session_mode`). Off, every driver keeps its read-only stages read-only.
     pub machine_bypass: bool,
+    /// The session was granted computer use and holds the machine's screen lease. Only then may a driver leave the
+    /// provider's screen and browser control on; otherwise every driver starts the session with it off, through
+    /// flags of this session only, or refuses the session where it cannot (`crate::registry::CliSpec::screen_features`).
+    pub computer_use: bool,
     /// The learning fields of the session (rule R9), filled by the caller with everything it knows and `Unknown`
     /// elsewhere. A driver emits it as `ExecEvent::SessionStarted` after filling what only it knows.
     pub start: SessionStart,
@@ -131,6 +135,7 @@ impl SessionSpec {
             deadline: None,
             checks: Vec::new(),
             machine_bypass: false,
+            computer_use: false,
             start: unknown_start(),
         }
     }

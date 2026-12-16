@@ -1019,7 +1019,8 @@ impl LedgerIndex {
                 }
                 None
             }
-            "job.failover_queued" => job
+            // SCREEN-GUARD-01: a step requeued for the screen waits as one requeued after a flip does.
+            "job.failover_queued" | "job.screen_requeued" => job
                 .zip(run)
                 .map(|(job, run)| (run.to_string(), Fact::JobRequeued { job })),
             "publication.waiting" => in_run(Fact::ExternalWait("pr_checks".into())),

@@ -1,0 +1,11 @@
+# Rust tests added by work package SCREEN-GUARD-01 (screen guard: every agent session starts with computer use, browser use and Chrome off through per-session flags unless its step is granted computer use and holds the machine's screen lease; the worker grants the lease only on an unlocked console when the owner has been idle for the machine's threshold, from hardware input only, or has lent the screen; owner input stops the session and the card waits with "The owner is using the screen", spending no attempt; the owner lends and takes back the screen with POST /api/v2/machines/<worker>/screen), per crate. See docs/v2/security.md.
+package = "SCREEN-GUARD-01"
+
+[added]
+kordlet-exec = 17
+kordlet-proc = 13
+kordlet-types = 1
+kordlet-domain = 7
+kordlet-api = 1
+kordlet-compat-v1 = 1
+kordlet-worker = 18

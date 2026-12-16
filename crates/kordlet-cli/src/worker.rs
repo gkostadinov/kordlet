@@ -895,6 +895,17 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     } else {
         kordlet_worker::execute::modes::RunMode::System
     });
+    // SCREEN-GUARD-01: the main display's screen guard, reading the console's lock state and the owner's hardware-input
+    // idle time. A session tree an earlier run of this worker left on the screen (a crash, a restart) is stopped first,
+    // so the lease is free again; the job host asks the guard for the screen, and the beats report it.
+    // Conformance workers use the test-clock build with fake CLIs and temporary state. They must never recover a
+    // real machine's screen lease or observe its console; presence/lease tests inject their own isolated guards.
+    #[cfg(feature = "test-clock")]
+    let screen = Arc::new(kordlet_worker::governor::ScreenGuard::unavailable());
+    #[cfg(not(feature = "test-clock"))]
+    let screen = Arc::new(kordlet_worker::governor::ScreenGuard::live());
+    screen.recover();
+    host.screen = screen.clone();
     if !imported {
         // A native enrollment is confined by Kordlet's own OS profile, so the node first shows it can apply one. The
         // canary runs a local child only: it opens no connection to anything.
@@ -1085,6 +1096,8 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
             // `Slots`: the governor reads this machine's memory pressure, load and the state directory's free space,
             // and keeps the machine awake while a job is held, once the controller's beats say the flag is on.
             machine: Some(machine),
+            // SCREEN-GUARD-01: each beat reports the screen and brings the owner's lend and idle threshold.
+            screen: Some(screen),
         }),
     };
     let reason = run_loop::run(&cfg, deps);

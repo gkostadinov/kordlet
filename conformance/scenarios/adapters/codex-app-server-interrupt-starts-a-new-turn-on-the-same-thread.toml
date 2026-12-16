@@ -163,10 +163,37 @@ get = "fake:codex"
 pointer = "/*/turn"
 equals = [1, 0]
 
+# Each process is the app server: its arguments start with the subcommand and name neither the per-turn CLI nor a
+# resume. v1 passes nothing after it; the Rust worker adds its screen-off flags there (SCREEN-GUARD-01).
 [[expect]]
 get = "fake:codex"
-pointer = "/*/argv"
-equals = [["app-server"], ["app-server"]]
+pointer = "/0/argv/0"
+equals = "app-server"
+
+[[expect]]
+get = "fake:codex"
+pointer = "/1/argv/0"
+equals = "app-server"
+
+[[expect]]
+get = "fake:codex"
+pointer = "/0/argv"
+not_contains = "exec"
+
+[[expect]]
+get = "fake:codex"
+pointer = "/1/argv"
+not_contains = "exec"
+
+[[expect]]
+get = "fake:codex"
+pointer = "/0/argv"
+not_contains = "resume"
+
+[[expect]]
+get = "fake:codex"
+pointer = "/1/argv"
+not_contains = "resume"
 
 [[expect]]
 get = "fake:codex"

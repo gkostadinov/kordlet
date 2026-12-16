@@ -7,6 +7,11 @@
 //! The sandbox layer decides who confines the tools: with `provider_tool` Codex's own sandbox does (`--sandbox`),
 //! with `kordlet_os` Kordlet's profile does and Codex's sandbox is switched off for this session
 //! (`--dangerously-bypass-approvals-and-sandbox`, which is safe only because the profile wraps the process).
+//!
+//! Screen control is off in every session, exec turns and the app-server alike, unless the session was granted
+//! computer use and holds the screen lease: `--disable` for each screen feature the CLI knows and `-c
+//! plugins.<id>.enabled=false` for each screen plugin ([`screen_off`]). They follow the subcommand: the CLI takes
+//! both there as it takes them before it, and Kordlet's own readers find the subcommand first.
 
 use std::path::Path;
 
@@ -32,6 +37,12 @@ pub struct ExecArgv<'a> {
     pub args: &'a [String],
     /// The machine runs in bypass mode (RUN-MODE-01, [`mode_on`]).
     pub machine_bypass: bool,
+    /// The session was granted computer use and holds the screen lease (`SessionSpec::computer_use`): screen control
+    /// stays on. Otherwise [`screen_off`]'s flags are added.
+    pub computer_use: bool,
+    /// The screen features the installed CLI knows (`crate::probe::screen_features`); `None` takes every screen
+    /// feature of the spec, which fails closed.
+    pub screen_features: Option<&'a [String]>,
 }
 
 /// The sandbox mode a session of `stage` really runs in (a read-only stage stays read-only).
@@ -45,9 +56,33 @@ pub fn mode_on(stage: &str, requested: SandboxMode, machine_bypass: bool) -> San
     session_mode(stage, requested, machine_bypass)
 }
 
-/// The flags that follow the program for the app-server transport.
-pub fn app_server() -> Vec<String> {
-    vec!["app-server".into()]
+/// The flags that keep screen control off in a session not granted computer use: `--disable <feature>` for each
+/// screen feature of `known` (every one of the spec's when `None`) that `already` does not disable, then `-c
+/// plugins.<id>.enabled=false` for each screen plugin, the bare dotted key (Codex 0.176.0 silently ignores the quoted
+/// form `plugins."<id>".enabled`). Empty for a session granted computer use.
+pub fn screen_off(cli: &CliSpec, computer_use: bool, known: Option<&[String]>, already: &[String]) -> Vec<String> {
+    if computer_use {
+        return Vec::new();
+    }
+    let features = known.unwrap_or(&cli.screen_features);
+    let mut flags = Vec::new();
+    for feature in cli.screen_features.iter().filter(|f| features.contains(f)) {
+        if !already.contains(feature) {
+            flags.extend(["--disable".to_string(), feature.clone()]);
+        }
+    }
+    for plugin in &cli.screen_plugins {
+        flags.extend(["-c".to_string(), format!("plugins.{plugin}.enabled=false")]);
+    }
+    flags
+}
+
+/// The flags that follow the program for the app-server transport: the subcommand, then [`screen_off`]'s flags. The
+/// app-server takes its sandbox, approvals, model and effort as thread and turn parameters.
+pub fn app_server(cli: &CliSpec, computer_use: bool, screen_features: Option<&[String]>) -> Vec<String> {
+    let mut argv = vec!["app-server".to_string()];
+    argv.extend(screen_off(cli, computer_use, screen_features, &[]));
+    argv
 }
 
 /// The flags that follow the program for one `codex exec` turn, in v1's order.
@@ -92,6 +127,13 @@ pub fn exec(spec: &ExecArgv<'_>) -> Result<Vec<String>, ArgvError> {
         ]);
     }
     argv.extend(["-C".into(), spec.cwd.to_string_lossy().into_owned()]);
+    let stage_features: &[String] = if evidence {
+        &spec.cli.evidence_features
+    } else if brainstorm {
+        &spec.cli.brainstorm_features
+    } else {
+        &[]
+    };
     if evidence || brainstorm {
         if evidence || model_call {
             argv.extend(
@@ -106,12 +148,7 @@ pub fn exec(spec: &ExecArgv<'_>) -> Result<Vec<String>, ArgvError> {
         } else {
             argv.extend(["--ignore-user-config", "--strict-config"].map(String::from));
         }
-        let features = if evidence {
-            &spec.cli.evidence_features
-        } else {
-            &spec.cli.brainstorm_features
-        };
-        for feature in features {
+        for feature in stage_features {
             argv.extend(["--disable".into(), feature.clone()]);
         }
         argv.extend(
@@ -139,6 +176,14 @@ pub fn exec(spec: &ExecArgv<'_>) -> Result<Vec<String>, ArgvError> {
             );
         }
     }
+    // Every stage, a context-only answer and a brainstorm included: their own feature sets already disable the screen
+    // features, which are not disabled twice.
+    argv.extend(screen_off(
+        spec.cli,
+        spec.computer_use,
+        spec.screen_features,
+        stage_features,
+    ));
     if let Some(model) = spec.model.filter(|m| !m.is_empty()) {
         argv.extend(["--model".into(), model.to_string()]);
     }
@@ -194,6 +239,8 @@ mod tests {
             resume: None,
             args: &[],
             machine_bypass: false,
+            computer_use: false,
+            screen_features: None,
         };
         f(&mut a);
         exec(&a).unwrap()
@@ -294,6 +341,8 @@ mod tests {
             resume: None,
             args: &extra,
             machine_bypass: false,
+            computer_use: false,
+            screen_features: None,
         });
         assert!(refused.is_err());
     }
@@ -331,5 +380,137 @@ mod tests {
             app_server_sandbox(SandboxMode::ReadOnly, SandboxLayer::KordletOs),
             "danger-full-access"
         );
+    }
+
+    /// The pairs that keep screen control off, in the order [`screen_off`] writes them, for every screen feature.
+    fn screen_pairs() -> Vec<[String; 2]> {
+        let spec = codex();
+        let cli = spec.cli.unwrap();
+        let mut pairs: Vec<[String; 2]> = cli
+            .screen_features
+            .iter()
+            .map(|f| ["--disable".to_string(), f.clone()])
+            .collect();
+        pairs.extend(
+            cli.screen_plugins
+                .iter()
+                .map(|p| ["-c".to_string(), format!("plugins.{p}.enabled=false")]),
+        );
+        pairs
+    }
+
+    fn count(argv: &[String], pair: &[String; 2]) -> usize {
+        argv.windows(2).filter(|w| w == pair).count()
+    }
+
+    // SCREEN-GUARD-01: every coding stage, a resumed turn included, starts with each screen feature disabled and each
+    // screen plugin off, before the prompt and the resume; a session granted computer use (and holding the screen lease)
+    // gets exactly the same argv without them.
+    #[test]
+    fn every_coding_stage_and_resume_switch_screen_control_off_unless_granted() {
+        let pairs = screen_pairs();
+        assert_eq!(pairs.len(), 7, "three features and four plugins");
+        for stage in ["implement", "plan", "review", "answer", "test", "capture"] {
+            for resume in [None, Some("thread-1")] {
+                if resume.is_some() && !crate::steer::STEERABLE_STAGES.contains(&stage) {
+                    continue;
+                }
+                let off = argv(stage, |a| a.resume = resume);
+                let end = off.iter().position(|a| a == "resume" || a == "-").unwrap();
+                for pair in &pairs {
+                    assert_eq!(count(&off[..end], pair), 1, "{stage} {resume:?} {pair:?}");
+                }
+                let on = argv(stage, |a| {
+                    a.resume = resume;
+                    a.computer_use = true;
+                });
+                for pair in &pairs {
+                    assert_eq!(count(&on, pair), 0, "{stage} {resume:?} {pair:?}");
+                }
+                let mut stripped = off.clone();
+                for pair in &pairs {
+                    let at = stripped.windows(2).position(|w| w == pair).unwrap();
+                    stripped.drain(at..at + 2);
+                }
+                assert_eq!(
+                    stripped, on,
+                    "{stage} {resume:?}: the screen flags are the only difference"
+                );
+            }
+        }
+    }
+
+    // A context-only answer, a brainstorm and a model call disable the screen features through their own feature sets,
+    // each once, granted or not; the screen plugins are off unless the session was granted computer use.
+    #[test]
+    fn the_isolated_stages_disable_each_screen_feature_once() {
+        let spec = codex();
+        let cli = spec.cli.as_ref().unwrap();
+        for stage in ["evidence_answer", "brainstorm", kordlet_types::model_call::STAGE] {
+            for computer_use in [false, true] {
+                let a = argv(stage, |a| a.computer_use = computer_use);
+                for feature in &cli.screen_features {
+                    let pair = ["--disable".to_string(), feature.clone()];
+                    assert_eq!(count(&a, &pair), 1, "{stage} {computer_use} {feature}");
+                }
+                for plugin in &cli.screen_plugins {
+                    let pair = ["-c".to_string(), format!("plugins.{plugin}.enabled=false")];
+                    assert_eq!(count(&a, &pair), usize::from(!computer_use), "{stage} {plugin}");
+                }
+                let mut disabled: Vec<&String> = a.windows(2).filter(|w| w[0] == "--disable").map(|w| &w[1]).collect();
+                let all = disabled.len();
+                disabled.sort();
+                disabled.dedup();
+                assert_eq!(disabled.len(), all, "{stage}: no feature is disabled twice");
+            }
+        }
+    }
+
+    // The installed CLI refuses a feature it does not know, so only the screen features its listing names are passed;
+    // without a listing (`None`) every one is, and the plugins are off either way.
+    #[test]
+    fn only_the_screen_features_the_cli_lists_are_disabled() {
+        let listed: &'static [String] = Box::leak(Box::new(["computer_use".to_string()]));
+        let a = argv("implement", |a| a.screen_features = Some(listed));
+        let disabled: Vec<&String> = a.windows(2).filter(|w| w[0] == "--disable").map(|w| &w[1]).collect();
+        assert_eq!(disabled, ["computer_use"]);
+        let none = argv("implement", |a| a.screen_features = Some(&[]));
+        assert!(!none.iter().any(|x| x == "--disable"));
+        assert_eq!(none.iter().filter(|x| x.starts_with("plugins.")).count(), 4);
+        let all = argv("implement", |_| {});
+        assert_eq!(all.iter().filter(|x| *x == "--disable").count(), 3);
+    }
+
+    // Codex 0.176.0 applies `-c plugins.computer-use@openai-bundled.enabled=false` and silently ignores the quoted
+    // TOML key `plugins."computer-use@openai-bundled".enabled`: the override is the bare dotted key.
+    #[test]
+    fn the_plugin_override_is_the_bare_dotted_key() {
+        let spec = codex();
+        let cli = spec.cli.as_ref().unwrap();
+        let flags = screen_off(cli, false, None, &[]);
+        assert!(
+            flags
+                .windows(2)
+                .any(|w| w == ["-c", "plugins.computer-use@openai-bundled.enabled=false"])
+        );
+        assert!(!flags.iter().any(|f| f.contains('"') || f.contains('\'')), "{flags:?}");
+        assert!(cli.screen_plugins.contains(&"computer-use@openai-bundled".to_string()));
+        assert!(screen_off(cli, true, None, &[]).is_empty());
+    }
+
+    // The app-server process takes the same screen-off flags after its subcommand; granted, it is the bare subcommand.
+    #[test]
+    fn the_app_server_starts_with_screen_control_off_unless_granted() {
+        let spec = codex();
+        let cli = spec.cli.as_ref().unwrap();
+        let off = app_server(cli, false, None);
+        let mut expected = vec!["app-server".to_string()];
+        expected.extend(screen_pairs().into_iter().flatten());
+        assert_eq!(off, expected);
+        assert_eq!(app_server(cli, true, None), ["app-server"]);
+        let listed = ["browser_use".to_string()];
+        let filtered = app_server(cli, false, Some(&listed));
+        assert_eq!(&filtered[..3], ["app-server", "--disable", "browser_use"]);
+        assert_eq!(filtered.iter().filter(|x| *x == "--disable").count(), 1);
     }
 }

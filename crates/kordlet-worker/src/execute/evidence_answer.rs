@@ -307,6 +307,8 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
             inputs: Vec::new(),
             git_roots: Vec::new(),
             writes: Vec::new(),
+            // Never granted computer use (SCREEN-GUARD-01): screen control stays off.
+            computer_use: None,
         },
         ctx,
     );

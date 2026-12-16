@@ -2,8 +2,9 @@
 //!
 //! Kinds: `system.started`, `system.authority_acquired`, `system.authority_released`, `system.import_manifest`,
 //! `system.flag_changed`, `system.invariant_violation`, `system.event_redacted`, `system.degraded`,
-//! `system.compat_window_closed`, `system.transcript_compaction`, `system.machine_run_mode`. Every payload is version
-//! 1. Fields added later are additive: a reader ignores fields it does not know.
+//! `system.compat_window_closed`, `system.transcript_compaction`, `system.machine_run_mode`,
+//! `system.machine_screen`. Every payload is version 1. Fields added later are additive: a reader ignores fields it
+//! does not know.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -192,6 +193,23 @@ pub struct MachineRunMode {
     pub by: String,
 }
 
+/// The owner lent a machine's screen, took it back, or set its idle threshold (SCREEN-GUARD-01). The worker gets the
+/// setting with its next beat's answer; a computer-use session starts there only while the console is unlocked and
+/// the owner has been idle past the threshold or has lent the screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineScreen {
+    pub worker_id: String,
+    /// `lend`, `take_back` or `idle_threshold`.
+    pub change: String,
+    /// A lend's end, wall-clock microseconds; absent for a lend until taken back and for the other changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_us: Option<i64>,
+    /// The idle threshold set, in seconds; absent when it went back to the default and for the other changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_threshold_s: Option<u64>,
+    pub by: String,
+}
+
 /// Events of the `system` family.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SystemEvent {
@@ -206,6 +224,7 @@ pub enum SystemEvent {
     CompatWindowClosed(CompatWindowClosed),
     TranscriptCompaction(TranscriptCompaction),
     MachineRunMode(MachineRunMode),
+    MachineScreen(MachineScreen),
 }
 
 const KINDS: &[(&str, u32)] = &[
@@ -220,6 +239,7 @@ const KINDS: &[(&str, u32)] = &[
     ("system.compat_window_closed", SYSTEM_VER),
     ("system.transcript_compaction", SYSTEM_VER),
     ("system.machine_run_mode", SYSTEM_VER),
+    ("system.machine_screen", SYSTEM_VER),
 ];
 
 fn to_value<T: Serialize>(v: &T) -> Value {
@@ -243,6 +263,7 @@ impl EventFamily for SystemEvent {
             SystemEvent::CompatWindowClosed(_) => KINDS[8].0,
             SystemEvent::TranscriptCompaction(_) => KINDS[9].0,
             SystemEvent::MachineRunMode(_) => KINDS[10].0,
+            SystemEvent::MachineScreen(_) => KINDS[11].0,
         }
     }
 
@@ -263,6 +284,7 @@ impl EventFamily for SystemEvent {
             SystemEvent::CompatWindowClosed(p) => to_value(p),
             SystemEvent::TranscriptCompaction(p) => to_value(p),
             SystemEvent::MachineRunMode(p) => to_value(p),
+            SystemEvent::MachineScreen(p) => to_value(p),
         }
     }
 
@@ -285,6 +307,7 @@ impl EventFamily for SystemEvent {
             "system.compat_window_closed" => SystemEvent::CompatWindowClosed(parse(kind, payload)?),
             "system.transcript_compaction" => SystemEvent::TranscriptCompaction(parse(kind, payload)?),
             "system.machine_run_mode" => SystemEvent::MachineRunMode(parse(kind, payload)?),
+            "system.machine_screen" => SystemEvent::MachineScreen(parse(kind, payload)?),
             _ => return Err(DecodeError::UnknownKind(kind.to_string())),
         })
     }
@@ -370,6 +393,13 @@ mod tests {
                 previous: None,
                 by: "owner".into(),
             }),
+            SystemEvent::MachineScreen(MachineScreen {
+                worker_id: "worker-1".into(),
+                change: "lend".into(),
+                until_us: Some(1_800_000_000_000_000),
+                idle_threshold_s: None,
+                by: "owner".into(),
+            }),
         ]
     }
 
@@ -447,6 +477,28 @@ mod tests {
         };
         assert_eq!((c.action.as_str(), c.reason.as_str()), ("restored", ""));
         assert!(SystemEvent::decode(e.kind(), 1, &json!({"action": "compacted"})).is_err());
+    }
+
+    /// A screen change keeps its payload shape: a lend until taken back and a threshold back to the default carry no
+    /// optional field, and such a payload still reads.
+    #[test]
+    fn the_machine_screen_payload_shape() {
+        let e = &samples()[11];
+        assert_eq!(e.kind(), "system.machine_screen");
+        assert_eq!(
+            e.payload(),
+            json!({"worker_id": "worker-1", "change": "lend", "until_us": 1_800_000_000_000_000_i64, "by": "owner"})
+        );
+        let back = json!({"worker_id": "worker-1", "change": "take_back", "by": "owner"});
+        let SystemEvent::MachineScreen(s) = SystemEvent::decode(e.kind(), 1, &back).unwrap() else {
+            panic!("another kind");
+        };
+        assert_eq!(
+            (s.change.as_str(), s.until_us, s.idle_threshold_s),
+            ("take_back", None, None)
+        );
+        assert_eq!(SystemEvent::MachineScreen(s).payload(), back);
+        assert!(SystemEvent::decode(e.kind(), 1, &json!({"worker_id": "worker-1"})).is_err());
     }
 
     /// A newer release's flag is read, not refused, and re-encodes to the same payload.

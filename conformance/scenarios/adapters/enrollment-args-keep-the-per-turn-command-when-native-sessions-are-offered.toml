@@ -26,7 +26,7 @@ kind = "process"
 machine = "host-a"
 harnesses = ["codex"]
 projects = ["demo"]
-extra = { harnesses = { codex = { binary = "${workdir}/bin/codex", args = ["--enable", "fixture_flag"] } } }
+extra = { harnesses = { codex = { binary = "${workdir}/bin/codex", args = ["--profile", "fixture"] } } }
 
 [[provider_script]]
 cli = "codex"
@@ -46,7 +46,7 @@ cli = "codex"
 stage = "implement"
 when_stdin = ["Create alpha.txt"]
 write_files = { "alpha.txt" = "alpha" }
-expect_argv = ["exec", "--json", "--enable", "fixture_flag", "-"]
+expect_argv = ["exec", "--json", "--profile", "fixture", "-"]
 forbid_argv = ["app-server"]
 lines = [
   '{"type": "thread.started", "thread_id": "${session_id}"}',

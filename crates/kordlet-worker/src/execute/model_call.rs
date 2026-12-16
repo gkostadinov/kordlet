@@ -464,6 +464,8 @@ fn run_in(
             inputs: Vec::new(),
             git_roots: Vec::new(),
             writes: Vec::new(),
+            // Never granted computer use (SCREEN-GUARD-01): screen control stays off.
+            computer_use: None,
         },
         ctx,
     );
@@ -750,6 +752,8 @@ fn run_login(host: &WorkerHost, call: &LoginReplay, ctx: &JobCtx) -> LoginOutcom
             inputs: Vec::new(),
             git_roots: Vec::new(),
             writes: Vec::new(),
+            // Never granted computer use (SCREEN-GUARD-01): screen control stays off.
+            computer_use: None,
         },
         ctx,
     );

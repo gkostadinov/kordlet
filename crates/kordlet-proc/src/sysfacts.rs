@@ -1,10 +1,22 @@
-//! Host facts a scheduler and a disk guard read: free disk, load, and memory pressure.
+//! Host facts a scheduler and a disk guard read: free disk, load, memory pressure, and whether the owner is at the
+//! screen.
 //!
 //! Memory pressure is the OS's own signal: on macOS the `kern.memorystatus_vm_pressure_level` sysctl (the level the
 //! `memory_pressure` tool reports), on Linux the PSI line `some avg10` from `/proc/pressure/memory`, on Windows the
 //! commit charge as a share of the commit limit.
+//!
+//! Owner presence ([`presence`]) is the console session's lock state and the time since the last hardware input. On
+//! macOS the idle time is `CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState,
+//! kCGAnyInputEventType)`: the HID system state's clock of the last keyboard, mouse, trackpad or tablet event that
+//! reached the HID system. Events an agent posts at the session or annotated-session tap (`kCGSessionEventTap`,
+//! `kCGAnnotatedSessionEventTap`) or to one process (`CGEventPostToPid`) enter the event stream after the HID system
+//! and are not expected to reset it. Events posted at the HID tap (`kCGHIDEventTap`) enter the HID system as if from a
+//! device and can reset it, so a driver that posts there reads as an owner at the keyboard. Neither is checked here
+//! (checking would mean posting input to the real display). The lock state is the window server's session dictionary
+//! (`CGSessionCopyCurrentDictionary`). Other systems read as unknown, which never grants the screen.
 
 use std::path::Path;
+use std::time::Duration;
 
 /// How hard the OS is pressed for memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -129,6 +141,156 @@ pub fn parse_loadavg(text: &str) -> Option<[f64; 3]> {
     Some([it.next()??, it.next()??, it.next()??])
 }
 
+// ------------------------------------------------------------------------------------------------ owner presence
+
+/// The console session's lock state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleState {
+    /// The session is on the console and its screen is not locked.
+    Unlocked,
+    /// The screen is locked, or the session is not on the console (another user's session is, by fast user
+    /// switching).
+    Locked,
+    /// This process cannot tell: it has no window-server session (a daemon outside the console user's session), or
+    /// the system is not macOS.
+    Unknown,
+}
+
+/// One reading of whether the owner is at the screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Presence {
+    pub console: ConsoleState,
+    /// Time since the last hardware input; `None` when it cannot be read.
+    pub idle: Option<Duration>,
+}
+
+/// Where owner presence is read from: the OS ([`SystemPresence`]) or a double a test injects.
+pub trait PresenceSource: Send + Sync {
+    fn read(&self) -> Presence;
+}
+
+/// The OS's reading: the window-server session and the HID system's idle clock on macOS; elsewhere
+/// `ConsoleState::Unknown` with no idle time, which never grants the screen.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemPresence;
+
+impl PresenceSource for SystemPresence {
+    fn read(&self) -> Presence {
+        #[cfg(target_os = "macos")]
+        {
+            presence_imp::read()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Presence {
+                console: ConsoleState::Unknown,
+                idle: None,
+            }
+        }
+    }
+}
+
+/// The OS's owner-presence reading ([`SystemPresence`]).
+pub fn presence() -> Presence {
+    SystemPresence.read()
+}
+
+/// The console state from the session dictionary's two flags: `kCGSSessionOnConsoleKey` false (the session is not
+/// on the console) or `CGSSessionScreenIsLocked` true is locked. An unlocked session must positively be on the
+/// console; absent or malformed session information is unknown. A flag that is absent or not a boolean is `None`.
+pub fn console_from(on_console: Option<bool>, locked: Option<bool>) -> ConsoleState {
+    if on_console == Some(false) || locked == Some(true) {
+        ConsoleState::Locked
+    } else if on_console == Some(true) {
+        ConsoleState::Unlocked
+    } else {
+        ConsoleState::Unknown
+    }
+}
+
+/// The idle time from the seconds the OS reports; a negative, NaN, infinite or unrepresentable reading is unknown.
+pub fn idle_from(secs: f64) -> Option<Duration> {
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(secs).ok()
+}
+
+#[cfg(target_os = "macos")]
+mod presence_imp {
+    use super::{ConsoleState, Presence};
+    use std::ffi::{CStr, c_char, c_ulong, c_void};
+
+    type CFTypeRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFStringRef = *const c_void;
+    const UTF8: u32 = 0x0800_0100; // kCFStringEncodingUTF8
+    const HID_SYSTEM_STATE: i32 = 1; // kCGEventSourceStateHIDSystemState
+    const ANY_INPUT_EVENT: u32 = !0; // kCGAnyInputEventType
+    const ON_CONSOLE_KEY: &CStr = c"kCGSSessionOnConsoleKey"; // kCGSessionOnConsoleKey
+    const SCREEN_LOCKED_KEY: &CStr = c"CGSSessionScreenIsLocked";
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, encoding: u32) -> CFStringRef;
+        fn CFDictionaryGetValue(dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+        fn CFGetTypeID(value: CFTypeRef) -> c_ulong;
+        fn CFBooleanGetTypeID() -> c_ulong;
+        fn CFBooleanGetValue(value: CFTypeRef) -> u8;
+        fn CFRelease(value: *const c_void);
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event: u32) -> f64;
+        fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
+    }
+
+    pub fn read() -> Presence {
+        // SAFETY: plain values; the call only reads the HID system's event clock.
+        let secs = unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, ANY_INPUT_EVENT) };
+        Presence {
+            console: console(),
+            idle: super::idle_from(secs),
+        }
+    }
+
+    fn console() -> ConsoleState {
+        // SAFETY: no arguments; the result is NULL or a dictionary this process owns (Copy rule).
+        let dict = unsafe { CGSessionCopyCurrentDictionary() };
+        if dict.is_null() {
+            return ConsoleState::Unknown;
+        }
+        let on_console = flag(dict, ON_CONSOLE_KEY);
+        let locked = flag(dict, SCREEN_LOCKED_KEY);
+        // SAFETY: the dictionary copied above, released once, after every value borrowed from it has been read.
+        unsafe { CFRelease(dict) };
+        super::console_from(on_console, locked)
+    }
+
+    /// The boolean under `name` in a live dictionary; `None` when it is absent or not a CFBoolean.
+    fn flag(dict: CFDictionaryRef, name: &CStr) -> Option<bool> {
+        // SAFETY: a NUL-terminated ASCII string; the default allocator.
+        let key = unsafe { CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), UTF8) };
+        if key.is_null() {
+            return None;
+        }
+        // SAFETY: a live dictionary and a live CFString key; the value is borrowed from the dictionary (Get rule),
+        // never released here, and its type is checked before it is read as a boolean.
+        let value = unsafe {
+            let value = CFDictionaryGetValue(dict, key);
+            if value.is_null() || CFGetTypeID(value) != CFBooleanGetTypeID() {
+                None
+            } else {
+                Some(CFBooleanGetValue(value) != 0)
+            }
+        };
+        // SAFETY: the key was created above and is released once.
+        unsafe { CFRelease(key) };
+        value
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +319,57 @@ mod tests {
         assert!(facts.load.is_some());
         #[cfg(target_vendor = "apple")]
         assert_ne!(facts.memory, MemoryPressure::Unknown);
+    }
+
+    #[test]
+    fn the_session_flags_decode_to_a_console_state() {
+        assert_eq!(console_from(Some(true), None), ConsoleState::Unlocked);
+        assert_eq!(console_from(Some(true), Some(false)), ConsoleState::Unlocked);
+        assert_eq!(console_from(Some(true), Some(true)), ConsoleState::Locked);
+        // A session switched away from the console (fast user switching) is locked, whatever its own lock flag.
+        assert_eq!(console_from(Some(false), None), ConsoleState::Locked);
+        assert_eq!(console_from(Some(false), Some(false)), ConsoleState::Locked);
+        assert_eq!(console_from(None, Some(true)), ConsoleState::Locked);
+        assert_eq!(console_from(None, None), ConsoleState::Unknown);
+        assert_eq!(console_from(None, Some(false)), ConsoleState::Unknown);
+    }
+
+    #[test]
+    fn an_impossible_idle_reading_is_unknown() {
+        assert_eq!(idle_from(0.0), Some(Duration::ZERO));
+        assert_eq!(idle_from(612.25), Some(Duration::from_millis(612_250)));
+        assert_eq!(idle_from(-0.5), None);
+        assert_eq!(idle_from(f64::NAN), None);
+        assert_eq!(idle_from(f64::INFINITY), None);
+        assert_eq!(idle_from(f64::NEG_INFINITY), None);
+        assert_eq!(idle_from(f64::MAX), None, "beyond what a Duration holds");
+    }
+
+    #[test]
+    fn a_presence_source_is_a_shareable_trait_object() {
+        fn shareable<T: Send + Sync + ?Sized>() {}
+        shareable::<dyn PresenceSource>();
+        let source: std::sync::Arc<dyn PresenceSource> = std::sync::Arc::new(SystemPresence);
+        let reading = source.read();
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            reading,
+            Presence {
+                console: ConsoleState::Unknown,
+                idle: None
+            }
+        );
+        let _ = reading;
+    }
+
+    // Reads the real session and idle clock without asserting the owner's state, which this test cannot know.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_system_presence_is_read_without_panicking() {
+        let reading = presence();
+        if reading.console != ConsoleState::Unknown {
+            let idle = reading.idle.expect("a known console session has an idle time");
+            assert!(idle.as_secs_f64().is_finite());
+        }
     }
 }

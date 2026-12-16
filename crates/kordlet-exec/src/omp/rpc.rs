@@ -16,10 +16,19 @@
 //! agent runs its extensions headless and asks through its own channel: Kordlet never answers a dialog on the owner's
 //! behalf, opens no approval, records none, and says nothing about whether one happened. A dialog that reaches it
 //! anyway is left unanswered; the session's time limit bounds the wait.
+//!
+//! # Screen control
+//!
+//! omp drives a browser and the desktop from its `eval` tool, each behind a setting (`browser.enabled`,
+//! `computer.enabled`). A session not granted computer use writes a settings overlay that turns both off into a
+//! private directory of the session (0700, the file 0600) and starts omp with `--config=<overlay>`, which omp lays
+//! over every other settings layer for that run; the directory is removed when the session ends. An overlay that
+//! cannot be written fails the session before omp starts.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -73,6 +82,9 @@ pub struct OmpOptions {
     pub child_env: EnvSpec,
     pub clock: Arc<dyn Clock>,
     pub entropy: Arc<Mutex<Box<dyn Entropy>>>,
+    /// Where each session's private directory for its screen-off settings overlay is made (the system's temporary
+    /// directory by default).
+    pub scratch: PathBuf,
 }
 
 impl OmpOptions {
@@ -88,8 +100,49 @@ impl OmpOptions {
             child_env: EnvSpec::InheritStripped,
             clock: Arc::new(kordlet_proc::clock::SystemClock),
             entropy: Arc::new(Mutex::new(Box::new(kordlet_secrets::sign::OsEntropy))),
+            scratch: std::env::temp_dir(),
         }
     }
+}
+
+/// A session's private directory, removed with everything in it when it is dropped.
+struct PrivateDir(PathBuf);
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Writes `overlay` (`frames::screen_off_overlay`) into a new private directory under `scratch`: the directory 0700,
+/// the file 0600. Returns the directory, which removes itself when dropped, and the file.
+fn write_overlay(
+    scratch: &Path,
+    entropy: &Mutex<Box<dyn Entropy>>,
+    overlay: &str,
+) -> std::io::Result<(PrivateDir, PathBuf)> {
+    let mut name = [0u8; 12];
+    lock(entropy).fill(&mut name);
+    let path = scratch.join(format!("kordlet-omp-{}", hex::encode(name)));
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&path)?;
+    let dir = PrivateDir(path);
+    let file = dir.0.join("screen-off.yml");
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    open.open(&file).and_then(|mut f| f.write_all(overlay.as_bytes()))?;
+    Ok((dir, file))
 }
 
 /// The mutable state of one session.
@@ -725,6 +778,8 @@ struct Ctx {
     first_lines: String,
     /// Told the leader of the session's process (`ExecutorConfig::on_spawn`).
     on_spawn: crate::registry::SpawnObserver,
+    /// The private directory of the screen-off settings overlay; removed when the session ends.
+    _screen_off: Option<PrivateDir>,
 }
 
 /// Runs the session's process and returns how it ended. Emits the one terminal event.
@@ -964,6 +1019,18 @@ impl Executor for OmpRpc {
             let effort = spec.effort.clone().or(cfg.effort.clone());
             let persistent = STEERABLE_STAGES.contains(&stage.as_str());
             let cwd_text = spec.cwd.to_string_lossy().into_owned();
+            // Screen control stays off unless the session was granted computer use and holds the screen lease.
+            let screen_off = if spec.computer_use || cli.screen_features.is_empty() {
+                None
+            } else {
+                let overlay = frames::screen_off_overlay(&cli.screen_features)
+                    .ok_or_else(|| code(FailureClass::Env, "preflight_failed"))?;
+                Some(
+                    write_overlay(&self.opts.scratch, &self.opts.entropy, &overlay)
+                        .map_err(|_| code(FailureClass::Env, "preflight_failed"))?,
+                )
+            };
+            let screen_off_config = screen_off.as_ref().map(|(_, file)| file.to_string_lossy().into_owned());
             let args = frames::argv(&ArgvSpec {
                 stage: &stage,
                 sandbox: mode,
@@ -974,6 +1041,7 @@ impl Executor for OmpRpc {
                 persistent,
                 external_approvals: cfg.approvals == Approvals::External,
                 args: &cfg.args,
+                screen_off_config: screen_off_config.as_deref(),
             });
             program.extend(args.into_iter().map(OsString::from));
             let first_lines = format!(
@@ -1034,6 +1102,7 @@ impl Executor for OmpRpc {
                 mode,
                 first_lines,
                 on_spawn: cfg.on_spawn.clone(),
+                _screen_off: screen_off.map(|(dir, _)| dir),
             };
             let tx = self
                 .tx
@@ -1047,6 +1116,8 @@ impl Executor for OmpRpc {
                 .name("kordlet-omp".into())
                 .spawn(move || {
                     let finished = supervise(&sup_core, &ctx, &sup_emit);
+                    // The screen-off overlay goes before the session is reported ended.
+                    drop(ctx);
                     let _ = done_tx.send(finished);
                 })
                 .map_err(|_| code(FailureClass::Env, "process_start_failed"))?;
@@ -1170,6 +1241,23 @@ impl Executor for OmpRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // SCREEN-GUARD-01: the screen-off overlay is written private (the directory 0700, the file 0600) and its directory
+    // is removed with it when dropped.
+    #[cfg(unix)]
+    #[test]
+    fn the_screen_off_overlay_is_written_private_and_removed_with_its_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let entropy: Mutex<Box<dyn Entropy>> = Mutex::new(Box::new(kordlet_secrets::sign::OsEntropy));
+        let (dir, file) = write_overlay(scratch.path(), &entropy, "browser:\n  enabled: false\n").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir.0), mode(&file)), (0o700, 0o600));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "browser:\n  enabled: false\n");
+        let path = dir.0.clone();
+        drop(dir);
+        assert!(!path.exists());
+    }
 
     // Review of e2ece33: the oldest live entry beyond the eight kept is dropped for good; a later delta of it never
     // starts its text again mid-way, until the entry is whole.

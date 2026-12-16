@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   Alert,
   Pressable,
@@ -8,8 +8,10 @@ import {
   TextInput,
   View,
 } from "react-native";
+import * as Crypto from "expo-crypto";
 import {
   Button,
+  Choice,
   colors,
   Empty,
   Icon,
@@ -28,12 +30,193 @@ import { useResource } from "../../lib/useResource";
 import { errorMessage, safeIdentifier } from "../../lib/security";
 import { relativeTime } from "../../lib/format";
 import type { Machine } from "../../lib/types";
+import { authHeaders, usableBase } from "../../stream/client";
+import { createClient } from "../../../../web/core/protocol.js";
+import {
+  LEND_CHOICES,
+  LOCKED_HINT,
+  createScreenSender,
+  nextClockTime,
+  screenStatus,
+  type ScreenChange,
+} from "../../../../web/core/screen.js";
+
+/** The Pill status that colours each screen state: free green, in use as running work, unknown neutral, else amber. */
+const SCREEN_PILL: Record<string, string> = { free: "available", in_use: "running", unknown: "idle" };
+
+/**
+ * The screens of the machines (SCREEN-GUARD-01), from `GET /api/v2/machines` by worker id, and the sender of the
+ * owner's lend and take back (`POST /api/v2/machines/<id>/screen`, with an `Idempotency-Key` kept until the
+ * controller confirms the change). A controller that answers no `screen` (an older one) leaves the screen out, as
+ * does one not read yet; a later read that fails keeps the screens last read.
+ */
+function useScreens() {
+  const { connection } = useSession();
+  const client = useMemo(() => {
+    const base = connection ? usableBase(connection.url) : null;
+    return connection && base ? createClient({ base, headers: authHeaders(connection) }) : null;
+  }, [connection]);
+  const sender = useMemo(
+    () =>
+      client
+        ? createScreenSender(
+            (method: string, path: string, o: { body: unknown; key: string }) => client.call(method, path, o),
+            () => Crypto.randomUUID(),
+          )
+        : null,
+    [client],
+  );
+  // Read with the other resources of this screen, in the foreground only; a failed read keeps the last screens.
+  const loader = useMemo(
+    () =>
+      client
+        ? async () => {
+            const answer: any = await client.call("GET", "/api/v2/machines");
+            const byId: Record<string, any> = {};
+            for (const m of answer?.items ?? []) {
+              if (m && typeof m.id === "string") {
+                sender?.observe(m);
+                byId[m.id] = m;
+              }
+            }
+            return byId;
+          }
+        : undefined,
+    [client, sender],
+  );
+  const resource = useResource(loader, 10000);
+  const screens = resource.data ?? {};
+  const refresh = resource.refresh;
+  return { screens, sender, refresh };
+}
+
+/**
+ * A machine's screen: its state (Free, In use by <card>, Owner active, Locked, Lent until <time>, Unknown), the lend
+ * while a card uses the lent screen, and the owner's Lend screen and Take back. Nothing when the controller answers no
+ * screen for it.
+ */
+function MachineScreen({
+  node,
+  machine,
+  send,
+}: {
+  node: Machine;
+  machine: any;
+  send: ((id: string, change: ScreenChange) => Promise<void>) | null;
+}) {
+  const status = screenStatus(machine);
+  const [open, setOpen] = useState(false);
+  const [choice, setChoice] = useState("hour");
+  const [time, setTime] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  /** A change in flight, so a fast second tap sends nothing. */
+  const acting = useRef(false);
+  if (!status) return null;
+  async function act(change: () => ScreenChange, close: boolean) {
+    if (!send || acting.current) return;
+    acting.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      await send(node.id, change());
+      if (close) setOpen(false);
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      acting.current = false;
+      setBusy(false);
+    }
+  }
+  const lend = () =>
+    act(
+      () =>
+        choice === "time"
+          ? { action: "lend", choice: "time", until: nextClockTime(time) }
+          : { action: "lend", choice: choice === "taken_back" ? "taken_back" : "hour" },
+      true,
+    );
+  return (
+    <View style={{ gap: 6 }}>
+      <View style={s.spread}>
+        <Text style={s.body}>Screen</Text>
+        <Pill status={SCREEN_PILL[status.state] ?? "attention"} label={status.label} />
+      </View>
+      {status.lend && <Text style={s.tiny}>{status.lend}</Text>}
+      {status.hint && <Text style={s.tiny}>{status.hint}</Text>}
+      {status.idle && <Text style={s.tiny}>{status.idle}</Text>}
+      {send && (
+        <View style={s.row}>
+          <Button
+            title="Lend screen"
+            variant="quiet"
+            disabled={busy}
+            onPress={() => {
+              setError(null);
+              setOpen(true);
+            }}
+            style={{ minHeight: 34, paddingVertical: 5 }}
+          />
+          {status.lent && (
+            <Button
+              title="Take back"
+              variant="quiet"
+              busy={busy && !open}
+              disabled={busy}
+              onPress={() => void act(() => ({ action: "take_back" }), false)}
+              style={{ minHeight: 34, paddingVertical: 5 }}
+            />
+          )}
+        </View>
+      )}
+      {error && !open && <Note tone="error">{error}</Note>}
+      <Sheet visible={open} title={`Lend screen · ${node.machine}`} onClose={() => { if (!busy) setOpen(false); }}>
+        <Text style={s.bodyMuted}>
+          A card that may use the screen can start on it without waiting for you to be idle. Real input from you stops
+          it at once.
+        </Text>
+        {LEND_CHOICES.map((c) => (
+          <Choice key={c.value} title={c.label} selected={choice === c.value} onPress={() => setChoice(c.value)} />
+        ))}
+        {choice === "time" && (
+          <View>
+            <Text style={s.fieldLabel}>LEND UNTIL (24-HOUR TIME)</Text>
+            <TextInput
+              accessibilityLabel={`Lend the screen of ${node.machine} until`}
+              value={time}
+              onChangeText={setTime}
+              placeholder="18:00"
+              placeholderTextColor={colors.muted}
+              style={s.input}
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="numbers-and-punctuation"
+              maxLength={5}
+            />
+            <Text style={s.tiny}>Today, or tomorrow when that time has passed.</Text>
+          </View>
+        )}
+        <Text style={s.tiny}>{LOCKED_HINT}</Text>
+        {error && <Note tone="error">{error}</Note>}
+        <Button title="Lend screen" icon="check" busy={busy} disabled={busy} onPress={() => void lend()} />
+      </Sheet>
+    </View>
+  );
+}
 
 export default function Machines() {
   const { api } = useSession();
   const resource = useResource(api?.machines);
   const snapshot = useResource(api?.snapshot);
   const execution = useResource(api?.executionDefaults, 15000);
+  const screens = useScreens();
+  /** Lends a machine's screen or takes it back, then reads the screens again. */
+  const sendScreen = screens.sender
+    ? async (id: string, change: ScreenChange) => {
+        await screens.sender?.request(id, change);
+        await screens.refresh();
+      }
+    : null;
   const [showEnroll, setShowEnroll] = useState(false);
   const [nodeId, setNodeId] = useState("");
   const [machine, setMachine] = useState("");
@@ -128,6 +311,7 @@ export default function Machines() {
           onRefresh={() => {
             void resource.refresh();
             void snapshot.refresh();
+            void screens.refresh();
           }}
           tintColor={colors.accent}
         />
@@ -245,6 +429,7 @@ export default function Machines() {
               <>
                 <View style={s.divider} />
                 <WorkerPermissions node={node} settings={execution.data} refresh={resource.refresh} />
+                <MachineScreen node={node} machine={screens.screens[node.id]} send={sendScreen} />
                 <View style={s.spread}>
                   <View style={{ flex: 1 }}>
                     <Text style={s.body}>

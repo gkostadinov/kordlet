@@ -70,6 +70,17 @@ pub enum Cmd {
     /// `system` ([`MACHINE_RUN_MODES`], RUN-MODE-01). Decided by [`set_machine_run_mode`]; only the actor
     /// [`OWNER_ACTOR`] submits it, never a worker, a brain, a participant or the hub.
     SetMachineRunMode { worker_id: String, mode: Option<String> },
+    /// The owner lends one enrolled worker's screen (until a time or until taken back), takes it back, or sets the
+    /// owner idle time after which a computer-use session may start there ([`MACHINE_SCREENS`], SCREEN-GUARD-01).
+    /// Decided by [`set_machine_screen`]. Only the owner's route builds it (`POST /api/v2/machines/<worker>/screen`
+    /// refuses every other caller first) and submits it as [`OWNER_ACTOR`]; no worker, brain, participant or hub route
+    /// does.
+    SetMachineScreen {
+        worker_id: String,
+        change: ScreenChange,
+        /// HTTP mutations carry a key; internal callers may omit one.
+        key: Option<String>,
+    },
     /// The eval role files a backlog card for a weakness no kit can address (P7-08, `kordlet_eval::mine`), decided by
     /// [`file_source_card`]; it reaches the controller over the eval channel (`kordlet_controller::admin_sock`,
     /// `file-source-card`). Only the actor [`EVAL_ACTOR`] submits it.
@@ -242,6 +253,239 @@ pub fn set_machine_run_mode(ctx: &mut Ctx<'_>, worker_id: &str, mode: Option<&st
     Ok(decision)
 }
 
+/// The owner's screen settings per enrolled worker id (SCREEN-GUARD-01): `{"<worker id>": {"idle_threshold_s": n,
+/// "lend": {"until_us": i64 | null, "at_us": i64}}}`, set only by [`Cmd::SetMachineScreen`]. An absent
+/// `idle_threshold_s` is [`DEFAULT_IDLE_THRESHOLD_S`]; an absent `lend` is not lent, and a `lend` whose `until_us` has
+/// passed reads as not lent. Keyed by the enrolled worker id, which its credential binds.
+pub const MACHINE_SCREENS: &str = "machine_screens";
+
+/// The owner idle time, in seconds, after which a machine's screen may be used when the owner set none.
+pub const DEFAULT_IDLE_THRESHOLD_S: u64 = 600;
+/// The idle thresholds the owner may set, in seconds: a minute to a day.
+pub const IDLE_THRESHOLD_RANGE_S: std::ops::RangeInclusive<u64> = 60..=86_400;
+/// The farthest ahead a lend may end: seven days, in microseconds.
+pub const MAX_LEND_US: i64 = 7 * 86_400 * TsUs::SECOND;
+
+/// The job error a worker reports when its screen guard stopped or refused a computer-use session.
+pub const SCREEN_UNAVAILABLE: &str = "screen_unavailable";
+
+/// Why a computer-use session may not have the screen, with the words the owner reads (SCREEN-GUARD-01). The worker
+/// reports the code; the controller and the apps show the message.
+pub const SCREEN_REASONS: [(&str, &str); 4] = [
+    ("owner_present", "The owner is using the screen"),
+    ("screen_locked", "The screen is locked"),
+    ("screen_busy", "Another card is using the screen"),
+    (
+        "screen_unknown",
+        "This machine cannot tell whether the owner is using its screen",
+    ),
+];
+
+/// The message of a screen reason; `None` for a code that is not one.
+pub fn screen_message(reason: &str) -> Option<&'static str> {
+    SCREEN_REASONS
+        .iter()
+        .find(|(code, _)| *code == reason)
+        .map(|(_, message)| *message)
+}
+
+/// What the owner changes about a machine's screen ([`Cmd::SetMachineScreen`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenChange {
+    /// Lend the screen until `until_us` (wall-clock microseconds), or until taken back (`None`).
+    Lend { until_us: Option<i64> },
+    /// Take a lent screen back.
+    TakeBack,
+    /// Set the owner idle time after which the screen may be used, or go back to the default (`None`).
+    IdleThreshold { seconds: Option<u64> },
+}
+
+/// A durable receipt for an owner's screen mutation. Serializing the decision with the receipt makes concurrent
+/// retries safe too: a late lend retry must never lend the screen again after the owner has taken it back.
+fn set_machine_screen_keyed(
+    ctx: &mut Ctx<'_>,
+    worker_id: &str,
+    change: &ScreenChange,
+    key: Option<&str>,
+) -> Result<Decision, Rejection> {
+    let Some(key) = key else {
+        return set_machine_screen(ctx, worker_id, change);
+    };
+    if !kordlet_types::api::common::valid_idempotency_key(key) {
+        return Err(bad("An Idempotency-Key of 8–128 plain characters is required"));
+    }
+    let setting = format!("screen_request:{}", kordlet_types::hash::sha256_hex(key.as_bytes()));
+    let request = match change {
+        ScreenChange::Lend { until_us } => serde_json::json!({"action": "lend", "until_us": until_us}),
+        ScreenChange::TakeBack => serde_json::json!({"action": "take_back"}),
+        ScreenChange::IdleThreshold { seconds } => serde_json::json!({"action": "idle_threshold", "seconds": seconds}),
+    };
+    if let Some(prior) = ctx.view.setting(&setting) {
+        if prior.get("worker_id").and_then(Value::as_str) != Some(worker_id) || prior.get("request") != Some(&request) {
+            return Err(Rejection::Conflict(
+                "This idempotency key was used for another screen change".into(),
+            ));
+        }
+        let mut decision = Decision::events(Vec::new());
+        decision.reply = AnyReply::V1(prior.get("answer").cloned().unwrap_or(Value::Null));
+        return Ok(decision);
+    }
+    let mut decision = set_machine_screen(ctx, worker_id, change)?;
+    let AnyReply::V1(answer) = &decision.reply else {
+        return Err(Rejection::BadRequest("The screen change produced no answer".into()));
+    };
+    decision.events.push(crate::entities::settings::put(
+        &setting,
+        serde_json::json!({"worker_id": worker_id, "request": request, "answer": answer}),
+    ));
+    Ok(decision)
+}
+
+/// The owner's screen settings for one worker, as kept in [`MACHINE_SCREENS`] (empty when none).
+fn screen_entry(view: &dyn View, worker_id: &str) -> Map<String, Value> {
+    view.setting(MACHINE_SCREENS)
+        .and_then(|s| s.get(worker_id).and_then(Value::as_object).cloned())
+        .unwrap_or_default()
+}
+
+/// The lend of a screen entry while it holds at `now`: `Some(Some(until_us))` until a time, `Some(None)` until taken
+/// back, `None` when not lent or past its end.
+fn active_lend(entry: &Map<String, Value>, now: TsUs) -> Option<Option<i64>> {
+    let lend = entry.get("lend")?.as_object()?;
+    match lend.get("until_us") {
+        None | Some(Value::Null) => Some(None),
+        Some(until) => until.as_i64().filter(|u| *u > now.0).map(Some),
+    }
+}
+
+/// The idle threshold of a screen entry, in seconds.
+fn entry_threshold_s(entry: &Map<String, Value>) -> u64 {
+    entry
+        .get("idle_threshold_s")
+        .and_then(Value::as_u64)
+        .filter(|s| IDLE_THRESHOLD_RANGE_S.contains(s))
+        .unwrap_or(DEFAULT_IDLE_THRESHOLD_S)
+}
+
+/// The `screen` object the worker reads for one entry: `{"idle_threshold_s", "lent", "lent_until"}`.
+fn screen_answer(entry: &Map<String, Value>, now: TsUs) -> Value {
+    let lend = active_lend(entry, now);
+    serde_json::json!({
+        "idle_threshold_s": entry_threshold_s(entry),
+        "lent": lend.is_some(),
+        "lent_until": lend.flatten().map(|u| u as f64 / 1e6),
+    })
+}
+
+/// What the controller tells a worker about its screen (SCREEN-GUARD-01, `GET /api/v2/workers/<id>/screen`, read after
+/// each beat): `{"idle_threshold_s": n,
+/// "lent": bool, "lent_until": <wall seconds> | null}`. `lent` with `lent_until` null is lent until taken back; a lend
+/// whose end has passed answers `lent: false`.
+pub fn machine_screen(view: &dyn View, worker_id: &str, now: TsUs) -> Value {
+    screen_answer(&screen_entry(view, worker_id), now)
+}
+
+/// The owner's lend of a worker's screen while it holds at `now`: `Some(Some(until_us))` until a time, `Some(None)`
+/// until taken back, `None` when not lent (or the lend has ended).
+pub fn screen_lend(view: &dyn View, worker_id: &str, now: TsUs) -> Option<Option<i64>> {
+    active_lend(&screen_entry(view, worker_id), now)
+}
+
+/// The owner idle time after which a worker's screen may be used, in seconds.
+pub fn screen_threshold_s(view: &dyn View, worker_id: &str) -> u64 {
+    entry_threshold_s(&screen_entry(view, worker_id))
+}
+
+/// A worker's last screen report (`command::link::SCREEN`) when it is fresh: made by a beat at most
+/// `config.fresh_seconds` before `now`, the age after which a worker reads as offline.
+pub fn screen_report(view: &dyn View, config: &Config, worker_id: &str, now: TsUs) -> Option<Value> {
+    let report = view.volatile(crate::command::link::LINK, worker_id, crate::command::link::SCREEN)?;
+    let at = report.get("at").and_then(Value::as_i64)?;
+    (at <= now.0 && now.0 - at <= config.fresh_seconds.saturating_mul(TsUs::SECOND)).then_some(report)
+}
+
+/// [`Cmd::SetMachineScreen`]: lends the enrolled worker's screen, takes it back or sets its idle threshold, and journals
+/// the change as `system.machine_screen`. A lend ends in the future and at most [`MAX_LEND_US`] ahead; a threshold is
+/// in [`IDLE_THRESHOLD_RANGE_S`] (or `None`, the default). A change that changes nothing (the same lend again, taking
+/// back a screen that is not lent, the threshold it already has) journals nothing. Answers `{ok, worker_id, screen}`,
+/// `screen` being [`machine_screen`] after the change.
+pub fn set_machine_screen(ctx: &mut Ctx<'_>, worker_id: &str, change: &ScreenChange) -> Result<Decision, Rejection> {
+    if ctx.view.worker(worker_id).is_none() {
+        return Err(Rejection::NotFound);
+    }
+    let now = ctx.now;
+    let before = screen_entry(ctx.view, worker_id);
+    let mut entry = before.clone();
+    let (name, until_us, idle_threshold_s, changed) = match *change {
+        ScreenChange::Lend { until_us } => {
+            if let Some(until) = until_us
+                && (until <= now.0 || until - now.0 > MAX_LEND_US)
+            {
+                return Err(bad("A lend ends in the future and at most 7 days ahead"));
+            }
+            let changed = active_lend(&before, now) != Some(until_us);
+            if changed {
+                entry.insert("lend".into(), serde_json::json!({"until_us": until_us, "at_us": now.0}));
+            }
+            ("lend", until_us, None, changed)
+        }
+        ScreenChange::TakeBack => {
+            let changed = active_lend(&before, now).is_some();
+            entry.remove("lend");
+            ("take_back", None, None, changed)
+        }
+        ScreenChange::IdleThreshold { seconds } => {
+            if let Some(seconds) = seconds
+                && !IDLE_THRESHOLD_RANGE_S.contains(&seconds)
+            {
+                return Err(bad("An idle threshold is 60 to 86400 seconds"));
+            }
+            match seconds {
+                Some(seconds) => entry.insert("idle_threshold_s".into(), Value::from(seconds)),
+                None => entry.remove("idle_threshold_s"),
+            };
+            let changed = before.get("idle_threshold_s").and_then(Value::as_u64) != seconds;
+            ("idle_threshold", None, seconds, changed)
+        }
+    };
+    let mut events = Vec::new();
+    if changed {
+        let mut screens = ctx
+            .view
+            .setting(MACHINE_SCREENS)
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if entry.is_empty() {
+            screens.remove(worker_id);
+        } else {
+            screens.insert(worker_id.to_string(), Value::Object(entry.clone()));
+        }
+        events.push(crate::entities::settings::put(MACHINE_SCREENS, Value::Object(screens)));
+        events.push(NewEvent {
+            stream: "system".into(),
+            event: Event::System(SystemEvent::MachineScreen(
+                kordlet_types::events::system::MachineScreen {
+                    worker_id: worker_id.to_string(),
+                    change: name.to_string(),
+                    until_us,
+                    idle_threshold_s,
+                    by: OWNER_ACTOR.to_string(),
+                },
+            )),
+            actor: String::new(),
+            cause: None,
+            corr: None,
+        });
+    } else {
+        entry = before;
+    }
+    let mut decision = Decision::events(events);
+    decision.reply = AnyReply::V1(serde_json::json!({
+        "ok": true, "worker_id": worker_id, "screen": screen_answer(&entry, now),
+    }));
+    Ok(decision)
+}
+
 /// A mark on a replicate of a replay attempt ([`Cmd::RecordReplayGate`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateMark {
@@ -368,6 +612,9 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         } => record_replay_gate(ctx, &step_id, attempt, replicate, mark),
         Cmd::SetReplayOwnerUid { worker_id, uid } => set_replay_owner_uid(ctx, &worker_id, uid),
         Cmd::SetMachineRunMode { worker_id, mode } => set_machine_run_mode(ctx, &worker_id, mode.as_deref()),
+        Cmd::SetMachineScreen { worker_id, change, key } => {
+            set_machine_screen_keyed(ctx, &worker_id, &change, key.as_deref())
+        }
         Cmd::PinReceiptKey { key } => pin_receipt_key(ctx, &key),
         Cmd::FileSourceCard { body } => file_source_card(ctx, &body),
         Cmd::QueueModelCall { body } => crate::model_call::queue(ctx, &body),
@@ -2712,5 +2959,194 @@ mod tests {
             bad[field] = value;
             assert!(file(&mut w, EVAL_ACTOR, bad).is_err(), "{field}");
         }
+    }
+
+    // SCREEN-GUARD-01: the owner lends a machine's screen or sets its idle threshold, keyed by the enrolled worker id
+    // (only the owner's route submits the command; `kordlet-compat-v1`'s `screen_guard` test refuses every other
+    // credential there). A lend ends in the future and at most 7 days ahead, a threshold is 60 to 86400 seconds; each change is
+    // journaled as `system.machine_screen`, the same change again journals nothing, a lend that has ended reads as not
+    // lent, and a lend until taken back holds until the owner takes it back.
+    #[test]
+    fn the_owner_lends_a_machines_screen_and_a_lend_ends_at_its_time_or_when_taken_back() {
+        use crate::engine::{Actor, Command, Submission, decide};
+        use crate::lease::testing::{World, kinds};
+        let mut w = World::new();
+        w.put_worker("worker-1");
+        let set = |w: &mut World, actor: &str, worker: &str, change: ScreenChange| {
+            let cmd = Cmd::SetMachineScreen {
+                worker_id: worker.into(),
+                change,
+                key: None,
+            };
+            decide(&mut w.ctx(), Submission::new(Command::System(cmd), Actor::new(actor)))
+        };
+        let hour = 3_600 * TsUs::SECOND;
+        let until = w.now.0 + hour;
+        let lend = |until_us: Option<i64>| ScreenChange::Lend { until_us };
+        assert_eq!(
+            set(&mut w, OWNER_ACTOR, "worker-9", lend(None)).unwrap_err(),
+            Rejection::NotFound
+        );
+        let now = w.now.0;
+        for refused in [
+            lend(Some(now)),
+            lend(Some(now - hour)),
+            lend(Some(now + MAX_LEND_US + 1)),
+            ScreenChange::IdleThreshold { seconds: Some(59) },
+            ScreenChange::IdleThreshold { seconds: Some(86_401) },
+        ] {
+            assert!(
+                matches!(
+                    set(&mut w, OWNER_ACTOR, "worker-1", refused.clone()),
+                    Err(Rejection::BadRequest(_))
+                ),
+                "{refused:?}"
+            );
+        }
+        assert!(w.view.setting(MACHINE_SCREENS).is_none(), "nothing refused was kept");
+        assert_eq!(
+            machine_screen(&w.view, "worker-1", w.now),
+            json!({"idle_threshold_s": 600, "lent": false, "lent_until": null})
+        );
+
+        // Lent for an hour: journaled, answered and kept; the same lend again changes nothing.
+        let d = set(&mut w, OWNER_ACTOR, "worker-1", lend(Some(until))).unwrap();
+        assert!(
+            kinds(&d).iter().any(|k| k == "system.machine_screen"),
+            "{:?}",
+            kinds(&d)
+        );
+        let event = d
+            .events
+            .iter()
+            .find(|e| e.event.kind_name() == "system.machine_screen")
+            .unwrap();
+        assert_eq!(
+            event.event.payload(),
+            json!({"worker_id": "worker-1", "change": "lend", "until_us": until, "by": "owner"})
+        );
+        let lent = json!({"idle_threshold_s": 600, "lent": true, "lent_until": until as f64 / 1e6});
+        let AnyReply::V1(answer) = &d.reply else {
+            panic!("{:?}", d.reply)
+        };
+        assert_eq!(answer, &json!({"ok": true, "worker_id": "worker-1", "screen": lent}));
+        w.commit(&d);
+        assert_eq!(machine_screen(&w.view, "worker-1", w.now), lent);
+        assert_eq!(screen_lend(&w.view, "worker-1", w.now), Some(Some(until)));
+        assert!(
+            set(&mut w, OWNER_ACTOR, "worker-1", lend(Some(until)))
+                .unwrap()
+                .events
+                .is_empty()
+        );
+
+        // Past its end the lend reads as not lent, and taking it back then changes nothing.
+        w.advance(3_601.0);
+        assert_eq!(
+            machine_screen(&w.view, "worker-1", w.now),
+            json!({"idle_threshold_s": 600, "lent": false, "lent_until": null})
+        );
+        assert_eq!(screen_lend(&w.view, "worker-1", w.now), None);
+        assert!(
+            set(&mut w, OWNER_ACTOR, "worker-1", ScreenChange::TakeBack)
+                .unwrap()
+                .events
+                .is_empty()
+        );
+
+        // Lent until taken back: it holds however long, until the owner takes it back.
+        let d = set(&mut w, OWNER_ACTOR, "worker-1", lend(None)).unwrap();
+        w.commit(&d);
+        w.advance(30.0 * 86_400.0);
+        assert_eq!(
+            machine_screen(&w.view, "worker-1", w.now),
+            json!({"idle_threshold_s": 600, "lent": true, "lent_until": null})
+        );
+        let d = set(&mut w, OWNER_ACTOR, "worker-1", ScreenChange::TakeBack).unwrap();
+        assert_eq!(
+            d.events
+                .iter()
+                .find(|e| e.event.kind_name() == "system.machine_screen")
+                .map(|e| e.event.payload()),
+            Some(json!({"worker_id": "worker-1", "change": "take_back", "by": "owner"}))
+        );
+        w.commit(&d);
+        assert_eq!(screen_lend(&w.view, "worker-1", w.now), None);
+        assert_eq!(w.view.setting(MACHINE_SCREENS), Some(json!({})));
+
+        // The idle threshold: set, the same again changes nothing, back to the default.
+        let d = set(
+            &mut w,
+            OWNER_ACTOR,
+            "worker-1",
+            ScreenChange::IdleThreshold { seconds: Some(120) },
+        )
+        .unwrap();
+        w.commit(&d);
+        assert_eq!(screen_threshold_s(&w.view, "worker-1"), 120);
+        assert_eq!(machine_screen(&w.view, "worker-1", w.now)["idle_threshold_s"], 120);
+        let again = set(
+            &mut w,
+            OWNER_ACTOR,
+            "worker-1",
+            ScreenChange::IdleThreshold { seconds: Some(120) },
+        );
+        assert!(again.unwrap().events.is_empty());
+        let d = set(
+            &mut w,
+            OWNER_ACTOR,
+            "worker-1",
+            ScreenChange::IdleThreshold { seconds: None },
+        )
+        .unwrap();
+        assert_eq!(kinds(&d).iter().filter(|k| *k == "system.machine_screen").count(), 1);
+        w.commit(&d);
+        assert_eq!(screen_threshold_s(&w.view, "worker-1"), DEFAULT_IDLE_THRESHOLD_S);
+        assert_eq!(screen_message("owner_present"), Some("The owner is using the screen"));
+        assert_eq!(screen_message("nobody_home"), None);
+    }
+
+    #[test]
+    fn a_lend_retry_after_take_back_replays_its_receipt_without_lending_again() {
+        use crate::lease::testing::World;
+        let mut w = World::new();
+        w.put_worker("worker-1");
+        w.put_worker("worker-2");
+        let lend = ScreenChange::Lend {
+            until_us: Some(w.now.0 + 60 * TsUs::SECOND),
+        };
+        let first = set_machine_screen_keyed(&mut w.ctx(), "worker-1", &lend, Some("lend-request-1")).unwrap();
+        let AnyReply::V1(answer) = &first.reply else {
+            panic!("expected screen answer")
+        };
+        let answer = answer.clone();
+        w.commit(&first);
+        let back = set_machine_screen_keyed(
+            &mut w.ctx(),
+            "worker-1",
+            &ScreenChange::TakeBack,
+            Some("take-back-request-1"),
+        )
+        .unwrap();
+        w.commit(&back);
+        w.advance(120.0);
+        // A fresh decision context reads the journaled receipt, even when the original lend is now in the past.
+        let retry = set_machine_screen_keyed(&mut w.ctx(), "worker-1", &lend, Some("lend-request-1")).unwrap();
+        assert!(retry.events.is_empty());
+        let AnyReply::V1(replayed) = retry.reply else {
+            panic!("expected replayed answer")
+        };
+        assert_eq!(replayed, answer);
+        assert_eq!(screen_lend(&w.view, "worker-1", w.now), None);
+        for (worker, change) in [("worker-2", lend), ("worker-1", ScreenChange::TakeBack)] {
+            assert!(matches!(
+                set_machine_screen_keyed(&mut w.ctx(), worker, &change, Some("lend-request-1")),
+                Err(Rejection::Conflict(_))
+            ));
+        }
+        assert!(matches!(
+            set_machine_screen_keyed(&mut w.ctx(), "worker-1", &ScreenChange::TakeBack, Some("short")),
+            Err(Rejection::BadRequest(_))
+        ));
     }
 }

@@ -1,0 +1,162 @@
+name = "codex-coding-stages-start-with-screen-control-off"
+area = "adapters"
+description = """
+No step of this card was granted computer use, so every Codex coding turn starts with screen and browser control off
+(SCREEN-GUARD-01): the plan, the implementation and the review each disable the three screen features the CLI lists
+(`computer_use`, `browser_use`, `in_app_browser`) and switch the four bundled screen plugins off with the bare dotted
+key (`-c plugins.<id>.enabled=false`), and nothing else is added. The worker opted in to context-only answers but
+opted its isolation-capable Codex CLI out of them, as in a-context-only-opt-out-leaves-the-coding-stage-commands-unchanged,
+whose Rust form this is: the coding commands are the default ones of those stages plus the screen-off flags (the
+read-only sandbox for the plan and the review, the single full-access flag for the implementation), and no isolation
+flag of the context-only command appears. v1 has no screen guard; the matrix skips this scenario for it."""
+guarantees = [9]
+covers = ["swarmhub/adapters.py::build_command"]
+
+[fixture.projects.demo]
+name = "demo"
+authorization = "Implement this isolated fixture"
+allowed_harnesses = ["codex"]
+planner_harness = "codex"
+review_harness = "codex"
+max_attempts = 1
+max_repairs = 0
+test_commands = [["@python", "check.py"]]
+
+[[fixture.repos]]
+name = "demo"
+[fixture.repos.files]
+"README.md" = "fixture\n"
+"check.py" = "print('ok')\n"
+
+[[fixture.workers]]
+id = "worker-1"
+kind = "process"
+machine = "host-a"
+harnesses = ["codex"]
+projects = ["demo"]
+extra = { evidence_answers = true, harnesses = { codex = { binary = "${workdir}/bin/codex", transport = "exec", context_only_enabled = false } } }
+
+[provider_help.codex]
+lines = [
+  "      --ignore-user-config     Do not load the user's config.toml",
+  "      --ignore-rules           Do not load AGENTS.md rules",
+  "      --ephemeral              Do not persist the session",
+  "      --strict-config          Fail on unknown configuration",
+  "      --disable <FEATURE>      Disable a feature",
+]
+features = [
+  "shell_tool", "unified_exec", "apps", "plugins", "hooks", "multi_agent", "browser_use", "computer_use",
+  "in_app_browser", "image_generation", "memories", "workspace_dependencies", "code_mode_host", "code_mode", "goals",
+  "request_permissions_tool", "tool_suggest", "enable_mcp_apps",
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "plan"
+when_stdin = ["Plan this human request"]
+times = 1
+expect_argv = [
+  "exec", "--json", "--color", "never", "--skip-git-repo-check", "--sandbox", "read-only", "-c", "approval_policy=\"never\"", "-C", "-",
+  "--disable", "computer_use", "browser_use", "in_app_browser",
+  "plugins.computer-use@openai-bundled.enabled=false", "plugins.unified-computer-use@openai-bundled.enabled=false",
+  "plugins.chrome@openai-bundled.enabled=false", "plugins.browser@openai-bundled.enabled=false",
+]
+forbid_argv = [
+  "dangerously", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--strict-config", "mcp_servers", "web_search", "skills.",
+  "shell_tool", "unified_exec", "multi_agent", "image_generation", "memories", "code_mode", "tool_suggest", "--enable", "plugins.\"",
+]
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "{\"summary\": \"One change\", \"tasks\": [{\"id\": \"a\", \"title\": \"Note\", \"prompt\": \"add a note\", \"harness\": \"codex\", \"depends_on\": []}]}"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "review"
+when_stdin = ["Independently review"]
+times = 1
+expect_argv = [
+  "exec", "--json", "--color", "never", "--skip-git-repo-check", "--sandbox", "read-only", "-c", "approval_policy=\"never\"", "-C", "-",
+  "--disable", "computer_use", "browser_use", "in_app_browser",
+  "plugins.computer-use@openai-bundled.enabled=false", "plugins.unified-computer-use@openai-bundled.enabled=false",
+  "plugins.chrome@openai-bundled.enabled=false", "plugins.browser@openai-bundled.enabled=false",
+]
+forbid_argv = [
+  "dangerously", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--strict-config", "mcp_servers", "web_search", "skills.",
+  "shell_tool", "unified_exec", "multi_agent", "image_generation", "memories", "code_mode", "tool_suggest", "--enable", "plugins.\"",
+]
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "{\"approved\": true, \"summary\": \"Fine\"}"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[provider_script]]
+cli = "codex"
+stage = "implement"
+when_stdin = ["add a note\n\nPrior task evidence"]
+times = 1
+expect_argv = [
+  "exec", "--json", "--color", "never", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "-C", "-",
+  "--disable", "computer_use", "browser_use", "in_app_browser",
+  "plugins.computer-use@openai-bundled.enabled=false", "plugins.unified-computer-use@openai-bundled.enabled=false",
+  "plugins.chrome@openai-bundled.enabled=false", "plugins.browser@openai-bundled.enabled=false",
+]
+forbid_argv = [
+  "--sandbox", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--strict-config", "mcp_servers", "web_search", "skills.",
+  "shell_tool", "unified_exec", "multi_agent", "image_generation", "memories", "code_mode", "tool_suggest", "--enable", "plugins.\"",
+]
+write_files = { "note.txt" = "note" }
+lines = [
+  '{"type": "thread.started", "thread_id": "${session_id}"}',
+  '{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "Added the note"}}',
+  '{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}',
+]
+
+[[step]]
+wait = { get = "/api/v1/snapshot", timeout = "60s", until = [{ pointer = "/workers/[id=worker-1]", len = 1 }] }
+
+[[step]]
+path = "/api/v1/snapshot"
+method = "GET"
+expect = [
+  { pointer = "/workers/[id=worker-1]/0/harnesses", equals = ["codex"] },
+  { pointer = "/workers/[id=worker-1]/0/evidence_answers", equals = true },
+  { pointer = "/workers/[id=worker-1]/0/evidence_harnesses", equals = [] },
+]
+
+[[step]]
+path = "/api/v1/runs"
+body = { project = "demo", idea = "Add a note", idempotency_key = "codex-screen-off" }
+save = { run = "/id" }
+
+[[step]]
+wait = { get = "/api/v1/runs/${run}", timeout = "120s", until = [{ pointer = "/status", one_of = ["completed", "failed", "blocked"] }] }
+
+[[expect]]
+get = "/api/v1/runs/${run}"
+pointer = "/status"
+equals = "completed"
+
+[[expect]]
+get = "fake:codex"
+pointer = "/*/violations"
+equals = [[], [], []]
+
+# The default commands (12, 12 and 9 arguments) plus three `--disable <feature>` and four `-c <plugin off>` pairs:
+# nothing else is added, removed or repeated.
+[[expect]]
+get = "fake:codex"
+pointer = "/[turn=0]/0/argv"
+len = 26
+
+[[expect]]
+get = "fake:codex"
+pointer = "/[turn=1]/0/argv"
+len = 26
+
+[[expect]]
+get = "fake:codex"
+pointer = "/[turn=2]/0/argv"
+len = 23

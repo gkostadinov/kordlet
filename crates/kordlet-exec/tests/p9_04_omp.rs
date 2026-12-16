@@ -388,3 +388,69 @@ exit 0
     assert!(record.failure.is_none(), "{record:?}");
     assert_eq!(record.exit_code, Some(0));
 }
+
+/// Replays a scripted turn and records, as the process starts, the argv and what its `--config=` file holds.
+struct SeesOverlay {
+    inner: ScriptedRunner,
+    seen: std::sync::Mutex<Vec<(Vec<String>, Option<String>)>>,
+}
+
+impl Runner for SeesOverlay {
+    fn run(
+        &self,
+        cmd: &kordlet_proc::run::BoundedCommand,
+        sink: &mut dyn kordlet_proc::run::OutputSink,
+        cancel: &kordlet_proc::run::CancelToken,
+    ) -> Result<RunResult, kordlet_proc::run::RunError> {
+        let argv: Vec<String> = cmd.argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let overlay = argv
+            .iter()
+            .find_map(|a| a.strip_prefix("--config="))
+            .and_then(|path| std::fs::read_to_string(path).ok());
+        self.seen.lock().unwrap().push((argv, overlay));
+        self.inner.run(cmd, sink, cancel)
+    }
+}
+
+// SCREEN-GUARD-01: an omp session not granted computer use starts with a private settings overlay that turns its
+// browser and computer control off, removed when the session ends; a session granted computer use (and holding the
+// screen lease) loads none.
+#[tokio::test]
+async fn an_omp_session_starts_with_screen_control_off_unless_granted() {
+    let bin = bin_dir();
+    let scratch = tempfile::tempdir().unwrap();
+    for computer_use in [false, true] {
+        let runner = Arc::new(SeesOverlay {
+            inner: ScriptedRunner::new([scripted(&turn("Done"), 0)]),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut opts = options(bin.path(), runner.clone(), Approvals::Kordlet);
+        opts.scratch = scratch.path().to_path_buf();
+        let mut exec = OmpRpc::new(opts);
+        let mut spec = implement();
+        spec.computer_use = computer_use;
+        let events = run_to_end(&mut exec, spec).await;
+        assert!(matches!(events.last(), Some(ExecEvent::Result(_))), "{events:?}");
+        let _ = exec.close(kordlet_exec::contract::Close::Graceful).await;
+        let seen = runner.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        let (argv, overlay) = &seen[0];
+        let configs: Vec<&String> = argv.iter().filter(|a| a.starts_with("--config")).collect();
+        if computer_use {
+            assert!(configs.is_empty(), "{argv:?}");
+        } else {
+            assert_eq!(configs.len(), 1, "{argv:?}");
+            assert_eq!(
+                overlay.as_deref(),
+                Some("browser:\n  enabled: false\ncomputer:\n  enabled: false\n")
+            );
+            let path = Path::new(configs[0].strip_prefix("--config=").unwrap());
+            assert!(path.starts_with(scratch.path()));
+        }
+        assert_eq!(
+            std::fs::read_dir(scratch.path()).unwrap().count(),
+            0,
+            "the overlay's directory is gone when the session ends"
+        );
+    }
+}

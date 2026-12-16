@@ -54,6 +54,32 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   attestation of a bypass machine says so (`bypass: true`, no layer, no canary), the session record reads
   `none:bypass`, and the Machines page badges it. A prompt-injected session on a bypass machine can do whatever the
   worker's OS user can, push included.
+- **The screen is the owner's unless they are away or lend it (SCREEN-GUARD-01).** Every session starts with screen
+  control off through its own per-session flags (Codex's computer-use, browser-use and in-app-browser features and
+  its bundled computer-use plugin disabled; Claude Code without Chrome), unless its step is granted computer use (a
+  card's `computer_use: true`, copied to the steps it queues) and the session holds its machine display's screen
+  lease, one per display, taken before the session starts and released when it ends, is cancelled or crashes, or the
+  worker restarts. The worker grants the lease only while the console is unlocked and the owner's hardware input has
+  been idle for at least the machine's threshold (600 s unless the owner set 60 to 86400 s) or the owner lent the
+  screen (until a time at most 7 days ahead, or until taken back); a locked screen is never used, lent or not, and a
+  machine that cannot read its console state or idle time grants nothing. Real input during a session stops its
+  computer use at once: the worker cancels the session (its work kept as other cancellations keep it), releases the
+  lease and reports `screen_unavailable`, and the controller puts the step back in the queue with the reason "The
+  owner is using the screen", spending no attempt and starting no recovery; a merge, a deploy or a step that may have
+  published is never requeued so. A step requeued so is held back up to 10 minutes (its `recovery_not_before`, which
+  every claim honours) and given back early by a beat of one of its project's machines that reports its screen
+  `free`; whichever machine takes it, its own guard still decides, and at most one session per display holds the
+  lease. Only the owner lends, takes back or sets the threshold (`POST /api/v2/machines/<worker>/screen`, which
+  refuses every caller but the owner before it submits the owner's command, journaled as `system.machine_screen`); no
+  worker, brain, MCP participant or hub principal can. The worker reads the settings with its own credential
+  (`GET /api/v2/workers/<worker>/screen`) and treats its screen as not lent when it cannot. What the worker reports about its
+  screen is its own claim, checked for shape only: a worker's credential could report `free` falsely, so the guard
+  trusts enrolled workers as the rest of this page does. All live workers use one fixed machine-local private lease
+  scope, independent of their state roots. Another OS user fails closed on that scope's ownership check; changing
+  the worker's OS user requires the owner or administrator to clear the old scope after its sessions have ended.
+  Paseo sessions are currently refused before startup: its daemon exposes no per-session feature/plugin flags and
+  runs the agent outside the worker's process tree. Kordlet cannot prove screen control is off or bind computer use
+  to its screen lease. Use a directly supervised Codex, Claude Code or omp harness until Paseo supports these controls.
 - **A private CLI home per confined session.** Under Kordlet's OS profile a session never runs its CLI in the
   CLI's shared home (`~/.claude`, `~/.claude.json`, `~/.codex`): what a session could write there (hooks, settings,
   MCP servers, a notify command, instructions) a later unconfined session, or the owner's own sessions, would run,

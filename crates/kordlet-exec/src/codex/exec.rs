@@ -515,6 +515,10 @@ struct Ctx {
     mode: SandboxMode,
     /// The machine runs in bypass mode (`SessionSpec::machine_bypass`).
     machine_bypass: bool,
+    /// The session was granted computer use and holds the screen lease (`SessionSpec::computer_use`).
+    computer_use: bool,
+    /// The screen features the installed CLI knows (`probe::screen_features`), switched off unless `computer_use`.
+    screen_features: Vec<String>,
     stage: String,
     prompt: String,
     model: Option<String>,
@@ -540,6 +544,8 @@ fn build_exec(ctx: &Ctx, resume: Option<&str>) -> Result<Vec<String>, FailureCod
         resume,
         args: &ctx.args,
         machine_bypass: ctx.machine_bypass,
+        computer_use: ctx.computer_use,
+        screen_features: Some(&ctx.screen_features),
     })
     .map_err(|_| code(FailureClass::Env, "preflight_failed"))
 }
@@ -576,7 +582,7 @@ fn supervise(core: &Arc<Mutex<CodexCore>>, ctx: &Ctx, emit: &Emitter, map: &dyn 
         let built = {
             let mut c = lock(core);
             let flags = match transport {
-                Transport::AppServer => Ok(argv::app_server()),
+                Transport::AppServer => Ok(argv::app_server(&ctx.cli, ctx.computer_use, Some(&ctx.screen_features))),
                 Transport::Exec => build_exec(ctx, resume.as_deref()),
             };
             let made = flags.and_then(|flags| {
@@ -886,6 +892,13 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 }
                 _ => {}
             }
+            // Screen control stays off unless the session was granted computer use and holds the screen lease; only
+            // the screen features this CLI lists are named, since it refuses to start on one it does not know.
+            let screen_features = if spec.computer_use {
+                Vec::new()
+            } else {
+                probe::screen_features(&cli, &binary, runner)
+            };
             let native = K::NATIVE
                 && spec.resume.is_none()
                 && probe::transport_for(&cli, &cfg, &stage, &self.opts.env, runner) == "app-server";
@@ -934,6 +947,8 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 sandbox: self.opts.sandbox.clone(),
                 mode,
                 machine_bypass: spec.machine_bypass,
+                computer_use: spec.computer_use,
+                screen_features,
                 stage: stage.clone(),
                 prompt: spec.prompt.clone(),
                 model: model.clone(),

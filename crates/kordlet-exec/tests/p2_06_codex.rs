@@ -320,6 +320,95 @@ mod tests {
             );
         }
 
+        /// SCREEN-GUARD-01: every process of a session not granted computer use starts with screen control off, the
+        /// app-server and the per-turn CLI it falls back to alike: each screen feature the CLI lists disabled and each
+        /// screen plugin off. A session granted computer use (and holding the screen lease) starts them without.
+        #[tokio::test]
+        async fn every_process_of_a_session_starts_with_screen_control_off_unless_granted() {
+            let bin = bin_dir();
+            let spec = kordlet_exec::registry::codex().cli.unwrap();
+            let refused = vec![r#"{"id":1,"error":{"code":-32603,"message":"no app server"}}"#.to_string()];
+            let exec_turn = recorded("exec-resumed-turn.jsonl");
+            for computer_use in [false, true] {
+                let runner = Arc::new(ScriptedRunner::new([scripted(&refused, 0), scripted(&exec_turn, 0)]));
+                let mut exec = CodexAppServer::new(options(bin.path(), runner.clone(), "app-server"));
+                let mut stream = exec.events();
+                let mut session = SessionSpec::new("implement", std::env::temp_dir(), "go");
+                session.computer_use = computer_use;
+                exec.start(&test_grant(), session).await.unwrap();
+                let events = drain(&mut exec, &mut stream).await;
+                assert!(matches!(events.last(), Some(ExecEvent::Result(_))), "{events:?}");
+                let calls: Vec<Vec<String>> = runner
+                    .calls()
+                    .iter()
+                    .map(|c| c.iter().map(|a| a.to_string_lossy().into_owned()).collect())
+                    .collect();
+                assert_eq!(calls.len(), 2);
+                assert_eq!((calls[0][1].as_str(), calls[1][1].as_str()), ("app-server", "exec"));
+                for argv in &calls {
+                    for feature in &spec.screen_features {
+                        let n = argv
+                            .windows(2)
+                            .filter(|w| w[0] == "--disable" && &w[1] == feature)
+                            .count();
+                        assert_eq!(n, usize::from(!computer_use), "{feature}: {argv:?}");
+                    }
+                    for plugin in &spec.screen_plugins {
+                        let value = format!("plugins.{plugin}.enabled=false");
+                        let n = argv.windows(2).filter(|w| w[0] == "-c" && w[1] == value).count();
+                        assert_eq!(n, usize::from(!computer_use), "{plugin}: {argv:?}");
+                    }
+                }
+                if computer_use {
+                    assert_eq!(calls[0].len(), 2, "the bare app-server: {:?}", calls[0]);
+                }
+            }
+        }
+
+        /// SCREEN-GUARD-01: the CLI refuses a feature it does not know, so only the screen features its listing names are
+        /// disabled; when the listing cannot be read every one is (the CLI then refuses to start rather than run with
+        /// screen control on).
+        #[tokio::test]
+        async fn the_screen_features_follow_the_listing_and_fail_closed() {
+            struct Listing(Option<&'static str>);
+            impl ProbeRunner for Listing {
+                fn output(&self, _: &Path, args: &[&str]) -> Option<String> {
+                    if args.first() == Some(&"features") {
+                        return self.0.map(str::to_string);
+                    }
+                    Some("Usage: codex exec\n".to_string())
+                }
+            }
+            let bin = bin_dir();
+            for (listing, expected) in [
+                (
+                    Some("computer_use stable true\nother stable true\n"),
+                    vec!["computer_use"],
+                ),
+                (None, vec!["computer_use", "browser_use", "in_app_browser"]),
+            ] {
+                let runner = Arc::new(ScriptedRunner::new([scripted(&recorded("exec-resumed-turn.jsonl"), 0)]));
+                let mut opts = options(bin.path(), runner.clone(), "exec");
+                opts.probes = Arc::new(Listing(listing));
+                let mut exec = CodexExec::new(opts);
+                let mut stream = exec.events();
+                exec.start(&test_grant(), SessionSpec::new("implement", std::env::temp_dir(), "go"))
+                    .await
+                    .unwrap();
+                let _ = drain(&mut exec, &mut stream).await;
+                let argv: Vec<String> = runner.calls()[0]
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                let disabled: Vec<&str> = argv
+                    .windows(2)
+                    .filter(|w| w[0] == "--disable")
+                    .map(|w| w[1].as_str())
+                    .collect();
+                assert_eq!(disabled, expected, "{listing:?}");
+            }
+        }
+
         /// The fallback to exec happens before the first turn and only then.
         #[tokio::test]
         async fn the_app_server_falls_back_to_exec_only_before_the_first_turn() {

@@ -17,6 +17,9 @@
 //! * Rate limits are read on the open connection (`account/rateLimits/read`) instead of spawning a process.
 //! * The exec fallback happens only before the first turn started; that is decided by the supervisor, from
 //!   [`AppServer::started`] and [`AppServer::fallback`].
+//! * Screen control is off for the whole process unless the session was granted computer use and holds the screen
+//!   lease: the process starts with [`super::argv::app_server`]'s screen-off flags, and no thread or turn parameter
+//!   Kordlet sends names a feature, a plugin or a configuration key.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

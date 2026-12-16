@@ -241,8 +241,7 @@ pub fn isolation(
             what: "isolation features",
             missing: "the features listing".into(),
         })?;
-        let names: std::collections::HashSet<&str> =
-            listing.lines().filter_map(|l| l.split_whitespace().next()).collect();
+        let names = feature_names(&listing);
         if let Some(missing) = features.iter().find(|f| !names.contains(f.as_str())) {
             return Err(ProbeFailure::Missing {
                 what: "isolation features",
@@ -251,6 +250,40 @@ pub fn isolation(
         }
     }
     Ok(())
+}
+
+/// The feature names of a features listing: the first word of each line.
+fn feature_names(listing: &str) -> std::collections::HashSet<&str> {
+    listing.lines().filter_map(|l| l.split_whitespace().next()).collect()
+}
+
+/// The screen features ([`CliSpec::screen_features`]) a session not granted computer use switches off: those the
+/// installed CLI's features listing names, since the CLI refuses to start on a feature it does not know. It fails
+/// closed: without a listing command, or when the listing cannot be read or names no screen feature, every screen
+/// feature of the spec is returned, so a CLI that lacks one refuses to start instead of running with screen control
+/// on. An isolation probe still requires its own features ([`isolation`]).
+pub fn screen_features(cli: &CliSpec, binary: &Path, runner: &dyn ProbeRunner) -> Vec<String> {
+    if cli.screen_features.is_empty() || cli.features_args.is_empty() {
+        return cli.screen_features.clone();
+    }
+    let args: Vec<&str> = cli.features_args.iter().map(String::as_str).collect();
+    let Some(listing) = runner.output(binary, &args) else {
+        return cli.screen_features.clone();
+    };
+    let names = feature_names(&listing);
+    let listed: Vec<String> = cli
+        .screen_features
+        .iter()
+        .filter(|f| names.contains(f.as_str()))
+        .cloned()
+        .collect();
+    // An empty or changed listing must not quietly remove every disable flag. On an older CLI with no screen
+    // features this can refuse startup; doing so is safer than accepting a listing we cannot recognize.
+    if listed.is_empty() {
+        cli.screen_features.clone()
+    } else {
+        listed
+    }
 }
 
 /// Whether a context-only answer is supported (`adapters.evidence_supported`): not switched off, not disabled, no
@@ -478,6 +511,67 @@ mod tests {
         for call in r.calls.borrow().iter() {
             assert!(call.last().is_some_and(|a| a == "--help" || a == "list"), "{call:?}");
         }
+    }
+
+    // SCREEN-GUARD-01: the screen features a session switches off are those the features listing names; a listing that
+    // cannot be read, or a spec without a listing command, gives every screen feature (the CLI then refuses to start
+    // rather than run with screen control on), and a spec without screen features runs no probe.
+    #[test]
+    fn screen_features_follow_the_listing_and_fail_closed() {
+        let cli = codex().cli.unwrap();
+        let listing = "computer_use  stable  true\nbrowser_use  stable  true\nother  stable  true\n".to_string();
+        let r = fake(vec![(vec!["features", "list"], Some(listing))]);
+        assert_eq!(
+            screen_features(&cli, Path::new("codex"), &r),
+            ["computer_use", "browser_use"]
+        );
+        let broken = fake(vec![(vec!["features", "list"], None)]);
+        assert_eq!(screen_features(&cli, Path::new("codex"), &broken), cli.screen_features);
+        for listing in [
+            "",
+            "feature listing is unavailable",
+            "{\"features\":[\"computer_use\"]}",
+        ] {
+            let unreadable = fake(vec![(vec!["features", "list"], Some(listing.into()))]);
+            assert_eq!(
+                screen_features(&cli, Path::new("codex"), &unreadable),
+                cli.screen_features
+            );
+        }
+        assert_eq!(cli.screen_features.len(), 3);
+        let mut unlisted = cli.clone();
+        unlisted.features_args.clear();
+        let none = fake(vec![]);
+        assert_eq!(
+            screen_features(&unlisted, Path::new("codex"), &none),
+            cli.screen_features
+        );
+        assert!(none.calls.borrow().is_empty());
+        let claude = claude_code().cli.unwrap();
+        assert!(screen_features(&claude, Path::new("claude"), &none).is_empty());
+        assert!(none.calls.borrow().is_empty());
+        // The isolation probe still requires its own features, screen features among them.
+        let help = cli.evidence_flags.join(" ");
+        let without = fake(vec![
+            (vec!["exec", "--help"], Some(help)),
+            (
+                vec!["features", "list"],
+                Some(
+                    cli.evidence_features
+                        .iter()
+                        .filter(|f| *f != "in_app_browser")
+                        .map(|f| format!("{f} stable true\n"))
+                        .collect(),
+                ),
+            ),
+        ]);
+        assert_eq!(
+            isolation(&cli, Isolation::Evidence, Path::new("codex"), &without),
+            Err(ProbeFailure::Missing {
+                what: "isolation features",
+                missing: "in_app_browser".into()
+            })
+        );
     }
 
     #[test]

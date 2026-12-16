@@ -447,6 +447,10 @@ pub struct LinkDeps {
     /// The machine governor and power assertion of `Slots` ([`crate::governor::Machine`]); they act only while the
     /// controller's beat answers say the flag is on. `None`: never.
     pub machine: Option<Arc<crate::governor::Machine>>,
+    /// SCREEN-GUARD-01: the machine display's screen guard, the same one the job host asks for the screen. Each beat
+    /// says what it sees (`telemetry.screen`), and after each answered beat the worker gives it the owner's lend and
+    /// idle threshold (`GET /api/v2/workers/<id>/screen`). `None`: the beats say nothing about the screen.
+    pub screen: Option<Arc<crate::governor::ScreenGuard>>,
 }
 
 /// How often the worker runs its canary and egress canary again: a little under a day, so the pass the controller
@@ -1175,6 +1179,8 @@ pub(crate) struct Linked {
     probes: Arc<Mutex<Vec<Value>>>,
     /// The machine governor and power assertion of `Slots` ([`LinkDeps::machine`]).
     machine: Option<Arc<crate::governor::Machine>>,
+    /// The screen guard ([`LinkDeps::screen`]).
+    screen: Option<Arc<crate::governor::ScreenGuard>>,
 }
 
 /// Whether this node may probe `url` for the controller: some locally enrolled environment (a project's own settings
@@ -1934,6 +1940,7 @@ pub fn run(cfg: &WorkerConfig, deps: Deps) -> ExitReason {
                     health: l.health,
                     probes: Arc::new(Mutex::new(Vec::new())),
                     machine: l.machine,
+                    screen: l.screen,
                 });
                 let mut runners = l.runners;
                 runners.push(runner);
@@ -2311,8 +2318,20 @@ fn renew(sup: &Supervisor, linked: &Linked) {
             telemetry["routes"] = attested;
         }
     }
+    // SCREEN-GUARD-01: what the screen guard sees, for the board; a free screen gives back steps held for it.
+    if let Some(screen) = &linked.screen {
+        telemetry["screen"] = screen.report();
+    }
     match linked.client.beat(free, telemetry, &tokens) {
         Ok(reply) => {
+            // SCREEN-GUARD-01: the owner's lend and idle threshold for this screen. When they cannot be read, the
+            // screen is not lent until they can (the threshold stays as last read).
+            if let Some(screen) = &linked.screen {
+                match linked.client.screen_settings() {
+                    Ok(settings) => screen.set_policy(settings.as_ref()),
+                    Err(_) => screen.drop_lend(),
+                }
+            }
             if let Some(machine) = &linked.machine {
                 machine.beat_answered();
                 machine.set_on(reply.slots);
@@ -3693,10 +3712,80 @@ pub(crate) mod tests {
             routes: None,
             registered_capacity: Arc::new(AtomicUsize::new(1)),
             machine: Some(machine),
+            screen: None,
         });
         let stop = d.stop.clone();
         let cfg = config(dir);
         (stop, std::thread::spawn(move || run(&cfg, d)))
+    }
+
+    // SCREEN-GUARD-01: every beat says what the screen guard sees, and the owner's lend and idle threshold the worker
+    // reads after it reach the guard the job host asks for the screen.
+    #[test]
+    fn the_beats_report_the_screen_and_bring_the_owners_lend() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeController::new();
+        let net = Arc::new(crate::link::fake::FakeLink::new());
+        let owner = Arc::new(crate::governor::screen_testing::FakePresence::idle(
+            Duration::from_secs(30),
+        ));
+        let guard = Arc::new(crate::governor::ScreenGuard::new(
+            dir.path(),
+            crate::governor::MAIN_DISPLAY,
+            owner.clone(),
+            Arc::new(kordlet_proc::clock::SystemClock),
+        ));
+        let gate = Gate::default();
+        let time = Paced::at_secs(1_000_000);
+        let mut d = deps(&fake, &time.clock, Box::new(gate.clone()), false);
+        d.waiter = time.waiter();
+        let spool = crate::spool::Spool::open(&dir.path().join("spool"), 1)
+            .unwrap()
+            .in_memory();
+        d.link = Some(LinkDeps {
+            client: LinkClient::new("worker-1", net.clone(), spool),
+            runners: Vec::new(),
+            health: None,
+            replay: None,
+            routes: None,
+            registered_capacity: Arc::new(AtomicUsize::new(1)),
+            machine: None,
+            screen: Some(guard.clone()),
+        });
+        let stop = d.stop.clone();
+        let cfg = config(dir.path());
+        let worker = std::thread::spawn(move || run(&cfg, d));
+        let screen_beat = |state: &str| {
+            net.bodies("/beat").iter().any(|b| {
+                let s = &b["telemetry"]["screen"];
+                s["state"] == state && s["display"] == "main" && s["threshold_s"] == 600
+            })
+        };
+        assert!(
+            time.wait_until(10, || screen_beat("owner_active")),
+            "{:?}",
+            net.bodies("/beat")
+        );
+        *net.screen.lock().unwrap() = Some(json!({"idle_threshold_s": 900, "lent": true, "lent_until": null}));
+        assert!(
+            time.wait_until(10, || guard.policy().lend
+                == Some(crate::governor::Lend::UntilTakenBack)),
+            "the lend reached the guard"
+        );
+        assert_eq!(guard.policy().idle_threshold, Duration::from_secs(900));
+        assert!(
+            time.wait_until(10, || screen_beat_lent(&net)),
+            "the next beats say it is lent and free"
+        );
+        stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+    }
+
+    fn screen_beat_lent(net: &crate::link::fake::FakeLink) -> bool {
+        net.bodies("/beat").iter().any(|b| {
+            let s = &b["telemetry"]["screen"];
+            s["state"] == "free" && s["lent"] == true && s["threshold_s"] == 900
+        })
     }
 
     /// [`linked_worker`], sharing `registered` as the worker's registered capacity.
@@ -3722,6 +3811,7 @@ pub(crate) mod tests {
             routes: None,
             registered_capacity: registered,
             machine: None,
+            screen: None,
         });
         let stop = d.stop.clone();
         let cfg = config(dir);
@@ -3798,6 +3888,7 @@ pub(crate) mod tests {
             routes: None,
             registered_capacity: Arc::new(AtomicUsize::new(1)),
             machine: None,
+            screen: None,
         });
         let stop = d.stop.clone();
         let mut cfg = config(dir.path());
@@ -3882,6 +3973,7 @@ pub(crate) mod tests {
             routes: Some(attester.clone()),
             registered_capacity: Arc::new(AtomicUsize::new(1)),
             machine: None,
+            screen: None,
         });
         let stop = d.stop.clone();
         let cfg = config(dir.path());

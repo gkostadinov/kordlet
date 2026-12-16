@@ -198,6 +198,20 @@ pub struct CliSpec {
     pub native_transport: Option<String>,
     #[serde(default)]
     pub native_probe: Option<NativeProbe>,
+    /// What lets the agent see and drive the machine's screen or a browser, switched off per session unless the
+    /// session was granted computer use and holds the screen lease (`crate::contract::SessionSpec::computer_use`).
+    /// Codex: features passed to `--disable`, each only when the CLI's features listing names it
+    /// (`crate::probe::screen_features`); omp: settings sections whose `enabled` a per-session settings overlay sets
+    /// to false.
+    #[serde(default)]
+    pub screen_features: Vec<String>,
+    /// Codex: plugins switched off per session with `-c plugins.<id>.enabled=false` (the bare dotted key; the CLI
+    /// ignores the quoted TOML key form). An override for a plugin that is not installed changes nothing.
+    #[serde(default)]
+    pub screen_plugins: Vec<String>,
+    /// Flags that switch screen and browser control off for one session (Claude Code: `--no-chrome`).
+    #[serde(default)]
+    pub screen_off_flags: Vec<String>,
 }
 
 /// The description of a provider and its capabilities.
@@ -580,6 +594,10 @@ pub fn claude_code() -> ProviderSpec {
                 args: Vec::new(),
                 flags: strings(&["--input-format", "--replay-user-messages", "--session-id"]),
             }),
+            screen_features: Vec::new(),
+            screen_plugins: Vec::new(),
+            // Claude in Chrome is the CLI's way to drive a browser; nothing else of it reaches the screen.
+            screen_off_flags: strings(&["--no-chrome"]),
         }),
         agent_host: AgentHost::Session,
     }
@@ -626,6 +644,11 @@ pub fn omp() -> ProviderSpec {
             brainstorm_features: Vec::new(),
             native_transport: Some("rpc".into()),
             native_probe: None,
+            // omp drives a browser and the desktop from its `eval` tool, each behind its own setting
+            // (`browser.enabled`, `computer.enabled`).
+            screen_features: strings(&["browser", "computer"]),
+            screen_plugins: Vec::new(),
+            screen_off_flags: Vec::new(),
         }),
         agent_host: AgentHost::Session,
     }
@@ -706,6 +729,11 @@ pub fn paseo() -> ProviderSpec {
             brainstorm_features: Vec::new(),
             native_transport: Some("paseo-bridge".into()),
             native_probe: None,
+            // The daemon starts the agent with its own configuration: nothing per session reaches it
+            // (`crate::paseo::driver`, which refuses every session until the daemon supports screen controls).
+            screen_features: Vec::new(),
+            screen_plugins: Vec::new(),
+            screen_off_flags: Vec::new(),
         }),
         agent_host: AgentHost::ExternalDaemon,
     }
@@ -731,6 +759,22 @@ const CODEX_EVIDENCE_FEATURES: [&str; 18] = [
     "request_permissions_tool",
     "tool_suggest",
     "enable_mcp_apps",
+];
+
+/// Features of the Codex CLI that see or drive the screen or a browser, switched off in every session not granted
+/// computer use. A context-only answer and a brainstorm switch them off already (they are in
+/// [`CODEX_EVIDENCE_FEATURES`]).
+const CODEX_SCREEN_FEATURES: [&str; 3] = ["computer_use", "browser_use", "in_app_browser"];
+
+/// Bundled Codex plugins that see or drive the screen or a browser, switched off in every session not granted
+/// computer use: `computer-use` (the desktop), `unified-computer-use` (the desktop and browsers through one tool),
+/// `chrome` (the owner's Chrome) and `browser` (a browser it starts). Codex 0.176.0 installs and enables all four
+/// from its `openai-bundled` marketplace.
+const CODEX_SCREEN_PLUGINS: [&str; 4] = [
+    "computer-use@openai-bundled",
+    "unified-computer-use@openai-bundled",
+    "chrome@openai-bundled",
+    "browser@openai-bundled",
 ];
 
 /// The built-in spec of the Codex CLI. Both of its drivers (`codex-appserver`, with `codex-exec` as the fallback
@@ -781,6 +825,9 @@ pub fn codex() -> ProviderSpec {
             brainstorm_features: brainstorm,
             native_transport: Some("app-server".into()),
             native_probe: Some(NativeProbe::UsageLine { subcommand: "app-server".into() }),
+            screen_features: strings(&CODEX_SCREEN_FEATURES),
+            screen_plugins: strings(&CODEX_SCREEN_PLUGINS),
+            screen_off_flags: Vec::new(),
         }),
         agent_host: AgentHost::Session,
     }
@@ -1131,6 +1178,49 @@ mod tests {
         for id in ["local-model", "anthropic", "router-model", "claude-code", "codex"] {
             assert!(r.get(id).is_some(), "{id}");
         }
+    }
+
+    // SCREEN-GUARD-01: what switches screen control off is data of each CLI's spec. Codex's screen features are in the
+    // context-only answer's and the brainstorm's own sets (so those stages never disable one twice), and a table that
+    // names none of the lists reads as empty ones.
+    #[test]
+    fn the_screen_lists_are_data_of_each_cli() {
+        let r = Registry::builtin();
+        let cli = |id: &str| r.get(id).and_then(|s| s.cli.clone()).unwrap();
+        let codex_cli = cli("codex");
+        assert_eq!(
+            codex_cli.screen_features,
+            ["computer_use", "browser_use", "in_app_browser"]
+        );
+        assert!(
+            codex_cli
+                .screen_plugins
+                .contains(&"computer-use@openai-bundled".to_string())
+        );
+        assert_eq!(codex_cli.screen_plugins.len(), 4);
+        assert!(codex_cli.screen_off_flags.is_empty());
+        for feature in &codex_cli.screen_features {
+            assert!(codex_cli.evidence_features.contains(feature) && codex_cli.brainstorm_features.contains(feature));
+        }
+        assert_eq!(cli("claude-code").screen_off_flags, ["--no-chrome"]);
+        assert!(cli("claude-code").evidence_flags.contains(&"--no-chrome".to_string()));
+        assert_eq!(cli("omp").screen_features, ["browser", "computer"]);
+        let paseo = cli("paseo");
+        assert!(
+            paseo.screen_features.is_empty() && paseo.screen_plugins.is_empty() && paseo.screen_off_flags.is_empty()
+        );
+        let mut other = codex();
+        other.id = "other".into();
+        let text = toml::to_string(&Table2 { provider: vec![other] }).unwrap();
+        let text: String = text
+            .lines()
+            .filter(|l| !l.starts_with("screen_"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let r = Registry::from_toml(&text).unwrap();
+        let read = r.get("other").and_then(|s| s.cli.clone()).unwrap();
+        assert!(read.screen_features.is_empty() && read.screen_plugins.is_empty() && read.screen_off_flags.is_empty());
+        assert!(!crate::contract::SessionSpec::new("implement", "/w", "p").computer_use);
     }
 
     #[test]

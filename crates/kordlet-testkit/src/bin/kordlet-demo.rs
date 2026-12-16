@@ -443,6 +443,18 @@ fn main() -> ExitCode {
     }
 }
 
+/// What a demo machine's screen guard reports in its beats (SCREEN-GUARD-01): one state per machine.
+fn demo_screen(id: &str) -> Value {
+    let (state, idle_s, job, run) = match id {
+        "atlas" => ("in_use", 2_400, Some("job-csv-implement"), Some("run-csv")),
+        "orion" => ("owner_active", 4, None, None),
+        "lyra" => ("locked", 3_600, None, None),
+        _ => ("free", 1_800, None, None),
+    };
+    json!({"display": "main", "state": state, "idle_s": idle_s, "job_id": job, "run_id": run, "threshold_s": 600,
+        "lent": false})
+}
+
 async fn run(args: Args) -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|e| format!("cannot make a state directory: {e}"))?;
     let clock: Arc<dyn Clock> = Arc::new(kordlet_proc::clock::SystemClock);
@@ -453,12 +465,13 @@ async fn run(args: Args) -> Result<(), String> {
     let iso = |back_s: i64| rfc3339(TsUs(now.0 - back_s * TsUs::SECOND));
     let epoch = |back_s: i64| ((now.0 / TsUs::SECOND) - back_s) as f64;
 
-    // Three made-up machines: one in bypass mode with Paseo beside Claude Code and Codex (Paseo runs only where
-    // sessions are unconfined), two in system mode, one of them with an omp agent that writes only its workspace.
+    // Four made-up machines: one in bypass mode with Paseo beside Claude Code and Codex (Paseo runs only where
+    // sessions are unconfined), three in system mode, one of them with an omp agent that writes only its workspace.
     for (id, machine, harnesses, mode, capacity) in [
         ("atlas", "atlas", vec!["claude", "codex", "paseo"], "bypass", 3),
         ("orion", "orion", vec!["codex", "claude"], "system", 2),
         ("vega", "vega", vec!["codex", "omp"], "system", 2),
+        ("lyra", "lyra", vec!["claude"], "system", 1),
     ] {
         let worker = Worker::from_v1(&json!({"id": id, "machine": machine, "harnesses": harnesses,
             "projects": PROJECTS.iter().map(|p| p.0).collect::<Vec<_>>(), "capacity": capacity,
@@ -537,6 +550,8 @@ async fn run(args: Args) -> Result<(), String> {
     let mut config = kordlet_controller::Config::default();
     // The machines stay online for the whole demo without heartbeats of their own.
     config.domain.fresh_seconds = 30 * 86_400;
+    // SCREEN-GUARD-01: the machines' screen reports arrive with link v2 beats, as from a real worker.
+    config.flags.set(kordlet_types::Flag::LinkV2, true);
     for (name, what) in PROJECTS {
         config.domain.projects.insert(
             name.into(),
@@ -585,15 +600,32 @@ async fn run(args: Args) -> Result<(), String> {
     }
 
     // The machines report in as a worker would, so every view (the Machines page, a status answer) has them online.
+    // SCREEN-GUARD-01: each also beats with what its screen guard would see, one state per machine: atlas's screen is in
+    // use by the CSV export's implementation, orion's owner is at the keyboard, vega's screen is free and lyra's is
+    // locked. Lending one and taking it back go through the owner's route, as on a real controller.
     let beats = handle.clone();
     tokio::spawn(async move {
+        let mut sequence = 0u64;
         loop {
-            for id in ["atlas", "orion", "vega"] {
+            sequence += 1;
+            for id in ["atlas", "orion", "vega", "lyra"] {
                 let _ = beats
                     .submit(Submission::new(
                         Command::Worker(kordlet_domain::command::worker::Cmd::Heartbeat {
                             worker_id: id.into(),
                             body: serde_json::Map::new(),
+                        }),
+                        Actor::new(&format!("node:{id}")),
+                    ))
+                    .await;
+                let _ = beats
+                    .submit(Submission::new(
+                        Command::Link(kordlet_domain::command::link::Cmd::Beat {
+                            worker_id: id.into(),
+                            boot: 1,
+                            sequence,
+                            telemetry: json!({"screen": demo_screen(id)}),
+                            held: Vec::new(),
                         }),
                         Actor::new(&format!("node:{id}")),
                     ))

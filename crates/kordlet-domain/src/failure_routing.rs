@@ -9,7 +9,9 @@
 //!
 //! Before all of that, a step the flip carried across with its lease is requeued once when its worker could not reach
 //! a controller during the swap ([`requeue_after_flip`]): v1 fails such a step after its own crash too, but a flip is
-//! planned and must not fail work.
+//! planned and must not fail work. Then a computer-use step whose worker's screen guard stopped or refused its session
+//! goes back to the queue to wait for the screen ([`requeue_for_screen`]): the owner using their own screen is not a
+//! failure of the work.
 
 use kordlet_types::{EntityKind, NewEvent, TsUs};
 use serde_json::{Map, Value, json};
@@ -74,11 +76,20 @@ pub fn may_have_published(job: &Row) -> bool {
 }
 
 /// The attempt limit `cap` puts on a step (`min(max_attempts, cap)`, as a brainstorm's retries are counted), with the
-/// attempt a requeue after a flip added kept on top of it: the requeued attempt never ran to an outcome of its own, so
-/// it does not use up one of the capped attempts.
+/// attempts a requeue after a flip or for the screen added kept on top of it: those interruptions do not use up one
+/// of the capped attempts.
 pub fn capped_attempts(job: &Value, cap: i64) -> i64 {
     let max = job.get("max_attempts").and_then(Value::as_i64).unwrap_or(1);
-    let requeued = i64::from(job.get(REQUEUED_AFTER_FLIP).is_some_and(|r| !r.is_null()));
+    let screen = job
+        .get("attempt_history")
+        .and_then(Value::as_array)
+        .map_or(0, |history| {
+            history
+                .iter()
+                .filter(|h| h.get("reason").and_then(Value::as_str) == Some("screen_unavailable"))
+                .count() as i64
+        });
+    let requeued = i64::from(job.get(REQUEUED_AFTER_FLIP).is_some_and(|r| !r.is_null())) + screen;
     (max - requeued).min(cap) + requeued
 }
 
@@ -209,12 +220,174 @@ pub fn requeue_after_flip(ctx: &mut Ctx<'_>, run: &mut Row, job: &mut Row) -> Op
     Some(out)
 }
 
+/// The step field a requeue for the screen writes: `{"reason", "message", "at"}` of the last time the worker's screen
+/// guard stopped or refused the step's session ([`requeue_for_screen`]), with `"until"` and `"prior_not_before"` while
+/// the requeue holds the step back ([`SCREEN_HOLD_S`]).
+pub const SCREEN_WAIT: &str = "screen_wait";
+
+/// How long a step requeued for the screen is held back at most, in seconds: its `recovery_not_before`, which every
+/// claim and the lane scheduler already honour, is set this far ahead, and a beat whose screen report says `free`
+/// gives it back early ([`release_screen_holds`]). Without a free report the step is offered again when the hold
+/// ends, and a machine whose screen is still not free refuses it again, spending no attempt: at most one refusal per
+/// hold, never a loop.
+pub const SCREEN_HOLD_S: i64 = 600;
+
+/// The most held steps one beat gives back.
+const SCREEN_RELEASES_PER_BEAT: usize = 16;
+
+/// The step's screen hold while it still holds the step: [`SCREEN_WAIT`] has an `until` that is still the step's
+/// `recovery_not_before` (a later recovery or quota wait is never released by a screen report).
+fn own_screen_hold(doc: &Value) -> Option<&Value> {
+    let wait = doc.get(SCREEN_WAIT).filter(|w| w.is_object())?;
+    let until = wait.get("until").and_then(Value::as_f64)?;
+    (doc.get("recovery_not_before").and_then(Value::as_f64) == Some(until)).then_some(wait)
+}
+
+/// SCREEN-GUARD-01: a beat of `worker_id` whose screen report says `free` gives back early the queued computer-use steps
+/// of its projects that a requeue for the screen holds ([`SCREEN_HOLD_S`]): each gets its own not-before time back
+/// (the one it had before the hold, else none). The steps go back to the queue's normal order; which machine takes one
+/// is still the scheduler's, and a machine whose screen is not free refuses it again without spending an attempt.
+pub fn release_screen_holds(view: &dyn crate::view::View, worker_id: &str) -> Vec<NewEvent> {
+    let Some(worker) = view.worker(worker_id).map(|w| w.to_v1()) else {
+        return Vec::new();
+    };
+    let projects = worker
+        .get("projects")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut events = Vec::new();
+    for step in view.queued_steps() {
+        if events.len() >= SCREEN_RELEASES_PER_BEAT {
+            break;
+        }
+        let doc = step.to_v1();
+        if doc.get("computer_use") != Some(&Value::Bool(true))
+            || !doc.get("project").is_some_and(|p| projects.contains(p))
+        {
+            continue;
+        }
+        let Some(wait) = own_screen_hold(&doc) else { continue };
+        let mut set = Map::new();
+        let mut unset = Vec::new();
+        match wait.get("prior_not_before").and_then(Value::as_f64) {
+            Some(prior) => {
+                set.insert("recovery_not_before".into(), json!(prior));
+            }
+            None => unset.push("recovery_not_before".to_string()),
+        }
+        events.push(crate::view::fields_set(step::KIND, step.id(), set, unset));
+    }
+    events
+}
+
+/// A computer-use step (`computer_use: true`) whose worker reports `screen_unavailable` (SCREEN-GUARD-01: the owner
+/// used the screen during the session, or the screen was locked, busy or unreadable when it was to start) goes back to
+/// the queue instead of failing. The guard's reason is `result.data.failure.reason`, one of
+/// [`crate::command::system::SCREEN_REASONS`] (any other reads as `screen_unknown`), and its message is always the
+/// controller's own words for it, never the worker's text.
+///
+/// As [`requeue_after_flip`]: the checkpoint, dependencies and harness are kept; the lease, routing and dispatch block
+/// are cleared; the attempt is recorded in `attempt_history` with the reason `screen_unavailable`, the screen reason
+/// and its message, and does not count against `max_attempts`, which rises by one (its number is not reused). No
+/// recovery and no repair run: the run keeps its status, and its `summary` becomes the message (but for a follow-up
+/// answer's step, which leaves the card's summary alone). The step keeps [`SCREEN_WAIT`], and `job.screen_requeued`
+/// shows the requeue on the timeline. The step is held back up to [`SCREEN_HOLD_S`] (its `recovery_not_before`, unless a
+/// later wait already holds it) and given back early by the first beat of one of its project's machines that reports
+/// its screen `free` ([`release_screen_holds`]), so a machine whose owner is at the screen is not offered it again and
+/// again.
+///
+/// `None` for any other failure, for a step not granted computer use, and for a step whose outcome may be outside
+/// already ([`may_have_published`]: a merge, a deploy, a publication), each routed as before.
+pub fn requeue_for_screen(ctx: &mut Ctx<'_>, run: &mut Row, job: &mut Row) -> Option<Vec<NewEvent>> {
+    use crate::command::system::{SCREEN_UNAVAILABLE, screen_message};
+    let prior = job.get("result").as_object().cloned().unwrap_or_default();
+    if g(&prior, "error").as_str() != Some(SCREEN_UNAVAILABLE)
+        || job.get("computer_use") != &Value::Bool(true)
+        || may_have_published(job)
+    {
+        return None;
+    }
+    let failure = obj_at(&job.value(), &["result", "data", "failure"]);
+    let reason = Some(text(g(&failure, "reason")))
+        .filter(|r| screen_message(r).is_some())
+        .unwrap_or("screen_unknown")
+        .to_string();
+    let message = screen_message(&reason).unwrap_or_default();
+    let mut out = Vec::new();
+    let mut previous = Map::new();
+    for key in ["worker_id", "machine", "harness", "attempt"] {
+        previous.insert(key.into(), job.get(key).clone());
+    }
+    previous.insert("reason".into(), json!(SCREEN_UNAVAILABLE));
+    previous.insert("screen_reason".into(), json!(reason));
+    previous.insert("message".into(), json!(message));
+    previous.insert("summary".into(), json!(py::clip(&py::str(g(&prior, "summary")), 4000)));
+    previous.insert("session_id".into(), g(&prior, "session_id").clone());
+    let checkpoint = prior.get("data").and_then(|d| d.get("git")).cloned();
+    previous.insert("checkpoint".into(), checkpoint.unwrap_or(json!({})));
+    previous.insert("result".into(), Value::Object(prior));
+    let mut history = job.get("attempt_history").as_array().cloned().unwrap_or_default();
+    history.push(Value::Object(previous));
+    job.set("attempt_history", Value::Array(history));
+    if let Some(max) = job.get("max_attempts").as_i64() {
+        job.set("max_attempts", json!(max + 1));
+    }
+    job.pop("result_hash");
+    job.set("status", json!("queued"));
+    job.set("worker_id", Value::Null);
+    job.set("lease_token", Value::Null);
+    if job.cur.contains_key("lease_token_sha256") {
+        job.set("lease_token_sha256", Value::Null);
+    }
+    job.set("lease_until", Value::Null);
+    job.set("routing", json!({}));
+    for key in [
+        "started_at",
+        "completed_at",
+        "routing_pending",
+        "dispatch_blocked",
+        "dispatch_reason",
+        "dispatch_message",
+    ] {
+        job.pop(key);
+    }
+    let mut wait = json!({"reason": reason, "message": message, "at": v1_now(ctx.now)});
+    let until = (ctx.now.0.div_euclid(TsUs::SECOND) + SCREEN_HOLD_S) as f64;
+    let own = job.get("recovery_not_before").as_f64();
+    if own.is_none_or(|o| o < until) {
+        wait["until"] = json!(until);
+        wait["prior_not_before"] = own.map_or(Value::Null, |o| json!(o));
+        job.set("recovery_not_before", json!(until));
+    }
+    job.set(SCREEN_WAIT, wait);
+    job.put(&mut out);
+    let stage = job.str("stage").to_string();
+    if stage != "answer" {
+        run.set("summary", json!(message));
+        run.set("updated_at", json!(v1_now(ctx.now)));
+        run.put(&mut out);
+    }
+    event(
+        &mut out,
+        "job.screen_requeued",
+        json!({"job_id": job.id(), "stage": stage, "reason": reason, "message": message,
+               "attempt": job.get("attempt")}),
+        Some(run.id()),
+    );
+    Some(out)
+}
+
 /// v1 `_failure` (`controller.py:2033-2123`). The view must already hold the step's failure.
 ///
 /// `RoleRouting`: a routed step's outcome is recorded last (`routing_policy::outcome_event`), except for a carried
-/// step requeued after a flip ([`requeue_after_flip`]): the flip, not the route, failed that attempt.
+/// step requeued after a flip ([`requeue_after_flip`]) and a step requeued for the screen ([`requeue_for_screen`]):
+/// the flip or the owner's use of the screen, not the route, ended that attempt.
 pub fn on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
     if let Some(events) = requeue_after_flip(ctx, &mut Row::of_run(run), &mut Row::of_step(step)) {
+        return events;
+    }
+    if let Some(events) = requeue_for_screen(ctx, &mut Row::of_run(run), &mut Row::of_step(step)) {
         return events;
     }
     let mut events = try_on_failure(ctx, run, step).unwrap_or_default();
@@ -585,12 +758,17 @@ mod tests {
         world.plan(&run_id, one_task());
         let code = world.step_of(&run_id, "implement");
         world.finish(code.id(), json!({"ok": true, "summary": "Implemented"}));
+        at_test_of(world, &run_id)
+    }
+
+    /// [`at_test`] for a run already submitted and implemented: the worker `alpha`, and the run's test step.
+    fn at_test_of(world: &mut World, run_id: &str) -> (String, String) {
         let doc = json!({"id": "alpha", "machine": "host-a", "harnesses": ["codex", "claude"], "projects": ["demo"],
             "capacity": 1, "registered_at": "2023-11-14T22:00:00+00:00"});
         world.view.put(&crate::entities::worker::Worker::from_v1(&doc).unwrap());
         world.view.seen.insert("alpha".to_string(), world.now);
-        let test = world.step_of(&run_id, "test");
-        (run_id, test.id().to_string())
+        let test = world.step_of(run_id, "test");
+        (run_id.to_string(), test.id().to_string())
     }
 
     /// The worker claims through the claim command; answers the claimed job (its lease token included).
@@ -832,6 +1010,284 @@ mod tests {
             assert_eq!(capped_attempts(&job, 3), limit, "{job}");
         }
         assert_eq!(capped_attempts(&json!({}), 3), 1);
+        let history = json!([
+            {"reason": "screen_unavailable"}, {"reason": "screen_unavailable"}, {"reason": "network"}
+        ]);
+        let mut job = json!({"max_attempts": 7, "attempt_history": history});
+        assert_eq!(
+            capped_attempts(&job, 3),
+            5,
+            "screen interruptions preserve the capped retry budget"
+        );
+        job[REQUEUED_AFTER_FLIP] = requeued;
+        job["max_attempts"] = json!(8);
+        assert_eq!(
+            capped_attempts(&job, 3),
+            6,
+            "screen and flip interruptions both stay above the cap"
+        );
+    }
+
+    fn screen_refusal(reason: &str) -> Value {
+        let message = crate::command::system::screen_message(reason).unwrap_or("?");
+        json!({"ok": false, "error": "screen_unavailable", "summary": message,
+               "data": {"failure": {"category": "screen", "reason": reason, "message": message},
+                        "git": {"base_commit": A40, "head": B40}}})
+    }
+
+    // SCREEN-GUARD-01: a card granted computer use grants it to the steps it queues. When the worker's screen guard
+    // stops or refuses its session because the owner used the screen, the step goes back to the queue without spending
+    // an attempt (`max_attempts` rises by one and the history records why), with no recovery or repair: the run keeps
+    // its status, its summary says why it waits, the step keeps the reason and `job.screen_requeued` is on the
+    // timeline. The step is then held back for `SCREEN_HOLD_S`, so no claim takes it while the owner is at the screen;
+    // a free screen report gives it back early, and without one it is offered again when the hold ends.
+    #[test]
+    fn a_computer_use_step_the_screen_guard_stopped_is_requeued_without_spending_an_attempt() {
+        let mut world = World::new();
+        let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        let mut run = world.run(&run_id).to_v1();
+        run["computer_use"] = json!(true);
+        world.view.put(&Run::from_v1(&run).unwrap());
+        world.plan(&run_id, one_task());
+        let code = world.step_of(&run_id, "implement");
+        assert_eq!(
+            code.to_v1()["computer_use"],
+            json!(true),
+            "the card's grant reaches its steps"
+        );
+        world.finish(code.id(), json!({"ok": true, "summary": "Implemented"}));
+        let (_, test) = at_test_of(&mut world, &run_id);
+        assert_eq!(world.view.step(&test).unwrap().to_v1()["computer_use"], json!(true));
+
+        // Claimed, then stopped (or refused before it started) by the worker's screen guard.
+        let cmd = crate::command::worker::Cmd::Claim {
+            worker_id: "alpha".into(),
+            interactive: false,
+            ticket: None,
+        };
+        let job = claim(&mut world);
+        assert_eq!(
+            (job["id"].as_str(), job["attempt"].clone()),
+            (Some(test.as_str()), json!(1))
+        );
+        assert_eq!(
+            job["computer_use"],
+            json!(true),
+            "the worker reads the grant from the claimed job"
+        );
+        let status = world.run(&run_id).to_v1()["status"].clone();
+        let events = complete(&mut world, &job, screen_refusal("owner_present"));
+        let message = "The owner is using the screen";
+        let requeued_event = events
+            .iter()
+            .find(|e| e.event.kind_name() == "job.screen_requeued")
+            .unwrap_or_else(|| panic!("{:?}", kinds(&events)));
+        assert_eq!(
+            requeued_event.event.payload(),
+            json!({"data": {"job_id": test, "stage": "test", "reason": "owner_present", "message": message,
+                            "attempt": 1}, "run_id": run_id})
+        );
+        assert!(
+            !kinds(&events)
+                .iter()
+                .any(|k| k.starts_with("recovery.") || k.starts_with("repair.")),
+            "no recovery and no repair: {:?}",
+            kinds(&events)
+        );
+        let requeued = world.view.step(&test).unwrap().to_v1();
+        assert_eq!(requeued["status"], json!("queued"));
+        assert_eq!(
+            requeued["max_attempts"].as_i64(),
+            job["max_attempts"].as_i64().map(|m| m + 1),
+            "the stopped attempt does not count"
+        );
+        assert_eq!(
+            (
+                &requeued["worker_id"],
+                &requeued["lease_until"],
+                &requeued["lease_token"]
+            ),
+            (&Value::Null, &Value::Null, &Value::Null)
+        );
+        let until = (world.now.0.div_euclid(TsUs::SECOND) + SCREEN_HOLD_S) as f64;
+        assert_eq!(
+            (
+                &requeued[SCREEN_WAIT]["reason"],
+                &requeued[SCREEN_WAIT]["message"],
+                &requeued[SCREEN_WAIT]["until"],
+                &requeued["recovery_not_before"]
+            ),
+            (&json!("owner_present"), &json!(message), &json!(until), &json!(until)),
+            "held back for the screen"
+        );
+        let last = requeued["attempt_history"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(
+            (
+                &last["reason"],
+                &last["screen_reason"],
+                &last["message"],
+                &last["attempt"],
+                &last["worker_id"]
+            ),
+            (
+                &json!("screen_unavailable"),
+                &json!("owner_present"),
+                &json!(message),
+                &json!(1),
+                &json!("alpha")
+            )
+        );
+        assert_eq!(last["checkpoint"]["head"], json!(B40), "the work it kept is recorded");
+        let run = world.run(&run_id).to_v1();
+        assert_eq!((&run["status"], &run["summary"]), (&status, &json!(message)));
+
+        // Held: no claim takes it. A machine of another project reporting a free screen gives nothing back; one of its
+        // project does, and the next claim runs it under the next number.
+        let idle = world
+            .decide(crate::engine::Command::Worker(cmd.clone()))
+            .expect("claim");
+        assert!(
+            matches!(idle.reply, crate::reply::Reply::Claim { job: None }),
+            "{:?}",
+            idle.reply
+        );
+        assert!(release_screen_holds(&world.view, "no-such-worker").is_empty());
+        let released = release_screen_holds(&world.view, "alpha");
+        assert_eq!(released.len(), 1, "{:?}", kinds(&released));
+        world.apply(&released);
+        let doc = world.view.step(&test).unwrap().to_v1();
+        assert!(doc.get("recovery_not_before").is_none_or(Value::is_null), "{doc}");
+        assert!(
+            release_screen_holds(&world.view, "alpha").is_empty(),
+            "a released hold is not released again"
+        );
+        let again = claim(&mut world);
+        assert_eq!(
+            (again["id"].as_str(), again["attempt"].clone()),
+            (Some(test.as_str()), json!(2))
+        );
+        complete(&mut world, &again, screen_refusal("screen_locked"));
+        let doc = world.view.step(&test).unwrap().to_v1();
+        assert_eq!(
+            (&doc["status"], &doc["max_attempts"], &doc[SCREEN_WAIT]["message"]),
+            (&json!("queued"), &json!(3), &json!("The screen is locked"))
+        );
+
+        // Without a free report the hold ends on its own, and the step is offered again.
+        let idle = world
+            .decide(crate::engine::Command::Worker(cmd.clone()))
+            .expect("claim");
+        assert!(matches!(idle.reply, crate::reply::Reply::Claim { job: None }));
+        world.now = TsUs(world.now.0 + (SCREEN_HOLD_S + 1) * TsUs::SECOND);
+        let third = claim(&mut world);
+        assert_eq!(
+            (third["id"].as_str(), third["attempt"].clone()),
+            (Some(test.as_str()), json!(3))
+        );
+    }
+
+    // SCREEN-GUARD-01: a requeue for the screen never shortens a later wait that already holds the step (a recovery
+    // backoff), a free screen report never releases that wait, and a released hold gives the step back the not-before
+    // time it had before the hold.
+    #[test]
+    fn a_screen_hold_keeps_a_longer_wait_and_gives_back_the_one_it_replaced() {
+        let mut world = World::new();
+        let (run_id, test) = at_test(&mut world);
+        let mut failed = world.view.step(&test).unwrap().to_v1();
+        failed["status"] = json!("failed");
+        failed["attempt"] = json!(1);
+        failed["computer_use"] = json!(true);
+        failed["result"] = screen_refusal("owner_present");
+        let run = world.run(&run_id);
+        let now_s = world.now.0.div_euclid(TsUs::SECOND);
+        let held_with = |world: &mut World, prior: Option<i64>| {
+            let mut doc = failed.clone();
+            if let Some(prior) = prior {
+                doc["recovery_not_before"] = json!(prior as f64);
+            }
+            let step = Step::from_v1(&doc).unwrap();
+            world.view.put(&step);
+            let events =
+                requeue_for_screen(&mut world.ctx(), &mut Row::of_run(&run), &mut Row::of_step(&step)).unwrap();
+            world.apply(&events);
+            world.view.step(&test).unwrap().to_v1()
+        };
+        let longer = now_s + 2 * SCREEN_HOLD_S;
+        let doc = held_with(&mut world, Some(longer));
+        assert_eq!(
+            doc["recovery_not_before"],
+            json!(longer as f64),
+            "the longer wait stays"
+        );
+        assert!(doc[SCREEN_WAIT].get("until").is_none(), "{doc}");
+        assert!(
+            release_screen_holds(&world.view, "alpha").is_empty(),
+            "not the screen's to release"
+        );
+        let shorter = now_s + 30;
+        let doc = held_with(&mut world, Some(shorter));
+        assert_eq!(doc["recovery_not_before"], json!((now_s + SCREEN_HOLD_S) as f64));
+        assert_eq!(doc[SCREEN_WAIT]["prior_not_before"], json!(shorter as f64));
+        world.apply(&release_screen_holds(&world.view, "alpha"));
+        assert_eq!(
+            world.view.step(&test).unwrap().to_v1()["recovery_not_before"],
+            json!(shorter as f64),
+            "the wait it replaced comes back"
+        );
+        let mut other = world.view.step(&test).unwrap().to_v1();
+        other["computer_use"] = json!(false);
+        other["recovery_not_before"] = json!((now_s + SCREEN_HOLD_S) as f64);
+        other[SCREEN_WAIT] = json!({"until": (now_s + SCREEN_HOLD_S) as f64});
+        world.view.put(&Step::from_v1(&other).unwrap());
+        assert!(
+            release_screen_holds(&world.view, "alpha").is_empty(),
+            "a step without the grant is never released by a screen report"
+        );
+    }
+
+    // SCREEN-GUARD-01: only a step granted computer use, and never one whose outcome may be outside already (a merge,
+    // a deploy, a publication), is requeued for the screen; any other failure is routed as before. A reason the
+    // controller does not know reads as `screen_unknown`, and the message is always the controller's own words.
+    #[test]
+    fn only_a_computer_use_step_that_publishes_nothing_is_requeued_for_the_screen() {
+        let mut world = World::new();
+        let (run_id, test) = at_test(&mut world);
+        let mut failed = world.view.step(&test).unwrap().to_v1();
+        failed["status"] = json!("failed");
+        failed["attempt"] = json!(1);
+        failed["computer_use"] = json!(true);
+        failed["result"] = screen_refusal("owner_present");
+        let run = world.run(&run_id);
+        let requeue = |world: &mut World, patch: Value| {
+            let mut doc = failed.clone();
+            doc.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+            let step = Step::from_v1(&doc).unwrap();
+            requeue_for_screen(&mut world.ctx(), &mut Row::of_run(&run), &mut Row::of_step(&step))
+        };
+        assert!(requeue(&mut world, json!({})).is_some(), "the control case");
+        let mut odd = screen_refusal("owner_present");
+        odd["data"]["failure"]["reason"] = json!("cat_on_keyboard");
+        odd["summary"] = json!("Free text from the worker");
+        let events = requeue(&mut world, json!({"result": odd})).unwrap();
+        world.apply(&events);
+        let doc = world.view.step(&test).unwrap().to_v1();
+        assert_eq!(
+            doc[SCREEN_WAIT]["message"],
+            json!("This machine cannot tell whether the owner is using its screen")
+        );
+        assert_eq!(doc[SCREEN_WAIT]["reason"], json!("screen_unknown"));
+        for (patch, what) in [
+            (json!({"computer_use": false}), "a step without the grant"),
+            (json!({"stage": "merge"}), "a merge"),
+            (json!({"stage": "deploy"}), "a deploy"),
+            (json!({"observed_publication": {"sha": A40}}), "an observed publication"),
+            (
+                json!({"result": {"ok": false, "error": "tests_failed", "summary": "Tests failed"}}),
+                "another failure",
+            ),
+        ] {
+            assert!(requeue(&mut world, patch).is_none(), "{what}");
+        }
     }
 
     fn run_to_review(world: &mut World) -> (String, Step) {

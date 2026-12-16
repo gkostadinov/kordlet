@@ -66,8 +66,10 @@ allow = [
   "w3.org",
 ]
 
-# Addresses that are not people: the scp-style Git remote of a code host and the no-reply addresses of the commit
-# trailers. An entry that starts with `@` allows every address of that domain and its subdomains.
+# Addresses that are not people: the scp-style Git remote of a code host, the no-reply addresses of the commit
+# trailers and the per-session Codex config key that turns off a bundled plugin
+# (`plugins.computer-use@openai-bundled.enabled=false`). An entry that starts with `@` allows every address of that
+# domain and its subdomains.
 [emails]
 allow = [
   "git@github.com",
@@ -75,6 +77,7 @@ allow = [
   "noreply@anthropic.com",
   "noreply@github.com",
   "@users.noreply.github.com",
+  "@openai-bundled.enabled",
 ]
 
 # UUIDs that stand for an identifier in test data of the v1 tree (`tests/`, `swarmhub/static/hub/mock.js`), which is

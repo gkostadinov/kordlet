@@ -51,7 +51,7 @@ kind = "process"
 machine = "host-b"
 harnesses = ["codex", "claude"]
 projects = []
-extra = { evidence_answers = true, harnesses = { codex = { binary = "${workdir}/bin/codex", transport = "exec", args = ["--enable", "shell_tool"] }, claude = { binary = "${workdir}/bin/claude", transport = "exec" } } }
+extra = { evidence_answers = true, harnesses = { codex = { binary = "${workdir}/bin/codex", transport = "exec", args = ["--profile", "fixture"] }, claude = { binary = "${workdir}/bin/claude", transport = "exec" } } }
 
 [[fixture.workers]]
 id = "worker-3"

@@ -151,6 +151,9 @@ v1_events! {
     JobPublicationPending => "job.publication_pending",
     JobSteer => "job.steer",
     JobSteerUpdated => "job.steer_updated",
+    // v2 only (SCREEN-GUARD-01): a computer-use step the worker's screen guard stopped or refused went back to the
+    // queue without spending an attempt. It is on the run's stream as its other job events are; v1 never writes it.
+    JobScreenRequeued => "job.screen_requeued",
     // Routing and recovery.
     RouteSelected => "route.selected",
     RecoveryNone => "recovery.none",

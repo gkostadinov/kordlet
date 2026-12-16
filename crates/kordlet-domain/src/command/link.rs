@@ -146,6 +146,56 @@ pub const HELD: &str = "held";
 /// "slept_us"}` of the last suspension (`slept_us` is what the worker measured, or null).
 pub const SUSPENDED_FIELD: &str = "suspended";
 
+/// SCREEN-GUARD-01: the volatile key of what a worker's last beat said about its screen (`link`/`<worker id>`):
+/// `{"display", "state", "idle_s", "job_id", "run_id", "threshold_s", "lent", "at": us}`, checked and bounded
+/// ([`screen_report`]). Every beat refreshes it, whatever the flags, and a beat without it (or with one that does not
+/// check) clears it. The Machines view shows it (`crate::command::system::screen_report`), and a report that says
+/// `free` gives back the computer-use steps a requeue for the screen holds
+/// (`crate::failure_routing::release_screen_holds`).
+pub const SCREEN: &str = "screen";
+/// The states a screen report may say: `free` (a computer-use session may start now), `in_use` (a session holds the
+/// screen), `owner_active` (the owner used it within the threshold and has not lent it), `locked` and `unknown`.
+pub const SCREEN_STATES: [&str; 5] = ["free", "in_use", "owner_active", "locked", "unknown"];
+/// The longest idle time a screen report keeps, in seconds (a year); a longer one is kept as this.
+const MAX_IDLE_S: u64 = 366 * 86_400;
+
+/// Whether `s` is a short safe token of at most `max` characters: letters, digits, `_` and `-`, and also `.` and `:`
+/// when `dotted`.
+fn safe_token(s: &str, max: usize, dotted: bool) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-') || dotted && matches!(c, '.' | ':'))
+}
+
+/// What a beat's `telemetry.screen` says about the machine's screen, checked and bounded: a known state, a display
+/// name of at most 32 letters, digits, `_` and `-` (else null), a job and run id of at most 64 such characters, `.`
+/// and `:` included (else null), the idle time and threshold in whole seconds (capped), and whether the screen is
+/// lent. `None` without a report or with a state that is not one of [`SCREEN_STATES`].
+pub fn screen_report(telemetry: &Value, now: TsUs) -> Option<Value> {
+    let s = telemetry.get("screen")?.as_object()?;
+    let state = s
+        .get("state")
+        .and_then(Value::as_str)
+        .filter(|st| SCREEN_STATES.contains(st))?;
+    let token = |key: &str, max: usize, dotted: bool| {
+        s.get(key)
+            .and_then(Value::as_str)
+            .filter(|v| safe_token(v, max, dotted))
+            .map_or(Value::Null, |v| json!(v))
+    };
+    Some(json!({
+        "display": token("display", 32, false),
+        "state": state,
+        "idle_s": s.get("idle_s").and_then(Value::as_u64).map(|i| i.min(MAX_IDLE_S)),
+        "job_id": token("job_id", 64, true),
+        "run_id": token("run_id", 64, true),
+        "threshold_s": s.get("threshold_s").and_then(Value::as_u64).map(|t| t.min(MAX_IDLE_S)),
+        "lent": s.get("lent").and_then(Value::as_bool).unwrap_or(false),
+        "at": now.0,
+    }))
+}
+
 /// The slot classes a machine report may name.
 const SLOT_CLASSES: [&str; 5] = ["interactive", "agent", "command", "heavy", "landing"];
 
@@ -487,6 +537,19 @@ fn beat(
         id: worker_id.to_string(),
         key: crate::model_call::ATTESTED.into(),
         value: model_call_attestation(&telemetry, ctx.now),
+    });
+    // SCREEN-GUARD-01: the machine's screen as the worker's guard reads it, for the Machines view; refreshed by every
+    // beat and cleared by a beat without it. A free screen gives back the computer-use steps held for the screen.
+    let screen = screen_report(&telemetry, ctx.now);
+    if screen.as_ref().and_then(|s| s.get("state")).and_then(Value::as_str) == Some("free") {
+        d.events
+            .extend(crate::failure_routing::release_screen_holds(ctx.view, worker_id));
+    }
+    d.volatile.push(VolatileOp {
+        kind: LINK,
+        id: worker_id.to_string(),
+        key: SCREEN.into(),
+        value: screen,
     });
     // P5-01, behind `QuotaDispatch` (route eligibility belongs with account-aware dispatch): the routes the worker
     // attested, journaled as `node.route_attested` when one changed or its record is older than an attestation lasts.
@@ -1157,6 +1220,103 @@ mod tests {
             json!(NOW / 1_000_000 - ATTESTATION_FRESH_S),
             "never older than it lasts"
         );
+    }
+
+    // SCREEN-GUARD-01: every beat keeps what the worker's screen guard says, checked and bounded (a known state, short
+    // safe ids, capped numbers), with no flag but the link's own; a report that does not check is not kept, and a beat
+    // without one clears it.
+    #[test]
+    fn a_beat_keeps_the_checked_screen_report_and_a_beat_without_one_clears_it() {
+        let view = world();
+        let on = Flags::from_iter([Flag::LinkV2]);
+        let with = |telemetry: Value| Cmd::Beat {
+            worker_id: "w1".into(),
+            boot: 1,
+            sequence: 1,
+            telemetry,
+            held: Vec::new(),
+        };
+        let kept = |telemetry: Value| {
+            let d = decide(&view, &on, with(telemetry)).expect("a beat");
+            let ops: Vec<_> = d.volatile.iter().filter(|v| v.key == SCREEN).collect();
+            assert_eq!(ops.len(), 1, "every beat writes the screen key once");
+            ops[0].value.clone()
+        };
+        let report = json!({"screen": {"display": "main", "state": "in_use", "idle_s": 1_000_000_000_u64,
+            "job_id": "job-1", "run_id": "run-1", "threshold_s": 600, "lent": true}});
+        assert_eq!(
+            kept(report),
+            Some(
+                json!({"display": "main", "state": "in_use", "idle_s": 366 * 86_400, "job_id": "job-1",
+                        "run_id": "run-1", "threshold_s": 600, "lent": true, "at": NOW})
+            )
+        );
+        let odd = json!({"screen": {"display": "main display", "state": "free", "idle_s": -3,
+            "job_id": "x".repeat(65), "run_id": "run/../1", "lent": "yes"}});
+        assert_eq!(
+            kept(odd),
+            Some(
+                json!({"display": null, "state": "free", "idle_s": null, "job_id": null, "run_id": null,
+                        "threshold_s": null, "lent": false, "at": NOW})
+            )
+        );
+        for refused in [
+            json!({"screen": {"state": "borrowed"}}),
+            json!({"screen": {"display": "main"}}),
+            json!({"screen": "free"}),
+            json!({"free_slots": 1}),
+        ] {
+            assert_eq!(kept(refused.clone()), None, "{refused}");
+        }
+    }
+
+    // SCREEN-GUARD-01: a beat whose screen report says `free` gives back the queued computer-use steps of the worker's
+    // projects that a requeue for the screen holds; any other report, a step whose wait is not the screen's and
+    // another project's step keep waiting.
+    #[test]
+    fn a_free_screen_report_gives_back_the_steps_held_for_the_screen() {
+        let mut view = world();
+        let until = (NOW / TsUs::SECOND + crate::failure_routing::SCREEN_HOLD_S) as f64;
+        let wait = json!({"reason": "owner_present", "message": "The owner is using the screen", "until": until,
+            "prior_not_before": null});
+        for (id, project, not_before, computer_use) in [
+            ("held", "demo", until, true),
+            ("later", "demo", until + 60.0, true),
+            ("elsewhere", "other", until, true),
+            ("plain", "demo", until, false),
+        ] {
+            let step = crate::entities::step::Step::from_v1(&json!({"id": id, "run_id": "run-1",
+                "project": project, "stage": "implement", "status": "queued", "attempt": 1,
+                "computer_use": computer_use, "recovery_not_before": not_before,
+                crate::failure_routing::SCREEN_WAIT: wait}))
+            .expect("a step");
+            view.put(&step);
+        }
+        let on = Flags::from_iter([Flag::LinkV2]);
+        let with = |state: &str, sequence: u64| Cmd::Beat {
+            worker_id: "w1".into(),
+            boot: 1,
+            sequence,
+            telemetry: json!({"screen": {"display": "main", "state": state, "threshold_s": 600}}),
+            held: Vec::new(),
+        };
+        let released = |d: &Decision| -> Vec<String> {
+            d.events
+                .iter()
+                .filter_map(|e| match &e.event {
+                    kordlet_types::Event::Fields(f) if f.unset.contains(&"recovery_not_before".to_string()) => {
+                        Some(f.id.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        for state in ["owner_active", "locked", "in_use", "unknown"] {
+            let d = decide(&view, &on, with(state, 1)).expect("a beat");
+            assert!(released(&d).is_empty(), "{state}");
+        }
+        let d = decide(&view, &on, with("free", 1)).expect("a beat");
+        assert_eq!(released(&d), ["held"]);
     }
 
     // P4-10 `Slots`: a beat keeps what the worker says about its machine (the classes its governor closed, checked

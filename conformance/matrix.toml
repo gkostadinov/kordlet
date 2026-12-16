@@ -380,3 +380,27 @@ scenario = "a-qa-visual-card-captures-reviews-and-completes-on-the-owners-accept
 flags = ["workflow_templates"]
 systems = ["rust"]
 reason = "a qa-visual card runs its template's phases: the Rust worker's capture stage stores screenshot receipts for the head under test, the reviewer gets them, and the owner's acceptance completes the run"
+
+# SCREEN-GUARD-01: the Rust worker starts every agent session not granted computer use with screen control off,
+# through per-session flags (Codex `--disable <feature>` and `-c plugins.<id>.enabled=false`, Claude Code
+# `--no-chrome`); v1 passes none, and no flag guards the difference (the screen guard is always on). The v1 scenario
+# that pins Codex's exact coding commands is not run against the Rust worker, and the Rust scenarios that pin the
+# screen-off flags are not run against v1.
+
+[[flagged-difference]]
+scenario = "a-context-only-opt-out-leaves-the-coding-stage-commands-unchanged"
+systems = ["rust-worker", "rust"]
+flag = ""
+reason = "v1 starts Codex's coding stages with screen control on, so its exact commands carry no `--disable`; the Rust worker adds the screen-off flags to every session not granted computer use, and codex-coding-stages-start-with-screen-control-off checks the same opt-out with them"
+
+[[flagged-difference]]
+scenario = "codex-coding-stages-start-with-screen-control-off"
+systems = ["python"]
+flag = ""
+reason = "v1 has no screen guard: its Codex coding commands carry no screen-off flags"
+
+[[flagged-difference]]
+scenario = "claude-coding-stages-start-with-chrome-off"
+systems = ["python"]
+flag = ""
+reason = "v1 has no screen guard: its Claude Code coding commands carry no `--no-chrome`"

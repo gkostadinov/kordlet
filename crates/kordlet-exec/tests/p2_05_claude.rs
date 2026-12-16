@@ -544,6 +544,41 @@ mod tests {
             );
         }
 
+        // SCREEN-GUARD-01: a Claude session not granted computer use starts with Claude in Chrome off, over the per-turn
+        // CLI and over stream-json alike; one granted computer use (and holding the screen lease) starts without it.
+        #[tokio::test]
+        async fn a_claude_session_starts_with_chrome_off_unless_granted() {
+            let bin = bin_dir();
+            let lines: Vec<String> =
+                vec![r#"{"type":"result","subtype":"success","result":"x","session_id":"s1"}"#.into()];
+            for (cfg, stage) in [
+                (config(), "implement"),
+                (stream_config(), "implement"),
+                (config(), "plan"),
+            ] {
+                for computer_use in [false, true] {
+                    let runner = Arc::new(ScriptedRunner::new([scripted(&lines, 0)]));
+                    let mut exec = ClaudeCli::new(options(bin.path(), runner.clone(), cfg.clone()));
+                    let mut spec = SessionSpec::new(stage, std::env::temp_dir(), "go");
+                    spec.sandbox = SandboxMode::Bypass;
+                    spec.computer_use = computer_use;
+                    let events = run_to_end(&mut exec, spec).await;
+                    assert!(matches!(events.last(), Some(ExecEvent::Result(_))), "{events:?}");
+                    let argv: Vec<String> = runner.calls()[0]
+                        .iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect();
+                    let chrome = argv.iter().filter(|a| *a == "--no-chrome").count();
+                    assert_eq!(
+                        chrome,
+                        usize::from(!computer_use),
+                        "{stage} {}: {argv:?}",
+                        cfg.transport
+                    );
+                }
+            }
+        }
+
         #[tokio::test]
         async fn the_session_argv_is_the_stream_json_argv_with_the_stage_isolation() {
             let bin = bin_dir();
@@ -1100,6 +1135,7 @@ cat >/dev/null
 
         #[test]
         fn the_sandbox_layer_changes_the_argv_not_the_policy() {
+            let screen_off = vec!["--no-chrome".to_string()];
             let mk = |layer| ArgvSpec {
                 stage: "implement",
                 sandbox: SandboxMode::WorkspaceWrite,
@@ -1117,6 +1153,8 @@ cat >/dev/null
                 permission_prompts: false,
                 partial_messages: false,
                 machine_bypass: false,
+                computer_use: false,
+                screen_off_flags: &screen_off,
             };
             let provider = build(&mk(SandboxLayer::ProviderTool)).unwrap();
             let os = build(&mk(SandboxLayer::KordletOs)).unwrap();

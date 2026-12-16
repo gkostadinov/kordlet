@@ -285,6 +285,9 @@ struct Ctx {
     partial_messages: bool,
     /// The machine runs in bypass mode (`SessionSpec::machine_bypass`).
     machine_bypass: bool,
+    /// The session was granted computer use and holds the screen lease (`SessionSpec::computer_use`); otherwise
+    /// every process of the session gets the spec's screen-off flags.
+    computer_use: bool,
     /// Told the leader of each process the session starts (`ExecutorConfig::on_spawn`).
     on_spawn: crate::registry::SpawnObserver,
 }
@@ -1566,6 +1569,7 @@ impl Executor for ClaudeCli {
                 envelope: crate::registry::session_envelope(cfg.permission_envelope.as_ref(), &cwd_text),
                 partial_messages: cfg.token_deltas && stage != "evidence_answer",
                 machine_bypass: spec.machine_bypass,
+                computer_use: spec.computer_use,
                 on_spawn: cfg.on_spawn.clone(),
             };
             // A resumed session continues the turn count of its provider session: it starts at turn 1.
@@ -1873,6 +1877,8 @@ fn argv_spec<'a>(ctx: &'a Ctx, session_id: Option<&'a str>, resume: Option<&'a s
         permission_prompts: ctx.envelope.is_some(),
         partial_messages: ctx.partial_messages,
         machine_bypass: ctx.machine_bypass,
+        computer_use: ctx.computer_use,
+        screen_off_flags: &ctx.cli.screen_off_flags,
     }
 }
 
@@ -2133,6 +2139,8 @@ mod kit_args_tests {
             permission_prompts: false,
             partial_messages: false,
             machine_bypass: false,
+            computer_use: false,
+            screen_off_flags: &[],
         })
         .unwrap()
     }

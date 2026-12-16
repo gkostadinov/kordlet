@@ -93,11 +93,17 @@ pub struct ArgvSpec<'a> {
     pub external_approvals: bool,
     /// The enrollment's extra argv, already checked.
     pub args: &'a [String],
+    /// The session's settings overlay that switches screen control off ([`screen_off_overlay`]), loaded with
+    /// `--config`; `None` for a session granted computer use.
+    pub screen_off_config: Option<&'a str>,
 }
 
 /// The arguments after the binary.
 pub fn argv(spec: &ArgvSpec<'_>) -> Vec<String> {
     let mut out: Vec<String> = vec!["--mode".into(), "rpc".into(), format!("--cwd={}", spec.cwd)];
+    if let Some(config) = spec.screen_off_config {
+        out.push(format!("--config={config}"));
+    }
     if spec.external_approvals {
         out.push("--no-ui".into());
     }
@@ -127,6 +133,17 @@ pub fn argv(spec: &ArgvSpec<'_>) -> Vec<String> {
     }
     out.extend(spec.args.iter().cloned());
     out
+}
+
+/// The settings overlay (`config.yml` form) that switches each of `sections` off (`<section>.enabled: false`): omp's
+/// screen features, `browser` and `computer`, which its `eval` tool drives. `None` when there is nothing to switch
+/// off or a section is not a plain lowercase name, so nothing but these settings reaches the file.
+pub fn screen_off_overlay(sections: &[String]) -> Option<String> {
+    let plain = |s: &String| (1..=32).contains(&s.len()) && s.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+    if sections.is_empty() || !sections.iter().all(plain) {
+        return None;
+    }
+    Some(sections.iter().map(|s| format!("{s}:\n  enabled: false\n")).collect())
 }
 
 /// Words in an enrollment argument that would change what the stage may do or how Kordlet reads the session.
@@ -342,6 +359,7 @@ mod tests {
             persistent: true,
             external_approvals: false,
             args: &[],
+            screen_off_config: None,
         };
         let a = argv(&base);
         assert_eq!(a[..3], ["--mode", "rpc", "--cwd=/w"]);
@@ -368,6 +386,42 @@ mod tests {
             ..base
         });
         assert!(external.contains(&"--no-ui".to_string()) && external.contains(&"--no-session".to_string()));
+    }
+
+    // SCREEN-GUARD-01: the overlay turns each of omp's screen sections off, takes only plain section names, and is
+    // loaded with `--config` right after the working directory; a session granted computer use loads none.
+    #[test]
+    fn the_screen_off_overlay_turns_each_section_off_and_takes_only_plain_names() {
+        let sections = crate::registry::omp().cli.unwrap().screen_features;
+        assert_eq!(sections, ["browser", "computer"]);
+        assert_eq!(
+            screen_off_overlay(&sections).as_deref(),
+            Some("browser:\n  enabled: false\ncomputer:\n  enabled: false\n")
+        );
+        assert_eq!(screen_off_overlay(&[]), None);
+        for bad in ["browser:\n  enabled: true", "Browser", "a.b", ""] {
+            assert_eq!(screen_off_overlay(&[bad.to_string()]), None, "{bad:?}");
+        }
+        let spec = ArgvSpec {
+            stage: "implement",
+            sandbox: SandboxMode::Bypass,
+            cwd: "/w",
+            model: None,
+            effort: None,
+            resume: None,
+            persistent: true,
+            external_approvals: false,
+            args: &[],
+            screen_off_config: Some("/tmp/kordlet-omp-x/screen-off.yml"),
+        };
+        let a = argv(&spec);
+        assert_eq!(a[3], "--config=/tmp/kordlet-omp-x/screen-off.yml");
+        assert_eq!(a.iter().filter(|x| x.starts_with("--config")).count(), 1);
+        let granted = argv(&ArgvSpec {
+            screen_off_config: None,
+            ..spec
+        });
+        assert!(!granted.iter().any(|x| x.starts_with("--config")));
     }
 
     #[test]
