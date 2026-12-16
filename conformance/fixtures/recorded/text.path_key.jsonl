@@ -1,0 +1,64 @@
+{"request":{"args":["https://u:p@h.example/5._5g_//"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["/nEV-.2ta5gb c"],"fn":"path_key"},"reply":{"value":"/nEV-.2ta5gb c"}}
+{"request":{"args":["file:///.yuQ"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["C:\\"],"fn":"path_key"},"reply":{"value":"c:"}}
+{"request":{"args":["x://-.VO-.D"],"fn":"path_key"},"reply":{"value":"x:/-.vo-.d"}}
+{"request":{"args":["ftp:_.a.xx//K.gH/_-r-0w."],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["x://aU"],"fn":"path_key"},"reply":{"value":"x:/au"}}
+{"request":{"args":["\\a"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["C:\\x///x//.."],"fn":"path_key"},"reply":{"value":"c:/x"}}
+{"request":{"args":["C://N-tLpr...9._Wa."],"fn":"path_key"},"reply":{"value":"c:/n-tlpr...9._wa."}}
+{"request":{"args":["C:q.b clYG-W_5sl._I8P_-5f"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["x://.u_cP///m5h3..///\\"],"fn":"path_key"},"reply":{"value":"x:/.u_cp/m5h3.."}}
+{"request":{"args":["d:///"],"fn":"path_key"},"reply":{"value":"d:"}}
+{"request":{"args":["ftp:s6aB-N-_iak-.2.lx"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["xb cYCda/x/qy-_T"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["d:/"],"fn":"path_key"},"reply":{"value":"d:"}}
+{"request":{"args":["file:///"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["/alIybRb c///..///0BE/"],"fn":"path_key"},"reply":{"value":"/0BE"}}
+{"request":{"args":["ftp:.az...x"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["x:///.\\"],"fn":"path_key"},"reply":{"value":"x:"}}
+{"request":{"args":["C:/xa"],"fn":"path_key"},"reply":{"value":"c:/xa"}}
+{"request":{"args":["d:/_3\\"],"fn":"path_key"},"reply":{"value":"d:/_3"}}
+{"request":{"args":["c:62K0a98nPb c.."],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["ftp://8K__C_bfj-_OX"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["C:\\d-3e._i8M_j.x/"],"fn":"path_key"},"reply":{"value":"c:/d-3e._i8m_j.x"}}
+{"request":{"args":["C:\\-rT3Vib c"],"fn":"path_key"},"reply":{"value":"c:/-rt3vib c"}}
+{"request":{"args":["C:/.8j07"],"fn":"path_key"},"reply":{"value":"c:/.8j07"}}
+{"request":{"args":["file:///L//_3_._..C0zFl1"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["file:///....uta_P"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["C:/b ce/_3llq7.hc"],"fn":"path_key"},"reply":{"value":"c:/b ce/_3llq7.hc"}}
+{"request":{"args":["d:/BV-N1w-aT.7nsq1HeN-._7-6n.i"],"fn":"path_key"},"reply":{"value":"d:/bv-n1w-at.7nsq1hen-._7-6n.i"}}
+{"request":{"args":["ftp:yg"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["d:/xM//////_4C7..s-."],"fn":"path_key"},"reply":{"value":"d:/xm/_4c7..s-."}}
+{"request":{"args":["d:/"],"fn":"path_key"},"reply":{"value":"d:"}}
+{"request":{"args":["c:j38...n.a.AN/a//_"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["x://xcb cR1PS-"],"fn":"path_key"},"reply":{"value":"x:/xcb cr1ps-"}}
+{"request":{"args":["/x86p_PH2N-_h\\"],"fn":"path_key"},"reply":{"value":"/x86p_PH2N-_h\\"}}
+{"request":{"args":["-7w2I/_M"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["C:////49m3//Zu_C-_.Kvlzr6i4"],"fn":"path_key"},"reply":{"value":"c:/49m3/zu_c-_.kvlzr6i4"}}
+{"request":{"args":["d:/W..Db c..nY3p"],"fn":"path_key"},"reply":{"value":"d:/w..db c..ny3p"}}
+{"request":{"args":["file:///...CqS.__xC3x"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["vX"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["C://g_h-cb cu-lZD9-N"],"fn":"path_key"},"reply":{"value":"c:/g_h-cb cu-lzd9-n"}}
+{"request":{"args":["C:_h.M.b.T7Obl\\."],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["c:7d_//Hy_J__yv"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["x://..0y//BJ5.0Ak_"],"fn":"path_key"},"reply":{"value":"x:/..0y/bj5.0ak_"}}
+{"request":{"args":["https://u:p@h.example/x-7v//3Vkr_-XNJ\\"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["file:///Ds_C.."],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["C:/-g8L_"],"fn":"path_key"},"reply":{"value":"c:/-g8l_"}}
+{"request":{"args":["ftp:ku4Cv_-5p26\\u/\\Ux.7"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["d:/_-CGN5R/////\\."],"fn":"path_key"},"reply":{"value":"d:/_-cgn5r"}}
+{"request":{"args":["C:/h.l.__-Tgy_GsVf-Y-6_38i.k-n-H_"],"fn":"path_key"},"reply":{"value":"c:/h.l.__-tgy_gsvf-y-6_38i.k-n-h_"}}
+{"request":{"args":["C:/axkHEB0M////"],"fn":"path_key"},"reply":{"value":"c:/axkheb0m"}}
+{"request":{"args":["C:/196jp.rQI_xa\\//"],"fn":"path_key"},"reply":{"value":"c:/196jp.rqi_xa"}}
+{"request":{"args":["file:///P.28a_Hn-E_09-_6anJ_u-Z"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://u:p@h.example/-_3_8"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["d:/"],"fn":"path_key"},"reply":{"value":"d:"}}
+{"request":{"args":["ftp:6hl1CxxHS"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["qeTO__cj"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["C:////b cQ8a_pM\\x."],"fn":"path_key"},"reply":{"value":"c:/b cq8a_pm/x."}}
+{"request":{"args":["c:X-T8i"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["C:\\p_.1R9//.14-__-pU-A7n.//"],"fn":"path_key"},"reply":{"value":"c:/p_.1r9/.14-__-pu-a7n."}}
+{"request":{"args":["https://u:p@h.example/Sh.///.db c"],"fn":"path_key"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["C:/65p////Y0__S7.a"],"fn":"path_key"},"reply":{"value":"c:/65p/y0__s7.a"}}

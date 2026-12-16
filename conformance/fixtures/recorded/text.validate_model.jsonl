@@ -1,0 +1,64 @@
+{"request":{"args":[""],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"fn":"validate_model"},"reply":{"value":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"request":{"args":["x:yX-t-x0O-1"],"fn":"validate_model"},"reply":{"value":"x:yX-t-x0O-1"}}
+{"request":{"args":["5B2Oryo3o3l.8l3.De7-c."],"fn":"validate_model"},"reply":{"value":"5B2Oryo3o3l.8l3.De7-c."}}
+{"request":{"args":["./xhttp://x5I6."],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["X.gjx/gpt-5../xgpt-538_t_i"],"fn":"validate_model"},"reply":{"value":"X.gjx/gpt-5../xgpt-538_t_i"}}
+{"request":{"args":["G a/bclaude-opus-4gpt-5./x5.1-codex"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":[""],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":[""],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["-a o3gpt-5R30D-__k-xMNzDG0"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["gpt-5A_b.cé..-_qT_5b\n a//b"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["6vga/bx/2zOAm.6RE"],"fn":"validate_model"},"reply":{"value":"6vga/bx/2zOAm.6RE"}}
+{"request":{"args":["_Z8Q.-_\n"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"fn":"validate_model"},"reply":{"value":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"request":{"args":[null],"fn":"validate_model"},"reply":{"value":null}}
+{"request":{"args":["uvD0-R-NZ5.1-codexa:b/c-d"],"fn":"validate_model"},"reply":{"value":"uvD0-R-NZ5.1-codexa:b/c-d"}}
+{"request":{"args":["8F.o_NY-I_6_s_9x/w"],"fn":"validate_model"},"reply":{"value":"8F.o_NY-I_6_s_9x/w"}}
+{"request":{"args":[""],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":[""],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["5.1-codex_ja:b/c-d/xéhttp://xa:b/c-d"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["x/a/bM3D"],"fn":"validate_model"},"reply":{"value":"x/a/bM3D"}}
+{"request":{"args":["8seG.Z-a:b/c-d./xb--claude-opus-4"],"fn":"validate_model"},"reply":{"value":"8seG.Z-a:b/c-d./xb--claude-opus-4"}}
+{"request":{"args":["7a36nSU-I.aC-/x"],"fn":"validate_model"},"reply":{"value":"7a36nSU-I.aC-/x"}}
+{"request":{"args":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["qK6MC "],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":[5],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["A_b.cUzhImIpg.bOFn99V-claude-opus-4o_-"],"fn":"validate_model"},"reply":{"value":"A_b.cUzhImIpg.bOFn99V-claude-opus-4o_-"}}
+{"request":{"args":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"fn":"validate_model"},"reply":{"value":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"request":{"args":["o3Jr"],"fn":"validate_model"},"reply":{"value":"o3Jr"}}
+{"request":{"args":["mG5.1-codexA_b.c"],"fn":"validate_model"},"reply":{"value":"mG5.1-codexA_b.c"}}
+{"request":{"args":["zhttp://x._66z._mhttp://x-B.vh9"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["/x4a:b/c-d8J_Vth"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":[".9- _2_e4Bko3"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["M3./x."],"fn":"validate_model"},"reply":{"value":"M3./x."}}
+{"request":{"args":["a:b/c-d/xclaude-opus-4gpt-5http://xx:yé"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["u-sA/x"],"fn":"validate_model"},"reply":{"value":"u-sA/x"}}
+{"request":{"args":["__-ux/0-_G4o-92R_"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":[" 5l02he1ab-A_b.c_0D3Do3"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":[null],"fn":"validate_model"},"reply":{"value":null}}
+{"request":{"args":["tr.Env-t1-.928http://xk_8_c6http://x"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["0../xkP_4C-/xhttp://xE.9Qy.7"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"fn":"validate_model"},"reply":{"value":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"request":{"args":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["../x.W_PD.A_b.c.e./x"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":[null],"fn":"validate_model"},"reply":{"value":null}}
+{"request":{"args":[5],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"fn":"validate_model"},"reply":{"value":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"request":{"args":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"fn":"validate_model"},"reply":{"value":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"request":{"args":["oP1é_._m"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["-xa/bA_b.cx:y./x"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["http://x1s-a//bj_L"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"fn":"validate_model"},"reply":{"value":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+{"request":{"args":["zhf-_sa/bA_b.c"],"fn":"validate_model"},"reply":{"value":"zhf-_sa/bA_b.c"}}
+{"request":{"args":["G_."],"fn":"validate_model"},"reply":{"value":"G_."}}
+{"request":{"args":["A_b.cX__w/xx:ysXW-Uygpt-5"],"fn":"validate_model"},"reply":{"value":"A_b.cX__w/xx:ysXW-Uygpt-5"}}
+{"request":{"args":["A_b.c"],"fn":"validate_model"},"reply":{"value":"A_b.c"}}
+{"request":{"args":[""],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["0"],"fn":"validate_model"},"reply":{"value":"0"}}
+{"request":{"args":["z.z"],"fn":"validate_model"},"reply":{"value":"z.z"}}
+{"request":{"args":["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"fn":"validate_model"},"reply":{"raises":"ValueError"}}
+{"request":{"args":[5],"fn":"validate_model"},"reply":{"raises":"ValueError"}}

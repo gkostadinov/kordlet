@@ -23,7 +23,7 @@ use kordlet_testkit::scenario::{self, Inventory, RunEnv, ScenarioReport};
 use kordlet_testkit::sut::Sut;
 
 fn root() -> PathBuf {
-    kordlet_testkit::pyfunc::repo_root()
+    kordlet_testkit::repo_root()
 }
 
 fn conformance_dir() -> PathBuf {

@@ -2330,105 +2330,7 @@ mod publication {
     }
 
     // -----------------------------------------------------------------------------------------------------------
-    // Differential tests against v1's own functions (`cargo xtask conformance --pure publication`).
-
-    fn scalar() -> impl Strategy<Value = Value> {
-        prop_oneof![
-            Just(Value::Null),
-            any::<bool>().prop_map(Value::Bool),
-            (-3i64..10).prop_map(|n| json!(n)),
-            prop_oneof![Just("main"), Just("release"), Just(""), Just("ma"), Just("acme/demo")].prop_map(|s| json!(s)),
-        ]
-    }
-
-    fn branches() -> impl Strategy<Value = Value> {
-        prop_oneof![
-            prop::collection::vec(scalar(), 0..3).prop_map(Value::Array),
-            prop_oneof![Just("main"), Just("releases"), Just("")].prop_map(|s| json!(s)),
-            Just(json!({"release": 1})),
-            Just(Value::Null),
-            Just(json!(3)),
-        ]
-    }
-
-    fn project_strategy() -> impl Strategy<Value = Value> {
-        let field = |s: BoxedStrategy<Value>| prop::option::of(s);
-        (
-            field(prop_oneof![Just(json!(true)), scalar()].boxed()),
-            field(scalar().boxed()),
-            field(branches().boxed()),
-            field(prop_oneof![Just(json!("acme/demo")), Just(json!("Acme/Demo")), scalar()].boxed()),
-            prop_oneof![9 => Just(false), 1 => Just(true)],
-        )
-            .prop_map(|(direct, default, merge_branches, repo, not_a_dict)| {
-                if not_a_dict {
-                    return json!(["not", "a", "dict"]);
-                }
-                let mut p = Map::new();
-                for (key, value) in [
-                    ("direct_push", direct),
-                    ("default_branch", default),
-                    ("merge_branches", merge_branches),
-                    ("github_repo", repo),
-                ] {
-                    if let Some(value) = value {
-                        p.insert(key.to_string(), value);
-                    }
-                }
-                Value::Object(p)
-            })
-    }
-
-    fn proof_strategy() -> impl Strategy<Value = Value> {
-        let field = |s: BoxedStrategy<Value>| prop::option::of(s);
-        (
-            field(prop_oneof![4 => Just(json!("github_api")), 1 => scalar()].boxed()),
-            field(prop_oneof![Just(json!("direct_push")), Just(json!("pull_request")), scalar()].boxed()),
-            field(
-                prop_oneof![
-                    Just(json!(7)),
-                    Just(json!(0)),
-                    Just(json!(true)),
-                    Just(json!(7.5)),
-                    scalar()
-                ]
-                .boxed(),
-            ),
-            field(
-                prop_oneof![
-                    Just(json!("https://github.com/acme/demo/pull/7")),
-                    Just(json!("https://github.com/Acme/Demo/pull/7")),
-                    Just(json!("https://github.com/None/pull/7")),
-                    scalar()
-                ]
-                .boxed(),
-            ),
-            field(prop_oneof![Just(json!(head())), scalar()].boxed()),
-            field(prop_oneof![Just(json!(head())), Just(json!(base())), scalar()].boxed()),
-            field(scalar().boxed()),
-            prop_oneof![9 => Just(false), 1 => Just(true)],
-        )
-            .prop_map(|(via, method, number, url, h, merge_commit, target, not_a_dict)| {
-                if not_a_dict {
-                    return json!("proof");
-                }
-                let mut proof = Map::new();
-                for (key, value) in [
-                    ("verified_via", via),
-                    ("method", method),
-                    ("pr_number", number),
-                    ("pr_url", url),
-                    ("head", h),
-                    ("merge_commit", merge_commit),
-                    ("target_branch", target),
-                ] {
-                    if let Some(value) = value {
-                        proof.insert(key.to_string(), value);
-                    }
-                }
-                Value::Object(proof)
-            })
-    }
+    // Differential tests: v1's recorded decisions (`cargo xtask conformance --pure publication`).
 
     fn decision(result: Result<bool, PyError>) -> Value {
         match result {
@@ -2439,18 +2341,19 @@ mod publication {
 
     #[test]
     fn differential_publication_direct_push_allowed() {
-        let strategy = (project_strategy(), scalar()).prop_map(|(p, t)| json!({"args": [p, t], "kwargs": {}}));
-        kordlet_testkit::pyfunc::differential("publication.direct_push_allowed", strategy, |input| {
-            decision(direct_push_allowed_json(&input["args"][0], &input["args"][1]))
-        });
+        kordlet_testkit::recorded::differential(
+            "publication.direct_push_allowed",
+            "publication.direct_push_allowed",
+            |input| decision(direct_push_allowed_json(&input["args"][0], &input["args"][1])),
+        );
     }
 
     #[test]
     fn differential_publication_merge_proof_verified() {
-        let strategy =
-            (project_strategy(), proof_strategy()).prop_map(|(p, proof)| json!({"args": [p, proof], "kwargs": {}}));
-        kordlet_testkit::pyfunc::differential("publication.merge_proof_verified", strategy, |input| {
-            decision(merge_proof_verified_json(&input["args"][0], &input["args"][1]))
-        });
+        kordlet_testkit::recorded::differential(
+            "publication.merge_proof_verified",
+            "publication.merge_proof_verified",
+            |input| decision(merge_proof_verified_json(&input["args"][0], &input["args"][1])),
+        );
     }
 }

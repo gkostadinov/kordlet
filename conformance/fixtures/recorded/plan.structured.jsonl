@@ -1,0 +1,64 @@
+{"request":{"args":[{"data":["tasks"]}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":["tasks"]}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"approved":true},"summary":"prose {not json} more\\{\"approved\": true, \"summary\": \"ok {x}\"}\u001c"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":{"git":{"head":"x"}}}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"approved":true},"summary":"\"text\"{\"a\": {\"b\": {\"c\": [[{\"d\": [1, 2.5, -3e2]}]]}}}"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":{"tasks":[{"id":"d"}]}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[{"id":"d"}]}}}
+{"request":{"args":[{"data":{"approved":true}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":{"tasks":[{"id":"d"}]},"summary":"```{\"a\": {\"b\": {\"c\": [[{\"d\": [1, 2.5, -3e2]}]]}}}\\"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[{"id":"d"}]}}}
+{"request":{"args":[{"data":["tasks"]}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"git":{"head":"x"}},"summary":"{\"approved\": true, \"summary\": \"ü ✓\"}"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true,"summary":"ü ✓"}}}
+{"request":{"args":[{"data":{"git":{"head":"x"}},"summary":""}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":"{\"a\": {\"b\": {\"c\": [[{\"d\": [1, 2.5, -3e2]}]]}}}null[1, 2]{\"a\": 1}prose {not json} moreHere is the plan."}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"approved":true}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":{"tasks":[{"id":"d"}]},"summary":"{\"tasks\": []}\""}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[{"id":"d"}]}}}
+{"request":{"args":[{"data":{"git":{"head":"x"}},"summary":"\t"}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"git":{"head":"x"}},"summary":"\"{\"a\": 1}{\"a\": 1}\"text\"{\"approved\": true, \"summary\": \"ok {x}\"}"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true,"summary":"ok {x}"}}}
+{"request":{"args":[{"data":{"git":{"head":"x"}}}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"git":{"head":"x"}},"summary":"\n```{\"a\": {\"b\": {\"c\": [[{\"d\": [1, 2.5, -3e2]}]]}}}\"{\"approved\": false, \"nested\": {\"tasks\": 1}}Here is the plan."}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"approved":true}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"summary":"prose {not json} more"}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":["tasks"]}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":" "}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"tasks":[{"id":"d"}]}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[{"id":"d"}]}}}
+{"request":{"args":[{"data":["tasks"],"summary":"\"text\"3[1, 2]```"}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"git":{"head":"x"}},"summary":"{\"approved\": false, \"nested\": {\"tasks\": 1}}\"\"{\"approved\": true, \"summary\": \"ü ✓\"}\né"}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":""}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":"\nprose {not json} more{\"approved\": true, \"summary\": \"ok {x}\"}\"text\"\"```json\n"}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"approved":true},"summary":"}prose {not json} more\u001c{\"summary\": \"caf\\u00e9 \\\"q\\\" \\n\", \"tasks\": []}\n```{\"approved\": true, \"summary\": \"ok {x}\"}日本語のプラン"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":{"git":{"head":"x"}},"summary":""}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"approved":true}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":{"approved":true}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"approved":true},"summary":""}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":{"git":{"head":"x"}}}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"git":{"head":"x"}}}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"approved":true},"summary":"\t{\"summary\": \"s\", \"tasks\": [{\"id\": \"a\"}]}\u001c3"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":["tasks"]}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":["tasks"]}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"git":{"head":"x"}},"summary":"nullprose {not json} more}\n"}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"tasks":[{"id":"d"}]}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[{"id":"d"}]}}}
+{"request":{"args":[{"data":{"git":{"head":"x"}},"summary":"{\"a\": {\"b\": {\"c\": [[{\"d\": [1, 2.5, -3e2]}]]}}}[1, 2]{prose {not json} more"}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":["tasks"],"summary":"3[1, 2]3{"}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"tasks":[{"id":"d"}]}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[{"id":"d"}]}}}
+{"request":{"args":[{"data":{"git":{"head":"x"}}}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":["tasks"]}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":"{\"a\": {\"b\": {\"c\": [[{\"d\": [1, 2.5, -3e2]}]]}}}prose {not json} more\"text\"\"text\""}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"tasks":[{"id":"d"}]},"summary":"{\"approved\": true, \"summary\": \"ü ✓\"}éprose {not json} more"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[{"id":"d"}]}}}
+{"request":{"args":[{"data":{"approved":true}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":{"tasks":[{"id":"d"}]}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[{"id":"d"}]}}}
+{"request":{"args":[{"data":["tasks"],"summary":"{\"a\": 1} null{\"summary\": \"s\", \"tasks\": [{\"id\": \"a\"}]}"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"summary":"s","tasks":[{"id":"a"}]}}}
+{"request":{"args":[{"data":{"git":{"head":"x"}},"summary":"```json\n\n```{\"a\": 1}{\"approved\": true, \"summary\": \"ü ✓\"}\\\u001c日本語のプラン"}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"tasks":[{"id":"d"}]}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[{"id":"d"}]}}}
+{"request":{"args":[{"data":{"git":{"head":"x"}},"summary":"{{\"summary\": \"s\", \"tasks\": [{\"id\": \"a\"}]}\\{\"approved\": false, \"nested\": {\"tasks\": 1}}"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":false,"nested":{"tasks":1}}}}
+{"request":{"args":[{"data":{"tasks":[{"id":"d"}]}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[{"id":"d"}]}}}
+{"request":{"args":[{"data":{"approved":true},"summary":"\"\u001cHere is the plan.{\"summary\": \"s\", \"tasks\": [{\"id\": \"a\"}]}"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":{"approved":true},"summary":"{\"summary\": \"caf\\u00e9 \\\"q\\\" \\n\", \"tasks\": []}\n\\```"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":{"approved":true}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"summary":"\n```\n日本語のプラン\\"}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"approved":true},"summary":"```json\n{\"approved\": true, \"summary\": \"ok {x}\"}\u001c"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":{"git":{"head":"x"}}}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":"{\"a\": 1}\""}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}

@@ -1,0 +1,64 @@
+{"request":{"args":[[-1285359883837272195,"."]],"fn":"dumps"},"reply":{"value":"[-1285359883837272195, \".\"]"}}
+{"request":{"args":[[{"\u0000":1.1285920260003838e-82},2914840993633982512,"9::\r򽤲<\tC?\r"]],"fn":"dumps"},"reply":{"value":"[{\"\\u0000\": 1.1285920260003838e-82}, 2914840993633982512, \"9::\\r\\udab6\\udd32<\\tC?\\r\"]"}}
+{"request":{"args":[[]],"fn":"dumps"},"reply":{"value":"[]"}}
+{"request":{"args":[{}],"fn":"dumps"},"reply":{"value":"{}"}}
+{"request":{"args":[["%.�P:񲙤󌒝﻿\u00004","&o~/",[null]]],"fn":"dumps"},"reply":{"value":"[\"%.\\ufffdP:\\ud989\\ude64\\udaf1\\udc9d\\ufeff\\u00004\", \"&o~/\", [null]]"}}
+{"request":{"args":[{"\u001b􎨟¥":"􀂣T󩹠","<=ȺP£":null}],"fn":"dumps"},"reply":{"value":"{\"\\u001b\\udbfa\\ude1f\\u00a5\": \"\\udbc0\\udca3T\\udb67\\ude60\", \"<=\\u023aP\\u00a3\": null}"}}
+{"request":{"args":[[{},-6227758443512141221,2.765128865635683e-309]],"fn":"dumps"},"reply":{"value":"[{}, -6227758443512141221, 2.765128865635683e-309]"}}
+{"request":{"args":[{"𑅃:`<򄽇":null}],"fn":"dumps"},"reply":{"value":"{\"\\ud804\\udd43:`<\\ud9d3\\udf47\": null}"}}
+{"request":{"args":[-5413804501296469336],"fn":"dumps"},"reply":{"value":"-5413804501296469336"}}
+{"request":{"args":[[-3430963437373689311]],"fn":"dumps"},"reply":{"value":"[-3430963437373689311]"}}
+{"request":{"args":[{"/?\u000b":false,"=Ѩ'":".í\t","¶":".Ôg%𜚋񵞵I\r"}],"fn":"dumps"},"reply":{"value":"{\"/?\\u000b\": false, \"=\\u0468'\": \".\\u00ed\\t\", \"\\u00b6\": \".\\u00d4g%\\ud831\\ude8b\\ud995\\udfb5I\\r\"}"}}
+{"request":{"args":[{"":4470035705663631875}],"fn":"dumps"},"reply":{"value":"{\"\": 4470035705663631875}"}}
+{"request":{"args":[{"Ⱥ$":3502791327480039498,"񪓍򟙘\u0000󶭎":null}],"fn":"dumps"},"reply":{"value":"{\"\\u023a\\u007f$\": 3502791327480039498, \"\\ud969\\udccd\\uda3d\\ude58\\u0000\\udb9a\\udf4e\": null}"}}
+{"request":{"args":[["𥈻K‮"]],"fn":"dumps"},"reply":{"value":"[\"\\ud854\\ude3bK\\u202e\"]"}}
+{"request":{"args":[{}],"fn":"dumps"},"reply":{"value":"{}"}}
+{"request":{"args":[{"%":{"":1357892874402351380,"\u000b\"\\󮯢":null,"벼\u001b":"m>𮎯‮e𸀑򙧖"}}],"fn":"dumps"},"reply":{"value":"{\"%\": {\"\": 1357892874402351380, \"\\u000b\\\"\\\\\\udb7a\\udfe2\": null, \"\\ubcbc\\u001b\": \"m>\\ud878\\udfaf\\u202ee\\ud8a0\\udc11\\uda26\\uddd6\"}}"}}
+{"request":{"args":[{"":[]}],"fn":"dumps"},"reply":{"value":"{\"\": []}"}}
+{"request":{"args":[{"$":true,"<𠊌":[],"\\🕴":"':1"}],"fn":"dumps"},"reply":{"value":"{\"$\": true, \"<\\ud840\\ude8c\": [], \"\\\\\\ud83d\\udd74\": \"':1\"}"}}
+{"request":{"args":[{}],"fn":"dumps"},"reply":{"value":"{}"}}
+{"request":{"args":[[null,false,true]],"fn":"dumps"},"reply":{"value":"[null, false, true]"}}
+{"request":{"args":[["|﻿󰞍`🕴",null,true]],"fn":"dumps"},"reply":{"value":"[\"|\\ufeff\\udb81\\udf8d\\u007f`\\ud83d\\udd74\", null, true]"}}
+{"request":{"args":[{"#{`\"":"󻗰+$𶜕w򆤿򄩁","%jd󡙷񛲐":6058358474511505911}],"fn":"dumps"},"reply":{"value":"{\"#{`\\\"\": \"\\udbad\\uddf0+$\\ud899\\udf15w\\ud9da\\udd3f\\ud9d2\\ude41\", \"%jd\\udb45\\ude77\\ud92f\\udc90\": 6058358474511505911}"}}
+{"request":{"args":[[{},null,8921326939210838548]],"fn":"dumps"},"reply":{"value":"[{}, null, 8921326939210838548]"}}
+{"request":{"args":[[null]],"fn":"dumps"},"reply":{"value":"[null]"}}
+{"request":{"args":[[]],"fn":"dumps"},"reply":{"value":"[]"}}
+{"request":{"args":[{}],"fn":"dumps"},"reply":{"value":"{}"}}
+{"request":{"args":[["񛈈",{"":{"񶭄󧊭":-2686957134467863819},"󗫪򛔟":""},true]],"fn":"dumps"},"reply":{"value":"[\"\\ud92c\\ude08\", {\"\": {\"\\ud99a\\udf44\\udb5c\\udead\": -2686957134467863819}, \"\\udb1e\\udeea\\uda2d\\udd1f\": \"\"}, true]"}}
+{"request":{"args":[[false,{"Ⱥ)\r":"񚊙m","�\"Ⱥ\n\u000b":7.521845990690167e-309},true]],"fn":"dumps"},"reply":{"value":"[false, {\"\\u023a)\\r\": \"\\ud928\\ude99m\", \"\\ufffd\\\"\\u023a\\n\\u000b\": 7.521845990690167e-309}, true]"}}
+{"request":{"args":[{"":true,"%:񾲥\\򨵗":{},"�\u000b𪮱":3.938266459236997e-309}],"fn":"dumps"},"reply":{"value":"{\"\": true, \"%:\\ud9bb\\udca5\\\\\\uda63\\udd57\": {}, \"\\ufffd\\u000b\\ud86a\\udfb1\": 3.938266459236997e-309}"}}
+{"request":{"args":[[]],"fn":"dumps"},"reply":{"value":"[]"}}
+{"request":{"args":[[false]],"fn":"dumps"},"reply":{"value":"[false]"}}
+{"request":{"args":[{"/":{":M%+\\":true},"�\t𕟖¯񽛤":[2.5655952844734485e-296,null,null]}],"fn":"dumps"},"reply":{"value":"{\"/\": {\":M%+\\\\\": true}, \"\\ufffd\\t\\ud815\\udfd6\\u00af\\ud9b5\\udee4\": [2.5655952844734485e-296, null, null]}"}}
+{"request":{"args":[{}],"fn":"dumps"},"reply":{"value":"{}"}}
+{"request":{"args":[{"":1494578469153269775,"\u001bz􆻻󢳒":[],"¥":null}],"fn":"dumps"},"reply":{"value":"{\"\": 1494578469153269775, \"\\u001bz\\udbdb\\udefb\\udb4b\\udcd2\": [], \"\\u00a5\": null}"}}
+{"request":{"args":[{"d\\$𪥖&":[false,"0򀍦0{",null]}],"fn":"dumps"},"reply":{"value":"{\"d\\\\$\\ud86a\\udd56&\": [false, \"0\\ud9c0\\udf660{\", null]}"}}
+{"request":{"args":[0.0],"fn":"dumps"},"reply":{"value":"0.0"}}
+{"request":{"args":[{"󥆔򧷰򲜲&":[],"􁿒󨡶\n":2773509143896694925}],"fn":"dumps"},"reply":{"value":"{\"\\udb54\\udd94\\uda5f\\uddf0\\u007f\\uda89\\udf32&\": [], \"\\udbc7\\udfd2\\udb62\\udc76\\n\": 2773509143896694925}"}}
+{"request":{"args":[{}],"fn":"dumps"},"reply":{"value":"{}"}}
+{"request":{"args":[[true,5.657635434692553e+135]],"fn":"dumps"},"reply":{"value":"[true, 5.657635434692553e+135]"}}
+{"request":{"args":[[null,5810708392235791280,null]],"fn":"dumps"},"reply":{"value":"[null, 5810708392235791280, null]"}}
+{"request":{"args":[{"":{},"\r":null,"\"񓳊򳌏\\":false}],"fn":"dumps"},"reply":{"value":"{\"\": {}, \"\\r\": null, \"\\u007f\\\"\\ud90f\\udcca\\uda8c\\udf0f\\\\\": false}"}}
+{"request":{"args":[{"C`򭫢3":0.0,"﻿\\{":[]}],"fn":"dumps"},"reply":{"value":"{\"C`\\uda76\\udee23\": 0.0, \"\\ufeff\\\\{\": []}"}}
+{"request":{"args":[[-7991988022812732082]],"fn":"dumps"},"reply":{"value":"[-7991988022812732082]"}}
+{"request":{"args":[{"?:'\\ ":["﻿<=C",-353223.42486443097,"𢡝0/󩺦𚼳򭐡󪚰"]}],"fn":"dumps"},"reply":{"value":"{\"?:'\\\\ \": [\"\\ufeff<=C\", -353223.42486443097, \"\\ud84a\\udc5d0/\\udb67\\udea6\\ud82b\\udf33\\uda75\\udc21\\udb69\\udeb0\\u007f\"]}"}}
+{"request":{"args":[[8798875681878258736,true]],"fn":"dumps"},"reply":{"value":"[8798875681878258736, true]"}}
+{"request":{"args":[{"":{"?k\u0000":"q","Ѩ.~":"`","󿈜":null},"\u000b?8":[1.9847598697236295e+132,4610340961380981298,3867427263362393946]}],"fn":"dumps"},"reply":{"value":"{\"\": {\"?k\\u0000\": \"q\", \"\\u0468.~\": \"`\", \"\\udbbc\\ude1c\": null}, \"\\u000b?\\u00828\": [1.9847598697236295e+132, 4610340961380981298, 3867427263362393946]}"}}
+{"request":{"args":[{"":4.451805791717024e-298,"󹿱񓞰򿤜 Ⱥ":null}],"fn":"dumps"},"reply":{"value":"{\"\": 4.451805791717024e-298, \"\\udba7\\udff1\\ud90d\\udfb0\\udabe\\udd1c \\u023a\": null}"}}
+{"request":{"args":[[]],"fn":"dumps"},"reply":{"value":"[]"}}
+{"request":{"args":[[-8168158528497454164]],"fn":"dumps"},"reply":{"value":"[-8168158528497454164]"}}
+{"request":{"args":[[[0.0],[null,"L?S\u0000Ih􋺮"],2685777373114141544]],"fn":"dumps"},"reply":{"value":"[[0.0], [null, \"L?S\\u0000\\u007fIh\\udbef\\udeae\"], 2685777373114141544]"}}
+{"request":{"args":[{"\u001b�j¥򱢬":[null,false,true],"{󐉊?T𢇮":"Ѩ","Ⱥz񮸔Q":true}],"fn":"dumps"},"reply":{"value":"{\"\\u001b\\ufffdj\\u00a5\\uda86\\udcac\": [null, false, true], \"{\\udb00\\ude4a?T\\ud848\\uddee\": \"\\u0468\", \"\\u023az\\ud97b\\ude14Q\": true}"}}
+{"request":{"args":[[9160329012471846906]],"fn":"dumps"},"reply":{"value":"[9160329012471846906]"}}
+{"request":{"args":[{"":{"{":261679.6986851107,"ç�.🕴¥":true,"򠍏":"󅱮o\u0000󿌠.﻿𪓴"},"'":true,":Ѩ%$":[]}],"fn":"dumps"},"reply":{"value":"{\"\": {\"{\": 261679.6986851107, \"\\u00e7\\ufffd.\\ud83d\\udd74\\u00a5\": true, \"\\uda40\\udf4f\": \"\\udad7\\udc6eo\\u0000\\udbbc\\udf20.\\ufeff\\ud869\\udcf4\"}, \"'\": true, \":\\u0468\\u007f%$\": []}"}}
+{"request":{"args":[[{"\u000b\u001bO":8.212367365152305e-309,".H":null},null,{"":-1534300624810639734}]],"fn":"dumps"},"reply":{"value":"[{\"\\u000b\\u001bO\": 8.212367365152305e-309, \".H\": null}, null, {\"\": -1534300624810639734}]"}}
+{"request":{"args":[[true,1.759799668943108e+146,"~񈘉'"]],"fn":"dumps"},"reply":{"value":"[true, 1.759799668943108e+146, \"~\\ud8e1\\ude09'\"]"}}
+{"request":{"args":[[-5451272707888665292,357615.4597292077]],"fn":"dumps"},"reply":{"value":"[-5451272707888665292, 357615.4597292077]"}}
+{"request":{"args":[{"\u000bI\u000b\u001b3":{"\"\\\u001b":1.3430427425616152e+20,"9\t":2558498126200211740}}],"fn":"dumps"},"reply":{"value":"{\"\\u000bI\\u000b\\u001b3\": {\"\\\"\\\\\\u001b\": 1.3430427425616152e+20, \"9\\t\": 2558498126200211740}}"}}
+{"request":{"args":[{"":{"\ru򓧩\"S":1708777883437647052,"\r𖺄\u001b":"%`\r*﻿","򣑣\"𼖸\\":"Ѩ"}}],"fn":"dumps"},"reply":{"value":"{\"\": {\"\\ru\\uda0e\\udde9\\\"S\": 1708777883437647052, \"\\r\\ud81b\\ude84\\u001b\": \"%`\\r*\\ufeff\", \"\\uda4d\\udc63\\\"\\ud8b1\\uddb8\\\\\": \"\\u0468\"}}"}}
+{"request":{"args":[[]],"fn":"dumps"},"reply":{"value":"[]"}}
+{"request":{"args":[[]],"fn":"dumps"},"reply":{"value":"[]"}}
+{"request":{"args":[{"?񃬁񚛹":"","m$󁹍𻮢":true,"񄭂\"&:/":[]}],"fn":"dumps"},"reply":{"value":"{\"?\\ud8ce\\udf01\\ud929\\udef9\": \"\", \"m$\\udac7\\ude4d\\ud8ae\\udfa2\": true, \"\\ud8d2\\udf42\\\"&:/\": []}"}}
+{"request":{"args":[[]],"fn":"dumps"},"reply":{"value":"[]"}}
+{"request":{"args":[{"^<🕴\\9":{},"􌌨\"🕴":{"":1.37766109282552e-308,"¥P":-1127303725727692495}}],"fn":"dumps"},"reply":{"value":"{\"^<\\ud83d\\udd74\\\\9\": {}, \"\\udbf0\\udf28\\\"\\ud83d\\udd74\": {\"\": 1.37766109282552e-308, \"\\u00a5P\": -1127303725727692495}}"}}
+{"request":{"args":[["",{"":"\rY?:¥Z","/\n󠩃c":false,"<":-1204850593172442579},4616512146102988463]],"fn":"dumps"},"reply":{"value":"[\"\", {\"\": \"\\rY?:\\u00a5Z\", \"/\\n\\udb42\\ude43c\": false, \"<\": -1204850593172442579}, 4616512146102988463]"}}

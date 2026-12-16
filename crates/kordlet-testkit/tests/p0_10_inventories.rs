@@ -30,7 +30,7 @@ const FILES: [&str; 14] = [
 ];
 
 fn root() -> PathBuf {
-    kordlet_testkit::pyfunc::repo_root()
+    kordlet_testkit::repo_root()
 }
 
 fn inventory(area: &str) -> Inventory {

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::Command;
 
-use kordlet_testkit::pyfunc::repo_root;
+use kordlet_testkit::repo_root;
 use kordlet_testkit::scenario::{Inventory, python_executable};
 use serde_json::Value;
 

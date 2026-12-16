@@ -1,0 +1,64 @@
+{"request":{"args":["-x$HOMEl20g"],"fn":"shlex"},"reply":{"value":["-x$HOMEl20g"]}}
+{"request":{"args":[""],"fn":"shlex"},"reply":{"value":[]}}
+{"request":{"args":["&&.C"],"fn":"shlex"},"reply":{"value":["&&.C"]}}
+{"request":{"args":["&&"],"fn":"shlex"},"reply":{"value":["&&"]}}
+{"request":{"args":["._oL5ItN_Z_V-xN....K-$HOME"],"fn":"shlex"},"reply":{"value":["._oL5ItN_Z_V-xN....K-$HOME"]}}
+{"request":{"args":["|\t4.8muf-K-"],"fn":"shlex"},"reply":{"value":["|","4.8muf-K-"]}}
+{"request":{"args":[""],"fn":"shlex"},"reply":{"value":[]}}
+{"request":{"args":["-xp"],"fn":"shlex"},"reply":{"value":["-xp"]}}
+{"request":{"args":["--"],"fn":"shlex"},"reply":{"value":["--"]}}
+{"request":{"args":["\""],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":[">$HOME\r\n2l_.'  npm test"],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":[""],"fn":"shlex"},"reply":{"value":[]}}
+{"request":{"args":["_38G  j9-__3_tb-x>"],"fn":"shlex"},"reply":{"value":["_38G","j9-__3_tb-x>"]}}
+{"request":{"args":["7"],"fn":"shlex"},"reply":{"value":["7"]}}
+{"request":{"args":["W-F__."],"fn":"shlex"},"reply":{"value":["W-F__."]}}
+{"request":{"args":["___1d"],"fn":"shlex"},"reply":{"value":["___1d"]}}
+{"request":{"args":[".gJ.b-J__YGnNpsy"],"fn":"shlex"},"reply":{"value":[".gJ.b-J__YGnNpsy"]}}
+{"request":{"args":[">\"&&A=b_4.jy  \""],"fn":"shlex"},"reply":{"value":[">&&A=b_4.jy  "]}}
+{"request":{"args":["-oNoa_\"A=bVo_z8TfT_Dy"],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["é3_-bY|A=b--.2\r\nS_jS''"],"fn":"shlex"},"reply":{"value":["é3_-bY|A=b--.2","S_jS"]}}
+{"request":{"args":["7_\n"],"fn":"shlex"},"reply":{"value":["7_"]}}
+{"request":{"args":["-WT.Jpni-.f\"\"_x\""],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["Q_S.._U\"TSm-k-2.8"],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["ck-t.m'Z"],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["Y.JD_b5-d_$HOME -x41c_"],"fn":"shlex"},"reply":{"value":["Y.JD_b5-d_$HOME","-x41c_"]}}
+{"request":{"args":["\"\"npm test>-f_$HOMEé\t\r\n"],"fn":"shlex"},"reply":{"value":["npm","test>-f_$HOMEé"]}}
+{"request":{"args":["\\'"],"fn":"shlex"},"reply":{"value":["'"]}}
+{"request":{"args":["\\;npm test"],"fn":"shlex"},"reply":{"value":[";npm","test"]}}
+{"request":{"args":["aZmcVGXlf0f''7-Ab\r\n\\"],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["_é"],"fn":"shlex"},"reply":{"value":["_é"]}}
+{"request":{"args":["'"],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["_&&\"\"4ub_1XE"],"fn":"shlex"},"reply":{"value":["_&&4ub_1XE"]}}
+{"request":{"args":["78xU|pythonpython.Ao4"],"fn":"shlex"},"reply":{"value":["78xU|pythonpython.Ao4"]}}
+{"request":{"args":["npm test7__f."],"fn":"shlex"},"reply":{"value":["npm","test7__f."]}}
+{"request":{"args":["\r\n"],"fn":"shlex"},"reply":{"value":[]}}
+{"request":{"args":["python3"],"fn":"shlex"},"reply":{"value":["python3"]}}
+{"request":{"args":["___.gA=b-R-e|Y9-x"],"fn":"shlex"},"reply":{"value":["___.gA=b-R-e|Y9-x"]}}
+{"request":{"args":["G8_S\"é-x"],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":[" é_Xa-.eé\" .wd"],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":[".p"],"fn":"shlex"},"reply":{"value":[".p"]}}
+{"request":{"args":["A=b-x'8NG0zVi_R\t|"],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["__a_t--;_.\"\"---x''"],"fn":"shlex"},"reply":{"value":["__a_t--;_.---x"]}}
+{"request":{"args":[""],"fn":"shlex"},"reply":{"value":[]}}
+{"request":{"args":["d_H_pc0Ge-lL._e"],"fn":"shlex"},"reply":{"value":["d_H_pc0Ge-lL._e"]}}
+{"request":{"args":[".QI-S-uP-''m  wJ7"],"fn":"shlex"},"reply":{"value":[".QI-S-uP-m","wJ7"]}}
+{"request":{"args":["q_QY_\"O2g"],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["1qj-_"],"fn":"shlex"},"reply":{"value":["1qj-_"]}}
+{"request":{"args":["1>\n3ypnJ4'mN "],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["Jr_kpython"],"fn":"shlex"},"reply":{"value":["Jr_kpython"]}}
+{"request":{"args":["A=b\téA=b"],"fn":"shlex"},"reply":{"value":["A=b","éA=b"]}}
+{"request":{"args":[".b8python3B2_dpython3"],"fn":"shlex"},"reply":{"value":[".b8python3B2_dpython3"]}}
+{"request":{"args":["\t>''S_"],"fn":"shlex"},"reply":{"value":[">S_"]}}
+{"request":{"args":["A=bpython"],"fn":"shlex"},"reply":{"value":["A=bpython"]}}
+{"request":{"args":["R-lA7k5Jn5"],"fn":"shlex"},"reply":{"value":["R-lA7k5Jn5"]}}
+{"request":{"args":[""],"fn":"shlex"},"reply":{"value":[]}}
+{"request":{"args":["6_-U."],"fn":"shlex"},"reply":{"value":["6_-U."]}}
+{"request":{"args":[".D_"],"fn":"shlex"},"reply":{"value":[".D_"]}}
+{"request":{"args":["A=bQqGxBc5m6r;python"],"fn":"shlex"},"reply":{"value":["A=bQqGxBc5m6r;python"]}}
+{"request":{"args":["sD-50s-ku2f.cR31H'L__qE"],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["python'"],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["é\"python "],"fn":"shlex"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["''hKZ"],"fn":"shlex"},"reply":{"value":["hKZ"]}}
+{"request":{"args":["YS_-I8"],"fn":"shlex"},"reply":{"value":["YS_-I8"]}}
+{"request":{"args":["P0V_._a-dOkR7_I5"],"fn":"shlex"},"reply":{"value":["P0V_._a-dOkR7_I5"]}}

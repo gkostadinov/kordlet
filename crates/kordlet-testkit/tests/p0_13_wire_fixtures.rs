@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use kordlet_testkit::pyfunc::repo_root;
+use kordlet_testkit::repo_root;
 use kordlet_testkit::scenario::{self, Inventory};
 
 const AREAS: [&str; 4] = ["adapters", "live", "evidence", "private_history"];

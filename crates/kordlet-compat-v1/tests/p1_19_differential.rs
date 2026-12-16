@@ -1,50 +1,17 @@
-//! The live-feed renderers against v1's own functions (`swarmhub/live.py`): generated transcript entries, commands,
-//! summaries, questions and whole controller states go to the Python oracle (`p1_19_oracle.py`, which imports the
-//! repository's `swarmhub` unmodified) and to the Rust port, and every answer must be equal.
-
-use std::io::Write;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+//! The live-feed renderers against v1's own functions (`live.py`): generated transcript entries, commands,
+//! summaries, questions and whole controller states, with v1's recorded answers (`kordlet_testkit::recorded`,
+//! `live.*`), go to the Rust port, and every answer must be equal.
 
 use kordlet_compat_v1::import::events::python_isoformat;
 use kordlet_compat_v1::render::live::{self as render, LiveSource, MemorySource, ViewCache};
-use kordlet_testkit::scenario::python_executable;
 use kordlet_types::TsUs;
 use serde_json::{Map, Value, json};
 
 const NOW: f64 = 1_767_225_600.0 + 86_400.0 * 3.0;
 
-fn repo_root() -> PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("the repository root")
-        .to_path_buf()
-}
-
-/// Runs the oracle on one request.
-fn oracle(request: &Value) -> Value {
-    let root = repo_root();
-    let mut child = Command::new(python_executable())
-        .arg("-I")
-        .arg(root.join("crates/kordlet-compat-v1/tests/p1_19_oracle.py"))
-        .arg(&root)
-        .env("TZ", "UTC")
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("start the Python oracle");
-    let mut stdin = child.stdin.take().expect("oracle stdin");
-    let payload = request.to_string();
-    let writer = std::thread::spawn(move || {
-        stdin.write_all(payload.as_bytes()).expect("write the request");
-    });
-    let out = child.wait_with_output().expect("the oracle answers");
-    writer.join().expect("writer thread");
-    assert!(out.status.success(), "the oracle failed");
-    serde_json::from_slice(&out.stdout).expect("the oracle answers JSON")
+/// v1's recorded reply to one request of `test` (`live.<test>`).
+fn oracle(test: &str, request: &Value) -> Value {
+    kordlet_testkit::recorded::reply(&format!("live.{test}"), request)
 }
 
 /// A small deterministic generator (xorshift), so a failure reproduces.
@@ -700,10 +667,13 @@ fn small_functions_agree_with_v1() {
         }
         all
     };
-    let reply = oracle(&json!({
-        "progress": progress, "entries": entries, "commands": commands, "findings": findings, "durations": durations,
-        "links": links,
-    }));
+    let reply = oracle(
+        "small_functions",
+        &json!({
+            "progress": progress, "entries": entries, "commands": commands, "findings": findings, "durations": durations,
+            "links": links,
+        }),
+    );
     for (i, text) in progress.iter().enumerate() {
         assert_eq!(
             reply["progress"][i],
@@ -749,7 +719,7 @@ fn small_functions_agree_with_v1() {
 fn whole_states_render_as_v1_renders_them() {
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
     let states: Vec<Value> = (0..30).map(|_| state(&mut rng)).collect();
-    let reply = oracle(&json!({"states": states}));
+    let reply = oracle("whole_states", &json!({"states": states}));
     let mut compared = 0;
     for (s, state) in states.iter().enumerate() {
         let src = source_of(state);

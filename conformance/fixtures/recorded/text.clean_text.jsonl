@@ -1,0 +1,64 @@
+{"request":{"args":["sk-abcdefghijkl-:\"ApiKey: T-7https://h?",176],"fn":"clean_text"},"reply":{"value":"[redacted]-:\"ApiKey: [redacted]"}}
+{"request":{"args":["",348],"fn":"clean_text"},"reply":{"value":""}}
+{"request":{"args":["nx0FpO_-p-Zpassword: ",38],"fn":"clean_text"},"reply":{"value":"nx0FpO_-p-Zpassword: "}}
+{"request":{"args":[":",150],"fn":"clean_text"},"reply":{"value":":"}}
+{"request":{"args":[",=sk-abcdefghijklmnop\u0000 ",388],"fn":"clean_text"},"reply":{"value":",=[redacted] "}}
+{"request":{"args":[".-h.s_Yn8_",148],"fn":"clean_text"},"reply":{"value":".-h.s_Yn8_"}}
+{"request":{"args":["_YPg.access-token:",109],"fn":"clean_text"},"reply":{"value":"_YPg.access-token:"}}
+{"request":{"args":["bxebD-__D.k------BEGIN RSA PRIVATE KEY-----",184],"fn":"clean_text"},"reply":{"value":"bxebD-__D.k-[redacted private key]"}}
+{"request":{"args":["\u0007.Q-ts_live_abcdefghijklm-----BEGIN RSA PRIVATE KEY-----O__pUauthorization=",171],"fn":"clean_text"},"reply":{"value":".Q-[redacted][redacted private key]"}}
+{"request":{"args":[",}bearer 9.N_access-token:Bearer ",9],"fn":"clean_text"},"reply":{"value":",}bearer "}}
+{"request":{"args":["é\n-y_v-x-api-key,sk-abcdefghijklmnop",212],"fn":"clean_text"},"reply":{"value":"é\n-y_v-x-api-key,[redacted]"}}
+{"request":{"args":["}81E5a-0jeyJabcdefghijkl.abc.def-",353],"fn":"clean_text"},"reply":{"value":"}81E5a-0jeyJabcdefghijkl.abc.def-"}}
+{"request":{"args":["t3o",120],"fn":"clean_text"},"reply":{"value":"t3o"}}
+{"request":{"args":["-Fy\u000097https://h?-Oq8cA3 ",85],"fn":"clean_text"},"reply":{"value":"-Fy97https://h?[redacted] "}}
+{"request":{"args":["\"PAuthorization: chttp://h/p?q=1&r=23-Vhr.Rp-d",75],"fn":"clean_text"},"reply":{"value":"\"PAuthorization: chttp://h/p?[redacted]"}}
+{"request":{"args":["api_key=sk-abcdefghijklmnoptnV30rjCix\u0007sk-abcdefghijkl-\"",291],"fn":"clean_text"},"reply":{"value":"api_key=[redacted]\""}}
+{"request":{"args":["_3-jBsk-abcdefghijklmnopxw.38kgLDR_http://h/p?q=1&r=2",59],"fn":"clean_text"},"reply":{"value":"_3-jBsk-abcdefghijklmnopxw.38kgLDR_http://h/p?[redacted]"}}
+{"request":{"args":["._-_-zjé",261],"fn":"clean_text"},"reply":{"value":"._-_-zjé"}}
+{"request":{"args":["",4],"fn":"clean_text"},"reply":{"value":""}}
+{"request":{"args":["V50-----BEGIN PRIVATE KEY-----é-----BEGIN RSA PRIVATE KEY-----  u-5__\u001b[z4nP_",308],"fn":"clean_text"},"reply":{"value":"V50[redacted private key]"}}
+{"request":{"args":["-9ß-----BEGIN PRIVATE KEY-----\n",172],"fn":"clean_text"},"reply":{"value":"-9ß[redacted private key]\n"}}
+{"request":{"args":["https://user:pass@host.example/pathsecret-token = _.e5-----END PRIVATE KEY-----é-S\u0000",140],"fn":"clean_text"},"reply":{"value":"https://[redacted]@host.example/pathsecret-token = [redacted] PRIVATE KEY-----é-S"}}
+{"request":{"args":["\u001b[31m\u0000Bearer bearer 'http://h/p?q=1&r=2tlyI1-",343],"fn":"clean_text"},"reply":{"value":"Bearer bearer 'http://h/p?[redacted]"}}
+{"request":{"args":["http://h/p?q=1&r=2  \u001b[",136],"fn":"clean_text"},"reply":{"value":"http://h/p?[redacted]  ["}}
+{"request":{"args":["-Tsecret-token = E",164],"fn":"clean_text"},"reply":{"value":"-Tsecret-token = [redacted]"}}
+{"request":{"args":["Av-https://h? \u001b[é'oZO",390],"fn":"clean_text"},"reply":{"value":"Av-https://h?[redacted] [é'oZO"}}
+{"request":{"args":["-_O__Dauthorization=E1bB\u001b[31maccess-token:X-UwLb2r7-",225],"fn":"clean_text"},"reply":{"value":"-_O__Dauthorization=E1bBaccess-token:[redacted]"}}
+{"request":{"args":[":3a.-.-G eyJabcdefghijkl.abc.def",211],"fn":"clean_text"},"reply":{"value":":3a.-.-G [redacted]"}}
+{"request":{"args":["-SgApiKey: 40.-4g",326],"fn":"clean_text"},"reply":{"value":"-SgApiKey: [redacted]"}}
+{"request":{"args":["_4.-C-bearer NVneyJabcdefghijkl.abc.defo92-Y0",11],"fn":"clean_text"},"reply":{"value":"_4.-C-beare"}}
+{"request":{"args":["w018\u0000sk-abcdefghijklmnop-lxoKj_hW_",6],"fn":"clean_text"},"reply":{"value":"w018sk"}}
+{"request":{"args":["Ieiq6",106],"fn":"clean_text"},"reply":{"value":"Ieiq6"}}
+{"request":{"args":["eyJabcdefghijkl.abc.def-\u001b[31m_L._gJ1OF6rpgX2I22sk-abcdefghijkl-_.7T",318],"fn":"clean_text"},"reply":{"value":"[redacted]._gJ1OF6rpgX2I22sk-abcdefghijkl-_.7T"}}
+{"request":{"args":["-Ncapi_key=-----END PRIVATE KEY-----x-api-keyxLf.2bearer ",2],"fn":"clean_text"},"reply":{"value":"-N"}}
+{"request":{"args":["6-\n",346],"fn":"clean_text"},"reply":{"value":"6-\n"}}
+{"request":{"args":["=　é_Fcx-api-keyß",252],"fn":"clean_text"},"reply":{"value":"=　é_Fcx-api-keyß"}}
+{"request":{"args":["sk-abcdefghijkl-'-5-_MNpts_live_abcdefghijklm",62],"fn":"clean_text"},"reply":{"value":"[redacted]-'-5-_MNpts_live_abcdefghijklm"}}
+{"request":{"args":["ts_live_abcdefghijklm  ApiKey: ts_live_abcdefghijklmAuthorization: _JtS",262],"fn":"clean_text"},"reply":{"value":"[redacted]  ApiKey: [redacted] _JtS"}}
+{"request":{"args":["",73],"fn":"clean_text"},"reply":{"value":""}}
+{"request":{"args":["Authorization: 8\u001b[31mhttps://user:pass@host.example/path-----BEGIN PRIVATE KEY-----https://h?3",80],"fn":"clean_text"},"reply":{"value":"Authorization: 8https://[redacted]@host.example/path[redacted private key]"}}
+{"request":{"args":["0-9_'Bearer ",326],"fn":"clean_text"},"reply":{"value":"0-9_'Bearer "}}
+{"request":{"args":["\":\nhttps://user:pass@host.example/path-----BEGIN PRIVATE KEY-----'",217],"fn":"clean_text"},"reply":{"value":"\":\nhttps://[redacted]@host.example/path[redacted private key]"}}
+{"request":{"args":["sk-abcdefghijklmnopapi_key=",215],"fn":"clean_text"},"reply":{"value":"[redacted]="}}
+{"request":{"args":["\"secret-token = -----BEGIN RSA PRIVATE KEY-----8_._",177],"fn":"clean_text"},"reply":{"value":"\"secret-token = [redacted] private key]"}}
+{"request":{"args":["_Fz-.D_Zojsl02A-Kpy..BK_",2],"fn":"clean_text"},"reply":{"value":"_F"}}
+{"request":{"args":["-Q3.U_",234],"fn":"clean_text"},"reply":{"value":"-Q3.U_"}}
+{"request":{"args":["sk-abcdefghijklmnopCoV_FR_05x-api-key",41],"fn":"clean_text"},"reply":{"value":"[redacted]"}}
+{"request":{"args":["  jmMBrk6_.7-_yv",347],"fn":"clean_text"},"reply":{"value":"  jmMBrk6_.7-_yv"}}
+{"request":{"args":["5z70zl",371],"fn":"clean_text"},"reply":{"value":"5z70zl"}}
+{"request":{"args":["__mUc_",198],"fn":"clean_text"},"reply":{"value":"__mUc_"}}
+{"request":{"args":["J3M_WY5mk__G.x295.b_HA5S7-kjB",152],"fn":"clean_text"},"reply":{"value":"J3M_WY5mk__G.x295.b_HA5S7-kjB"}}
+{"request":{"args":["-_",150],"fn":"clean_text"},"reply":{"value":"-_"}}
+{"request":{"args":["http://h/p?q=1&r=2mp-8q D__f_pDé._G",64],"fn":"clean_text"},"reply":{"value":"http://h/p?[redacted] D__f_pDé._G"}}
+{"request":{"args":["",330],"fn":"clean_text"},"reply":{"value":""}}
+{"request":{"args":["　",357],"fn":"clean_text"},"reply":{"value":"　"}}
+{"request":{"args":["_1Mcy9https://h?gJ.6Rx-api-key",46],"fn":"clean_text"},"reply":{"value":"_1Mcy9https://h?[redacted]"}}
+{"request":{"args":["rB1ZZ7",234],"fn":"clean_text"},"reply":{"value":"rB1ZZ7"}}
+{"request":{"args":["YF_.iw_..J555_Y1IS_sk-abcdefghijkl-secret-token = -XM2",319],"fn":"clean_text"},"reply":{"value":"YF_.iw_..J555_Y1IS_sk-abcdefghijkl-secret-token = [redacted]"}}
+{"request":{"args":["Y-L__XWdF9.G",218],"fn":"clean_text"},"reply":{"value":"Y-L__XWdF9.G"}}
+{"request":{"args":[" _q",287],"fn":"clean_text"},"reply":{"value":" _q"}}
+{"request":{"args":["E_Hhttps://h?",132],"fn":"clean_text"},"reply":{"value":"E_Hhttps://h?[redacted]"}}
+{"request":{"args":["-----END PRIVATE KEY-----Bearer ._EwvI_-v_cFV　",314],"fn":"clean_text"},"reply":{"value":"-----END PRIVATE KEY-----Bearer [redacted]　"}}
+{"request":{"args":["",184],"fn":"clean_text"},"reply":{"value":""}}
+{"request":{"args":["",84],"fn":"clean_text"},"reply":{"value":""}}

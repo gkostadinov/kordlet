@@ -53,7 +53,7 @@ const ADMIN: &str = "admin-credential-for-passkey-tests-0123456789";
 /// when its package lands.
 fn make_sut(name: &str) -> Box<dyn Sut + Send> {
     match name {
-        "python" => Box::new(PythonSut::new(&kordlet_testkit::pyfunc::repo_root())),
+        "python" => Box::new(PythonSut::new(&kordlet_testkit::repo_root())),
         other => panic!("system under test `{other}` is not built yet"),
     }
 }

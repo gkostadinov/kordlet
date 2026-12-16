@@ -1,0 +1,64 @@
+{"request":{"args":["git@github.com:.XFx/Y4:443?q=1?q=1_.e"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["git@github.com: _n1Pf0_KJM A1s-@/.."],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["github.com/mt1X_?q=1\n/.O2CeLb_Ux_Ik.. :443"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com./_4tw@/?q=1HsBev-"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["/zV_kB-.@ @"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com.//"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://u@github.com/.git__.eg_/uqXIU_K-e.J7RA7_8_"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["git@github.com:..9.Ql_AA-_Nvu_x8g_F//Z7"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com./@zi@#f..._V-.38-/ #f.o._oU4j--_-L_Iy.."],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://u@github.com/5.__k\n..f_9_83s:443/1U-B_/-/8.VvLq-_S4A-"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://u@github.com/_-..aS_zSK-6@@-vMpEm-.5/:443D6@ __QDwe#fQD-e"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["git@github.com:33i.git7Z_2_\n/:443_qL5g._7MSK1_"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["n-r0#f_/-\n"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["git@github.com:Kd..5l?q=19#f/ .git..L_YAKBbq4y-___"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["R9.._/ .git#f_GP_oM-_tk \n"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com./3S-/"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["github.com/.E..-#f-LI.-0_H../@#f#f.. dlga"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://GitHub.com/YgS-B @..:443../\n_n.git.a7VX."],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["github.com/.7cEGI_@ #f@/@"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com/.8-6.B_fE/._-P0.N..._/-n."],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://x.example/.QQ.6jw2_#f0-_5.MNUO.__/e\n:443uA9NOQfhP3w--."],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["http://github.com/_J_8-__bF5_\nYS_llOz./"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://x.example/.#f/U@Q-0xk."],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://x.example/8lV44_U_-?q=1/-ovkIFz._w-D/TC-_"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["github.com/@_//..@"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["github.com/ /t.R.8g-"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com.//.gitn.OM_"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://u@github.com//@"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["http://github.com/_.i3F/#f--zN_.."],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com:80/vAO5q_u_Q/9.6__"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com:80/_:443@\nzpUIlZA..e8Y/"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://GitHub.com/ :443@y.3eP/__s___.._kd?q=1M..H"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com/q-Bl.C.Ye:443/?q=1uZ1f#fj_._m-"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://u@github.com/.mO8GBZ.#fuxCo/_.5XqPk."],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com:80/__/__.t_5 A0hT.._-.fK_SFD.."],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["git@github.com:xSI_Fa/0Atg.@@ .gitG-n-6"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com:80/9_2--/gE.git."],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com/_t739..git/J"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://x.example/_//..h-.git_NC3_-XI_t7"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["git@github.com:w6x73/_.Y.TZHlDdYsF"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com./ ..azV/-0N\n"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com/-o\n_gQ7w.../-?q=1j-n._G_Vl0.git:443"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com/ HrII_rC3_khA/"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://GitHub.com/..._/:443_"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://GitHub.com/.ji-...3K2/aq_.O_Smb"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://u@github.com//@:443"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://GitHub.com/:443F .BxBB.Q__-AqrpxiI/--__.izW_F-#f#f./"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com./\n1//_RwE_2"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["github.com/.../\n/?q=16_s..-LI.A"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["http://github.com//_@:443/uS"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com./-QG-#f...SKw_E\nAEt9/N._492@#f-6"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://u@github.com/__4 b73s_qA/_c0.Hqh"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com./?q=1 .wwg/\n.#f#fw-:443"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com:80/5Wit_-Pg@/-Z7A06__.git\nK67L.p?q=1"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com/@OQIS:443@#f_ /_._..e\n.l4Kea_.Y5..uo_c "],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["github.com/@/:443Ji_iafFF.o5_"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://x.example/.#f@...git//"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com//-L5/-#fO.-bl8hgOB\n0c4o4/.v.dX"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://u@github.com/hD5.X7ka\n?q=1:443/---p-yF?q=1\n@7H_H.\n-"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://u@github.com/.q_.-f6/@..githz7C_ylh_.."],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://github.com./#f /_...\n:443Q2C#f?q=1"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://GitHub.com/94zGy//\n15_03_KAXqwX"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://x.example/\n_C3/"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["https://u@github.com/xmjir/"],"fn":"normalize_repo"},"reply":{"raises":"ValueError"}}

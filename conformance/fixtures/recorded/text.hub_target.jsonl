@@ -1,0 +1,64 @@
+{"request":{"args":["x?ya@bp_vZ830b__.E3_70ſ",{},false,{"alpha":{"github_repo":5,"managed":1},"beta":{"github_repo":"owner/other","managed":true},"demo":{"github_repo":"owner/demo","managed":true}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["/home/user/Demo/PDEMO64G_3AW",{"owner/demo":"demo"},false,{"beta":{"github_repo":"owner/demo","managed":false}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["w1DDEMO",{"demo":"beta"},true,{"alpha":{"github_repo":"bad repo","managed":true},"beta":{"github_repo":"bad repo","managed":true},"gamma":{"github_repo":"owner/strasse","managed":false}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["",{},false,{"gamma":{"github_repo":"Owner/Demo","managed":true}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["\\V2G.I-owner/Demo/",{"Straße":"missing"},false,{"gamma":{"github_repo":"owner/demo","managed":true}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["/home/user/Demo/",{},true,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["D.R.cP1_8-8_6_z",{},true,{"alpha":{"github_repo":"owner/demo","managed":false},"beta":{"github_repo":5,"managed":true}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["teJJ_4M....b_1N5TsIX.uJ_4",{},false,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["fn6-Voaowner/Demo/owner/demoK7y_.B",{"demo":"beta"},false,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["g5n_.\u0001/home/user/demohttps://example.com/o/demoUTr-DEMO",{},false,{"gamma":{"github_repo":"o/demo","managed":1}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["..",{},false,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":[".byf",{},true,{"beta":{"github_repo":"Owner/Demo","managed":1}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["VDEMOdemo.git-5w_m_4",{"/home/user/demo":"demo","demo":"demo"},false,{"alpha":{"github_repo":"owner/demo","managed":1},"beta":{"github_repo":"owner/demo","managed":null}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["_gxW--\u0001Efowner/demo..ſH.5.-_._Q",{"owner/demo":"alpha"},false,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["iKyt_other/demo\\straße_-_.Demo",{},true,{"alpha":{"github_repo":5,"managed":false},"gamma":{"github_repo":"owner/strasse","managed":null}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["_X.BF../home/user/Demo/.Hndowner/Demo/other/demoDEMOa@b",{},true,{"alpha":{"github_repo":5,"managed":false}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["/home/user/demo....FiFe357owner/demoowner/Demo/_._sH",{},true,{"beta":{"github_repo":5,"managed":false}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["OSt5_demo.git/home/user/demo_IGVi",{"Straße":"demo","demo":"demo"},false,{"alpha":{"github_repo":5,"managed":true},"gamma":{"github_repo":"Owner/Demo","managed":null}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["other/demoother/demoV__ES",{},false,{"beta":{"github_repo":"Owner/Demo","managed":true}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["-_5j_bdemo",{"demo":"demo"},false,{"alpha":{"github_repo":"owner/strasse","managed":false},"beta":{"github_repo":null,"managed":false},"demo":{"github_repo":"bad repo","managed":true}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["STRASSEa@b_B_6.5",{},true,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["_Tuſ",{},false,{"alpha":{"github_repo":"owner/other","managed":null},"demo":{"github_repo":null,"managed":false}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["/home/user/Demo/",{},true,{"demo":{"github_repo":"bad repo","managed":1},"gamma":{"github_repo":null,"managed":false}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":[".58.3FS/\u0001.yx_owner/demo/home/user/demoStraße",{"owner/demo":"alpha"},false,{"alpha":{"github_repo":"owner/demo","managed":1},"demo":{"github_repo":"bad repo","managed":true},"gamma":{"github_repo":"Owner/Demo","managed":false}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":[".zz_C:\\x\\demostraßeowner/demohttps://example.com/o/demohttps://example.com/o/demo_12D",{"Straße":"demo"},false,{"beta":{"github_repo":"Owner/Demo","managed":true},"demo":{"github_repo":"owner/other","managed":false}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["_",{"Straße":"demo"},false,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["/home/user/demoStraße/home/user/Demo/owner/demo",{"/home/user/demo":"missing","Straße":"beta"},false,{"beta":{"github_repo":"owner/other","managed":null},"demo":{"github_repo":"owner/other","managed":true},"gamma":{"github_repo":"owner/other","managed":false}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["UK-d7\\Straßeowner/demo68.STRASSE",{"/home/user/demo":"beta","demo":"alpha"},false,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":[".D.u_O-a_",{"/home/user/demo":"alpha"},true,{"beta":{"github_repo":null,"managed":true}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["w.97VBcO0_\u0001b6aym9",{"owner/demo":"demo"},false,{"beta":{"github_repo":null,"managed":false},"gamma":{"github_repo":"Owner/Demo","managed":true}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["A_Zl-sTSD-_Odemo_DyO3_R.F.kKhDemo",{"/home/user/demo":"alpha"},false,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["",{"owner/demo":"missing"},false,{"demo":{"github_repo":"owner/other","managed":true},"gamma":{"github_repo":"owner/strasse","managed":1}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["Demo",{},true,{"demo":{"github_repo":"owner/strasse","managed":false}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["",{"Straße":"missing"},false,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["Owner/Demo..Zf6UJY",{"Straße":"demo"},false,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["-tdowner/Demo/",{},true,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["ſſ_s._WIHT_b",{},true,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["C:\\x\\demohttps://example.com/o/demo\\owner/Demo/otherU_he_",{"/home/user/demo":"beta","owner/demo":"alpha"},true,{"beta":{"github_repo":"bad repo","managed":false}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["0Z719_cDemo\u0001FnU67i..",{"Straße":"beta"},true,{"gamma":{"github_repo":"owner/other","managed":1}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["8https://example.com/o/demo.N--_/home/user/demo",{},false,{"gamma":{"github_repo":5,"managed":false}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["6OU..-mXbpſ_TADh_56",{"demo":"demo"},true,{"demo":{"github_repo":5,"managed":true}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["",{"owner/demo":"alpha"},false,{"gamma":{"github_repo":null,"managed":false}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["9q1-N___mb.",{},false,{"beta":{"github_repo":"Owner/Demo","managed":false},"demo":{"github_repo":"bad repo","managed":1},"gamma":{"github_repo":"Owner/Demo","managed":true}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["C:\\x\\demodemo.git/home/user/Demo/DemoR___7-V6X8aJ5Kd",{},false,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["DEMOV3.6.7//o1f4O2a0",{"/home/user/demo":"demo","Straße":"alpha"},true,{"alpha":{"github_repo":5,"managed":false},"beta":{"github_repo":"owner/other","managed":1}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":[".33A",{"Straße":"beta","owner/demo":"demo"},true,{"beta":{"github_repo":"o/demo","managed":1},"demo":{"github_repo":"Owner/Demo","managed":1}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["x?yh\\demoC7g.d_kO.T",{},false,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["other6/home/user/demoſH.4W_W",{"Straße":"beta","demo":"demo"},true,{"beta":{"github_repo":"bad repo","managed":true}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["",{"/home/user/demo":"alpha","owner/demo":"demo"},true,{"alpha":{"github_repo":5,"managed":true},"demo":{"github_repo":null,"managed":false},"gamma":{"github_repo":"Owner/Demo","managed":true}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["_I_SB",{"/home/user/demo":"demo","Straße":"demo"},true,{"alpha":{"github_repo":"bad repo","managed":false}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["\\M1hD._/w3lJD..other/demo",{},false,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["_8.ha@b-demozU__https://example.com/o/demo-",{"/home/user/demo":"alpha","owner/demo":"beta"},false,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["",{"/home/user/demo":"demo","demo":"alpha"},true,{"beta":{"github_repo":5,"managed":1}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["\\2_t9hiR",{},false,{"beta":{"github_repo":"bad repo","managed":true},"gamma":{"github_repo":"bad repo","managed":null}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["demo_E4-",{"Straße":"alpha"},true,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["ſq._RSDEMO.oX8MN_lV-t.nWowner/Demo/\u0001",{"Straße":"missing","owner/demo":"alpha"},true,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["b_mN.CGy6V/home/user/Demo/Q.F__7..E.7-s",{"Straße":"alpha","demo":"beta"},false,{"alpha":{"github_repo":"Owner/Demo","managed":true}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["",{"owner/demo":"demo"},false,{"alpha":{"github_repo":null,"managed":1},"beta":{"github_repo":null,"managed":null}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["i_e__x?yDemo/home/user/Demo/demo..",{"/home/user/demo":"missing","owner/demo":"alpha"},true,{"alpha":{"github_repo":"owner/demo","managed":true},"demo":{"github_repo":"owner/other","managed":null}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["owner/demog-/\u0001",{"demo":"beta"},false,{"beta":{"github_repo":"owner/demo","managed":true}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["ßother",{},false,{}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["demo.git.-",{},true,{"demo":{"github_repo":null,"managed":1},"gamma":{"github_repo":5,"managed":true}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["https://example.com/o/demoa@b-0-S6psH./home/user/Demo/owner/Demo/wzp",{"demo":"alpha"},true,{"demo":{"github_repo":"owner/demo","managed":false}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}
+{"request":{"args":["",{"/home/user/demo":"demo"},true,{"alpha":{"github_repo":"owner/other","managed":null},"beta":{"github_repo":"owner/demo","managed":null},"demo":{"github_repo":"owner/demo","managed":null}}],"fn":"hub_target"},"reply":{"value":[null,"unmatched"]}}

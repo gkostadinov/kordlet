@@ -248,7 +248,7 @@ const NEEDS_REAL_WINDOWS: &[&str] = &[
 const CANARY_AREAS: &[&str] = &["worker", "worktrees", "deps", "runtime", "release", "hub_bridge"];
 
 fn root() -> PathBuf {
-    kordlet_testkit::pyfunc::repo_root()
+    kordlet_testkit::repo_root()
 }
 
 fn inventories() -> BTreeMap<String, Inventory> {

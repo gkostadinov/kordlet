@@ -1584,7 +1584,7 @@ mod tests {
 
     #[test]
     fn the_matrix_names_real_areas_scenarios_and_flags() {
-        let root = crate::pyfunc::repo_root();
+        let root = crate::repo_root();
         let matrix = Matrix::load(&root).expect("the matrix parses");
         let dir = root.join("conformance");
         let known = crate::scenario::areas(&dir);
@@ -1738,7 +1738,7 @@ mod tests {
             Path::new("x.toml"),
         )
         .expect("parses");
-        let root = crate::pyfunc::repo_root();
+        let root = crate::repo_root();
         for seed in 0..40 {
             let drill = Drill::new(DrillKind::Flip, seed, &root, &scenario);
             assert!(!(1..3).contains(&drill.planned()), "seed {seed}: {}", drill.planned());
@@ -1759,7 +1759,7 @@ mod tests {
             Path::new("x.toml"),
         )
         .expect("parses");
-        let root = crate::pyfunc::repo_root();
+        let root = crate::repo_root();
         let drill = Drill::new(DrillKind::Handback, 3, &root, &scenario);
         assert_eq!(drill.planned(), drill_boundary(3, "x", 2));
         assert_eq!(drill.moved_at(), None);
@@ -1785,7 +1785,7 @@ mod tests {
             Path::new("y.toml"),
         )
         .expect("parses");
-        let root = crate::pyfunc::repo_root();
+        let root = crate::repo_root();
         let python = Drill::new(DrillKind::Flip, 1, &root, &scenario);
         assert_eq!(python.name(), "rust-controller");
         let rust = Drill::new(DrillKind::Flip, 1, &root, &scenario).with_workers(DrillWorkers::Rust);

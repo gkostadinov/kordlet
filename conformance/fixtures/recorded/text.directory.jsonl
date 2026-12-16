@@ -1,0 +1,64 @@
+{"request":{"args":["host-a","C:/\\39Z3s| -"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","c:L2"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","/"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","/fLt...@\n//.UJ1."],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","x://eN?O8xA"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","/M_tsY_//lOz6yAh"],"fn":"directory"},"reply":{"value":{"machine":"host-a","path":"/M_tsY_/lOz6yAh","subtree":false}}}
+{"request":{"args":["host-a","\\_\n|F "],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","x://.L-"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","ftp:e.Yuser\\95-- 3.__"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","/@-H._."],"fn":"directory"},"reply":{"value":{"machine":"host-a","path":"/@-H._.","subtree":false}}}
+{"request":{"args":["host-a","file:///18nd\nj_24_"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","C:_04_i_*?@*"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","C:/WT_-E3?user"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","d:/a bmi_hJ8y5i_K/?\\"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","/t8itlL"],"fn":"directory"},"reply":{"value":{"machine":"host-a","path":"/t8itlL","subtree":false}}}
+{"request":{"args":["host-a","d:/-8Aj_?</---RGcwr-*g"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","\\"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","https://u:p@h.example///..x____Es.A.4user"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","ftp:c."],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","|_2R1yl*//"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","ftp:user.Y0K"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","x://G5L1_..a bx"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","_e-1C_.43w_8fXW_h/a b_"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","ftp:"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","d:/-Eym27R1gM"],"fn":"directory"},"reply":{"value":{"machine":"host-a","path":"d:\\-Eym27R1gM","subtree":false}}}
+{"request":{"args":["host-a","C:\\x"],"fn":"directory"},"reply":{"value":{"machine":"host-a","path":"C:\\x","subtree":false}}}
+{"request":{"args":["host-a","file:///A_.S--"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","file:///xuser1..z-.D4N_x\nuser"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","-"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","C:/a bD9q"],"fn":"directory"},"reply":{"value":{"machine":"host-a","path":"C:\\a bD9q","subtree":false}}}
+{"request":{"args":["host-a","C:.8-qGHa bH4-xm*v\nxl-3."],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","C:\\*home?home.3-G8A<."],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","https://u:p@h.example/kpn_ER7sxP.._"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","x://8sP_Wl_4..N8.a b/?Hb"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","C:/*sH_@2..pxF_-k|82.1"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","https://u:p@h.example/3B/.__.vSE1//_|3KI06"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","https://u:p@h.example/"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","c:"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","\\.VHaj_user?wqG5G1y\n.VB8K@"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","c:\n"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","C:\\a b_O._1_--_xP72"],"fn":"directory"},"reply":{"value":{"machine":"host-a","path":"C:\\a b_O._1_--_xP72","subtree":false}}}
+{"request":{"args":["host-a","ftp:VQ|..w6N.Gr_.-U.4vry_u"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","C:\\1Ubhome\\-S86_*JN-ZCqv"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","C:\\"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","/"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","znN-wr9wgG"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","d:/1_jb-x"],"fn":"directory"},"reply":{"value":{"machine":"host-a","path":"d:\\1_jb-x","subtree":false}}}
+{"request":{"args":["host-a","/user..L\\a b2l8.homex"],"fn":"directory"},"reply":{"value":{"machine":"host-a","path":"/user..L\\a b2l8.homex","subtree":false}}}
+{"request":{"args":["host-a","/\n6b-rHTa bO_A//"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","ftp:"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","d:/*tEbX..?.r2_a b\\Z23E_h"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","file:///s77.Ix-_"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","fj*0l__RHFN"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","file:///"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","c:</5_BuserJa b"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","9\\\\.zB"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","file:///6hX_-?\n_7E0_"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","\n<.wO.5_3/W._2J"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","x://x*1Gs.M<a b"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","https://u:p@h.example/*yWj"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","C:..@*home"],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","\\*qfQuhomeuserg8.."],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","file:///x9P.u."],"fn":"directory"},"reply":{"raises":"ValueError"}}
+{"request":{"args":["host-a","<..home"],"fn":"directory"},"reply":{"raises":"ValueError"}}

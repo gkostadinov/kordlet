@@ -680,7 +680,6 @@ pub fn start_update_with(
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
     use serde_json::{Value, json};
 
     use super::*;
@@ -1233,40 +1232,7 @@ mod tests {
         );
     }
 
-    // ----- Differential tests against v1 (`cargo xtask conformance --pure destination`). -----
-
-    const MERGE_ARGV: [&str; 2] = ["@adapter:github-merge", "@x"];
-
-    fn v1_project() -> Value {
-        json!({"authorization": "x", "allowed_harnesses": ["codex", "claude"], "test_commands": [["@python", "check.py"]],
-               "completion_action": "merge", "merge_policy": "pull_request", "merge_enabled": true,
-               "merge_commands": [[MERGE_ARGV[0]], [MERGE_ARGV[1]]], "merge_worker": "worker", "merge_branches": ["release"],
-               "github_repo": "owner/repo"})
-    }
-
-    /// A state whose publication authority v1 grants, so the receipt checks decide.
-    fn authorized_state(pending: Value) -> Value {
-        let mut merge = json!({"id": "job-m", "run_id": "run-1", "project": "demo", "stage": "merge", "cycle": 0,
-                               "status": "failed", "depends_on": ["job-r"], "target_branch": "release", "worker_id": null});
-        if !pending.is_null() {
-            update(&mut merge, json!({"publication_pending": pending}));
-        }
-        json!({"config": {"projects": {"demo": v1_project()}},
-               "runs": [{"id": "run-1", "project": "demo", "status": "blocked", "cycle": 0, "completion_action": "merge",
-                         "target_branch": "release", "tested_job_id": "job-t", "review_job_id": "job-r",
-                         "verified_commit": A, "base_commit": A}],
-               "jobs": [
-                   {"id": "job-t", "run_id": "run-1", "project": "demo", "stage": "test", "cycle": 0, "status": "succeeded",
-                    "result": {"ok": true, "summary": "ok", "data": {"git": {"head": A, "base_commit": A},
-                               "commands": [{"argv": ["@python", "check.py"], "returncode": 0}]}}},
-                   {"id": "job-r", "run_id": "run-1", "project": "demo", "stage": "review", "cycle": 0, "status": "succeeded",
-                    "depends_on": ["job-t"], "result": {"ok": true, "summary": "{\"approved\": true}",
-                                                       "data": {"git": {"head": A, "base_commit": A}}}},
-                   merge],
-               "workers": [{"id": "worker", "projects": ["demo"], "harnesses": ["codex"], "capabilities": ["github-pr-merge-v1"],
-                            "last_seen": NOW_S, "capacity": 1, "machine": "host-a", "kind": "process",
-                            "publication_scopes": [{"repo": "owner/repo", "branches": ["release"], "policy": "pull_request"}]}]})
-    }
+    // ----- Differential tests: v1's recorded decisions (`cargo xtask conformance --pure destination`). -----
 
     /// The Rust world of a shim state.
     fn world_of(state: &Value) -> World {
@@ -1284,314 +1250,43 @@ mod tests {
         world
     }
 
-    /// One change to a valid destination receipt: (path, key, value); a `null` value removes the key.
-    const RECEIPT_MUTATIONS: &[(&[&str], &str, &str)] = &[
-        (&[], "ok", "true"),
-        (&[], "ok", "0"),
-        (&[], "ok", "null"),
-        (&[], "error", "\"ci_failed\""),
-        (&["data", "destination"], "target_branch", "\"main\""),
-        (
-            &["data", "destination"],
-            "target_head",
-            "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
-        ),
-        (&["data", "destination"], "target_head", "\"e\""),
-        (&["data", "destination"], "verified_via", "\"model\""),
-        (&["data", "destination"], "verified_via", "null"),
-        (&["data", "destination"], "extra", "1"),
-        (&["data", "destination"], "observed_at", "1799999300.0"),
-        (&["data", "destination"], "observed_at", "1799999400.0"),
-        (&["data", "destination"], "observed_at", "1800000060.0"),
-        (&["data", "destination"], "observed_at", "1800000061.0"),
-        (&["data", "destination"], "observed_at", "1800000000"),
-        (&["data", "destination"], "observed_at", "true"),
-        (&["data", "destination"], "observed_at", "\"now\""),
-        (&["data", "git"], "head", "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\""),
-        (&["data", "git"], "base_commit", "null"),
-        (&["data"], "commands", "null"),
-        (&["data"], "commands", "[]"),
-        (
-            &["data"],
-            "commands",
-            "[{\"argv\": [\"@adapter:github-merge\"], \"returncode\": 0}]",
-        ),
-        (
-            &["data"],
-            "commands",
-            "[{\"argv\": [\"@adapter:github-merge\"], \"returncode\": 1.0}]",
-        ),
-        (
-            &["data"],
-            "commands",
-            "[{\"argv\": [\"@adapter:github-merge\"], \"returncode\": false}]",
-        ),
-        (&["data"], "commands", "[{\"argv\": [\"@adapter:github-merge\"]}]"),
-        (
-            &["data"],
-            "commands",
-            "[{\"argv\": [\"@adapter:github-merge\"], \"returncode\": 0}, {\"argv\": [\"@x\"], \"returncode\": 2}]",
-        ),
-        (
-            &["data"],
-            "commands",
-            "[{\"argv\": [\"@adapter:github-merge\"], \"returncode\": 1}, {\"argv\": [\"@x\"], \"returncode\": 0}]",
-        ),
-        (
-            &["data"],
-            "commands",
-            "[{\"argv\": [\"@adapter:github-merge\"], \"returncode\": 1}, {\"argv\": [\"@x\"], \"returncode\": 1}, {\"argv\": [\"@y\"], \"returncode\": 1}]",
-        ),
-        (&["data"], "commands", "[{\"argv\": [\"@other\"], \"returncode\": 1}]"),
-        (&["data"], "commands", "[\"not a command\"]"),
-    ];
-
-    fn mutate(value: &mut Value, path: &[&str], key: &str, raw: &str) {
-        let mut at = value;
-        for step in path {
-            at = &mut at[*step];
-        }
-        let new: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
-        if let Value::Object(map) = at {
-            if new.is_null() && key != "ok" {
-                map.remove(key);
-            } else {
-                map.insert(key.to_string(), new);
-            }
-        }
-    }
-
-    fn destination_request() -> impl Strategy<Value = Value> {
-        (
-            prop::collection::vec(0..RECEIPT_MUTATIONS.len(), 0..3),
-            prop_oneof![4 => Just(json!(null)), 1 => Just(json!({"pr_number": 3}))],
-        )
-            .prop_map(|(changes, pending)| {
-                let mut result = json!({"ok": false, "error": "destination_changed", "data": {
-                    "git": {"base_commit": A, "head": A},
-                    "commands": [{"argv": [MERGE_ARGV[0]], "returncode": 1}],
-                    "destination": {"target_branch": "release", "target_head": E, "observed_at": NOW_S - 30.0,
-                                    "verified_via": "github_api"}}});
-                for index in changes {
-                    let (path, key, raw) = RECEIPT_MUTATIONS[index];
-                    mutate(&mut result, path, key, raw);
-                }
-                json!({"state": authorized_state(pending), "now": NOW_S, "run_id": "run-1", "job_id": "job-m", "result": result})
-            })
-    }
-
     #[test]
     fn differential_destination_validate_destination() {
         let accepted = std::cell::Cell::new(0u32);
-        kordlet_testkit::pyfunc::differential("ci_recovery.validate_destination", destination_request(), |request| {
-            let world = world_of(&request["state"]);
-            let run = world.typed_run("run-1");
-            let step = world.typed_step("job-m");
-            let result = obj(request["result"].clone());
-            match validate_destination_with(&world.view, &world.config, &run, &step, &result, NOW, &FAKE) {
-                Ok(_) => {
-                    accepted.set(accepted.get() + 1);
-                    json!({"value": true})
+        kordlet_testkit::recorded::differential(
+            "destination.validate_destination",
+            "ci_recovery.validate_destination",
+            |request| {
+                let world = world_of(&request["state"]);
+                let run = world.typed_run("run-1");
+                let step = world.typed_step("job-m");
+                let result = obj(request["result"].clone());
+                match validate_destination_with(&world.view, &world.config, &run, &step, &result, NOW, &FAKE) {
+                    Ok(_) => {
+                        accepted.set(accepted.get() + 1);
+                        json!({"value": true})
+                    }
+                    Err(Rejection::BadRequest(_)) => json!({"raises": "ValueError"}),
+                    Err(other) => json!({"raises": format!("{other:?}")}),
                 }
-                Err(Rejection::BadRequest(_)) => json!({"raises": "ValueError"}),
-                Err(other) => json!({"raises": format!("{other:?}")}),
-            }
-        });
-        assert!(accepted.get() > 0, "some generated receipts are valid");
-    }
-
-    fn implement_job() -> impl Strategy<Value = Value> {
-        (
-            prop_oneof![4 => Just("implement"), 1 => Just("test")],
-            prop_oneof![4 => Just("succeeded"), 1 => Just("failed")],
-            prop_oneof![
-                6 => Just(json!(true)),
-                1 => Just(json!(false)),
-                1 => Just(json!(1)),
-                1 => Just(json!("true")),
-                1 => Just(json!(null)),
-            ],
-            prop_oneof![6 => Just(0u8), 1 => Just(1u8), 1 => Just(2u8), 1 => Just(3u8)],
-        )
-            .prop_map(|(stage, status, mechanical, shape)| {
-                let result = match shape {
-                    1 => json!({}),
-                    2 => json!({"ok": true, "data": {}}),
-                    3 => json!({"ok": true, "data": {"integration": {}}}),
-                    _ => json!({"ok": true, "data": {"integration": {"mechanical": mechanical}}}),
-                };
-                json!({"run_id": "run-1", "stage": stage, "status": status, "result": result})
-            })
-    }
-
-    fn mechanical_request() -> impl Strategy<Value = Value> {
-        (
-            prop_oneof![5 => Just(json!("destination_update")), 1 => Just(json!("ci_repair")), 1 => Just(json!(null))],
-            prop_oneof![
-                4 => Just(json!(0)),
-                1 => Just(json!(0.0)),
-                1 => Just(json!(1)),
-                1 => Just(json!(false)),
-                2 => Just(json!(null)),
-            ],
-            prop::collection::vec(implement_job(), 0..3),
-        )
-            .prop_map(|(kind, cycle, jobs)| {
-                let mut run = json!({"id": "run-1", "project": "demo", "status": "running"});
-                if !kind.is_null() {
-                    update(&mut run, json!({"recovery_kind": kind}));
-                }
-                if !cycle.is_null() {
-                    update(&mut run, json!({"cycle": cycle}));
-                }
-                let jobs: Vec<Value> = jobs
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, mut job)| {
-                        update(&mut job, json!({"id": format!("job-{i}")}));
-                        job
-                    })
-                    .collect();
-                json!({"state": {"config": {"projects": {"demo": v1_project()}}, "runs": [run], "jobs": jobs},
-                       "now": NOW_S, "run_id": "run-1"})
-            })
-    }
-
-    /// One change to a carried destination update: (path, key, value); a `null` value removes the key. Numeric path
-    /// segments index the state's arrays.
-    const CARRIED_MUTATIONS: &[(&[&str], &str, &str)] = &[
-        (&["runs", "0"], "recovery_kind", "\"ci_repair\""),
-        (&["runs", "0"], "cycle", "1"),
-        (
-            &["runs", "0"],
-            "tested_commit",
-            "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
-        ),
-        (&["runs", "0"], "continuation", "null"),
-        (
-            &["runs", "0", "continuation"],
-            "source_head",
-            "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
-        ),
-        (
-            &["runs", "0", "continuation"],
-            "source_base_commit",
-            "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
-        ),
-        (&["runs", "0", "continuation"], "source_run_id", "\"run-gone\""),
-        (&["runs", "0", "continuation"], "source_run_id", "null"),
-        (&["jobs", "0"], "status", "\"failed\""),
-        (&["jobs", "0", "result", "data", "integration"], "mechanical", "1"),
-        (&["jobs", "0", "result", "data", "integration"], "identical", "false"),
-        (&["jobs", "0", "result", "data", "integration"], "identical", "1"),
-        (&["jobs", "0", "result", "data", "integration"], "identical", "null"),
-        (
-            &["jobs", "0", "result", "data", "integration"],
-            "source_head",
-            "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
-        ),
-        (
-            &["jobs", "0", "result", "data", "integration"],
-            "source_base_commit",
-            "null",
-        ),
-        (
-            &["jobs", "0", "result", "data", "git"],
-            "head",
-            "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
-        ),
-        (
-            &["runs", "1"],
-            "verified_commit",
-            "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
-        ),
-        (&["runs", "1"], "review_job_id", "\"job-gone\""),
-        (&["runs", "1"], "review_job_id", "null"),
-        (&["jobs", "1"], "run_id", "\"run-1\""),
-        (&["jobs", "1"], "status", "\"failed\""),
-        (
-            &["jobs", "1", "result", "data", "git"],
-            "head",
-            "\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"",
-        ),
-        (&["jobs", "1", "result"], "summary", "\"{\\\"approved\\\": false}\""),
-        (&["jobs", "1", "result"], "summary", "\"{\\\"approved\\\": 1}\""),
-        (&["jobs", "1", "result"], "summary", "\"The verdict is unreadable\""),
-        (&["jobs", "1", "result"], "summary", "\"[1]\""),
-        (&["jobs", "1", "result", "data"], "approved", "true"),
-        (&["jobs", "1", "result", "data"], "approved", "false"),
-    ];
-
-    fn mutate_state(value: &mut Value, path: &[&str], key: &str, raw: &str) {
-        let mut at = value;
-        for step in path {
-            at = match step.parse::<usize>() {
-                Ok(index) => &mut at[index],
-                Err(_) => &mut at[*step],
-            };
-        }
-        let new: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
-        if let Value::Object(map) = at {
-            if new.is_null() {
-                map.remove(key);
-            } else {
-                map.insert(key.to_string(), new);
-            }
-        }
-    }
-
-    fn carried_request() -> impl Strategy<Value = Value> {
-        prop::collection::vec(0..CARRIED_MUTATIONS.len(), 0..3).prop_map(|changes| {
-            let mut state = json!({"config": {"projects": {"demo": v1_project()}},
-                "runs": [
-                    {"id": "run-1", "project": "demo", "status": "running", "cycle": 0, "recovery_kind": "destination_update",
-                     "tested_commit": F, "continuation": {"source_run_id": "run-src", "source_head": D, "source_base_commit": C}},
-                    {"id": "run-src", "project": "demo", "status": "blocked", "cycle": 0, "verified_commit": D,
-                     "review_job_id": "job-r"}],
-                "jobs": [
-                    {"id": "job-i", "run_id": "run-1", "project": "demo", "stage": "implement", "cycle": 0, "status": "succeeded",
-                     "result": {"ok": true, "summary": "Applied", "data": {"git": {"base_commit": E, "head": F},
-                                "integration": {"mechanical": true, "identical": true, "source_head": D, "source_base_commit": C}}}},
-                    {"id": "job-r", "run_id": "run-src", "project": "demo", "stage": "review", "cycle": 0, "status": "succeeded",
-                     "result": {"ok": true, "summary": "{\"approved\": true}", "data": {"git": {"head": D}}}}]});
-            for index in changes {
-                let (path, key, raw) = CARRIED_MUTATIONS[index];
-                mutate_state(&mut state, path, key, raw);
-            }
-            json!({"state": state, "now": NOW_S, "run_id": "run-1"})
-        })
-    }
-
-    /// Needs a `ci_recovery.carried_review` adapter in `conformance/python/pure_shim.py` (outside this package):
-    /// built on `_with_controller`, it answers the carried review's job id or null. Run it with `--ignored` once
-    /// the adapter exists.
-    #[test]
-    #[ignore = "needs the ci_recovery.carried_review adapter in conformance/python/pure_shim.py"]
-    fn differential_destination_carried_review() {
-        let carried = std::cell::Cell::new(0u32);
-        kordlet_testkit::pyfunc::differential("ci_recovery.carried_review", carried_request(), |request| {
-            let world = world_of(&request["state"]);
-            match carried_review(&world.view, &world.run("run-1"), &FAKE) {
-                Ok(review) => {
-                    carried.set(carried.get() + u32::from(review.is_some()));
-                    json!({"value": review.map(|r| r["id"].clone())})
-                }
-                Err(Rejection::BadRequest(_)) => json!({"raises": "ValueError"}),
-                Err(other) => json!({"raises": format!("{other:?}")}),
-            }
-        });
-        assert!(carried.get() > 0, "some generated updates carry the review");
+            },
+        );
+        assert!(accepted.get() > 0, "some recorded receipts are valid");
     }
 
     #[test]
     fn differential_destination_caught_up_mechanically() {
         let caught_up = std::cell::Cell::new(0u32);
-        kordlet_testkit::pyfunc::differential("ci_recovery.caught_up_mechanically", mechanical_request(), |request| {
-            let world = world_of(&request["state"]);
-            let answer = caught_up_mechanically(&world.view, &world.run("run-1"));
-            caught_up.set(caught_up.get() + u32::from(answer));
-            json!({"value": answer})
-        });
-        assert!(caught_up.get() > 0, "some generated updates applied cleanly");
+        kordlet_testkit::recorded::differential(
+            "destination.caught_up_mechanically",
+            "ci_recovery.caught_up_mechanically",
+            |request| {
+                let world = world_of(&request["state"]);
+                let answer = caught_up_mechanically(&world.view, &world.run("run-1"));
+                caught_up.set(caught_up.get() + u32::from(answer));
+                json!({"value": answer})
+            },
+        );
+        assert!(caught_up.get() > 0, "some recorded updates applied cleanly");
     }
 }

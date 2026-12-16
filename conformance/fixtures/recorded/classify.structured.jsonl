@@ -1,0 +1,64 @@
+{"request":{"args":[{"data":{"tasks":[]},"summary":7}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[]}}}
+{"request":{"args":[{"summary":"```\n{\"approved\": true}\n```\n"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":"```\n{\"approved\": true}\n```\n"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":{"tasks":[]}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[]}}}
+{"request":{"args":[{"data":{"other":1},"summary":7}],"call":"controller.structured","kwargs":{}},"reply":{"message":"'int' object has no attribute 'strip'","raises":"AttributeError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":null}],"call":"controller.structured","kwargs":{}},"reply":{"message":"'NoneType' object has no attribute 'strip'","raises":"AttributeError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"tasks":[]}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[]}}}
+{"request":{"args":[{"data":{"tasks":[]},"summary":"Some prose first.\n{\"approved\": false, \"summary\": \"x\"}"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[]}}}
+{"request":{"args":[{"data":[1]}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":null}],"call":"controller.structured","kwargs":{}},"reply":{"message":"'NoneType' object has no attribute 'strip'","raises":"AttributeError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"tasks":[]}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[]}}}
+{"request":{"args":[{"data":[1]}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"other":1}}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":[1],"summary":"Notes\n```json\n{\"approved\": false}\n```"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":false}}}
+{"request":{"args":[{"data":{"tasks":[]},"summary":null}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[]}}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":7}],"call":"controller.structured","kwargs":{}},"reply":{"message":"'int' object has no attribute 'strip'","raises":"AttributeError"}}
+{"request":{"args":[{"data":{"approved":true}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":{"tasks":[]}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[]}}}
+{"request":{"args":[{"summary":null}],"call":"controller.structured","kwargs":{}},"reply":{"message":"'NoneType' object has no attribute 'strip'","raises":"AttributeError"}}
+{"request":{"args":[{"data":{"approved":true}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":7}],"call":"controller.structured","kwargs":{}},"reply":{"message":"'int' object has no attribute 'strip'","raises":"AttributeError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":""}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"tasks":[]},"summary":"Notes\n```json\n{\"approved\": false}\n```"}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[]}}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":[1]}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"tasks":[]}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[]}}}
+{"request":{"args":[{"summary":"[1, 2]"}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":7}],"call":"controller.structured","kwargs":{}},"reply":{"message":"'int' object has no attribute 'strip'","raises":"AttributeError"}}
+{"request":{"args":[{"data":{"other":1},"summary":7}],"call":"controller.structured","kwargs":{}},"reply":{"message":"'int' object has no attribute 'strip'","raises":"AttributeError"}}
+{"request":{"args":[{"data":{"tasks":[]}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[]}}}
+{"request":{"args":[{"data":[1],"summary":"[1, 2]"}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"approved":true}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"tasks":[]}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"tasks":[]}}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":7}],"call":"controller.structured","kwargs":{}},"reply":{"message":"'int' object has no attribute 'strip'","raises":"AttributeError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"approved":true},"summary":null}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":{"other":1}}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":null}],"call":"controller.structured","kwargs":{}},"reply":{"message":"'NoneType' object has no attribute 'strip'","raises":"AttributeError"}}
+{"request":{"args":[{"data":[1]}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"approved":true}}],"call":"controller.structured","kwargs":{}},"reply":{"value":{"approved":true}}}
+{"request":{"args":[{"data":[1]}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"data":{"other":1}}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
+{"request":{"args":[{"summary":7}],"call":"controller.structured","kwargs":{}},"reply":{"message":"'int' object has no attribute 'strip'","raises":"AttributeError"}}
+{"request":{"args":[{"data":[1]}],"call":"controller.structured","kwargs":{}},"reply":{"message":"Expected a JSON object from the agent","raises":"ValueError"}}
