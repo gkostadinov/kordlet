@@ -21,6 +21,8 @@ export function IdeaPanel({ api, draft, onChanged }: { api: ApiClient; draft: Br
   const stopped = stoppedIdeaCard(idea, draft.created_tasks ?? []);
   const open = ideaOpen(idea);
   const checks = ideaChecksLabel(idea.pr);
+  // An idea of one task made on its own has no plan to re-plan, and without its task it closes.
+  const oneCard = draft.origin?.source === "card";
   async function change(body: IdeaChange) {
     if (busy) return;
     const signature = JSON.stringify(body);
@@ -44,13 +46,13 @@ export function IdeaPanel({ api, draft, onChanged }: { api: ApiClient; draft: Br
     <View style={s.spread}><View style={{ flex: 1 }}><Text style={s.body}>Auto-merge the pull request</Text><Text style={s.tiny}>Merges once its required checks pass.</Text></View><Switch accessibilityLabel="Auto-merge the idea's pull request" value={idea.pr_auto_merge === true} disabled={busy || !open} onValueChange={value => void change({ pr_auto_merge: value })} trackColor={{ true: colors.accent }} /></View>
     <View style={s.spread}><View style={{ flex: 1 }}><Text style={s.body}>Automatically fix failed PR checks</Text><Text style={s.tiny}>At most two repairs in 72 hours.</Text></View><Switch accessibilityLabel="Automatically fix the idea's failed PR checks" value={idea.ci_autofix !== false} disabled={busy || !open} onValueChange={value => void change({ ci_autofix: value })} trackColor={{ true: colors.accent }} /></View>
     {stopped && <View style={{ gap: 8 }}>
-      <Note>A card of this idea stopped. Retry it with its finished work kept, finish the idea without it, or re-plan the rest.</Note>
+      <Note>{oneCard ? "This idea's task stopped. Retry it with its finished work kept, or close the idea." : "A card of this idea stopped. Retry it with its finished work kept, finish the idea without it, or re-plan the rest."}</Note>
       <View style={{ gap: 6 }}>
         <Text style={s.body}>{stopped.title} · {stoppedLabel(stopped.because)}</Text>
         <Button title="Retry card" icon="refresh" variant="secondary" busy={busy} onPress={() => void change({ action: "retry", card_id: stopped.id })} />
-        <Button title="Finish without it" variant="quiet" disabled={busy} onPress={() => void change({ action: "finish_without", card_id: stopped.id })} />
+        <Button title={oneCard ? "Close the idea" : "Finish without it"} variant="quiet" disabled={busy} onPress={() => void change({ action: "finish_without", card_id: stopped.id })} />
       </View>
-      <Button title="Re-plan" variant="secondary" disabled={busy} onPress={() => void change({ action: "replan" })} />
+      {!oneCard && <Button title="Re-plan" variant="secondary" disabled={busy} onPress={() => void change({ action: "replan" })} />}
     </View>}
     {idea.replanning && <Note>Re-planning: the brainstorm plans the rest, and adding its plan to To do adds the cards to this idea.</Note>}
     {open && (abandoning ? <View style={{ gap: 8 }}>

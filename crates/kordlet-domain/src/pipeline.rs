@@ -102,12 +102,20 @@ pub fn run_subagents(run: &Map<String, Value>, project: &Value) -> bool {
 }
 
 /// IDEAS-01: whether a run's agent steps may use their harness's own subagents: the run's own `subagents`, else its
-/// card's idea, its brainstorm and its project ([`crate::ideas::step_subagents`]); on unless one says off.
+/// card's (sent when the card was made), else its card's idea, its brainstorm and its project
+/// ([`crate::ideas::step_subagents`]); on unless one says off.
 pub fn subagents_allowed(view: &dyn View, run: &Map<String, Value>, project: &Value) -> bool {
     g(run, "subagents")
         .as_bool()
+        .or_else(|| card_subagents(view, run))
         .or_else(|| crate::ideas::step_subagents(view, project, run))
         .unwrap_or(true)
+}
+
+/// The `subagents` a run's card was made with, when it was sent.
+fn card_subagents(view: &dyn View, run: &Map<String, Value>) -> Option<bool> {
+    let card = view.card(g(run, "card_id").as_str().filter(|id| !id.is_empty())?)?;
+    card.to_v1().get("subagents").and_then(Value::as_bool)
 }
 
 /// [`implement_task`] with the run's idea and brainstorm read too ([`subagents_allowed`]).

@@ -1357,20 +1357,38 @@ pub fn for_idea(public: &Value) -> Option<Value> {
         "cancelled" => "was cancelled",
         _ => "stopped and has no automatic recovery left",
     };
-    let actions = [
-        primary(
-            call(action("retry", "Retry the card"), &path, json!({"action": "retry"})),
-            true,
-        ),
+    // The idea of one card made on its own has no plan to re-plan, and without its card it closes.
+    let one_card = text(object_value(public, "origin"), "source") == crate::brainstorm::ORIGIN_CARD;
+    let retry = primary(
+        call(action("retry", "Retry the card"), &path, json!({"action": "retry"})),
+        true,
+    );
+    let without = |label: &str| {
         call(
-            action("finish_without", "Finish without it"),
+            action("finish_without", label),
             &path,
             json!({"action": "finish_without"}),
-        ),
-        call(action("replan", "Re-plan the rest"), &path, json!({"action": "replan"})),
-    ];
+        )
+    };
+    let (actions, explanation) = if one_card {
+        (
+            vec![retry, without("Close the idea")],
+            format!("“{title}” {why}. Retry it or close the idea; the idea waits until you choose."),
+        )
+    } else {
+        (
+            vec![
+                retry,
+                without("Finish without it"),
+                call(action("replan", "Re-plan the rest"), &path, json!({"action": "replan"})),
+            ],
+            format!(
+                "“{title}” {why}. Retry it, finish the idea without it, or re-plan what is left; the idea waits until you choose."
+            ),
+        )
+    };
     Some(json!({"level": "error", "title": "A card of this idea needs you",
-        "explanation": format!("“{title}” {why}. Retry it, finish the idea without it, or re-plan what is left; the idea waits until you choose."),
+        "explanation": explanation,
         "card_id": stopped.get("card_id").cloned().unwrap_or(Value::Null),
         "actions": actions.into_iter().map(Value::Object).collect::<Vec<_>>()}))
 }

@@ -55,10 +55,10 @@ Brainstorm draft (create and update): `publish_mode`, `target_branch`, `pr_auto_
 from the project when absent: the draft stores only what was sent, and its reads show the values in force. They can change until the plan is added to To do; after that the idea keeps its own copy,
 and `pr_auto_merge` and `ci_autofix` stay editable on the idea (`POST /api/v1/brainstorms/<id>/idea`).
 
-A new card (`POST /api/v1/cards`) takes `publish_mode`, `pr_auto_merge` and `subagents` under the same names, copied
-from the project when absent; a card made on its own in `idea_branch` mode is an idea of one. The hub and the phone send
-each of these keys (on a card or a draft) only when the owner changed it from the project's, so a controller without
-ideas never receives one.
+A new card (`POST /api/v1/cards`) takes `publish_mode`, `pr_auto_merge` and `subagents` under the same names, checked
+as a draft's are and copied from the project when absent; a card made on its own in `idea_branch` mode is an idea of
+one ([below](#a-card-made-on-its-own)). The hub and the phone send each of these keys (on a card or a draft) only when
+the owner changed it from the project's, so a controller without ideas never receives one.
 
 The owner changes a committed plan's idea with one change per `POST /api/v1/brainstorms/<id>/idea`, each with an
 `idempotency_key`:
@@ -122,6 +122,37 @@ the work of the cards that landed before it.
 **Dependencies** work as for any merging card: a dependent card waits until its prerequisites have merged into the
 same target (the idea branch) and starts from that head.
 
+## A card made on its own
+
+A card created with `POST /api/v1/cards` publishes in its body's `publish_mode`, else the project's:
+
+| Mode | The card |
+|---|---|
+| `idea_branch` | Becomes an idea of one (below). |
+| `per_card` | Publishes on its own, as the project does. In an `idea_branch` project it never merges: the project's `auto_merge` follows the ideas' `pr_auto_merge`, so the card instead opens a pull request from its own branch into its target and merges nothing (EMPTY-TARGET-PR-01: the card keeps no `target_branch`, and `source_branch` names the requested target, which its run starts from and its pull request goes into). The owner merges it on GitHub, or switches the project to `auto_merge` or `manual_merge` to merge card by card. |
+| `verify` | `completion_action: verify`: nothing is published. |
+
+**An idea of one** is held, as a plan's idea is, by a brainstorm draft, so landing, the finish card, the pull request
+watch and the owner's idea actions are the same: a draft already `committed`, with `origin: {"source": "card",
+"card_id": …}`, one plan task made from the card's title and description, the card in `created_cards`, no brain run and
+no conversation. Its idea is made as a plan commit makes one (branch from the card's title, target from the card's
+requested target, else the project's) with the card in `card_ids`, and the card gets the idea branch as its
+`target_branch`, `completion_action: merge` and `idea_id`. The card's `pr_auto_merge` is set on the idea when the owner
+sends it; anyone else's `true` waits for the owner's approval as a draft's does. `subagents` is kept on the card and
+the idea. When the card lands, the idea gets its finish card and its pull request like any idea: the finish card runs
+its own implement, test and review steps, which on an unchanged branch change nothing; that cycle is kept because the
+finish run must test and review the head it publishes and write the pull request's text.
+
+A card is an idea of one only when the project can merge, the card is on no workflow template and its creator may
+merge (an MCP participant's or an eval source card may not). A body that asks for `idea_branch` otherwise is refused
+with the reason. A project default of `idea_branch` that cannot apply leaves the card a card of its own, which in an
+`idea_branch` project opens a pull request and merges nothing, as `per_card` does.
+
+The draft of an idea of one is not listed by `GET /api/v1/brainstorms` unless `cards=1` is given (Trash,
+`deleted=1`, lists it). It takes no question (`committed_followup` says why) and cannot be re-planned: when its card
+stops, the owner retries the card or closes the idea (`finish_without`, which closes an idea left without cards), or
+abandons it. The card's idea chip on the board and the phone's card page lead to the draft.
+
 ## Contracts
 
 The brainstorm's plan carries `contracts`: the shared data formats, interfaces and file owners that the tasks agree
@@ -157,6 +188,9 @@ When a card of an idea is cancelled, moved to Trash, or stops with no automatic 
 - **Finish without it.** The card is dropped from the idea (`dropped_card_ids`); cards that depend on it stop waiting
   for it and start from the idea branch as it is.
 - **Re-plan.** The brainstorm reopens with the idea's state so the brain can plan the rest.
+
+An idea whose last card is dropped this way is `closed`: nothing is left to publish. The idea of one card made on its
+own offers only Retry and Close the idea (its `finish_without`); it has no plan to re-plan.
 
 The owner answers with `POST /api/v1/brainstorms/<id>/idea` and `{"action": "retry" | "finish_without" | "replan"}`.
 A failed card counts as stopped only when no step of its run is queued or running and no CI repair run of it is
@@ -220,8 +254,8 @@ failing on the push.
 
 Every step may use its harness's own native subagents (Claude Code's subagents through its `Task` tool, Codex's
 and omp's own subagent features where their CLI has them) unless the project or the idea turns them off (`subagents`,
-default `true`). Every step's job carries `subagents: bool`: the idea's setting for a card of an idea, else the
-setting of the run's brainstorm draft, else the project's. Kordlet does not imitate subagents; it lets the harness use
+default `true`). Every step's job carries `subagents: bool`: the run's own, else the card's (sent when it was made),
+else the idea's setting for a card of an idea, else the setting of the run's brainstorm draft, else the project's. Kordlet does not imitate subagents; it lets the harness use
 its own:
 
 - Plan and review sessions get read-only subagents, with the same read-only tools as the session (Claude Code's

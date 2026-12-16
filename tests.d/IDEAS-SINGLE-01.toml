@@ -1,0 +1,6 @@
+# Cards made on their own in each publish mode, the idea of one card, its auto-merge approval and its hidden draft.
+package = "IDEAS-SINGLE-01"
+
+[added]
+kordlet-domain = 6
+kordlet-compat-v1 = 1

@@ -215,6 +215,17 @@ plan ([ideas](ideas.md)). The routes are the hub's (`/api/v1`):
   `subagents`. A brain may send `pr_auto_merge` with a plan edit; `true` from anyone but the owner waits as a tier 2
   approval of kind `idea_pr_auto_merge` and shows as `pr_auto_merge_pending`. Draft reads show the values in force
   and, once committed, the `idea` with `landed` and `total`.
+- `POST /api/v1/cards` takes `publish_mode`, `pr_auto_merge` and `subagents`, checked as a draft's are and each sent
+  only when wanted (the request's idempotency digest covers them only then). In the `idea_branch` mode (the body's,
+  else the project's) a card whose project merges and whose creator may merge becomes an idea of one: a committed
+  draft with `origin: {"source": "card", "card_id"}` holds its idea, and the card gets the idea branch as
+  `target_branch` and the draft id as `idea_id`. A body that asks for `idea_branch` for a card that cannot be one is
+  refused. `per_card` in an `idea_branch` project opens a pull request into the card's target and merges nothing
+  (`target_branch: null`, `source_branch` = the requested target); `verify` makes `completion_action: verify`.
+  `pr_auto_merge: true` from anyone but the owner waits for the owner as on a draft, and through the engine only as
+  its submitter. A card's `subagents` reaches its run's steps ([below](#subagents)).
+- `GET /api/v1/brainstorms` leaves out the drafts of single-card ideas unless `cards=1` is given; `deleted=1` lists
+  them in Trash. Such a draft shows `origin`, takes no question and refuses `replan` (409).
 - `POST /api/v1/brainstorms/<id>/idea` (owner only): `{"action": "retry" | "finish_without" | "replan" |
   "abandon"}` and/or `{"pr_auto_merge": bool, "ci_autofix": bool}`, with an optional `idempotency_key`. The first
   three need an idea in `needs_owner`; with a `card_id` they also need it to be the card that stopped, so an action
@@ -227,7 +238,8 @@ total, pr}`, in `GET /api/v2/cards[/<id>]` and in the hub's card reads. The plan
 ## Subagents
 
 A run's agent steps may use their harness's own subagents (IDEAS-01, [ideas](ideas.md#subagents)). The run's
-`subagents`, else its project's `publication.subagents`, else `true` decides. When it is `false`, every step the run
+`subagents`, else its card's (sent when the card was made), else its idea's or brainstorm's, else its project's
+`publication.subagents`, else `true` decides. When it is `false`, every step the run
 queues except a merge or a deploy carries `"subagents": false` and its implement task has no subagents paragraph; a step
 without the field may use them. The worker turns them on or off through each CLI's own switch
 ([providers](providers.md#native-subagents)); a session that cannot have them starts its transcript with a system

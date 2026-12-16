@@ -594,6 +594,16 @@ fn refuse_wrong_actor(command: &Command, actor: &str) -> Result<(), Rejection> {
             "A computer-use request is set only as its submitter".to_string(),
         ));
     }
+    // IDEAS-01: a new card's auto-merge of its idea's pull request is asked for as its submitter (the owner's is set,
+    // anyone else's waits for the owner).
+    if let Command::Card(command::card::Cmd::Create { body, actor: named, .. }) = command
+        && body.contains_key("pr_auto_merge")
+        && named != actor
+    {
+        return Err(Rejection::Forbidden(
+            "An idea's auto-merge is asked for only as its submitter".to_string(),
+        ));
+    }
     // A model call is queued by the eval role or the controller's own clients, each under its own name.
     if let Command::System(Cmd::QueueModelCall { body }) = command {
         let requester = body.get("requester").and_then(serde_json::Value::as_str);

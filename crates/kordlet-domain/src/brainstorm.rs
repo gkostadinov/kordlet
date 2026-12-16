@@ -1366,6 +1366,9 @@ pub fn public(host: &dyn Host, view: &dyn View, config: &Config, now: TsUs, draf
     if let Some(pending) = draft.get(ideas::PENDING_KEY).filter(|p| p.is_object()) {
         result.insert(ideas::PENDING_KEY.into(), pending.clone());
     }
+    if let Some(origin) = draft.get("origin").filter(|o| o.is_object()) {
+        result.insert("origin".into(), origin.clone());
+    }
     if let Some(idea) = ideas::idea_of(draft) {
         result.insert(ideas::IDEA_KEY.into(), idea_view(view, idea));
     }
@@ -2993,10 +2996,13 @@ fn followup_task_facts(host: &dyn Host, view: &dyn View, config: &Config, draft:
             continue;
         };
         let origin = raw.get("origin").cloned().unwrap_or(json!({}));
-        if s_value(&raw, "project") != s(draft, "project")
-            || s_value(&origin, "draft_id") != s(draft, "id")
-            || s_value(&origin, "source") != "brainstorm"
-        {
+        // IDEAS-01: the card of an idea of one names its draft by `idea_id`, not by an origin.
+        let own = if made_for_card(draft) {
+            s_value(&raw, ideas::IDEA_ID_KEY) == s(draft, "id")
+        } else {
+            s_value(&origin, "draft_id") == s(draft, "id") && s_value(&origin, "source") == "brainstorm"
+        };
+        if s_value(&raw, "project") != s(draft, "project") || !own {
             result.push(unavailable());
             continue;
         }
@@ -3102,6 +3108,9 @@ fn followup_task_facts(host: &dyn Host, view: &dyn View, config: &Config, draft:
 pub fn followup_available(view: &dyn View, config: &Config, now: TsUs, draft: &Doc) -> Value {
     if s(draft, "status") != "committed" {
         return json!({"available": false, "reason": "Approve the plan before asking about its task group"});
+    }
+    if made_for_card(draft) {
+        return json!({"available": false, "reason": CARD_IDEA_NO_CONVERSATION});
     }
     let run = view.run(s(draft, "brain_run_id"));
     let unusable = match &run {
@@ -3675,6 +3684,105 @@ fn idea_for_commit(view: &dyn View, config: &Config, now: TsUs, draft: &Doc) -> 
     ))
 }
 
+/// `origin.source` of the draft that holds the idea of one card made on its own (IDEAS-01).
+pub const ORIGIN_CARD: &str = "card";
+/// Why the draft of a card's idea takes no question.
+pub const CARD_IDEA_NO_CONVERSATION: &str =
+    "This idea was made from one task and has no conversation; ask about it on the task";
+/// Why the idea of one card cannot be re-planned.
+pub const CARD_IDEA_NO_REPLAN: &str =
+    "This idea was made from one task and has no plan to re-plan; retry the task or close the idea";
+
+/// Whether a draft holds the idea of one card made on its own rather than a brainstorm's plan (`origin.source` =
+/// [`ORIGIN_CARD`]). Such a draft is hidden from the brainstorm list unless asked for.
+pub fn made_for_card(draft: &Doc) -> bool {
+    draft
+        .get("origin")
+        .and_then(|o| o.get("source"))
+        .and_then(Value::as_str)
+        == Some(ORIGIN_CARD)
+}
+
+/// IDEAS-01: the publish mode a new card's body names (`publish_mode`), with its `pr_auto_merge` and `subagents`
+/// checked as a draft's are ([`idea_settings`]: `idea_branch` needs a project that merges); `None` when it names none.
+pub(crate) fn card_publish_mode(project: &Value, body: &Doc) -> Result<Option<&'static str>, Rejection> {
+    let mut checked = Doc::new();
+    idea_settings(project, body, &mut checked, true)?;
+    Ok(match s(&checked, "publish_mode") {
+        "idea_branch" => Some(ideas::IDEA_MODE),
+        "per_card" => Some(ideas::PER_CARD),
+        "verify" => Some(ideas::VERIFY),
+        _ => None,
+    })
+}
+
+/// What [`card_idea`] made: the stored draft, the events that store it and the decision of an auto-merge request
+/// that waits for the owner.
+pub(crate) struct CardIdea {
+    pub draft: Doc,
+    pub events: Vec<NewEvent>,
+    pub approval: Decision,
+}
+
+/// IDEAS-01: the idea of one card made on its own in the `idea_branch` mode. It is held, as a plan's idea is, by a
+/// brainstorm draft, so landing, the finish card, the pull request watch and the owner's idea actions work on it
+/// unchanged: a draft already committed, with `origin` `{source: "card", card_id}`, one plan task from the card's
+/// title and description, the card in `created_cards`, no brain run and no conversation. The idea is made as a plan
+/// commit makes one ([`idea_for_commit`]) from the card's title, agent, `autopilot`, `ci_autofix` and requested
+/// target, and the body's `pr_auto_merge` and `subagents` ([`idea_settings`]); `pr_auto_merge: true` from anyone but
+/// the owner waits for the owner's approval, as a draft's does. `card` is the card about to be stored.
+pub(crate) fn card_idea(
+    ctx: &mut Ctx<'_>,
+    project: &Value,
+    card: &Doc,
+    body: &Doc,
+    by: &str,
+    owner: bool,
+) -> Result<CardIdea, Rejection> {
+    let now = ctx.now;
+    let draft_id = new_id("brainstorm", now, ctx.entropy);
+    let card_id = s(card, "id").to_string();
+    let title = s(card, "title").to_string();
+    let harness = card
+        .get("assignee")
+        .and_then(|a| a.get("harness"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut draft = doc_of(json!({
+        "id": draft_id, "project": s(card, "project"), "title": title, "brain_harness": harness,
+        "autopilot": card.get("autopilot").cloned().unwrap_or(json!(false)),
+        "ci_autofix": card.get("ci_autofix").cloned().unwrap_or(json!(true)),
+        "target_branch": card.get("target_branch").cloned().unwrap_or(Value::Null), "revision": 1,
+        "status": "committed", "messages": [], "questions": [], "answers": {},
+        "plan": {"summary": title, "tasks": [{"id": "task", "title": title,
+            "prompt": s(card, "description"), "depends_on": [], "acceptance_criteria": []}]},
+        "brain_run_id": null, "active_job_id": null, "created_cards": [card_id], "created_at": stamp(now),
+        "origin": {"source": ORIGIN_CARD, "card_id": card_id},
+    }));
+    let asked = idea_settings(project, body, &mut draft, owner)?;
+    let mut idea = idea_for_commit(ctx.view, ctx.config, now, &draft)?;
+    idea.insert("card_ids".into(), json!([card_id]));
+    draft.insert(ideas::IDEA_KEY.into(), Value::Object(idea));
+    let mut events = Vec::new();
+    let approval = settle_auto_merge(ctx, &mut events, &mut draft, asked, by)?;
+    put_draft(&mut events, None, &mut draft, now);
+    let branch = ideas::idea_of(&draft)
+        .and_then(|i| i.get("branch"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    events.push(ideas::changed_event(
+        &draft,
+        "committed",
+        "active",
+        json!({"branch": branch, "card_ids": [card_id], "origin": ORIGIN_CARD}),
+    ));
+    Ok(CardIdea {
+        draft,
+        events,
+        approval,
+    })
+}
+
 /// What a draft's public view shows of its idea: the idea with `landed` and `total` (its counted cards that are done,
 /// and how many there are).
 fn idea_view(view: &dyn View, idea: &Doc) -> Value {
@@ -3788,6 +3896,9 @@ pub fn idea_with(
             idea.remove(ideas::STOPPED_KEY);
             idea.remove("replanning");
         } else {
+            if action == "replan" && made_for_card(&before) {
+                return Err(Rejection::Conflict(CARD_IDEA_NO_REPLAN.into()));
+            }
             let stopped = idea
                 .get(ideas::STOPPED_KEY)
                 .and_then(Value::as_object)
@@ -3821,7 +3932,8 @@ pub fn idea_with(
                         work.finish()
                     });
                     extra.merge(dropped);
-                    status = "active".into();
+                    // Without a card left no finish card is ever made (`idea_finish::maybe_finish`): the idea closes.
+                    status = if dependents.is_empty() { "closed" } else { "active" }.into();
                 }
                 _ => {
                     drop_card(&mut idea, &card_id);

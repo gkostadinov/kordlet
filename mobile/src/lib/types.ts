@@ -420,6 +420,8 @@ export interface BrainstormDraft {
   publish_mode?: PublishMode; pr_auto_merge?: boolean; subagents?: boolean;
   /** Set when the plan was added to To do in idea mode. */
   idea?: Idea | null;
+  /** Set on the draft of an idea of one task made on its own; it has no conversation. */
+  origin?: { source: "card"; card_id: string };
   id: string; project: string; title: string; brain_harness: Harness; brain_run_id: string; revision: number;
   status: "thinking" | "needs_answers" | "needs_plan" | "ready" | "blocked" | "committed";
   messages: Message[]; questions: BrainstormQuestion[]; answers: Record<string, string | string[]>;

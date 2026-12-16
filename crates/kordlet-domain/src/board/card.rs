@@ -656,6 +656,29 @@ pub(crate) fn create_with(
     if let Some(request) = &computer_use {
         fields.push(json!({"computer_use": request.to_json()}));
     }
+    // IDEAS-01: the publish mode, auto-merge of an idea's pull request and subagents the card asks for, checked as a
+    // draft's are; absent, the request and its digest are as before.
+    let policy = Value::Object(settings.clone());
+    let asked_mode = crate::brainstorm::card_publish_mode(&policy, body)?;
+    for key in ["publish_mode", "pr_auto_merge", "subagents"] {
+        if let Some(value) = body.get(key) {
+            fields.push(json!({key: value}));
+        }
+    }
+    // v1 `body.get("_terminal_permissions", {"merge": True, "deploy": True})`: an internal caller without the key gets
+    // both. R5 (flag `R5TerminalPermissionDefault`): it gets neither.
+    let permissions = if terminal_permissions.is_empty() {
+        let allowed = !ctx.flags.on(kordlet_types::Flag::R5TerminalPermissionDefault);
+        json!({"merge": allowed, "deploy": allowed})
+    } else {
+        Value::Object(terminal_permissions.clone())
+    };
+    let idea = idea_of_one(
+        &policy,
+        asked_mode,
+        workflow.is_some(),
+        permissions.get("merge") == Some(&Value::Bool(true)),
+    )?;
     let digest = sha256(py_dumps(&Value::Array(fields)).as_bytes()).to_vec();
     let digest_hex = hex::encode(&digest);
     // This controller's receipt, else v1's row of it (a card v1 created before a flip, or one created here before a
@@ -698,6 +721,27 @@ pub(crate) fn create_with(
         "assignment_explicit",
         json!(body.get("assignee").is_some_and(|v| !v.is_null())),
     );
+    // IDEAS-01: `verify` asked for publishes nothing (a card may always lose rank).
+    let action = if asked_mode == Some(crate::ideas::VERIFY) {
+        "verify"
+    } else {
+        action
+    };
+    // IDEAS-01: in an idea_branch project a card that is not an idea of one never merges into its target on its own
+    // (the project's auto-merge follows the ideas' `pr_auto_merge`): it opens a pull request from its own branch into
+    // the branch it starts from, its requested target, and merges nothing (EMPTY-TARGET-PR-01).
+    let pull_request_only = !idea
+        && action != "verify"
+        && workflow.is_none()
+        && crate::ideas::project_mode(&policy) == crate::ideas::IDEA_MODE;
+    let action = if pull_request_only { "merge" } else { action };
+    if pull_request_only && let Some(Value::String(branch)) = card.get("target_branch").cloned() {
+        card.insert(crate::idea_finish::SOURCE_BRANCH_KEY.to_string(), json!(branch));
+        card.insert("target_branch".to_string(), Value::Null);
+    }
+    let mut put = |key: &str, value: Value| {
+        card.insert(key.to_string(), value);
+    };
     put("completion_action", json!(action));
     put("autopilot", json!(autopilot));
     put("ci_autofix", json!(ci_autofix));
@@ -706,14 +750,6 @@ pub(crate) fn create_with(
     put("created_at", json!(now));
     put("updated_at", json!(now));
     put("created_by", json!(clip(actor, 120)));
-    // v1 `body.get("_terminal_permissions", {"merge": True, "deploy": True})`: an internal caller without the key gets
-    // both. R5 (flag `R5TerminalPermissionDefault`): it gets neither.
-    let permissions = if terminal_permissions.is_empty() {
-        let allowed = !ctx.flags.on(kordlet_types::Flag::R5TerminalPermissionDefault);
-        json!({"merge": allowed, "deploy": allowed})
-    } else {
-        Value::Object(terminal_permissions.clone())
-    };
     put("terminal_permissions", permissions);
     if let Some(plan) = external {
         put("external_plan", plan.clone());
@@ -722,8 +758,31 @@ pub(crate) fn create_with(
     if let Some(id) = workflow {
         put(crate::workflow::engine::TEMPLATE_FIELD, json!(id));
     }
+    if let Some(flag) = body.get("subagents") {
+        put("subagents", flag.clone());
+    }
     let mut work = Work::new(ctx);
-    work.put_card(card);
+    if idea {
+        // IDEAS-01: a card made on its own in the idea mode is an idea of one: its draft holds the idea as a plan's
+        // does, and the card lands in the idea branch like a card of a plan.
+        let owner = matches!(actor, crate::command::system::OWNER_ACTOR | OWNER_V1_ACTOR);
+        let made = work.seam(|c| crate::brainstorm::card_idea(c, &policy, &card, body, actor, owner))?;
+        let branch = crate::ideas::idea_of(&made.draft)
+            .and_then(|i| i.get("branch"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        card.insert("target_branch".to_string(), branch);
+        card.insert("completion_action".to_string(), json!("merge"));
+        card.insert(
+            crate::ideas::IDEA_ID_KEY.to_string(),
+            made.draft.get("id").cloned().unwrap_or(Value::Null),
+        );
+        work.put_card(card);
+        work.extend(made.events);
+        work.absorb(made.approval);
+    } else {
+        work.put_card(card);
+    }
     work.d.events.push(event(
         "card.created",
         json!({"card_id": card_id, "project": project}),
@@ -779,6 +838,29 @@ pub(crate) fn create_with(
     let shown = public_pure_on(&work.view(), work.ctx.config, work.ctx.now, card)?;
     work.d.reply = Reply::V1(Value::Object(shown));
     Ok(work.finish())
+}
+
+/// The actor the owner's hub routes submit as (the v2 routes' is [`crate::command::system::OWNER_ACTOR`]).
+const OWNER_V1_ACTOR: &str = "operator";
+
+/// IDEAS-01: whether a new card is an idea of one: its publish mode (the body's, else the project's) is
+/// `idea_branch`, the project merges, the card is on no workflow template and its creator may merge. A body that asks
+/// for `idea_branch` when the card cannot be one is refused; a project default that cannot apply leaves the card a
+/// card that publishes on its own, as before.
+fn idea_of_one(policy: &Value, asked: Option<&str>, templated: bool, may_merge: bool) -> Result<bool, Rejection> {
+    let mode = asked.unwrap_or_else(|| crate::ideas::default_publish_mode(policy));
+    if mode != crate::ideas::IDEA_MODE {
+        return Ok(false);
+    }
+    let fits = crate::ideas::can_merge(policy) && !templated && may_merge;
+    match asked {
+        None => Ok(fits),
+        Some(_) if templated => bad("A workflow template card cannot be an idea; choose per_card or verify"),
+        Some(_) if !may_merge => {
+            bad("This card's creator may not merge, so it cannot be an idea; choose per_card or verify")
+        }
+        Some(_) => Ok(fits),
+    }
 }
 
 /// The idempotency scope of v1's `board_submissions` table.
@@ -5682,5 +5764,363 @@ mod tests {
         let notes = w.card(&id)["computer_use"]["notes"].as_array().unwrap().clone();
         assert_eq!(notes.len(), MAX_COMPUTER_USE_NOTES);
         assert_eq!(notes.last().unwrap()["name"], json!("App 2-7"), "the newest are kept");
+    }
+
+    // --- a card made on its own in the idea mode (IDEAS-01) ---------------------------------------------------------
+
+    use crate::entities::brainstorm::KIND as DRAFT;
+
+    /// A project that publishes in the idea mode and whose per-card merges would be automatic.
+    fn idea_project() -> World {
+        let mut w = World::new();
+        w.set_policy("publication", json!({"mode": "idea_branch"}));
+        w.set_policy("default_branch", json!("main"));
+        w.set_policy("auto_merge", json!(true));
+        w.observe_branches(&["main"]);
+        w
+    }
+
+    fn create_as(w: &mut World, body: Value, actor: &str, merge: bool) -> Result<Doc, Rejection> {
+        let body = obj(body);
+        let actor = actor.to_string();
+        let d =
+            w.run(|fake, ctx| create_with(fake, ctx, &body, &actor, &obj(json!({"merge": merge, "deploy": false}))))?;
+        reply_card(&d)
+    }
+
+    fn idea_draft(w: &World, card: &Doc) -> Doc {
+        w.doc(&DRAFT, text(card, crate::ideas::IDEA_ID_KEY).expect("an idea of one"))
+    }
+
+    // A card made on its own in an idea_branch project is an idea of one: a committed draft with the card as its one
+    // planned task holds the idea, and the card lands in the idea's branch like a card of a plan. The draft has no
+    // conversation and is hidden from the brainstorm list.
+    #[test]
+    fn a_card_in_an_idea_branch_project_is_an_idea_of_one() {
+        let mut w = idea_project();
+        let card = w
+            .create(json!({"title": "Add login", "description": "Add a login form", "autopilot": false}))
+            .unwrap();
+        let id = id_of(&card);
+        let draft = idea_draft(&w, &card);
+        let draft_id = text(&draft, "id").unwrap().to_string();
+        let idea = draft["idea"].clone();
+        assert_eq!(
+            (&idea["branch"], &idea["target_branch"], &idea["status"]),
+            (&json!("kordlet/add-login"), &json!("main"), &json!("active"))
+        );
+        assert_eq!(idea["card_ids"], json!([id]));
+        assert_eq!(
+            (&card["target_branch"], &card["completion_action"]),
+            (&json!("kordlet/add-login"), &json!("merge"))
+        );
+        assert_eq!(card["idea"]["draft_id"], json!(draft_id));
+        assert_eq!(
+            (&draft["status"], &draft["origin"], &draft["created_cards"]),
+            (
+                &json!("committed"),
+                &json!({"source": "card", "card_id": id}),
+                &json!([id])
+            )
+        );
+        assert_eq!(draft["plan"]["tasks"][0]["prompt"], json!("Add a login form"));
+        assert!(draft["brain_run_id"].is_null());
+        assert!(crate::brainstorm::made_for_card(&draft));
+        let shown = crate::brainstorm::public(&crate::evidence_q::Live, &w.view, &w.config, w.now, &draft).unwrap();
+        assert_eq!(shown["origin"]["source"], json!("card"));
+        assert_eq!(shown["idea"]["total"], json!(1));
+        assert_eq!(shown["created_tasks"][0]["id"], json!(id));
+        assert_eq!(
+            shown["committed_followup"],
+            json!({"available": false, "reason": crate::brainstorm::CARD_IDEA_NO_CONVERSATION})
+        );
+        // A second card of the same title takes the next free branch.
+        let again = w
+            .create(json!({"title": "Add login", "description": "Again", "autopilot": false}))
+            .unwrap();
+        assert_eq!(again["target_branch"], json!("kordlet/add-login-2"));
+    }
+
+    // The body's publish_mode decides how a card publishes: verify publishes nothing, idea_branch makes an idea of one
+    // in any project that merges, and per_card keeps today's card, except that in an idea_branch project it opens a
+    // pull request into its target and merges nothing. Bad values and an idea the card cannot be are refused.
+    #[test]
+    fn a_cards_publish_mode_decides_how_it_publishes() {
+        let mut w = idea_project();
+        let verify = w
+            .create(json!({"description": "Check it", "publish_mode": "verify", "autopilot": false}))
+            .unwrap();
+        assert_eq!(
+            (&verify["completion_action"], verify.get(crate::ideas::IDEA_ID_KEY)),
+            (&json!("verify"), None)
+        );
+        for body in [
+            json!({"description": "One card", "publish_mode": "per_card", "autopilot": false}),
+            json!({"description": "One card", "publish_mode": "per_card", "target_branch": "main", "autopilot": false}),
+        ] {
+            let card = w.create(body).unwrap();
+            assert_eq!(
+                (
+                    &card["target_branch"],
+                    &card["source_branch"],
+                    &card["completion_action"]
+                ),
+                (&Value::Null, &json!("main"), &json!("merge")),
+                "a pull request into main that merges nothing"
+            );
+            assert!(card.get(crate::ideas::IDEA_ID_KEY).is_none());
+        }
+        // A creator who may not merge keeps a card of its own, which merges nothing either; asking for an idea is
+        // refused.
+        let brain = create_as(
+            &mut w,
+            json!({"description": "From a brain", "autopilot": false}),
+            "brain:b",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            (&brain["target_branch"], brain.get(crate::ideas::IDEA_ID_KEY)),
+            (&Value::Null, None)
+        );
+        let refused = create_as(
+            &mut w,
+            json!({"description": "x", "publish_mode": "idea_branch"}),
+            "brain:b",
+            false,
+        );
+        assert!(matches!(refused, Err(Rejection::BadRequest(m)) if m.contains("may not merge")));
+
+        // A project that merges card by card: per_card is today's card, idea_branch an idea of one.
+        let mut w = World::new();
+        let card = w
+            .create(
+                json!({"description": "One card", "publish_mode": "per_card", "target_branch": "main",
+                "autopilot": false}),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                &card["target_branch"],
+                card.get("source_branch"),
+                &card["completion_action"]
+            ),
+            (&json!("main"), None, &json!("merge"))
+        );
+        let idea = w
+            .create(
+                json!({"title": "Ship it", "description": "x", "publish_mode": "idea_branch",
+                "target_branch": "main", "autopilot": false}),
+            )
+            .unwrap();
+        assert_eq!(idea["target_branch"], json!("kordlet/ship-it"));
+        assert_eq!(idea_draft(&w, &idea)["idea"]["target_branch"], json!("main"));
+        for (body, words) in [
+            (
+                json!({"publish_mode": "merge"}),
+                "publish_mode must be idea_branch, per_card or verify",
+            ),
+            (json!({"subagents": "no"}), "subagents must be boolean"),
+            (json!({"pr_auto_merge": 1}), "pr_auto_merge must be boolean"),
+        ] {
+            let mut body = obj(body);
+            body.insert("description".into(), json!("x"));
+            assert_eq!(
+                w.create(Value::Object(body)).unwrap_err(),
+                Rejection::BadRequest(words.to_string())
+            );
+        }
+        w.set_policy("merge_enabled", json!(false));
+        assert_eq!(
+            w.create(json!({"description": "x", "publish_mode": "idea_branch"}))
+                .unwrap_err(),
+            Rejection::BadRequest("An idea needs a project that merges; choose per_card or verify".to_string())
+        );
+    }
+
+    // A card's subagents reach its run: the card keeps what it was made with and its run's steps follow it.
+    #[test]
+    fn a_cards_subagents_reach_its_run() {
+        let mut w = World::new();
+        let off = id_of(
+            &w.create(json!({"description": "No helpers", "subagents": false, "lane": "plan", "autopilot": false}))
+                .unwrap(),
+        );
+        let on = id_of(
+            &w.create(json!({"description": "Helpers", "lane": "plan", "autopilot": false}))
+                .unwrap(),
+        );
+        assert_eq!(w.card(&off)["subagents"], json!(false));
+        let project = json!({});
+        let allowed = |w: &World, card: &str| {
+            let run = w.run_doc(text(&w.card(card), "run_id").expect("a run"));
+            crate::pipeline::subagents_allowed(&w.view, &run, &project)
+        };
+        assert!(!allowed(&w, &off));
+        assert!(allowed(&w, &on));
+    }
+
+    // pr_auto_merge on a new card: the owner's is set on the idea at once; anyone else's waits for the owner's
+    // approval (kind idea_pr_auto_merge) and is set when the owner accepts it. Through the engine it is asked for only
+    // as its submitter.
+    #[test]
+    fn pr_auto_merge_on_a_new_card_waits_for_the_owner_unless_the_owner_sends_it() {
+        let mut w = idea_project();
+        let owners = w
+            .create(json!({"title": "Owner", "description": "x", "pr_auto_merge": true, "autopilot": false}))
+            .unwrap();
+        let draft = idea_draft(&w, &owners);
+        assert_eq!(
+            (&draft["idea"]["pr_auto_merge"], draft.get(crate::ideas::PENDING_KEY)),
+            (&json!(true), None)
+        );
+        let brains = create_as(
+            &mut w,
+            json!({"title": "Brain", "description": "x", "pr_auto_merge": true, "autopilot": false}),
+            "brain:b",
+            true,
+        )
+        .unwrap();
+        let draft = idea_draft(&w, &brains);
+        assert_eq!(draft["idea"]["pr_auto_merge"], json!(false));
+        let approval_id = draft[crate::ideas::PENDING_KEY]["approval_id"]
+            .as_str()
+            .expect("pending")
+            .to_string();
+        let approval = approval_doc(&w, &approval_id);
+        assert_eq!(
+            (&approval["kind"], &approval["status"]),
+            (&json!(crate::ideas::PR_AUTO_MERGE_APPROVAL), &json!("pending"))
+        );
+        {
+            use crate::command::approval::{Cmd, handle};
+            let id = approval_id.clone();
+            w.run(|_, ctx| {
+                handle(
+                    ctx,
+                    Cmd::Decide {
+                        id,
+                        accepted: true,
+                        principal: crate::approval::Principal::Owner(crate::approval::Channel::Web),
+                        assertion: None,
+                    },
+                )
+            })
+            .unwrap();
+        }
+        w.run(|_, ctx| crate::brainstorm::pr_auto_merge_decided(ctx, &approval_id))
+            .unwrap();
+        let draft = idea_draft(&w, &brains);
+        assert_eq!(
+            (&draft["idea"]["pr_auto_merge"], draft.get(crate::ideas::PENDING_KEY)),
+            (&json!(true), None)
+        );
+        let forged = crate::command::card::Cmd::Create {
+            body: obj(json!({"project": "demo", "description": "x", "pr_auto_merge": true})),
+            actor: "owner".into(),
+            terminal_permissions: Map::new(),
+        };
+        let submitted = w.run(|_, ctx| {
+            crate::engine::decide(
+                ctx,
+                crate::engine::Submission::new(
+                    crate::engine::Command::Card(forged),
+                    crate::engine::Actor::new("brain:b"),
+                ),
+            )
+        });
+        assert!(matches!(submitted, Err(Rejection::Forbidden(_))));
+    }
+
+    // An idea of one lands its card in the idea branch, and that landing makes the idea's finish card, which opens
+    // the idea's one pull request into the target.
+    #[test]
+    fn an_idea_of_one_lands_in_its_branch_and_gets_its_finish_card() {
+        let mut w = idea_project();
+        let card = w
+            .create(
+                json!({"title": "Add login", "description": "Add a login form", "autopilot": false,
+                "lane": "plan"}),
+            )
+            .unwrap();
+        let id = id_of(&card);
+        let draft_id = text(&card, crate::ideas::IDEA_ID_KEY).unwrap().to_string();
+        let branch = "kordlet/add-login";
+        w.plan("claude");
+        w.mv(&id, "implement").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "Finished", json!({}));
+        w.mv(&id, "test").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(
+            &job,
+            true,
+            "Finished",
+            json!({"commands": [{"argv": ["python3", "-m", "unittest"], "returncode": 0}]}),
+        );
+        w.mv(&id, "review").unwrap();
+        let job = w.claim().unwrap();
+        w.finish(&job, true, "{\"approved\":true,\"summary\":\"Reviewed\"}", json!({}));
+        w.mv(&id, "done").unwrap();
+        let merge = w.claim().expect("merge step");
+        assert_eq!(
+            (&merge["publish_mode"], &merge["target_branch"]),
+            (&json!("idea_branch"), &json!(branch))
+        );
+        w.finish(
+            &merge,
+            true,
+            "Finished",
+            json!({"merge": {"merged": true, "method": "direct_push", "created": true,
+            "target_branch": branch, "head": BASE, "merge_commit": BASE, "verified_via": "github_api"}}),
+        );
+        assert_eq!(w.card(&id)["lane"], "done");
+        let idea = w.doc(&DRAFT, &draft_id)["idea"].clone();
+        assert_eq!((&idea["head"], &idea["status"]), (&json!(BASE), &json!("finishing")));
+        let finish = w.card(idea["finish_card_id"].as_str().expect("a finish card"));
+        assert_eq!(finish["origin"], json!({"source": "idea_finish", "draft_id": draft_id}));
+        assert_eq!(
+            (&finish["target_branch"], &finish["source_branch"]),
+            (&json!("main"), &json!(branch))
+        );
+    }
+
+    // The idea of one card has no plan to re-plan; finishing it without its stopped card closes it.
+    #[test]
+    fn an_idea_of_one_closes_without_its_card_and_cannot_be_replanned() {
+        let mut w = idea_project();
+        let card = w
+            .create(json!({"title": "Add login", "description": "x", "autopilot": false, "lane": "plan"}))
+            .unwrap();
+        let id = id_of(&card);
+        let draft_id = text(&card, crate::ideas::IDEA_ID_KEY).unwrap().to_string();
+        let run_id = text(&w.card(&id), "run_id").unwrap().to_string();
+        w.patch(crate::entities::run::KIND, &run_id, json!({"status": "cancelled"}));
+        w.tick();
+        let draft = w.doc(&DRAFT, &draft_id);
+        assert_eq!(draft["idea"]["status"], json!("needs_owner"));
+        let shown = crate::brainstorm::public(&crate::evidence_q::Live, &w.view, &w.config, w.now, &draft).unwrap();
+        let actions: Vec<&str> = shown["attention"]["actions"]
+            .as_array()
+            .expect("attention")
+            .iter()
+            .filter_map(|a| a["id"].as_str())
+            .collect();
+        assert_eq!(actions, ["retry", "finish_without"]);
+        let owner = crate::command::run::ActionContext::owner();
+        let act = |w: &mut World, action: &str| {
+            let body = obj(json!({"action": action}));
+            w.run(|_, ctx| crate::brainstorm::idea(ctx, &draft_id, &body, &owner))
+        };
+        assert_eq!(
+            act(&mut w, "replan").unwrap_err(),
+            Rejection::Conflict(crate::brainstorm::CARD_IDEA_NO_REPLAN.to_string())
+        );
+        act(&mut w, "finish_without").unwrap();
+        let idea = w.doc(&DRAFT, &draft_id)["idea"].clone();
+        assert_eq!(
+            (&idea["status"], &idea["dropped_card_ids"]),
+            (&json!("closed"), &json!([id]))
+        );
     }
 }

@@ -130,7 +130,14 @@ async fn board(State(state): State<AppState>, identity: Identity, request: Reque
     let frame = Frame::of(&state);
     let mut value = blocking(move || {
         let r = frame.reads();
-        let drafts = drafts_view(&r, &frame.drafts(), project.as_deref(), allowed.as_deref(), false)?;
+        let drafts = drafts_view(
+            &r,
+            &frame.drafts(),
+            project.as_deref(),
+            allowed.as_deref(),
+            false,
+            false,
+        )?;
         board_view(&r, &spec, &drafts)
     })
     .await?;

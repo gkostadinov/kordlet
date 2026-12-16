@@ -153,13 +153,15 @@ pub fn draft_view(r: &Reads<'_>, draft: &Doc) -> Result<Value, Rejection> {
 
 /// `BrainstormManager.list`: the drafts of a project (or of every project), newest first, hiding those of an
 /// archived project and showing either the live drafts or the deleted ones. `drafts` are the stored documents; v1
-/// orders by insertion, newest first, and the creation time stands in for it.
+/// orders by insertion, newest first, and the creation time stands in for it. IDEAS-01: the live drafts that hold the
+/// idea of one card made on its own (`brainstorm::made_for_card`) are shown only with `cards`; Trash shows them.
 pub fn drafts_view(
     r: &Reads<'_>,
     drafts: &[Doc],
     project: Option<&str>,
     allowed: Option<&[String]>,
     deleted: bool,
+    cards: bool,
 ) -> Result<Vec<Value>, Rejection> {
     if let Some(project) = project {
         kordlet_domain::config::effective_project(r.view, r.config, project)?;
@@ -173,6 +175,7 @@ pub fn drafts_view(
                 && allowed.is_none_or(|a| a.iter().any(|p| p == owner))
                 && d.get("deleted_at").is_some_and(crate::dto::owner::truthy) == deleted
                 && !archived.contains_key(owner)
+                && (cards || deleted || !brainstorm::made_for_card(d))
         })
         .collect();
     kept.sort_by(|a, b| (text(b, "created_at"), text(b, "id")).cmp(&(text(a, "created_at"), text(a, "id"))));
@@ -247,20 +250,57 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            ids(drafts_view(&r, &docs, None, None, false).unwrap()),
+            ids(drafts_view(&r, &docs, None, None, false, false).unwrap()),
             ["b3", "b2", "b1"]
         );
         assert_eq!(
-            ids(drafts_view(&r, &docs, Some("demo"), None, false).unwrap()),
+            ids(drafts_view(&r, &docs, Some("demo"), None, false, false).unwrap()),
             ["b2", "b1"]
         );
         let allowed = ["demo".to_string()];
         assert_eq!(
-            ids(drafts_view(&r, &docs, None, Some(&allowed), false).unwrap()),
+            ids(drafts_view(&r, &docs, None, Some(&allowed), false, false).unwrap()),
             ["b2", "b1"]
         );
-        assert_eq!(ids(drafts_view(&r, &docs, None, None, true).unwrap()), ["b4"]);
-        assert!(drafts_view(&r, &docs, Some("nope"), None, false).is_err());
+        assert_eq!(ids(drafts_view(&r, &docs, None, None, true, false).unwrap()), ["b4"]);
+        assert!(drafts_view(&r, &docs, Some("nope"), None, false, false).is_err());
+    }
+
+    // IDEAS-01: the draft that holds the idea of one card made on its own is listed only when asked for, and in Trash.
+    #[test]
+    fn the_drafts_of_single_card_ideas_are_listed_only_when_asked_for() {
+        let config = Config::from_v1(&json!({"projects": {"demo": {}}}));
+        let view = MemView::new();
+        let readers_dir = tempfile::tempdir().unwrap();
+        let journal = kordlet_journal::Journal::open(
+            readers_dir.path(),
+            kordlet_journal::OpenOpts::new(std::sync::Arc::new(Fixed)),
+        )
+        .unwrap();
+        let readers = journal.readers();
+        let r = Reads {
+            view: &view,
+            config: &config,
+            now: TsUs(0),
+            readers: &readers,
+        };
+        let mut card = draft("c1", "demo", "2027-01-01T01:00:00+00:00", false);
+        card.insert("origin".into(), json!({"source": "card", "card_id": "card-1"}));
+        let mut trashed = draft("c2", "demo", "2027-01-01T02:00:00+00:00", true);
+        trashed.insert("origin".into(), json!({"source": "card", "card_id": "card-2"}));
+        let docs = vec![draft("b1", "demo", "2027-01-01T00:00:00+00:00", false), card, trashed];
+        let ids = |shown: Vec<Value>| {
+            shown
+                .iter()
+                .map(|d| d["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(drafts_view(&r, &docs, None, None, false, false).unwrap()), ["b1"]);
+        assert_eq!(
+            ids(drafts_view(&r, &docs, None, None, false, true).unwrap()),
+            ["c1", "b1"]
+        );
+        assert_eq!(ids(drafts_view(&r, &docs, None, None, true, false).unwrap()), ["c2"]);
     }
 
     struct Fixed;

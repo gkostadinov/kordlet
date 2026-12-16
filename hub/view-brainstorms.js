@@ -453,10 +453,14 @@ export function mount(root, route, { setTitle }) {
     // Retry, Finish without it and Re-plan answer the idea's `stopped` card, only while it waits for the owner.
     const stopped = ideaStoppedCard(idea, state.cards);
     const actions = [];
+    // An idea of one task made on its own has no plan to re-plan, and without its task it closes.
+    const oneCard = draft.origin?.source === 'card';
     if (stopped) {
       actions.push(h('button', { class: 'btn sm primary', type: 'button', text: 'Retry ' + stopped.title, on: { click: act({ action: 'retry', card_id: stopped.id }, 'Retrying the card; its finished work is kept.') } }),
-        h('button', { class: 'btn sm', type: 'button', text: 'Finish without ' + stopped.title, on: { click: act({ action: 'finish_without', card_id: stopped.id }, 'The card is dropped from the idea.') } }),
-        h('button', { class: 'btn sm', type: 'button', text: 'Re-plan', on: { click: act({ action: 'replan' }, 'The brainstorm reopens to plan the rest.') } }));
+        oneCard
+          ? h('button', { class: 'btn sm', type: 'button', text: 'Close the idea', on: { click: act({ action: 'finish_without', card_id: stopped.id }, 'The idea is closed.') } })
+          : h('button', { class: 'btn sm', type: 'button', text: 'Finish without ' + stopped.title, on: { click: act({ action: 'finish_without', card_id: stopped.id }, 'The card is dropped from the idea.') } }));
+      if (!oneCard) actions.push(h('button', { class: 'btn sm', type: 'button', text: 'Re-plan', on: { click: act({ action: 'replan' }, 'The brainstorm reopens to plan the rest.') } }));
     }
     if (open) {
       actions.push(h('button', { class: 'btn ghost sm danger', type: 'button', text: 'Abandon', on: { click: async () => {

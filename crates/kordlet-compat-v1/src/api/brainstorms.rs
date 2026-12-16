@@ -43,19 +43,20 @@ fn draft_reply(caller: &Caller, reply: Reply) -> Result<Response, ApiError> {
     }
 }
 
-/// `GET /api/v1/brainstorms?project=&deleted=`.
+/// `GET /api/v1/brainstorms?project=&deleted=&cards=` (`cards=1` also lists the drafts of single-card ideas).
 async fn list(State(state): State<AppState>, identity: Identity, request: Request) -> Result<Response, ApiError> {
     let caller = Caller::of(&identity);
     caller.require_controller()?;
     let query = strict_query(
         request.uri().query(),
-        &["project", "deleted"],
+        &["project", "deleted", "cards"],
         "Invalid brainstorm query",
     )?;
     let project = query.get("project").cloned();
     caller.scope(&state, "runs:read", project.as_deref())?;
     let allowed = caller.is_brain().then(|| caller.projects(&state));
     let deleted = query.get("deleted").is_some_and(|d| d == "1");
+    let cards = query.get("cards").is_some_and(|c| c == "1");
     let frame = Frame::of(&state);
     let drafts = blocking(move || {
         drafts_view(
@@ -64,6 +65,7 @@ async fn list(State(state): State<AppState>, identity: Identity, request: Reques
             project.as_deref(),
             allowed.as_deref(),
             deleted,
+            cards,
         )
     })
     .await?;
