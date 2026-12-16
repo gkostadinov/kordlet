@@ -48,8 +48,42 @@ export interface CardAttachmentPin {
   pinned: boolean;
 }
 
+/**
+ * `POST /api/v2/cards/<id>/computer-use` (and `computer_use` of [`CardCreate`]): what a card asks for. The owner's
+ * is in force at once; a brain's or an MCP participant's waits for the owner's approval.
+ */
+export interface CardComputerUse {
+  /** macOS app names or bundle ids, at most 12, desktop only. */
+  apps: string[];
+  /** `none`, `browser` or `desktop`. */
+  level: string;
+  /** Origins (`https://example.com`) or host patterns (`example.com`, `*.example.com`), at most 12. */
+  sites: string[];
+}
+
+/** COMPUTER-USE-REQUEST-01: a card's computer use as the board shows it. */
+export interface CardComputerUseView {
+  /** The app approvals of the card, one per machine and app. */
+  app_approvals: ComputerUseAppApproval[];
+  /** What its sessions declined because the request does not list it, newest last. */
+  notes: ComputerUseNote[];
+  /** A request a brain, an MCP participant or a hub principal set, waiting for the owner; it grants nothing. */
+  pending: ComputerUsePending | null;
+  /** The request in force (the owner's own, or one the owner approved); `null` when the card asks for none. */
+  request: ComputerUseInForce | null;
+  /**
+   * `pending` whenever something waits (a request for the owner's approval, app approvals, or a machine that
+   * covers the request), `in_force` when a request above none is in force, else `none`.
+   */
+  state: string;
+  /** What the card's first queued computer-use step waits for, if anything. */
+  waiting: ComputerUseWaiting | null;
+}
+
 /** `POST /api/v2/cards`. */
 export interface CardCreate {
+  /** COMPUTER-USE-REQUEST-01: what the card asks for; the owner's is in force at creation. */
+  computer_use?: CardComputerUse | null;
   /** What the card asks for, 1–20000 characters. */
   description: string;
   /** `plan` (the default: the card starts at once) or `backlog` (it waits). */
@@ -74,6 +108,8 @@ export interface CardMove {
 export interface CardView {
   /** The owner's files the card holds (images and PDFs), oldest first; absent when it holds none. */
   attachments?: CardAttachment[];
+  /** COMPUTER-USE-REQUEST-01: what the card asks for, what waits for the owner and what its sessions declined. */
+  computer_use: CardComputerUseView;
   created_at: string;
   /**
    * `PlanDedupe`: the duplicate check's explain record (`kind: "plan.dedupe"`, `checked_head`, `searched`,
@@ -109,6 +145,74 @@ export interface CardViewPage {
   next?: string | null;
   /** The journal sequence the page was read at or after: following the stream from it misses nothing. */
   seq?: number | null;
+}
+
+/** One app a card's steps may drive on one machine, as the owner decided it. */
+export interface ComputerUseAppApproval {
+  app: string;
+  approval_id: string;
+  machine: string | null;
+  /** `pending`, `approved` or `declined`. */
+  state: string;
+  worker_id: string;
+}
+
+/** The computer-use request in force on a card. */
+export interface ComputerUseInForce {
+  apps: string[];
+  /** `browser` or `desktop`. */
+  level: string;
+  set_at: string | null;
+  /** `owner`, or the requester whose request the owner approved. */
+  set_by: string | null;
+  sites: string[];
+}
+
+/** One machine that does not cover a computer-use step, and why. */
+export interface ComputerUseMissing {
+  machine: string;
+  reason: string;
+  worker_id: string;
+}
+
+/** An app or site a session declined because the card's request does not list it. */
+export interface ComputerUseNote {
+  at: string;
+  job_id: string;
+  /** `app` or `site`. */
+  kind: string;
+  machine: string | null;
+  name: string;
+  stage: string | null;
+  worker_id: string;
+}
+
+/** A computer-use request waiting for the owner's approval. */
+export interface ComputerUsePending {
+  approval_id: string;
+  apps: string[];
+  /** `none`, `browser` or `desktop`. */
+  level: string;
+  requested_at: string;
+  requested_by: string;
+  sites: string[];
+}
+
+/** What a card's computer-use step waits for. */
+export interface ComputerUseWaiting {
+  harness: string | null;
+  job_id: string;
+  /** `browser` or `desktop`. */
+  level: string;
+  /** The controller's sentence for the owner. */
+  message: string;
+  /** Each online machine of the project and why it does not cover the step. */
+  missing: ComputerUseMissing[];
+  /** The apps or sites it is about. */
+  names: string[];
+  /** `no_coverage`, `apps_pending`, `app_declined` or `cannot_settle`. */
+  reason: string;
+  stage: string | null;
 }
 
 /** What went wrong: a stable code for programs, a sentence for people, and structured detail when there is some. */

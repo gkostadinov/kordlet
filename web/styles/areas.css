@@ -60,3 +60,15 @@
 .computer-use-reason { flex-basis: 100%; }
 .machine h4 { margin: var(--space-2) 0 var(--space-1); }
 .computer-use-check { display: flex; gap: var(--space-2); align-items: baseline; flex-wrap: wrap; }
+/* The apps a machine allows for every card (COMPUTER-USE-REQUEST-01). */
+.allow-block h4 { margin: var(--space-2) 0 var(--space-1); }
+.allow-list { list-style: none; padding: 0; margin: 0 0 var(--space-1); display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
+.allow-app { display: inline-flex; gap: var(--space-2); align-items: baseline; padding: 2px var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--surface); }
+.allow-app-name { font-family: var(--font-mono); font-size: var(--font-size-sm); }
+.allow-remove { font-size: var(--font-size-sm); }
+.allow-form { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
+.allow-input { min-width: 14em; }
+.allow-error:empty { display: none; }
+.allow-error, .allow-hint { margin: var(--space-1) 0 0; }
+.allow-hint { font-size: var(--font-size-sm); }
+.allow-settle { list-style: none; padding: 0; margin: var(--space-1) 0 0; font-size: var(--font-size-sm); }

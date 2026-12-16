@@ -395,6 +395,11 @@ fn v1_samples() -> Vec<(&'static str, Option<&'static str>, Value)> {
             json!({"job_id": "job-1", "stage": "implement", "reason": "owner_present", "message": "The owner is using the screen", "attempt": 1}),
         ),
         (
+            "job.computer_use_requeued",
+            run,
+            json!({"job_id": "job-1", "stage": "implement", "reason": "apps_pending", "message": "Waiting for your approval to use Safari on mac-1", "names": ["Safari"], "worker_id": "worker-1", "attempt": 1}),
+        ),
+        (
             "route.selected",
             run,
             json!({"job_id": "job-1", "worker_id": "worker-1", "harness": "codex", "confidence": 0.8}),
@@ -578,6 +583,21 @@ fn v1_samples() -> Vec<(&'static str, Option<&'static str>, Value)> {
             "card.external_imported",
             None,
             json!({"card_id": "card-1", "task_id": "task-1", "lane": "backlog", "external_status": "open", "verified": false}),
+        ),
+        (
+            "card.computer_use_requested",
+            None,
+            json!({"card_id": "card-1", "level": "desktop", "apps": ["Safari"], "sites": [], "by": "participant:p1", "approval_id": "ap-1", "in_force": false}),
+        ),
+        (
+            "card.computer_use_decided",
+            None,
+            json!({"card_id": "card-1", "approval_id": "ap-1", "accepted": true, "level": "desktop", "apps": ["Safari"], "sites": []}),
+        ),
+        (
+            "card.computer_use_noted",
+            run,
+            json!({"card_id": "card-1", "job_id": "job-1", "stage": "implement", "worker_id": "worker-1", "kind": "site", "name": "example.org"}),
         ),
         ("message.action", run, json!({"message_id": "msg-1"})),
         (

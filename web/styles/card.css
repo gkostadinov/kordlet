@@ -143,3 +143,37 @@
 .steer-files-note { color: var(--muted); font-size: var(--font-size-sm); overflow-wrap: anywhere; }
 .tx-user-attachments { margin: var(--space-2) 0; }
 .tx-user-files .sent-frame { width: 160px; height: 120px; }
+
+/* Computer use of a card (COMPUTER-USE-REQUEST-01): what it asks for, what waits, what a session was refused, and the
+   owner's editor. */
+.cu { display: grid; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
+.cu[data-cu-state="pending"] { border-color: var(--attention); }
+.cu-head { display: flex; align-items: center; gap: var(--space-2); }
+.cu-head h3 { margin: 0; font-size: var(--font-size-md, 1em); }
+.cu-change { margin-left: auto; padding: 2px var(--space-3); font-size: var(--font-size-sm); }
+.cu-body { display: grid; gap: var(--space-2); }
+.cu-body p, .cu-body h4 { margin: 0; }
+.cu-body h4 { font-size: var(--font-size-sm); color: var(--queued); font-weight: 600; }
+.cu-request-text { font-weight: 600; overflow-wrap: anywhere; }
+.cu-box { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm); border-left: 3px solid var(--attention); background: var(--attention-bg); }
+.cu-box-title { font-weight: 600; }
+.cu-missing, .cu-apps, .cu-notes { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
+.cu-missing li { overflow-wrap: anywhere; }
+.cu-missing li::before { content: "· "; color: var(--queued); }
+.cu-app, .cu-note { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2); align-items: baseline; }
+.cu-app-name { font-weight: 600; }
+.cu-note-text { overflow-wrap: anywhere; }
+.cu-note-actions { display: inline-flex; gap: var(--space-3); margin-left: auto; }
+.cu-approval-link { color: var(--accent); }
+.cu-editor { display: grid; gap: var(--space-1); padding-top: var(--space-2); border-top: 1px solid var(--border); }
+.cu-levels { display: flex; flex-wrap: wrap; gap: var(--space-3); border: none; margin: 0; padding: 0; }
+.cu-levels legend { padding: 0; margin-bottom: var(--space-1); font-weight: 600; }
+.cu-level-choice { display: inline-flex; gap: var(--space-1); align-items: center; }
+.cu-field { display: grid; gap: var(--space-1); margin-top: var(--space-2); font-weight: 600; }
+.cu-field textarea { font-family: var(--font-mono); font-weight: 400; min-height: 4.5em; }
+.cu-field textarea:disabled { opacity: 0.55; }
+.cu-field textarea[aria-invalid="true"] { border-color: var(--failed); }
+.cu-field-hint { font-size: var(--font-size-sm); }
+.cu-field-error:empty, .cu-said:empty { display: none; }
+.cu-editor-actions { display: flex; gap: var(--space-2); align-items: baseline; margin-top: var(--space-2); }
+.cu-box .muted { color: var(--queued); }

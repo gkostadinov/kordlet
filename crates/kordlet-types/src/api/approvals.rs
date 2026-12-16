@@ -20,6 +20,27 @@ pub struct ApprovalAnswer {
     pub expires_at: String,
     /// The second identical tier 2 tap: offer "always allow this on this target" as a grant.
     pub offer_grant: bool,
+    /// Exact computer-use scope the owner is deciding. Other effect payloads remain private.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_use: Option<ComputerUseApproval>,
+}
+
+/// Structured scope for the computer-use approvals inbox; app names can contain commas, so a client must never
+/// recover this scope by splitting the human-readable preview.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ComputerUseApproval {
+    Request {
+        card_id: String,
+        request: super::cards::CardComputerUse,
+    },
+    App {
+        card_id: String,
+        worker_id: String,
+        machine: String,
+        app: String,
+        job_id: String,
+    },
 }
 
 /// A decision from the owner. A T3 acceptance goes through the passkey ceremony instead.

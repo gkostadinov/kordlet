@@ -329,6 +329,8 @@ export interface BoardCard {
   current_stage_started_at?: string | null;
   active_jobs?: Pick<Job, "id" | "stage" | "status" | "worker_id" | "harness" | "started_at">[];
   managed_externally?: boolean;
+  /** What the card asks of the screen (COMPUTER-USE-REQUEST-01), read through `web/core/computer-use-request.js`. */
+  computer_use?: unknown;
   read_only?: boolean;
   mutation_blocked?: string;
   origin?: SessionOrigin;

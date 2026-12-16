@@ -431,8 +431,9 @@ async fn a_participant_works_only_within_its_projects_and_cannot_publish_or_make
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    // `effect_request` asks for a deploy; it never performs one (see the deploy test below).
-    assert_eq!(names.len(), 15);
+    // `effect_request` asks for a deploy; it never performs one (see the deploy test below). `card_computer_use` asks
+    // for a card's computer use; the owner approves it (COMPUTER-USE-REQUEST-01).
+    assert_eq!(names.len(), 16);
     for forbidden in ["approve", "publish", "merge", "deploy", "delete", "node"] {
         assert!(
             !names.iter().any(|n| n.contains(forbidden)),
@@ -547,6 +548,36 @@ async fn a_participant_works_only_within_its_projects_and_cannot_publish_or_make
             "card_create",
             json!({"project": "other", "title": "t", "description": "d",
             "idempotency_key": "participant-key-2"})
+        )
+        .await
+        .is_err()
+    );
+    // COMPUTER-USE-REQUEST-01: what it asks a card to use on the computer waits for the owner's approval; it grants
+    // nothing, and a card of another project is refused.
+    let asked = mcp
+        .tool(
+            "card_computer_use",
+            json!({"card_id": created["id"], "level": "desktop", "apps": ["Safari"],
+                "idempotency_key": "participant-key-3"}),
+        )
+        .await
+        .unwrap();
+    let cu = &asked["computer_use"];
+    assert_eq!(
+        (&cu["state"], &cu["request"], &cu["pending"]["apps"]),
+        (&json!("pending"), &Value::Null, &json!(["Safari"])),
+        "{asked}"
+    );
+    assert!(
+        cu["pending"]["requested_by"]
+            .as_str()
+            .unwrap()
+            .starts_with("participant:")
+    );
+    assert!(
+        mcp.tool(
+            "card_computer_use",
+            json!({"card_id": "card-other", "level": "browser", "idempotency_key": "participant-key-4"})
         )
         .await
         .is_err()

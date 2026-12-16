@@ -503,7 +503,9 @@ async fn the_kordlet_mcp_bridge_registers_and_forwards_to_a_real_controller() {
     assert_eq!(answers.len(), 4, "stderr: {}", stderr(&output));
     assert_eq!(answers[0]["result"]["serverInfo"]["name"], "kordlet");
     // The kordlet profile, effect_request included.
-    assert_eq!(answers[1]["result"]["tools"].as_array().unwrap().len(), 15);
+    let tools = answers[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 16);
+    assert!(tools.iter().any(|tool| tool["name"] == "card_computer_use"));
     let note: Value = serde_json::from_str(answers[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(note["fact"], false, "{}", answers[2]);
     let card: Value = serde_json::from_str(answers[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();

@@ -866,6 +866,16 @@ fn to_plan(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str, before: Do
         "completion_action": card.get("completion_action").cloned().unwrap_or(Value::Null),
         "terminal_permissions": card.get("terminal_permissions").cloned().unwrap_or(json!({})),
     });
+    // COMPUTER-USE-REQUEST-01: the card's request in force goes to its run (a card without one has v1's lane context).
+    if let (Some(request), Some(context)) = (
+        crate::board::card::request_in_force(&card),
+        lane_context.as_object_mut(),
+    ) {
+        context.insert(
+            kordlet_types::link::COMPUTER_USE_REQUEST_KEY.to_string(),
+            request.to_json(),
+        );
+    }
     // `WorkflowTemplates`: a templated card's run is on its template (a card without one has v1's lane context).
     if let (Some(id), Some(context)) = (
         crate::workflow::engine::template_id(&card),

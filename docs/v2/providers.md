@@ -21,10 +21,38 @@ passes. Probes and live sessions use the card-session launch context and sandbox
 carry each agent's result; only a validated non-blank screenshot plus passed prerequisites establishes a level.
 The shared `COMPUTER_USE_STALE_S` limit is 36 hours, measured from the actual live check, not a token-free refresh.
 
-Until screen leases exist, a live check runs only after the owner chooses **Check again** on Machines. The
-`ScreenGate` seam is where lease admission will plug in. A live check can use the screen, so the owner should ask
-while it is free. Checks never change which ordinary sessions run with computer use. Both apps show Desktop,
-Browser only or Not available, the failure reason and last check time.
+A live check runs only when the owner chooses **Check again** on Machines, never on a schedule. Its session holds the
+display's screen lease like a card's session granted computer use (SCREEN-GUARD-01): it does not start while the owner
+is at the machine or the screen is locked, unless the owner lent the screen, and the owner's input stops it. Checks
+never change which ordinary sessions run with computer use. Both apps show Desktop, Browser only or Not available, the
+failure reason and last check time.
+
+## Computer-use requests
+
+A card asks for computer use with a level and the apps and sites its sessions may use (COMPUTER-USE-REQUEST-01; see
+[API](api.md#computer-use-requests) and [Security](security.md)). Each level's on and off arguments are data on the
+spec. A session for a request gets only the requested level's on arguments and every other level's off arguments, so a
+browser request keeps desktop control off.
+
+Whether an agent can approve apps and sites ahead of time is data too: a level's `settle_apps` and `settle_sites` name
+a file in the session's private CLI home, its format (`json` or `toml`) and the key path of a list the worker writes
+the approved apps or sites to before taking the screen lease or starting the session. These lists replace earlier
+grants, including clearing an empty list in a reused private home; shared CLI homes stay untouched. The built-in
+Codex, Claude Code, omp and Paseo specs have none, because none of these CLIs documents a way to pre-approve apps or
+sites in a private CLI home, so they take only
+requests whose app and site lists are empty. A provider configured as data with a way to settle them can take the
+others. A worker reports, per agent, whether it can settle apps and sites (`computer_use_settle`); an agent whose
+session could not write its approvals stops being reported until the worker restarts. Paseo never takes a
+computer-use step.
+
+The current in-session site handler answers Claude in Chrome navigation permission requests against the card's sites:
+when the request lists sites, an unlisted site is declined immediately, noted in the transcript and posted to the card
+while the session continues. A request that lists no site (and an older `computer_use: true` step) limits no site, as
+computer use did before requests existed.
+The pinned Codex app-server schema (`0.153.4`) contains command and file approvals, but no app/site approval request
+type. Supporting such a request requires a documented protocol registration; Kordlet does not guess a wire shape or
+invent a CLI flag. This handler does not make an agent with no documented preapproval setting eligible for listed
+apps or sites.
 
 ## Drivers
 

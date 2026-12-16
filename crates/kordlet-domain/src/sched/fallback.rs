@@ -72,6 +72,23 @@ fn may_move_onto(job: &Value, harness: &str) -> bool {
     !(crate::exec_settings::UNPROFILED.contains(&harness) && crate::exec_settings::keeps_owner_limits(job))
 }
 
+/// COMPUTER-USE-REQUEST-01: whether `job` may move onto `harness` and still run. A step that asks for computer use moves
+/// only onto an agent (never Paseo) that one of `workers` has checked at the requested level and settles the request
+/// for ([`computer_use_covers`]); a move onto any other would only leave it waiting at the claim. Any other step moves
+/// freely.
+pub fn computer_use_somewhere(view: &dyn View, job: &Value, harness: &str, workers: &[&Value], now: TsUs) -> bool {
+    if kordlet_types::link::ComputerUseRequest::of_step(job).is_none() {
+        return true;
+    }
+    let mut probe = job.clone();
+    if let Value::Object(map) = &mut probe {
+        map.insert("harness".into(), json!(harness));
+    }
+    workers
+        .iter()
+        .any(|w| computer_use_covers(view, &probe, w, now).is_ok())
+}
+
 /// The card document of a lane run, `None` for an unknown card or an id v1 refuses.
 fn card_of(view: &dyn View, run: &Value) -> Option<Value> {
     let id = field(run, "card_id").as_str()?;
@@ -171,12 +188,21 @@ pub fn fallback_unavailable_harness(
     if matching.iter().any(|w| available(w).iter().any(|h| h == requested)) {
         return None;
     }
+    // COMPUTER-USE-REQUEST-01: a step that asks for computer use keeps its request and moves only onto an agent whose
+    // checked level covers it on a machine that offers that agent.
+    let covers = |worker: &Value, harness: &str| {
+        let mut moved = job.clone();
+        moved["harness"] = json!(harness);
+        computer_use_covers(view, &moved, worker, now).is_ok()
+    };
     let selected = failover.iter().filter_map(Value::as_str).find(|harness| {
         *harness != requested
             && has(&allowed, harness)
             && FALLBACK_HARNESSES.contains(harness)
             && may_move_onto(&job, harness)
-            && matching.iter().any(|w| available(w).iter().any(|h| h == harness))
+            && matching
+                .iter()
+                .any(|w| available(w).iter().any(|h| h == harness) && covers(w, harness))
     })?;
     let mut after = job.clone();
     let map = after.as_object_mut()?;
@@ -366,9 +392,11 @@ pub fn rehome_unserved_after(view: &dyn View, config: &Config, now: TsUs, wait_s
             .cloned()
             .unwrap_or_else(|| allowed.clone());
         let offered = failover.as_array().into_iter().flatten().find(|h| {
-            h.as_str()
-                .is_some_and(|name| has(&allowed, name) && may_move_onto(&job, name))
-                && *h != harness
+            h.as_str().is_some_and(|name| {
+                has(&allowed, name)
+                    && may_move_onto(&job, name)
+                    && computer_use_somewhere(view, &job, name, &serving, now)
+            }) && *h != harness
                 && serving
                     .iter()
                     .any(|w| crate::sched::eligible::py::contains(field(w, "harnesses"), h))
@@ -488,6 +516,171 @@ pub fn unserved_step(view: &dyn View, config: &Config, now: TsUs, run_id: &str) 
                 harness: harness.as_str().unwrap_or_default().to_string(),
                 pinned,
                 waited_s: now_s - since,
+            });
+        }
+    }
+    None
+}
+
+/// COMPUTER-USE-REQUEST-01: whether `worker` may take `job` as far as its computer-use request goes; `Err` says why
+/// not. A step that asks for none (`ComputerUseRequest::of_step`) passes, and so does a step that names no agent (it
+/// runs the project's trusted commands, no agent session). Otherwise the agent must not be Paseo; the worker must not
+/// be on the step's `computer_use_refused` list; it must report how it settles
+/// requests for that agent (`computer_use_settle`; a worker without it is older and never takes one), be able to
+/// approve listed apps and sites ahead of time when the request lists any, and its checked level for that agent,
+/// read now (a stale, missing or malformed report reads as none), must cover the request's level.
+pub fn computer_use_covers(view: &dyn View, job: &Value, worker: &Value, now: TsUs) -> Result<(), String> {
+    use kordlet_types::link::{COMPUTER_USE_SETTLE_KEY, ComputerUseLevel, ComputerUseRequest};
+    let _ = view;
+    let Some(request) = ComputerUseRequest::of_step(job) else {
+        return Ok(());
+    };
+    let Some(harness) = field(job, "harness").as_str().filter(|h| !h.is_empty()) else {
+        // A step without an agent (a test or another trusted-command stage; the claim routes it as
+        // `trusted_command_stage`) runs the project's commands, never an agent session: there is no agent level to
+        // check, and the screen guard still holds its screen lease. It still needs a new worker that understands
+        // request settlement; an older worker would ignore the request's scope.
+        return if field(worker, COMPUTER_USE_SETTLE_KEY).is_object() {
+            Ok(())
+        } else {
+            Err("the worker does not settle computer-use requests (an older worker)".into())
+        };
+    };
+    if harness == "paseo" {
+        return Err("Paseo cannot run a step that asks for computer use".to_string());
+    }
+    let agent = agent_label(harness);
+    let id = field(worker, "id").as_str().unwrap_or_default();
+    let refused = field(job, crate::failure_routing::COMPUTER_USE_REFUSED)
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e.get("worker_id").and_then(Value::as_str) == Some(id));
+    if let Some(entry) = refused {
+        return Err(match entry.get("reason").and_then(Value::as_str) {
+            Some("app_declined") => "the owner declined an app this step lists on this machine".to_string(),
+            _ => format!("{agent} on this machine cannot approve what this step lists ahead of time"),
+        });
+    }
+    let Some(settle) = field(worker, COMPUTER_USE_SETTLE_KEY)
+        .get(harness)
+        .and_then(Value::as_object)
+    else {
+        return Err(format!(
+            "the worker does not settle computer-use requests for {agent} (an older worker, or {agent} cannot)"
+        ));
+    };
+    let can = |k: &str| settle.get(k) == Some(&Value::Bool(true));
+    if !request.apps.is_empty() && !can("apps") {
+        return Err(format!("{agent} on this machine cannot approve apps ahead of time"));
+    }
+    if !request.sites.is_empty() && !can("sites") {
+        return Err(format!("{agent} on this machine cannot approve sites ahead of time"));
+    }
+    let checked = crate::worker_reg::computer_use_view(worker, now.0.div_euclid(1_000_000));
+    let level = checked
+        .get(harness)
+        .and_then(|e| e.get("level"))
+        .and_then(Value::as_str)
+        .and_then(ComputerUseLevel::parse)
+        .unwrap_or(ComputerUseLevel::None);
+    if !request.covered_by(level) {
+        return Err(format!(
+            "{agent} has no checked {} level on this machine",
+            crate::board::card::level_label(request.level)
+        ));
+    }
+    Ok(())
+}
+
+/// One online machine that does not cover a computer-use step, and why ([`computer_use_covers`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComputerUseMissing {
+    pub worker_id: String,
+    pub machine: String,
+    pub reason: String,
+}
+
+/// A queued step whose computer-use request no online machine of its project covers (see [`computer_use_unserved`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComputerUseUnserved {
+    pub step_id: String,
+    pub stage: String,
+    pub harness: String,
+    pub level: kordlet_types::link::ComputerUseLevel,
+    /// Each online machine of the project and why it does not cover the step.
+    pub missing: Vec<ComputerUseMissing>,
+}
+
+/// COMPUTER-USE-REQUEST-01: the first queued step of `run_id` that asks for computer use, is not held for app
+/// approvals (`failure_routing::COMPUTER_USE_WAIT`), and that no online machine of its project covers
+/// ([`computer_use_covers`]). Nothing is claimed while it waits, so the wait spends no attempt.
+pub fn computer_use_unserved(view: &dyn View, config: &Config, now: TsUs, run_id: &str) -> Option<ComputerUseUnserved> {
+    use kordlet_types::link::ComputerUseRequest;
+    let now_s = seconds(now);
+    let run = view.run(run_id)?.to_v1();
+    if is_terminal_text(field(&run, "status").as_str()) {
+        return None;
+    }
+    let project = field(&run, "project").clone();
+    let online: Vec<Value> = view
+        .workers()
+        .iter()
+        .map(V1Entity::to_v1)
+        .filter(|w| crate::sched::eligible::py::contains(field(w, "projects"), &project))
+        .filter(|w| {
+            crate::sched::eligible::node_allows(
+                view,
+                config,
+                field(w, "id").as_str().unwrap_or_default(),
+                project.as_str(),
+            )
+        })
+        .filter(|w| {
+            now_s - last_seen(view, w).unwrap_or(0.0) <= config.fresh_seconds as f64 && !is_false(field(w, "enabled"))
+        })
+        .collect();
+    for step in view.steps_of_run(run_id) {
+        let job = step.to_v1();
+        if field(&job, "status").as_str() != Some("queued")
+            || crate::failure_routing::own_computer_use_hold(&job).is_some()
+            || field(&job, "harness").as_str().is_none_or(str::is_empty)
+        {
+            continue;
+        }
+        let Some(request) = ComputerUseRequest::of_step(&job) else {
+            continue;
+        };
+        let mut missing = Vec::new();
+        let mut covered = false;
+        for w in &online {
+            match computer_use_covers(view, &job, w, now) {
+                Ok(()) => {
+                    covered = true;
+                    break;
+                }
+                Err(reason) => {
+                    let id = field(w, "id").as_str().unwrap_or_default().to_string();
+                    let machine = field(w, "machine")
+                        .as_str()
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or(&id)
+                        .to_string();
+                    missing.push(ComputerUseMissing {
+                        worker_id: id,
+                        machine,
+                        reason,
+                    });
+                }
+            }
+        }
+        if !covered {
+            return Some(ComputerUseUnserved {
+                step_id: step.id().to_string(),
+                stage: field(&job, "stage").as_str().unwrap_or_default().to_string(),
+                harness: field(&job, "harness").as_str().unwrap_or_default().to_string(),
+                level: request.level,
+                missing,
             });
         }
     }
@@ -978,5 +1171,186 @@ mod tests {
                 }
             }
         }
+    }
+
+    // --- COMPUTER-USE-REQUEST-01 --------------------------------------------------------------------------------------
+
+    /// `id` on `demo` with `harnesses`, a passed check at `level` for each of `checked` a minute ago, and `settle` as
+    /// its report of how it settles computer-use requests (`null`: an older worker that says nothing).
+    fn checked(id: &str, harnesses: &[&str], checked: &[&str], level: &str, settle: Value) -> Value {
+        let mut w = worker(id, harnesses);
+        let entry = json!({"level": level, "verified_at": NOW - 60, "checked_at": NOW - 60, "reason": null});
+        w["computer_use"] = Value::Object(checked.iter().map(|h| (h.to_string(), entry.clone())).collect());
+        if !settle.is_null() {
+            w["computer_use_settle"] = settle;
+        }
+        w
+    }
+
+    fn asking(harness: Option<&str>, request: Value) -> Value {
+        let mut j = job("job-1", "implement", harness);
+        j["computer_use_request"] = request;
+        j["computer_use"] = json!(true);
+        j
+    }
+
+    fn covers(job: &Value, worker: &Value) -> Result<(), String> {
+        computer_use_covers(&MemView::new(), job, worker, fixture::now())
+    }
+
+    // A step goes only to a machine whose checked level for the step's own agent covers the request, read now: a
+    // stale, missing or malformed report never covers; Paseo never; a worker that does not report how it settles
+    // requests never; apps and sites only where the agent approves them ahead of time; never a machine the step was
+    // refused on. A step without a request, and one without an agent (a trusted command), always passes.
+    #[test]
+    fn only_a_checked_level_of_the_steps_agent_covers_a_computer_use_request() {
+        let both = json!({"codex": {"apps": true, "sites": true}, "claude": {"apps": true, "sites": true}});
+        let none = json!({"codex": {"apps": false, "sites": false}});
+        let desktop = asking(Some("codex"), json!({"level": "desktop", "apps": [], "sites": []}));
+        let browser = asking(Some("codex"), json!({"level": "browser", "apps": [], "sites": []}));
+        let full = checked("w", &["codex", "claude"], &["codex"], "desktop", none.clone());
+        assert_eq!(covers(&desktop, &full), Ok(()));
+        assert_eq!(covers(&browser, &full), Ok(()), "desktop covers browser");
+        let only_browser = checked("w", &["codex"], &["codex"], "browser", none.clone());
+        assert_eq!(covers(&browser, &only_browser), Ok(()));
+        assert_eq!(
+            covers(&desktop, &only_browser),
+            Err("Codex has no checked Desktop level on this machine".to_string())
+        );
+        let claude_only = checked("w", &["codex", "claude"], &["claude"], "desktop", both.clone());
+        assert!(
+            covers(&desktop, &claude_only).is_err(),
+            "another agent's check is not the step's"
+        );
+        let mut stale = full.clone();
+        stale["computer_use"]["codex"]["verified_at"] = json!(NOW - kordlet_types::link::COMPUTER_USE_STALE_S - 1);
+        assert!(covers(&desktop, &stale).is_err(), "stale");
+        let mut malformed = full.clone();
+        malformed["computer_use"]["codex"] = json!({"level": "root", "verified_at": NOW});
+        assert!(covers(&desktop, &malformed).is_err(), "malformed");
+        let mut missing = full.clone();
+        missing["computer_use"] = json!({});
+        assert!(covers(&desktop, &missing).is_err(), "missing");
+        let older = checked("w", &["codex"], &["codex"], "desktop", Value::Null);
+        assert!(
+            covers(&desktop, &older).unwrap_err().contains("does not settle"),
+            "an older worker never takes a computer-use step"
+        );
+        let paseo = asking(Some("paseo"), json!({"level": "browser", "apps": [], "sites": []}));
+        let paseo_node = checked("w", &["paseo"], &["paseo"], "desktop", json!({"paseo": {"apps": true}}));
+        assert_eq!(
+            covers(&paseo, &paseo_node),
+            Err("Paseo cannot run a step that asks for computer use".to_string())
+        );
+
+        // Lists: the agent must approve them ahead of time.
+        let apps = asking(
+            Some("codex"),
+            json!({"level": "desktop", "apps": ["Safari"], "sites": []}),
+        );
+        let sites = asking(
+            Some("codex"),
+            json!({"level": "browser", "apps": [], "sites": ["example.com"]}),
+        );
+        assert_eq!(
+            covers(&apps, &full),
+            Err("Codex on this machine cannot approve apps ahead of time".to_string())
+        );
+        assert_eq!(
+            covers(&sites, &full),
+            Err("Codex on this machine cannot approve sites ahead of time".to_string())
+        );
+        let settles = checked("w", &["codex", "claude"], &["codex"], "desktop", both.clone());
+        assert_eq!(covers(&apps, &settles), Ok(()));
+        assert_eq!(covers(&sites, &settles), Ok(()));
+        let mut refused = apps.clone();
+        refused["computer_use_refused"] = json!([{"worker_id": "w", "reason": "app_declined", "names": ["Safari"]}]);
+        assert_eq!(
+            covers(&refused, &settles),
+            Err("the owner declined an app this step lists on this machine".to_string())
+        );
+        refused["computer_use_refused"][0]["worker_id"] = json!("other");
+        assert_eq!(covers(&refused, &settles), Ok(()), "refused elsewhere only");
+
+        // The older grant reads as desktop with no lists; no request and no agent pass.
+        let mut legacy = job("job-1", "implement", Some("codex"));
+        legacy["computer_use"] = json!(true);
+        assert!(covers(&legacy, &only_browser).is_err());
+        assert_eq!(covers(&legacy, &full), Ok(()));
+        let bare = worker("w", &["codex"]);
+        assert_eq!(covers(&job("job-1", "implement", Some("codex")), &bare), Ok(()));
+        assert!(covers(&asking(None, json!({"level": "desktop"})), &bare).is_err());
+        let mut current = bare;
+        current["computer_use_settle"] = json!({});
+        assert_eq!(covers(&asking(None, json!({"level": "desktop"})), &current), Ok(()));
+    }
+
+    // The claim's pool keeps only the machines that cover a step's request, the unserved reading names each online
+    // machine that does not and why, and the unavailable-agent fallback keeps the request: it moves the step only onto
+    // an agent a machine covers it with.
+    #[test]
+    fn the_claim_pool_the_unserved_reading_and_the_fallback_keep_the_computer_use_request() {
+        let request = json!({"level": "desktop", "apps": [], "sites": []});
+        let settle = json!({"codex": {"apps": false, "sites": false}, "claude": {"apps": false, "sites": false}});
+        let covering = checked("covering", &["codex"], &["codex"], "desktop", settle.clone());
+        let browser = checked("browser", &["codex"], &["codex"], "browser", settle.clone());
+        let s = json!({"runs": [run()], "jobs": [asking(Some("codex"), request.clone())],
+            "workers": [covering, browser.clone()]});
+        let view = fixture::view(&s);
+        let config = fixture::config(project());
+        let step = view.step("job-1").unwrap();
+        let ids: Vec<String> = eligible_workers(&view, &step, &config, fixture::now())
+            .unwrap()
+            .iter()
+            .map(|w| w.id().to_string())
+            .collect();
+        assert_eq!(ids, ["covering"]);
+        assert_eq!(computer_use_unserved(&view, &config, fixture::now(), "run-1"), None);
+
+        let mut disabled = s.clone();
+        disabled["nodes"] = json!([{"id": "covering", "revoked": true}, {"id": "browser", "enabled": false}]);
+        let unavailable = computer_use_unserved(&fixture::view(&disabled), &config, fixture::now(), "run-1").unwrap();
+        assert!(
+            unavailable.missing.is_empty(),
+            "revoked and disabled nodes are not online coverage"
+        );
+
+        let s = json!({"runs": [run()], "jobs": [asking(Some("codex"), request.clone())], "workers": [browser]});
+        let view = fixture::view(&s);
+        let unserved = computer_use_unserved(&view, &config, fixture::now(), "run-1").unwrap();
+        assert_eq!(
+            (unserved.step_id.as_str(), unserved.harness.as_str(), unserved.level),
+            ("job-1", "codex", kordlet_types::link::ComputerUseLevel::Desktop)
+        );
+        assert_eq!(
+            unserved.missing,
+            [ComputerUseMissing {
+                worker_id: "browser".into(),
+                machine: "browser-host".into(),
+                reason: "Codex has no checked Desktop level on this machine".into(),
+            }]
+        );
+        let mut held = asking(Some("codex"), request.clone());
+        held["recovery_not_before"] = json!((NOW + 60) as f64);
+        held["computer_use_wait"] = json!({"until": (NOW + 60) as f64, "worker_id": "browser"});
+        let s = json!({"runs": [run()], "jobs": [held], "workers": [worker("browser", &["codex"])]});
+        assert_eq!(
+            computer_use_unserved(&fixture::view(&s), &config, fixture::now(), "run-1"),
+            None,
+            "a step held for app approvals waits for the owner, not for a machine"
+        );
+
+        // No Claude machine: the fallback moves the step to Codex only on a machine that covers it with Codex.
+        let unchecked = checked("codex-node", &["codex"], &[], "desktop", settle.clone());
+        let s = json!({"runs": [run()], "jobs": [asking(Some("claude"), request.clone())], "workers": [unchecked]});
+        assert!(fallback(&fixture::view(&s), &config, "job-1").is_none());
+        let codex = checked("codex-node", &["codex"], &["codex"], "desktop", settle);
+        let s = json!({"runs": [run()], "jobs": [asking(Some("claude"), request.clone())], "workers": [codex]});
+        let change = fallback(&fixture::view(&s), &config, "job-1").unwrap();
+        let doc = change.step.to_v1();
+        assert_eq!(
+            (&doc["harness"], &doc["computer_use_request"], &doc["computer_use"]),
+            (&json!("codex"), &request, &json!(true))
+        );
     }
 }

@@ -109,6 +109,32 @@ pub fn clean_computer_use(report: Option<&Value>, harnesses: &[&str], now_s: i64
         .collect()
 }
 
+/// COMPUTER-USE-REQUEST-01: a worker's report of how it settles a step's computer-use request before a session
+/// starts, cleaned for storage: `{"<harness>": {"apps": bool, "sites": bool}}`. Not an object is empty; only the
+/// worker's own `harnesses`, never `paseo`, at most [`kordlet_types::link::COMPUTER_USE_MAX_HARNESSES`]; an entry that
+/// is not an object, has another key, or a value that is not a boolean is dropped (a missing one is `false`).
+pub fn clean_computer_use_settle(report: Option<&Value>, harnesses: &[&str]) -> Map<String, Value> {
+    let Some(Value::Object(map)) = report else {
+        return Map::new();
+    };
+    map.iter()
+        .filter(|(harness, _)| harness.as_str() != "paseo" && harnesses.contains(&harness.as_str()))
+        .filter_map(|(harness, entry)| {
+            let entry = entry.as_object()?;
+            if entry.keys().any(|k| k != "apps" && k != "sites") {
+                return None;
+            }
+            let flag = |k: &str| match entry.get(k) {
+                None => Some(false),
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => None,
+            };
+            Some((harness.clone(), json!({"apps": flag("apps")?, "sites": flag("sites")?})))
+        })
+        .take(kordlet_types::link::COMPUTER_USE_MAX_HARNESSES)
+        .collect()
+}
+
 /// COMPUTER-USE-01: what the controller reads from one stored entry at `now_s`: the entry itself, except that a level
 /// above none whose `verified_at` is older than [`kordlet_types::link::COMPUTER_USE_STALE_S`] reads as none with the
 /// reason [`COMPUTER_USE_STALE`], and anything that does not read as a cleaned entry reads as none (malformed). No
@@ -332,6 +358,17 @@ pub(crate) fn register_with(
         worker.insert(
             kordlet_types::link::COMPUTER_USE_KEY.into(),
             Value::Object(computer_use),
+        );
+    }
+    // COMPUTER-USE-REQUEST-01: how the worker settles computer-use requests per harness, cleaned; a worker that says
+    // nothing (an older one) keeps no key and never receives a step that asks for computer use.
+    if body.contains_key(kordlet_types::link::COMPUTER_USE_SETTLE_KEY) {
+        worker.insert(
+            kordlet_types::link::COMPUTER_USE_SETTLE_KEY.into(),
+            Value::Object(clean_computer_use_settle(
+                body.get(kordlet_types::link::COMPUTER_USE_SETTLE_KEY),
+                &harness_names,
+            )),
         );
     }
     if let Some(node) = ctx.view.node(&worker_id) {
@@ -614,6 +651,51 @@ mod tests {
         let decision = reg(&mut w, with("computer_use", json!(["desktop"]))).unwrap();
         let Reply::V1(reply) = &decision.reply else { panic!() };
         assert_eq!(reply["worker"]["computer_use"], json!({}));
+    }
+
+    // COMPUTER-USE-REQUEST-01: a registration keeps how the worker settles computer-use requests per harness, cleaned:
+    // only its own harnesses, never Paseo, booleans only (a missing one is false; anything else drops the entry). A
+    // worker that says nothing keeps no key, so it never receives a step that asks for computer use.
+    #[test]
+    fn registration_keeps_a_cleaned_computer_use_settle_report() {
+        let mut w = World::new();
+        let body = with(
+            "computer_use_settle",
+            json!({"codex": {"apps": true, "sites": false}, "claude": {"apps": true},
+                "omp": {"apps": true, "sites": true}, "paseo": {"apps": true, "sites": true}}),
+        );
+        let decision = reg(&mut w, body).unwrap();
+        let Reply::V1(reply) = &decision.reply else { panic!() };
+        assert_eq!(
+            reply["worker"]["computer_use_settle"],
+            json!({"codex": {"apps": true, "sites": false}}),
+            "only the harnesses the worker offers"
+        );
+        let decision = reg(&mut w, base()).unwrap();
+        let Reply::V1(reply) = &decision.reply else { panic!() };
+        assert!(reply["worker"].get("computer_use_settle").is_none());
+        let harnesses = ["codex", "claude", "paseo"];
+        for (report, kept) in [
+            (json!("yes"), json!({})),
+            (json!({"codex": true}), json!({})),
+            (json!({"codex": {"apps": "true"}}), json!({})),
+            (json!({"codex": {"apps": true, "desktop": true}}), json!({})),
+            (json!({"codex": {}}), json!({"codex": {"apps": false, "sites": false}})),
+            (json!({"paseo": {"apps": true}}), json!({})),
+        ] {
+            assert_eq!(
+                Value::Object(clean_computer_use_settle(Some(&report), &harnesses)),
+                kept,
+                "{report}"
+            );
+        }
+        let many: Map<String, Value> = (0..12).map(|i| (format!("h{i}"), json!({"apps": true}))).collect();
+        let names: Vec<String> = (0..12).map(|i| format!("h{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(
+            clean_computer_use_settle(Some(&Value::Object(many)), &names).len(),
+            kordlet_types::link::COMPUTER_USE_MAX_HARNESSES
+        );
     }
 
     // COMPUTER-USE-01: a malformed entry never refuses the registration; it reads as none with a plain reason.

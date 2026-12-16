@@ -48,3 +48,14 @@ test("a target with a line break cannot forge the controller's words", () => {
 test("tier 3 and 4 need a passkey", () => {
   assert.deepEqual(["T0", "T1", "T2", "T3", "T4"].map(needsPasskey), [false, false, false, true, true]);
 });
+
+test("a computer-use approval's note follows the line derived from its effect type", async () => {
+  const { APPROVALS } = await import("../../tests/fixtures/computer-use.js");
+  assert.deepEqual(splitPreview(APPROVALS.app), {
+    derived: "T2 computer_use.app on machine:w-studio",
+    note: "“Fill in the expense report” asks to use Notes on studio",
+  });
+  assert.equal(splitPreview(APPROVALS.request).derived, "T2 computer_use.request on card:card-cu");
+  // Another kind may not borrow the computer-use effect type's line.
+  assert.equal(splitPreview({ ...APPROVALS.app, kind: "deploy.run" }).derived, null);
+});

@@ -10,6 +10,7 @@
 // those stops are at its top.
 
 import { approveAction, type ApproveAction } from "../approvals/policy.ts";
+import { appApprovalItem, requestApprovalItem } from "../computerUse/model.ts";
 import { pendingPreferences, preferenceWords } from "../../../../web/core/preferences.js";
 import { defaultLine, digestSection, stopButtons } from "../../../../web/core/stops.js";
 
@@ -18,6 +19,8 @@ export interface InboxItem {
   id: string;
   title: string;
   why: string;
+  /** Exact computer-use approval entries, rendered individually so punctuation in an app name stays in that entry. */
+  scope?: { level: string; apps: string[]; sites: string[] };
   /**
    * What tells this time the work waits apart from an earlier one at the same place: the stop's own id (a new stop
    * each time), the blocked step with its attempt and the time the run blocked, the approval's id, or the
@@ -29,6 +32,9 @@ export interface InboxItem {
     | { kind: "stop"; stopId: string; actionId: string; label: string }
     | { kind: "retry"; runId: string; jobId: string }
     | { kind: "approve"; approvalId: string; tier: string; how: ApproveAction }
+    // An app a card's step asks to use on a machine (COMPUTER-USE-REQUEST-01): Approve once is the primary button;
+    // "Approve and allow on <machine>" and Decline are its `more`, all on the machine's decide route.
+    | { kind: "app"; approvalId: string; workerId: string; machine: string; unlocked: boolean }
     | { kind: "confirm"; preferenceId: string; unlocked: boolean };
   /** A stop's other buttons (Retry, Cancel), each acting through the stop's act route with its own action id. */
   more?: { actionId: string; label: string }[];
@@ -131,10 +137,25 @@ export function inboxItems(
   for (const ap of Array.isArray(a.approvals) ? (a.approvals as Record<string, any>[]) : []) {
     const id = str(ap.id);
     if (!id) continue;
+    const app = appApprovalItem(ap);
+    if (app) {
+      const [, ...others] = app.choices;
+      out.push({
+        id: `approval-${id}`,
+        title: `Computer use: ${app.facts.app} on ${app.facts.machine}`,
+        why: app.facts.text,
+        occurrence: id,
+        action: { kind: "app", approvalId: id, workerId: app.facts.workerId, machine: app.facts.machine, unlocked },
+        more: others.map((c) => ({ actionId: c.id, label: c.label })),
+      });
+      continue;
+    }
+    const request = requestApprovalItem(ap);
     out.push({
       id: `approval-${id}`,
-      title: `${str(ap.tier)} ${str(ap.kind)} on ${(Array.isArray(ap.targets) ? ap.targets : []).join(", ")}`,
-      why: str(ap.subject),
+      title: request?.title ?? `${str(ap.tier)} ${str(ap.kind)} on ${(Array.isArray(ap.targets) ? ap.targets : []).join(", ")}`,
+      why: request?.why ?? str(ap.subject),
+      ...(request?.scope ? { scope: request.scope } : {}),
       occurrence: id,
       action: { kind: "approve", approvalId: id, tier: str(ap.tier), how: approveAction(str(ap.tier), unlocked, base, id) },
     });
@@ -182,11 +203,13 @@ export function buttonLabel(item: InboxItem): string {
       }[item.action.how.kind];
     case "confirm":
       return item.action.unlocked ? "Confirm" : "Unlock to confirm";
+    case "app":
+      return item.action.unlocked ? "Approve once" : "Unlock to approve";
   }
 }
 
 /** Whether an item's button cannot be tapped on this device as it is. */
 export function needsUnlock(item: InboxItem): boolean {
   const a = item.action;
-  return (a.kind === "approve" && a.how.kind === "unlock") || (a.kind === "confirm" && !a.unlocked);
+  return (a.kind === "approve" && a.how.kind === "unlock") || ((a.kind === "confirm" || a.kind === "app") && !a.unlocked);
 }

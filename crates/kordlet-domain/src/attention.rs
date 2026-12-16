@@ -903,6 +903,50 @@ fn unserved(waiting: &crate::sched::fallback::Unserved) -> Value {
         "actions": actions.into_iter().map(Value::Object).collect::<Vec<_>>()})
 }
 
+/// COMPUTER-USE-REQUEST-01: what the card's computer use needs from the owner, from the public card's `computer_use`:
+/// a step no machine covers (`waiting.reason` `no_coverage`, or the machines it was kept off), app approvals a step
+/// waits for, or a request waiting for the owner's approval. `None` when nothing waits.
+fn computer_use(card: &Value) -> Option<Value> {
+    let cu = card.get("computer_use")?;
+    let waiting = cu.get("waiting").filter(|w| w.is_object());
+    if let Some(waiting) = waiting {
+        let message = first(text(waiting, "message"), 320);
+        let job_id = waiting.get("job_id").cloned().unwrap_or(Value::Null);
+        let names = string_list(waiting.get("names")).join(", ");
+        return Some(match text(waiting, "reason") {
+            "apps_pending" => json!({"level": "warning", "title": "Waiting for your approval to use apps",
+                "explanation": format!("{message}. Approve or decline in Approvals; the step starts once they are settled."),
+                "job_id": job_id,
+                "actions": [Value::Object(primary(client(action("open-approvals", "Review approvals"), "open-approvals"), true))]}),
+            "app_declined" => json!({"level": "warning",
+                "title": if names.is_empty() { "You declined an app".to_string() } else { format!("You declined {names}") },
+                "explanation": format!("{message}, but no other machine can take it yet. Allow the app on a machine in Machines, or change what the task asks for in Edit task."),
+                "job_id": job_id,
+                "actions": [Value::Object(primary(client(action("open-machines", "Check machines"), "open-machines"), true)),
+                    Value::Object(client(action("edit", "Edit task"), "edit-task"))]}),
+            "cannot_settle" => json!({"level": "warning", "title": "No machine can approve what this task lists",
+                "explanation": format!("{message}, and no other machine can take it. Change what the task asks for in Edit task, or check the agents in Machines."),
+                "job_id": job_id,
+                "actions": [Value::Object(primary(client(action("open-machines", "Check machines"), "open-machines"), true)),
+                    Value::Object(client(action("edit", "Edit task"), "edit-task"))]}),
+            _ => json!({"level": "warning", "title": "No machine can use the computer for this task",
+                "explanation": message,
+                "job_id": job_id,
+                "actions": [Value::Object(primary(client(action("open-machines", "Check machines"), "open-machines"), true))]}),
+        });
+    }
+    let pending = cu.get("pending").filter(|p| p.is_object())?;
+    let level = match text(pending, "level") {
+        "desktop" => "Desktop",
+        "browser" => "Browser",
+        _ => "no",
+    };
+    Some(json!({"level": "info", "title": "Computer use waits for your approval",
+        "explanation": format!("{} asked for {level} computer use for this task. Nothing uses the computer until you approve it in Approvals.",
+            first(text(pending, "requested_by"), 80)),
+        "actions": [Value::Object(primary(client(action("open-approvals", "Review approvals"), "open-approvals"), true))]}))
+}
+
 /// v1 `ci_recovery.stopped_by_moved_destination(run, job)`: a merge that stopped, before anything was pushed,
 /// because its destination had moved. Pure, so it is kept here as v1 keeps the call.
 pub fn stopped_by_moved_destination(run: &Run, job: &Step) -> bool {
@@ -1025,7 +1069,8 @@ pub fn for_card(
         }
         return run
             .and_then(|run| crate::sched::fallback::unserved_step(view, config, now, run.id()))
-            .map(|waiting| unserved(&waiting));
+            .map(|waiting| unserved(&waiting))
+            .or_else(|| computer_use(card));
     };
     let jobs = view.steps_of_run(run.id());
     let advice = retry_advice(view, config, run, now);
@@ -2238,5 +2283,76 @@ mod tests {
         assert_eq!(round_half_even(3.5), 4);
         assert_eq!(round_half_even(12.5), 12);
         assert_eq!(round_half_even(1799.6), 1800);
+    }
+
+    // COMPUTER-USE-REQUEST-01: a card whose computer use waits shows why and where the owner acts: no machine covers
+    // it (Machines), app approvals wait (Approvals), an app was declined or an agent cannot settle the lists (Machines
+    // and Edit task), or the request itself waits for the owner's approval. Nothing waiting, nothing shown.
+    #[test]
+    fn a_cards_computer_use_wait_is_shown_with_where_the_owner_acts() {
+        let view = MemView::new();
+        let none = |_: &dyn View, _: &Config, _: &Run, _: TsUs| json!({"available": false});
+        let shown = |cu: Value| {
+            let card = json!({"id": "card-1", "lane": "plan", "computer_use": cu});
+            for_card(&view, &Config::default(), &card, None, TsUs(0), &none)
+        };
+        let waiting = |reason: &str, names: Value| {
+            json!({"state": "pending", "pending": null, "waiting": {"reason": reason, "names": names,
+                "message": "Waiting for your approval to use Safari on host-a", "job_id": "job-1"}})
+        };
+        let first_action = |a: &Value| a["actions"][0]["client"].clone();
+        let a = shown(waiting("no_coverage", json!([]))).unwrap();
+        assert_eq!(
+            (&a["title"], &a["job_id"], first_action(&a)),
+            (
+                &json!("No machine can use the computer for this task"),
+                &json!("job-1"),
+                json!("open-machines")
+            )
+        );
+        let a = shown(waiting("apps_pending", json!(["Safari"]))).unwrap();
+        assert_eq!(
+            (&a["title"], first_action(&a)),
+            (&json!("Waiting for your approval to use apps"), json!("open-approvals"))
+        );
+        assert!(
+            a["explanation"]
+                .as_str()
+                .unwrap()
+                .starts_with("Waiting for your approval to use Safari on host-a.")
+        );
+        let a = shown(waiting("app_declined", json!(["Safari"]))).unwrap();
+        assert_eq!(
+            (&a["title"], first_action(&a), &a["actions"][1]["client"]),
+            (
+                &json!("You declined Safari"),
+                json!("open-machines"),
+                &json!("edit-task")
+            )
+        );
+        let a = shown(waiting("cannot_settle", json!(["example.com"]))).unwrap();
+        assert_eq!(a["title"], json!("No machine can approve what this task lists"));
+        let a = shown(json!({"state": "pending", "waiting": null,
+            "pending": {"level": "desktop", "requested_by": "brain:b"}}))
+        .unwrap();
+        assert_eq!(
+            (&a["level"], &a["title"], first_action(&a)),
+            (
+                &json!("info"),
+                &json!("Computer use waits for your approval"),
+                json!("open-approvals")
+            )
+        );
+        assert!(
+            a["explanation"]
+                .as_str()
+                .unwrap()
+                .starts_with("brain:b asked for Desktop computer use")
+        );
+        assert_eq!(
+            shown(json!({"state": "in_force", "waiting": null, "pending": null})),
+            None
+        );
+        assert_eq!(shown(Value::Null), None);
     }
 }

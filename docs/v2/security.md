@@ -56,10 +56,9 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   worker's OS user can, push included.
 - **The screen is the owner's unless they are away or lend it (SCREEN-GUARD-01).** Every session starts with screen
   control off through its own per-session flags (Codex's computer-use, browser-use and in-app-browser features and
-  its bundled computer-use plugin disabled; Claude Code without Chrome), unless its step is granted computer use (a
-  card's `computer_use: true`, copied to the steps it queues) and the session holds its machine display's screen
-  lease, one per display, taken before the session starts and released when it ends, is cancelled or crashes, or the
-  worker restarts. The worker grants the lease only while the console is unlocked and the owner's hardware input has
+  its bundled computer-use plugin disabled; Claude Code without Chrome), unless its step is granted computer use (by
+  its card's request, below) and the session holds its machine display's screen lease, one per display, taken before
+  the session starts and released when it ends, is cancelled or crashes, or the worker restarts. The worker grants the lease only while the console is unlocked and the owner's hardware input has
   been idle for at least the machine's threshold (600 s unless the owner set 60 to 86400 s) or the owner lent the
   screen (until a time at most 7 days ahead, or until taken back); a locked screen is never used, lent or not, and a
   machine that cannot read its console state or idle time grants nothing. Real input during a session stops its
@@ -82,6 +81,42 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   granted computer use is refused on Paseo before startup (use a directly supervised Codex, Claude Code or omp
   harness for it), and a Paseo session not granted computer use runs under the daemon's own configuration, as before
   the screen guard; keep screen control disabled in the Paseo daemon to keep the screen the owner's.
+- **A step is granted computer use only by its card's request in force (COMPUTER-USE-REQUEST-01).** A card's request
+  names a level (`none`, `browser` or `desktop`) and the macOS apps (desktop only) and sites its sessions may use; a
+  step's older `computer_use: true` without a structured request reads as desktop with no apps and no sites. A
+  malformed structured request or explicit `none` grants nothing. The request in force is copied to every
+  step the card's run queues but a merge or a deploy, which drive no screen. Such a step goes only to a machine whose
+  agent has a checked level that covers it (stale, missing or malformed reports cover nothing), never to Paseo, and
+  only to a worker that understands request settlement. Trusted command steps without an agent still settle app
+  approvals before running commands; they have no agent level or CLI home. An agent session gets only the requested
+  level's flags turned on; every other level's stay off (a browser request keeps
+  desktop control off), and the screen lease above is still needed.
+- **The owner settles every request and every app before a session starts (COMPUTER-USE-REQUEST-01).** The owner's own
+  request is in force at once. A request set or changed by anyone else (a brain, an MCP participant, a hub principal)
+  grants nothing: it waits as a tier 2 approval of kind `computer_use_request` in the approvals inbox, and comes into
+  force only when the owner approves exactly that level, app list and site list; any later change needs approval
+  again, and a declined or expired one is dropped. Each machine has an app allow-list that only the owner sets
+  (`POST /api/v2/machines/<worker>/apps`, owner only, journaled as `system.machine_apps`); no worker, brain, MCP
+  participant or hub principal can change it. An app the request lists that is not on the machine's allow-list needs
+  the owner's approval for that card on that machine before the session starts (kind `computer_use_app`: Approve once,
+  Approve and allow on this machine, or Decline). Meanwhile the step goes back to the queue without taking the screen
+  lease and without spending an attempt, held up to an hour and given back as soon as the owner decides; a declined app
+  sends it to another machine. Settlement precedes reservation commands, Git and preflight. The approved apps and
+  sites replace earlier grant lists exactly in the session's private CLI home, including empty lists, before the screen
+  lease is taken; they never change the shared `~/.codex` or `~/.claude`. An agent that cannot approve a listed app or
+  site ahead of time is refused before anything starts, and that machine is not offered the step again; none of the built-in agents can today (see
+  [Providers](providers.md#computer-use-requests)), so they take only requests that list no apps and no sites. Inside
+  the session, supported computer-use permission requests are matched against the request. The current driver handles
+  Claude in Chrome navigation prompts: when the request lists sites, an unlisted site is declined, noted in the
+  transcript and recorded on the card (`card.computer_use_noted`); a request that lists none limits no site. The
+  session goes on, and nothing waits for the owner on the screen. A changed or revoked request reaches every step of
+  the card's run but merges and deploys, whatever its status, so a retried or requeued step never runs with the old
+  one; a session already running keeps what it started with, and a worker whose claim no longer matches the
+  controller's request starts nothing (`request_changed`). Whether a worker's
+  agent can approve apps and sites ahead of time (`computer_use_settle`) is the worker's own
+  claim, checked for shape only: the controller routes by it, but an app is still used only after the owner's
+  approval or under the owner's allow-list, and a worker that could not write a session's approvals stops claiming it
+  for that agent.
 - **A private CLI home per confined session.** Under Kordlet's OS profile a session never runs its CLI in the
   CLI's shared home (`~/.claude`, `~/.claude.json`, `~/.codex`): what a session could write there (hooks, settings,
   MCP servers, a notify command, instructions) a later unconfined session, or the owner's own sessions, would run,

@@ -44,6 +44,11 @@ exec = ["ssh.exec", "host.exec", "vm.guest_exec"]
 "repository.make_public" = "T4"
 "payment.make" = "T4"
 
+# COMPUTER-USE-REQUEST-01: the owner's approval of a card's computer-use request that a brain, an MCP participant or a
+# hub principal set or changed, and of one app a card's step may drive on one machine. The owner taps; nothing else.
+"computer_use.request" = "T2"
+"computer_use.app" = "T2"
+
 # A workflow template's approval phase (WorkflowTemplates): the phase names its own tier, never below this.
 "workflow.gate" = "T1"
 

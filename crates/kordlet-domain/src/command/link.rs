@@ -506,6 +506,21 @@ pub(crate) fn computer_use_absorb(ctx: &Ctx<'_>, worker_id: &str, telemetry: &Va
             set.insert(COMPUTER_USE_KEY.into(), cleaned);
         }
     }
+    // COMPUTER-USE-REQUEST-01: how the worker settles computer-use requests per harness, cleaned the same way as at
+    // registration; a beat without the key changes nothing.
+    if let Some(report) = telemetry.get(kordlet_types::link::COMPUTER_USE_SETTLE_KEY) {
+        let harnesses: Vec<&str> = doc
+            .get("harnesses")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let cleaned = Value::Object(crate::worker_reg::clean_computer_use_settle(Some(report), &harnesses));
+        if doc.get(kordlet_types::link::COMPUTER_USE_SETTLE_KEY) != Some(&cleaned) {
+            set.insert(kordlet_types::link::COMPUTER_USE_SETTLE_KEY.into(), cleaned);
+        }
+    }
     if set.is_empty() {
         return (Vec::new(), handled);
     }
@@ -1110,6 +1125,38 @@ mod tests {
         assert_eq!(malformed.len(), 1);
         let stored = crate::entities::run::V1Entity::to_v1(&view.worker("w1").unwrap());
         assert_eq!(stored["computer_use"]["codex"]["level"], "none");
+    }
+
+    // COMPUTER-USE-REQUEST-01: a beat's report of how the worker settles computer-use requests is cleaned as at
+    // registration and journaled only when it changes; a beat without it changes nothing.
+    #[test]
+    fn a_beat_absorbs_the_computer_use_settle_report_and_journals_only_a_change() {
+        let flags = Flags::from_iter([Flag::LinkV2]);
+        let mut view = world();
+        let report = json!({"computer_use_settle": {"codex": {"apps": true, "sites": true},
+            "paseo": {"apps": true}, "claude": {"apps": true}}});
+        let events = beat_into(&mut view, &flags, 1, report.clone());
+        assert_eq!(events.len(), 1);
+        let stored = crate::entities::run::V1Entity::to_v1(&view.worker("w1").unwrap());
+        assert_eq!(
+            stored["computer_use_settle"],
+            json!({"codex": {"apps": true, "sites": true}})
+        );
+        assert!(beat_into(&mut view, &flags, 2, report).is_empty());
+        assert!(beat_into(&mut view, &flags, 3, json!({"free_slots": 1})).is_empty());
+        let events = beat_into(
+            &mut view,
+            &flags,
+            4,
+            json!({"computer_use_settle": {"codex": {"apps": 1}}}),
+        );
+        assert_eq!(events.len(), 1);
+        let stored = crate::entities::run::V1Entity::to_v1(&view.worker("w1").unwrap());
+        assert_eq!(
+            stored["computer_use_settle"],
+            json!({}),
+            "a malformed entry settles nothing"
+        );
     }
 
     // COMPUTER-USE-01: the beat answer carries the owner's pending "Check again" revision to the worker named, until

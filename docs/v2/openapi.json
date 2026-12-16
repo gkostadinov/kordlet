@@ -132,10 +132,123 @@
         ],
         "type": "object"
       },
+      "CardComputerUse": {
+        "additionalProperties": false,
+        "description": "`POST /api/v2/cards/<id>/computer-use` (and `computer_use` of [`CardCreate`]): what a card asks for. The owner's\nis in force at once; a brain's or an MCP participant's waits for the owner's approval.",
+        "properties": {
+          "apps": {
+            "default": [],
+            "description": "macOS app names or bundle ids, at most 12, desktop only.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "level": {
+            "description": "`none`, `browser` or `desktop`.",
+            "type": "string"
+          },
+          "sites": {
+            "default": [],
+            "description": "Origins (`https://example.com`) or host patterns (`example.com`, `*.example.com`), at most 12.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "level",
+          "apps",
+          "sites"
+        ],
+        "type": "object"
+      },
+      "CardComputerUseView": {
+        "description": "COMPUTER-USE-REQUEST-01: a card's computer use as the board shows it.",
+        "properties": {
+          "app_approvals": {
+            "default": [],
+            "description": "The app approvals of the card, one per machine and app.",
+            "items": {
+              "$ref": "#/components/schemas/ComputerUseAppApproval"
+            },
+            "type": "array"
+          },
+          "notes": {
+            "default": [],
+            "description": "What its sessions declined because the request does not list it, newest last.",
+            "items": {
+              "$ref": "#/components/schemas/ComputerUseNote"
+            },
+            "type": "array"
+          },
+          "pending": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ComputerUsePending"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A request a brain, an MCP participant or a hub principal set, waiting for the owner; it grants nothing."
+          },
+          "request": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ComputerUseInForce"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The request in force (the owner's own, or one the owner approved); `null` when the card asks for none."
+          },
+          "state": {
+            "description": "`pending` whenever something waits (a request for the owner's approval, app approvals, or a machine that\ncovers the request), `in_force` when a request above none is in force, else `none`.",
+            "type": "string"
+          },
+          "waiting": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ComputerUseWaiting"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "What the card's first queued computer-use step waits for, if anything."
+          }
+        },
+        "required": [
+          "request",
+          "state",
+          "pending",
+          "app_approvals",
+          "waiting",
+          "notes"
+        ],
+        "type": "object"
+      },
       "CardCreate": {
         "additionalProperties": false,
         "description": "`POST /api/v2/cards`.",
         "properties": {
+          "computer_use": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CardComputerUse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "COMPUTER-USE-REQUEST-01: what the card asks for; the owner's is in force at creation."
+          },
           "description": {
             "description": "What the card asks for, 1–20000 characters.",
             "type": "string"
@@ -197,6 +310,18 @@
               "$ref": "#/components/schemas/CardAttachment"
             },
             "type": "array"
+          },
+          "computer_use": {
+            "$ref": "#/components/schemas/CardComputerUseView",
+            "default": {
+              "app_approvals": [],
+              "notes": [],
+              "pending": null,
+              "request": null,
+              "state": "none",
+              "waiting": null
+            },
+            "description": "COMPUTER-USE-REQUEST-01: what the card asks for, what waits for the owner and what its sessions declined."
           },
           "created_at": {
             "type": "string"
@@ -269,7 +394,8 @@
           "lane",
           "revision",
           "created_at",
-          "updated_at"
+          "updated_at",
+          "computer_use"
         ],
         "type": "object"
       },
@@ -300,6 +426,252 @@
         },
         "required": [
           "items"
+        ],
+        "type": "object"
+      },
+      "ComputerUseAppApproval": {
+        "description": "One app a card's steps may drive on one machine, as the owner decided it.",
+        "properties": {
+          "app": {
+            "type": "string"
+          },
+          "approval_id": {
+            "type": "string"
+          },
+          "machine": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`pending`, `approved` or `declined`.",
+            "type": "string"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "app",
+          "worker_id",
+          "machine",
+          "state",
+          "approval_id"
+        ],
+        "type": "object"
+      },
+      "ComputerUseInForce": {
+        "description": "The computer-use request in force on a card.",
+        "properties": {
+          "apps": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "level": {
+            "description": "`browser` or `desktop`.",
+            "type": "string"
+          },
+          "set_at": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "set_by": {
+            "default": null,
+            "description": "`owner`, or the requester whose request the owner approved.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sites": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "level",
+          "apps",
+          "sites",
+          "set_by",
+          "set_at"
+        ],
+        "type": "object"
+      },
+      "ComputerUseMissing": {
+        "description": "One machine that does not cover a computer-use step, and why.",
+        "properties": {
+          "machine": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id",
+          "machine",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "ComputerUseNote": {
+        "description": "An app or site a session declined because the card's request does not list it.",
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`app` or `site`.",
+            "type": "string"
+          },
+          "machine": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "stage": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "job_id",
+          "stage",
+          "worker_id",
+          "machine",
+          "kind",
+          "name"
+        ],
+        "type": "object"
+      },
+      "ComputerUsePending": {
+        "description": "A computer-use request waiting for the owner's approval.",
+        "properties": {
+          "approval_id": {
+            "type": "string"
+          },
+          "apps": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "level": {
+            "description": "`none`, `browser` or `desktop`.",
+            "type": "string"
+          },
+          "requested_at": {
+            "type": "string"
+          },
+          "requested_by": {
+            "type": "string"
+          },
+          "sites": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "level",
+          "apps",
+          "sites",
+          "requested_by",
+          "requested_at",
+          "approval_id"
+        ],
+        "type": "object"
+      },
+      "ComputerUseWaiting": {
+        "description": "What a card's computer-use step waits for.",
+        "properties": {
+          "harness": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "level": {
+            "description": "`browser` or `desktop`.",
+            "type": "string"
+          },
+          "message": {
+            "description": "The controller's sentence for the owner.",
+            "type": "string"
+          },
+          "missing": {
+            "default": [],
+            "description": "Each online machine of the project and why it does not cover the step.",
+            "items": {
+              "$ref": "#/components/schemas/ComputerUseMissing"
+            },
+            "type": "array"
+          },
+          "names": {
+            "default": [],
+            "description": "The apps or sites it is about.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "`no_coverage`, `apps_pending`, `app_declined` or `cannot_settle`.",
+            "type": "string"
+          },
+          "stage": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "reason",
+          "message",
+          "job_id",
+          "stage",
+          "harness",
+          "level",
+          "names",
+          "missing"
         ],
         "type": "object"
       },
@@ -1303,6 +1675,71 @@
               }
             },
             "description": "The card with the file pinned or unpinned"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The v2 error envelope"
+          }
+        }
+      }
+    },
+    "/api/v2/cards/{id}/computer-use": {
+      "post": {
+        "description": "The owner's request is in force at once; a brain token's waits for the owner's approval.",
+        "operationId": "setCardComputerUse",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Origin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CardComputerUse"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CardView"
+                }
+              }
+            },
+            "description": "The card with its computer use"
           },
           "default": {
             "content": {

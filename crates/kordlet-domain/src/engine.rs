@@ -575,6 +575,25 @@ fn refuse_wrong_actor(command: &Command, actor: &str) -> Result<(), Rejection> {
             ))
         };
     }
+    // COMPUTER-USE-REQUEST-01: a card's computer-use request is set as its submitter, never as another (the owner's is
+    // in force at once, anyone else's waits for the owner).
+    if let Command::Card(command::card::Cmd::SetComputerUse { by, .. }) = command {
+        return if by == actor {
+            Ok(())
+        } else {
+            Err(Rejection::Forbidden(
+                "A computer-use request is set only as its submitter".to_string(),
+            ))
+        };
+    }
+    if let Command::Card(command::card::Cmd::Create { body, actor: named, .. }) = command
+        && body.contains_key("computer_use")
+        && named != actor
+    {
+        return Err(Rejection::Forbidden(
+            "A computer-use request is set only as its submitter".to_string(),
+        ));
+    }
     // A model call is queued by the eval role or the controller's own clients, each under its own name.
     if let Command::System(Cmd::QueueModelCall { body }) = command {
         let requester = body.get("requester").and_then(serde_json::Value::as_str);
@@ -617,6 +636,13 @@ fn refuse_wrong_actor(command: &Command, actor: &str) -> Result<(), Rejection> {
             command::system::OWNER_ACTOR,
             "Only the owner asks a machine to check computer use again",
         ),
+        Command::System(Cmd::SetMachineApps { .. }) => (
+            command::system::OWNER_ACTOR,
+            "Only the owner sets the apps agents may use on a machine",
+        ),
+        Command::System(Cmd::DecideComputerUseApp { .. }) => {
+            (command::system::OWNER_ACTOR, "Only the owner decides an app approval")
+        }
         Command::Hub(command::hub::Cmd::ReopenAdoption { .. }) => (
             command::system::OWNER_ACTOR,
             "Only the owner reopens the hub's adoption window",

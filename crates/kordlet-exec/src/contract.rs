@@ -79,6 +79,12 @@ pub fn default_readiness(view: &InstanceView) -> Readiness {
     Readiness::NotReady(why.to_string())
 }
 
+/// COMPUTER-USE-REQUEST-01: the tool of an approval request (`crate::events::PermissionRequest`) a driver emits when it
+/// declined, in a session granted computer use, a site the card's request does not list; its input is the site.
+pub const SITE_NOTE_TOOL: &str = "computer_use.site";
+/// COMPUTER-USE-REQUEST-01: the same for an app the request does not list; its input is the app.
+pub const APP_NOTE_TOOL: &str = "computer_use.app";
+
 /// What to start.
 #[derive(Debug, Clone)]
 pub struct SessionSpec {
@@ -112,6 +118,12 @@ pub struct SessionSpec {
     /// provider's screen and browser control on; otherwise every driver starts the session with it off, through
     /// flags of this session only, or refuses the session where it cannot (`crate::registry::CliSpec::screen_features`).
     pub computer_use: bool,
+    /// COMPUTER-USE-REQUEST-01: what the step asked for (its level, apps and sites), present for a session granted
+    /// computer use. A driver turns on only that level's flags and passes every other level's off flags
+    /// (`crate::registry::ComputerUseSpec::session_args`), and answers the session's in-session approval prompts for
+    /// apps and sites against its lists. `None` with `computer_use` (the owner's live check) leaves the provider's
+    /// screen control as its own configuration has it; ignored without `computer_use`.
+    pub computer_use_request: Option<kordlet_types::link::ComputerUseRequest>,
     /// The learning fields of the session (rule R9), filled by the caller with everything it knows and `Unknown`
     /// elsewhere. A driver emits it as `ExecEvent::SessionStarted` after filling what only it knows.
     pub start: SessionStart,
@@ -136,8 +148,27 @@ impl SessionSpec {
             checks: Vec::new(),
             machine_bypass: false,
             computer_use: false,
+            computer_use_request: None,
             start: unknown_start(),
         }
+    }
+
+    /// COMPUTER-USE-REQUEST-01: the level a session holding the screen lease was granted for its step's request;
+    /// `None` without the lease, without a request, or for a request of level none.
+    pub fn computer_use_level(&self) -> Option<kordlet_types::link::ComputerUseLevel> {
+        if !self.computer_use {
+            return None;
+        }
+        self.computer_use_request
+            .as_ref()
+            .filter(|r| !r.is_none())
+            .map(|r| r.level)
+    }
+
+    /// COMPUTER-USE-REQUEST-01: the policy a driver answers in-session app and site prompts with: the request of a
+    /// session granted computer use, else `None`.
+    pub fn computer_use_policy(&self) -> Option<&kordlet_types::link::ComputerUseRequest> {
+        self.computer_use_level().and(self.computer_use_request.as_ref())
     }
 }
 

@@ -12,6 +12,10 @@
 //! computer use and holds the screen lease: `--disable` for each screen feature the CLI knows and `-c
 //! plugins.<id>.enabled=false` for each screen plugin ([`screen_off`]). They follow the subcommand: the CLI takes
 //! both there as it takes them before it, and Kordlet's own readers find the subcommand first.
+//!
+//! COMPUTER-USE-REQUEST-01: a session granted computer use for a request turns on only the requested level and passes
+//! every other level's off flags ([`level_flags`], from `crate::registry::ComputerUseSpec::session_args`), in the same
+//! place.
 
 use std::path::Path;
 
@@ -43,6 +47,9 @@ pub struct ExecArgv<'a> {
     /// The screen features the installed CLI knows (`crate::probe::screen_features`); `None` takes every screen
     /// feature of the spec, which fails closed.
     pub screen_features: Option<&'a [String]>,
+    /// COMPUTER-USE-REQUEST-01: the flags of the requested level (`ComputerUseSpec::session_args`), passed only with
+    /// `computer_use`; empty for a grant without a request (the owner's live check).
+    pub level_args: &'a [String],
 }
 
 /// The sandbox mode a session of `stage` really runs in (a read-only stage stays read-only).
@@ -77,11 +84,60 @@ pub fn screen_off(cli: &CliSpec, computer_use: bool, known: Option<&[String]>, a
     flags
 }
 
-/// The flags that follow the program for the app-server transport: the subcommand, then [`screen_off`]'s flags. The
-/// app-server takes its sandbox, approvals, model and effort as thread and turn parameters.
-pub fn app_server(cli: &CliSpec, computer_use: bool, screen_features: Option<&[String]>) -> Vec<String> {
+/// COMPUTER-USE-REQUEST-01: the flags of a requested level in a session granted computer use: `level_args` as they
+/// are, but an off pair (`--disable <feature>`) for one of the spec's screen features the installed CLI does not list
+/// (`known`), which it would refuse to start on. Other known screen features and plugins are disabled; only the
+/// desktop level retains its checked computer-use plugin. Empty without `computer_use` or a structured level.
+pub fn level_flags(cli: &CliSpec, computer_use: bool, level_args: &[String], known: Option<&[String]>) -> Vec<String> {
+    if !computer_use || level_args.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < level_args.len() {
+        if level_args[i] == "--disable"
+            && let (Some(feature), Some(known)) = (level_args.get(i + 1), known)
+            && cli.screen_features.contains(feature)
+            && !known.contains(feature)
+        {
+            i += 2;
+            continue;
+        }
+        out.push(level_args[i].clone());
+        i += 1;
+    }
+    let enabled = |feature: &str| level_args.windows(2).any(|p| p[0] == "--enable" && p[1] == feature);
+    for feature in known.unwrap_or(&cli.screen_features) {
+        if cli.screen_features.contains(feature)
+            && !enabled(feature)
+            && !out.windows(2).any(|p| p[0] == "--disable" && p[1] == *feature)
+        {
+            out.extend(["--disable".into(), feature.clone()]);
+        }
+    }
+    // The pinned desktop check requires this plugin installed and enabled. Unified computer use includes desktop
+    // access, so browser-only requests must keep it off along with the other unrequested screen plugins.
+    for plugin in &cli.screen_plugins {
+        if enabled("computer_use") && plugin == "computer-use@openai-bundled" {
+            continue;
+        }
+        out.extend(["-c".into(), format!("plugins.{plugin}.enabled=false")]);
+    }
+    out
+}
+
+/// The flags that follow the program for the app-server transport: the subcommand, then [`screen_off`]'s flags, or a
+/// granted session's [`level_flags`]. The app-server takes its sandbox, approvals, model and effort as thread and turn
+/// parameters.
+pub fn app_server(
+    cli: &CliSpec,
+    computer_use: bool,
+    screen_features: Option<&[String]>,
+    level_args: &[String],
+) -> Vec<String> {
     let mut argv = vec!["app-server".to_string()];
     argv.extend(screen_off(cli, computer_use, screen_features, &[]));
+    argv.extend(level_flags(cli, computer_use, level_args, screen_features));
     argv
 }
 
@@ -184,6 +240,16 @@ pub fn exec(spec: &ExecArgv<'_>) -> Result<Vec<String>, ArgvError> {
         spec.screen_features,
         stage_features,
     ));
+    // COMPUTER-USE-REQUEST-01: a granted session's requested level; never in an isolated stage, whose own feature sets
+    // keep screen control off.
+    if !(evidence || brainstorm) {
+        argv.extend(level_flags(
+            spec.cli,
+            spec.computer_use,
+            spec.level_args,
+            spec.screen_features,
+        ));
+    }
     if let Some(model) = spec.model.filter(|m| !m.is_empty()) {
         argv.extend(["--model".into(), model.to_string()]);
     }
@@ -241,6 +307,7 @@ mod tests {
             machine_bypass: false,
             computer_use: false,
             screen_features: None,
+            level_args: &[],
         };
         f(&mut a);
         exec(&a).unwrap()
@@ -343,6 +410,7 @@ mod tests {
             machine_bypass: false,
             computer_use: false,
             screen_features: None,
+            level_args: &[],
         });
         assert!(refused.is_err());
     }
@@ -503,14 +571,94 @@ mod tests {
     fn the_app_server_starts_with_screen_control_off_unless_granted() {
         let spec = codex();
         let cli = spec.cli.as_ref().unwrap();
-        let off = app_server(cli, false, None);
+        let off = app_server(cli, false, None, &[]);
         let mut expected = vec!["app-server".to_string()];
         expected.extend(screen_pairs().into_iter().flatten());
         assert_eq!(off, expected);
-        assert_eq!(app_server(cli, true, None), ["app-server"]);
+        assert_eq!(app_server(cli, true, None, &[]), ["app-server"]);
         let listed = ["browser_use".to_string()];
-        let filtered = app_server(cli, false, Some(&listed));
+        let filtered = app_server(cli, false, Some(&listed), &[]);
         assert_eq!(&filtered[..3], ["app-server", "--disable", "browser_use"]);
         assert_eq!(filtered.iter().filter(|x| *x == "--disable").count(), 1);
+    }
+
+    // COMPUTER-USE-REQUEST-01: a browser request turns the browser on and keeps the desktop off; a desktop request the
+    // reverse; every unrequested screen feature and plugin stays off. A session without a request keeps today's
+    // off flags.
+    #[test]
+    fn a_requested_level_turns_on_only_that_level() {
+        use kordlet_types::link::ComputerUseLevel;
+        let spec = codex();
+        // The argv helper's spec lives in it, so the flags it is handed live for the test.
+        let browser: &'static [String] = spec.computer_use.session_args(ComputerUseLevel::Browser).leak();
+        let desktop: &'static [String] = spec.computer_use.session_args(ComputerUseLevel::Desktop).leak();
+        let pair = |a: &str, b: &str| [a.to_string(), b.to_string()];
+        for stage in ["implement", "plan", "review"] {
+            let b = argv(stage, |a| {
+                a.computer_use = true;
+                a.level_args = browser;
+            });
+            assert_eq!(count(&b, &pair("--enable", "browser_use")), 1, "{stage}: {b:?}");
+            assert_eq!(count(&b, &pair("--disable", "computer_use")), 1, "{stage}: {b:?}");
+            assert_eq!(count(&b, &pair("--enable", "computer_use")), 0);
+            assert_eq!(count(&b, &pair("--disable", "browser_use")), 0);
+            assert_eq!(count(&b, &pair("--disable", "in_app_browser")), 1);
+            for plugin in &spec.cli.as_ref().unwrap().screen_plugins {
+                assert_eq!(
+                    count(&b, &pair("-c", &format!("plugins.{plugin}.enabled=false"))),
+                    1,
+                    "{plugin}: {b:?}"
+                );
+            }
+            let d = argv(stage, |a| {
+                a.computer_use = true;
+                a.level_args = desktop;
+            });
+            assert_eq!(count(&d, &pair("--enable", "computer_use")), 1, "{stage}: {d:?}");
+            assert_eq!(count(&d, &pair("--disable", "browser_use")), 1, "{stage}: {d:?}");
+            assert_eq!(count(&d, &pair("--enable", "browser_use")), 0);
+            assert_eq!(count(&d, &pair("--disable", "computer_use")), 0);
+            assert_eq!(count(&d, &pair("--disable", "in_app_browser")), 1);
+            for plugin in &spec.cli.as_ref().unwrap().screen_plugins {
+                assert_eq!(
+                    count(&d, &pair("-c", &format!("plugins.{plugin}.enabled=false"))),
+                    usize::from(plugin != "computer-use@openai-bundled"),
+                    "{plugin}: {d:?}"
+                );
+            }
+            assert!(d.iter().position(|x| x == "--enable") < d.iter().position(|x| x == "-"));
+            // Not granted, the level's flags are ignored and every screen pair is off, exactly as before.
+            let off = argv(stage, |a| a.level_args = browser);
+            assert_eq!(off, argv(stage, |_| {}), "{stage}");
+            for p in screen_pairs() {
+                assert_eq!(count(&off, &p), 1, "{stage} {p:?}");
+            }
+        }
+        let cli = spec.cli.as_ref().unwrap();
+        let mut expected = vec!["app-server".to_string()];
+        expected.extend(browser.iter().cloned());
+        expected.extend(["--disable".into(), "in_app_browser".into()]);
+        for plugin in &cli.screen_plugins {
+            expected.extend(["-c".into(), format!("plugins.{plugin}.enabled=false")]);
+        }
+        assert_eq!(app_server(cli, true, None, browser), expected);
+        assert_eq!(app_server(cli, false, None, browser), app_server(cli, false, None, &[]));
+        // A CLI that does not list the other level's feature is not told to disable it.
+        let listed = ["browser_use".to_string()];
+        let filtered = app_server(cli, true, Some(&listed), browser);
+        assert_eq!(&filtered[..3], ["app-server", "--enable", "browser_use"]);
+        assert!(!filtered.iter().any(|a| a == "--disable"));
+        for plugin in &cli.screen_plugins {
+            assert_eq!(
+                count(&filtered, &pair("-c", &format!("plugins.{plugin}.enabled=false"))),
+                1
+            );
+        }
+        // An isolated stage keeps its own feature sets and takes no level flag.
+        let isolated = argv("evidence_answer", |a| {
+            a.computer_use = true;
+            a.level_args = browser;
+        });
+        assert_eq!(count(&isolated, &pair("--enable", "browser_use")), 0);
     }
 }

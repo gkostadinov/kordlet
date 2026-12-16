@@ -467,6 +467,7 @@ fn run_in(
             writes: Vec::new(),
             // Never granted computer use (SCREEN-GUARD-01): screen control stays off.
             computer_use: None,
+            computer_use_request: None,
         },
         ctx,
     );
@@ -756,6 +757,7 @@ fn run_login(host: &WorkerHost, call: &LoginReplay, ctx: &JobCtx) -> LoginOutcom
             writes: Vec::new(),
             // Never granted computer use (SCREEN-GUARD-01): screen control stays off.
             computer_use: None,
+            computer_use_request: None,
         },
         ctx,
     );

@@ -519,6 +519,9 @@ struct Ctx {
     computer_use: bool,
     /// The screen features the installed CLI knows (`probe::screen_features`), switched off unless `computer_use`.
     screen_features: Vec<String>,
+    /// COMPUTER-USE-REQUEST-01: the requested level's flags of a session granted computer use
+    /// (`ComputerUseSpec::session_args`); empty otherwise.
+    level_args: Vec<String>,
     stage: String,
     prompt: String,
     model: Option<String>,
@@ -546,6 +549,7 @@ fn build_exec(ctx: &Ctx, resume: Option<&str>) -> Result<Vec<String>, FailureCod
         machine_bypass: ctx.machine_bypass,
         computer_use: ctx.computer_use,
         screen_features: Some(&ctx.screen_features),
+        level_args: &ctx.level_args,
     })
     .map_err(|_| code(FailureClass::Env, "preflight_failed"))
 }
@@ -582,7 +586,12 @@ fn supervise(core: &Arc<Mutex<CodexCore>>, ctx: &Ctx, emit: &Emitter, map: &dyn 
         let built = {
             let mut c = lock(core);
             let flags = match transport {
-                Transport::AppServer => Ok(argv::app_server(&ctx.cli, ctx.computer_use, Some(&ctx.screen_features))),
+                Transport::AppServer => Ok(argv::app_server(
+                    &ctx.cli,
+                    ctx.computer_use,
+                    Some(&ctx.screen_features),
+                    &ctx.level_args,
+                )),
                 Transport::Exec => build_exec(ctx, resume.as_deref()),
             };
             let made = flags.and_then(|flags| {
@@ -894,7 +903,13 @@ impl<K: Kind> Executor for CodexDriver<K> {
             }
             // Screen control stays off unless the session was granted computer use and holds the screen lease; only
             // the screen features this CLI lists are named, since it refuses to start on one it does not know.
-            let screen_features = if spec.computer_use {
+            // COMPUTER-USE-REQUEST-01: a session granted computer use for a request gets only the requested level's
+            // flags, and the other level's off flags only for a feature this CLI lists.
+            let level_args = spec
+                .computer_use_level()
+                .map(|level| self.spec.computer_use.session_args(level))
+                .unwrap_or_default();
+            let screen_features = if spec.computer_use && level_args.is_empty() {
                 Vec::new()
             } else {
                 probe::screen_features(&cli, &binary, runner)
@@ -949,6 +964,7 @@ impl<K: Kind> Executor for CodexDriver<K> {
                 machine_bypass: spec.machine_bypass,
                 computer_use: spec.computer_use,
                 screen_features,
+                level_args,
                 stage: stage.clone(),
                 prompt: spec.prompt.clone(),
                 model: model.clone(),

@@ -22,6 +22,7 @@ import {
 } from "../../core/screen.js";
 import { el, region, toast } from "../shell/index.js";
 import { checkAria, checkButtonText, checkPending, checkedText, computerUseCheckRequest, computerUseRows } from "../../core/computer-use.js";
+import { MAX_ALLOWED_APPS, allowList, createKeyedSender, machineAppsChange, settleLines } from "../../core/computer-use-request.js";
 
 export {
   LEND_CHOICES,
@@ -291,13 +292,80 @@ export function computerUseView(m, onCheck, now = Date.now() / 1000) {
 }
 
 /**
+ * The apps a machine allows for every card (COMPUTER-USE-REQUEST-01): a card's step that lists one of them starts
+ * there without asking; any other listed app waits for the owner's approval. With `onApps` (the owner) each app has
+ * Remove and an app can be added (`POST /api/v2/machines/<id>/apps`). Under them, which agents can approve listed
+ * apps and sites ahead of time, as the worker reports.
+ * @param {any} m @param {((id: string, name: string, current: string[], action: "add" | "remove", apps: string[]) => Promise<void>) | null} onApps
+ */
+export function allowListView(m, onApps) {
+  const apps = allowList(m);
+  const name = String(m.machine ?? m.id);
+  const owner = onApps && m.status !== "pending" && m.status !== "revoked";
+  const said = el("p", { class: "error allow-error", role: "alert" });
+  /** @type {HTMLButtonElement[]} */
+  const controls = [];
+  /** @param {"add" | "remove"} action @param {string[]} list */
+  const act = async (action, list) => {
+    const c = machineAppsChange(String(m.id), name, apps, action, list);
+    said.textContent = "";
+    if (!c.ok) {
+      said.textContent = c.error;
+      return false;
+    }
+    for (const b of controls) b.setAttribute("disabled", "");
+    try {
+      await onApps?.(String(m.id), name, apps, action, list);
+      return true;
+    } catch (e) {
+      said.textContent = e instanceof Error ? e.message : String(e);
+      return false;
+    } finally {
+      for (const b of controls) b.removeAttribute("disabled");
+    }
+  };
+  const items = apps.map((a) => {
+    /** @type {HTMLElement[]} */
+    const kids = [el("span", { class: "allow-app-name", text: a })];
+    if (owner) {
+      const remove = /** @type {HTMLButtonElement} */ (el("button", { type: "button", class: "link allow-remove", text: "Remove", "aria-label": `Remove ${a} from the apps ${name} allows` }));
+      remove.addEventListener("click", () => void act("remove", [a]));
+      controls.push(remove);
+      kids.push(remove);
+    }
+    return el("li", { class: "allow-app", "data-app": a }, kids);
+  });
+  const parts = [
+    el("h4", { text: "Apps allowed for every card" }),
+    items.length
+      ? el("ul", { class: "allow-list", "aria-label": `Apps ${name} allows` }, items)
+      : el("p", { class: "muted", text: "None yet: every app a card lists waits for your approval on this machine." }),
+  ];
+  if (owner) {
+    const input = /** @type {HTMLInputElement} */ (el("input", { class: "allow-input", "aria-label": `An app to allow on ${name}`, placeholder: "Safari or com.apple.Notes", maxlength: "128" }));
+    const add = /** @type {HTMLButtonElement} */ (el("button", { type: "submit", class: "allow-add", text: "Add app" }));
+    controls.push(add);
+    const form = el("form", { class: "allow-form" }, [input, add]);
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (await act("add", [input.value])) input.value = "";
+    });
+    parts.push(form, said, el("p", { class: "muted allow-hint", text: `An app name or bundle id, at most ${MAX_ALLOWED_APPS} apps.` }));
+  }
+  const settle = settleLines(m);
+  if (settle.length) parts.push(el("ul", { class: "muted allow-settle" }, settle.map((l) => el("li", { "data-harness": l.harness, text: l.text }))));
+  return el("div", { class: "allow-block", "data-allow": String(m.id) }, parts);
+}
+
+/**
  * One machine as the route answers it, with its run-mode control when `onRunMode` is given, its screen's lend
  * controls when `onScreen` is given and its computer-use Check again when `onCheck` is given.
  * @param {any} m @param {((id: string, choice: string) => Promise<void>) | null} [onRunMode]
  * @param {((id: string, change: import("../../core/screen.js").ScreenChange) => Promise<void>) | null} [onScreen]
  * @param {((id: string) => Promise<void>) | null} [onCheck]
+ * @param {((id: string, name: string, current: string[], action: "add" | "remove", apps: string[]) => Promise<void>) | null} [onApps]
  */
-export function machineView(m, onRunMode = null, onScreen = null, onCheck = null) {
+export function machineView(m, onRunMode = null, onScreen = null, onCheck = null, onApps = null) {
   const routes = routeCount(m);
   return el("article", { class: `machine${m.online ? " online" : ""}`, "data-machine": String(m.id) }, [
     el("header", {}, [
@@ -327,6 +395,7 @@ export function machineView(m, onRunMode = null, onScreen = null, onCheck = null
       Object.entries(m.permission_modes ?? {}).map(([h, mode]) => el("li", { text: `${h}: ${modeText(String(mode))}` })),
     ),
     computerUseView(m, onCheck),
+    allowListView(m, onApps),
     el("p", { class: "muted", text: routes === null ? "Attested routes: not recorded yet." : `Attested routes: ${routes}` }),
   ]);
 }
@@ -465,6 +534,18 @@ export function register(app) {
     toast(app, `${id} will check computer use again`);
     void refresh();
   }
+  const appsSender = createKeyedSender((method, path, o) => app.api.call(method, path, o), newKey);
+  /**
+   * Adds an app to a machine's allow-list or removes one, says so and shows the machines again.
+   * @param {string} id @param {string} name @param {string[]} current @param {"add" | "remove"} action @param {string[]} apps
+   */
+  async function changeApps(id, name, current, action, apps) {
+    const c = machineAppsChange(id, name, current, action, apps);
+    if (!c.ok) throw new Error(c.error);
+    await appsSender.send(c.request);
+    toast(app, action === "add" ? `${apps.join(", ")} is allowed on ${name}` : `${apps.join(", ")} is no longer allowed on ${name}`);
+    void refresh(false);
+  }
   let refreshing = false;
   async function refresh(withHub = true) {
     if (refreshing) return;
@@ -476,7 +557,7 @@ export function register(app) {
       for (const m of items) screens.observe(m);
       list.replaceChildren(
         ...(items.length
-          ? items.map((/** @type {any} */ m) => machineView(m, setRunMode, setScreen, checkAgain))
+          ? items.map((/** @type {any} */ m) => machineView(m, setRunMode, setScreen, checkAgain, changeApps))
           : [el("p", { class: "muted", text: "No machines have registered." })]),
       );
     } catch (e) {

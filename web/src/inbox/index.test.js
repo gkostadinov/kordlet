@@ -138,3 +138,33 @@ test("a digest that could not be read hides the section and leaves every stop in
   assert.deepEqual(empty?.items, []);
   assert.equal(empty?.last, "No digest has gone yet.");
 });
+
+test("an app approval offers Approve once, Approve and allow on the machine, and Decline, on the machine's decide route", async () => {
+  const { APPROVALS } = await import("../../tests/fixtures/computer-use.js");
+  const { calls, call } = recorder();
+  const [item] = items(null, { approvals: [APPROVALS.app] }, call, NOW);
+  assert.equal(item.title, "Computer use: Notes on studio");
+  assert.equal(item.why, "“Fill in the expense report” asks to use Notes on studio");
+  assert.equal(item.action, "Approve once");
+  assert.deepEqual((item.more ?? []).map((m) => m.label), ["Approve and allow on studio", "Decline"]);
+  await item.act();
+  for (const m of item.more ?? []) await m.act();
+  const path = "/api/v2/machines/w-studio/apps/decide";
+  assert.deepEqual(calls, [
+    ["POST", path, { approval_id: "ap-app-1", accepted: true, allow_on_machine: false, channel: "web" }],
+    ["POST", path, { approval_id: "ap-app-1", accepted: true, allow_on_machine: true, channel: "web" }],
+    ["POST", path, { approval_id: "ap-app-1", accepted: false, allow_on_machine: false, channel: "web" }],
+  ]);
+});
+
+test("a computer-use request approval says the level, apps and sites and who asked, and keeps Approve", async () => {
+  const { APPROVALS } = await import("../../tests/fixtures/computer-use.js");
+  const { calls, call } = recorder();
+  const [item] = items(null, { approvals: [APPROVALS.request] }, call, NOW);
+  assert.equal(item.title, "Computer use for “Fill in the expense report”");
+  assert.equal(item.why, "Desktop · apps Safari, Notes · sites example.com · asked by brain:planner");
+  assert.deepEqual(item.scope, { level: "Desktop", apps: ["Safari", "Notes"], sites: ["example.com"] });
+  assert.equal(item.action, "Approve");
+  await item.act();
+  assert.deepEqual(calls, [["POST", "/api/v2/approvals/ap-req-1/decide", { accepted: true, channel: "web" }]]);
+});

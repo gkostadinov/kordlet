@@ -7,6 +7,7 @@ import { actionKey, buttonLabel, digestHeading, inboxItems, needsUnlock, type In
 import { confirmFailure, PREFERENCES_TITLE } from "../../../../web/core/preferences.js";
 import { approveAction, declineAllowed } from "../../screens/approvals/policy";
 import { openApprovalSheet } from "../../screens/approvals/sheet";
+import { appDecision } from "../../screens/computerUse/model";
 import { enablePush } from "../../push/notifications";
 import { registerDevice } from "../../push/register";
 
@@ -118,6 +119,13 @@ export default function Inbox() {
           } catch (e) {
             throw new Error(confirmFailure(e).text);
           }
+        } else if (a.kind === "app") {
+          // Approve once, Approve and allow on the machine, or Decline (COMPUTER-USE-REQUEST-01): only on an unlocked
+          // device, checked now.
+          if (locked) throw new Error("Unlock this device first.");
+          const choice = other === "allow" || other === "decline" ? other : "once";
+          const r = appDecision(a.workerId, a.approvalId, choice);
+          await live.api.call(r.method, r.path, { body: r.body, key });
         } else if (a.kind === "retry") {
           await live.api.call("POST", `/api/v1/runs/${encodeURIComponent(a.runId)}/retry`, {
             body: { job_id: a.jobId, idempotency_key: key },
@@ -204,6 +212,15 @@ export default function Inbox() {
               <Text style={s.cardTitle}>{item.title}</Text>
               {!!item.facts && <Text style={s.body}>{item.facts}</Text>}
               {!!item.why && <Text style={s.bodyMuted}>{item.why}</Text>}
+              {item.scope && (
+                <View style={{ gap: 4 }}>
+                  <Text style={s.body}>Level: {item.scope.level}</Text>
+                  <Text style={s.label}>APPS</Text>
+                  {item.scope.apps.length ? item.scope.apps.map((app) => <Text key={app} style={s.body}>• {app}</Text>) : <Text style={s.bodyMuted}>None</Text>}
+                  <Text style={s.label}>SITES</Text>
+                  {item.scope.sites.length ? item.scope.sites.map((site) => <Text key={site} style={s.body}>• {site}</Text>) : <Text style={s.bodyMuted}>None</Text>}
+                </View>
+              )}
               {!!item.next && <Text style={s.body}>{item.next}</Text>}
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                 <Button
@@ -217,7 +234,7 @@ export default function Inbox() {
                     key={m.actionId}
                     title={m.label}
                     variant="secondary"
-                    disabled={busy !== null}
+                    disabled={busy !== null || (item.action.kind === "app" && needsUnlock(item))}
                     onPress={() => void act(item, false, m.actionId)}
                   />
                 ))}

@@ -248,6 +248,134 @@ pub struct LevelSpec {
     /// does not count.
     #[serde(default)]
     pub live_tools: Vec<String>,
+    /// COMPUTER-USE-REQUEST-01: how a session at this level is told, ahead of time and in its own private CLI home,
+    /// which macOS apps it may use (desktop only). `None`: the agent has no documented way to, so a request that lists
+    /// an app never runs on it. Built-in Codex, Claude Code, omp and Paseo have none.
+    #[serde(default)]
+    pub settle_apps: Option<SettleWay>,
+    /// COMPUTER-USE-REQUEST-01: the same for the sites a request lists.
+    #[serde(default)]
+    pub settle_sites: Option<SettleWay>,
+}
+
+/// COMPUTER-USE-REQUEST-01: where an agent reads, in a session's private CLI home, the apps or sites it may use without
+/// asking: a string array at `key` (a path of table or object keys) in `file` (relative to the home), replacing
+/// previous names while retaining unrelated settings. Data of a provider's spec; the worker writes it only into the session's own home, never into
+/// the CLI's shared one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettleWay {
+    pub file: String,
+    pub format: SettleFormat,
+    pub key: Vec<String>,
+}
+
+/// The format of a [`SettleWay`]'s file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettleFormat {
+    Json,
+    Toml,
+}
+
+/// The most key segments of a [`SettleWay`].
+pub const SETTLE_KEY_DEPTH: usize = 8;
+
+impl SettleWay {
+    /// Why the way is unusable, if it is: an empty or absolute file, one with `.`, `..` or an empty part, a NUL; an
+    /// empty key or key segment, or more than [`SETTLE_KEY_DEPTH`] segments.
+    pub fn problem(&self) -> Option<&'static str> {
+        let file_ok = !self.file.is_empty()
+            && self.file.len() <= 255
+            && !self.file.contains('\0')
+            && !self.file.contains('\\')
+            && !self.file.starts_with('/')
+            && self.file.split('/').all(|part| !matches!(part, "" | "." | ".."));
+        if !file_ok {
+            return Some("a settle file is a plain path relative to the session's CLI home");
+        }
+        if self.key.is_empty()
+            || self.key.len() > SETTLE_KEY_DEPTH
+            || self.key.iter().any(|k| k.is_empty() || k.contains('\0'))
+        {
+            return Some("a settle key is one to eight non-empty names");
+        }
+        None
+    }
+
+    /// `existing` (the file as it is, `None` when absent) with exactly `names` at the key. An empty list revokes
+    /// earlier names in a resumed session's private home. A file that is not an object of the format, a key through something that is
+    /// not a table or an array of something other than strings is refused, never overwritten.
+    pub fn merge(&self, existing: Option<&[u8]>, names: &[String]) -> Result<Vec<u8>, String> {
+        if let Some(why) = self.problem() {
+            return Err(why.into());
+        }
+        match self.format {
+            SettleFormat::Json => {
+                let mut root: serde_json::Value = match existing {
+                    Some(bytes) if !bytes.iter().all(u8::is_ascii_whitespace) => {
+                        serde_json::from_slice(bytes).map_err(|_| "the settle file is not JSON".to_string())?
+                    }
+                    _ => serde_json::json!({}),
+                };
+                let mut at = &mut root;
+                for part in &self.key[..self.key.len() - 1] {
+                    let map = at
+                        .as_object_mut()
+                        .ok_or("the settle key goes through something not an object")?;
+                    at = map.entry(part.clone()).or_insert_with(|| serde_json::json!({}));
+                }
+                let map = at
+                    .as_object_mut()
+                    .ok_or("the settle key goes through something not an object")?;
+                let last = &self.key[self.key.len() - 1];
+                let _: Vec<String> = match map.get(last) {
+                    None | Some(serde_json::Value::Null) => Vec::new(),
+                    Some(serde_json::Value::Array(items)) => items
+                        .iter()
+                        .map(|v| v.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or("the settle key holds something other than names")?,
+                    Some(_) => return Err("the settle key holds something other than a list".into()),
+                };
+                map.insert(last.clone(), serde_json::json!(names));
+                let mut out = serde_json::to_vec_pretty(&root).map_err(|e| e.to_string())?;
+                out.push(b'\n');
+                Ok(out)
+            }
+            SettleFormat::Toml => {
+                let text = match existing {
+                    Some(bytes) => std::str::from_utf8(bytes).map_err(|_| "the settle file is not TOML".to_string())?,
+                    None => "",
+                };
+                let mut root: toml::Table =
+                    toml::from_str(text).map_err(|_| "the settle file is not TOML".to_string())?;
+                let mut at = &mut root;
+                for part in &self.key[..self.key.len() - 1] {
+                    let next = at
+                        .entry(part.clone())
+                        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                    at = next
+                        .as_table_mut()
+                        .ok_or("the settle key goes through something not a table")?;
+                }
+                let last = &self.key[self.key.len() - 1];
+                let _: Vec<String> = match at.get(last) {
+                    None => Vec::new(),
+                    Some(toml::Value::Array(items)) => items
+                        .iter()
+                        .map(|v| v.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or("the settle key holds something other than names")?,
+                    Some(_) => return Err("the settle key holds something other than a list".into()),
+                };
+                let list = names.iter().cloned().map(toml::Value::String).collect();
+                at.insert(last.clone(), toml::Value::Array(list));
+                toml::to_string(&root)
+                    .map(String::into_bytes)
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
 }
 
 /// A relevant configuration file whose modification time and length invalidate an earlier live result. The file's
@@ -289,6 +417,60 @@ impl ComputerUseSpec {
     /// Whether the agent has any computer use data.
     pub fn is_empty(&self) -> bool {
         self.desktop.is_none() && self.browser.is_none()
+    }
+
+    /// The data of one level; `None` for a level the agent does not have (and for none).
+    pub fn level(&self, level: kordlet_types::link::ComputerUseLevel) -> Option<&LevelSpec> {
+        use kordlet_types::link::ComputerUseLevel;
+        match level {
+            ComputerUseLevel::Desktop => self.desktop.as_ref(),
+            ComputerUseLevel::Browser => self.browser.as_ref(),
+            ComputerUseLevel::None => None,
+        }
+    }
+
+    /// COMPUTER-USE-REQUEST-01: the flags of a session granted `level` (it holds the screen lease for a request of that
+    /// level): the level's own `on_args`, then the `off_args` of every other level, so a browser request keeps the
+    /// desktop off and a desktop request keeps the browser off. A level the agent does not have turns nothing on.
+    pub fn session_args(&self, level: kordlet_types::link::ComputerUseLevel) -> Vec<String> {
+        let mut out: Vec<String> = self.level(level).map(|l| l.on_args.clone()).unwrap_or_default();
+        for (other, data) in self.levels() {
+            if other != level {
+                out.extend(data.off_args.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// COMPUTER-USE-REQUEST-01: whether some level can approve apps, and whether some level can approve sites, ahead of
+    /// time ([`LevelSpec::settle_apps`], [`LevelSpec::settle_sites`]): what the worker advertises as
+    /// `computer_use_settle`.
+    pub fn settle_caps(&self) -> (bool, bool) {
+        let levels = self.levels();
+        (
+            levels.iter().any(|(_, l)| l.settle_apps.is_some()),
+            levels.iter().any(|(_, l)| l.settle_sites.is_some()),
+        )
+    }
+
+    /// COMPUTER-USE-REQUEST-01: the apps and sites of `request` this agent cannot approve ahead of time at the
+    /// request's level, apps first; empty when it can settle the whole request (a request that lists nothing always
+    /// can). A level the agent does not have settles nothing.
+    pub fn unsettled(&self, request: &kordlet_types::link::ComputerUseRequest) -> Vec<String> {
+        let data = self.level(request.level);
+        let mut out = Vec::new();
+        if data.and_then(|l| l.settle_apps.as_ref()).is_none() {
+            out.extend(request.apps.iter().cloned());
+        }
+        if data.and_then(|l| l.settle_sites.as_ref()).is_none() {
+            out.extend(request.sites.iter().cloned());
+        }
+        out
+    }
+
+    /// Whether this agent can settle `request` ([`ComputerUseSpec::unsettled`] is empty).
+    pub fn can_settle(&self, request: &kordlet_types::link::ComputerUseRequest) -> bool {
+        self.unsettled(request).is_empty()
     }
 }
 
@@ -682,6 +864,16 @@ pub fn validate_spec(spec: &ProviderSpec) -> Result<(), RegistryError> {
         {
             return Err(bad(&format!("the {name} level has an empty argument")));
         }
+        // COMPUTER-USE-REQUEST-01: a way to settle apps or sites ahead of time is a plain path in the session's own CLI
+        // home and a key; apps are only ever asked for at the desktop level.
+        for way in data.settle_apps.iter().chain(&data.settle_sites) {
+            if let Some(why) = way.problem() {
+                return Err(bad(&format!("the {name} level: {why}")));
+            }
+        }
+        if data.settle_apps.is_some() && level != kordlet_types::link::ComputerUseLevel::Desktop {
+            return Err(bad("apps are settled only at the desktop level"));
+        }
         for check in &data.checks {
             if let Check::BrowserExtension {
                 manifests,
@@ -1040,6 +1232,8 @@ fn plain_check_failures() -> LevelSpec {
         checks: Vec::new(),
         live_prompt: String::new(),
         live_tools: Vec::new(),
+        settle_apps: None,
+        settle_sites: None,
     }
 }
 
@@ -1072,6 +1266,9 @@ fn codex_computer_use() -> ComputerUseSpec {
             ],
             live_prompt: DESKTOP_LIVE_PROMPT.into(),
             live_tools: strings(&["computer_use", "computer-use", "cua_repl"]),
+            // No documented way to approve an app or a site ahead of time in a private CLI home.
+            settle_apps: None,
+            settle_sites: None,
         }),
         browser: Some(LevelSpec {
             on_args: strings(&["--enable", "browser_use"]),
@@ -1083,6 +1280,9 @@ fn codex_computer_use() -> ComputerUseSpec {
             }],
             live_prompt: BROWSER_LIVE_PROMPT.into(),
             live_tools: strings(&["browser_use", "browser-use", "browser", "cua_repl"]),
+            // No documented way to approve an app or a site ahead of time in a private CLI home.
+            settle_apps: None,
+            settle_sites: None,
         }),
     }
 }
@@ -1132,6 +1332,9 @@ fn claude_computer_use() -> ComputerUseSpec {
             ],
             live_prompt: BROWSER_LIVE_PROMPT.into(),
             live_tools: strings(&["claude-in-chrome", "chrome"]),
+            // No documented way to approve an app or a site ahead of time in a private CLI home.
+            settle_apps: None,
+            settle_sites: None,
         }),
     }
 }
@@ -1567,5 +1770,211 @@ mod tests {
         cfg.args = vec!["".into()];
         assert!(r.check_config(&cfg).is_err());
         assert!(r.check_config(&ExecutorConfig::new("nope")).is_err());
+    }
+
+    /// COMPUTER-USE-REQUEST-01: a provider defined as data, whose desktop level approves apps and sites ahead of time
+    /// in a JSON file of the session's private CLI home and whose browser level approves neither.
+    fn settling_agent(desktop_settle: &str) -> String {
+        format!(
+            r#"
+[[provider]]
+id = "newagent"
+kind = "agent_cli"
+driver = "claude-cli"
+usage_source = "stream"
+cost_basis = "subscription"
+transport = "https"
+roles_allowed = ["implementer"]
+[provider.caps]
+steer = "native"
+deltas = true
+resume = true
+subagents = false
+per_turn_permission = false
+structured_output = "post_hoc"
+sandbox = ["bypass"]
+tools = "native"
+vision = true
+efforts = []
+[provider.cli]
+harness = "newagent"
+binary = "newagent"
+persistence_off_flag = "--no-save"
+resume_argv = ["newagent", "resume", "{{id}}"]
+resume_hint = "Resume."
+evidence_flags = []
+brainstorm_flags = []
+[provider.computer_use.desktop]
+on_args = ["--desktop"]
+off_args = ["--no-desktop"]
+live_prompt = "save {{path}}"
+live_tools = ["desk"]
+{desktop_settle}
+[[provider.computer_use.desktop.checks]]
+kind = "help_flag"
+flag = "--desktop"
+reason = "no desktop"
+[provider.computer_use.browser]
+on_args = ["--web"]
+off_args = ["--no-web"]
+live_prompt = "save {{path}}"
+live_tools = ["web"]
+[[provider.computer_use.browser.checks]]
+kind = "help_flag"
+flag = "--web"
+reason = "no web"
+"#
+        )
+    }
+
+    const SETTLES: &str = "settle_apps = { file = \"settings.json\", format = \"json\", key = [\"computer\", \"apps\"] }\n\
+        settle_sites = { file = \"settings.json\", format = \"json\", key = [\"computer\", \"sites\"] }";
+
+    fn request(level: &str, apps: &[&str], sites: &[&str]) -> kordlet_types::link::ComputerUseRequest {
+        kordlet_types::link::ComputerUseRequest::parse(
+            &serde_json::json!({"level": level, "apps": apps, "sites": sites}),
+        )
+        .unwrap()
+    }
+
+    // COMPUTER-USE-REQUEST-01: no built-in agent can approve an app or a site ahead of time (none documents a way to in a
+    // private CLI home), so each names every listed app and site it cannot settle; a request that lists nothing it can.
+    #[test]
+    fn the_built_in_agents_settle_no_app_and_no_site() {
+        let r = Registry::builtin();
+        for id in ["claude-code", "codex", "omp", "paseo"] {
+            let cu = &r.get(id).unwrap().computer_use;
+            assert_eq!(cu.settle_caps(), (false, false), "{id}");
+            for (_, level) in cu.levels() {
+                assert!(level.settle_apps.is_none() && level.settle_sites.is_none(), "{id}");
+            }
+            let asked = request("desktop", &["Safari"], &["example.com"]);
+            assert_eq!(cu.unsettled(&asked), ["Safari", "example.com"], "{id}");
+            assert!(!cu.can_settle(&asked));
+            assert!(cu.can_settle(&request("desktop", &[], &[])), "{id}");
+            assert!(cu.can_settle(&request("browser", &[], &[])), "{id}");
+        }
+    }
+
+    // A provider configured as data with a way to settle gets it, per level: its desktop level settles both lists, its
+    // browser level neither.
+    #[test]
+    fn a_data_configured_agent_settles_what_its_levels_say() {
+        let r = Registry::from_toml(&settling_agent(SETTLES)).unwrap();
+        let cu = &r.by_harness("newagent").unwrap().computer_use;
+        assert_eq!(cu.settle_caps(), (true, true));
+        let way = cu.desktop.as_ref().unwrap().settle_apps.clone().unwrap();
+        assert_eq!(way.format, SettleFormat::Json);
+        assert_eq!(way.key, ["computer", "apps"]);
+        assert!(cu.can_settle(&request("desktop", &["Safari"], &["example.com"])));
+        assert_eq!(
+            cu.unsettled(&request("browser", &[], &["example.com"])),
+            ["example.com"]
+        );
+        let without = Registry::from_toml(&settling_agent("")).unwrap();
+        assert_eq!(
+            without.by_harness("newagent").unwrap().computer_use.settle_caps(),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn a_settle_way_outside_the_home_or_with_apps_below_desktop_is_refused() {
+        for bad in [
+            "settle_apps = { file = \"../settings.json\", format = \"json\", key = [\"a\"] }",
+            "settle_apps = { file = \"/etc/settings.json\", format = \"json\", key = [\"a\"] }",
+            "settle_apps = { file = \"a/./b.json\", format = \"json\", key = [\"a\"] }",
+            "settle_sites = { file = \"s.toml\", format = \"toml\", key = [] }",
+            "settle_sites = { file = \"s.toml\", format = \"toml\", key = [\"\"] }",
+        ] {
+            assert!(Registry::from_toml(&settling_agent(bad)).is_err(), "{bad}");
+        }
+        let browser_apps = settling_agent("").replace(
+            "live_tools = [\"web\"]",
+            "live_tools = [\"web\"]\nsettle_apps = { file = \"s.json\", format = \"json\", key = [\"apps\"] }",
+        );
+        assert!(Registry::from_toml(&browser_apps).is_err());
+        assert!(
+            Registry::from_toml(&settling_agent(
+                "settle_sites = { file = \"cfg/s.toml\", format = \"toml\", key = [\"x\", \"sites\"] }"
+            ))
+            .is_ok()
+        );
+    }
+
+    // COMPUTER-USE-REQUEST-01: a session turns on only the requested level and passes every other level's off flags.
+    #[test]
+    fn a_session_turns_on_only_its_requested_level() {
+        use kordlet_types::link::ComputerUseLevel;
+        let codex = codex().computer_use;
+        assert_eq!(
+            codex.session_args(ComputerUseLevel::Browser),
+            ["--enable", "browser_use", "--disable", "computer_use"]
+        );
+        assert_eq!(
+            codex.session_args(ComputerUseLevel::Desktop),
+            ["--enable", "computer_use", "--disable", "browser_use"]
+        );
+        let claude = claude_code().computer_use;
+        assert_eq!(claude.session_args(ComputerUseLevel::Browser), ["--chrome"]);
+        assert_eq!(
+            claude.session_args(ComputerUseLevel::Desktop),
+            ["--no-chrome"],
+            "Claude has no desktop level: its browser stays off"
+        );
+        assert!(omp().computer_use.session_args(ComputerUseLevel::Desktop).is_empty());
+    }
+
+    #[test]
+    fn a_settle_way_replaces_earlier_grants_and_keeps_unrelated_settings() {
+        let json_way = SettleWay {
+            file: "settings.json".into(),
+            format: SettleFormat::Json,
+            key: vec!["computer".into(), "apps".into()],
+        };
+        let names = vec!["Safari".to_string(), "Notes".to_string()];
+        let held = br#"{"model": "m", "computer": {"apps": ["Notes", "Mail"]}}"#;
+        let merged: serde_json::Value = serde_json::from_slice(&json_way.merge(Some(held), &names).unwrap()).unwrap();
+        assert_eq!(
+            merged,
+            serde_json::json!({"model": "m", "computer": {"apps": ["Safari", "Notes"]}})
+        );
+        let fresh: serde_json::Value = serde_json::from_slice(&json_way.merge(None, &names).unwrap()).unwrap();
+        assert_eq!(fresh, serde_json::json!({"computer": {"apps": ["Safari", "Notes"]}}));
+        assert!(
+            json_way
+                .merge(Some(br#"{"computer": {"apps": "Safari"}}"#), &names)
+                .is_err()
+        );
+        assert!(json_way.merge(Some(br#"{"computer": 3}"#), &names).is_err());
+        assert!(json_way.merge(Some(b"[1]"), &names).is_err());
+        let toml_way = SettleWay {
+            file: "config.toml".into(),
+            format: SettleFormat::Toml,
+            key: vec!["sites".into(), "allowed".into()],
+        };
+        let out = toml_way
+            .merge(
+                Some(b"model = \"m\"\n[sites]\nallowed = [\"a.example\"]\n"),
+                &["b.example".to_string()],
+            )
+            .unwrap();
+        let read: toml::Table = toml::from_str(std::str::from_utf8(&out).unwrap()).unwrap();
+        assert_eq!(read["model"].as_str(), Some("m"));
+        assert_eq!(
+            read["sites"]["allowed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>(),
+            ["b.example"]
+        );
+        assert!(toml_way.merge(Some(b"sites = 1\n"), &names).is_err());
+        let revoked: toml::Table =
+            toml::from_str(std::str::from_utf8(&toml_way.merge(Some(&out), &[]).unwrap()).unwrap()).unwrap();
+        assert!(revoked["sites"]["allowed"].as_array().unwrap().is_empty());
+        let revoked: serde_json::Value = serde_json::from_slice(&json_way.merge(Some(held), &[]).unwrap()).unwrap();
+        assert_eq!(revoked, serde_json::json!({"model": "m", "computer": {"apps": []}}));
     }
 }

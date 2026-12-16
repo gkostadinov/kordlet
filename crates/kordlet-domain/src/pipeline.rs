@@ -889,8 +889,20 @@ pub fn job(
     }
     // SCREEN-GUARD-01: a card granted computer use grants it to the steps it queues, so each waits for a machine whose
     // screen is free; a merge or a deploy drives no screen and never waits for one.
-    if run.get("computer_use") == &Value::Bool(true) && !matches!(stage, "merge" | "deploy") {
-        doc.insert("computer_use".into(), Value::Bool(true));
+    // COMPUTER-USE-REQUEST-01: a run whose card asks for computer use gives each step the request too (it goes only
+    // to a machine whose checked level covers it); `computer_use: true` stays the screen guard's grant. A run with only
+    // the older `computer_use: true` keeps giving that (it reads as desktop, with no apps and no sites).
+    if !matches!(stage, "merge" | "deploy") {
+        let request = crate::board::card::request_from(run.cur.get(kordlet_types::link::COMPUTER_USE_REQUEST_KEY))
+            .filter(|r| !r.is_none());
+        if let Some(request) = request {
+            doc.insert(kordlet_types::link::COMPUTER_USE_REQUEST_KEY.into(), request.to_json());
+            doc.insert("computer_use".into(), Value::Bool(true));
+        } else if !run.cur.contains_key(kordlet_types::link::COMPUTER_USE_REQUEST_KEY)
+            && run.get("computer_use") == &Value::Bool(true)
+        {
+            doc.insert("computer_use".into(), Value::Bool(true));
+        }
     }
     let mut row = Row::new(step::KIND, doc);
     row.put(out);
@@ -1081,6 +1093,12 @@ pub fn submit(
             lane.get("terminal_permissions").cloned().unwrap_or(json!({})),
         );
         doc.insert("ci_autofix".into(), ci_autofix);
+        // COMPUTER-USE-REQUEST-01: the card's request in force, when it asks for computer use.
+        if let Some(request) = crate::board::card::request_from(lane.get(kordlet_types::link::COMPUTER_USE_REQUEST_KEY))
+            .filter(|r| !r.is_none())
+        {
+            doc.insert(kordlet_types::link::COMPUTER_USE_REQUEST_KEY.into(), request.to_json());
+        }
     }
     let mut run = Row::new(run::KIND, doc);
     run.put(&mut out);
@@ -4213,6 +4231,88 @@ mod tests {
             Reply::V1(run) => run["id"].as_str().unwrap().to_string(),
             other => panic!("unexpected reply {other:?}"),
         }
+    }
+
+    // COMPUTER-USE-REQUEST-01: a lane run carries its card's request in force (only its level, apps and sites) and
+    // gives it to each step it queues with the screen guard's grant, but never to a merge or a deploy; a request of
+    // level none is no request. A run with only the older `computer_use: true` keeps giving only that.
+    #[test]
+    fn a_lane_run_carries_its_cards_computer_use_request_to_the_steps_it_queues() {
+        let submit = |world: &mut World, key: &str, request: Value| {
+            let lane = json!({"card_id": "card-1", "assignee": {"harness": "codex"}, "autopilot": true,
+                "computer_use_request": request});
+            let body = json!({"project": "demo", "idea": "Click through", "idempotency_key": key,
+                "brain_harness": "codex", "source": "kanban:card-1"});
+            let decision = world
+                .decide(Command::Run(RunCmd::Submit {
+                    body: body.as_object().cloned().unwrap(),
+                    terminal_permissions: None,
+                    lane_context: Some(lane),
+                }))
+                .unwrap();
+            match decision.reply {
+                Reply::V1(run) => run["id"].as_str().unwrap().to_string(),
+                other => panic!("unexpected reply {other:?}"),
+            }
+        };
+        let mut world = World::new();
+        let card = json!({"id": "card-1", "project": "demo", "title": "Click through", "lane": "backlog",
+            "assignee": {"harness": "codex"}, "autopilot": true});
+        world.view.put(&crate::entities::card::Card::from_v1(&card).unwrap());
+        let stored = json!({"level": "desktop", "apps": ["Safari"], "sites": [], "set_by": "owner",
+            "set_at": "2027-01-15T08:00:00+00:00"});
+        let request = json!({"level": "desktop", "apps": ["Safari"], "sites": []});
+        let run_id = submit(&mut world, "lane-1", stored);
+        assert_eq!(world.run(&run_id).to_v1()["computer_use_request"], request);
+        let planner = world.step_of(&run_id, "plan").to_v1();
+        assert_eq!(
+            (&planner["computer_use_request"], &planner["computer_use"]),
+            (&request, &json!(true))
+        );
+        let mut run = Row::of_run(&world.run(&run_id));
+        let mut out = Vec::new();
+        for (stage, carries) in [("implement", true), ("test", true), ("merge", false), ("deploy", false)] {
+            let step = job(&mut world.ctx(), &mut out, &mut run, stage, "p", StepOptions::default()).unwrap();
+            let doc = step.value();
+            assert_eq!(doc.get("computer_use_request").is_some(), carries, "{stage}");
+            assert_eq!(doc.get("computer_use").is_some(), carries, "{stage}");
+        }
+
+        let run_id = submit(&mut world, "lane-2", json!({"level": "none"}));
+        let run = world.run(&run_id).to_v1();
+        assert!(run.get("computer_use_request").is_none());
+        let planner = world.step_of(&run_id, "plan").to_v1();
+        assert!(planner.get("computer_use_request").is_none() && planner.get("computer_use").is_none());
+
+        // Only a genuinely old boolean grant gets the legacy behavior. Invalid structured scope never turns into
+        // an unrestricted desktop request, and explicit none overrides a leftover boolean.
+        let mut run = Row::of_run(&world.run(&run_id));
+        run.set("computer_use", json!(true));
+        for request in [json!({"level": "none"}), json!({"level": "warp"}), Value::Null] {
+            run.set("computer_use_request", request);
+            let step = job(
+                &mut world.ctx(),
+                &mut out,
+                &mut run,
+                "implement",
+                "p",
+                StepOptions::default(),
+            )
+            .unwrap();
+            assert!(step.get("computer_use").is_null());
+            assert!(step.get("computer_use_request").is_null());
+        }
+        run.pop("computer_use_request");
+        let legacy = job(
+            &mut world.ctx(),
+            &mut out,
+            &mut run,
+            "implement",
+            "p",
+            StepOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(legacy.get("computer_use"), &json!(true));
     }
 
     // P5-07: with `RoleRouting` on, an Auto card's planner takes the brain's route (Claude Code first, though the card

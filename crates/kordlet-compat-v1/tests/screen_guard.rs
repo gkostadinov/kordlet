@@ -125,7 +125,12 @@ async fn only_the_owner_lends_a_machines_screen_and_a_refused_step_waits_for_a_f
         .post(
             "/api/v1/workers/register",
             json!({"id": "worker-1", "machine": "host-a", "harnesses": ["codex", "claude"], "projects": ["demo"],
-                   "capacity": 1, "version": "release-a"}),
+                   "capacity": 1, "version": "release-a",
+                   // COMPUTER-USE-REQUEST-01: a computer-use step goes only to an agent with a passed check that
+                   // covers it and that reports how it settles app approvals.
+                   "computer_use": {"codex": {"level": "desktop", "verified_at": NOW_S - 60,
+                                              "checked_at": NOW_S - 60, "reason": null}},
+                   "computer_use_settle": {"codex": {"apps": false, "sites": false}}}),
             WORKER_1,
         )
         .await;

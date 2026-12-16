@@ -34,6 +34,7 @@ import type { CardAttachment, CardDraft, Lane } from "../../lib/types";
 import { observeTask, requestTaskLifecycle } from "../../lib/taskLifecycle";
 import { waitSkip } from "../../lib/dependencies";
 import { CardAttachmentList } from "../../components/Attachments";
+import { ComputerUseSection } from "../../components/ComputerUseSection";
 import { attachmentsAvailable, cardScope, PICKER_MISSING_MESSAGE, uploadAttachment } from "../../lib/attachments.ts";
 import { cardAttachments, observeCardAttachments, pickForCard, requestAttachmentAction, uploadKeys } from "../../lib/cardAttachments.ts";
 
@@ -343,6 +344,7 @@ export default function CardScreen() {
               </Text>
             </View>
           </View>}
+          {!external && !history && <ComputerUseSection card={card} readOnly={readOnly || !!card.restore_paused || card.lane === "done"} refresh={resource.refresh} />}
           {!external && !history && api && <>
             <SectionTitle>Attachments</SectionTitle>
             <CardAttachmentList api={api} cardId={card.id} items={cardAttachments(card)} disabled={readOnly || uploading} busyId={fileBusy} confirming={removing}

@@ -13,6 +13,7 @@ import { waitingPanel } from "./waiting.js";
 import { stepAttachmentsText } from "./attachments.js";
 import { attachmentsPanel } from "./panel.js";
 import { ACCEPT, MAX_STEER_FILES, attachIcon, cardUploader, createSteerFiles, pendingStrip, steerBody, uploadThenSteer } from "./steer-files.js";
+import { computerUsePanel } from "./computer-use.js";
 
 /** @typedef {import("../../core/types").CardView} CardView */
 /** @typedef {import("../../core/types").RunView} RunView */
@@ -139,7 +140,8 @@ function show(app, page, id) {
   const steer = steerForm(app, id);
   const agent = agentPicker(app, id);
   const waiting = waitingPanel(app, id);
-  page.replaceChildren(el("header", { class: "card-head" }, [el("div", {}, [title, meta]), close]), waiting.el, agent, atts.el, steps, received, tabs, panes, steer.el);
+  const computerUse = computerUsePanel(app, id);
+  page.replaceChildren(el("header", { class: "card-head" }, [el("div", {}, [title, meta]), close]), waiting.el, agent, computerUse.el, atts.el, steps, received, tabs, panes, steer.el);
   close.addEventListener("click", () => {
     history.pushState(null, "", globalThis.location.pathname + globalThis.location.search);
     globalThis.dispatchEvent(new HashChangeEvent("hashchange"));
@@ -170,6 +172,7 @@ function show(app, page, id) {
     title.textContent = card.title;
     meta.textContent = `${card.project} · ${laneName(card.lane)} · ${cardState(card).text}`;
     atts.set(card);
+    computerUse.set(card);
   }
 
   /** The files each step of the run received, from the step's own `attachments`. */
@@ -278,6 +281,7 @@ function show(app, page, id) {
     closed = true;
     unsubscribe();
     waiting.close();
+    computerUse.destroy();
     atts.destroy();
     transcript?.destroy();
   };

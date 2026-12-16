@@ -42,6 +42,147 @@ pub struct CardView {
     /// The owner's files the card holds (images and PDFs), oldest first; absent when it holds none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<CardAttachment>,
+    /// COMPUTER-USE-REQUEST-01: what the card asks for, what waits for the owner and what its sessions declined.
+    #[serde(default)]
+    pub computer_use: CardComputerUseView,
+}
+
+/// COMPUTER-USE-REQUEST-01: a card's computer use as the board shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CardComputerUseView {
+    /// The request in force (the owner's own, or one the owner approved); `null` when the card asks for none.
+    #[serde(default)]
+    pub request: Option<ComputerUseInForce>,
+    /// `pending` whenever something waits (a request for the owner's approval, app approvals, or a machine that
+    /// covers the request), `in_force` when a request above none is in force, else `none`.
+    pub state: String,
+    /// A request a brain, an MCP participant or a hub principal set, waiting for the owner; it grants nothing.
+    #[serde(default)]
+    pub pending: Option<ComputerUsePending>,
+    /// The app approvals of the card, one per machine and app.
+    #[serde(default)]
+    pub app_approvals: Vec<ComputerUseAppApproval>,
+    /// What the card's first queued computer-use step waits for, if anything.
+    #[serde(default)]
+    pub waiting: Option<ComputerUseWaiting>,
+    /// What its sessions declined because the request does not list it, newest last.
+    #[serde(default)]
+    pub notes: Vec<ComputerUseNote>,
+}
+
+impl Default for CardComputerUseView {
+    fn default() -> Self {
+        CardComputerUseView {
+            request: None,
+            state: "none".into(),
+            pending: None,
+            app_approvals: Vec::new(),
+            waiting: None,
+            notes: Vec::new(),
+        }
+    }
+}
+
+/// The computer-use request in force on a card.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ComputerUseInForce {
+    /// `browser` or `desktop`.
+    pub level: String,
+    #[serde(default)]
+    pub apps: Vec<String>,
+    #[serde(default)]
+    pub sites: Vec<String>,
+    /// `owner`, or the requester whose request the owner approved.
+    #[serde(default)]
+    pub set_by: Option<String>,
+    #[serde(default)]
+    pub set_at: Option<String>,
+}
+
+/// A computer-use request waiting for the owner's approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ComputerUsePending {
+    /// `none`, `browser` or `desktop`.
+    pub level: String,
+    #[serde(default)]
+    pub apps: Vec<String>,
+    #[serde(default)]
+    pub sites: Vec<String>,
+    pub requested_by: String,
+    pub requested_at: String,
+    pub approval_id: String,
+}
+
+/// One app a card's steps may drive on one machine, as the owner decided it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ComputerUseAppApproval {
+    pub app: String,
+    pub worker_id: String,
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// `pending`, `approved` or `declined`.
+    pub state: String,
+    pub approval_id: String,
+}
+
+/// What a card's computer-use step waits for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ComputerUseWaiting {
+    /// `no_coverage`, `apps_pending`, `app_declined` or `cannot_settle`.
+    pub reason: String,
+    /// The controller's sentence for the owner.
+    pub message: String,
+    pub job_id: String,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub harness: Option<String>,
+    /// `browser` or `desktop`.
+    pub level: String,
+    /// The apps or sites it is about.
+    #[serde(default)]
+    pub names: Vec<String>,
+    /// Each online machine of the project and why it does not cover the step.
+    #[serde(default)]
+    pub missing: Vec<ComputerUseMissing>,
+}
+
+/// One machine that does not cover a computer-use step, and why.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ComputerUseMissing {
+    pub worker_id: String,
+    pub machine: String,
+    pub reason: String,
+}
+
+/// An app or site a session declined because the card's request does not list it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ComputerUseNote {
+    pub at: String,
+    pub job_id: String,
+    #[serde(default)]
+    pub stage: Option<String>,
+    pub worker_id: String,
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// `app` or `site`.
+    pub kind: String,
+    pub name: String,
+}
+
+/// `POST /api/v2/cards/<id>/computer-use` (and `computer_use` of [`CardCreate`]): what a card asks for. The owner's
+/// is in force at once; a brain's or an MCP participant's waits for the owner's approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CardComputerUse {
+    /// `none`, `browser` or `desktop`.
+    pub level: String,
+    /// macOS app names or bundle ids, at most 12, desktop only.
+    #[serde(default)]
+    pub apps: Vec<String>,
+    /// Origins (`https://example.com`) or host patterns (`example.com`, `*.example.com`), at most 12.
+    #[serde(default)]
+    pub sites: Vec<String>,
 }
 
 /// One file a card holds (`POST /api/v2/cards/<id>/attachments`), as the card holds it. The bytes are fetched from
@@ -96,6 +237,9 @@ pub struct CardCreate {
     /// `qa-visual`); refused while the flag is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// COMPUTER-USE-REQUEST-01: what the card asks for; the owner's is in force at creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_use: Option<CardComputerUse>,
 }
 
 /// `POST /api/v2/cards/<id>/accept`: the owner's acceptance of a `human` phase of the card's workflow run.
@@ -267,5 +411,26 @@ mod tests {
         let v = serde_json::to_value(&card).unwrap();
         assert_eq!(v["attachments"][0]["type"], "image/png");
         assert!(v["attachments"][0].get("draft_id").is_none());
+    }
+
+    // COMPUTER-USE-REQUEST-01: a card read without `computer_use` (an older controller) reads as asking for none, and
+    // the request body refuses unknown fields and defaults its lists.
+    #[test]
+    fn a_cards_computer_use_defaults_to_none_and_its_request_body_is_strict() {
+        let card: CardView = serde_json::from_value(serde_json::json!({"id": "c", "project": "p", "title": "t",
+            "lane": "plan", "revision": 1, "created_at": "a", "updated_at": "b"}))
+        .unwrap();
+        assert_eq!(card.computer_use, CardComputerUseView::default());
+        assert_eq!(serde_json::to_value(&card).unwrap()["computer_use"]["state"], "none");
+        let body: CardComputerUse = serde_json::from_value(serde_json::json!({"level": "browser"})).unwrap();
+        assert_eq!((body.apps.len(), body.sites.len()), (0, 0));
+        assert!(
+            serde_json::from_value::<CardComputerUse>(serde_json::json!({"level": "desktop", "grant": true})).is_err()
+        );
+        let create: CardCreate =
+            serde_json::from_value(serde_json::json!({"project": "p", "title": "t", "description": "d",
+            "computer_use": {"level": "desktop", "apps": ["Safari"]}}))
+            .unwrap();
+        assert_eq!(create.computer_use.map(|c| c.apps), Some(vec!["Safari".to_string()]));
     }
 }

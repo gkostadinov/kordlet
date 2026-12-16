@@ -40,7 +40,8 @@ optimistically.
 
 | Route | What |
 |---|---|
-| `GET/POST /api/v2/cards`, `GET /api/v2/cards/<id>` | Cards; create one with `{project, title, description, lane?}` (`backlog` waits, `plan` starts). |
+| `GET/POST /api/v2/cards`, `GET /api/v2/cards/<id>` | Cards; create one with `{project, title, description, lane?, computer_use?}` (`backlog` waits, `plan` starts; `computer_use` is a [computer-use request](#computer-use-requests)). A card's `computer_use` says what it asks for and what waits. |
+| `POST /api/v2/cards/<id>/computer-use` | Sets a card's [computer-use request](#computer-use-requests), `{level, apps, sites}`: the owner's is in force at once, a brain's waits for the owner. Answers the card. |
 | `GET /api/v2/cards/<id>/runs`, `GET /api/v2/runs/<id>` | Runs with their steps. |
 | `POST /api/v2/cards/<id>/steers` | Guidance for the running step: `{text, mode: queue | interrupt | redirect}`, answered with its delivery. |
 | `POST /api/v2/cards/<id>/move` | Move a card to a lane. |
@@ -56,16 +57,107 @@ optimistically.
 | `GET /api/v2/learning/<list>`, `POST /api/v2/learning/<id>/undo` | What the self-improvement loop changed, and undo. |
 | `GET /api/v2/learning/modes`, `POST /api/v2/learning/mode` | Each scope's learning mode with the power test the eval role reported, and the owner's switch (`{scope, mode}`: `off`, `observe`, `shadow`, `auto`). `shadow` and `auto` need the controller's custody isolation; `auto` needs a passing power test; a refusal says which is missing. `kordlet kit modes` and `kordlet kit mode <scope> <mode>` use them. |
 | `GET /api/v2/campaigns`, `/campaigns/<id>/brief` | Campaigns and their briefs. |
-| `GET /api/v2/machines` | Workers: status, slots, harnesses and permission modes, each machine's run mode (`run_mode`, `run_mode_source`, `run_mode_override`, `configured_run_mode`; `bypass` is the badge), and its `screen` (SCREEN-GUARD-01): `{state, card, lent, lent_until, idle_threshold_s, idle_s, display, reported_at}`, `state` being `unknown` while the machine is offline or its worker sent no fresh screen report, else in this order `locked`, `in_use` (`card` is `{run_id, job_id, title}` of the session holding the screen), `lent` (while the owner's lend holds), `owner_active`, `free`, `unknown`; per-agent `computer_use` reports (`level`, `verified_at`, `checked_at`, `reason`, Unix seconds). Missing, malformed or expired reports read as `none` with a reason. `computer_use_check` carries the pending owner request. |
+| `GET /api/v2/machines` | Workers: status, slots, harnesses and permission modes, each machine's run mode (`run_mode`, `run_mode_source`, `run_mode_override`, `configured_run_mode`; `bypass` is the badge), and its `screen` (SCREEN-GUARD-01): `{state, card, lent, lent_until, idle_threshold_s, idle_s, display, reported_at}`, `state` being `unknown` while the machine is offline or its worker sent no fresh screen report, else in this order `locked`, `in_use` (`card` is `{run_id, job_id, title}` of the session holding the screen), `lent` (while the owner's lend holds), `owner_active`, `free`, `unknown`; per-agent `computer_use` reports (`level`, `verified_at`, `checked_at`, `reason`, Unix seconds). Missing, malformed or expired reports read as `none` with a reason. `computer_use_check` carries the pending owner request. `apps` is the owner's app allow-list for the machine and `computer_use_settle` (`{"<agent>": {apps, sites}}`) says which of its agents can approve apps and sites ahead of time (COMPUTER-USE-REQUEST-01). |
 | `POST /api/v2/machines/<worker>/run-mode` | The owner sets how a machine runs its sessions, `{"mode": "bypass" \| "system" \| null}` (null goes back to the worker's configured mode). Owner only, journaled as `system.machine_run_mode`; the worker applies it from its next claim on. Answers `{ok, worker_id, run_mode, override, previous}`. |
 | `POST /api/v2/machines/<worker>/screen` | The owner lends a machine's screen to computer-use cards, `{"action": "lend", "until": <wall seconds> \| null}` (null: until taken back; otherwise in the future and at most 7 days ahead), takes it back, `{"action": "take_back"}`, or sets the owner idle time after which the screen may be used, `{"action": "idle_threshold", "seconds": 60..86400 \| null}` (null: 600). Owner only; requires `Idempotency-Key` for browser and bearer clients. A key replays the original answer across controller restarts without repeating the change, even after Take back; the same key for another machine or change is 409. Changes are journaled as `system.machine_screen`; a change that changes nothing adds only its request receipt. Answers `{ok, worker_id, screen}`, `screen` being what the worker reads next: `{idle_threshold_s, lent, lent_until}` (an ended lend answers `lent: false`). |
 | `GET /api/v2/workers/<worker>/screen` | The owner's settings for that worker's own screen, `{idle_threshold_s, lent, lent_until}`, which its screen guard reads after each link beat (SCREEN-GUARD-01). That worker's credential only; a worker that cannot read it treats its screen as not lent. |
+| `POST /api/v2/machines/<worker>/apps` | The owner's app allow-list for a machine, `{"action": "add" \| "remove" \| "set", "apps": [...]}`: at most 64 apps, each valid as a request's app; the same app in another case or with `.app` is the same app. Owner only, journaled as `system.machine_apps` only when the list changes. Answers `{ok, worker_id, apps}`. |
+| `POST /api/v2/machines/<worker>/apps/decide` | The owner decides an app approval (`computer_use_app`) of that machine, `{"approval_id", "accepted", "allow_on_machine", "channel": "web" \| "mobile" \| "cli"}`: Approve once (`accepted: true`), Approve and allow on this machine (`allow_on_machine: true` as well, which adds the app to the allow-list in the same decision) or Decline (`accepted: false`). Owner only. Answers `{id, status, apps}`. |
+| `GET /api/v2/workers/<worker>/apps` | That worker's own allow-list, `{apps}`. That worker's credential only. |
+| `POST /api/v2/workers/<worker>/computer-use/settle` | `{job_id}` of a step running on that worker: settles the apps its request lists (see [below](#computer-use-requests)). That worker's credential only. |
+| `POST /api/v2/workers/<worker>/computer-use/notes` | `{job_id, notes: [{kind: "app" \| "site", name}]}` of a step running on that worker, at most 8 notes: what the session asked for outside its request and was declined. That worker's credential only. Answers `{ok}`. |
 | `POST /api/v2/machines/<worker>/computer-use-check` | Owner only, empty object body with an `Idempotency-Key`. Journals a recheck request; its revision reaches the worker in its next link beat answer. A repeated key does not request another check. Requests a bounded live screenshot check; does not change ordinary sessions' computer-use settings. |
 | `GET /api/v2/hub/<listing>` | What the hub-v1 indexer sees. |
 | `GET /api/v2/push/key`, `POST /api/v2/push/subscribe`, `DELETE .../subscribe/<id>` | Web push for the browser client: the server's public key and the browser's subscription. |
 | `POST /api/v2/push/devices` | A phone's Expo push token `{token}`; one subscription per phone. Every push carries a fixed sentence and an opaque id only. |
 
 Most read routes are for the owner only.
+
+## Computer-use requests
+
+A card asks for computer use with a request (COMPUTER-USE-REQUEST-01), `{"level", "apps", "sites"}`, and nothing else:
+
+- `level` is required on a request: `none`, `browser` or `desktop`. A card created without `computer_use` defaults to
+  `none`.
+- `apps`: at most 12 macOS app names or bundle ids of 1 to 128 characters, without `*`, `/`, `\` or control
+  characters, only with `desktop`. Case and a trailing `.app` do not matter: `Safari.app` is `Safari`.
+- `sites`: at most 12 entries of at most 253 characters: origins (`https://example.com`, `http://localhost:3000`) or
+  host patterns (`example.com`, `*.example.com`), `http` or `https` only, with no path, query or user info, not with
+  `none`. A wildcard is only a
+  whole first label `*`, covers exactly one label and has at least two labels after it (never `*`, `*.com` or
+  `foo*.example.com`). An origin matches its scheme and effective port exactly (`https://example.com` allows port
+  443, not 8443); a host pattern without a scheme or port permits either supported scheme and any port.
+
+Entries are trimmed and duplicates dropped. An invalid request is `400` with a sentence that says what is wrong; a card
+in Trash or done refuses one.
+
+The owner's request is in force at once, replacing anything pending, and is copied to the card's run. A request from
+anyone else (a brain's token on `POST /api/v2/cards/<id>/computer-use`, an MCP participant's `card_computer_use` or
+`card_create`) is pending and grants nothing: it creates a tier 2 approval of kind `computer_use_request` (lasting 7
+days) in the approvals inbox, and a newer request for the same card supersedes it. Approved, it comes into force only
+if the card's pending request still has that approval and exactly its level, apps and sites; declined or expired, it
+is dropped. Asking for the request in force with nothing pending changes nothing. Only an older step's `computer_use: true`
+without a structured request reads as desktop with no apps and no sites. A malformed structured request or an explicit
+`none` grants nothing, even beside a stale boolean grant.
+
+Approval answers carry the exact scope in an optional `computer_use` field: `{kind: "request", card_id,
+request: {level, apps, sites}}` or `{kind: "app", card_id, worker_id, machine, app, job_id}`. Clients use these fields,
+not punctuation in the human-readable preview, when showing what the owner will approve.
+
+The card's `computer_use` is always present: `{request, state, pending, app_approvals, waiting, notes}`. `request` is
+the request in force (`{level, apps, sites, set_by, set_at}`, `set_by` being `owner` or the requester the owner
+approved) or null; `pending` is the one waiting (`{level, apps, sites, requested_by, requested_at, approval_id}`) or
+null; `state` is `pending` while anything waits, else `in_force` for a request above `none`, else `none`.
+`app_approvals` lists `{app, worker_id, machine, state, approval_id}` (`pending`, `approved` or `declined`). `waiting`
+is null or `{reason, message, job_id, stage, harness, level, names, missing}`. `notes` (newest last, at most 20) are the
+in-session declines, `{at, job_id, stage, worker_id, machine, kind, name}`.
+
+Every step of the run but a merge or a deploy carries the request in force. An agent step is offered to a worker only
+when its agent is not Paseo, the worker is not one the step was refused on, the worker reports
+`computer_use_settle` for that agent (an older worker gets no such step) with `apps` or `sites` true when the request
+lists any, and that agent's checked level on the machine covers the request at the claim (a stale, missing or malformed
+report reads as `none`). When no online machine of the card's project covers a step, `waiting` has reason
+`no_coverage` and `missing` lists each machine with why (`{worker_id, machine, reason}`), for example "No machine has
+a checked Desktop level for Codex; run Check again on Machines". Nothing is claimed, so no attempt is spent. A trusted
+command step without an agent still requires a worker that understands request settlement and settles the controller's
+app approvals before running commands; there is no agent level or CLI home to check for that step.
+
+Before reservation commands, Git, preflight or any agent process starts, the worker settles the step: its agent must
+be able to approve each listed app and site ahead of time, then `POST .../computer-use/settle` answers `{status, request, apps,
+allow_list}`. Each app is `allowed` (on the machine's allow-list), `approved` (an accepted app approval for this card
+and machine), `declined`, or `pending`; an app with none of these gets a new tier 2 approval of kind
+`computer_use_app` (7 days), which the web and phone show with Approve once, Approve and allow on this machine, and
+Decline. An accepted one covers that app for that card on that machine from then on; a declined one keeps the card off
+that machine. `status` is `settled`, `waiting` or `declined` (`declined` wins). Unless settled, the worker fails the
+claim with `computer_use_unsettled` and a reason, and the controller puts the step back in the queue without
+spending an attempt (never a step that may have published), journaled as `job.computer_use_requeued`:
+
+- `apps_pending`: "Waiting for your approval to use Safari, Notes on mac-1". The step is held up to an hour and
+  given back as soon as the owner decides one of its apps; when the controller names no waiting app (the worker got
+  no settlement), it is held for a minute. Identical waits in a row fold into one `attempt_history` entry with a
+  `repeats` count.
+- `app_declined`: "You declined Safari on mac-1, so this step runs on another machine".
+- `cannot_settle`: "Codex on mac-1 cannot approve example.com ahead of time".
+- `request_changed`: the card's request changed after the claim (the controller's settlement names another one);
+  the step goes back at once, with no hold and no refusal, and is claimed again with the request in force.
+
+None of these requeues counts against a stage's retry limit.
+
+After `app_declined` or `cannot_settle` the step is not offered to that machine again. The controller names the apps
+from its own state, and for `cannot_settle` keeps only names on the step's own request. Settled, the worker writes the
+approved apps and sites into the session's private CLI home before taking the screen lease. Those settings replace
+the previous grant lists exactly, including empty lists, so a reused private home cannot retain wider grants. Shared
+CLI homes stay untouched. The session starts with only the requested level on.
+
+Supported in-session computer-use permission requests are matched against the request: listed sites are accepted,
+others declined, and the worker posts each decline to `.../computer-use/notes` while the session continues. The current
+driver handles Claude in Chrome navigation prompts. The pinned Codex app-server protocol has no app/site approval
+request type, and built-in agents have no documented private-home preapproval setting, so requests with app or site
+lists do not launch on those agents; see [Providers](providers.md#computer-use-requests). Nothing waits for the owner
+on screen.
+
+Journal kinds: `card.computer_use_requested` (with `in_force` and `approval_id`), `card.computer_use_decided`,
+`card.computer_use_noted`, `job.computer_use_requeued` and `system.machine_apps`.
 
 ## MCP
 
@@ -104,7 +196,8 @@ idles out (two hours) or is dropped as its caller's oldest.
 | `memory_note` | Leave a note for consolidation. A note is never a fact. |
 | `atlas_lookup` | A subtree's summary, only for the tree hash given. |
 | `cards_list`, `card_get`, `run_get` | Read cards and runs of the participant's projects. |
-| `card_create` | Hand work to the swarm. A participant's card may not merge or deploy without the owner. |
+| `card_create` | Hand work to the swarm. A participant's card may not merge or deploy without the owner. Its optional `computer_use` request waits for the owner. |
+| `card_computer_use` | Ask for computer use on a card, `{card_id, level, apps, sites, idempotency_key}`. The request waits for the owner's approval and grants nothing until then. |
 | `card_steer` | Guide a running card. |
 | `approvals_request` | Ask the owner to decide on an action the session wants to take itself, at no tier below the action's floor. Kordlet executes nothing; at most five wait per session. |
 | `approvals_wait` | Wait up to a minute for the decision on one of the session's own requests. |

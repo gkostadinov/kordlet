@@ -210,6 +210,19 @@ pub struct MachineScreen {
     pub by: String,
 }
 
+/// COMPUTER-USE-REQUEST-01: the owner changed the apps agents may drive on one machine (its app allow-list): added
+/// apps, removed them or set the whole list. `apps` is what the change named; the list after it is the setting
+/// `machine_apps`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineApps {
+    pub worker_id: String,
+    /// `add`, `remove` or `set`.
+    pub change: String,
+    #[serde(default)]
+    pub apps: Vec<String>,
+    pub by: String,
+}
+
 /// Events of the `system` family.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SystemEvent {
@@ -225,6 +238,7 @@ pub enum SystemEvent {
     TranscriptCompaction(TranscriptCompaction),
     MachineRunMode(MachineRunMode),
     MachineScreen(MachineScreen),
+    MachineApps(MachineApps),
 }
 
 const KINDS: &[(&str, u32)] = &[
@@ -240,6 +254,7 @@ const KINDS: &[(&str, u32)] = &[
     ("system.transcript_compaction", SYSTEM_VER),
     ("system.machine_run_mode", SYSTEM_VER),
     ("system.machine_screen", SYSTEM_VER),
+    ("system.machine_apps", SYSTEM_VER),
 ];
 
 fn to_value<T: Serialize>(v: &T) -> Value {
@@ -264,6 +279,7 @@ impl EventFamily for SystemEvent {
             SystemEvent::TranscriptCompaction(_) => KINDS[9].0,
             SystemEvent::MachineRunMode(_) => KINDS[10].0,
             SystemEvent::MachineScreen(_) => KINDS[11].0,
+            SystemEvent::MachineApps(_) => KINDS[12].0,
         }
     }
 
@@ -285,6 +301,7 @@ impl EventFamily for SystemEvent {
             SystemEvent::TranscriptCompaction(p) => to_value(p),
             SystemEvent::MachineRunMode(p) => to_value(p),
             SystemEvent::MachineScreen(p) => to_value(p),
+            SystemEvent::MachineApps(p) => to_value(p),
         }
     }
 
@@ -308,6 +325,7 @@ impl EventFamily for SystemEvent {
             "system.transcript_compaction" => SystemEvent::TranscriptCompaction(parse(kind, payload)?),
             "system.machine_run_mode" => SystemEvent::MachineRunMode(parse(kind, payload)?),
             "system.machine_screen" => SystemEvent::MachineScreen(parse(kind, payload)?),
+            "system.machine_apps" => SystemEvent::MachineApps(parse(kind, payload)?),
             _ => return Err(DecodeError::UnknownKind(kind.to_string())),
         })
     }
@@ -400,6 +418,12 @@ mod tests {
                 idle_threshold_s: None,
                 by: "owner".into(),
             }),
+            SystemEvent::MachineApps(MachineApps {
+                worker_id: "worker-1".into(),
+                change: "add".into(),
+                apps: vec!["Safari".into()],
+                by: "owner".into(),
+            }),
         ]
     }
 
@@ -481,6 +505,17 @@ mod tests {
 
     /// A screen change keeps its payload shape: a lend until taken back and a threshold back to the default carry no
     /// optional field, and such a payload still reads.
+    #[test]
+    fn the_machine_apps_payload_shape() {
+        let e = &samples()[12];
+        assert_eq!(e.kind(), "system.machine_apps");
+        assert_eq!(
+            e.payload(),
+            json!({"worker_id": "worker-1", "change": "add", "apps": ["Safari"], "by": "owner"})
+        );
+        assert!(SystemEvent::decode(e.kind(), 1, &json!({"worker_id": "worker-1"})).is_err());
+    }
+
     #[test]
     fn the_machine_screen_payload_shape() {
         let e = &samples()[11];

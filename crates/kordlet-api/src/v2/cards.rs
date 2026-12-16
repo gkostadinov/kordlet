@@ -11,6 +11,8 @@
 //!   step ended); the same key with other guidance is 409 `idempotency_mismatch`.
 //! - `POST /api/v2/cards/<id>/accept`: `WorkflowTemplates`, the owner's acceptance (or refusal) of the `human` phase
 //!   of the card's workflow run that waits for them; 409 when no such phase waits.
+//! - `POST /api/v2/cards/<id>/computer-use`: what the card asks for (COMPUTER-USE-REQUEST-01): the owner's request is
+//!   in force at once, a brain token's waits for the owner's approval.
 //!
 //! Every answer is a typed shape of `kordlet_types::api`; every failure is the v2 error envelope.
 
@@ -21,8 +23,8 @@ use axum::routing::{get, post};
 use http::{HeaderMap, StatusCode};
 use kordlet_domain::{Actor, Command, Reply, Submission, View};
 use kordlet_types::api::cards::{
-    CardAccept, CardAttachment, CardAttachmentPin, CardCreate, CardMove, CardView, SteerAttachment, SteerDelivery,
-    SteerMode, SteerRequest, SteerView,
+    CardAccept, CardAttachment, CardAttachmentPin, CardComputerUse, CardCreate, CardMove, CardView, SteerAttachment,
+    SteerDelivery, SteerMode, SteerRequest, SteerView,
 };
 use kordlet_types::api::common::{IDEMPOTENCY_HEADER, Page, attachment, valid_idempotency_key};
 use kordlet_types::api::runs::{RunView, StepAttachment, StepView};
@@ -43,8 +45,30 @@ fn opt(doc: &Value, key: &str) -> Option<String> {
     Some(text(doc, key).to_string()).filter(|s| !s.is_empty())
 }
 
-/// The v2 shape of a stored card document.
+/// The v2 shape of a stored card document. Without a clock, `computer_use.waiting` shows only a step held for app
+/// approvals; [`card_view_at`] also looks for a step no machine covers.
 pub fn card_view(view: &dyn View, doc: &Value) -> CardView {
+    card_view_with(view, None, doc)
+}
+
+/// The v2 shape of a stored card document, its computer use read with the configuration at `now`.
+pub fn card_view_at(
+    view: &dyn View,
+    config: &kordlet_domain::config::Config,
+    now: kordlet_types::TsUs,
+    doc: &Value,
+) -> CardView {
+    card_view_with(view, Some((config, now)), doc)
+}
+
+fn card_view_with(
+    view: &dyn View,
+    coverage: Option<(&kordlet_domain::config::Config, kordlet_types::TsUs)>,
+    doc: &Value,
+) -> CardView {
+    let raw = doc.as_object().cloned().unwrap_or_default();
+    let computer_use = serde_json::from_value(kordlet_domain::board::card::computer_use_public(view, coverage, &raw))
+        .unwrap_or_default();
     let run_id = opt(doc, "run_id");
     let run_status = run_id
         .as_deref()
@@ -87,6 +111,7 @@ pub fn card_view(view: &dyn View, doc: &Value) -> CardView {
                 attachment_of_value(&shown, id)
             })
             .collect(),
+        computer_use,
     }
 }
 
@@ -204,6 +229,7 @@ pub(crate) struct ListQuery {
 pub(crate) fn list(
     view: &dyn View,
     config: &kordlet_domain::config::Config,
+    now: kordlet_types::TsUs,
     q: &ListQuery,
 ) -> Result<Page<CardView>, V2Error> {
     let limit = q.limit.unwrap_or(50);
@@ -233,7 +259,7 @@ pub(crate) fn list(
             if doc.doc.get("deleted_at").is_some_and(|d| !d.is_null() && d != "") {
                 continue;
             }
-            let card = card_view(view, &doc.doc);
+            let card = card_view_at(view, config, now, &doc.doc);
             if q.lane.as_deref().is_some_and(|l| l != card.lane) {
                 continue;
             }
@@ -266,7 +292,8 @@ async fn get_cards(
     // client applies twice changes nothing (revisions only rise).
     let seq = state.journal.readers().head().ok().flatten().map_or(0, |c| c.seq);
     let (live, config) = (state.controller.live(), state.controller.config());
-    let mut page = tokio::task::spawn_blocking(move || list(&*live, &config.domain, &q))
+    let now = state.auth.now();
+    let mut page = tokio::task::spawn_blocking(move || list(&*live, &config.domain, now, &q))
         .await
         .map_err(|_| ApiError::Internal)??;
     page.seq = Some(seq);
@@ -279,9 +306,7 @@ async fn get_card(
     Path(id): Path<String>,
 ) -> Result<Response, V2Error> {
     require_owner(&caller)?;
-    let live = state.controller.live();
-    let card = live.card(&id).ok_or(ApiError::NotFound)?.to_v1();
-    Ok(json_ok(StatusCode::OK, &card_view(&*live, &card)))
+    Ok(json_ok(StatusCode::OK, &card_now(&state, &id)?))
 }
 
 /// The idempotency key and the origin every mutation must carry.
@@ -356,6 +381,9 @@ pub(crate) async fn create_card(
     if let Some(template) = &create.template {
         v1.insert(kordlet_domain::workflow::engine::TEMPLATE_FIELD.into(), json!(template));
     }
+    if let Some(request) = &create.computer_use {
+        v1.insert("computer_use".into(), json!(request));
+    }
     v1.insert("idempotency_key".into(), json!(format!("v2:{key}")));
     let reply = state
         .controller
@@ -375,7 +403,87 @@ pub(crate) async fn create_card(
     let live = state.controller.live();
     let id = text(&card, "id").to_string();
     let stored = live.card(&id).map(|c| c.to_v1()).unwrap_or(card);
-    Ok(card_view(&*live, &stored))
+    Ok(card_view_at(
+        &*live,
+        &state.controller.config().domain,
+        state.auth.now(),
+        &stored,
+    ))
+}
+
+/// One card as the board shows it now; 404 when there is none.
+fn card_now(state: &AppState, id: &str) -> Result<CardView, V2Error> {
+    let live = state.controller.live();
+    let card = live.card(id).ok_or(ApiError::NotFound)?.to_v1();
+    Ok(card_view_at(
+        &*live,
+        &state.controller.config().domain,
+        state.auth.now(),
+        &card,
+    ))
+}
+
+/// `POST /api/v2/cards/<id>/computer-use` (COMPUTER-USE-REQUEST-01) `{"level": "none" | "browser" | "desktop", "apps":
+/// [...], "sites": [...]}`: what the card asks for. The owner's request is in force at once; a brain token's (for a
+/// card of one of its projects) waits for the owner's approval as `brain:<name>` and grants nothing until the owner
+/// approves exactly that request. A worker credential is refused. A mutation: an `Idempotency-Key` always, the exact
+/// `Origin` from a browser; the change itself is idempotent (the same request again changes nothing). An invalid
+/// request is 400 with the reason; a card in Trash or done is 409. Answers the card.
+async fn post_computer_use(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, V2Error> {
+    use crate::auth::identity::Role;
+    let by = match caller.role {
+        Role::Admin => kordlet_domain::command::system::OWNER_ACTOR.to_string(),
+        Role::Brain => format!("brain:{}", caller.name.clone().unwrap_or_default()),
+        Role::Worker => {
+            return Err(ApiError::Forbidden("A worker does not set a card's computer use".into()).into());
+        }
+    };
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    if !headers
+        .get(IDEMPOTENCY_HEADER)
+        .and_then(|k| k.to_str().ok())
+        .is_some_and(valid_idempotency_key)
+    {
+        return Err(V2Error::coded(
+            ApiError::BadRequest("An Idempotency-Key header of 8–128 plain characters is required".into()),
+            "idempotency_key_required",
+        ));
+    }
+    let request: CardComputerUse = strict(&body)?;
+    let project = {
+        let live = state.controller.live();
+        let card = live.card(&id).ok_or(ApiError::NotFound)?.to_v1();
+        text(&card, "project").to_string()
+    };
+    if caller.role == Role::Brain {
+        let name = caller.name.clone().unwrap_or_default();
+        let allowed = state
+            .auth
+            .brain(&name)
+            .is_some_and(|(_, projects)| projects.contains(&project));
+        if !allowed {
+            return Err(ApiError::Forbidden("The card's project is outside this brain's scope".into()).into());
+        }
+    }
+    state
+        .controller
+        .submit(Submission::new(
+            Command::Card(kordlet_domain::command::card::Cmd::SetComputerUse {
+                card_id: id.clone(),
+                request: json!(request),
+                by: by.clone(),
+            }),
+            Actor::new(&by),
+        ))
+        .await
+        .map_err(ApiError::from)?;
+    Ok(json_ok(StatusCode::OK, &card_now(&state, &id)?))
 }
 
 /// The moves made under recent idempotency keys: key to (card, lane, answer). The domain's move has no idempotency
@@ -433,7 +541,13 @@ async fn post_move(
         .map_err(ApiError::from)?;
     let live = state.controller.live();
     let card = live.card(&id).ok_or(ApiError::NotFound)?.to_v1();
-    let answer = serde_json::to_value(card_view(&*live, &card)).unwrap_or(Value::Null);
+    let answer = serde_json::to_value(card_view_at(
+        &*live,
+        &state.controller.config().domain,
+        state.auth.now(),
+        &card,
+    ))
+    .unwrap_or(Value::Null);
     {
         let mut seen = moves().lock().unwrap_or_else(|e| e.into_inner());
         if seen.len() >= MOVE_KEYS {
@@ -490,7 +604,13 @@ async fn post_accept(
         .map_err(ApiError::from)?;
     let live = state.controller.live();
     let card = live.card(&id).ok_or(ApiError::NotFound)?.to_v1();
-    let answer = serde_json::to_value(card_view(&*live, &card)).unwrap_or(Value::Null);
+    let answer = serde_json::to_value(card_view_at(
+        &*live,
+        &state.controller.config().domain,
+        state.auth.now(),
+        &card,
+    ))
+    .unwrap_or(Value::Null);
     {
         let mut seen = moves().lock().unwrap_or_else(|e| e.into_inner());
         if seen.len() >= MOVE_KEYS {
@@ -888,9 +1008,7 @@ fn card_attachments(view: &dyn View, card_id: &str) -> Result<Vec<CardAttachment
 
 /// The card after an attachment change, as the v2 card.
 fn card_after(state: &AppState, id: &str) -> Result<Response, V2Error> {
-    let live = state.controller.live();
-    let card = live.card(id).ok_or(ApiError::NotFound)?.to_v1();
-    Ok(json_ok(StatusCode::OK, &card_view(&*live, &card)))
+    Ok(json_ok(StatusCode::OK, &card_now(state, id)?))
 }
 
 async fn post_attachment(
@@ -1108,6 +1226,10 @@ pub fn openapi() -> Value {
             "/api/v2/cards/{id}/accept": {"post": {"operationId": "acceptCardPhase", "parameters": both(&id, &mutation),
                 "requestBody": body("CardAccept"),
                 "responses": with_failure(answer("200", "CardView", "The card after the owner's acceptance"))}},
+            "/api/v2/cards/{id}/computer-use": {"post": {"operationId": "setCardComputerUse",
+                "description": "The owner's request is in force at once; a brain token's waits for the owner's approval.",
+                "parameters": both(&id, &mutation), "requestBody": body("CardComputerUse"),
+                "responses": with_failure(answer("200", "CardView", "The card with its computer use"))}},
             "/api/v2/cards/{id}/runs": {"get": {"operationId": "listCardRuns", "parameters": id,
                 "responses": with_failure(answer("200", "RunViewPage", "The card's runs, newest first"))}},
             "/api/v2/cards/{id}/steers": {"post": {"operationId": "steerCard", "parameters": both(&id, &mutation),
@@ -1170,6 +1292,7 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .route("/api/v2/cards/{id}/move", post(post_move))
         .route("/api/v2/cards/{id}/steers", post(post_steer))
         .route("/api/v2/cards/{id}/accept", post(post_accept))
+        .route("/api/v2/cards/{id}/computer-use", post(post_computer_use))
         .route(
             "/api/v2/cards/{id}/attachments",
             get(get_attachments).post(post_attachment),

@@ -154,6 +154,10 @@ v1_events! {
     // v2 only (SCREEN-GUARD-01): a computer-use step the worker's screen guard stopped or refused went back to the
     // queue without spending an attempt. It is on the run's stream as its other job events are; v1 never writes it.
     JobScreenRequeued => "job.screen_requeued",
+    // v2 only (COMPUTER-USE-REQUEST-01): a step whose computer-use request was not settled on the machine that claimed
+    // it (an app waits for the owner's approval or was declined, or the agent cannot approve a listed app or site
+    // ahead of time) went back to the queue without spending an attempt.
+    JobComputerUseRequeued => "job.computer_use_requeued",
     // Routing and recovery.
     RouteSelected => "route.selected",
     RecoveryNone => "recovery.none",
@@ -200,6 +204,12 @@ v1_events! {
     CardCompleted => "card.completed",
     CardExternalUpdated => "card.external_updated",
     CardExternalImported => "card.external_imported",
+    // v2 only (COMPUTER-USE-REQUEST-01): a card's computer-use request was set or changed (in force at once when the
+    // owner set it, else waiting for the owner's approval), the owner decided a waiting one, or a session declined an
+    // app or site the request does not list.
+    CardComputerUseRequested => "card.computer_use_requested",
+    CardComputerUseDecided => "card.computer_use_decided",
+    CardComputerUseNoted => "card.computer_use_noted",
     MessageAction => "message.action",
     // Brainstorms.
     BrainstormCreated => "brainstorm.created",

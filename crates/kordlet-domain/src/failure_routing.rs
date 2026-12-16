@@ -86,8 +86,14 @@ pub fn capped_attempts(job: &Value, cap: i64) -> i64 {
         .map_or(0, |history| {
             history
                 .iter()
-                .filter(|h| h.get("reason").and_then(Value::as_str) == Some("screen_unavailable"))
-                .count() as i64
+                .filter(|h| {
+                    matches!(
+                        h.get("reason").and_then(Value::as_str),
+                        Some("screen_unavailable" | crate::command::system::COMPUTER_USE_UNSETTLED)
+                    )
+                })
+                .map(|h| 1 + h.get("repeats").and_then(Value::as_i64).unwrap_or(0).max(0))
+                .sum::<i64>()
         });
     let requeued = i64::from(job.get(REQUEUED_AFTER_FLIP).is_some_and(|r| !r.is_null())) + screen;
     (max - requeued).min(cap) + requeued
@@ -232,12 +238,17 @@ pub const SCREEN_WAIT: &str = "screen_wait";
 /// hold, never a loop.
 pub const SCREEN_HOLD_S: i64 = 600;
 
+/// COMPUTER-USE-REQUEST-01: set on a running step whose card's computer use the owner revoked while it ran
+/// (`board::card`'s copy of the request takes `computer_use` away from it). Its session still took the screen, so a
+/// screen stop it reports is requeued as one ([`requeue_for_screen`]), without a hold: the next run needs no screen.
+pub const COMPUTER_USE_REVOKED: &str = "computer_use_revoked";
+
 /// The most held steps one beat gives back.
 const SCREEN_RELEASES_PER_BEAT: usize = 16;
 
 /// The step's screen hold while it still holds the step: [`SCREEN_WAIT`] has an `until` that is still the step's
 /// `recovery_not_before` (a later recovery or quota wait is never released by a screen report).
-fn own_screen_hold(doc: &Value) -> Option<&Value> {
+pub(crate) fn own_screen_hold(doc: &Value) -> Option<&Value> {
     let wait = doc.get(SCREEN_WAIT).filter(|w| w.is_object())?;
     let until = wait.get("until").and_then(Value::as_f64)?;
     (doc.get("recovery_not_before").and_then(Value::as_f64) == Some(until)).then_some(wait)
@@ -302,12 +313,14 @@ pub fn release_screen_holds(view: &dyn crate::view::View, worker_id: &str) -> Ve
 pub fn requeue_for_screen(ctx: &mut Ctx<'_>, run: &mut Row, job: &mut Row) -> Option<Vec<NewEvent>> {
     use crate::command::system::{SCREEN_UNAVAILABLE, screen_message};
     let prior = job.get("result").as_object().cloned().unwrap_or_default();
+    let granted = job.get("computer_use") == &Value::Bool(true);
     if g(&prior, "error").as_str() != Some(SCREEN_UNAVAILABLE)
-        || job.get("computer_use") != &Value::Bool(true)
+        || !(granted || job.truthy(COMPUTER_USE_REVOKED))
         || may_have_published(job)
     {
         return None;
     }
+    job.pop(COMPUTER_USE_REVOKED);
     let failure = obj_at(&job.value(), &["result", "data", "failure"]);
     let reason = Some(text(g(&failure, "reason")))
         .filter(|r| screen_message(r).is_some())
@@ -355,7 +368,7 @@ pub fn requeue_for_screen(ctx: &mut Ctx<'_>, run: &mut Row, job: &mut Row) -> Op
     let mut wait = json!({"reason": reason, "message": message, "at": v1_now(ctx.now)});
     let until = (ctx.now.0.div_euclid(TsUs::SECOND) + SCREEN_HOLD_S) as f64;
     let own = job.get("recovery_not_before").as_f64();
-    if own.is_none_or(|o| o < until) {
+    if granted && own.is_none_or(|o| o < until) {
         wait["until"] = json!(until);
         wait["prior_not_before"] = own.map_or(Value::Null, |o| json!(o));
         job.set("recovery_not_before", json!(until));
@@ -378,16 +391,335 @@ pub fn requeue_for_screen(ctx: &mut Ctx<'_>, run: &mut Row, job: &mut Row) -> Op
     Some(out)
 }
 
+/// The step field a requeue for computer use writes while app approvals wait (COMPUTER-USE-REQUEST-01): `{"reason",
+/// "message", "names", "worker_id", "at", "until", "prior_not_before"}` of the last time the machine that claimed the
+/// step could not settle its request because an app waits for the owner's approval ([`requeue_for_computer_use`]).
+/// The same pattern as [`SCREEN_WAIT`]: the step is held while `until` is still its `recovery_not_before`.
+pub const COMPUTER_USE_WAIT: &str = "computer_use_wait";
+
+/// The step field listing the machines a step that asks for computer use must not go to again
+/// (COMPUTER-USE-REQUEST-01): `[{"worker_id", "reason", "names", "at"}]`, `reason` being `app_declined` (the owner
+/// declined a listed app there) or `cannot_settle` (its agent cannot approve a listed app or site ahead of time).
+pub const COMPUTER_USE_REFUSED: &str = "computer_use_refused";
+
+/// How long a step requeued while app approvals wait is held back at most, in seconds; an app decision gives it back
+/// early ([`release_computer_use_holds`]).
+pub const COMPUTER_USE_HOLD_S: i64 = 3600;
+
+/// How long a step is held back when its worker could not learn which apps wait (the controller's settlement did not
+/// answer), in seconds: long enough that the worker that gave it back does not claim it again at once.
+pub const COMPUTER_USE_RETRY_S: i64 = 60;
+
+/// The most entries [`COMPUTER_USE_REFUSED`] keeps (the oldest go first).
+const MAX_REFUSED: usize = 32;
+
+/// The reasons a worker gives for a computer-use request it could not settle (`result.data.failure.reason` of the
+/// error `computer_use_unsettled`).
+/// `request_changed`: the card's request changed after the claim, so the claim's copy may grant what the owner no
+/// longer allows; the step goes back with no hold and no refusal and is claimed again with the request in force.
+pub const COMPUTER_USE_UNSETTLED_REASONS: [&str; 4] =
+    ["apps_pending", "app_declined", "cannot_settle", "request_changed"];
+
+/// The step's computer-use hold while it still holds the step: [`COMPUTER_USE_WAIT`] has an `until` that is still the
+/// step's `recovery_not_before`.
+pub fn own_computer_use_hold(doc: &Value) -> Option<&Value> {
+    let wait = doc.get(COMPUTER_USE_WAIT).filter(|w| w.is_object())?;
+    let until = wait.get("until").and_then(Value::as_f64)?;
+    (doc.get("recovery_not_before").and_then(Value::as_f64) == Some(until)).then_some(wait)
+}
+
+/// The name the owner reads for a worker's machine: its `machine`, else its id.
+pub fn machine_label(view: &dyn crate::view::View, worker_id: &str) -> String {
+    view.worker(worker_id)
+        .map(|w| w.to_v1())
+        .and_then(|w| w.get("machine").and_then(Value::as_str).map(str::to_string))
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| worker_id.to_string())
+}
+
+/// The controller's words for a computer-use request a machine could not settle (COMPUTER-USE-REQUEST-01).
+pub fn computer_use_message(reason: &str, names: &[String], machine: &str, harness: &str) -> String {
+    let named = names.join(", ");
+    match reason {
+        "apps_pending" if named.is_empty() => format!("Waiting for your approval to use apps on {machine}"),
+        "apps_pending" => format!("Waiting for your approval to use {named} on {machine}"),
+        "app_declined" if named.is_empty() => {
+            format!("You declined an app on {machine}, so this step runs on another machine")
+        }
+        "app_declined" => format!("You declined {named} on {machine}, so this step runs on another machine"),
+        "request_changed" => "The card's computer use changed; this step starts again with the new request".to_string(),
+        _ => {
+            let agent = crate::sched::fallback::agent_label(harness);
+            if named.is_empty() {
+                format!("{agent} on {machine} cannot approve the listed apps and sites ahead of time")
+            } else {
+                format!("{agent} on {machine} cannot approve {named} ahead of time")
+            }
+        }
+    }
+}
+
+/// Adds `{worker_id, reason, names, at}` to a step's [`COMPUTER_USE_REFUSED`], replacing an earlier entry for the same
+/// worker and reason.
+fn add_refused(doc: &mut Map<String, Value>, worker_id: &str, reason: &str, names: &[String], at: &str) {
+    let mut list = doc
+        .get(COMPUTER_USE_REFUSED)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    list.retain(|e| {
+        !(e.get("worker_id").and_then(Value::as_str) == Some(worker_id)
+            && e.get("reason").and_then(Value::as_str) == Some(reason))
+    });
+    list.push(json!({"worker_id": worker_id, "reason": reason, "names": names, "at": at}));
+    if list.len() > MAX_REFUSED {
+        list.drain(..list.len() - MAX_REFUSED);
+    }
+    doc.insert(COMPUTER_USE_REFUSED.into(), Value::Array(list));
+}
+
+/// COMPUTER-USE-REQUEST-01: an app decision (accepted, declined or expired) for `worker_id` gives back early the queued
+/// steps of `run_id` that a requeue for computer use holds for that worker: each gets its own not-before time back
+/// (the one it had before the hold, else none). With `declined_app`, the steps held there and every queued step whose
+/// request lists that app also must not go to that machine again ([`COMPUTER_USE_REFUSED`], `app_declined`).
+pub fn release_computer_use_holds(
+    view: &dyn crate::view::View,
+    run_id: &str,
+    worker_id: &str,
+    declined_app: Option<&str>,
+    now: TsUs,
+) -> Vec<NewEvent> {
+    use kordlet_types::link::ComputerUseRequest;
+    let mut events = Vec::new();
+    for step in view.steps_of_run(run_id) {
+        let doc = step.to_v1();
+        if doc.get("status").and_then(Value::as_str) != Some("queued") {
+            continue;
+        }
+        let Some(request) = ComputerUseRequest::of_step(&doc) else {
+            continue;
+        };
+        let held = own_computer_use_hold(&doc)
+            .filter(|w| w.get("worker_id").and_then(Value::as_str) == Some(worker_id))
+            .cloned();
+        let lists = declined_app.is_some_and(|app| request.allows_app(app));
+        if held.is_none() && !lists {
+            continue;
+        }
+        let mut after = doc.as_object().cloned().unwrap_or_default();
+        if let Some(wait) = &held {
+            match wait.get("prior_not_before").and_then(Value::as_f64) {
+                Some(prior) => {
+                    after.insert("recovery_not_before".into(), json!(prior));
+                }
+                None => {
+                    after.remove("recovery_not_before");
+                }
+            }
+        }
+        if let Some(app) = declined_app {
+            add_refused(&mut after, worker_id, "app_declined", &[app.to_string()], &v1_now(now));
+        }
+        let before = doc.as_object().cloned().unwrap_or_default();
+        events.extend(crate::board::card::json_put(
+            step::KIND,
+            step.id(),
+            Some(&before),
+            &after,
+        ));
+    }
+    events
+}
+
+/// COMPUTER-USE-REQUEST-01: a step that asks for computer use ([`kordlet_types::link::ComputerUseRequest::of_step`])
+/// whose worker reports `computer_use_unsettled` (it could not settle the request before anything started: an app
+/// waits for the owner's approval, an app was declined there, or its agent cannot approve a listed app or site ahead of
+/// time) goes back to the queue instead of failing, exactly as [`requeue_for_screen`] does: the attempt is recorded in
+/// `attempt_history` with the reason `computer_use_unsettled` and does not count against `max_attempts`, which rises by
+/// one; the lease, routing and dispatch block are cleared; the run's `summary` becomes the message (but for a follow-up
+/// answer's step); `job.computer_use_requeued` shows it on the timeline.
+///
+/// The names and the message are the controller's own: for `apps_pending` and `app_declined` the apps are recomputed
+/// from its approvals and the machine's allow-list, for `cannot_settle` only the reported names that the step's own
+/// request lists are kept. `apps_pending` holds the step back up to [`COMPUTER_USE_HOLD_S`] ([`COMPUTER_USE_WAIT`]),
+/// released early by an app decision; `app_declined` and `cannot_settle` add the machine to [`COMPUTER_USE_REFUSED`],
+/// so the step goes to another machine.
+///
+/// `None` for any other failure, for a step that asks for no computer use, and for a step whose outcome may be outside
+/// already ([`may_have_published`]).
+pub fn requeue_for_computer_use(ctx: &mut Ctx<'_>, run: &mut Row, job: &mut Row) -> Option<Vec<NewEvent>> {
+    use crate::command::system::COMPUTER_USE_UNSETTLED;
+    use kordlet_types::link::{ComputerUseRequest, app_matches, normalize_site};
+    let prior = job.get("result").as_object().cloned().unwrap_or_default();
+    if g(&prior, "error").as_str() != Some(COMPUTER_USE_UNSETTLED) || may_have_published(job) {
+        return None;
+    }
+    // A step whose request the owner revoked after the claim asks for none now; it still goes back, not to failure.
+    let request = ComputerUseRequest::of_step(&job.value()).unwrap_or_default();
+    let failure = obj_at(&job.value(), &["result", "data", "failure"]);
+    let reason = Some(text(g(&failure, "reason")))
+        .filter(|r| COMPUTER_USE_UNSETTLED_REASONS.contains(r))
+        .unwrap_or("cannot_settle")
+        .to_string();
+    let worker_id = job.str("worker_id").to_string();
+    let harness = job.str("harness").to_string();
+    let machine = machine_label(ctx.view, &worker_id);
+    let card_id = run.str("card_id").to_string();
+    let card_id = if card_id.is_empty() {
+        run.id().to_string()
+    } else {
+        card_id
+    };
+    let names: Vec<String> = match reason.as_str() {
+        "cannot_settle" => g(&failure, "names")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|name| {
+                if let Some(app) = request.apps.iter().find(|a| app_matches(a, name)) {
+                    return Some(app.clone());
+                }
+                let site = normalize_site(name).ok()?;
+                request.sites.iter().find(|s| **s == site).cloned()
+            })
+            .fold(Vec::new(), |mut kept, name| {
+                if !kept.contains(&name) {
+                    kept.push(name);
+                }
+                kept
+            }),
+        "request_changed" => Vec::new(),
+        wanted => {
+            let state = if wanted == "apps_pending" {
+                "pending"
+            } else {
+                "declined"
+            };
+            let allowed = crate::command::system::machine_apps(ctx.view, &worker_id);
+            request
+                .apps
+                .iter()
+                .filter(|app| !allowed.iter().any(|a| app_matches(a, app)))
+                .filter(|app| {
+                    crate::board::card::app_approval_state(ctx.view, &card_id, &worker_id, app)
+                        .is_some_and(|(s, _)| s == state)
+                })
+                .cloned()
+                .collect()
+        }
+    };
+    let message = computer_use_message(&reason, &names, &machine, &harness);
+    let mut out = Vec::new();
+    let mut previous = Map::new();
+    for key in ["worker_id", "machine", "harness", "attempt"] {
+        previous.insert(key.into(), job.get(key).clone());
+    }
+    previous.insert("reason".into(), json!(COMPUTER_USE_UNSETTLED));
+    previous.insert("computer_use_reason".into(), json!(reason));
+    previous.insert("message".into(), json!(message));
+    previous.insert("names".into(), json!(names));
+    previous.insert("summary".into(), json!(py::clip(&py::str(g(&prior, "summary")), 4000)));
+    previous.insert("session_id".into(), g(&prior, "session_id").clone());
+    let checkpoint = prior.get("data").and_then(|d| d.get("git")).cloned();
+    previous.insert("checkpoint".into(), checkpoint.unwrap_or(json!({})));
+    previous.insert("result".into(), Value::Object(prior));
+    let mut history = job.get("attempt_history").as_array().cloned().unwrap_or_default();
+    // An app can wait for the owner for days, and each hold that ends brings one more identical requeue: it counts in
+    // the last entry's `repeats` (see `operator::free_requeues`) rather than growing the history by a whole result.
+    let same = |last: &Value| {
+        ["reason", "computer_use_reason", "worker_id", "names"]
+            .iter()
+            .all(|k| last.get(*k) == previous.get(*k))
+    };
+    match history.last_mut() {
+        Some(last) if same(last) => {
+            let repeats = last.get("repeats").and_then(Value::as_i64).unwrap_or(0) + 1;
+            let first = last.get("first_attempt").or(last.get("attempt")).cloned();
+            previous.insert("repeats".into(), json!(repeats));
+            previous.insert("first_attempt".into(), first.unwrap_or(Value::Null));
+            *last = Value::Object(previous);
+        }
+        _ => history.push(Value::Object(previous)),
+    }
+    job.set("attempt_history", Value::Array(history));
+    if let Some(max) = job.get("max_attempts").as_i64() {
+        job.set("max_attempts", json!(max + 1));
+    }
+    job.pop("result_hash");
+    job.set("status", json!("queued"));
+    job.set("worker_id", Value::Null);
+    job.set("lease_token", Value::Null);
+    if job.cur.contains_key("lease_token_sha256") {
+        job.set("lease_token_sha256", Value::Null);
+    }
+    job.set("lease_until", Value::Null);
+    job.set("routing", json!({}));
+    for key in [
+        "started_at",
+        "completed_at",
+        "routing_pending",
+        "dispatch_blocked",
+        "dispatch_reason",
+        "dispatch_message",
+    ] {
+        job.pop(key);
+    }
+    let at = v1_now(ctx.now);
+    if reason == "apps_pending" && !request.is_none() {
+        let mut wait = json!({"reason": reason, "message": message, "names": names, "worker_id": worker_id,
+            "at": at});
+        {
+            // With no app named the worker could not learn which wait (the settlement did not answer): a short hold,
+            // so the worker that gave the step back does not take it again at once.
+            let hold = if names.is_empty() {
+                COMPUTER_USE_RETRY_S
+            } else {
+                COMPUTER_USE_HOLD_S
+            };
+            let until = (ctx.now.0.div_euclid(TsUs::SECOND) + hold) as f64;
+            let own = job.get("recovery_not_before").as_f64();
+            if own.is_none_or(|o| o < until) {
+                wait["until"] = json!(until);
+                wait["prior_not_before"] = own.map_or(Value::Null, |o| json!(o));
+                job.set("recovery_not_before", json!(until));
+            }
+        }
+        job.set(COMPUTER_USE_WAIT, wait);
+    } else if reason != "request_changed" && (reason == "cannot_settle" || !names.is_empty()) {
+        add_refused(&mut job.cur, &worker_id, &reason, &names, &at);
+    }
+    job.put(&mut out);
+    let stage = job.str("stage").to_string();
+    if stage != "answer" {
+        run.set("summary", json!(message));
+        run.set("updated_at", json!(v1_now(ctx.now)));
+        run.put(&mut out);
+    }
+    event(
+        &mut out,
+        "job.computer_use_requeued",
+        json!({"job_id": job.id(), "stage": stage, "reason": reason, "message": message, "names": names,
+               "worker_id": worker_id, "attempt": job.get("attempt")}),
+        Some(run.id()),
+    );
+    Some(out)
+}
+
 /// v1 `_failure` (`controller.py:2033-2123`). The view must already hold the step's failure.
 ///
 /// `RoleRouting`: a routed step's outcome is recorded last (`routing_policy::outcome_event`), except for a carried
-/// step requeued after a flip ([`requeue_after_flip`]) and a step requeued for the screen ([`requeue_for_screen`]):
-/// the flip or the owner's use of the screen, not the route, ended that attempt.
+/// step requeued after a flip ([`requeue_after_flip`]), a step requeued for the screen ([`requeue_for_screen`]) and a
+/// step requeued because its computer-use request was not settled ([`requeue_for_computer_use`]): the flip, the
+/// owner's use of the screen or a waiting app approval, not the route, ended that attempt.
 pub fn on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Vec<NewEvent> {
     if let Some(events) = requeue_after_flip(ctx, &mut Row::of_run(run), &mut Row::of_step(step)) {
         return events;
     }
     if let Some(events) = requeue_for_screen(ctx, &mut Row::of_run(run), &mut Row::of_step(step)) {
+        return events;
+    }
+    if let Some(events) = requeue_for_computer_use(ctx, &mut Row::of_run(run), &mut Row::of_step(step)) {
         return events;
     }
     let mut events = try_on_failure(ctx, run, step).unwrap_or_default();
@@ -771,6 +1103,18 @@ mod tests {
         (run_id.to_string(), test.id().to_string())
     }
 
+    /// COMPUTER-USE-REQUEST-01: the worker `id` passed a desktop check for Codex and Claude a minute ago and settles
+    /// their computer-use requests, apps and sites included.
+    fn checked_desktop(world: &mut World, id: &str) {
+        let now_s = world.now.0 / 1_000_000;
+        let mut doc = world.view.worker(id).unwrap().to_v1();
+        let passed = json!({"level": "desktop", "verified_at": now_s - 60, "checked_at": now_s - 60, "reason": null});
+        doc["computer_use"] = json!({"codex": passed, "claude": passed});
+        doc["computer_use_settle"] =
+            json!({"codex": {"apps": true, "sites": true}, "claude": {"apps": true, "sites": true}});
+        world.view.put(&crate::entities::worker::Worker::from_v1(&doc).unwrap());
+    }
+
     /// The worker claims through the claim command; answers the claimed job (its lease token included).
     fn claim(world: &mut World) -> Value {
         let cmd = crate::command::worker::Cmd::Claim {
@@ -787,9 +1131,13 @@ mod tests {
 
     /// The worker reports `result` for its claimed `job` through the completion command.
     fn complete(world: &mut World, job: &Value, result: Value) -> Vec<NewEvent> {
+        complete_as(world, "alpha", job, result)
+    }
+
+    fn complete_as(world: &mut World, worker: &str, job: &Value, result: Value) -> Vec<NewEvent> {
         let body = json!({"job_id": job["id"], "lease_token": job["lease_token"], "result": result});
         let cmd = crate::command::worker::Cmd::Complete {
-            worker_id: "alpha".into(),
+            worker_id: worker.into(),
             body: body.as_object().cloned().unwrap(),
         };
         world
@@ -1057,6 +1405,7 @@ mod tests {
         );
         world.finish(code.id(), json!({"ok": true, "summary": "Implemented"}));
         let (_, test) = at_test_of(&mut world, &run_id);
+        checked_desktop(&mut world, "alpha");
         assert_eq!(world.view.step(&test).unwrap().to_v1()["computer_use"], json!(true));
 
         // Claimed, then stopped (or refused before it started) by the worker's screen guard.
@@ -1288,6 +1637,412 @@ mod tests {
         ] {
             assert!(requeue(&mut world, patch).is_none(), "{what}");
         }
+        // COMPUTER-USE-REQUEST-01: the owner revoked computer use while the session ran with the screen: its screen stop
+        // still goes back for free, with no hold, since the next run needs no screen.
+        let events = requeue(&mut world, json!({"computer_use": false, "computer_use_revoked": true})).unwrap();
+        world.apply(&events);
+        let doc = world.view.step(&test).unwrap().to_v1();
+        assert_eq!(doc["status"], json!("queued"));
+        assert!(doc[SCREEN_WAIT].get("until").is_none(), "no screen hold: {doc}");
+        assert!(doc.get(COMPUTER_USE_REVOKED).is_none(), "{doc}");
+    }
+
+    /// COMPUTER-USE-REQUEST-01: a run whose card asks for `request`, planned to one Codex task, and the worker `alpha`
+    /// (host-a) online without any computer-use check yet; answers the run and its implement step.
+    fn asking_run(world: &mut World, request: Value) -> (String, String) {
+        let run_id = world.submit(json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        let mut run = world.run(&run_id).to_v1();
+        run["computer_use_request"] = request;
+        world.view.put(&Run::from_v1(&run).unwrap());
+        world.plan(&run_id, one_task());
+        put_worker(world, "alpha", "host-a");
+        let code = world.step_of(&run_id, "implement");
+        (run_id, code.id().to_string())
+    }
+
+    fn put_worker(world: &mut World, id: &str, machine: &str) {
+        let doc = json!({"id": id, "machine": machine, "harnesses": ["codex", "claude"], "projects": ["demo"],
+            "capacity": 1, "registered_at": "2023-11-14T22:00:00+00:00"});
+        world.view.put(&crate::entities::worker::Worker::from_v1(&doc).unwrap());
+        world.view.seen.insert(id.to_string(), world.now);
+    }
+
+    /// `worker` claims; an agent step is routed first, and the router names `worker` with the step's own agent.
+    fn claim_as(world: &mut World, worker: &str) -> Option<Value> {
+        let take = |world: &mut World, ticket: Option<String>| {
+            let cmd = crate::command::worker::Cmd::Claim {
+                worker_id: worker.into(),
+                interactive: false,
+                ticket,
+            };
+            world.decide(crate::engine::Command::Worker(cmd)).expect("claim").reply
+        };
+        match take(world, None) {
+            crate::reply::Reply::Claim { job } => job,
+            crate::reply::Reply::ClaimPending { ticket } => {
+                let answer = json!({"worker_id": worker, "harness": "codex", "source": "router", "usage": {}});
+                let answered = crate::claim::route_answered(&mut world.ctx(), &ticket, &answer).unwrap();
+                world.commit(&answered);
+                match take(world, Some(ticket)) {
+                    crate::reply::Reply::Claim { job } => job,
+                    other => panic!("{other:?}"),
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn settle(world: &mut World, worker: &str, job: &str) -> Value {
+        let cmd = crate::command::system::Cmd::SettleComputerUse {
+            worker_id: worker.into(),
+            job_id: job.into(),
+        };
+        match world.decide(crate::engine::Command::System(cmd)).expect("settle").reply {
+            crate::reply::Reply::V1(answer) => answer,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn unsettled(reason: &str, names: Value) -> Value {
+        json!({"ok": false, "error": "computer_use_unsettled", "summary": "Free text from the worker",
+               "data": {"failure": {"category": "computer_use", "reason": reason, "names": names},
+                        "git": {"base_commit": A40, "head": A40}}})
+    }
+
+    /// The owner decides an app approval as on the approvals inbox, and the card family's reaction to the decision
+    /// runs, as the writer runs it after the decision commits.
+    fn decide_app(world: &mut World, id: &str, accepted: bool) {
+        world
+            .decide(crate::engine::Command::System(
+                crate::command::system::Cmd::DecideComputerUseApp {
+                    approval_id: id.into(),
+                    accepted,
+                    allow_on_machine: false,
+                    channel: crate::approval::Channel::Web,
+                },
+            ))
+            .expect("decided");
+        let envelope = kordlet_types::Envelope {
+            seq: 1,
+            v1_cursor: None,
+            id: "e1".into(),
+            ts: world.now,
+            stream: format!("approval:{id}"),
+            stream_rev: 2,
+            kind: "approval.decided".into(),
+            ver: 1,
+            actor: "owner".into(),
+            cause: None,
+            corr: None,
+            epoch: 1,
+            payload: json!({"id": id}),
+            payload_sha256: [0; 32],
+            prev_hash: [0; 32],
+            hash: [0; 32],
+        };
+        let (flags, config) = (world.flags.clone(), world.config.clone());
+        let subs = crate::command::card::react(&world.view, &[envelope], world.now, &flags, &config);
+        assert_eq!(subs.len(), 1, "one reaction to the app decision");
+        for sub in subs {
+            let d = crate::engine::decide(&mut world.ctx(), sub).expect("reaction");
+            world.commit(&d);
+        }
+    }
+
+    // COMPUTER-USE-REQUEST-01: a step that asks for Desktop with apps goes only to a machine whose checked level for its
+    // agent covers it and that settles apps ahead of time. The machine that claims it settles the request before
+    // anything starts: an app on the owner's allow-list is allowed, every other one gets one app approval. When the
+    // worker reports that approvals wait, the step goes back to the queue without spending an attempt, the controller
+    // names the apps from its own approvals (not the worker's words) and holds the step; the owner's decision gives it
+    // back at once, and the next claim settles with the app approved.
+    #[test]
+    fn a_step_waiting_for_app_approvals_is_held_without_spending_an_attempt_until_the_owner_decides() {
+        let mut world = World::new();
+        let request = json!({"level": "desktop", "apps": ["Safari", "Notes"], "sites": []});
+        let (run_id, code) = asking_run(&mut world, request.clone());
+        let doc = world.view.step(&code).unwrap().to_v1();
+        assert_eq!(
+            (&doc["computer_use_request"], &doc["computer_use"]),
+            (&request, &json!(true)),
+            "the run's request reaches its steps with the screen guard's grant"
+        );
+        assert_eq!(
+            claim_as(&mut world, "alpha"),
+            None,
+            "no checked level, no computer-use step"
+        );
+        checked_desktop(&mut world, "alpha");
+        world
+            .decide(crate::engine::Command::System(
+                crate::command::system::Cmd::SetMachineApps {
+                    worker_id: "alpha".into(),
+                    change: crate::command::system::AppsChange::Add(vec!["notes".into()]),
+                    key: None,
+                },
+            ))
+            .unwrap();
+        let job = claim_as(&mut world, "alpha").expect("a covering machine claims it");
+        assert_eq!(job["id"], json!(code));
+
+        let answer = settle(&mut world, "alpha", &code);
+        assert_eq!((&answer["status"], &answer["request"]), (&json!("waiting"), &request));
+        let apps = answer["apps"].as_array().unwrap();
+        assert_eq!(
+            (&apps[0]["app"], &apps[0]["state"]),
+            (&json!("Safari"), &json!("pending"))
+        );
+        assert_eq!(
+            (&apps[1]["app"], &apps[1]["state"], &apps[1]["approval_id"]),
+            (&json!("Notes"), &json!("allowed"), &Value::Null)
+        );
+        let approval = apps[0]["approval_id"].as_str().unwrap().to_string();
+        let doc = world.view.entity(crate::entities::approval::KIND, &approval).unwrap();
+        assert_eq!(
+            (
+                &doc["kind"],
+                &doc["subject"],
+                &doc["payload"]["params"]["app"],
+                &doc["payload"]["params"]["machine"]
+            ),
+            (
+                &json!("computer_use_app"),
+                &json!(format!("computer_use_app:{run_id}:alpha:safari")),
+                &json!("Safari"),
+                &json!("host-a")
+            )
+        );
+        let again = settle(&mut world, "alpha", &code);
+        assert_eq!(
+            again["apps"][0]["approval_id"],
+            json!(approval),
+            "one approval per app, not one per settle"
+        );
+
+        // The worker reports that it waits; it names Notes too, but the controller names only what waits.
+        let events = complete(
+            &mut world,
+            &job,
+            unsettled("apps_pending", json!(["Safari", "Notes", "Mail"])),
+        );
+        let message = "Waiting for your approval to use Safari on host-a";
+        let requeued = events
+            .iter()
+            .find(|e| e.event.kind_name() == "job.computer_use_requeued")
+            .unwrap_or_else(|| panic!("{:?}", kinds(&events)));
+        assert_eq!(requeued.event.payload()["data"]["names"], json!(["Safari"]));
+        assert!(
+            !kinds(&events)
+                .iter()
+                .any(|k| k.starts_with("recovery.") || k.starts_with("repair.")),
+            "{:?}",
+            kinds(&events)
+        );
+        let doc = world.view.step(&code).unwrap().to_v1();
+        let until = (world.now.0.div_euclid(TsUs::SECOND) + COMPUTER_USE_HOLD_S) as f64;
+        assert_eq!(
+            (&doc["status"], &doc["max_attempts"], &doc["recovery_not_before"]),
+            (
+                &json!("queued"),
+                &json!(job["max_attempts"].as_i64().unwrap() + 1),
+                &json!(until)
+            ),
+            "the attempt does not count, and the step is held"
+        );
+        assert_eq!(
+            (
+                &doc[COMPUTER_USE_WAIT]["reason"],
+                &doc[COMPUTER_USE_WAIT]["message"],
+                &doc[COMPUTER_USE_WAIT]["names"]
+            ),
+            (&json!("apps_pending"), &json!(message), &json!(["Safari"]))
+        );
+        let last = doc["attempt_history"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(
+            (&last["reason"], &last["computer_use_reason"]),
+            (&json!("computer_use_unsettled"), &json!("apps_pending"))
+        );
+        assert_eq!(world.run(&run_id).to_v1()["summary"], json!(message));
+        assert_eq!(claim_as(&mut world, "alpha"), None, "held while the approval waits");
+
+        // The owner approves; the reaction gives the step back and the next claim settles.
+        decide_app(&mut world, &approval, true);
+        let doc = world.view.step(&code).unwrap().to_v1();
+        assert!(doc.get("recovery_not_before").is_none_or(Value::is_null), "{doc}");
+        let again = claim_as(&mut world, "alpha").expect("given back");
+        assert_eq!((&again["id"], &again["attempt"]), (&json!(code), &json!(2)));
+        let answer = settle(&mut world, "alpha", &code);
+        assert_eq!(answer["status"], json!("settled"));
+        assert_eq!(answer["apps"][0]["state"], json!("approved"));
+    }
+
+    // COMPUTER-USE-REQUEST-01: identical app waits fold into one history entry that counts its repeats, and none of them
+    // counts against the owner's retry limit; a wait the controller cannot name an app for (the settlement never
+    // answered) holds the step only briefly; a request that changed after the claim goes back with no hold and no
+    // refusal, to be claimed again with the request in force.
+    #[test]
+    fn app_waits_fold_into_one_entry_and_a_changed_request_goes_back_untouched() {
+        let mut world = World::new();
+        let request = json!({"level": "desktop", "apps": ["Safari"], "sites": []});
+        let (_run_id, code) = asking_run(&mut world, request);
+        checked_desktop(&mut world, "alpha");
+        let release = |world: &mut World| {
+            let mut doc = world.view.step(&code).unwrap().to_v1();
+            doc.as_object_mut().unwrap().remove("recovery_not_before");
+            world.view.put(&crate::entities::step::Step::from_v1(&doc).unwrap());
+        };
+        for round in 0..3_i64 {
+            let job = claim_as(&mut world, "alpha").expect("claimed");
+            complete(&mut world, &job, unsettled("apps_pending", json!(["Safari"])));
+            let doc = world.view.step(&code).unwrap().to_v1();
+            let until = (world.now.0.div_euclid(TsUs::SECOND) + COMPUTER_USE_RETRY_S) as f64;
+            assert_eq!(
+                doc["recovery_not_before"],
+                json!(until),
+                "no approval exists: a short hold"
+            );
+            let history = doc["attempt_history"].as_array().unwrap();
+            assert_eq!(history.len(), 1, "round {round}");
+            let repeats = if round == 0 { Value::Null } else { json!(round) };
+            assert_eq!(history[0]["repeats"], repeats, "round {round}");
+            assert_eq!(crate::operator::free_requeues(doc.as_object().unwrap()), round + 1);
+            release(&mut world);
+        }
+        let job = claim_as(&mut world, "alpha").expect("claimed");
+        complete(&mut world, &job, unsettled("request_changed", json!([])));
+        let doc = world.view.step(&code).unwrap().to_v1();
+        assert_eq!(doc["status"], json!("queued"));
+        assert!(doc.get("recovery_not_before").is_none_or(Value::is_null), "{doc}");
+        assert!(
+            doc.get(COMPUTER_USE_REFUSED)
+                .is_none_or(|r| r.as_array().is_some_and(Vec::is_empty)),
+            "{doc}"
+        );
+        assert_eq!(doc["attempt_history"].as_array().unwrap().len(), 2);
+        assert_eq!(crate::operator::free_requeues(doc.as_object().unwrap()), 4);
+    }
+
+    // COMPUTER-USE-REQUEST-01: a retry or a rehome moves a computer-use step only onto an agent a machine has checked at
+    // the requested level, never onto Paseo; any other step moves freely.
+    #[test]
+    fn a_computer_use_step_moves_only_onto_an_agent_a_machine_covers() {
+        use crate::sched::fallback::computer_use_somewhere;
+        let mut world = World::new();
+        let (_run_id, code) = asking_run(&mut world, json!({"level": "desktop", "apps": [], "sites": []}));
+        checked_desktop(&mut world, "alpha");
+        let mut doc = world.view.worker("alpha").unwrap().to_v1();
+        doc["computer_use"]["claude"]["level"] = json!("browser");
+        world.view.put(&crate::entities::worker::Worker::from_v1(&doc).unwrap());
+        let alpha = world.view.worker("alpha").unwrap().to_v1();
+        let job = world.view.step(&code).unwrap().to_v1();
+        let now = world.now;
+        assert!(computer_use_somewhere(&world.view, &job, "codex", &[&alpha], now));
+        assert!(
+            !computer_use_somewhere(&world.view, &job, "claude", &[&alpha], now),
+            "only Browser is checked"
+        );
+        assert!(!computer_use_somewhere(&world.view, &job, "paseo", &[&alpha], now));
+        assert!(!computer_use_somewhere(&world.view, &job, "codex", &[], now));
+        let plain = json!({"id": "job-plain", "stage": "implement", "harness": "codex"});
+        assert!(computer_use_somewhere(&world.view, &plain, "paseo", &[], now));
+    }
+
+    // COMPUTER-USE-REQUEST-01: an app the owner declines on a machine keeps the step off that machine: the reaction to
+    // the decline gives the held step back and records the machine as refused, so only another covering machine takes
+    // it. A worker's `app_declined` report records the same; `cannot_settle` keeps only names the request lists, and
+    // an unknown reason reads as `cannot_settle`. Neither spends an attempt.
+    #[test]
+    fn a_declined_app_or_an_unsettleable_request_sends_the_step_to_another_machine() {
+        let mut world = World::new();
+        let request = json!({"level": "desktop", "apps": ["Safari"], "sites": ["example.com"]});
+        let (run_id, code) = asking_run(&mut world, request);
+        checked_desktop(&mut world, "alpha");
+        let job = claim_as(&mut world, "alpha").unwrap();
+        let answer = settle(&mut world, "alpha", &code);
+        let approval = answer["apps"][0]["approval_id"].as_str().unwrap().to_string();
+        complete(&mut world, &job, unsettled("apps_pending", json!(["Safari"])));
+        decide_app(&mut world, &approval, false);
+        let doc = world.view.step(&code).unwrap().to_v1();
+        assert!(doc.get("recovery_not_before").is_none_or(Value::is_null), "{doc}");
+        assert_eq!(
+            (
+                &doc[COMPUTER_USE_REFUSED][0]["worker_id"],
+                &doc[COMPUTER_USE_REFUSED][0]["reason"],
+                &doc[COMPUTER_USE_REFUSED][0]["names"]
+            ),
+            (&json!("alpha"), &json!("app_declined"), &json!(["Safari"]))
+        );
+        assert_eq!(
+            claim_as(&mut world, "alpha"),
+            None,
+            "never again on the machine where Safari was declined"
+        );
+
+        // Another machine covers it and takes it; it reports the decline it found there too.
+        put_worker(&mut world, "beta", "host-b");
+        checked_desktop(&mut world, "beta");
+        let job = claim_as(&mut world, "beta").expect("another machine");
+        let settled = settle(&mut world, "beta", &code);
+        let other = settled["apps"][0]["approval_id"].as_str().unwrap().to_string();
+        assert_ne!(other, approval, "an app approval is per machine");
+        decide_app(&mut world, &other, false);
+        let events = complete_as(&mut world, "beta", &job, unsettled("app_declined", json!(["Safari"])));
+        let requeued = events
+            .iter()
+            .find(|e| e.event.kind_name() == "job.computer_use_requeued")
+            .unwrap();
+        assert_eq!(
+            requeued.event.payload()["data"]["message"],
+            json!("You declined Safari on host-b, so this step runs on another machine")
+        );
+
+        // A third machine whose agent cannot settle what the request lists: only the request's own names are kept.
+        put_worker(&mut world, "gamma", "host-c");
+        checked_desktop(&mut world, "gamma");
+        let job = claim_as(&mut world, "gamma").expect("a third machine");
+        let max = job["max_attempts"].as_i64().unwrap();
+        let events = complete_as(
+            &mut world,
+            "gamma",
+            &job,
+            unsettled(
+                "cat_on_keyboard",
+                json!(["safari", "Example.com", "evil.example", "Mail"]),
+            ),
+        );
+        let requeued = events
+            .iter()
+            .find(|e| e.event.kind_name() == "job.computer_use_requeued")
+            .unwrap();
+        assert_eq!(
+            (
+                &requeued.event.payload()["data"]["reason"],
+                &requeued.event.payload()["data"]["names"]
+            ),
+            (&json!("cannot_settle"), &json!(["Safari", "example.com"]))
+        );
+        let doc = world.view.step(&code).unwrap().to_v1();
+        assert_eq!(doc["max_attempts"], json!(max + 1));
+        let refused: Vec<_> = doc[COMPUTER_USE_REFUSED]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (e["worker_id"].as_str().unwrap(), e["reason"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            refused,
+            [
+                ("alpha", "app_declined"),
+                ("beta", "app_declined"),
+                ("gamma", "cannot_settle")
+            ]
+        );
+        assert_eq!(claim_as(&mut world, "gamma"), None);
+        assert!(
+            world.run(&run_id).to_v1()["summary"]
+                .as_str()
+                .unwrap()
+                .starts_with("Codex on host-c cannot approve")
+        );
     }
 
     fn run_to_review(world: &mut World) -> (String, Step) {

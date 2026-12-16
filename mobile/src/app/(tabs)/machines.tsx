@@ -24,6 +24,7 @@ import {
 } from "../../components/ui";
 import { Sheet } from "../../components/Sheet";
 import { WorkerPermissions } from "../../components/WorkerPermissions";
+import { MachineApps } from "../../components/MachineApps";
 import { ExecutionDefaults } from "../../components/ExecutionSettings";
 import { useSession } from "../../lib/session";
 import { useLive } from "../../stream/useLive";
@@ -492,6 +493,7 @@ export default function Machines() {
                   onCheck={() => void checkAgain(node.id)}
                   busy={checking === node.id}
                 />
+                <MachineApps id={node.id} name={node.machine} machine={cuMachines.get(node.id)} refresh={computerUse.refresh} />
                 <View style={s.divider} />
                 <WorkerPermissions node={node} settings={execution.data} refresh={resource.refresh} />
                 <MachineScreen node={node} machine={screens.screens[node.id]} send={sendScreen} />

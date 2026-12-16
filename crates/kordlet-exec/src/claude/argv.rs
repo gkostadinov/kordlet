@@ -194,6 +194,10 @@ pub struct ArgvSpec<'a> {
     pub computer_use: bool,
     /// The flags that switch screen control off for this session (`CliSpec::screen_off_flags`).
     pub screen_off_flags: &'a [String],
+    /// COMPUTER-USE-REQUEST-01: the flags of the requested level (`ComputerUseSpec::session_args`: Claude Code's
+    /// `--chrome` for a browser request, `--no-chrome` for any other), passed only with `computer_use` and never in a
+    /// context-only answer or a brainstorm, whose hardened flags keep Chrome off; empty for a grant without a request.
+    pub level_args: &'a [String],
 }
 
 /// The settings a stage passes the CLI inline (`--settings <json>`), when it passes any: under Kordlet's OS layer the
@@ -315,6 +319,12 @@ pub fn build(spec: &ArgvSpec<'_>) -> Result<Vec<String>, ArgvError> {
                 argv.push(flag.clone());
             }
         }
+    } else if !matches!(stage, "evidence_answer" | "brainstorm") {
+        for flag in spec.level_args {
+            if !argv.contains(flag) {
+                argv.push(flag.clone());
+            }
+        }
     }
     if spec.layer == SandboxLayer::KordletOs && mode != SandboxMode::Bypass {
         // Kordlet's profile confines the tools; the CLI's own tool sandbox would stack a second profile on it.
@@ -369,6 +379,7 @@ mod tests {
             machine_bypass: false,
             computer_use: false,
             screen_off_flags: &SCREEN_OFF,
+            level_args: &[],
         }
     }
 
@@ -636,6 +647,7 @@ mod tests {
             machine_bypass: false,
             computer_use: false,
             screen_off_flags: &SCREEN_OFF,
+            level_args: &[],
         };
         let has = |argv: &[String]| argv.windows(2).any(|w| w == ["--permission-prompt-tool", "stdio"]);
         assert!(has(&build(&spec("implement", Transport::StreamJson)).unwrap()));
@@ -728,6 +740,60 @@ mod tests {
         assert!(check_enrollment_args(&["--enable".into(), "shell_tool".into()]).is_err());
         for fine in ["--no-chrome", "--max-turns", "--profile", "--verbose"] {
             assert!(check_enrollment_args(&[fine.to_string()]).is_ok(), "{fine}");
+        }
+    }
+
+    // COMPUTER-USE-REQUEST-01: a browser request starts Claude with `--chrome` and nothing turning it off; a request for
+    // a level Claude does not have (desktop) keeps Chrome off; no request keeps today's flags.
+    #[test]
+    fn a_requested_level_turns_claude_in_chrome_on_only_for_a_browser_request() {
+        use kordlet_types::link::ComputerUseLevel;
+        let cu = crate::registry::claude_code().computer_use;
+        let browser = cu.session_args(ComputerUseLevel::Browser);
+        let desktop = cu.session_args(ComputerUseLevel::Desktop);
+        let count = |argv: &[String], flag: &str| argv.iter().filter(|a| *a == flag).count();
+        for stage in ["implement", "plan", "review"] {
+            let on = build(&ArgvSpec {
+                computer_use: true,
+                level_args: &browser,
+                ..spec(stage)
+            })
+            .unwrap();
+            assert_eq!(
+                (count(&on, "--chrome"), count(&on, "--no-chrome")),
+                (1, 0),
+                "{stage}: {on:?}"
+            );
+            let off = build(&ArgvSpec {
+                computer_use: true,
+                level_args: &desktop,
+                ..spec(stage)
+            })
+            .unwrap();
+            assert_eq!(
+                (count(&off, "--chrome"), count(&off, "--no-chrome")),
+                (0, 1),
+                "{stage}: {off:?}"
+            );
+            let ungranted = build(&ArgvSpec {
+                level_args: &browser,
+                ..spec(stage)
+            })
+            .unwrap();
+            assert_eq!(ungranted, build(&spec(stage)).unwrap(), "{stage}");
+        }
+        for stage in ["evidence_answer", "brainstorm"] {
+            let argv = build(&ArgvSpec {
+                computer_use: true,
+                level_args: &browser,
+                ..spec(stage)
+            })
+            .unwrap();
+            assert_eq!(
+                (count(&argv, "--chrome"), count(&argv, "--no-chrome")),
+                (0, 1),
+                "{stage}"
+            );
         }
     }
 }

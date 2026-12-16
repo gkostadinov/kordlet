@@ -7,6 +7,7 @@
 
 import { newKey } from "../../core/protocol.js";
 import { actBody, actPath, defaultLine, digestSection, stopButtons } from "../../core/stops.js";
+import { appApprovalFacts, appDecisionChoices, appDecisionRequest, requestApprovalFacts } from "../../core/computer-use-request.js";
 import { el, region, toast } from "../shell/index.js";
 
 /**
@@ -14,7 +15,7 @@ import { el, region, toast } from "../shell/index.js";
  * happens by itself if nobody answers.
  * @typedef {{label: string, act: () => Promise<unknown>}} More
  * @typedef {{id: string, title: string, why: string, action: string, act: () => Promise<unknown>, next?: string | null,
- *   more?: More[], facts?: string}} Item
+ *   more?: More[], facts?: string, scope?: {level: string, apps: string[], sites: string[]}}} Item
  */
 
 /**
@@ -56,12 +57,34 @@ export function items(stops, approvals, call, nowMs = Date.now(), skip = new Set
     });
   }
   for (const a of approvals?.approvals ?? []) {
+    // An app a card's step asks to use on a machine (COMPUTER-USE-REQUEST-01): approve it once, approve it and allow
+    // it on that machine for every card, or decline it, on the machine's own decide route.
+    const app = appApprovalFacts(a);
+    if (app) {
+      const [once, ...others] = appDecisionChoices(app);
+      /** @param {"once" | "allow" | "decline"} choice */
+      const decide = (choice) => {
+        const r = appDecisionRequest(app.workerId, String(a.id), choice, "web");
+        return call(r.method, r.path, r.body);
+      };
+      out.push({
+        id: `approval-${a.id}`,
+        title: `Computer use: ${app.app} on ${app.machine}`,
+        why: app.text,
+        action: once.label,
+        act: () => decide("once"),
+        more: others.map((c) => ({ label: c.label, act: () => decide(c.id) })),
+      });
+      continue;
+    }
+    const request = requestApprovalFacts(a);
     // T3 and T4 are accepted only through the passkey ceremony.
     const passkey = a.tier === "T3" || a.tier === "T4";
     out.push({
       id: `approval-${a.id}`,
-      title: String(a.subject ?? a.kind ?? "An approval"),
-      why: String(a.preview ?? ""),
+      title: request ? `Computer use for ${request.title ? `“${request.title}”` : `card ${request.cardId}`}` : String(a.subject ?? a.kind ?? "An approval"),
+      why: request ? `${request.summary}${request.requestedBy ? ` · asked by ${request.requestedBy}` : ""}` : String(a.preview ?? ""),
+      ...(request?.level ? { scope: { level: request.label, apps: request.apps, sites: request.sites } } : {}),
       action: passkey ? "Approve with a passkey" : "Approve",
       act: passkey
         ? () => {
@@ -156,6 +179,15 @@ export function register(app) {
     const text = [el("strong", { text: item.title })];
     if (item.facts) text.push(el("p", { class: "inbox-facts", text: item.facts }));
     text.push(el("p", { text: item.why }));
+    if (item.scope) {
+      const scope = item.scope;
+      text.push(el("p", { text: `Level: ${scope.level}` }));
+      for (const [label, entries] of /** @type {[string, string[]][]} */ ([["Apps", scope.apps], ["Sites", scope.sites]])) {
+        text.push(el("div", {}, [el("span", { text: `${label}:` }), entries.length
+          ? el("ul", { "aria-label": label }, entries.map((entry) => el("li", { text: entry })))
+          : el("span", { text: " None" })]));
+      }
+    }
     if (item.next) text.push(el("p", { class: "inbox-default", text: item.next }));
     return el("li", { class: "inbox-item", "data-item": item.id }, [
       el("div", { class: "inbox-text" }, text),

@@ -1253,6 +1253,9 @@ pub struct ComputerUseAttester {
     gate: Box<dyn ScreenGate>,
     store: Option<std::path::PathBuf>,
     state: Mutex<ComputerUseState>,
+    /// COMPUTER-USE-REQUEST-01: what the job host advertises of settling requests ahead of time, sent beside the report
+    /// as `computer_use_settle` ([`ComputerUseAttester::set_settle`]).
+    settle: Mutex<Option<Arc<crate::execute::agent::SettleAdvert>>>,
 }
 
 impl ComputerUseAttester {
@@ -1287,7 +1290,23 @@ impl ComputerUseAttester {
             gate,
             store,
             state: Mutex::new(state),
+            settle: Mutex::new(None),
         })
+    }
+
+    /// COMPUTER-USE-REQUEST-01: the job host's [`crate::execute::agent::SettleAdvert`], which every beat and legacy
+    /// heartbeat that carries the report then carries as `computer_use_settle`, with its runtime downgrades.
+    pub fn set_settle(&self, advert: Arc<crate::execute::agent::SettleAdvert>) {
+        *self.settle.lock().unwrap_or_else(|p| p.into_inner()) = Some(advert);
+    }
+
+    /// COMPUTER-USE-REQUEST-01: the `computer_use_settle` value, when the job host's advertisement was set.
+    pub fn settle_telemetry(&self) -> Option<Value> {
+        self.settle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|a| a.telemetry())
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, ComputerUseState> {
@@ -2077,6 +2096,9 @@ impl Supervisor {
                 kordlet_types::link::COMPUTER_USE_CHECK_KEY.into(),
                 json!(attester.handled_revision()),
             );
+            if let Some(settle) = attester.settle_telemetry() {
+                body.insert(kordlet_types::link::COMPUTER_USE_SETTLE_KEY.into(), settle);
+            }
         }
         body
     }
@@ -2759,6 +2781,9 @@ fn renew(sup: &Supervisor, linked: &Linked) {
         cu.refresh_if_due(now_s);
         telemetry[kordlet_types::link::COMPUTER_USE_KEY] = cu.telemetry(now_s);
         telemetry[kordlet_types::link::COMPUTER_USE_CHECK_KEY] = json!(cu.handled_revision());
+        if let Some(settle) = cu.settle_telemetry() {
+            telemetry[kordlet_types::link::COMPUTER_USE_SETTLE_KEY] = settle;
+        }
     }
     match linked.client.beat(free, telemetry, &tokens) {
         Ok(reply) => {
@@ -5284,6 +5309,52 @@ pub(crate) mod tests {
         );
     }
 
+    // COMPUTER-USE-REQUEST-01: a legacy heartbeat carries, beside the report, what the job host advertises of settling
+    // requests ahead of time, with what a session found it could not settle.
+    #[test]
+    fn legacy_heartbeats_carry_the_settle_advertisement_with_its_downgrades() {
+        let dir = tempfile::tempdir().unwrap();
+        let rig = Arc::new(CuRig::default());
+        let attester = cu_attester(&rig, &["codex"], None);
+        let clock = ManualClock::at_secs(1_000_000);
+        let fake = FakeController::new();
+        let sup = Supervisor {
+            client: V1Client::new(fake.clone(), "worker-1"),
+            clock: clock.clone(),
+            waiter: Arc::new(ManualWaiter(clock)),
+            runtime: runtime().handle().clone(),
+            receipts: Arc::new(Receipts::open(dir.path()).unwrap()),
+            stop: Arc::new(AtomicBool::new(false)),
+            heartbeat_fields: Arc::new(Map::new),
+            computer_use: Some(attester.clone()),
+            secrets: vec![],
+        };
+        fake.answer("/heartbeat", Ok(json!({"ok": true})));
+        idle_heartbeat(&sup, &mut None).unwrap();
+        assert!(
+            fake.bodies("/heartbeat")[0].get("computer_use_settle").is_none(),
+            "nothing to say before the job host's advertisement is set"
+        );
+        let enrolled = ["claude".to_string(), "codex".to_string(), "paseo".to_string()];
+        let advert = Arc::new(crate::execute::agent::SettleAdvert::of(
+            &enrolled,
+            &crate::execute::agent::builtin_spec,
+        ));
+        attester.set_settle(advert.clone());
+        idle_heartbeat(&sup, &mut None).unwrap();
+        advert.withdraw("codex");
+        idle_heartbeat(&sup, &mut None).unwrap();
+        let bodies = fake.bodies("/heartbeat");
+        assert_eq!(
+            bodies[1]["computer_use_settle"],
+            json!({"claude": {"apps": false, "sites": false}, "codex": {"apps": false, "sites": false}})
+        );
+        assert_eq!(
+            bodies[2]["computer_use_settle"],
+            json!({"claude": {"apps": false, "sites": false}})
+        );
+    }
+
     #[test]
     fn the_registration_carries_the_computer_use_report() {
         let rig = Arc::new(CuRig::default());
@@ -5304,6 +5375,10 @@ pub(crate) mod tests {
         let net = Arc::new(crate::link::fake::FakeLink::new());
         let rig = Arc::new(CuRig::default());
         let attester = cu_attester(&rig, &["codex"], None);
+        attester.set_settle(Arc::new(crate::execute::agent::SettleAdvert::of(
+            &["codex".to_string()],
+            &crate::execute::agent::builtin_spec,
+        )));
         let time = linked_time();
         let gate = Gate::default();
         let mut d = deps(&fake, &time.clock, Box::new(gate), false);
@@ -5334,6 +5409,12 @@ pub(crate) mod tests {
             net.bodies("/beat")
                 .iter()
                 .all(|b| b["telemetry"]["computer_use_check"] == 0)
+        );
+        // COMPUTER-USE-REQUEST-01: each beat says which agents settle apps and sites ahead of time.
+        assert!(
+            net.bodies("/beat")
+                .iter()
+                .all(|b| b["telemetry"]["computer_use_settle"] == json!({"codex": {"apps": false, "sites": false}}))
         );
         net.computer_use_check.store(2, Ordering::SeqCst);
         assert!(time.wait_until(10, || {

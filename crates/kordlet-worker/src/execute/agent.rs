@@ -1239,6 +1239,15 @@ pub struct WorkerHost {
     /// other session runs with it off. [`crate::governor::ScreenGuard::unavailable`] (never grants) unless the worker's
     /// binary sets the machine's own.
     pub screen: Arc<crate::governor::ScreenGuard>,
+    /// COMPUTER-USE-REQUEST-01: the controller's side of settling a step's computer-use request (link v2's
+    /// `/computer-use/settle` and `/computer-use/notes`); [`NoComputerUseSettle`] unless the worker's binary wires it.
+    pub computer_use_settle: Arc<dyn ComputerUseSettle>,
+    /// COMPUTER-USE-REQUEST-01: what the worker advertises as `computer_use_settle`, and what its sessions found they
+    /// could not settle ([`SettleAdvert`]); read by the registration and the beats.
+    pub settle_advert: Arc<SettleAdvert>,
+    /// COMPUTER-USE-REQUEST-01: the spec of an agent by its v1 harness name, which says how far and how it settles a
+    /// request ([`builtin_spec`] unless a test sets its own).
+    pub provider_spec: SpecOf,
     /// Each running job's checkout, by job id: a worker with several slots runs jobs side by side.
     current: Mutex<BTreeMap<String, PathBuf>>,
     /// Each running job's event emitter and cancel signal, by job id, for the stages that run through [`StageHost`].
@@ -1268,6 +1277,7 @@ impl WorkerHost {
         let cfg =
             kordlet_targets::worktree::checkout::WorkspaceConfig::new(&parts.worker_id, &parts.state, &parts.worktrees);
         let hub_locks = HubLocks::new(&parts.state);
+        let settle_advert = Arc::new(SettleAdvert::of(parts.harnesses.keys(), &builtin_spec));
         let workspace = Workspace::new(cfg);
         workspace.set_enrolled_roots(enrolled_roots(&parts.projects));
         WorkerHost {
@@ -1308,6 +1318,9 @@ impl WorkerHost {
             upload_evidence: Arc::new(|_| Err("Controller transport is unavailable".into())),
             kit_get: Arc::new(|_| Err("the controller's kit route is unavailable".into())),
             screen: Arc::new(crate::governor::ScreenGuard::unavailable()),
+            computer_use_settle: Arc::new(NoComputerUseSettle),
+            settle_advert,
+            provider_spec: Arc::new(builtin_spec),
             current: Mutex::new(BTreeMap::new()),
             current_ctx: Mutex::new(BTreeMap::new()),
             accounts: Mutex::new(Vec::new()),
@@ -1405,6 +1418,44 @@ impl WorkerHost {
         }
         if ctx.cancelled() {
             return cancelled("Job cancelled before execution.");
+        }
+        // Settle the claim before reservation commands, Git, preflight or any agent process can start. The
+        // session checks again before writing its own private home, since the owner's request may have changed.
+        if let Some(request) = kordlet_types::link::ComputerUseRequest::of_step(spec) {
+            let harness = spec.get("harness").and_then(Value::as_str).unwrap_or_default();
+            let names = if matches!(job.stage.as_str(), "test" | "capture" | "observe") {
+                Vec::new() // Trusted owner-enrolled commands have no agent CLI whose permissions need settings.
+            } else {
+                self.cannot_settle(harness, &request)
+            };
+            let settlement = if names.is_empty() {
+                self.controller_settlement(&job.id, &request)
+            } else {
+                self.settle_advert.downgrade(
+                    harness,
+                    request.apps.iter().any(|a| names.contains(a)),
+                    request.sites.iter().any(|s| names.contains(s)),
+                );
+                Err(Unsettled {
+                    reason: "cannot_settle",
+                    names,
+                })
+            };
+            if let Err(stop) = settlement {
+                let mut result = JobResult::failure(&stop.message(), COMPUTER_USE_UNSETTLED);
+                data(&mut result).insert(
+                    "failure".into(),
+                    json!({
+                        "category": "computer_use", "reason": stop.reason, "names": stop.names,
+                        "message": stop.message(),
+                    }),
+                );
+                ctx.emit(
+                    "progress",
+                    json!({"harness": harness, "computer_use": "unsettled", "reason": stop.reason}),
+                );
+                return result;
+            }
         }
         if job.evidence_only() {
             return super::evidence_answer::execute(self, job, ctx);
@@ -2512,15 +2563,10 @@ impl WorkerHost {
             .get(harness)
             .ok_or_else(|| format!("The {harness} agent is not enrolled on this worker"))?;
         let mut settings = modes::harness_settings(local, harness, None)?;
-        // The level's `on_args` follow what the enrollment passes; the lowest effort the provider takes (a model that
-        // is told to reason not at all may not use its tool) keeps the check short.
-        let mut args: Vec<Value> = settings
-            .get("args")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        args.extend(data.on_args.iter().map(|a| json!(a)));
-        settings["args"] = Value::Array(args);
+        // COMPUTER-USE-REQUEST-01: the level's `on_args` (and the other level's `off_args`) come from the session's
+        // request of that level, as a card's session gets them, never as enrollment arguments, which may not turn screen
+        // control on. The lowest effort the provider takes (a model that is told to reason not at all may not use its
+        // tool) keeps the check short.
         if let Some(effort) = spec.caps.efforts.iter().find(|e| !matches!(e.as_str(), "off" | "none")) {
             settings["reasoning_effort"] = json!(effort);
         }
@@ -2551,6 +2597,11 @@ impl WorkerHost {
             Some(LIVE_CHECK_SCREEN_ID),
         );
         call.job_id = LIVE_CHECK_SCREEN_ID.to_string();
+        call.computer_use_request = Some(kordlet_types::link::ComputerUseRequest {
+            level,
+            apps: Vec::new(),
+            sites: Vec::new(),
+        });
         let run = self.session(call, &ctx).map_err(|e| {
             let reason: String = e.message.chars().take(100).collect();
             format!("The live check session could not start: {reason}")
@@ -2601,6 +2652,32 @@ impl WorkerHost {
                 .map_err(|e| StageError::config(&e))?
         };
         let mode = modes::sandbox_mode(&effective);
+        // COMPUTER-USE-REQUEST-01: the step's request, for a session granted computer use. An agent that cannot approve
+        // a listed app or site ahead of time is refused before anything is made or started, and stops advertising it.
+        let request = call
+            .computer_use
+            .as_ref()
+            .and(call.computer_use_request.clone())
+            .filter(|r| !r.is_none());
+        if let Some(request) = &request {
+            let names = self.cannot_settle(call.harness, request);
+            if !names.is_empty() {
+                self.settle_advert.downgrade(
+                    call.harness,
+                    request.apps.iter().any(|a| names.contains(a)),
+                    request.sites.iter().any(|s| names.contains(s)),
+                );
+                return Ok(self.unsettled_run(
+                    ctx,
+                    call.harness,
+                    effective,
+                    Unsettled {
+                        reason: "cannot_settle",
+                        names,
+                    },
+                ));
+            }
+        }
         let mut sandbox =
             modes::session_sandbox(call.local, self.imported, call.stage, mode, call.cwd, Vec::new(), node)
                 .map_err(|e| StageError::new(&e, "sandbox", "sandbox"))?;
@@ -2627,6 +2704,26 @@ impl WorkerHost {
         // directory and its CLI's private home (an implementation's kept per worktree, so a later turn of its lead
         // session resumes there), and its profile denies the worker's own places and every relocated CLI home.
         let mut places = self.session_places(&mut sandbox, &call)?;
+        // COMPUTER-USE-REQUEST-01: the controller settles the request before the screen is taken: apps that wait for
+        // the owner's approval, or that the owner declined here, keep the session from starting (no lease, no process).
+        let home_path = places
+            .as_ref()
+            .and_then(|p| p.home.as_ref())
+            .map(|h| h.path().to_path_buf());
+        let settled = match &request {
+            Some(request) => match self.settle_request(&call, request, home_path.as_deref()) {
+                Ok(settled) => Some(settled),
+                Err(stop) => return Ok(self.unsettled_run(ctx, call.harness, effective, stop)),
+            },
+            None => None,
+        };
+        // Every private CLI approval is written before the screen is acquired or a process can start. A kept
+        // per-worktree home receives exactly this request, including empty lists that revoke earlier grants.
+        if let (Some(request), Some(settled)) = (&request, &settled)
+            && let Err(stop) = self.write_settlement(call.harness, request, settled, home_path.as_deref())
+        {
+            return Ok(self.unsettled_run(ctx, call.harness, effective, stop));
+        }
         // A session that would run on its login's access token alone, which serves it too briefly to be useful,
         // waits (bounded) for the session holding the refresh token to end, else is retried later.
         if let Some(home) = places.as_mut().and_then(|p| p.home.as_mut()) {
@@ -2734,6 +2831,9 @@ impl WorkerHost {
         spec.machine_bypass = node.machine_bypass;
         // SCREEN-GUARD-01: screen control stays on only for a session granted computer use that holds the lease.
         spec.computer_use = screen.is_some();
+        // COMPUTER-USE-REQUEST-01: such a session turns on only its request's level and answers its prompts for apps and
+        // sites against the request's lists.
+        spec.computer_use_request = screen.as_ref().and(request.clone());
         spec.schema = call.schema;
         // The egress proxy's credential is a secret of this session: redacted wherever its text goes.
         let proxy_secret: Option<String> = proxy.as_ref().and_then(|h| h.credential()).map(str::to_string);
@@ -2809,6 +2909,13 @@ impl WorkerHost {
         );
         // The session has ended, however it ended: the screen's lease goes back.
         drop(screen);
+        // COMPUTER-USE-REQUEST-01: the apps and sites the session declined go to the card; the session went on.
+        if !run.computer_use_notes.is_empty()
+            && call.job_id != LIVE_CHECK_SCREEN_ID
+            && let Err(why) = self.computer_use_settle.note(&call.job_id, &run.computer_use_notes)
+        {
+            tracing::warn!(target: "kordlet::computer_use", %why, "the session's declined apps and sites were not reported");
+        }
         run.permission_mode = effective;
         if let Some(secret) = &proxy_secret {
             run.text = kordlet_secrets::redact::redact_with(&run.text, &[secret.as_str()]).into_owned();
@@ -2825,6 +2932,202 @@ impl WorkerHost {
         // A refreshed login goes back to where it came from; the temporary directory and a throwaway home go.
         drop(places);
         Ok(run)
+    }
+
+    /// COMPUTER-USE-REQUEST-01: the apps and sites of `request` the agent of `harness` cannot approve ahead of time: the
+    /// ones its spec has no way to settle at the request's level (`ComputerUseSpec::unsettled`), and every listed app
+    /// (site) once it no longer advertises settling apps (sites). Empty: it can settle the request.
+    fn cannot_settle(&self, harness: &str, request: &kordlet_types::link::ComputerUseRequest) -> Vec<String> {
+        let by_spec = match (self.provider_spec)(harness) {
+            Some(spec) => spec.computer_use.unsettled(request),
+            None => request.apps.iter().chain(&request.sites).cloned().collect(),
+        };
+        let (apps, sites) = self.settle_advert.get(harness).unwrap_or((false, false));
+        let apps_out = !apps || request.apps.iter().any(|a| by_spec.contains(a));
+        let sites_out = !sites || request.sites.iter().any(|s| by_spec.contains(s));
+        let mut names: Vec<String> = Vec::new();
+        if apps_out {
+            names.extend(request.apps.iter().cloned());
+        }
+        if sites_out {
+            names.extend(request.sites.iter().cloned());
+        }
+        names
+    }
+
+    /// COMPUTER-USE-REQUEST-01: asks the controller to settle the job's request. `settled`: the session may take the
+    /// screen with the approved apps and the listed sites; `waiting` and `declined` stop it with the apps they name
+    /// (`apps_pending`, `app_declined`). Without an answer a request that lists apps waits, and one that lists none
+    /// goes on (its sites need no approval). A request with apps or sites in a session without a private CLI home has
+    /// nowhere to settle them: `cannot_settle`, and the agent stops advertising. The live check asks nothing.
+    fn settle_request(
+        &self,
+        call: &SessionCall<'_>,
+        request: &kordlet_types::link::ComputerUseRequest,
+        home: Option<&Path>,
+    ) -> Result<Settled, Unsettled> {
+        let listed: Vec<String> = request.apps.iter().chain(&request.sites).cloned().collect();
+        if !listed.is_empty() && home.is_none() {
+            self.settle_advert.withdraw(call.harness);
+            return Err(Unsettled {
+                reason: "cannot_settle",
+                names: listed,
+            });
+        }
+        if call.job_id == LIVE_CHECK_SCREEN_ID {
+            return Ok(Settled::default());
+        }
+        self.controller_settlement(&call.job_id, request)
+    }
+
+    /// Check the controller's exact request and all machine-specific app decisions, before job preparation and
+    /// again immediately before session start. Sites are authorized by the approved card request itself.
+    fn controller_settlement(
+        &self,
+        job_id: &str,
+        request: &kordlet_types::link::ComputerUseRequest,
+    ) -> Result<Settled, Unsettled> {
+        let listed: Vec<String> = request.apps.iter().chain(&request.sites).cloned().collect();
+        let pending = |names: Vec<String>| Unsettled {
+            reason: "apps_pending",
+            names: if names.is_empty() { request.apps.clone() } else { names },
+        };
+        let unanswered = || {
+            if request.apps.is_empty() {
+                Ok(Settled {
+                    apps: Vec::new(),
+                    sites: request.sites.clone(),
+                })
+            } else {
+                Err(pending(Vec::new()))
+            }
+        };
+        let reply = match self.computer_use_settle.settle(job_id) {
+            Ok(reply) => reply,
+            Err(why) => {
+                tracing::warn!(target: "kordlet::computer_use", %why, "the controller did not settle the request");
+                return unanswered();
+            }
+        };
+        // A controller answer for a changed request must never authorize this claim's older copy: not its lists, and
+        // not its level either (the owner may have narrowed or revoked it after the claim). The step goes back and is
+        // claimed again with the request in force. An answer that names no request still settles a request without
+        // lists, as before.
+        let current = reply
+            .get("request")
+            .and_then(|v| kordlet_types::link::ComputerUseRequest::parse(v).ok());
+        if current.as_ref() != Some(request) && (current.is_some() || !listed.is_empty()) {
+            return Err(Unsettled {
+                reason: "request_changed",
+                names: Vec::new(),
+            });
+        }
+        match reply.get("status").and_then(Value::as_str) {
+            Some("settled") => {
+                let approved = apps_in(request, &reply, &["allowed", "approved"]);
+                let missing: Vec<String> = request.apps.iter().filter(|a| !approved.contains(a)).cloned().collect();
+                if !missing.is_empty() {
+                    return Err(pending(missing));
+                }
+                Ok(Settled {
+                    apps: approved,
+                    sites: request.sites.clone(),
+                })
+            }
+            Some("waiting") => Err(pending(apps_in(request, &reply, &["pending"]))),
+            Some("declined") => {
+                let declined = apps_in(request, &reply, &["declined"]);
+                Err(Unsettled {
+                    reason: "app_declined",
+                    names: if declined.is_empty() {
+                        request.apps.clone()
+                    } else {
+                        declined
+                    },
+                })
+            }
+            _ => unanswered(),
+        }
+    }
+
+    /// COMPUTER-USE-REQUEST-01: writes the settled apps and sites into the session's own private CLI home (`home`) as the
+    /// agent's spec says at the request's level (`LevelSpec::settle_apps`, `settle_sites`), replacing those keys and
+    /// retaining unrelated settings, read and written only beneath the home. Anything that cannot be written
+    /// (no home, no way, a file that is not what the way says) is `cannot_settle` for the whole request, and the agent
+    /// stops advertising that it settles.
+    fn write_settlement(
+        &self,
+        harness: &str,
+        request: &kordlet_types::link::ComputerUseRequest,
+        settled: &Settled,
+        home: Option<&Path>,
+    ) -> Result<(), Unsettled> {
+        let empty = settled.apps.is_empty() && settled.sites.is_empty();
+        // Legacy empty requests need no settings and may run without a private home.
+        if empty && home.is_none() {
+            return Ok(());
+        }
+        let fail = || {
+            self.settle_advert.withdraw(harness);
+            Unsettled {
+                reason: "cannot_settle",
+                names: request.apps.iter().chain(&request.sites).cloned().collect(),
+            }
+        };
+        let home = home.ok_or_else(fail)?;
+        let Some(spec) = (self.provider_spec)(harness) else {
+            return if empty { Ok(()) } else { Err(fail()) };
+        };
+        let Some(level) = spec.computer_use.level(request.level) else {
+            return if empty { Ok(()) } else { Err(fail()) };
+        };
+        if (!settled.apps.is_empty() && level.settle_apps.is_none())
+            || (!settled.sites.is_empty() && level.settle_sites.is_none())
+        {
+            return Err(fail());
+        }
+        // Clear settings for the other level too: switching from desktop to browser must revoke an old desktop
+        // app grant in a resumed home, even when the browser has no app settings of its own.
+        let empty_names = Vec::new();
+        let mut writes = Vec::new();
+        for (_, data) in spec.computer_use.levels() {
+            for way in data.settle_apps.iter().chain(&data.settle_sites) {
+                if !writes.iter().any(|(held, _)| *held == way) {
+                    let names = if level.settle_apps.as_ref() == Some(way) {
+                        &settled.apps
+                    } else if level.settle_sites.as_ref() == Some(way) {
+                        &settled.sites
+                    } else {
+                        &empty_names
+                    };
+                    writes.push((way, names));
+                }
+            }
+        }
+        for (way, names) in writes {
+            let rel = Path::new(&way.file);
+            let existing = match kordlet_proc::fs::read_beneath(home, rel, SETTLE_FILE_MAX) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return Err(fail()),
+            };
+            let merged = way.merge(existing.as_deref(), names).map_err(|_| fail())?;
+            kordlet_proc::fs::write_beneath(home, rel, &merged, SETTLE_FILE_MAX, true).map_err(|_| fail())?;
+        }
+        Ok(())
+    }
+
+    /// COMPUTER-USE-REQUEST-01: the run of a session that did not start because its request was not settled.
+    fn unsettled_run(&self, ctx: &JobCtx, harness: &str, permission_mode: String, stop: Unsettled) -> AgentRun {
+        ctx.emit(
+            "progress",
+            json!({"harness": harness, "computer_use": "unsettled", "reason": stop.reason}),
+        );
+        AgentRun {
+            computer_use_stop: Some(stop),
+            permission_mode,
+            ..AgentRun::default()
+        }
     }
 
     /// The common Git directories a job's worktree may belong to: the project's mirror (`WarmWorktrees`), the enrolled
@@ -3362,6 +3665,7 @@ impl WorkerHost {
             inputs: session_inputs,
             writes: evidence_dir.iter().cloned().collect(),
             computer_use: job_computer_use(spec),
+            computer_use_request: kordlet_types::link::ComputerUseRequest::of_step(spec),
             git_roots: [
                 spec.get("project")
                     .and_then(Value::as_str)
@@ -3671,6 +3975,10 @@ pub(crate) struct SessionCall<'a> {
     /// SCREEN-GUARD-01: the run id of a step the owner granted computer use ([`job_computer_use`]); the session asks
     /// for the screen's lease before it starts. `None`: screen control stays off.
     pub computer_use: Option<String>,
+    /// COMPUTER-USE-REQUEST-01: what the step asks for (`ComputerUseRequest::of_step`: an older `computer_use: true`
+    /// reads as desktop with no apps and no sites). Settled before the screen is taken; the session turns on only its
+    /// level. Ignored without `computer_use`.
+    pub computer_use_request: Option<kordlet_types::link::ComputerUseRequest>,
 }
 
 impl<'a> SessionCall<'a> {
@@ -3720,6 +4028,7 @@ impl<'a> SessionCall<'a> {
             git_roots: Vec::new(),
             writes: Vec::new(),
             computer_use: screen.map(str::to_string),
+            computer_use_request: None,
         }
     }
 }
@@ -4072,15 +4381,179 @@ pub const COMPUTER_USE_KEY: &str = "computer_use";
 pub const SCREEN_UNAVAILABLE: &str = "screen_unavailable";
 
 /// SCREEN-GUARD-01: the run id of a step the owner granted computer use (`computer_use: true` on the step its claim
-/// carries); `None` for every other step, whose sessions run with screen control off.
+/// carries, or COMPUTER-USE-REQUEST-01's `computer_use_request` above none); `None` for every other step, whose
+/// sessions run with screen control off.
 pub fn job_computer_use(spec: &Value) -> Option<String> {
-    (spec.get(COMPUTER_USE_KEY) == Some(&Value::Bool(true))).then(|| {
+    kordlet_types::link::ComputerUseRequest::of_step(spec).map(|_| {
         spec.get("run_id")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string()
     })
 }
+
+/// COMPUTER-USE-REQUEST-01: the error of a job whose session did not start because its computer-use request was not
+/// settled: its apps wait for the owner's approval (`apps_pending`), the owner declined one here (`app_declined`), or
+/// this agent cannot approve a listed app or site ahead of time (`cannot_settle`). `result.data.failure` says which
+/// and names them (`{"reason", "names"}`); the controller requeues the step without spending an attempt.
+pub const COMPUTER_USE_UNSETTLED: &str = "computer_use_unsettled";
+
+/// COMPUTER-USE-REQUEST-01: why a session asking for computer use did not start ([`COMPUTER_USE_UNSETTLED`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsettled {
+    /// `apps_pending`, `app_declined`, `cannot_settle` or `request_changed`.
+    pub reason: &'static str,
+    /// The apps or sites it is about, as the step's request spells them.
+    pub names: Vec<String>,
+}
+
+impl Unsettled {
+    /// What the card says until the controller says it in its own words.
+    pub fn message(&self) -> String {
+        let names = self.names.join(", ");
+        match self.reason {
+            "apps_pending" => format!("Waiting for the owner's approval to use {names}"),
+            "app_declined" => format!("The owner declined {names} on this machine"),
+            _ => format!("This agent cannot approve {names} ahead of time"),
+        }
+    }
+}
+
+/// COMPUTER-USE-REQUEST-01: the controller's side of settling a step's computer-use request, the job host's seam. The
+/// worker asks before a session that asks for computer use takes the screen or starts anything, and reports the apps
+/// and sites a running session declined. [`NoComputerUseSettle`] (a worker without link v2) answers neither.
+pub trait ComputerUseSettle: Send + Sync {
+    /// `POST /api/v2/workers/<id>/computer-use/settle {"job_id"}`: `{"status": "settled"|"waiting"|"declined",
+    /// "request", "apps": [{"app", "state", "approval_id"}], "allow_list"}`.
+    fn settle(&self, job_id: &str) -> Result<Value, String>;
+    /// `POST /api/v2/workers/<id>/computer-use/notes {"job_id", "notes": [{"kind", "name"}]}`: what a session declined.
+    fn note(&self, job_id: &str, notes: &[(String, String)]) -> Result<(), String>;
+}
+
+/// No controller to settle with: a request that lists apps waits (`apps_pending`); one that lists none runs.
+pub struct NoComputerUseSettle;
+
+impl ComputerUseSettle for NoComputerUseSettle {
+    fn settle(&self, _job_id: &str) -> Result<Value, String> {
+        Err("The controller's computer-use routes are unavailable".into())
+    }
+    fn note(&self, _job_id: &str, _notes: &[(String, String)]) -> Result<(), String> {
+        Err("The controller's computer-use routes are unavailable".into())
+    }
+}
+
+/// The most declines a session reports (the controller takes at most 8 per call).
+pub const MAX_COMPUTER_USE_NOTES: usize = 8;
+
+/// COMPUTER-USE-REQUEST-01: what this worker advertises as `computer_use_settle` (`{"<harness>": {"apps", "sites"}}`):
+/// for each agent it runs whose spec has computer-use data, but Paseo (it refuses a step granted computer use) and any
+/// agent an external daemon runs, whether some level of its spec can approve apps and sites ahead of time
+/// (`ComputerUseSpec::settle_caps`). An agent that could not settle a request a session had loses what it could not
+/// settle; one whose session could not write its settlement stops being advertised. Both last for the worker's life.
+#[derive(Debug, Default)]
+pub struct SettleAdvert {
+    agents: Mutex<BTreeMap<String, (bool, bool)>>,
+}
+
+impl SettleAdvert {
+    /// The advertisement of the `harnesses` the worker runs, read from their specs (`spec_of`).
+    pub fn of<'a>(
+        harnesses: impl IntoIterator<Item = &'a String>,
+        spec_of: &dyn Fn(&str) -> Option<kordlet_exec::registry::ProviderSpec>,
+    ) -> SettleAdvert {
+        let mut agents = BTreeMap::new();
+        for harness in harnesses {
+            if harness == "paseo" {
+                continue;
+            }
+            let Some(spec) = spec_of(harness) else { continue };
+            if spec.computer_use.is_empty() || !spec.confined_by_kordlet() {
+                continue;
+            }
+            agents.insert(harness.clone(), spec.computer_use.settle_caps());
+        }
+        SettleAdvert {
+            agents: Mutex::new(agents),
+        }
+    }
+
+    fn agents(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, (bool, bool)>> {
+        self.agents.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// What it says of one agent: whether it settles apps, and sites; `None` when it is not advertised.
+    pub fn get(&self, harness: &str) -> Option<(bool, bool)> {
+        self.agents().get(harness).copied()
+    }
+
+    /// The agent no longer advertises settling apps (`apps`) or sites (`sites`).
+    pub fn downgrade(&self, harness: &str, apps: bool, sites: bool) {
+        if let Some(entry) = self.agents().get_mut(harness) {
+            entry.0 &= !apps;
+            entry.1 &= !sites;
+        }
+    }
+
+    /// The agent is no longer advertised at all.
+    pub fn withdraw(&self, harness: &str) {
+        self.agents().remove(harness);
+    }
+
+    /// The `computer_use_settle` value: at most [`kordlet_types::link::COMPUTER_USE_MAX_HARNESSES`] agents.
+    pub fn telemetry(&self) -> Value {
+        let out: Map<String, Value> = self
+            .agents()
+            .iter()
+            .take(kordlet_types::link::COMPUTER_USE_MAX_HARNESSES)
+            .map(|(h, (apps, sites))| (h.clone(), json!({"apps": apps, "sites": sites})))
+            .collect();
+        Value::Object(out)
+    }
+}
+
+/// COMPUTER-USE-REQUEST-01: the spec of an agent by its v1 harness name ([`WorkerHost::provider_spec`]).
+pub type SpecOf = Arc<dyn Fn(&str) -> Option<kordlet_exec::registry::ProviderSpec> + Send + Sync>;
+
+/// The built-in spec of an agent, by its v1 harness name.
+pub fn builtin_spec(harness: &str) -> Option<kordlet_exec::registry::ProviderSpec> {
+    static BUILTIN: OnceLock<kordlet_exec::registry::Registry> = OnceLock::new();
+    BUILTIN
+        .get_or_init(kordlet_exec::registry::Registry::builtin)
+        .by_harness(harness)
+        .cloned()
+}
+
+/// The settled request a session starts with: the apps the controller approved for it and the sites it lists.
+#[derive(Debug, Clone, Default)]
+struct Settled {
+    apps: Vec<String>,
+    sites: Vec<String>,
+}
+
+/// The names of `request`'s apps whose entry in a settle reply's `apps` has one of `states`, as the request spells
+/// them.
+fn apps_in(request: &kordlet_types::link::ComputerUseRequest, reply: &Value, states: &[&str]) -> Vec<String> {
+    let entries: Vec<(&str, &str)> = reply
+        .get("apps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some((e.get("app")?.as_str()?, e.get("state")?.as_str()?)))
+        .collect();
+    request
+        .apps
+        .iter()
+        .filter(|app| {
+            entries
+                .iter()
+                .any(|(name, state)| kordlet_types::link::app_matches(name, app) && states.contains(state))
+        })
+        .cloned()
+        .collect()
+}
+
+/// The largest settle file read or written in a session's CLI home.
+const SETTLE_FILE_MAX: u64 = 1 << 20;
 
 /// `SteerLimit`: the steering cap the claim set for the job's sessions ([`STEER_LIMIT_KEY`]), 1 to 100; `None` (no key,
 /// or a value out of range) keeps v1's 10.
@@ -4313,7 +4786,8 @@ impl LeadTurn {
 /// Whether a resumed session failed before its turn ran (no transcript entry, no text, not ended by the worker): the
 /// session is gone or would not start, and a fresh one runs instead.
 pub(crate) fn resume_unavailable(run: &AgentRun) -> bool {
-    let unanswered = !run.ok && run.error.is_none() && run.text.trim().is_empty();
+    // COMPUTER-USE-REQUEST-01: a session whose request was not settled never started: not a resume that did not work.
+    let unanswered = !run.ok && run.error.is_none() && run.computer_use_stop.is_none() && run.text.trim().is_empty();
     // A saved session can also come back broken: it runs a step of its old turn (a stale background-task notice, one
     // tool call) and its CLI ends in an error with no answer, every time it is resumed.
     unanswered && (run.entries == 0 || run.duration_s < RESUME_PROBE_S)
@@ -4746,6 +5220,12 @@ pub struct AgentRun {
     /// it (the owner's input, a locked screen). The result is `screen_unavailable`, which the controller requeues
     /// without spending an attempt.
     pub screen_stop: Option<crate::governor::ScreenReason>,
+    /// COMPUTER-USE-REQUEST-01: the session asked for computer use and did not start, since its request was not settled
+    /// ([`COMPUTER_USE_UNSETTLED`]): nothing started and the screen was not taken.
+    pub computer_use_stop: Option<Unsettled>,
+    /// COMPUTER-USE-REQUEST-01: the apps and sites the session declined in its run (`("app"|"site", name)`), at most
+    /// [`MAX_COMPUTER_USE_NOTES`], which the worker posts to the card.
+    pub computer_use_notes: Vec<(String, String)>,
 }
 
 /// Seconds an account reading stays fresh (v1 `ACCOUNT_FRESHNESS_S`).
@@ -5349,6 +5829,30 @@ pub(crate) fn drive(
                 ExecEvent::SessionStarted(start) if !private => {
                     pending = Some(start);
                 }
+                // COMPUTER-USE-REQUEST-01: an app or site the session declined, for the card's notes.
+                ExecEvent::ApprovalRequest(request)
+                    if matches!(
+                        request.tool.as_str(),
+                        kordlet_exec::contract::SITE_NOTE_TOOL | kordlet_exec::contract::APP_NOTE_TOOL
+                    ) =>
+                {
+                    let kind = if request.tool == kordlet_exec::contract::SITE_NOTE_TOOL {
+                        "site"
+                    } else {
+                        "app"
+                    };
+                    let name: String = kordlet_secrets::redact::redact_with(&request.input, &refs)
+                        .chars()
+                        .take(kordlet_types::link::MAX_SITE_CHARS)
+                        .collect();
+                    let note = (kind.to_string(), name);
+                    if !note.1.is_empty()
+                        && run.computer_use_notes.len() < MAX_COMPUTER_USE_NOTES
+                        && !run.computer_use_notes.contains(&note)
+                    {
+                        run.computer_use_notes.push(note);
+                    }
+                }
                 ExecEvent::ApprovalRequest(request) if !request.input.is_empty() => {
                     let command: String = request.input.chars().take(200).collect();
                     if run.permission_decisions.len() < 10 && !run.permission_decisions.contains(&command) {
@@ -5591,7 +6095,17 @@ pub(crate) fn shape_result(
             .take(24_000)
             .collect()
     };
-    if let Some(reason) = run.screen_stop {
+    if let Some(stop) = &run.computer_use_stop {
+        // COMPUTER-USE-REQUEST-01: not a failure of the agent: nothing started, and the controller requeues the step
+        // (waiting for the owner's approval, or for another machine) without spending an attempt.
+        out.ok = false;
+        out.extra.insert("error".into(), json!(COMPUTER_USE_UNSETTLED));
+        out.summary = stop.message();
+        data.insert(
+            "failure".into(),
+            json!({"category": "computer_use", "reason": stop.reason, "names": stop.names, "message": stop.message()}),
+        );
+    } else if let Some(reason) = run.screen_stop {
         // SCREEN-GUARD-01: not a failure of the agent: the card waits for the screen, no attempt spent.
         out.ok = false;
         out.extra.insert("error".into(), json!(SCREEN_UNAVAILABLE));
@@ -6413,6 +6927,9 @@ pub(crate) mod tests {
         pub close_hang: bool,
         /// Startup never completes (an app-server handshake waiting while the owner returns).
         pub start_hang: bool,
+        /// Approval requests the session emits before its answer (tool, input), as a driver does for a prompt it
+        /// answered (COMPUTER-USE-REQUEST-01: a declined site or app).
+        pub approvals: Vec<(String, String)>,
     }
 
     /// A provider stand-in: no process, no binary, nothing outside the session's directory.
@@ -6677,6 +7194,16 @@ pub(crate) mod tests {
                         let mut entry = TranscriptEntry::new(EntryKind::Message, "e1", 0.0, 0);
                         entry.text = Some(text);
                         self.tx.send(ExecEvent::Entry(entry)).await;
+                    }
+                    for (n, (tool, input)) in s.approvals.iter().enumerate() {
+                        self.tx
+                            .send(ExecEvent::ApprovalRequest(kordlet_exec::events::PermissionRequest {
+                                request_id: format!("p{n}"),
+                                tool: tool.clone(),
+                                title: format!("Declined {input}"),
+                                input: input.clone(),
+                            }))
+                            .await;
                     }
                     self.tx
                         .send(ExecEvent::Result(TurnResult {
@@ -8689,6 +9216,462 @@ pub(crate) mod tests {
         cancel.join().unwrap();
         assert_eq!(result["error"], "cancelled", "{result}");
         assert_eq!(guard.report()["state"], "free", "the lease is back");
+    }
+
+    /// COMPUTER-USE-REQUEST-01: the controller's side of settling, as a test answers it: one answer for every settle
+    /// (`None`: no answer), and every settle and note asked.
+    #[derive(Default)]
+    struct FakeSettle {
+        reply: Mutex<Option<Value>>,
+        settles: Mutex<Vec<String>>,
+        notes: Mutex<Vec<(String, Notes)>>,
+    }
+
+    /// The notes of one post: `("app"|"site", name)`.
+    type Notes = Vec<(String, String)>;
+
+    impl ComputerUseSettle for FakeSettle {
+        fn settle(&self, job_id: &str) -> Result<Value, String> {
+            self.settles.lock().unwrap().push(job_id.to_string());
+            self.reply
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| "no answer".to_string())
+        }
+        fn note(&self, job_id: &str, notes: &[(String, String)]) -> Result<(), String> {
+            self.notes.lock().unwrap().push((job_id.to_string(), notes.to_vec()));
+            Ok(())
+        }
+    }
+
+    /// Codex's spec with a desktop level that approves apps and sites ahead of time in its private `config.toml`, as
+    /// a provider configured as data could; the built-in one cannot.
+    fn settling_codex() -> kordlet_exec::registry::ProviderSpec {
+        use kordlet_exec::registry::{SettleFormat, SettleWay};
+        let mut spec = kordlet_exec::registry::codex();
+        let desktop = spec.computer_use.desktop.as_mut().unwrap();
+        let way = |key: &str| SettleWay {
+            file: "config.toml".into(),
+            format: SettleFormat::Toml,
+            key: vec!["computer_use".into(), key.into()],
+        };
+        desktop.settle_apps = Some(way("apps"));
+        desktop.settle_sites = Some(way("sites"));
+        spec
+    }
+
+    /// A screen rig ([`screen_rig`]'s guard, the owner away) with a settle seam of its own, Codex able to settle
+    /// (`settling`), and, when `confine`, sessions under Kordlet's OS profile with private CLI homes from the owner's
+    /// `home`.
+    fn settle_rig(
+        script: Script,
+        settling: bool,
+        confine: Option<&Path>,
+    ) -> (Rig, Arc<crate::governor::ScreenGuard>, Arc<FakeSettle>) {
+        let owner = Arc::new(crate::governor::screen_testing::FakePresence::idle(
+            Duration::from_secs(900),
+        ));
+        let leases = tempfile::tempdir().unwrap().keep();
+        let guard = Arc::new(
+            crate::governor::ScreenGuard::new(
+                &leases,
+                crate::governor::MAIN_DISPLAY,
+                owner,
+                Arc::new(kordlet_proc::clock::SystemClock),
+            )
+            .with_poll(Duration::from_millis(20)),
+        );
+        let seam = Arc::new(FakeSettle::default());
+        let (host_guard, host_seam) = (guard.clone(), seam.clone());
+        let home = confine.map(Path::to_path_buf);
+        let rig = rig(script, move |host| {
+            host.screen = host_guard;
+            host.computer_use_settle = host_seam;
+            if settling {
+                host.provider_spec = Arc::new(|h: &str| {
+                    if h == "codex" {
+                        Some(settling_codex())
+                    } else {
+                        builtin_spec(h)
+                    }
+                });
+                host.settle_advert = Arc::new(SettleAdvert::of(host.harnesses.keys(), &*host.provider_spec));
+            }
+            if let Some(home) = home {
+                host.imported = false;
+                host.node.kordlet_os_supported = true;
+                host.cli_logins = modes::CliLogins::at(&home, &[]);
+            }
+        });
+        (rig, guard, seam)
+    }
+
+    fn asked(level: &str, apps: &[&str], sites: &[&str]) -> Value {
+        json!({"computer_use": true, "computer_use_request": {"level": level, "apps": apps, "sites": sites},
+               "harness": "codex"})
+    }
+
+    // COMPUTER-USE-REQUEST-01: an agent that cannot approve a listed app or site ahead of time (no built-in one can) is
+    // refused before the screen is taken, before the controller is asked and before any process starts, naming what
+    // it cannot settle; it stops advertising that it settles them.
+    #[test]
+    fn an_agent_that_cannot_settle_a_listed_app_is_refused_before_the_screen_and_any_process() {
+        let (rig, guard, seam) = settle_rig(Script::default(), false, None);
+        let result = rig.run(rig.job("implement", asked("desktop", &["Safari"], &["example.com"])));
+        assert_eq!(
+            (&result["ok"], &result["error"]),
+            (&json!(false), &json!(COMPUTER_USE_UNSETTLED)),
+            "{result}"
+        );
+        assert_eq!(result["data"]["failure"]["reason"], "cannot_settle");
+        assert_eq!(result["data"]["failure"]["names"], json!(["Safari", "example.com"]));
+        assert_eq!(rig.drivers.made.load(Ordering::SeqCst), 0, "no session was started");
+        assert!(seam.settles.lock().unwrap().is_empty(), "the controller was not asked");
+        assert_eq!(guard.report()["state"], "free");
+        assert!(
+            rig.events("progress").iter().all(|e| e.get("screen").is_none()),
+            "the screen was never asked for"
+        );
+        assert!(
+            rig.events("progress")
+                .iter()
+                .any(|e| e["computer_use"] == "unsettled" && e["reason"] == "cannot_settle")
+        );
+        let sites_only = rig.run(rig.job(
+            "implement",
+            json!({"id": "job-2", "computer_use": true, "computer_use_request": {"level": "browser",
+                   "sites": ["example.com"]}}),
+        ));
+        assert_eq!(
+            sites_only["data"]["failure"]["names"],
+            json!(["example.com"]),
+            "{sites_only}"
+        );
+        assert_eq!(rig.drivers.made.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            rig.host.settle_advert.telemetry(),
+            json!({"claude": {"apps": false, "sites": false}, "codex": {"apps": false, "sites": false}})
+        );
+    }
+
+    // Apps that wait for the owner's approval, or that the owner declined on this machine, keep the session from
+    // starting: no lease, no process, the failure names them. A controller that does not answer keeps a request with
+    // apps waiting.
+    #[test]
+    fn apps_pending_or_declined_at_the_controller_take_no_screen_and_start_nothing() {
+        let owner = super::super::modes::cli_home_tests::owner_home();
+        let (rig, guard, seam) = settle_rig(Script::default(), true, Some(owner.path()));
+        let request = asked("desktop", &["Safari", "Notes"], &[]);
+        *seam.reply.lock().unwrap() = Some(json!({"status": "waiting", "request": request["computer_use_request"],
+            "apps": [{"app": "safari", "state": "pending", "approval_id": "ap-1"},
+                     {"app": "Notes", "state": "approved", "approval_id": "ap-2"}], "allow_list": []}));
+        let waiting = rig.run(rig.job("implement", request.clone()));
+        assert_eq!(waiting["error"], COMPUTER_USE_UNSETTLED, "{waiting}");
+        assert_eq!(waiting["data"]["failure"]["reason"], "apps_pending");
+        assert_eq!(waiting["data"]["failure"]["names"], json!(["Safari"]));
+        *seam.reply.lock().unwrap() = Some(json!({"status": "declined", "request": request["computer_use_request"],
+            "apps": [{"app": "Safari", "state": "declined", "approval_id": "ap-1"},
+                     {"app": "Notes", "state": "pending", "approval_id": "ap-2"}], "allow_list": []}));
+        let mut job = rig.job("implement", request.clone());
+        job["id"] = json!("job-2");
+        let declined = rig.run(job);
+        assert_eq!(declined["data"]["failure"]["reason"], "app_declined", "{declined}");
+        assert_eq!(declined["data"]["failure"]["names"], json!(["Safari"]));
+        *seam.reply.lock().unwrap() = None;
+        let mut job = rig.job("implement", request);
+        job["id"] = json!("job-3");
+        let unanswered = rig.run(job);
+        assert_eq!(unanswered["data"]["failure"]["reason"], "apps_pending", "{unanswered}");
+        assert_eq!(unanswered["data"]["failure"]["names"], json!(["Safari", "Notes"]));
+        assert_eq!(*seam.settles.lock().unwrap(), ["job-1", "job-2", "job-3"]);
+        assert_eq!(rig.drivers.made.load(Ordering::SeqCst), 0, "no session was started");
+        assert!(rig.events("workspace.ready").is_empty(), "no workspace was prepared");
+        assert!(
+            rig.events("progress").iter().all(|e| e.get("screen").is_none()),
+            "the screen was never asked for"
+        );
+        assert_eq!(guard.report()["state"], "free");
+    }
+
+    // A settled request takes the screen, writes the approved apps and the listed sites into the session's own private
+    // CLI home as the agent's spec says (merged into its config), never into the owner's shared homes, and starts the
+    // session with its request; the lease goes back when it ends.
+    #[test]
+    fn a_settled_request_takes_the_screen_and_writes_only_the_sessions_private_home() {
+        use super::super::modes::cli_home_tests::owner_home;
+        let owner = owner_home();
+        let shared: Vec<(PathBuf, Option<Vec<u8>>)> = [".codex/config.toml", ".claude/settings.json"]
+            .iter()
+            .map(|f| (owner.path().join(f), std::fs::read(owner.path().join(f)).ok()))
+            .collect();
+        assert!(shared[1].1.is_some(), "the owner's Claude settings exist");
+        let (rig, guard, seam) = settle_rig(
+            Script {
+                text: "done".into(),
+                write: vec![("a.txt".into(), "a".into())],
+                ..Script::default()
+            },
+            true,
+            Some(owner.path()),
+        );
+        let request = asked("desktop", &["Safari"], &["*.example.com"]);
+        *seam.reply.lock().unwrap() = Some(json!({"status": "settled", "request": request["computer_use_request"],
+            "apps": [{"app": "Safari", "state": "allowed", "approval_id": null}], "allow_list": ["Safari"]}));
+        let result = rig.run(rig.job("implement", request));
+        assert_eq!(result["ok"], true, "{result}");
+        let seen = rig.drivers.seen.lock().unwrap()[0].clone();
+        assert!(seen.computer_use, "the session holds the screen");
+        let granted = seen.computer_use_request.expect("the session has its request");
+        assert_eq!(
+            (granted.level, granted.apps, granted.sites),
+            (
+                kordlet_types::link::ComputerUseLevel::Desktop,
+                vec!["Safari".to_string()],
+                vec!["*.example.com".to_string()]
+            )
+        );
+        assert_eq!(guard.report()["state"], "free", "the lease is back");
+        let (home, held) = rig.drivers.homes.lock().unwrap()[0].clone();
+        let home = home.expect("the session's private home");
+        assert!(home.starts_with(rig.host.state.join("cli-homes/codex")), "{home:?}");
+        assert!(held.contains(&"config.toml".to_string()), "{held:?}");
+        let config: toml::Table = toml::from_str(&std::fs::read_to_string(home.join("config.toml")).unwrap()).unwrap();
+        assert_eq!(
+            config["computer_use"]["apps"].as_array().unwrap(),
+            &[toml::Value::from("Safari")]
+        );
+        assert_eq!(
+            config["computer_use"]["sites"].as_array().unwrap(),
+            &[toml::Value::from("*.example.com")]
+        );
+        for (path, before) in shared {
+            assert_eq!(std::fs::read(&path).ok(), before, "{path:?} is untouched");
+        }
+        assert_eq!(*seam.settles.lock().unwrap(), ["job-1", "job-1"]);
+    }
+
+    #[test]
+    fn settlement_settings_revoke_previous_lists_when_a_kept_home_changes_level() {
+        use kordlet_types::link::{ComputerUseLevel, ComputerUseRequest};
+        let (rig, guard, _) = settle_rig(Script::default(), true, None);
+        let home = tempfile::tempdir().unwrap();
+        let request = ComputerUseRequest::parse(&json!({"level": "desktop", "apps": ["Safari"],
+            "sites": ["example.com"]}))
+        .unwrap();
+        rig.host
+            .write_settlement(
+                "codex",
+                &request,
+                &Settled {
+                    apps: request.apps.clone(),
+                    sites: request.sites.clone(),
+                },
+                Some(home.path()),
+            )
+            .unwrap();
+        let browser = ComputerUseRequest {
+            level: ComputerUseLevel::Browser,
+            apps: vec![],
+            sites: vec![],
+        };
+        rig.host
+            .write_settlement("codex", &browser, &Settled::default(), Some(home.path()))
+            .unwrap();
+        let read: toml::Table =
+            toml::from_str(&std::fs::read_to_string(home.path().join("config.toml")).unwrap()).unwrap();
+        assert_eq!(read["computer_use"]["apps"].as_array().unwrap().len(), 0);
+        assert_eq!(read["computer_use"]["sites"].as_array().unwrap().len(), 0);
+        assert_eq!(guard.report()["state"], "free");
+    }
+
+    #[test]
+    fn a_settlement_for_a_different_request_starts_no_job_preparation() {
+        let (rig, guard, seam) = settle_rig(Script::default(), true, None);
+        *seam.reply.lock().unwrap() = Some(json!({"status": "settled",
+            "request": {"level": "desktop", "apps": ["Safari"], "sites": ["old.example"]},
+            "apps": [{"app": "Safari", "state": "approved"}]}));
+        let mut job = rig.job("implement", asked("desktop", &["Safari"], &["new.example"]));
+        job["workspace"]["base_commit"] = json!("invalid-base-that-must-not-be-resolved");
+        let result = rig.run(job);
+        assert_eq!(result["error"], COMPUTER_USE_UNSETTLED, "{result}");
+        assert_eq!(result["data"]["failure"]["reason"], "request_changed");
+        assert_eq!(result["data"]["failure"]["names"], json!([]));
+        assert!(rig.events("workspace.ready").is_empty(), "Git preparation never ran");
+        assert_eq!(rig.drivers.made.load(Ordering::SeqCst), 0);
+        assert_eq!(guard.report()["state"], "free");
+    }
+
+    // The owner narrowed or revoked the card's computer use after the claim: a request without lists is compared by
+    // its level too, so the claim's desktop copy never starts once the controller's request is none.
+    #[test]
+    fn a_request_revoked_after_the_claim_starts_nothing() {
+        let (rig, guard, seam) = settle_rig(Script::default(), true, None);
+        *seam.reply.lock().unwrap() = Some(json!({"status": "settled",
+            "request": {"level": "none", "apps": [], "sites": []}, "apps": []}));
+        let mut job = rig.job("implement", asked("desktop", &[], &[]));
+        job["workspace"]["base_commit"] = json!("invalid-base-that-must-not-be-resolved");
+        let result = rig.run(job);
+        assert_eq!(result["error"], COMPUTER_USE_UNSETTLED, "{result}");
+        assert_eq!(result["data"]["failure"]["reason"], "request_changed");
+        assert!(rig.events("workspace.ready").is_empty(), "Git preparation never ran");
+        assert_eq!(rig.drivers.made.load(Ordering::SeqCst), 0);
+        assert_eq!(guard.report()["state"], "free");
+    }
+
+    #[test]
+    fn trusted_command_app_approvals_settle_before_any_workspace_or_command_starts() {
+        for status in ["waiting", "declined"] {
+            let (rig, guard, seam) = settle_rig(Script::default(), false, None);
+            let mut job = rig.job("test", asked("desktop", &["Safari"], &[]));
+            job.as_object_mut().unwrap().remove("harness");
+            job["workspace"]["base_commit"] = json!("invalid-base-that-must-not-be-resolved");
+            *seam.reply.lock().unwrap() = Some(json!({"status": status,
+                "request": job["computer_use_request"],
+                "apps": [{"app": "Safari", "state": if status == "waiting" { "pending" } else { "declined" }}]}));
+            let result = rig.run(job);
+            assert_eq!(result["error"], COMPUTER_USE_UNSETTLED, "{result}");
+            assert_eq!(
+                result["data"]["failure"]["reason"],
+                if status == "waiting" {
+                    "apps_pending"
+                } else {
+                    "app_declined"
+                }
+            );
+            assert_eq!(*seam.settles.lock().unwrap(), ["job-1"]);
+            assert!(rig.events("workspace.ready").is_empty(), "Git preparation never ran");
+            assert_eq!(rig.drivers.made.load(Ordering::SeqCst), 0);
+            assert_eq!(guard.report()["state"], "free");
+        }
+    }
+
+    // A session that has no private CLI home (not under Kordlet's OS profile) has nowhere to write a settlement: the
+    // request with apps is refused before the screen and any process, and the agent stops advertising it settles.
+    #[test]
+    fn a_session_without_a_private_home_cannot_settle_and_the_agent_stops_advertising() {
+        let (rig, guard, seam) = settle_rig(Script::default(), true, None);
+        assert_eq!(rig.host.settle_advert.get("codex"), Some((true, true)));
+        *seam.reply.lock().unwrap() = Some(
+            json!({"status": "settled", "request": {"level": "desktop", "apps": ["Safari"]},
+                "apps": [{"app": "Safari", "state": "allowed"}]}),
+        );
+        let result = rig.run(rig.job("implement", asked("desktop", &["Safari"], &[])));
+        assert_eq!(result["data"]["failure"]["reason"], "cannot_settle", "{result}");
+        assert_eq!(result["data"]["failure"]["names"], json!(["Safari"]));
+        assert_eq!(rig.drivers.made.load(Ordering::SeqCst), 0);
+        assert_eq!(*seam.settles.lock().unwrap(), ["job-1"]);
+        assert_eq!(guard.report()["state"], "free");
+        assert_eq!(
+            rig.host.settle_advert.get("codex"),
+            None,
+            "codex is no longer advertised"
+        );
+        assert_eq!(
+            rig.host.settle_advert.telemetry(),
+            json!({"claude": {"apps": false, "sites": false}})
+        );
+    }
+
+    // In-session declines (a site or an app the card does not list) go to the card through the seam once the session
+    // ends; the session itself went on to its answer.
+    #[test]
+    fn declined_sites_and_apps_are_noted_on_the_card_and_the_session_goes_on() {
+        let (rig, _guard, seam) = settle_rig(
+            Script {
+                text: "done".into(),
+                write: vec![("a.txt".into(), "a".into())],
+                approvals: vec![
+                    ("computer_use.site".into(), "https://evil.test".into()),
+                    ("computer_use.app".into(), "Mail".into()),
+                    ("computer_use.site".into(), "https://evil.test".into()),
+                    ("Bash".into(), String::new()),
+                ],
+                ..Script::default()
+            },
+            false,
+            None,
+        );
+        *seam.reply.lock().unwrap() = Some(json!({"status": "settled", "apps": []}));
+        let result = rig.run(rig.job(
+            "implement",
+            json!({"computer_use": true, "computer_use_request": {"level": "browser"}}),
+        ));
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(result["data"].get("permission_decisions").is_none(), "{result}");
+        assert_eq!(
+            *seam.notes.lock().unwrap(),
+            [(
+                "job-1".to_string(),
+                vec![
+                    ("site".to_string(), "https://evil.test".to_string()),
+                    ("app".to_string(), "Mail".to_string())
+                ]
+            )]
+        );
+    }
+
+    // An older step's `computer_use: true` runs as a desktop request with no apps and no sites: the controller is asked
+    // (it needs no answer), the screen is taken as before and the session gets the desktop request.
+    #[test]
+    fn an_older_computer_use_step_runs_as_a_desktop_request() {
+        let (rig, guard, seam) = settle_rig(
+            Script {
+                text: "done".into(),
+                write: vec![("a.txt".into(), "a".into())],
+                ..Script::default()
+            },
+            false,
+            None,
+        );
+        let result = rig.run(rig.job("implement", json!({"computer_use": true})));
+        assert_eq!(result["ok"], true, "{result}");
+        let seen = rig.drivers.seen.lock().unwrap()[0].clone();
+        assert!(seen.computer_use);
+        assert_eq!(
+            seen.computer_use_request,
+            Some(kordlet_types::link::ComputerUseRequest::legacy())
+        );
+        assert_eq!(*seam.settles.lock().unwrap(), ["job-1", "job-1"]);
+        assert_eq!(guard.report()["state"], "free");
+        let ungranted = rig.run(rig.job("implement", json!({"id": "job-2"})));
+        assert_eq!(ungranted["ok"], true, "{ungranted}");
+        let seen = rig.drivers.seen.lock().unwrap()[1].clone();
+        assert!(!seen.computer_use && seen.computer_use_request.is_none());
+        assert_eq!(
+            seam.settles.lock().unwrap().len(),
+            2,
+            "a step without computer use asks nothing"
+        );
+    }
+
+    // The advertisement names each agent the worker runs that has computer-use data, but Paseo; what an agent's spec
+    // can settle; and loses, for the worker's life, what a session found it could not.
+    #[test]
+    fn the_settle_advertisement_names_each_computer_use_agent_but_paseo_and_keeps_its_downgrades() {
+        let enrolled: Vec<String> = ["claude", "codex", "omp", "paseo"].map(String::from).to_vec();
+        let advert = SettleAdvert::of(&enrolled, &builtin_spec);
+        assert_eq!(
+            advert.telemetry(),
+            json!({"claude": {"apps": false, "sites": false}, "codex": {"apps": false, "sites": false}})
+        );
+        let spec_of = |h: &str| {
+            if h == "codex" {
+                Some(settling_codex())
+            } else {
+                builtin_spec(h)
+            }
+        };
+        let advert = SettleAdvert::of(&enrolled, &spec_of);
+        assert_eq!(advert.get("codex"), Some((true, true)));
+        advert.downgrade("codex", true, false);
+        assert_eq!(advert.telemetry()["codex"], json!({"apps": false, "sites": true}));
+        advert.withdraw("codex");
+        assert_eq!(advert.telemetry(), json!({"claude": {"apps": false, "sites": false}}));
+        assert_eq!(
+            SettleAdvert::of(&["omp".to_string()], &builtin_spec).telemetry(),
+            json!({})
+        );
     }
 
     #[test]
@@ -11863,8 +12846,9 @@ exit $fail
             |_| {},
         );
         assert_eq!(live(&rig, "claude", ComputerUseLevel::Browser), Ok(()));
-        // The session is a card's implementation session: the same factory, the level's `--chrome`, the lowest effort,
-        // a private directory, and the prompt names the path inside it.
+        // The session is a card's implementation session: the same factory, a request of the level (whose `--chrome` the
+        // driver passes, COMPUTER-USE-REQUEST-01), the lowest effort, a private directory, and the prompt names the path
+        // inside it.
         let seen = rig.drivers.seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].stage, "implement");
@@ -11878,12 +12862,28 @@ exit $fail
         );
         assert!(!seen[0].prompt.contains("{path}"));
         assert!(seen[0].deadline.unwrap() <= Duration::from_secs(180));
-        assert_eq!(rig.drivers.args.lock().unwrap()[0], ["--chrome"]);
+        // The level's flags are not enrollment arguments, which may never turn screen control on.
+        assert!(rig.drivers.args.lock().unwrap()[0].is_empty());
+        assert_eq!(
+            seen[0].computer_use_request,
+            Some(kordlet_types::link::ComputerUseRequest {
+                level: ComputerUseLevel::Browser,
+                apps: Vec::new(),
+                sites: Vec::new()
+            })
+        );
         assert!(!seen[0].cwd.exists(), "the check's directory is removed");
-        // Codex's desktop level gets its own feature switch.
+        // Codex's desktop level gets its own feature switch, through a desktop request.
         let rig = rig_codex(&["computer_use"], shot);
         assert_eq!(live(&rig, "codex", ComputerUseLevel::Desktop), Ok(()));
-        assert_eq!(rig.drivers.args.lock().unwrap()[0], ["--enable", "computer_use"]);
+        assert!(rig.drivers.args.lock().unwrap()[0].is_empty());
+        assert_eq!(
+            rig.drivers.seen.lock().unwrap()[0]
+                .computer_use_request
+                .as_ref()
+                .map(|r| r.level),
+            Some(ComputerUseLevel::Desktop)
+        );
         assert_eq!(rig.drivers.seen.lock().unwrap()[0].effort.as_deref(), Some("minimal"));
     }
 

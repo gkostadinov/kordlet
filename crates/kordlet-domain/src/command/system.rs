@@ -85,6 +85,29 @@ pub enum Cmd {
     /// ([`COMPUTER_USE_CHECK_REQUESTS`], COMPUTER-USE-01). Decided by [`request_computer_use_check`]; only the actor
     /// [`OWNER_ACTOR`] submits it. It reaches the worker only in its next beat's answer.
     RequestComputerUseCheck { worker_id: String },
+    /// The owner adds apps to one enrolled worker's app allow-list, removes them or sets the whole list
+    /// ([`MACHINE_APPS`], COMPUTER-USE-REQUEST-01). Decided by [`set_machine_apps`]. Only the owner's route builds it
+    /// (`POST /api/v2/machines/<worker>/apps`) and submits it as [`OWNER_ACTOR`]; the engine refuses any other actor.
+    SetMachineApps {
+        worker_id: String,
+        change: AppsChange,
+        /// HTTP mutations carry a key; internal callers may omit one.
+        key: Option<String>,
+    },
+    /// The owner decides an app approval (`computer_use_app`) and, when accepting with `allow_on_machine`, allows the
+    /// app on that machine in the same decision (COMPUTER-USE-REQUEST-01). Decided by [`decide_computer_use_app`];
+    /// only the actor [`OWNER_ACTOR`] submits it.
+    DecideComputerUseApp {
+        approval_id: String,
+        accepted: bool,
+        allow_on_machine: bool,
+        channel: crate::approval::Channel,
+    },
+    /// The worker that claimed a step settles its computer-use request before anything starts: which listed apps
+    /// are allowed, approved, declined or waiting, asking the owner for each one not decided yet
+    /// (COMPUTER-USE-REQUEST-01). Decided by [`settle_computer_use`]; the worker route checks that the credential is
+    /// the worker's own.
+    SettleComputerUse { worker_id: String, job_id: String },
     /// The eval role files a backlog card for a weakness no kit can address (P7-08, `kordlet_eval::mine`), decided by
     /// [`file_source_card`]; it reaches the controller over the eval channel (`kordlet_controller::admin_sock`,
     /// `file-source-card`). Only the actor [`EVAL_ACTOR`] submits it.
@@ -538,6 +561,308 @@ pub fn set_machine_screen(ctx: &mut Ctx<'_>, worker_id: &str, change: &ScreenCha
     Ok(decision)
 }
 
+// --- COMPUTER-USE-REQUEST-01: the apps agents may drive on a machine, and settling a step's request -------------------
+
+/// The owner's per-machine app allow-list (COMPUTER-USE-REQUEST-01): `{"<worker id>": ["Safari", "com.apple.Notes",
+/// ...]}`, set only by [`Cmd::SetMachineApps`] (and an app approval accepted with "allow on this machine"). An app on a
+/// machine's list needs no approval there for any card.
+pub const MACHINE_APPS: &str = "machine_apps";
+
+/// The job error a worker reports when it could not settle a step's computer-use request before anything started
+/// (`result.data.failure.reason`: `apps_pending`, `app_declined` or `cannot_settle`, with `names`).
+pub const COMPUTER_USE_UNSETTLED: &str = "computer_use_unsettled";
+
+/// What the owner changes about a machine's app allow-list ([`Cmd::SetMachineApps`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppsChange {
+    /// Adds apps that are not on the list yet.
+    Add(Vec<String>),
+    /// Removes apps from the list.
+    Remove(Vec<String>),
+    /// Replaces the whole list.
+    Set(Vec<String>),
+}
+
+impl AppsChange {
+    fn name(&self) -> &'static str {
+        match self {
+            AppsChange::Add(_) => "add",
+            AppsChange::Remove(_) => "remove",
+            AppsChange::Set(_) => "set",
+        }
+    }
+
+    fn apps(&self) -> &[String] {
+        match self {
+            AppsChange::Add(a) | AppsChange::Remove(a) | AppsChange::Set(a) => a,
+        }
+    }
+}
+
+/// The app allow-list of one enrolled worker's machine ([`MACHINE_APPS`]); empty when the owner set none.
+pub fn machine_apps(view: &dyn View, worker_id: &str) -> Vec<String> {
+    view.setting(MACHINE_APPS)
+        .and_then(|s| s.get(worker_id).and_then(Value::as_array).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// [`Cmd::SetMachineApps`]: adds apps to the enrolled worker's allow-list, removes them or sets the whole list, and
+/// journals the change as `system.machine_apps` only when the list changed. Every app is a name or bundle id
+/// ([`kordlet_types::link::valid_app`]); the list holds at most [`kordlet_types::link::MAX_ALLOWED_APPS`], without
+/// duplicates ([`kordlet_types::link::app_matches`]). Answers `{ok, worker_id, apps}`.
+pub fn set_machine_apps(ctx: &mut Ctx<'_>, worker_id: &str, change: &AppsChange) -> Result<Decision, Rejection> {
+    use kordlet_types::link::{MAX_ALLOWED_APPS, MAX_APP_CHARS, app_matches, valid_app};
+    if ctx.view.worker(worker_id).is_none() {
+        return Err(Rejection::NotFound);
+    }
+    if change.apps().iter().any(|a| !valid_app(a)) {
+        return Err(Rejection::BadRequest(format!(
+            "An app is a macOS app name or bundle id of 1 to {MAX_APP_CHARS} characters, without * or control characters"
+        )));
+    }
+    let named: Vec<String> = change.apps().iter().map(|a| a.trim().to_string()).collect();
+    let before = machine_apps(ctx.view, worker_id);
+    let mut after: Vec<String> = match change {
+        AppsChange::Add(_) => before.clone(),
+        AppsChange::Remove(_) => before
+            .iter()
+            .filter(|a| !named.iter().any(|n| app_matches(a, n)))
+            .cloned()
+            .collect(),
+        AppsChange::Set(_) => Vec::new(),
+    };
+    if !matches!(change, AppsChange::Remove(_)) {
+        for app in &named {
+            if !after.iter().any(|a| app_matches(a, app)) {
+                after.push(app.clone());
+            }
+        }
+    }
+    if after.len() > MAX_ALLOWED_APPS {
+        return Err(Rejection::BadRequest(format!(
+            "A machine allows at most {MAX_ALLOWED_APPS} apps"
+        )));
+    }
+    let mut events = Vec::new();
+    if after != before {
+        let mut all = ctx
+            .view
+            .setting(MACHINE_APPS)
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if after.is_empty() {
+            all.remove(worker_id);
+        } else {
+            all.insert(worker_id.to_string(), serde_json::json!(after));
+        }
+        events.push(crate::entities::settings::put(MACHINE_APPS, Value::Object(all)));
+        events.push(NewEvent {
+            stream: "system".into(),
+            event: Event::System(SystemEvent::MachineApps(kordlet_types::events::system::MachineApps {
+                worker_id: worker_id.to_string(),
+                change: change.name().to_string(),
+                apps: named,
+                by: OWNER_ACTOR.to_string(),
+            })),
+            actor: String::new(),
+            cause: None,
+            corr: None,
+        });
+    }
+    let mut decision = Decision::events(events);
+    decision.reply = AnyReply::V1(serde_json::json!({"ok": true, "worker_id": worker_id, "apps": after}));
+    Ok(decision)
+}
+
+/// A durable receipt for an owner's allow-list change, as [`set_machine_screen_keyed`] keeps one: the same key again
+/// answers the first answer without applying the change again; the key used for another change is a conflict.
+fn set_machine_apps_keyed(
+    ctx: &mut Ctx<'_>,
+    worker_id: &str,
+    change: &AppsChange,
+    key: Option<&str>,
+) -> Result<Decision, Rejection> {
+    let Some(key) = key else {
+        return set_machine_apps(ctx, worker_id, change);
+    };
+    if !kordlet_types::api::common::valid_idempotency_key(key) {
+        return Err(bad("An Idempotency-Key of 8–128 plain characters is required"));
+    }
+    let setting = format!("apps_request:{}", kordlet_types::hash::sha256_hex(key.as_bytes()));
+    let request = serde_json::json!({"action": change.name(), "apps": change.apps()});
+    if let Some(prior) = ctx.view.setting(&setting) {
+        if prior.get("worker_id").and_then(Value::as_str) != Some(worker_id) || prior.get("request") != Some(&request) {
+            return Err(Rejection::Conflict(
+                "This idempotency key was used for another app change".into(),
+            ));
+        }
+        return Ok(Decision::reply(AnyReply::V1(
+            prior.get("answer").cloned().unwrap_or(Value::Null),
+        )));
+    }
+    let mut decision = set_machine_apps(ctx, worker_id, change)?;
+    let AnyReply::V1(answer) = &decision.reply else {
+        return Err(Rejection::BadRequest("The app change produced no answer".into()));
+    };
+    decision.events.push(crate::entities::settings::put(
+        &setting,
+        serde_json::json!({"worker_id": worker_id, "request": request, "answer": answer}),
+    ));
+    Ok(decision)
+}
+
+/// [`Cmd::DecideComputerUseApp`]: the owner decides an app approval (`computer_use_app`) as on the approvals inbox
+/// and, when accepting with `allow_on_machine`, adds the app to that machine's allow-list in the same decision.
+/// Answers `{id, status, apps}`, `apps` being the machine's allow-list after the decision.
+pub fn decide_computer_use_app(
+    ctx: &mut Ctx<'_>,
+    approval_id: &str,
+    accepted: bool,
+    allow_on_machine: bool,
+    channel: crate::approval::Channel,
+) -> Result<Decision, Rejection> {
+    use crate::command::approval;
+    let doc = ctx
+        .view
+        .entity(crate::entities::approval::KIND, approval_id)
+        .ok_or(Rejection::NotFound)?;
+    if doc.get("kind").and_then(Value::as_str) != Some(crate::board::card::COMPUTER_USE_APP_APPROVAL) {
+        return Err(bad("This approval is not an app approval"));
+    }
+    let params = doc
+        .get("payload")
+        .and_then(|p| p.get("params"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let worker_id = params
+        .get("worker_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let app = params
+        .get("app")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let decided = approval::handle(
+        ctx,
+        approval::Cmd::Decide {
+            id: approval_id.to_string(),
+            accepted,
+            principal: crate::approval::Principal::Owner(channel),
+            assertion: None,
+        },
+    )?;
+    let status = match &decided.reply {
+        AnyReply::Approval(approval::Reply::Decided { status, .. }) => status.clone(),
+        _ => return Err(Rejection::BadRequest("The decision produced no answer".into())),
+    };
+    let mut decision = Decision::events(decided.events);
+    let apps = if accepted && allow_on_machine {
+        let added = on_top(ctx, &decision.events, |c| {
+            set_machine_apps(c, &worker_id, &AppsChange::Add(vec![app.clone()]))
+        })?;
+        decision.events.extend(added.events);
+        match added.reply {
+            AnyReply::V1(answer) => answer.get("apps").cloned().unwrap_or(Value::Null),
+            _ => Value::Null,
+        }
+    } else {
+        serde_json::json!(machine_apps(ctx.view, &worker_id))
+    };
+    decision.reply = AnyReply::V1(serde_json::json!({"id": approval_id, "status": status, "apps": apps}));
+    Ok(decision)
+}
+
+/// [`Cmd::SettleComputerUse`]: what the machine that claimed `job_id` may use for its computer-use request, settled
+/// before anything starts. Each listed app is `allowed` (on the machine's allow-list), `approved` (the owner accepted
+/// it for this card on this machine), `declined` (the owner's latest decision declined it), `pending` (an approval
+/// waits), or gets a new app approval (`computer_use_app`, T2) and is `pending`. Answers `{"status": "settled" |
+/// "waiting" | "declined", "request": {"level", "apps", "sites"}, "apps": [{"app", "state", "approval_id"}],
+/// "allow_list": [...]}`: `declined` wins over `waiting`; a step without a request is `settled` with level none.
+pub fn settle_computer_use(ctx: &mut Ctx<'_>, worker_id: &str, job_id: &str) -> Result<Decision, Rejection> {
+    use crate::command::approval;
+    use kordlet_types::link::{ComputerUseRequest, app_matches};
+    let step = ctx.view.step(job_id).ok_or(Rejection::NotFound)?.to_v1();
+    if step.get("status").and_then(Value::as_str) != Some("running")
+        || step.get("worker_id").and_then(Value::as_str) != Some(worker_id)
+    {
+        return Err(Rejection::Conflict("The step is not running on this worker".into()));
+    }
+    let allow_list = machine_apps(ctx.view, worker_id);
+    let Some(request) = ComputerUseRequest::of_step(&step) else {
+        return Ok(Decision::reply(AnyReply::V1(serde_json::json!({
+            "status": "settled", "request": ComputerUseRequest::none().to_json(), "apps": [], "allow_list": allow_list,
+        }))));
+    };
+    let run_id = step
+        .get("run_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let run = ctx.view.run(&run_id).map(|r| r.to_v1()).unwrap_or(Value::Null);
+    let card_id = run
+        .get("card_id")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .unwrap_or(&run_id)
+        .to_string();
+    let title = ctx
+        .view
+        .card(&card_id)
+        .map(|c| c.to_v1())
+        .and_then(|c| c.get("title").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| card_id.clone());
+    let machine = crate::failure_routing::machine_label(ctx.view, worker_id);
+    let mut events: Vec<NewEvent> = Vec::new();
+    let mut apps = Vec::new();
+    let (mut waiting, mut declined) = (false, false);
+    for app in &request.apps {
+        let (state, approval_id) = if allow_list.iter().any(|a| app_matches(a, app)) {
+            ("allowed".to_string(), None)
+        } else {
+            let known = on_top(ctx, &events, |c| {
+                crate::board::card::app_approval_state(c.view, &card_id, worker_id, app)
+            });
+            match known {
+                Some((state, id)) => (state, Some(id)),
+                None => {
+                    let args =
+                        crate::board::card::app_approval_args(&card_id, &title, worker_id, &machine, app, job_id);
+                    let asked = on_top(ctx, &events, |c| {
+                        approval::handle(c, approval::Cmd::Request(Box::new(args)))
+                    })?;
+                    let id = match &asked.reply {
+                        AnyReply::Approval(approval::Reply::Requested { id, .. }) => id.clone(),
+                        _ => return Err(Rejection::BadRequest("The app approval produced no answer".into())),
+                    };
+                    events.extend(asked.events);
+                    ("pending".to_string(), Some(id))
+                }
+            }
+        };
+        waiting |= state == "pending";
+        declined |= state == "declined";
+        apps.push(serde_json::json!({"app": app, "state": state, "approval_id": approval_id}));
+    }
+    let status = if declined {
+        "declined"
+    } else if waiting {
+        "waiting"
+    } else {
+        "settled"
+    };
+    let mut decision = Decision::events(events);
+    decision.reply = AnyReply::V1(serde_json::json!({
+        "status": status, "request": request.to_json(), "apps": apps, "allow_list": allow_list,
+    }));
+    Ok(decision)
+}
+
 /// A mark on a replicate of a replay attempt ([`Cmd::RecordReplayGate`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateMark {
@@ -668,6 +993,16 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             set_machine_screen_keyed(ctx, &worker_id, &change, key.as_deref())
         }
         Cmd::RequestComputerUseCheck { worker_id } => request_computer_use_check(ctx, &worker_id),
+        Cmd::SetMachineApps { worker_id, change, key } => {
+            set_machine_apps_keyed(ctx, &worker_id, &change, key.as_deref())
+        }
+        Cmd::DecideComputerUseApp {
+            approval_id,
+            accepted,
+            allow_on_machine,
+            channel,
+        } => decide_computer_use_app(ctx, &approval_id, accepted, allow_on_machine, channel),
+        Cmd::SettleComputerUse { worker_id, job_id } => settle_computer_use(ctx, &worker_id, &job_id),
         Cmd::PinReceiptKey { key } => pin_receipt_key(ctx, &key),
         Cmd::FileSourceCard { body } => file_source_card(ctx, &body),
         Cmd::QueueModelCall { body } => crate::model_call::queue(ctx, &body),
@@ -3250,5 +3585,255 @@ mod tests {
             set_machine_screen_keyed(&mut w.ctx(), "worker-1", &ScreenChange::TakeBack, Some("short")),
             Err(Rejection::BadRequest(_))
         ));
+    }
+
+    // --- COMPUTER-USE-REQUEST-01 --------------------------------------------------------------------------------------
+
+    fn v1(d: &Decision) -> Value {
+        match &d.reply {
+            AnyReply::V1(answer) => answer.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // Only the owner changes a machine's app allow-list: every change is checked, journaled as `system.machine_apps`
+    // only when the list changes, kept without duplicates, and replayed under its idempotency key; the same key for
+    // another change is a conflict.
+    #[test]
+    fn only_the_owner_sets_a_machines_app_allow_list_and_a_keyed_change_is_applied_once() {
+        use crate::engine::{Actor, Command, Submission, decide};
+        use crate::lease::testing::{World, kinds};
+        let mut w = World::new();
+        w.put_worker("worker-1");
+        let change = |w: &mut World, actor: &str, worker: &str, change: AppsChange, key: Option<&str>| {
+            let cmd = Cmd::SetMachineApps {
+                worker_id: worker.into(),
+                change,
+                key: key.map(str::to_string),
+            };
+            decide(&mut w.ctx(), Submission::new(Command::System(cmd), Actor::new(actor)))
+        };
+        let add = |apps: &[&str]| AppsChange::Add(apps.iter().map(|a| a.to_string()).collect());
+        for actor in ["worker-1", "node:worker-1", "brain:a", "participant:p", "system"] {
+            assert!(
+                matches!(
+                    change(&mut w, actor, "worker-1", add(&["Safari"]), None),
+                    Err(Rejection::Forbidden(_))
+                ),
+                "{actor}"
+            );
+        }
+        assert_eq!(
+            change(&mut w, OWNER_ACTOR, "worker-9", add(&["Safari"]), None).unwrap_err(),
+            Rejection::NotFound
+        );
+        for bad in [
+            add(&["*"]),
+            add(&["/Applications/Safari.app"]),
+            add(&[""]),
+            add(&["a\u{7}"]),
+        ] {
+            assert!(
+                matches!(
+                    change(&mut w, OWNER_ACTOR, "worker-1", bad.clone(), None),
+                    Err(Rejection::BadRequest(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        let many: Vec<String> = (0..65).map(|i| format!("App {i}")).collect();
+        assert!(matches!(
+            change(&mut w, OWNER_ACTOR, "worker-1", AppsChange::Set(many), None),
+            Err(Rejection::BadRequest(_))
+        ));
+        assert_eq!(w.view.setting(MACHINE_APPS), None, "nothing refused was kept");
+
+        let d = change(
+            &mut w,
+            OWNER_ACTOR,
+            "worker-1",
+            add(&["Safari", "safari", "com.apple.Notes"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            v1(&d),
+            json!({"ok": true, "worker_id": "worker-1", "apps": ["Safari", "com.apple.Notes"]})
+        );
+        let event = d
+            .events
+            .iter()
+            .find(|e| e.event.kind_name() == "system.machine_apps")
+            .expect("journaled");
+        assert_eq!(
+            event.event.payload(),
+            json!({"worker_id": "worker-1", "change": "add", "apps": ["Safari", "safari", "com.apple.Notes"],
+                   "by": "owner"})
+        );
+        w.commit(&d);
+        assert_eq!(machine_apps(&w.view, "worker-1"), ["Safari", "com.apple.Notes"]);
+        let same = change(&mut w, OWNER_ACTOR, "worker-1", add(&["SAFARI"]), None).unwrap();
+        assert!(same.events.is_empty(), "{:?}", kinds(&same));
+        let d = change(
+            &mut w,
+            OWNER_ACTOR,
+            "worker-1",
+            AppsChange::Remove(vec!["safari.app".into()]),
+            None,
+        )
+        .unwrap();
+        w.commit(&d);
+        assert_eq!(machine_apps(&w.view, "worker-1"), ["com.apple.Notes"]);
+        let d = change(&mut w, OWNER_ACTOR, "worker-1", AppsChange::Set(Vec::new()), None).unwrap();
+        w.commit(&d);
+        assert_eq!(w.view.setting(MACHINE_APPS), Some(json!({})));
+
+        // Keyed: applied once; a retry after a later change answers the first answer and changes nothing.
+        let first = change(&mut w, OWNER_ACTOR, "worker-1", add(&["Mail"]), Some("apps-request-1")).unwrap();
+        w.commit(&first);
+        let d = change(
+            &mut w,
+            OWNER_ACTOR,
+            "worker-1",
+            AppsChange::Set(Vec::new()),
+            Some("apps-request-2"),
+        )
+        .unwrap();
+        w.commit(&d);
+        let retry = change(&mut w, OWNER_ACTOR, "worker-1", add(&["Mail"]), Some("apps-request-1")).unwrap();
+        assert!(retry.events.is_empty());
+        assert_eq!(v1(&retry), v1(&first));
+        assert!(machine_apps(&w.view, "worker-1").is_empty());
+        assert!(matches!(
+            change(&mut w, OWNER_ACTOR, "worker-1", add(&["Notes"]), Some("apps-request-1")),
+            Err(Rejection::Conflict(_))
+        ));
+        assert!(matches!(
+            change(&mut w, OWNER_ACTOR, "worker-1", add(&["Notes"]), Some("short")),
+            Err(Rejection::BadRequest(_))
+        ));
+    }
+
+    // The machine running a step settles its request: an allowed app needs nothing, every other app gets one app
+    // approval, and the owner's latest decision decides it; a declined app makes the answer `declined`. Only the
+    // worker the step runs on settles it, and a step without a request is settled with level none. The owner decides
+    // an app approval (only the owner) and may allow the app on that machine in the same decision.
+    #[test]
+    fn the_machine_running_a_step_settles_its_apps_and_the_owner_may_allow_one_on_that_machine() {
+        use crate::engine::{Actor, Command, Submission, decide};
+        use crate::lease::testing::World;
+        let mut w = World::new();
+        w.put_worker("worker-1");
+        w.run_1();
+        w.running("job-1", "worker-1", "token-1");
+        let settle = |w: &mut World, worker: &str| {
+            let d = settle_computer_use(&mut w.ctx(), worker, "job-1")?;
+            w.commit(&d);
+            Ok::<Value, Rejection>(v1(&d))
+        };
+        assert_eq!(
+            settle(&mut w, "worker-1").unwrap(),
+            json!({"status": "settled", "request": {"level": "none", "apps": [], "sites": []}, "apps": [],
+                   "allow_list": []})
+        );
+        let mut doc = w.view.step("job-1").unwrap().to_v1();
+        doc["computer_use_request"] = json!({"level": "desktop", "apps": ["Safari", "Notes", "Mail"], "sites": []});
+        doc["computer_use"] = json!(true);
+        w.put_step(doc);
+        assert!(matches!(settle(&mut w, "worker-2"), Err(Rejection::Conflict(_))));
+        let allowed = set_machine_apps(&mut w.ctx(), "worker-1", &AppsChange::Add(vec!["Mail".into()])).unwrap();
+        w.commit(&allowed);
+
+        let answer = settle(&mut w, "worker-1").unwrap();
+        assert_eq!(answer["status"], json!("waiting"));
+        let states: Vec<(&str, &str)> = answer["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| (a["app"].as_str().unwrap(), a["state"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            states,
+            [("Safari", "pending"), ("Notes", "pending"), ("Mail", "allowed")]
+        );
+        let safari = answer["apps"][0]["approval_id"].as_str().unwrap().to_string();
+        let notes = answer["apps"][1]["approval_id"].as_str().unwrap().to_string();
+        let doc = w.view.entity(crate::entities::approval::KIND, &safari).unwrap();
+        assert_eq!(
+            (&doc["kind"], &doc["status"], &doc["requested_by"]),
+            (&json!("computer_use_app"), &json!("pending"), &json!("worker:worker-1"))
+        );
+        assert!(
+            doc["preview"]
+                .as_str()
+                .unwrap()
+                .contains("asks to use Safari on host-a"),
+            "{doc}"
+        );
+
+        let decide_app = |w: &mut World, actor: &str, id: &str, accepted: bool, allow: bool| {
+            let cmd = Cmd::DecideComputerUseApp {
+                approval_id: id.into(),
+                accepted,
+                allow_on_machine: allow,
+                channel: crate::approval::Channel::Mobile,
+            };
+            let d = decide(&mut w.ctx(), Submission::new(Command::System(cmd), Actor::new(actor)))?;
+            w.commit(&d);
+            Ok::<Value, Rejection>(v1(&d))
+        };
+        for actor in ["worker-1", "brain:a", "participant:p"] {
+            assert!(
+                matches!(
+                    decide_app(&mut w, actor, &safari, true, true),
+                    Err(Rejection::Forbidden(_))
+                ),
+                "{actor}"
+            );
+        }
+        assert_eq!(
+            decide_app(&mut w, OWNER_ACTOR, &safari, true, true).unwrap(),
+            json!({"id": safari, "status": "accepted", "apps": ["Mail", "Safari"]})
+        );
+        assert_eq!(machine_apps(&w.view, "worker-1"), ["Mail", "Safari"]);
+        assert_eq!(
+            decide_app(&mut w, OWNER_ACTOR, &notes, false, true).unwrap(),
+            json!({"id": notes, "status": "declined", "apps": ["Mail", "Safari"]}),
+            "a decline allows nothing"
+        );
+        let answer = settle(&mut w, "worker-1").unwrap();
+        assert_eq!(answer["status"], json!("declined"));
+        assert_eq!(answer["apps"][0]["state"], json!("allowed"));
+        assert_eq!(
+            (&answer["apps"][1]["state"], &answer["apps"][1]["approval_id"]),
+            (&json!("declined"), &json!(notes))
+        );
+
+        // Not an app approval (a card's request): refused.
+        let other = crate::command::approval::RequestArgs {
+            kind: crate::board::card::COMPUTER_USE_REQUEST_APPROVAL.into(),
+            tier: crate::tier::Tier::T2,
+            subject: "computer_use:card-1".into(),
+            payload: json!({"effect_type": "computer_use.request", "targets": ["card:card-1"], "params": {}}),
+            preview: "Computer use".into(),
+            targets: vec!["card:card-1".into()],
+            blast_radius: "card".into(),
+            requested_by: "brain:a".into(),
+            ttl_s: 3600,
+        };
+        let d = crate::command::approval::handle(&mut w.ctx(), crate::command::approval::Cmd::Request(Box::new(other)))
+            .unwrap();
+        w.commit(&d);
+        let crate::reply::Reply::Approval(crate::command::approval::Reply::Requested { id, .. }) = d.reply else {
+            panic!()
+        };
+        assert!(matches!(
+            decide_app(&mut w, OWNER_ACTOR, &id, true, false),
+            Err(Rejection::BadRequest(_))
+        ));
+        assert_eq!(
+            decide_app(&mut w, OWNER_ACTOR, "no-such", true, false).unwrap_err(),
+            Rejection::NotFound
+        );
     }
 }

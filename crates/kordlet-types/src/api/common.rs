@@ -82,8 +82,8 @@ pub struct MutationAck {
 /// `kordlet schema-dump` writes it; `cargo xtask gen` turns it into the TypeScript of the client core.
 pub fn schemas() -> Value {
     use crate::api::cards::{
-        CardAccept, CardAttachment, CardAttachmentPin, CardCreate, CardMove, CardView, SteerDelivery, SteerMode,
-        SteerRequest, SteerView,
+        CardAccept, CardAttachment, CardAttachmentPin, CardComputerUse, CardCreate, CardMove, CardView, SteerDelivery,
+        SteerMode, SteerRequest, SteerView,
     };
     use crate::api::runs::{RunView, StepAttachment, StepView};
     let mut generator = schemars::generate::SchemaSettings::draft2020_12()
@@ -97,6 +97,7 @@ pub fn schemas() -> Value {
     let _ = generator.subschema_for::<CardCreate>();
     let _ = generator.subschema_for::<CardMove>();
     let _ = generator.subschema_for::<CardAccept>();
+    let _ = generator.subschema_for::<CardComputerUse>();
     let _ = generator.subschema_for::<SteerMode>();
     let _ = generator.subschema_for::<SteerRequest>();
     let _ = generator.subschema_for::<SteerDelivery>();

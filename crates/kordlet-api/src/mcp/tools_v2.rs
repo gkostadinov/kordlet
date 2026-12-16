@@ -2,7 +2,9 @@
 //! the controller under the participant's own scope.
 //!
 //! Built: `participant_register`, `memory_search`, `memory_get`, `memory_note`, `atlas_lookup`, `cards_list`,
-//! `card_get`, `card_create`, `card_steer`, `run_get`, `campaign_brief`, `approvals_request` and `approvals_wait`.
+//! `card_get`, `card_create`, `card_steer`, `card_computer_use`, `run_get`, `campaign_brief`, `approvals_request` and
+//! `approvals_wait`. `card_computer_use` (and `card_create`'s `computer_use`) only asks: the request waits for the
+//! owner's approval and grants nothing until then (COMPUTER-USE-REQUEST-01).
 //! `hub_view` reads what the agent-hub indexer sees (agents, tasks, locks, messages), as a non-owner reads it: no
 //! message bodies, no session threads, projects or accounts.
 //! `effect_request` asks for one of Kordlet's own effects: a deploy of a run's verified head to an enrolled
@@ -110,8 +112,22 @@ pub fn tools() -> &'static Value {
                 json!({"project": project.clone(), "title": text_schema(1, 200, "Title"),
                     "description": text_schema(1, 20000, "What the card asks for"),
                     "lane": {"type": "string", "enum": ["plan", "backlog"], "description": "plan starts at once (default); backlog waits"},
+                    "computer_use": {"type": "object", "additionalProperties": false, "required": ["level"],
+                        "description": "What the card may use of a machine's screen; it waits for the owner's approval",
+                        "properties": computer_use_properties()},
                     "idempotency_key": key.clone()}),
                 &["title", "description", "idempotency_key"],
+            ),
+            tool(
+                "card_computer_use",
+                "Ask for a card's computer use: none, browser or desktop, with the apps (desktop only) and sites its sessions may use. The owner approves it before anything changes; it never grants computer use by itself.",
+                {
+                    let mut properties = computer_use_properties();
+                    properties["card_id"] = id_schema("Card id");
+                    properties["idempotency_key"] = key.clone();
+                    properties
+                },
+                &["card_id", "level", "idempotency_key"],
             ),
             tool(
                 "card_steer",
@@ -165,6 +181,29 @@ pub fn tools() -> &'static Value {
             ),
         ])
     })
+}
+
+/// COMPUTER-USE-REQUEST-01: the fields of a computer-use request (`level`, `apps`, `sites`).
+fn computer_use_properties() -> Value {
+    use kordlet_types::link::{MAX_APP_CHARS, MAX_REQUEST_APPS, MAX_REQUEST_SITES, MAX_SITE_CHARS};
+    json!({"level": {"type": "string", "enum": ["none", "browser", "desktop"]},
+        "apps": {"type": "array", "maxItems": MAX_REQUEST_APPS,
+            "items": text_schema(1, MAX_APP_CHARS as i64, "A macOS app name or bundle id (desktop only)")},
+        "sites": {"type": "array", "maxItems": MAX_REQUEST_SITES,
+            "items": text_schema(1, MAX_SITE_CHARS as i64, "An origin or host pattern, such as https://example.com or *.example.com")}})
+}
+
+/// A computer-use request from a tool's arguments, validated as the controller validates it; `None` when absent.
+fn computer_use_of(value: Option<&Value>) -> Result<Option<kordlet_types::api::cards::CardComputerUse>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let request = kordlet_types::link::ComputerUseRequest::parse(value)?;
+    Ok(Some(kordlet_types::api::cards::CardComputerUse {
+        level: request.level.as_str().to_string(),
+        apps: request.apps,
+        sites: request.sites,
+    }))
 }
 
 /// The input schema of a tool.
@@ -393,7 +432,8 @@ async fn run(state: &AppState, p: &Participant, name: &str, args: &Map<String, V
                 cursor: s(args, "cursor").map(str::to_string),
             };
             let (live, config) = (state.controller.live(), state.controller.config());
-            let page = tokio::task::spawn_blocking(move || crate::v2::cards::list(&*live, &config.domain, &q))
+            let now = state.auth.now();
+            let page = tokio::task::spawn_blocking(move || crate::v2::cards::list(&*live, &config.domain, now, &q))
                 .await
                 .map_err(|_| ApiError::Internal.message())?;
             page.map(|page| serde_json::to_value(page).unwrap_or(Value::Null))
@@ -405,7 +445,9 @@ async fn run(state: &AppState, p: &Participant, name: &str, args: &Map<String, V
                 Some(project) if p.may(&project) => {
                     let live = state.controller.live();
                     let card = live.card(id).map(|c| c.to_v1()).unwrap_or(Value::Null);
-                    Ok(serde_json::to_value(crate::v2::cards::card_view(&*live, &card)).unwrap_or(Value::Null))
+                    let config = state.controller.config();
+                    let shown = crate::v2::cards::card_view_at(&*live, &config.domain, state.auth.now(), &card);
+                    Ok(serde_json::to_value(shown).unwrap_or(Value::Null))
                 }
                 _ => Err("No such card within this participant's projects".into()),
             }
@@ -426,6 +468,10 @@ async fn run(state: &AppState, p: &Participant, name: &str, args: &Map<String, V
                 lane: s(args, "lane").map(str::to_string),
                 target_branch: None,
                 template: None,
+                computer_use: match computer_use_of(args.get("computer_use")) {
+                    Ok(request) => request,
+                    Err(text) => return Ok(Err(text)),
+                },
             };
             let mut permissions = Map::new();
             permissions.insert("merge".into(), Value::Bool(false));
@@ -435,6 +481,49 @@ async fn run(state: &AppState, p: &Participant, name: &str, args: &Map<String, V
                 .await
                 .map(|card| serde_json::to_value(card).unwrap_or(Value::Null))
                 .map_err(refusal)
+        }
+        "card_computer_use" => {
+            let id = s(args, "card_id").unwrap_or_default().to_string();
+            if !card_project(state, &id).is_some_and(|project| p.may(&project)) {
+                return Ok(Err("No such card within this participant's projects".into()));
+            }
+            let key = s(args, "idempotency_key").unwrap_or_default();
+            if !kordlet_types::api::common::valid_idempotency_key(key) {
+                return Err("idempotency_key must be 8–128 plain characters".into());
+            }
+            let mut body = Map::new();
+            for k in ["level", "apps", "sites"] {
+                if let Some(v) = args.get(k) {
+                    body.insert(k.into(), v.clone());
+                }
+            }
+            let request = match computer_use_of(Some(&Value::Object(body))) {
+                Ok(Some(request)) => request,
+                Ok(None) => return Ok(Err("level is required".into())),
+                Err(text) => return Ok(Err(text)),
+            };
+            let by = p.actor();
+            let submitted = state
+                .controller
+                .submit(kordlet_domain::Submission::new(
+                    kordlet_domain::Command::Card(kordlet_domain::command::card::Cmd::SetComputerUse {
+                        card_id: id.clone(),
+                        request: json!(request),
+                        by: by.clone(),
+                    }),
+                    kordlet_domain::Actor::new(&by),
+                ))
+                .await;
+            match submitted {
+                Ok(_) => {
+                    let live = state.controller.live();
+                    let card = live.card(&id).map(|c| c.to_v1()).unwrap_or(Value::Null);
+                    let config = state.controller.config();
+                    let shown = crate::v2::cards::card_view_at(&*live, &config.domain, state.auth.now(), &card);
+                    Ok(serde_json::to_value(shown).unwrap_or(Value::Null))
+                }
+                Err(e) => Err(refusal(V2Error::from(ApiError::from(e)))),
+            }
         }
         "card_steer" => {
             let id = s(args, "card_id").unwrap_or_default().to_string();

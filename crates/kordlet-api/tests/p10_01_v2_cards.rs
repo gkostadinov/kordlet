@@ -20,7 +20,7 @@ use kordlet_domain::entities::run::{Run, V1Entity};
 use kordlet_domain::entities::step::Step;
 use kordlet_journal::Journal;
 use kordlet_types::{TsUs, rfc3339};
-use p1_15_support::{ADMIN, BRAIN, ManualClock, auth_for, open_journal, settings};
+use p1_15_support::{ADMIN, BRAIN, ManualClock, WORKER, auth_for, open_journal, settings};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -525,4 +525,215 @@ async fn a_card_moves_lanes_and_a_replayed_steer_answers_the_first_even_after_it
         (status, envelope(&clash).0),
         (StatusCode::CONFLICT, "idempotency_mismatch")
     );
+}
+
+// COMPUTER-USE-REQUEST-01: the owner sets what a card asks for and it is in force at once; a brain of the card's
+// project asks for it and it waits for the owner's approval; a worker never sets it. The body is strict and checked
+// with the owner's words, and the card shows its `computer_use` on every read.
+#[tokio::test]
+async fn a_cards_computer_use_is_the_owners_at_once_and_a_brains_waits_for_approval() {
+    let (_dir, _state, router) = seeded();
+    let (_, card) = Call::get("/api/v2/cards/card-2").send(&router).await;
+    assert_eq!(card["computer_use"]["state"], "none", "{card}");
+    let path = "/api/v2/cards/card-2/computer-use";
+    let request = json!({"level": "desktop", "apps": ["Safari"], "sites": []});
+    let (status, card) = Call::post(path, "computer-use-1", request.clone()).send(&router).await;
+    assert_eq!(status, StatusCode::OK, "{card}");
+    let cu = &card["computer_use"];
+    assert_eq!(
+        (
+            &cu["state"],
+            &cu["request"]["level"],
+            &cu["request"]["apps"],
+            &cu["request"]["set_by"]
+        ),
+        (
+            &json!("in_force"),
+            &json!("desktop"),
+            &json!(["Safari"]),
+            &json!("owner")
+        )
+    );
+    let (_, read) = Call::get("/api/v2/cards/card-2").send(&router).await;
+    assert_eq!(read["computer_use"]["request"]["apps"], json!(["Safari"]));
+
+    for (body, code) in [
+        (json!({"level": "full", "apps": [], "sites": []}), "bad_request"),
+        (
+            json!({"level": "browser", "apps": ["Safari"], "sites": []}),
+            "bad_request",
+        ),
+        (
+            json!({"level": "desktop", "apps": [], "sites": [], "grant": true}),
+            "invalid_body",
+        ),
+        (json!({"apps": []}), "invalid_body"),
+    ] {
+        let (status, refused) = Call::post(path, "computer-use-2", body.clone()).send(&router).await;
+        assert_eq!(
+            (status, envelope(&refused).0),
+            (StatusCode::BAD_REQUEST, code),
+            "{body} {refused}"
+        );
+    }
+    let (status, refused) = Call::post(
+        path,
+        "computer-use-3",
+        json!({"level": "browser", "apps": ["Notes"],
+        "sites": []}),
+    )
+    .send(&router)
+    .await;
+    assert_eq!(envelope(&refused).1, "Apps are only for a desktop request", "{status}");
+    let mut keyless = Call::post(path, "computer-use-4", request.clone());
+    keyless.key = None;
+    let (status, refused) = keyless.send(&router).await;
+    assert_eq!(
+        (status, envelope(&refused).0),
+        (StatusCode::BAD_REQUEST, "idempotency_key_required")
+    );
+    let (status, _) = Call::post("/api/v2/cards/nope/computer-use", "computer-use-5", request.clone())
+        .send(&router)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A brain asks: pending, nothing granted until the owner approves.
+    let mut asked = Call::post(
+        path,
+        "computer-use-6",
+        json!({"level": "browser", "apps": [],
+        "sites": ["example.com"]}),
+    );
+    asked.token = Some(BRAIN);
+    let (status, card) = asked.send(&router).await;
+    assert_eq!(status, StatusCode::OK, "{card}");
+    let cu = &card["computer_use"];
+    assert_eq!(
+        (
+            &cu["state"],
+            &cu["request"]["level"],
+            &cu["pending"]["level"],
+            &cu["pending"]["requested_by"]
+        ),
+        (
+            &json!("pending"),
+            &json!("desktop"),
+            &json!("browser"),
+            &json!("brain:planner")
+        )
+    );
+    assert!(cu["pending"]["approval_id"].is_string());
+
+    // A worker never sets it.
+    let mut worker = Call::post(path, "computer-use-7", request);
+    worker.token = Some(WORKER);
+    let (status, refused) = worker.send(&router).await;
+    assert_eq!((status, envelope(&refused).0), (StatusCode::FORBIDDEN, "forbidden"));
+}
+
+// COMPUTER-USE-REQUEST-01: only the owner sets a machine's app allow-list; the worker
+// reads its own list with its own credential, settles the step it runs and records what a session declined on the
+// card, and no other credential does either.
+#[tokio::test]
+async fn the_owner_sets_a_machines_apps_and_the_worker_settles_and_notes_its_own_step() {
+    let (_dir, state, router) = seeded();
+    put(
+        &state.journal,
+        &kordlet_domain::entities::worker::Worker::from_v1(&json!({"id": "worker-1", "machine": "host-a",
+            "harnesses": ["claude", "codex"], "projects": ["demo"], "capacity": 1,
+            "computer_use_settle": {"claude": {"apps": true, "sites": false}}}))
+        .unwrap(),
+    );
+    let apps = "/api/v2/machines/worker-1/apps";
+    let (status, answer) = Call::post(
+        apps,
+        "apps-change-1",
+        json!({"action": "add", "apps": ["Safari", "safari"]}),
+    )
+    .send(&router)
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, json!({"ok": true, "worker_id": "worker-1", "apps": ["Safari"]}));
+    for body in [
+        json!({"action": "grant", "apps": ["Notes"]}),
+        json!({"action": "add", "apps": "Notes"}),
+        json!({"action": "add", "apps": ["Notes"], "why": "x"}),
+        json!({"action": "add", "apps": ["*"]}),
+    ] {
+        let (status, _) = Call::post(apps, "apps-change-2", body.clone()).send(&router).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (status, _) = Call::post(
+        "/api/v2/machines/worker-9/apps",
+        "apps-change-3",
+        json!({"action": "add",
+        "apps": ["Notes"]}),
+    )
+    .send(&router)
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for token in [BRAIN, WORKER] {
+        let mut call = Call::post(apps, "apps-change-4", json!({"action": "set", "apps": []}));
+        call.token = Some(token);
+        let (status, _) = call.send(&router).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    // The worker reads its own list; the owner's credential and another path are refused.
+    let mut own = Call::get("/api/v2/workers/worker-1/apps");
+    own.token = Some(WORKER);
+    let (status, body) = own.send(&router).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({"apps": ["Safari"]})));
+    let (status, _) = Call::get("/api/v2/workers/worker-1/apps").send(&router).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // The step it runs (job-1, no request) is settled with level none; notes land on card-1.
+    let worker_post = |path: &'static str, body: Value| Call {
+        method: "POST",
+        path,
+        token: Some(WORKER),
+        origin: None,
+        key: None,
+        body: Some(body),
+    };
+    let (status, settled) = worker_post(
+        "/api/v2/workers/worker-1/computer-use/settle",
+        json!({"job_id": "job-1"}),
+    )
+    .send(&router)
+    .await;
+    assert_eq!(status, StatusCode::OK, "{settled}");
+    assert_eq!(
+        (&settled["status"], &settled["allow_list"]),
+        (&json!("settled"), &json!(["Safari"]))
+    );
+    let (status, _) = worker_post(
+        "/api/v2/workers/worker-1/computer-use/settle",
+        json!({"job_id": "nope"}),
+    )
+    .send(&router)
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, noted) = worker_post(
+        "/api/v2/workers/worker-1/computer-use/notes",
+        json!({"job_id": "job-1", "notes": [{"kind": "app", "name": "Mail"}]}),
+    )
+    .send(&router)
+    .await;
+    assert_eq!((status, noted), (StatusCode::OK, json!({"ok": true})));
+    let (_, card) = Call::get("/api/v2/cards/card-1").send(&router).await;
+    assert_eq!(
+        (
+            &card["computer_use"]["notes"][0]["name"],
+            &card["computer_use"]["notes"][0]["kind"]
+        ),
+        (&json!("Mail"), &json!("app"))
+    );
+    let mut owner = worker_post(
+        "/api/v2/workers/worker-1/computer-use/notes",
+        json!({"job_id": "job-1",
+        "notes": [{"kind": "app", "name": "Mail"}]}),
+    );
+    owner.token = Some(ADMIN);
+    let (status, _) = owner.send(&router).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

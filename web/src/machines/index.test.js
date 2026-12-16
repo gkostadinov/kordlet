@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { RUN_MODE_CHOICES, computerUseView, machineView, register, ageText, hubSummary, routeCount, runModeOptions, runModeRequest, runModeText, slotsText } from "./index.js";
+import { RUN_MODE_CHOICES, allowListView, computerUseView, machineView, register, ageText, hubSummary, routeCount, runModeOptions, runModeRequest, runModeText, slotsText } from "./index.js";
 
 test("the run-mode line says the mode, what it does and who chose it", () => {
   assert.match(runModeText({ run_mode: "bypass", run_mode_source: "owner" }), /^Bypass mode \(set by you\): .*without Kordlet's sandbox/);
@@ -252,4 +252,38 @@ test("an open Machines view picks up the worker's completed check and stops poll
     globalThis.setInterval = savedSet;
     globalThis.clearInterval = savedClear;
   }
+});
+
+// ------------------------------------------------------------------------- the apps a machine allows (COMPUTER-USE-REQUEST-01)
+
+test("a machine shows the apps it allows and what its agents settle ahead of time; only the owner gets the editor", () => {
+  const m = machine({ apps: ["Safari", "com.apple.Notes"], computer_use_settle: { codex: { apps: true, sites: true } } });
+  const v = allowListView(m, null);
+  assert.deepEqual(v.find((e) => e.attrs.class === "allow-app").map((e) => e.attrs["data-app"]), ["Safari", "com.apple.Notes"]);
+  assert.equal(buttons(v).length, 0);
+  assert.match(v.text, /Codex approves listed apps and sites ahead of time/);
+  assert.match(allowListView(machine(), null).text, /None yet: every app a card lists waits for your approval/);
+  const owner = allowListView(m, async () => {});
+  assert.deepEqual(buttons(owner).map((b) => b.attrs["aria-label"] ?? b.textContent), ["Remove Safari from the apps studio allows", "Remove com.apple.Notes from the apps studio allows", "Add app"]);
+});
+
+test("the editor removes an app, adds a typed one, and says what it refuses without sending it", async () => {
+  /** @type {any[]} */ const sent = [];
+  const m = machine({ apps: ["Safari"] });
+  const v = allowListView(m, async (id, name, current, action, apps) => void sent.push([id, name, current, action, apps]));
+  const [remove] = buttons(v);
+  await remove.handlers.click();
+  const form = v.find((e) => e.tag === "form")[0];
+  const input = /** @type {any} */ (v.find((e) => e.tag === "input")[0]);
+  const alert = v.find((e) => e.attrs.role === "alert")[0];
+  input.value = "safari.app";
+  await form.handlers.submit(/** @type {any} */ ({ preventDefault() {} }));
+  assert.equal(alert.textContent, "safari.app is already allowed on studio.");
+  input.value = "Mail";
+  await form.handlers.submit(/** @type {any} */ ({ preventDefault() {} }));
+  assert.equal(input.value, "", "an added app clears the field");
+  assert.deepEqual(sent, [
+    ["w1", "studio", ["Safari"], "remove", ["Safari"]],
+    ["w1", "studio", ["Safari"], "add", ["Mail"]],
+  ]);
 });

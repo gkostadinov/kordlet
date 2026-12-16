@@ -1,0 +1,6 @@
+# Structured requests, exact private-home settlement, early approval gates, runtime declines and advertisements.
+package = "COMPUTER-USE-REQUEST-WORKER-01"
+
+[added]
+kordlet-exec = 9
+kordlet-worker = 13

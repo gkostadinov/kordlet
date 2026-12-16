@@ -22,6 +22,13 @@
 //! `screen` (SCREEN-GUARD-01) is the machine's screen as its worker's last beat reported it and the owner set it:
 //! [`screen_json`]. The worker reads the owner's settings for its own screen with `GET /api/v2/workers/<id>/screen`
 //! ([`get_worker_screen`]).
+//!
+//! `apps` (COMPUTER-USE-REQUEST-01) is the owner's app allow-list for the machine (`POST /api/v2/machines/<id>/apps`;
+//! an app approval is decided with `POST /api/v2/machines/<id>/apps/decide`), and `computer_use_settle` how its
+//! worker settles a step's computer-use request per agent (`{}` for an older worker). The worker reads its
+//! allow-list with `GET /api/v2/workers/<id>/apps`, settles a claimed step with `POST
+//! /api/v2/workers/<id>/computer-use/settle` and records what a session declined with `POST
+//! /api/v2/workers/<id>/computer-use/notes`.
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -207,6 +214,14 @@ pub fn machine_json(
         "slots": slot_map,
         "computer_use": computer_use,
         "computer_use_check": computer_use_check,
+        // COMPUTER-USE-REQUEST-01: the owner's app allow-list for the machine, and how its worker settles computer-use
+        // requests per agent (`{}` for an older worker, which never receives a computer-use step).
+        "apps": kordlet_domain::command::system::machine_apps(view, &id),
+        "computer_use_settle": doc
+            .get(kordlet_types::link::COMPUTER_USE_SETTLE_KEY)
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({})),
         "projects": doc.get("projects").cloned().unwrap_or_else(|| json!([])),
         // P5-01: the routes the node attested (`node.route_attested`, journaled with `QuotaDispatch`), by
         // `account|provider|model|effort`; null when it never attested any.
@@ -510,6 +525,247 @@ async fn get_worker_screen(
     Ok(json_reply(StatusCode::OK, &answer))
 }
 
+/// Whether `caller` is the worker `id` itself (its own credential); the owner and every other worker are refused.
+fn require_worker(caller: &Identity, id: &str) -> Result<(), ApiError> {
+    if caller.role != crate::auth::identity::Role::Worker || caller.name.as_deref() != Some(id) {
+        return Err(ApiError::Forbidden("Worker credential does not match path".into()));
+    }
+    Ok(())
+}
+
+/// The answer of a decided command, or 500 when it answered nothing.
+fn v1_answer(reply: kordlet_domain::Reply) -> Result<Response, crate::errors::V2Error> {
+    match reply {
+        kordlet_domain::Reply::V1(answer) => Ok(json_reply(StatusCode::OK, &answer)),
+        _ => Err(ApiError::Internal.into()),
+    }
+}
+
+/// The idempotency key an owner mutation of an allow-list carries: required, 8–128 plain characters.
+fn required_key(headers: &HeaderMap) -> Result<String, crate::errors::V2Error> {
+    headers
+        .get(kordlet_types::api::common::IDEMPOTENCY_HEADER)
+        .and_then(|k| k.to_str().ok())
+        .filter(|k| kordlet_types::api::common::valid_idempotency_key(k))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            ApiError::BadRequest("An Idempotency-Key header of 8–128 plain characters is required".into()).into()
+        })
+}
+
+/// `POST /api/v2/machines/<worker id>/apps` (COMPUTER-USE-REQUEST-01) `{"action": "add" | "remove" | "set", "apps":
+/// [...]}`: the owner's app allow-list for that enrolled worker's machine (macOS app names or bundle ids, at most 64).
+/// An app on the list needs no approval there for any card. Owner only, a mutation (exact `Origin` for a browser, an
+/// `Idempotency-Key` for every client), decided as the owner's command and journaled as `system.machine_apps` when
+/// the list changed; the same key replays the first answer. Answers `{ok, worker_id, apps}`.
+async fn post_apps(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> Result<Response, crate::errors::V2Error> {
+    use kordlet_domain::command::system::{AppsChange, Cmd, OWNER_ACTOR};
+    require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    let key = required_key(&headers)?;
+    let bad = |why: &str| -> crate::errors::V2Error { ApiError::BadRequest(why.into()).into() };
+    if body
+        .as_object()
+        .is_some_and(|m| m.keys().any(|k| k != "action" && k != "apps"))
+    {
+        return Err(bad("The body is {\"action\", \"apps\"}"));
+    }
+    let apps: Vec<String> = match body.get("apps") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| v.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bad("apps is a list of app names or bundle ids"))?,
+        _ => return Err(bad("apps is a list of app names or bundle ids")),
+    };
+    let change = match body.get("action").and_then(Value::as_str) {
+        Some("add") => AppsChange::Add(apps),
+        Some("remove") => AppsChange::Remove(apps),
+        Some("set") => AppsChange::Set(apps),
+        _ => return Err(bad("action is \"add\", \"remove\" or \"set\"")),
+    };
+    let cmd = Cmd::SetMachineApps {
+        worker_id: id,
+        change,
+        key: Some(key),
+    };
+    let reply = state
+        .controller
+        .submit(kordlet_domain::Submission::new(
+            kordlet_domain::Command::System(cmd),
+            kordlet_domain::Actor::new(OWNER_ACTOR),
+        ))
+        .await?;
+    v1_answer(reply)
+}
+
+/// `POST /api/v2/machines/<worker id>/apps/decide` (COMPUTER-USE-REQUEST-01) `{"approval_id", "accepted": bool,
+/// "allow_on_machine": bool, "channel": "web" | "mobile" | "cli"}`: the owner decides an app approval of that machine
+/// (Approve once, Approve and allow on this machine, Decline); allowing adds the app to the machine's allow-list in
+/// the same decision. Owner only, a mutation. Answers `{id, status, apps}`.
+async fn post_apps_decide(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> Result<Response, crate::errors::V2Error> {
+    use kordlet_domain::command::system::{Cmd, OWNER_ACTOR};
+    require_owner(&caller)?;
+    super::approvals::require_mutation_headers(&state, &headers)?;
+    required_key(&headers)?;
+    let bad = |why: &str| -> crate::errors::V2Error { ApiError::BadRequest(why.into()).into() };
+    if body.as_object().is_some_and(|m| {
+        m.keys()
+            .any(|k| !matches!(k.as_str(), "approval_id" | "accepted" | "allow_on_machine" | "channel"))
+    }) {
+        return Err(bad(
+            "The body is {\"approval_id\", \"accepted\", \"allow_on_machine\", \"channel\"}",
+        ));
+    }
+    let approval_id = body
+        .get("approval_id")
+        .and_then(Value::as_str)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| bad("approval_id is required"))?
+        .to_string();
+    let accepted = body
+        .get("accepted")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| bad("accepted is true or false"))?;
+    let allow_on_machine = match body.get("allow_on_machine") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad("allow_on_machine is true or false"))?,
+    };
+    let channel = body
+        .get("channel")
+        .and_then(Value::as_str)
+        .and_then(kordlet_domain::approval::Channel::parse)
+        .ok_or_else(|| bad("channel is web, mobile or cli"))?;
+    let doc = state
+        .controller
+        .live()
+        .entity(kordlet_domain::entities::approval::KIND, &approval_id)
+        .ok_or(ApiError::NotFound)?;
+    let of_machine = doc
+        .get("payload")
+        .and_then(|p| p.get("params"))
+        .and_then(|p| p.get("worker_id"))
+        .and_then(Value::as_str)
+        == Some(id.as_str());
+    if !of_machine {
+        return Err(ApiError::NotFound.into());
+    }
+    let cmd = Cmd::DecideComputerUseApp {
+        approval_id,
+        accepted,
+        allow_on_machine,
+        channel,
+    };
+    let reply = state
+        .controller
+        .submit(kordlet_domain::Submission::new(
+            kordlet_domain::Command::System(cmd),
+            kordlet_domain::Actor::new(OWNER_ACTOR),
+        ))
+        .await?;
+    v1_answer(reply)
+}
+
+/// `GET /api/v2/workers/<worker id>/apps` (COMPUTER-USE-REQUEST-01): the owner's app allow-list for that worker's own
+/// machine, `{"apps": [...]}`. Only that worker's own credential may read it; it changes nothing.
+async fn get_worker_apps(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    require_worker(&caller, &id)?;
+    let apps = kordlet_domain::command::system::machine_apps(&*state.controller.live(), &id);
+    Ok(json_reply(StatusCode::OK, &json!({"apps": apps})))
+}
+
+/// `POST /api/v2/workers/<worker id>/computer-use/settle` (COMPUTER-USE-REQUEST-01) `{"job_id"}`: before anything
+/// starts, the worker that claimed the step learns which of its request's apps are allowed, approved, declined or
+/// waiting; an app not decided yet becomes an app approval for the owner. Only that worker's own credential, for a
+/// step running on it. Answers `{"status": "settled" | "waiting" | "declined", "request", "apps", "allow_list"}`.
+async fn post_worker_settle(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> Result<Response, crate::errors::V2Error> {
+    require_worker(&caller, &id)?;
+    let job_id = body
+        .get("job_id")
+        .and_then(Value::as_str)
+        .filter(|j| !j.is_empty())
+        .ok_or_else(|| ApiError::BadRequest("job_id is required".into()))?
+        .to_string();
+    let cmd = kordlet_domain::command::system::Cmd::SettleComputerUse {
+        worker_id: id.clone(),
+        job_id,
+    };
+    let reply = state
+        .controller
+        .submit(kordlet_domain::Submission::new(
+            kordlet_domain::Command::System(cmd),
+            kordlet_domain::Actor::new(&format!("worker:{id}")),
+        ))
+        .await?;
+    v1_answer(reply)
+}
+
+/// `POST /api/v2/workers/<worker id>/computer-use/notes` (COMPUTER-USE-REQUEST-01) `{"job_id", "notes": [{"kind": "app"
+/// | "site", "name"}]}`: what a session declined because the card's request does not list it, recorded on the card.
+/// Only that worker's own credential, for a step running on it; at most 8 notes per call. Answers `{ok}`.
+async fn post_worker_notes(
+    State(state): State<AppState>,
+    caller: Identity,
+    Path(id): Path<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> Result<Response, crate::errors::V2Error> {
+    require_worker(&caller, &id)?;
+    let bad = |why: &str| -> crate::errors::V2Error { ApiError::BadRequest(why.into()).into() };
+    let job_id = body
+        .get("job_id")
+        .and_then(Value::as_str)
+        .filter(|j| !j.is_empty())
+        .ok_or_else(|| bad("job_id is required"))?
+        .to_string();
+    let notes = body
+        .get("notes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad("notes is a list of {kind, name}"))?
+        .iter()
+        .map(|n| {
+            Some((
+                n.get("kind")?.as_str()?.to_string(),
+                n.get("name")?.as_str()?.to_string(),
+            ))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| bad("notes is a list of {kind, name}"))?;
+    let cmd = kordlet_domain::command::card::Cmd::NoteComputerUse {
+        worker_id: id.clone(),
+        job_id,
+        notes,
+    };
+    let reply = state
+        .controller
+        .submit(kordlet_domain::Submission::new(
+            kordlet_domain::Command::Card(cmd),
+            kordlet_domain::Actor::new(&format!("worker:{id}")),
+        ))
+        .await?;
+    v1_answer(reply)
+}
+
 /// Registration point: the routes this module serves.
 pub fn routes() -> axum::Router<crate::state::AppState> {
     Router::new()
@@ -525,6 +781,20 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
         .route(
             "/api/v2/machines/{id}/computer-use-check",
             axum::routing::post(post_computer_use_check),
+        )
+        .route("/api/v2/machines/{id}/apps", axum::routing::post(post_apps))
+        .route(
+            "/api/v2/machines/{id}/apps/decide",
+            axum::routing::post(post_apps_decide),
+        )
+        .route("/api/v2/workers/{id}/apps", get(get_worker_apps))
+        .route(
+            "/api/v2/workers/{id}/computer-use/settle",
+            axum::routing::post(post_worker_settle),
+        )
+        .route(
+            "/api/v2/workers/{id}/computer-use/notes",
+            axum::routing::post(post_worker_notes),
         )
 }
 
@@ -671,6 +941,39 @@ mod tests {
         assert_eq!(m["computer_use_check"], json!({"requested_at": null, "pending": false}));
         let pending = machine_json(&view, &config, &Flags::none(), at, &json!({"id": "n"}));
         assert_eq!(pending["computer_use"], json!({}));
+    }
+
+    // COMPUTER-USE-REQUEST-01: a machine shows the owner's app allow-list for it and how its worker settles
+    // computer-use requests per agent; an older worker shows `{}` and a machine without a list `[]`.
+    #[test]
+    fn a_machine_shows_its_app_allow_list_and_how_its_worker_settles_requests() {
+        let config = kordlet_domain::config::Config::default();
+        let mut view = MemView::default();
+        view.put_setting(
+            kordlet_domain::command::system::MACHINE_APPS,
+            json!({"mac": ["Safari", "com.apple.Notes"]}),
+        );
+        let doc = json!({"id": "mac", "harnesses": ["codex"],
+            "computer_use_settle": {"codex": {"apps": true, "sites": false}}});
+        let m = machine_json(&view, &config, &Flags::none(), kordlet_types::TsUs(0), &doc);
+        assert_eq!(
+            (&m["apps"], &m["computer_use_settle"]),
+            (
+                &json!(["Safari", "com.apple.Notes"]),
+                &json!({"codex": {"apps": true, "sites": false}})
+            )
+        );
+        let older = machine_json(
+            &view,
+            &config,
+            &Flags::none(),
+            kordlet_types::TsUs(0),
+            &json!({"id": "pc"}),
+        );
+        assert_eq!(
+            (&older["apps"], &older["computer_use_settle"]),
+            (&json!([]), &json!({}))
+        );
     }
 
     // COMPUTER-USE-01: a request shows when it was made and is pending while it is fresh and above what the worker

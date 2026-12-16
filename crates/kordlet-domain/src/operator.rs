@@ -216,10 +216,18 @@ pub fn retry_rows(
             _ => permitted.clone(),
         };
         let harness = job.str("harness").to_string();
+        // COMPUTER-USE-REQUEST-01: a step that asks for computer use moves only onto an agent that a machine has
+        // checked at the requested level (never Paseo). Its own agent stays listed, so it can still move away from it.
+        let workers: Vec<Value> = ctx.view.workers().iter().map(|w| w.to_v1()).collect();
+        let workers: Vec<&Value> = workers.iter().collect();
+        let doc = Value::Object(job.cur.clone());
         let allowed: Vec<String> = failover
             .into_iter()
             .filter(|h| permitted.contains(h) && RETRY_HARNESSES.contains(&h.as_str()))
             .filter(|h| !(keeps_limits && *h != harness && crate::exec_settings::UNPROFILED.contains(&h.as_str())))
+            .filter(|h| {
+                *h == harness || crate::sched::fallback::computer_use_somewhere(ctx.view, &doc, h, &workers, ctx.now)
+            })
             .collect();
         if preserve_harness
             || harness.is_empty()
@@ -245,6 +253,31 @@ pub fn retry_rows(
             })
             .filter_map(|w| w.to_v1().as_object().cloned())
             .collect();
+        // COMPUTER-USE-REQUEST-01: for a step that asks for computer use, a machine offers only the agents it covers at
+        // the requested level, so the move goes to an agent one of the machines that may take the step covers.
+        let matching: Vec<Map<String, Value>> = if kordlet_types::link::ComputerUseRequest::of_step(&doc).is_some() {
+            matching
+                .into_iter()
+                .map(|mut w| {
+                    let me = Value::Object(w.clone());
+                    let covered: Vec<Value> = g(&w, "harnesses")
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|h| {
+                            h.as_str().is_some_and(|h| {
+                                crate::sched::fallback::computer_use_somewhere(ctx.view, &doc, h, &[&me], ctx.now)
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                    w.insert("harnesses".into(), Value::Array(covered));
+                    w
+                })
+                .collect()
+        } else {
+            matching
+        };
         let mut alternatives: Vec<String> = allowed.iter().filter(|h| **h != harness).cloned().collect();
         alternatives.push(harness);
         Ok(failover_harness(&alternatives, &matching, &failed, evidence))
@@ -401,9 +434,35 @@ pub fn retry_group(
     group
 }
 
-/// v1 `_retry_blocker` (`controller.py:2186-2192`).
+/// The claims of a step that were given back before anything ran and so spend no attempt: a requeue after an
+/// execution-settings flip, a busy screen, or a computer-use request that could not be settled yet (an app waiting for
+/// the owner). Each keeps its number (numbers are never reused), so the attempt limit counts the others only. An entry
+/// that stands for several identical requeues says how many more in `repeats`.
+pub fn free_requeues(job: &Map<String, Value>) -> i64 {
+    use crate::command::system::{COMPUTER_USE_UNSETTLED, SCREEN_UNAVAILABLE};
+    let free = [
+        crate::failure_routing::REQUEUED_AFTER_FLIP,
+        SCREEN_UNAVAILABLE,
+        COMPUTER_USE_UNSETTLED,
+    ];
+    g(job, "attempt_history")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .get("reason")
+                .and_then(Value::as_str)
+                .is_some_and(|r| free.contains(&r))
+        })
+        .map(|entry| 1 + entry.get("repeats").and_then(Value::as_i64).unwrap_or(0).max(0))
+        .sum()
+}
+
+/// v1 `_retry_blocker` (`controller.py:2186-2192`). The attempts counted are the step's claims but its
+/// [`free_requeues`].
 pub fn retry_blocker(job: &Map<String, Value>, jobs: &[Map<String, Value>], limit: i64) -> Option<&'static str> {
-    let attempt = int_or(job, "attempt", 0);
+    let attempt = (int_or(job, "attempt", 0) - free_requeues(job)).max(0);
     let unstarted_dispatch = attempt == 0 && g(job, "dispatch_blocked") == &Value::Bool(true);
     if !(unstarted_dispatch || (1..limit).contains(&attempt)) {
         return Some("Attempt limit reached; create a follow-up task");
@@ -1703,6 +1762,30 @@ mod tests {
         );
         let unstarted = obj(json!({"attempt": 0, "dispatch_blocked": true}));
         assert_eq!(retry_blocker(&unstarted, &[], 3), None);
+    }
+
+    // COMPUTER-USE-REQUEST-01: claims given back before anything ran (an app waiting for the owner, a busy screen, a
+    // settings flip) spend no attempt, so they never exhaust the owner's retry.
+    #[test]
+    fn requeues_that_never_ran_do_not_count_against_the_retry_limit() {
+        let waited = obj(
+            json!({"id": "job-7", "stage": "implement", "status": "failed", "attempt": 5,
+            "attempt_history": [
+                {"attempt": 1, "reason": "computer_use_unsettled", "repeats": 2},
+                {"attempt": 4, "reason": "screen_unavailable"},
+                {"attempt": 5, "reason": "worker_failure"},
+            ]}),
+        );
+        assert_eq!(free_requeues(&waited), 4);
+        assert_eq!(retry_blocker(&waited, &[], 3), None);
+        let spent = obj(
+            json!({"id": "job-8", "stage": "implement", "status": "failed", "attempt": 4,
+            "attempt_history": [{"attempt": 1, "reason": "computer_use_unsettled"}]}),
+        );
+        assert_eq!(
+            retry_blocker(&spent, &[], 3),
+            Some("Attempt limit reached; create a follow-up task")
+        );
     }
 
     #[test]

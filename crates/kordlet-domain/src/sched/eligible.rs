@@ -567,6 +567,9 @@ impl<'a> Pool<'a> {
         if truthy(harness) && !contains(harnesses, harness) {
             return Err(format!("the worker does not offer {}", py_str(harness)));
         }
+        // COMPUTER-USE-REQUEST-01: a step that asks for computer use goes only to a machine whose checked level for its
+        // agent covers it and that settles its apps and sites before the session starts.
+        crate::sched::fallback::computer_use_covers(self.view, job, w, self.now)?;
         let deploy_worker = if truthy(field(job, "environment")) {
             let environments = map_of(field(&policy, "environments"));
             let env = field(job, "environment").as_str().unwrap_or_default();

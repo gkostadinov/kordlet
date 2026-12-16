@@ -1,0 +1,7 @@
+# Computer-use request validation, exact owner approval, app settlement, checked routing and API contracts.
+package = "COMPUTER-USE-REQUEST-DOMAIN-01"
+
+[added]
+kordlet-types = 5
+kordlet-domain = 17
+kordlet-api = 4

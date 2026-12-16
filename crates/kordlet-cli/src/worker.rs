@@ -1047,6 +1047,15 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     let screen = Arc::new(kordlet_worker::governor::ScreenGuard::live());
     screen.recover();
     host.screen = screen.clone();
+    // COMPUTER-USE-REQUEST-01: a step's computer-use request is settled with the controller over link v2 (with the
+    // worker's own link credential) before its session takes the screen; without link v2 nothing answers, and a request
+    // that lists apps waits.
+    if let Some((_, _, http)) = &link_client {
+        host.computer_use_settle = Arc::new(kordlet_worker::link::ComputerUseLink {
+            transport: http.clone(),
+            worker_id: cfg.id.clone(),
+        });
+    }
     if !imported {
         // A native enrollment is confined by Kordlet's own OS profile, so the node first shows it can apply one. The
         // canary runs a local child only: it opens no connection to anything.
@@ -1117,6 +1126,8 @@ fn serve(path: &Path, once: bool) -> Result<ExitCode, String> {
     let computer_use = install_computer_use(&cfg, host.clone(), runtime.handle().clone(), &state);
     computer_use.refresh_if_due(unix_now_s());
     computer_use.wait_idle(COMPUTER_USE_START_WAIT);
+    // COMPUTER-USE-REQUEST-01: every beat and legacy heartbeat says which agents settle apps and sites ahead of time.
+    computer_use.set_settle(host.settle_advert.clone());
     install_archive(&cfg, &grant, runtime.handle(), &client, host.clone());
     // The reader runs in an empty directory of its own, never beside the worker's state and credentials.
     let reader_dir = state.join("account-reader");
@@ -2488,6 +2499,9 @@ mod live {
                 report,
             );
             body["capacity"] = json!(sent_capacity(&self.registered_capacity));
+            // COMPUTER-USE-REQUEST-01: the agents whose computer-use requests this worker settles before a session
+            // starts, and whether they approve apps and sites ahead of time (never Paseo).
+            body[kordlet_types::link::COMPUTER_USE_SETTLE_KEY] = self.host.settle_advert.telemetry();
             let projects: Vec<String> = self
                 .host
                 .projects()

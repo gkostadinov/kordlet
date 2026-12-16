@@ -59,6 +59,41 @@ pub fn answer_of(view: &dyn View, id: &str, doc: &Value) -> ApprovalAnswer {
         status: s(doc, "status"),
         expires_at: rfc3339(TsUs(doc.get("expires_at_us").and_then(Value::as_i64).unwrap_or(0))),
         offer_grant: suggests_grant(view, doc),
+        computer_use: computer_use_scope(doc),
+    }
+}
+
+/// Only the bounded computer-use fields leave through the inbox, never an arbitrary approval payload.
+fn computer_use_scope(doc: &Value) -> Option<kordlet_types::api::approvals::ComputerUseApproval> {
+    use kordlet_types::api::approvals::ComputerUseApproval;
+    use kordlet_types::api::cards::CardComputerUse;
+    let params = doc.get("payload")?.get("params")?;
+    match doc.get("kind")?.as_str()? {
+        "computer_use_request" => {
+            let request = kordlet_domain::board::card::request_from(Some(params))?;
+            Some(ComputerUseApproval::Request {
+                card_id: params.get("card_id")?.as_str()?.to_string(),
+                request: CardComputerUse {
+                    level: request.level.as_str().into(),
+                    apps: request.apps,
+                    sites: request.sites,
+                },
+            })
+        }
+        "computer_use_app" => {
+            let app = params.get("app")?.as_str()?;
+            if !kordlet_types::link::valid_app(app) {
+                return None;
+            }
+            Some(ComputerUseApproval::App {
+                card_id: params.get("card_id")?.as_str()?.to_string(),
+                worker_id: params.get("worker_id")?.as_str()?.to_string(),
+                machine: params.get("machine")?.as_str()?.to_string(),
+                app: app.into(),
+                job_id: params.get("job_id")?.as_str()?.to_string(),
+            })
+        }
+        _ => None,
     }
 }
 
@@ -447,6 +482,38 @@ pub fn routes() -> axum::Router<crate::state::AppState> {
 mod tests {
     use super::*;
     use kordlet_domain::view::MemView;
+
+    #[test]
+    fn computer_use_approvals_show_exact_scope_without_exposing_other_payloads() {
+        let view = MemView::new();
+        let shown = |kind: &str, params: Value| {
+            let doc = json!({"kind": kind, "payload": {"params": params, "private": "do not expose"}});
+            serde_json::to_value(answer_of(&view, "ap-1", &doc)).unwrap()
+        };
+        let request = shown(
+            "computer_use_request",
+            json!({"card_id": "card-1", "level": "desktop",
+            "apps": ["Tools, Inc; sites helper"], "sites": ["https://example.com"], "private": "do not expose"}),
+        );
+        assert_eq!(
+            request["computer_use"],
+            json!({"kind": "request", "card_id": "card-1",
+            "request": {"level": "desktop", "apps": ["Tools, Inc; sites helper"], "sites": ["https://example.com"]}})
+        );
+        let app = shown(
+            "computer_use_app",
+            json!({"card_id": "card-1", "worker_id": "mac-1",
+            "machine": "Test Mac", "app": "Tools, Inc", "job_id": "step-1", "private": "do not expose"}),
+        );
+        assert_eq!(
+            app["computer_use"],
+            json!({"kind": "app", "card_id": "card-1", "worker_id": "mac-1",
+            "machine": "Test Mac", "app": "Tools, Inc", "job_id": "step-1"})
+        );
+        assert!(shown("effect", json!({"anything": true})).get("computer_use").is_none());
+        assert!(!request.to_string().contains("do not expose"));
+        assert!(!app.to_string().contains("do not expose"));
+    }
 
     #[test]
     fn a_t3_acceptance_never_goes_through_the_plain_route() {

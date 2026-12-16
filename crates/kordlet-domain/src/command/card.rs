@@ -66,6 +66,26 @@ pub enum Cmd {
         phase: String,
         update: Value,
     },
+    /// COMPUTER-USE-REQUEST-01: sets what a card asks for (`{"level", "apps", "sites"}`), decided by
+    /// `board::card::set_computer_use`. `by` is the authenticated submitter (the engine refuses a submission whose
+    /// actor is another): `owner` puts it in force at once, anyone else (`brain:<name>`, `participant:<id>`) asks the
+    /// owner's approval.
+    SetComputerUse {
+        card_id: String,
+        request: Value,
+        by: String,
+    },
+    /// COMPUTER-USE-REQUEST-01: a card's `computer_use_request` approval was decided or expired (submitted by [`react`]).
+    ComputerUseDecided { approval_id: String },
+    /// COMPUTER-USE-REQUEST-01: a `computer_use_app` approval was decided or expired (submitted by [`react`]).
+    ComputerUseAppDecided { approval_id: String },
+    /// COMPUTER-USE-REQUEST-01: what a session running `job_id` on `worker_id` declined because the card's request does
+    /// not list it, `(kind, name)` with `kind` `app` or `site` (the worker route).
+    NoteComputerUse {
+        worker_id: String,
+        job_id: String,
+        notes: Vec<(String, String)>,
+    },
 }
 
 /// Replies of the `card` family.
@@ -114,6 +134,16 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
             }
             crate::workflow::engine::custody(ctx, &run_id, &phase, &update)
         }
+        Cmd::SetComputerUse { card_id, request, by } => {
+            crate::board::card::set_computer_use(ctx, &card_id, &request, &by)
+        }
+        Cmd::ComputerUseDecided { approval_id } => crate::board::card::computer_use_decided(ctx, &approval_id),
+        Cmd::ComputerUseAppDecided { approval_id } => crate::board::card::computer_use_app_decided(ctx, &approval_id),
+        Cmd::NoteComputerUse {
+            worker_id,
+            job_id,
+            notes,
+        } => crate::board::card::note_computer_use(ctx, &worker_id, &job_id, &notes),
     }
 }
 
@@ -132,30 +162,50 @@ pub(crate) fn react(
     config: &Config,
 ) -> Vec<Submission> {
     let _ = (now, config);
+    let decided = || {
+        applied
+            .iter()
+            .filter(|e| e.kind == "approval.decided" || e.kind == "approval.expired")
+            .filter_map(|e| e.payload.get("id").and_then(Value::as_str))
+    };
+    // COMPUTER-USE-REQUEST-01: a decided or expired computer-use approval settles the card's request or gives back
+    // the steps held for an app, whatever the flags.
+    let mut out: Vec<Submission> = Vec::new();
+    for id in decided() {
+        let kind = view
+            .entity(crate::entities::approval::KIND, id)
+            .and_then(|d| d.get("kind").and_then(Value::as_str).map(str::to_string));
+        let cmd = match kind.as_deref() {
+            Some(crate::board::card::COMPUTER_USE_REQUEST_APPROVAL) => Cmd::ComputerUseDecided {
+                approval_id: id.to_string(),
+            },
+            Some(crate::board::card::COMPUTER_USE_APP_APPROVAL) => Cmd::ComputerUseAppDecided {
+                approval_id: id.to_string(),
+            },
+            _ => continue,
+        };
+        out.push(Submission::new(
+            crate::engine::Command::Card(cmd),
+            crate::engine::Actor::new("system"),
+        ));
+    }
     // `WorkflowTemplates`: a decided or expired phase approval resumes its template run, once per run per batch.
     if !flags.on(kordlet_types::Flag::WorkflowTemplates) {
-        return Vec::new();
+        return out;
     }
     let mut runs: Vec<String> = Vec::new();
-    for env in applied
-        .iter()
-        .filter(|e| e.kind == "approval.decided" || e.kind == "approval.expired")
-    {
-        let Some(id) = env.payload.get("id").and_then(Value::as_str) else {
-            continue;
-        };
+    for id in decided() {
         if let Some(run_id) = crate::workflow::engine::runs_of_approval(view, id)
             && !runs.contains(&run_id)
         {
             runs.push(run_id);
         }
     }
-    runs.into_iter()
-        .map(|run_id| {
-            Submission::new(
-                crate::engine::Command::Card(Cmd::WorkflowResume { run_id }),
-                crate::engine::Actor::new("system"),
-            )
-        })
-        .collect()
+    out.extend(runs.into_iter().map(|run_id| {
+        Submission::new(
+            crate::engine::Command::Card(Cmd::WorkflowResume { run_id }),
+            crate::engine::Actor::new("system"),
+        )
+    }));
+    out
 }

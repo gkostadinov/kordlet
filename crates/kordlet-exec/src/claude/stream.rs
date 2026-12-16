@@ -59,6 +59,44 @@ use crate::usage::UsageReport;
 pub(crate) const DEFAULT_DEADLINE: Duration = Duration::from_secs(1800);
 /// Less than this and a new turn is not started (v1 `remaining() < 30`).
 const MIN_TURN_SECONDS: f64 = 30.0;
+/// COMPUTER-USE-REQUEST-01: the tools of Claude in Chrome (`--chrome`), whose prompts a session granted browser use
+/// answers against the card's sites.
+pub const CHROME_TOOL_PREFIX: &str = "mcp__claude-in-chrome__";
+
+/// COMPUTER-USE-REQUEST-01: the site a browser tool's `url` is declined for, if any. Only a request that lists sites
+/// limits them: one that lists none (approved as it is, or an older `computer_use: true` step) limits no site, as
+/// computer use did before requests existed. `back` and `forward` name no site.
+fn declined_site(request: &kordlet_types::link::ComputerUseRequest, url: Option<&str>) -> Option<String> {
+    url.filter(|u| !matches!(*u, "back" | "forward"))
+        .filter(|u| !request.sites.is_empty() && !request.allows_site(u))
+        .map(site_name)
+}
+
+/// COMPUTER-USE-REQUEST-01: the site a URL is on, as the card's notes name it: its scheme and host (and port), lower
+/// case, without user info, path, query or fragment; at most 253 characters.
+fn site_name(url: &str) -> String {
+    let url = url.trim();
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
+        None => (None, url),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, h)| h)
+        .to_ascii_lowercase();
+    let name = match scheme {
+        Some(scheme) => format!("{scheme}://{host}"),
+        None => host,
+    };
+    let name: String = name.chars().filter(|c| !c.is_control()).take(253).collect();
+    if name.is_empty() {
+        "an unnamed site".into()
+    } else {
+        name
+    }
+}
 /// A written message that never started a turn ends the session after this long.
 const AWAIT_TURN_US: u64 = 30_000_000;
 /// An interrupt that was not answered by a result in this time lets the guidance go in live.
@@ -288,6 +326,9 @@ struct Ctx {
     /// The session was granted computer use and holds the screen lease (`SessionSpec::computer_use`); otherwise
     /// every process of the session gets the spec's screen-off flags.
     computer_use: bool,
+    /// COMPUTER-USE-REQUEST-01: the requested level's flags of a session granted computer use
+    /// (`ComputerUseSpec::session_args`); empty otherwise.
+    level_args: Vec<String>,
     /// Told the leader of each process the session starts (`ExecutorConfig::on_spawn`).
     on_spawn: crate::registry::SpawnObserver,
 }
@@ -342,6 +383,9 @@ struct Core {
     last_exit: Option<i32>,
     /// `RoutedPermissionPrompts`: the envelope permission prompts are answered against.
     envelope: Option<kordlet_kit::hooks::Envelope>,
+    /// COMPUTER-USE-REQUEST-01: the request of a session granted computer use, which its browser tools' prompts are
+    /// answered against ([`Core::computer_use_permission`]); `None` otherwise.
+    computer_use: Option<kordlet_types::link::ComputerUseRequest>,
     /// The session's working directory (a command runs there).
     cwd: String,
     /// `TokenDeltas`: the messages being streamed and their entries' live text; `None` when the flag is off.
@@ -543,6 +587,9 @@ impl Core {
             .unwrap_or_default()
             .to_string();
         let input = request.get("input").cloned().unwrap_or(Value::Null);
+        if self.computer_use_permission(request_id, &tool, &input) {
+            return;
+        }
         // What is allowed is exactly the input that was classified: the tool's known keys, nothing that changes how
         // it runs (a key outside the list, or a request to leave the sandbox, is declined).
         let clean = clean_tool_input(&tool, &input);
@@ -582,6 +629,61 @@ impl Core {
                 input: decision.unwrap_or_default(),
             }));
         self.system_entry(&format!("approval-{rid}"), EntryStatus::Ok, &title);
+    }
+
+    /// COMPUTER-USE-REQUEST-01: a prompt for a Claude in Chrome tool ([`CHROME_TOOL_PREFIX`]) in a session granted
+    /// computer use at the browser level or above, answered against the card's request; `false` for any other prompt,
+    /// which the envelope answers. A tool that names a URL on a site the request lists, or none (it acts on the page
+    /// it is on), is allowed, and so is every URL when the request lists no site ([`declined_site`]); a URL on any
+    /// other site is declined with a message the agent reads, said in the
+    /// transcript, and emitted as an approval request of tool [`crate::contract::SITE_NOTE_TOOL`] naming the site, which the worker
+    /// posts to the card. The session goes on; nothing waits for the owner.
+    fn computer_use_permission(&mut self, request_id: &str, tool: &str, input: &Value) -> bool {
+        use kordlet_types::link::ComputerUseLevel;
+        let Some(policy) = self.computer_use.as_ref() else {
+            return false;
+        };
+        if !tool.starts_with(CHROME_TOOL_PREFIX) || policy.level < ComputerUseLevel::Browser || !input.is_object() {
+            return false;
+        }
+        let url = input.get("url").and_then(Value::as_str).map(str::trim);
+        let declined = declined_site(policy, url);
+        let rid = crate::events::entry_id_str(request_id).unwrap_or_else(|| "request".into());
+        let (response, title, note) = match declined {
+            None => (
+                json!({"behavior": "allow", "updatedInput": input}),
+                match url {
+                    Some(_) => format!("Allowed {tool} on a site the card lists"),
+                    None => format!("Allowed {tool}: the card asked for browser use"),
+                },
+                None,
+            ),
+            Some(site) => (
+                json!({"behavior": "deny", "message": format!(
+                    "Kordlet declined this: {site} is not one of the sites this card may use. Continue with the \
+                     sites the card lists, or finish without this one."
+                )}),
+                format!("Declined {tool}: {site} is not one of the card's sites"),
+                Some(site),
+            ),
+        };
+        let line = json!({"type": "control_response", "response": {"subtype": "success", "request_id": request_id,
+            "response": response}})
+        .to_string();
+        self.write(&line);
+        self.out
+            .push(ExecEvent::ApprovalRequest(crate::events::PermissionRequest {
+                request_id: rid.clone(),
+                tool: if note.is_some() {
+                    crate::contract::SITE_NOTE_TOOL.to_string()
+                } else {
+                    tool.to_string()
+                },
+                title: title.clone(),
+                input: note.unwrap_or_default(),
+            }));
+        self.system_entry(&format!("approval-{rid}"), EntryStatus::Ok, &title);
+        true
     }
 
     fn control(&mut self, request: Value) -> String {
@@ -1575,6 +1677,10 @@ impl Executor for ClaudeCli {
                 partial_messages: cfg.token_deltas && stage != "evidence_answer",
                 machine_bypass: spec.machine_bypass,
                 computer_use: spec.computer_use,
+                level_args: spec
+                    .computer_use_level()
+                    .map(|level| self.spec.computer_use.session_args(level))
+                    .unwrap_or_default(),
                 on_spawn: cfg.on_spawn.clone(),
             };
             // A resumed session continues the turn count of its provider session: it starts at turn 1.
@@ -1587,6 +1693,7 @@ impl Executor for ClaudeCli {
             }
             let core = Core {
                 envelope: crate::registry::session_envelope(cfg.permission_envelope.as_ref(), &cwd_text),
+                computer_use: spec.computer_use_policy().cloned(),
                 cwd: cwd_text.clone(),
                 stage: stage.clone(),
                 secrets: secrets.clone(),
@@ -1884,6 +1991,7 @@ fn argv_spec<'a>(ctx: &'a Ctx, session_id: Option<&'a str>, resume: Option<&'a s
         machine_bypass: ctx.machine_bypass,
         computer_use: ctx.computer_use,
         screen_off_flags: &ctx.cli.screen_off_flags,
+        level_args: &ctx.level_args,
     }
 }
 
@@ -2090,6 +2198,29 @@ impl Core {
 }
 
 #[cfg(test)]
+mod site_tests {
+    use super::*;
+
+    fn request(sites: &[&str]) -> kordlet_types::link::ComputerUseRequest {
+        kordlet_types::link::ComputerUseRequest::parse(&json!({"level": "browser", "sites": sites})).unwrap()
+    }
+
+    #[test]
+    fn only_a_request_that_lists_sites_limits_them() {
+        let listed = request(&["*.example.com"]);
+        assert_eq!(declined_site(&listed, Some("https://docs.example.com/a")), None);
+        assert_eq!(
+            declined_site(&listed, Some("https://evil.test/x?pw=1")).as_deref(),
+            Some("https://evil.test")
+        );
+        assert_eq!(declined_site(&listed, Some("back")), None);
+        assert_eq!(declined_site(&listed, None), None);
+        let open = request(&[]);
+        assert_eq!(declined_site(&open, Some("https://evil.test/x")), None);
+    }
+}
+
+#[cfg(test)]
 mod failure_for_tests {
     use super::*;
 
@@ -2146,6 +2277,7 @@ mod kit_args_tests {
             machine_bypass: false,
             computer_use: false,
             screen_off_flags: &[],
+            level_args: &[],
         })
         .unwrap()
     }

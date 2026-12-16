@@ -34,6 +34,82 @@ pub const MAX_FRAMES: usize = 256;
 pub const DELTAS_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the worker waits for the owner's screen settings (SCREEN-GUARD-01), read after each beat.
 pub const SCREEN_SETTINGS_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the worker waits for the controller to settle a step's computer-use request, or to take its notes
+/// (COMPUTER-USE-REQUEST-01). A settle that does not answer in time is no answer: a request with apps waits.
+pub const COMPUTER_USE_TIMEOUT: Duration = Duration::from_secs(20);
+/// The most apps of a machine's allow-list the worker reads.
+pub const MAX_ALLOWED_APPS_READ: usize = kordlet_types::link::MAX_ALLOWED_APPS;
+
+/// COMPUTER-USE-REQUEST-01: the worker's computer-use routes over link v2, with the worker's own credential. The job
+/// host's seam ([`crate::execute::agent::ComputerUseSettle`]) in a worker that speaks link v2.
+#[derive(Clone)]
+pub struct ComputerUseLink {
+    pub transport: Arc<dyn LinkTransport>,
+    pub worker_id: String,
+}
+
+impl ComputerUseLink {
+    fn path(&self, action: &str) -> String {
+        format!("/api/v2/workers/{}/{action}", self.worker_id)
+    }
+
+    /// `POST /api/v2/workers/<id>/computer-use/settle {"job_id"}`: the controller's settle answer
+    /// (`{"status", "request", "apps", "allow_list"}`) for the step `job_id` this worker runs.
+    pub fn settle(&self, job_id: &str) -> Result<Value, LinkError> {
+        let reply = self.transport.post_within(
+            &self.path("computer-use/settle"),
+            &json!({"job_id": job_id}),
+            COMPUTER_USE_TIMEOUT,
+        )?;
+        if reply.is_object() {
+            Ok(reply)
+        } else {
+            Err(LinkError::Refused("the settle answer is not an object".into()))
+        }
+    }
+
+    /// `POST /api/v2/workers/<id>/computer-use/notes {"job_id", "notes": [{"kind", "name"}]}`: the apps and sites a
+    /// session of the step declined.
+    pub fn notes(&self, job_id: &str, notes: &[(String, String)]) -> Result<(), LinkError> {
+        let notes: Vec<Value> = notes
+            .iter()
+            .map(|(kind, name)| json!({"kind": kind, "name": name}))
+            .collect();
+        self.transport
+            .post_within(
+                &self.path("computer-use/notes"),
+                &json!({"job_id": job_id, "notes": notes}),
+                COMPUTER_USE_TIMEOUT,
+            )
+            .map(|_| ())
+            .map_err(LinkError::from)
+    }
+
+    /// `GET /api/v2/workers/<id>/apps`: the owner's allow-list of apps for this machine (`{"apps": [...]}`), at most
+    /// [`MAX_ALLOWED_APPS_READ`] names; anything that is not a name is left out.
+    pub fn allowed_apps(&self) -> Result<Vec<String>, LinkError> {
+        let reply = self.transport.get(&self.path("apps"), COMPUTER_USE_TIMEOUT)?;
+        Ok(reply
+            .get("apps")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|a| kordlet_types::link::valid_app(a))
+            .take(MAX_ALLOWED_APPS_READ)
+            .map(str::to_string)
+            .collect())
+    }
+}
+
+impl crate::execute::agent::ComputerUseSettle for ComputerUseLink {
+    fn settle(&self, job_id: &str) -> Result<Value, String> {
+        ComputerUseLink::settle(self, job_id).map_err(|e| e.to_string())
+    }
+    fn note(&self, job_id: &str, notes: &[(String, String)]) -> Result<(), String> {
+        self.notes(job_id, notes).map_err(|e| e.to_string())
+    }
+}
 
 /// Why a link request did not do its work.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -444,6 +520,29 @@ impl LinkClient {
         Ok(Some(reply).filter(Value::is_object))
     }
 
+    /// COMPUTER-USE-REQUEST-01: the computer-use routes of this worker's link ([`ComputerUseLink`]).
+    pub fn computer_use(&self) -> ComputerUseLink {
+        ComputerUseLink {
+            transport: self.transport.clone(),
+            worker_id: self.worker_id.clone(),
+        }
+    }
+
+    /// COMPUTER-USE-REQUEST-01: settles the step `job_id`'s computer-use request ([`ComputerUseLink::settle`]).
+    pub fn settle(&self, job_id: &str) -> Result<Value, LinkError> {
+        self.computer_use().settle(job_id)
+    }
+
+    /// COMPUTER-USE-REQUEST-01: the apps and sites a session of the step declined ([`ComputerUseLink::notes`]).
+    pub fn notes(&self, job_id: &str, notes: &[(String, String)]) -> Result<(), LinkError> {
+        self.computer_use().notes(job_id, notes)
+    }
+
+    /// COMPUTER-USE-REQUEST-01: the owner's allow-list of apps for this machine ([`ComputerUseLink::allowed_apps`]).
+    pub fn allowed_apps(&self) -> Result<Vec<String>, LinkError> {
+        self.computer_use().allowed_apps()
+    }
+
     /// The frames down after the last one seen, by long poll, waiting up to `wait` for the first. A `use_v1` frame
     /// ends link v2.
     pub fn poll(&self, wait: Duration) -> Result<Vec<DownFrame>, LinkError> {
@@ -690,6 +789,10 @@ pub(crate) mod fake {
         pub screen: Mutex<Option<Value>>,
         /// Beat answers carry the owner's pending computer-use "Check again" revision, when not 0.
         pub computer_use_check: AtomicU64,
+        /// What `POST .../computer-use/settle` answers (COMPUTER-USE-REQUEST-01); 404 when `None`.
+        pub settle: Mutex<Option<Value>>,
+        /// What `GET .../apps` answers; 404 when `None`.
+        pub apps: Mutex<Option<Value>>,
     }
 
     impl FakeLink {
@@ -767,6 +870,14 @@ pub(crate) mod fake {
             if self.gone.load(Ordering::SeqCst) {
                 return Err(ControllerError::rejected(404, ""));
             }
+            if path.ends_with("/apps") {
+                return self
+                    .apps
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(|| ControllerError::rejected(404, ""));
+            }
             if path.ends_with("/screen") {
                 return self
                     .screen
@@ -827,6 +938,11 @@ pub(crate) mod fake {
                     answer[kordlet_types::link::COMPUTER_USE_CHECK_KEY] = json!(asked);
                 }
                 answer
+            } else if path.ends_with("/computer-use/settle") {
+                match self.settle.lock().unwrap().clone() {
+                    Some(answer) => answer,
+                    None => return Err(ControllerError::rejected(404, "")),
+                }
             } else if path.ends_with("/accept") {
                 let mut offers = self.offers.lock().unwrap();
                 let offer = body["offer_id"].as_str().unwrap_or_default();
@@ -1110,5 +1226,52 @@ mod tests {
         assert_eq!(link.poll(Duration::from_secs(1)), Err(LinkError::UseV1));
         assert_eq!(link.down(Duration::from_secs(1), &mut |_| true), Err(LinkError::UseV1));
         assert_eq!(link.accept("offer-1"), Err(LinkError::UseV1));
+    }
+
+    // COMPUTER-USE-REQUEST-01: the worker settles a step's request, posts what its session declined and reads the
+    // machine's allow-list on its own routes; a controller without them answers 404, which the job host reads as no
+    // answer.
+    #[test]
+    fn the_computer_use_routes_settle_note_and_read_the_allow_list() {
+        use crate::execute::agent::ComputerUseSettle;
+        let dir = tempfile::tempdir().unwrap();
+        let net = Arc::new(FakeLink::new());
+        let link = LinkClient::new("w1", net.clone(), Spool::open(dir.path(), 1).unwrap());
+        assert!(link.settle("job-1").is_err(), "no route yet");
+        assert!(link.allowed_apps().is_err());
+        let answer = json!({"status": "waiting", "request": {"level": "desktop", "apps": ["Safari"], "sites": []},
+            "apps": [{"app": "Safari", "state": "pending", "approval_id": "ap-1"}], "allow_list": []});
+        *net.settle.lock().unwrap() = Some(answer.clone());
+        assert_eq!(link.settle("job-1").unwrap(), answer);
+        assert_eq!(
+            net.bodies("/api/v2/workers/w1/computer-use/settle"),
+            [json!({"job_id": "job-1"}), json!({"job_id": "job-1"})]
+        );
+        let seam = link.computer_use();
+        seam.note(
+            "job-1",
+            &[
+                ("site".into(), "https://evil.test".into()),
+                ("app".into(), "Mail".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            net.bodies("/api/v2/workers/w1/computer-use/notes"),
+            [
+                json!({"job_id": "job-1", "notes": [{"kind": "site", "name": "https://evil.test"},
+                {"kind": "app", "name": "Mail"}]})
+            ]
+        );
+        assert_eq!(ComputerUseSettle::settle(&seam, "job-2").unwrap()["status"], "waiting");
+        *net.apps.lock().unwrap() = Some(json!({"apps": ["Safari", "com.apple.Notes", 3, "/bin/sh", ""]}));
+        assert_eq!(link.allowed_apps().unwrap(), ["Safari", "com.apple.Notes"]);
+        assert!(
+            net.log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(p, _)| p == "/api/v2/workers/w1/apps")
+        );
     }
 }
