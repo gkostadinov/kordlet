@@ -689,7 +689,8 @@ fn is_code_file(path: &str) -> bool {
         .is_some_and(|(_, ext)| CODE.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-/// The suffix list and names of `scripts/check_public_ready.py`: files that are private runtime artifacts.
+/// Files that are private runtime artifacts, by suffix or directory name (the list of v1's public-readiness check,
+/// whose state directory was `.swarmhub`).
 fn is_private_artifact(path: &str) -> bool {
     const SUFFIXES: &[&str] = &[
         ".key", ".sqlite", ".sqlite3", ".bundle", ".tgz", ".log", ".pem", ".p12", ".pfx",

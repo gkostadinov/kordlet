@@ -233,20 +233,6 @@ fn step_frozen(root: &Path) -> Result<(), String> {
 }
 
 fn step_public_ready(root: &Path) -> Result<(), String> {
-    // The v1 script stays in force until the v1 tree is retired.
-    let script = root.join("scripts").join("check_public_ready.py");
-    if script.is_file() {
-        let python = ["python3", "python"]
-            .into_iter()
-            .find(|p| {
-                Command::new(p)
-                    .arg("--version")
-                    .output()
-                    .is_ok_and(|o| o.status.success())
-            })
-            .ok_or("python3 is needed for scripts/check_public_ready.py")?;
-        run_inherit(Command::new(python).arg(&script).current_dir(root))?;
-    }
     this(root, &["public-ready"])?;
     let base = frozen::resolve_base(root, None)?;
     this(root, &["public-ready", "--history", &format!("{base}..HEAD")])
