@@ -735,7 +735,10 @@ pub fn select_source(project: &Value, run: &Map<String, Value>) -> Result<Option
         validate_source_context(project, previous)?;
         return Ok(Some(previous.clone()));
     }
-    let chosen = if py::truthy(g(run, "target_branch")) {
+    // IDEAS-01: a run that starts from another branch than its target (an idea's finish card) names it.
+    let chosen = if py::truthy(g(run, crate::idea_finish::SOURCE_BRANCH_KEY)) {
+        g(run, crate::idea_finish::SOURCE_BRANCH_KEY).clone()
+    } else if py::truthy(g(run, "target_branch")) {
         g(run, "target_branch").clone()
     } else {
         g(&settings, "default_branch").clone()
@@ -1155,6 +1158,13 @@ pub fn submit(
             .filter(|r| !r.is_none())
         {
             doc.insert(kordlet_types::link::COMPUTER_USE_REQUEST_KEY.into(), request.to_json());
+        }
+        // IDEAS-01: the branch the run starts from when it is not its target (an idea's finish card).
+        if let Some(branch) = lane
+            .get(crate::idea_finish::SOURCE_BRANCH_KEY)
+            .filter(|b| py::truthy(b))
+        {
+            doc.insert(crate::idea_finish::SOURCE_BRANCH_KEY.into(), branch.clone());
         }
     }
     let mut run = Row::new(run::KIND, doc);
@@ -2372,6 +2382,47 @@ pub fn check_evidence(
             || !opened
         {
             return Err("A pull request publication requires a GitHub-verified open pull request receipt".into());
+        }
+        return Ok(());
+    }
+    let job_value = Value::Object(job.clone());
+    let idea_landing = crate::publication::state::idea_branch(&job_value);
+    if stage == "merge" && (idea_landing || crate::publication::state::idea_pull_request(&job_value)) {
+        // IDEAS-01: a card of an idea lands in the branch of its own live idea (pushed as is, also creating it, or
+        // merged onto it); the finish run's pull request is merged, or open from the idea branch at the tested head.
+        let merge = data.get("merge").cloned().unwrap_or(json!({}));
+        let enabled = py::truthy(gv(&p, "merge_enabled")) || py::truthy(gv(&p, "auto_merge"));
+        let head = if leased_on {
+            gv(&leased, "head").clone()
+        } else {
+            expected_commit(view, &job)
+        };
+        let target = text(g(&job, "target_branch"));
+        let mode_ok = crate::publication::state::idea_branch(&run) == idea_landing
+            && crate::publication::state::idea_pull_request(&run) != idea_landing;
+        let proven = if idea_landing {
+            crate::idea_finish::of_run(view, &run).is_some_and(|i| {
+                i.branch() == target && crate::idea_finish::idea_branch_proof_ok(&i, &merge, text(&head))
+            })
+        } else {
+            crate::idea_finish::finish_of_run(view, &run).is_some_and(|i| {
+                let merged = gv(&merge, "merged") == &Value::Bool(true)
+                    && gv(&merge, "target_branch") == g(&job, "target_branch")
+                    && gv(&merge, "head") == &head
+                    && merge_proof_verified(&p, &merge);
+                i.target() == target
+                    && (merged
+                        || crate::idea_finish::idea_pull_request_proof_ok(
+                            &p,
+                            &Value::Object(i.doc.clone()),
+                            &merge,
+                            target,
+                            text(&head),
+                        ))
+            })
+        };
+        if gv(&p, "merge_policy") == &json!("never") || !enabled || !mode_ok || !py::truthy(&head) || !proven {
+            return Err("An idea publication requires a GitHub-verified receipt of its own idea branch".into());
         }
         return Ok(());
     }
@@ -3620,6 +3671,135 @@ mod tests {
                 .ends_with(&format!("- Round 1: {}", "z".repeat(1500)))
         );
         assert!(!vars.repair_rounds.contains(&"z".repeat(1501)));
+    }
+
+    // IDEAS-01: a landing in an idea branch and an idea's pull request are accepted only from their own live idea, at
+    // the tested head, with GitHub's confirmation.
+    #[test]
+    fn idea_receipts_are_accepted_only_for_the_runs_own_live_idea_at_the_tested_head() {
+        let mut world = World::new();
+        let project = world.project_mut();
+        project.insert("merge_commands".into(), json!([["/trusted/merge"]]));
+        project.insert("merge_enabled".into(), json!(true));
+        project.insert("merge_policy".into(), json!("pull_request"));
+        project.insert("github_repo".into(), json!("acme/demo"));
+        let branch = "kordlet/add-login";
+        let idea = |status: &str| {
+            json!({"branch": branch, "target_branch": "main", "status": status,
+            "finish_card_id": "card-f", "card_ids": ["card-1"]})
+        };
+        world.view.apply_events(&[crate::view::fields_set(
+            crate::entities::brainstorm::KIND,
+            "draft-1",
+            json!({"id": "draft-1", "project": "demo", "idea": idea("active")})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            Vec::new(),
+        )]);
+        world.view.put(
+            &crate::entities::card::Card::from_v1(&json!({"id": "card-1", "project": "demo",
+            "target_branch": branch, "idea_id": "draft-1"}))
+            .unwrap(),
+        );
+        world.view.put(
+            &crate::entities::card::Card::from_v1(&json!({"id": "card-f", "project": "demo",
+            "target_branch": "main", "origin": {"source": "idea_finish", "draft_id": "draft-1"}}))
+            .unwrap(),
+        );
+        world.view.put(
+            &Run::from_v1(&json!({"id": "run-1", "project": "demo", "card_id": "card-1",
+            "publish_mode": "idea_branch"}))
+            .unwrap(),
+        );
+        world.view.put(
+            &Run::from_v1(&json!({"id": "run-f", "project": "demo", "card_id": "card-f",
+            "publish_mode": "idea_pull_request", "publication_branch": branch}))
+            .unwrap(),
+        );
+        for (job, run) in [("job-t", "run-1"), ("job-tf", "run-f")] {
+            world.view.put(
+                &Step::from_v1(
+                    &json!({"id": job, "run_id": run, "stage": "test", "status": "succeeded",
+                "result": {"data": {"git": {"head": B40}}}}),
+                )
+                .unwrap(),
+            );
+        }
+        let merge_step = |run: &str, mode: &str, target: &str| {
+            Step::from_v1(
+                &json!({"id": format!("job-m-{run}"), "run_id": run, "project": "demo", "stage": "merge",
+                "publish_mode": mode, "target_branch": target}),
+            )
+            .unwrap()
+        };
+        let ok = |merge: Value| {
+            json!({"ok": true, "summary": "s", "data": {"commands": [{"argv": ["/trusted/merge"], "returncode": 0}],
+                "merge": merge}})
+            .as_object()
+            .cloned()
+            .unwrap()
+        };
+        let landing = merge_step("run-1", "idea_branch", branch);
+        let pushed = json!({"merged": true, "method": "direct_push", "created": true, "target_branch": branch,
+            "head": B40, "merge_commit": B40, "verified_via": "github_api"});
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &landing, &ok(pushed.clone()), world.now),
+            Ok(())
+        );
+        let merged = json!({"merged": true, "method": "idea_merge", "target_branch": branch, "head": B40,
+            "base_head": A40, "merge_commit": "c".repeat(40), "tree": "d".repeat(40), "merged_tree": "e".repeat(40),
+            "verified_via": "github_api"});
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &landing, &ok(merged), world.now),
+            Ok(())
+        );
+        let refused = Err("An idea publication requires a GitHub-verified receipt of its own idea branch".to_string());
+        let mut stale = pushed.clone();
+        stale["head"] = json!(A40);
+        stale["merge_commit"] = json!(A40);
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &landing, &ok(stale), world.now),
+            refused
+        );
+        let elsewhere = merge_step("run-1", "idea_branch", "kordlet/other");
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &elsewhere, &ok(pushed.clone()), world.now),
+            refused
+        );
+        let opened = json!({"method": "idea_pull_request", "pull_request_opened": true, "merged": false,
+            "auto_merge": true, "checks": "pending", "pr_number": 4, "pr_url": "https://github.com/acme/demo/pull/4",
+            "head": B40, "target_branch": "main", "source_branch": branch, "verified_via": "github_api"});
+        let finish = merge_step("run-f", "idea_pull_request", "main");
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &finish, &ok(opened.clone()), world.now),
+            Ok(())
+        );
+        let pr_merged = json!({"merged": true, "target_branch": "main", "head": B40, "pr_number": 4,
+            "pr_url": "https://github.com/acme/demo/pull/4", "merge_commit": "c".repeat(40), "verified_via": "github_api"});
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &finish, &ok(pr_merged), world.now),
+            Ok(())
+        );
+        // A landing receipt never stands in for the pull request, and a closed idea takes nothing.
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &finish, &ok(pushed.clone()), world.now),
+            refused
+        );
+        world.view.apply_events(&[crate::view::fields_set(
+            crate::entities::brainstorm::KIND,
+            "draft-1",
+            json!({"idea": idea("closed")}).as_object().cloned().unwrap(),
+            Vec::new(),
+        )]);
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &landing, &ok(pushed), world.now),
+            refused
+        );
+        assert_eq!(
+            check_evidence(&world.view, &world.config, &finish, &ok(opened), world.now),
+            refused
+        );
     }
 
     #[test]

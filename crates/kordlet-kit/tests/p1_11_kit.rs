@@ -404,6 +404,26 @@ fn the_v1_verbatim_files_are_pinned() {
     }
 }
 
+/// IDEAS-01: an idea's finish review returns the pull request's title and description besides its verdict, from a
+/// fragment the lane review of an ordinary card never carries; the ordinary review contract is unchanged.
+#[test]
+fn the_finish_review_returns_a_pull_request_title_and_description() {
+    let kit = kit();
+    let schema: Value = serde_json::from_str(&text(&kit, "schemas/review-pull-request.json")).unwrap();
+    let verdict = json!({"approved": true, "summary": "Good", "pr_title": "Add login", "pr_body": "## Login\nDone."});
+    assert!(conforms(&verdict, &schema));
+    assert!(!conforms(&json!({"approved": true, "summary": "Good"}), &schema));
+    let ordinary: Value = serde_json::from_str(&text(&kit, "schemas/review.json")).unwrap();
+    assert!(!conforms(&verdict, &ordinary));
+    let fragments: toml::Table = toml::from_str(&text(&kit, "prompts/code-change/fragments.toml")).unwrap();
+    let review = fragments["idea_finish"]["review"].as_str().unwrap();
+    for name in ["branch", "target", "plan", "contracts", "cards"] {
+        assert!(review.contains(&format!("{{{{{name}}}}}")), "{name}");
+    }
+    assert!(review.contains("pr_title") && review.contains("pr_body"));
+    assert!(!text(&kit, "prompts/code-change/lane-review.md").contains("pr_title"));
+}
+
 /// The whole-tree hash is deterministic: the same tree gives the same hash, through every loader. (The golden value
 /// of the hash function itself is pinned on a small synthetic tree in `hash.rs`.)
 #[test]
@@ -441,7 +461,7 @@ const V1_VERBATIM: &[(&str, &str)] = &[
     ),
     (
         "prompts/code-change/fragments.toml",
-        "032cba7e6d09a59f4bad44d4b3e4dd79ad4ca023a02ef94ab9f6ff54062dd205",
+        "8a313722ac7bb2e68055a1ed9bbcd11aaa7cc43f5a1a9db1dbc2c816a063570f",
     ),
     (
         "prompts/code-change/implement.md",

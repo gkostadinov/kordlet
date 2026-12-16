@@ -952,6 +952,11 @@ pub(crate) fn handle(ctx: &mut Ctx<'_>, cmd: Cmd) -> Result<Decision, Rejection>
         Cmd::ImportHistory { body } => crate::session_history::import(ctx, &body),
         Cmd::ImportHub { body } => crate::hub_intake::import(ctx, &body),
         Cmd::PollerSetting { key, data } => {
+            // IDEAS-01: `idea_pr:<draft id>` is the controller's own reading of an idea's open pull request; it moves
+            // the idea (and its finish card) and stores no setting.
+            if let Some(draft_id) = key.strip_prefix(crate::idea_finish::OBSERVATION_PREFIX) {
+                return crate::idea_finish::observe(ctx, draft_id, &data);
+            }
             // `github:<project>` is the branch list the controller's own forge read stored, in the shape of a
             // worker's observation (`board::card::branches` checks it again before it uses it).
             if !POLLER_SETTINGS.contains(&key.as_str()) && !key.starts_with("github:") {

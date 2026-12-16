@@ -76,8 +76,9 @@ pub const RUN_MODE_KEY: &str = "machine_run_mode";
 /// keeps the newest override it has seen however its claims' replies are ordered.
 pub const RUN_MODE_REV_KEY: &str = "machine_run_mode_rev";
 
-/// The project configuration a claimed step carries to its worker (`controller.py:871`).
-pub const PROJECT_CONFIG_KEYS: [&str; 16] = [
+/// The project configuration a claimed step carries to its worker (`controller.py:871`). IDEAS-01: also
+/// `idea_branches`, the project's live idea branches, which a worker accepts as sources.
+pub const PROJECT_CONFIG_KEYS: [&str; 17] = [
     "test_commands",
     "deploy_commands",
     "health_url",
@@ -94,6 +95,7 @@ pub const PROJECT_CONFIG_KEYS: [&str; 16] = [
     "auto_install_dependencies",
     "direct_push",
     "default_branch",
+    "idea_branches",
 ];
 
 /// v1 `interactive_job`: a context-only follow-up answer.
@@ -944,7 +946,11 @@ fn grant(
     // `ChangeRequired`: an implement step whose head is still its base is a failure the worker reports, so an unchanged
     // base is never tested and reviewed as a completed change. Only in the reply; off, the claim is v1's.
     claimed.remove(CHANGE_REQUIRED_KEY);
-    if work.ctx.flags.on(kordlet_types::Flag::ChangeRequired) && step.stage() == "implement" {
+    // IDEAS-01: an idea's finish run brings its branch up to date and may rightly change nothing.
+    if work.ctx.flags.on(kordlet_types::Flag::ChangeRequired)
+        && step.stage() == "implement"
+        && !work.with(|c| crate::idea_finish::is_finish_run(c.view, &run.to_v1()))
+    {
         claimed.insert(CHANGE_REQUIRED_KEY.into(), Value::Bool(true));
     }
     // `LeadSession`: a repair or integration is a turn of the run's lead session: where to resume it (for the worker

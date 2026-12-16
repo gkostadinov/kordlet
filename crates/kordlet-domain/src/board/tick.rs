@@ -209,6 +209,8 @@ pub(crate) fn tick_with(seams: &dyn Seams, ctx: &mut Ctx<'_>) -> Decision {
     }
     // IDEAS-01: an idea whose card stopped for good waits for the owner.
     crate::ideas::watch(&mut work);
+    // IDEAS-01: an idea whose cards are all done gets its finish card.
+    crate::idea_finish::finish_ready(seams, &mut work);
     work.finish()
 }
 

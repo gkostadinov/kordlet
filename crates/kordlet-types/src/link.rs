@@ -676,9 +676,95 @@ pub fn site_matches(pattern: &str, target: &str) -> bool {
     }
 }
 
+// --- IDEAS-01: publishing an idea ------------------------------------------------------------------------------------
+
+/// The `publish_mode` of a merge step of a card of an idea: its tested work goes straight into the idea branch.
+pub const PUBLISH_IDEA_BRANCH: &str = "idea_branch";
+/// The `publish_mode` of the finish card's merge step: the idea branch is pushed and its pull request opened.
+pub const PUBLISH_IDEA_PULL_REQUEST: &str = "idea_pull_request";
+/// The `method` of a receipt whose tested head was merged into a moved idea branch.
+pub const IDEA_MERGE_METHOD: &str = "idea_merge";
+/// The longest idea branch prefix.
+pub const IDEA_PREFIX_MAX: usize = 32;
+/// The longest idea branch slug, with room for a `-<n>` suffix.
+pub const IDEA_SLUG_MAX: usize = 56;
+
+/// An idea branch prefix: lowercase letters, digits and `._-/`, 1 to [`IDEA_PREFIX_MAX`] characters, ending with
+/// `/`, no empty segment, no `..`, no segment starting with `.` or ending with `.lock`, never `refs/` and never the
+/// runs' own `codex/kordlet/` branches.
+pub fn idea_prefix_ok(prefix: &str) -> bool {
+    let Some(body) = prefix.strip_suffix('/') else {
+        return false;
+    };
+    (1..=IDEA_PREFIX_MAX).contains(&prefix.len())
+        && !prefix.starts_with("refs/")
+        && !prefix.starts_with("codex/kordlet/")
+        && !prefix.contains("..")
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+        && body
+            .split('/')
+            .all(|seg| !seg.is_empty() && !seg.starts_with('.') && !seg.ends_with(".lock"))
+}
+
+/// An idea branch: a valid prefix and a slug of lowercase ASCII letters, digits and single `-` (at most
+/// [`IDEA_SLUG_MAX`] characters).
+pub fn idea_branch_ok(name: &str) -> bool {
+    let Some(at) = name.rfind('/') else {
+        return false;
+    };
+    let (prefix, slug) = name.split_at(at + 1);
+    idea_prefix_ok(prefix)
+        && (1..=IDEA_SLUG_MAX).contains(&slug.len())
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && !slug.contains("--")
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idea_branches_keep_to_the_prefix_and_slug_rules() {
+        for good in ["kordlet/", "ideas/team.a/", "a_b-c/"] {
+            assert!(idea_prefix_ok(good), "{good}");
+        }
+        for bad in [
+            "",
+            "/",
+            "kordlet",
+            "Kordlet/",
+            "refs/heads/",
+            "codex/kordlet/",
+            "a//",
+            "a/../",
+            ".a/",
+            "a.lock/",
+            "a b/",
+        ] {
+            assert!(!idea_prefix_ok(bad), "{bad}");
+        }
+        assert!(!idea_prefix_ok(&format!("{}/", "a".repeat(32))));
+        assert!(idea_branch_ok("kordlet/add-login-page"));
+        assert!(idea_branch_ok("ideas/team/add-login-2"));
+        for bad in [
+            "kordlet/",
+            "main",
+            "kordlet/Add",
+            "kordlet/-a",
+            "kordlet/a--b",
+            "refs/x/a",
+            "kordlet/a_b",
+        ] {
+            assert!(!idea_branch_ok(bad), "{bad}");
+        }
+        assert!(!idea_branch_ok(&format!("kordlet/{}", "a".repeat(57))));
+    }
 
     #[test]
     fn a_computer_use_request_is_validated_and_normalized() {

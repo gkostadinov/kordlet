@@ -16,7 +16,8 @@ use crate::entities::step::{self, Step};
 use crate::entities::worker::Worker;
 use crate::publication::state::{
     DomainSeams, MERGE_CAPABILITY, PR_OPEN_CAPABILITY, PULL_REQUEST_ONLY, PyError, Seams, bad, casefold, get,
-    get_or_empty, is_sha40, pull_request_only, py_eq, py_eq_opt, py_in, py_in_key, py_str, seconds, text, truthy_opt,
+    get_or_empty, idea_branch, idea_pull_request, is_sha40, opens_pull_request, pull_request_only, py_eq, py_eq_opt,
+    py_in, py_in_key, py_str, scope_names_destination, seconds, source_branch, text, truthy_opt,
 };
 use crate::sched::workspace::WorkspaceDecision;
 use crate::view::View;
@@ -383,17 +384,31 @@ pub fn authority_with(
     // and merges nothing. The run and its merge step must agree on that mode, and its destination is exactly that
     // branch, which need not be a merge branch: nothing is merged into it.
     let pr_only = pull_request_only(&r);
-    if pr_only != pull_request_only(&job) {
+    if pr_only != pull_request_only(&job) || idea_branch(&r) != idea_branch(&job) {
         return Err(outside());
     }
+    if idea_pull_request(&r) != idea_pull_request(&job) {
+        return Err(outside());
+    }
+    let merges = text(&r, "completion_action") == Some("merge");
     // IDEAS-01: a card of an idea publishes into its live idea branch by the owner's commit of the plan; that branch
     // is no merge branch and the card's own merge permission does not gate it.
-    let idea = !pr_only && crate::ideas::is_idea_branch_value(&p, &target);
+    let idea = !pr_only && idea_branch(&r) && crate::ideas::is_idea_branch_value(&p, &target);
     let destination_ok = if pr_only {
-        text(&r, "completion_action") == Some("merge")
-            && pull_request_base(&p, &r).is_some_and(|base| target.as_str() == Some(base.as_str()))
+        merges && pull_request_base(&p, &r).is_some_and(|base| target.as_str() == Some(base.as_str()))
+    } else if idea_branch(&r) {
+        // IDEAS-01: a card of an idea lands only in the branch of its own live idea.
+        merges && crate::idea_finish::of_run(view, &r).is_some_and(|i| target.as_str() == Some(i.branch()))
+    } else if idea_pull_request(&r) {
+        // IDEAS-01: the finish run opens its pull request from its idea branch into the idea's target; one GitHub
+        // merges on its own must go into an enrolled merge branch.
+        let auto_merge = get(&job, "pr_auto_merge") == Some(&Value::Bool(true));
+        merges
+            && crate::idea_finish::finish_of_run(view, &r)
+                .is_some_and(|i| target.as_str() == Some(i.target()) && source_branch(&r) == i.branch())
+            && (!auto_merge || py_in_key(&target, &p, "merge_branches").map_err(|_| outside())?)
     } else {
-        idea || py_in_key(&target, &p, "merge_branches").map_err(|_| outside())?
+        py_in_key(&target, &p, "merge_branches").map_err(|_| outside())?
     };
     if (terminal_merge != Value::Bool(true) && !idea)
         || get(&p, "merge_enabled") != Some(&Value::Bool(true))
@@ -520,12 +535,14 @@ pub fn authority_with(
         }
         // A pull request that merges nothing needs the worker's publication scope for the repository and policy; a
         // merge needs it for the destination branch too.
-        let in_scope = scope
-            .as_ref()
-            .is_some_and(|s| pr_only || py_in_key(&target, s, "branches").unwrap_or(false));
+        // IDEAS-01: so does a landing in an idea branch, and an idea pull request GitHub does not merge on its own.
+        let in_scope = scope.as_ref().is_some_and(|s| {
+            pr_only || !scope_names_destination(&job) || py_in_key(&target, s, "branches").unwrap_or(false)
+        });
         // PR-OPEN-CAPABILITY-01: a pull request that merges nothing needs a worker that implements that mode.
+        let opens = opens_pull_request(&job, &r);
         let capable = py_in_key(&json!(MERGE_CAPABILITY), &worker_doc, "capabilities").unwrap_or(false)
-            && (!pr_only || py_in_key(&json!(PR_OPEN_CAPABILITY), &worker_doc, "capabilities").unwrap_or(false));
+            && (!opens || py_in_key(&json!(PR_OPEN_CAPABILITY), &worker_doc, "capabilities").unwrap_or(false));
         if !in_scope || !capable {
             return false;
         }

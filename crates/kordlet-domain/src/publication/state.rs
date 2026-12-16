@@ -98,9 +98,12 @@ pub fn publication_branch_ok(name: &str) -> bool {
 /// PR-BRANCH-NAME-01: the source branch of a run's pull request: the readable name the run stores
 /// ([`PUBLICATION_BRANCH_KEY`]), else `codex/kordlet/<run id>`, which every run that published before it had a stored
 /// name used, so a publication in flight still finds its pull request.
+///
+/// IDEAS-01: the finish run of an idea ([`IDEA_PULL_REQUEST`]) publishes from its idea branch, whatever its prefix.
 pub fn source_branch(run: &Value) -> String {
     match get(run, PUBLICATION_BRANCH_KEY).and_then(Value::as_str) {
         Some(name) if publication_branch_ok(name) => name.to_string(),
+        Some(name) if idea_pull_request(run) && kordlet_types::link::idea_branch_ok(name) => name.to_string(),
         _ => format!(
             "{SOURCE_BRANCH_PREFIX}{}",
             py_str(get(run, "id").unwrap_or(&Value::Null))
@@ -111,6 +114,35 @@ pub fn source_branch(run: &Value) -> String {
 /// EMPTY-TARGET-PR-01: whether a run or merge step publishes in [`PULL_REQUEST_ONLY`] mode.
 pub fn pull_request_only(doc: &Value) -> bool {
     get(doc, PUBLISH_MODE_KEY).and_then(Value::as_str) == Some(PULL_REQUEST_ONLY)
+}
+
+/// IDEAS-01: the publish mode of a card of an idea: its tested work goes straight into the idea branch.
+pub const IDEA_BRANCH: &str = kordlet_types::link::PUBLISH_IDEA_BRANCH;
+/// IDEAS-01: the publish mode of an idea's finish card: the idea branch and one pull request into the idea's target.
+pub const IDEA_PULL_REQUEST: &str = kordlet_types::link::PUBLISH_IDEA_PULL_REQUEST;
+
+/// IDEAS-01: whether a run or merge step publishes into an idea branch ([`IDEA_BRANCH`]).
+pub fn idea_branch(doc: &Value) -> bool {
+    get(doc, PUBLISH_MODE_KEY).and_then(Value::as_str) == Some(IDEA_BRANCH)
+}
+
+/// IDEAS-01: whether a run or merge step opens an idea's pull request ([`IDEA_PULL_REQUEST`]).
+pub fn idea_pull_request(doc: &Value) -> bool {
+    get(doc, PUBLISH_MODE_KEY).and_then(Value::as_str) == Some(IDEA_PULL_REQUEST)
+}
+
+/// IDEAS-01: whether an idea's merge step needs its publisher's scope to list the destination branch. A landing in an
+/// idea branch, and an idea pull request GitHub does not auto-merge, merge nothing into an enrolled branch: the
+/// repository's scope is enough and the publication authority checks the destination.
+pub fn scope_names_destination(job: &Value) -> bool {
+    let auto_merge = get(job, "pr_auto_merge") == Some(&Value::Bool(true));
+    !(idea_branch(job) || (idea_pull_request(job) && !auto_merge))
+}
+
+/// IDEAS-01: whether a merge step opens a pull request without merging it itself, so its publisher must implement
+/// that ([`PR_OPEN_CAPABILITY`]).
+pub fn opens_pull_request(job: &Value, run: &Value) -> bool {
+    pull_request_only(job) || pull_request_only(run) || idea_pull_request(job) || idea_pull_request(run)
 }
 
 /// The poll counters of a step: the volatile row, else the imported v1 document's `publication_polling`, else
@@ -658,6 +690,24 @@ pub fn verify_bundle_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // IDEAS-01: an idea's merge steps publish from the idea branch and need only the repository's scope unless GitHub
+    // merges on its own; an idea pull request needs a worker that opens pull requests.
+    #[test]
+    fn idea_modes_name_their_source_scope_and_capability() {
+        let finish = json!({"id": "run-1", "publish_mode": "idea_pull_request", "publication_branch": "ideas/x/add-a"});
+        assert_eq!(source_branch(&finish), "ideas/x/add-a");
+        let plain = json!({"id": "run-1", "publication_branch": "ideas/x/add-a"});
+        assert_eq!(source_branch(&plain), "codex/kordlet/run-1");
+        let landing = json!({"publish_mode": "idea_branch"});
+        assert!(idea_branch(&landing) && !scope_names_destination(&landing));
+        assert!(!opens_pull_request(&landing, &landing));
+        let opened = json!({"publish_mode": "idea_pull_request", "pr_auto_merge": false});
+        assert!(!scope_names_destination(&opened) && opens_pull_request(&opened, &json!({})));
+        let merging = json!({"publish_mode": "idea_pull_request", "pr_auto_merge": true});
+        assert!(scope_names_destination(&merging));
+        assert!(scope_names_destination(&json!({})) && !opens_pull_request(&json!({}), &json!({})));
+    }
 
     // PR-BRANCH-NAME-01: a run's stored readable branch is its pull request's source; without one, or with one that is
     // not a readable `kordlet/` name, the source is `codex/kordlet/<run id>` as before.

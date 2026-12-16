@@ -669,6 +669,10 @@ pub(crate) mod fixtures {
             if let Some(request) = lane.get(kordlet_types::link::COMPUTER_USE_REQUEST_KEY) {
                 run["computer_use_request"] = request.clone();
             }
+            // As `pipeline::submit`: the branch the run starts from when it is not its target.
+            if let Some(branch) = lane.get(crate::idea_finish::SOURCE_BRANCH_KEY) {
+                run[crate::idea_finish::SOURCE_BRANCH_KEY] = branch.clone();
+            }
             let mut events = vec![fields_set(
                 crate::entities::run::KIND,
                 &run_id,

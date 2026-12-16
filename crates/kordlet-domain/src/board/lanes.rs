@@ -435,15 +435,27 @@ fn review(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) 
     // The lane review is rendered from the card's kit (`PromptKey::LaneReview`), so a kit variant reaches it and its
     // claim records the kit; the builtin kit renders v1's text byte for byte.
     let steps = work.steps_of_run(run_id);
+    // IDEAS-01: the finish review sees the whole idea and writes its pull request's title and description.
+    let finish = crate::idea_finish::finish_of_run(&work.view(), &Value::Object(run.clone()));
     let (prompt, kit_executor) = work.seam(|c| {
         let vars = completion::lane_review_vars(c, &run, &steps, &harness);
         let (rendered, marker) =
             crate::prompts::render_step_marked(c, &run, &harness, &crate::prompts::PromptVars::LaneReview(vars));
-        (rendered.text, marker)
+        let mut prompt = rendered.text;
+        if let Some(idea) = &finish {
+            let fragment = crate::idea_finish::kit_fragment(c);
+            prompt.push_str("\n\n");
+            prompt.push_str(&crate::idea_finish::review_context(c.view, idea, fragment.as_deref()));
+        }
+        (prompt, marker)
     });
     let tested = text(&run, "tested_job_id").unwrap_or_default().to_string();
     let typed = Run::from_v1(&Value::Object(run.clone())).map_err(|_| Rejection::NotFound)?;
-    let approved = seams.carried_review(&work.view(), work.ctx.config, &typed);
+    let approved = if finish.is_some() {
+        None
+    } else {
+        seams.carried_review(&work.view(), work.ctx.config, &typed)
+    };
     let opts = StepOptions {
         harness: Some(harness),
         depends_on: vec![tested],
@@ -488,6 +500,12 @@ fn review(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) 
         opts.role_route = Some(routed.record);
     }
     let mut job = queue(seams, work, &run, "review", &prompt, opts)?;
+    if finish.is_some() {
+        job.insert(
+            crate::idea_finish::REVIEW_OUTPUT_KEY.to_string(),
+            json!(crate::idea_finish::REVIEW_OUTPUT_PULL_REQUEST),
+        );
+    }
     assign(work, &mut job, card, true);
     state(
         work,
@@ -516,8 +534,22 @@ fn merge(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -
     } else {
         card.get("target_branch").cloned().unwrap_or(Value::Null)
     };
+    // IDEAS-01: a card of an idea lands in its idea branch without a pull request; the idea's finish run publishes
+    // from the idea branch with one pull request into the idea's target.
+    let run_value = Value::Object(run.clone());
+    let landing = crate::idea_finish::of_card(&work.view(), &Value::Object(card.clone())).filter(|_| !pr_only);
+    let finish = crate::idea_finish::finish_of_run(&work.view(), &run_value).filter(|_| !pr_only);
+    let mode = match (&landing, &finish) {
+        (Some(_), _) => Some(crate::publication::state::IDEA_BRANCH),
+        (None, Some(_)) => Some(crate::publication::state::IDEA_PULL_REQUEST),
+        _ => None,
+    };
     // PR-BRANCH-NAME-01: the readable branch the run publishes from, named once and kept for its retries.
-    let branch = publication_branch(work, &run, card);
+    let branch = match (&landing, &finish) {
+        (Some(_), _) => None,
+        (None, Some(idea)) => Some(idea.branch().to_string()),
+        _ => publication_branch(work, &run, card),
+    };
     let review_job = text(&run, "review_job_id").unwrap_or_default().to_string();
     let mut job = queue(
         seams,
@@ -526,13 +558,38 @@ fn merge(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -
         "merge",
         MERGE_PROMPT,
         StepOptions {
-            depends_on: vec![review_job],
+            depends_on: vec![review_job.clone()],
             ..StepOptions::default()
         },
     )?;
     job.insert("target_branch".to_string(), target.clone());
     if pr_only {
         job.insert(PUBLISH_MODE_KEY.to_string(), json!(PULL_REQUEST_ONLY));
+    }
+    if let Some(mode) = mode {
+        job.insert(PUBLISH_MODE_KEY.to_string(), json!(mode));
+    }
+    if let Some(idea) = &finish {
+        let verdict = work
+            .view()
+            .step(&review_job)
+            .and_then(|s| s.to_v1().get("result").and_then(Value::as_object).cloned())
+            .and_then(|result| seams.structured(&result).ok())
+            .unwrap_or_default();
+        job.insert(
+            crate::idea_finish::PULL_REQUEST_KEY.to_string(),
+            crate::idea_finish::pull_request_text(&verdict, card, idea),
+        );
+        job.insert(crate::idea_finish::AUTO_MERGE_KEY.to_string(), json!(idea.auto_merge()));
+        job.insert("ci_autofix".to_string(), json!(idea.ci_autofix()));
+        // The idea branch head the push may replace: the run's own base, or for a CI repair of the finish run the
+        // head its original pushed.
+        let root = text(&run, "ci_recovery_root_run_id").and_then(|id| work.run(id));
+        let lease = match root {
+            Some(root) => root.get("verified_commit").cloned(),
+            None => run.get("base_commit").cloned(),
+        };
+        job.insert(crate::idea_finish::LEASE_KEY.to_string(), lease.unwrap_or(Value::Null));
     }
     if let Some(branch) = &branch {
         job.insert(PUBLICATION_BRANCH_KEY.to_string(), json!(branch));
@@ -552,6 +609,8 @@ fn merge(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -
     set.insert("requested_lane".to_string(), json!("done"));
     if pr_only {
         set.insert(PUBLISH_MODE_KEY.to_string(), json!(PULL_REQUEST_ONLY));
+    } else if let Some(mode) = mode {
+        set.insert(PUBLISH_MODE_KEY.to_string(), json!(mode));
     } else if run.contains_key(PUBLISH_MODE_KEY) {
         set.insert(PUBLISH_MODE_KEY.to_string(), Value::Null);
     }
@@ -562,6 +621,10 @@ fn merge(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -
     let summary = match (&branch, pr_only) {
         (Some(branch), true) => format!("Opening a pull request from {branch} into {label}; nothing will be merged"),
         (None, true) => format!("Opening a pull request into {label}; nothing will be merged"),
+        _ if landing.is_some() => format!("Landing the verified card in the idea branch {label}"),
+        (Some(branch), false) if finish.is_some() => {
+            format!("Opening the idea's pull request from {branch} into {label}")
+        }
         _ => format!("Merging the verified card into {label}"),
     };
     state(work, run_id, set, "merging", &summary, Some("review"))?;
@@ -875,6 +938,13 @@ fn to_plan(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str, before: Do
             kordlet_types::link::COMPUTER_USE_REQUEST_KEY.to_string(),
             request.to_json(),
         );
+    }
+    // IDEAS-01: a card that starts from another branch than its target (an idea's finish card) says which.
+    if let (Some(branch), Some(context)) = (
+        card.get(crate::idea_finish::SOURCE_BRANCH_KEY).filter(|b| truthy(b)),
+        lane_context.as_object_mut(),
+    ) {
+        context.insert(crate::idea_finish::SOURCE_BRANCH_KEY.to_string(), branch.clone());
     }
     // `WorkflowTemplates`: a templated card's run is on its template (a card without one has v1's lane context).
     if let (Some(id), Some(context)) = (
@@ -1207,9 +1277,21 @@ fn advance(seams: &dyn Seams, work: &mut Work<'_, '_>, run: &Doc, job: &Doc, str
                 .unwrap_or_else(|| json!({}));
             let verified = work.run(&run_id).and_then(|r| r.get("verified_commit").cloned());
             let current = work.run(&run_id).ok_or(Rejection::NotFound)?;
-            if crate::publication::state::pull_request_only(&Value::Object(current.clone())) {
+            let current_value = Value::Object(current.clone());
+            if crate::publication::state::pull_request_only(&current_value) {
                 return pull_request_opened(seams, work, &run_id, &card_id, job, &project, &current, proof);
             }
+            // IDEAS-01: the finish run's pull request, and a card landing in its idea branch.
+            if crate::publication::state::idea_pull_request(&current_value)
+                && let Some(idea) = crate::idea_finish::finish_of_run(&work.view(), &current_value)
+            {
+                return crate::idea_finish::pull_request_result(
+                    seams, work, &idea, &run_id, &card_id, job, &project, proof,
+                );
+            }
+            let landing = crate::idea_finish::of_run(&work.view(), &current_value)
+                .filter(|_| crate::publication::state::idea_branch(&current_value));
+            let landed_proof = proof.clone();
             let exact = proof.get("merged") == Some(&json!(true))
                 && same(proof.get("target_branch"), card.get("target_branch"))
                 && same(proof.get("head"), verified.as_ref());
@@ -1254,6 +1336,9 @@ fn advance(seams: &dyn Seams, work: &mut Work<'_, '_>, run: &Doc, job: &Doc, str
                 evidence.insert("completed_at".to_string(), json!(now_text(work.now())));
                 let summary = format!("Verified source merged into {}", target.as_str().unwrap_or_default());
                 attempt(work, |w| completion::complete(seams, w, &run_id, &summary, evidence))?;
+                if let Some(idea) = landing {
+                    attempt(work, |w| crate::idea_finish::landed(seams, w, &idea, &landed_proof))?;
+                }
             }
         }
         "deploy" => {

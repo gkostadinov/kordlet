@@ -88,6 +88,12 @@ pub const FRAGMENTS: &[(&str, &str, &[&str])] = &[
     ("card_review", "frame", &["brief", "idea"]),
     ("publication", "destination", &["idea"]),
     ("publication", "follow_up_suffix", &["text"]),
+    // IDEAS-01: what an idea's finish review is told besides the lane review.
+    (
+        "idea_finish",
+        "review",
+        &["branch", "target", "plan", "contracts", "cards"],
+    ),
 ];
 
 /// The path of a workflow's fragments file.

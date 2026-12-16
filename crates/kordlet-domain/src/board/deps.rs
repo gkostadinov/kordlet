@@ -154,7 +154,9 @@ pub(crate) fn select_source(project: &Doc, run: &Doc) -> Result<Option<Doc>, Rej
         validate_context(project, previous)?;
         return Ok(Some(doc_of(previous.clone())));
     }
-    let chosen = match run.get("target_branch").filter(|v| truthy(v)) {
+    // IDEAS-01: a run that starts from another branch than its target (an idea's finish card) names it.
+    let named = run.get(crate::idea_finish::SOURCE_BRANCH_KEY).filter(|v| truthy(v));
+    let chosen = match named.or_else(|| run.get("target_branch").filter(|v| truthy(v))) {
         Some(value) => Some(branch_value(value)?),
         None => default,
     };

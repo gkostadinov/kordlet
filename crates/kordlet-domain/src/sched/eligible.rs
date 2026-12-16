@@ -477,17 +477,18 @@ impl<'a> Pool<'a> {
             let scope = publication_scope(w, field(&policy, "github_repo"), policy_name.as_str());
             // EMPTY-TARGET-PR-01: a step that only opens a pull request merges into nothing, so the worker's scope
             // for the repository and policy is enough; the run's publication authority checks its destination.
+            // IDEAS-01: as are a landing in an idea branch and an idea pull request GitHub does not merge on its own.
             let pr_only = crate::publication::state::pull_request_only(job)
                 && crate::publication::state::pull_request_only(&self.run);
+            let any_branch = pr_only || !crate::publication::state::scope_names_destination(job);
             let allowed =
-                scope.is_some_and(|s| pr_only || contains(field(&s, "branches"), field(job, "target_branch")));
+                scope.is_some_and(|s| any_branch || contains(field(&s, "branches"), field(job, "target_branch")));
             if !allowed {
                 return Err("the worker has no publication scope for this repository and branch".to_string());
             }
             // PR-OPEN-CAPABILITY-01: a step or run that only opens a pull request goes only to a worker that
             // implements that mode; an older one would ignore the mode and merge.
-            let opens_only = crate::publication::state::pull_request_only(job)
-                || crate::publication::state::pull_request_only(&self.run);
+            let opens_only = crate::publication::state::opens_pull_request(job, &self.run);
             if opens_only && !strs(field(w, "capabilities")).contains(&PR_OPEN_CAPABILITY) {
                 return Err("the worker cannot open a pull request without merging".to_string());
             }

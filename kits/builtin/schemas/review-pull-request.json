@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "approved": {
+      "type": "boolean"
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 12000
+    },
+    "pr_title": {
+      "type": "string",
+      "maxLength": 200
+    },
+    "pr_body": {
+      "type": "string",
+      "maxLength": 16000
+    }
+  },
+  "required": [
+    "approved",
+    "summary",
+    "pr_title",
+    "pr_body"
+  ]
+}
