@@ -980,6 +980,38 @@ pub(crate) struct ChildRequest {
     pub target_branch: Value,
 }
 
+/// PR-ONLY-LINEAGE-01: the target branch of a linked task that brings `parent`'s change up to date or repairs it.
+/// A run that only opens a pull request has no target of its own (its card's was empty), so its linked task has
+/// none either and opens a pull request too; any other run's linked task merges into `target`.
+pub(crate) fn lineage_target(parent: &Value, target: &Value) -> Value {
+    if crate::publication::state::pull_request_only(parent) {
+        Value::Null
+    } else {
+        target.clone()
+    }
+}
+
+/// PR-ONLY-LINEAGE-01: a linked task of a run that only opens a pull request publishes from the same readable
+/// branch, so the pull request the owner gets is the one the original would have opened (nothing was pushed when
+/// its destination moved) rather than a second branch of the same change.
+pub(crate) fn keep_publication_branch(parent: &Value, child: &mut Value) {
+    if !crate::publication::state::pull_request_only(parent) {
+        return;
+    }
+    let key = crate::publication::state::PUBLICATION_BRANCH_KEY;
+    if let Some(name) = gs(parent, key).filter(|n| crate::publication::state::publication_branch_ok(n)) {
+        update(child, json!({key: name}));
+    }
+}
+
+/// Whether a linked task completed by opening its pull request for a run that only opens one: the lineage's
+/// completion is then a pull request, never a merge.
+fn opened_pull_request(root: &Value, child: &Value) -> bool {
+    crate::publication::state::pull_request_only(root)
+        && crate::publication::state::pull_request_only(child)
+        && gs(g(child, "completion"), "action") == Some("pull_request")
+}
+
 /// v1 `followups.create_child(c, parent, request, context, **spec)` as publication's merge and task follow-ups call
 /// it (`publication.py:231-234`): the child run, card and planner, and the events that create them.
 ///
@@ -1840,7 +1872,7 @@ pub fn handle_failure_with(
             seed_mode: "integration",
             external_plan: Some(plan),
             completion_action: g(&run_doc, "completion_action").clone(),
-            target_branch: g(&failure, "target_branch").clone(),
+            target_branch: lineage_target(&run_doc, g(&failure, "target_branch")),
         },
     )?;
     let child_id = gs(&action, "run_id").unwrap_or_default().to_string();
@@ -1850,6 +1882,7 @@ pub fn handle_failure_with(
         json!({"ci_autofix": true, "ci_repair": true, "ci_recovery_root_run_id": root_id,
                "ci_recovery_root_card_id": g(&root, "card_id"), "publication_requested": true}),
     );
+    keep_publication_branch(&run_doc, &mut child);
     if let Some(Value::Object(cont)) = child.get_mut("continuation") {
         cont.insert("action_kind".into(), json!("ci_repair"));
     }
@@ -1937,11 +1970,19 @@ fn verified_completion(
     state: &Value,
 ) -> Result<(Value, Value), Rejection> {
     let completion = g(child, "completion");
+    // PR-ONLY-LINEAGE-01: the linked task of a run that only opens a pull request completes by opening it, and only
+    // so: a merge never completes such a run, nor a pull request one that merges.
+    let opened = opened_pull_request(root, child);
+    let action_ok = if crate::publication::state::pull_request_only(root) {
+        opened
+    } else {
+        matches!(gs(completion, "action"), Some("merge" | "deploy"))
+    };
     if !entry_run_ids(state).contains(g(child, "id"))
         || g(child, "ci_recovery_root_run_id") != g(root, "id")
         || g(child, "project") != g(root, "project")
         || gs(child, "status") != Some("completed")
-        || !matches!(gs(completion, "action"), Some("merge" | "deploy"))
+        || !action_ok
         || g(child, "target_branch") != g(root, "target_branch")
     {
         return Err(value_error("CI completion is outside the trusted task lineage"));
@@ -1954,17 +1995,29 @@ fn verified_completion(
     let empty = json!({});
     let merge_doc = merge.as_ref().unwrap_or(&empty);
     let proof = g(g(g(merge_doc, "result"), "data"), "merge").clone();
-    let proven = merge.as_ref().is_some_and(|m| {
+    let ran = merge.as_ref().is_some_and(|m| {
         g(m, "run_id") == g(child, "id")
             && g(m, "project") == g(child, "project")
             && gs(m, "status") == Some("succeeded")
             && is_true(g(g(m, "result"), "ok"))
-    }) && is_true(g(&proof, "merged"))
-        && g(&proof, "head") == g(&source, "head")
-        && g(&proof, "target_branch") == g(child, "target_branch")
-        && is_sha(g(&proof, "merge_commit"))
-        && is_sha(g(&proof, "tree"))
-        && merge_proof_verified(&project, &proof);
+    });
+    let proven = ran
+        && if opened {
+            crate::publication::authority::pull_request_proof_verified(
+                &project,
+                &proof,
+                gs(child, "target_branch").unwrap_or_default(),
+                gs(&source, "head").unwrap_or_default(),
+                &crate::publication::state::source_branch(child),
+            )
+        } else {
+            is_true(g(&proof, "merged"))
+                && g(&proof, "head") == g(&source, "head")
+                && g(&proof, "target_branch") == g(child, "target_branch")
+                && is_sha(g(&proof, "merge_commit"))
+                && is_sha(g(&proof, "tree"))
+                && merge_proof_verified(&project, &proof)
+        };
     if !proven {
         return Err(value_error("CI replacement lacks its exact GitHub merge proof"));
     }
@@ -2022,6 +2075,7 @@ fn finalize(work: &mut Work<'_, '_>, root: &Value, child: &Value, state: &mut Va
     }
     let updating = gs(child, "recovery_kind") == Some("destination_update");
     let kind = if updating { "destination_update" } else { "ci_repair" };
+    let opened = opened_pull_request(root, child);
     let child_completion = g(child, "completion");
     let now = work.now_text();
     let target = gs(child, "target_branch").unwrap_or_default().to_string();
@@ -2035,17 +2089,37 @@ fn finalize(work: &mut Work<'_, '_>, root: &Value, child: &Value, state: &mut Va
             json!({"deploy_job_id": g(child_completion, "deploy_job_id")}),
         );
     }
-    let summary = if updating {
-        format!("The change was brought up to date with {target}, passed fresh tests and review, and merged")
-    } else {
-        "CI was repaired and the replacement passed trusted tests, independent review and normal publication".into()
+    if opened {
+        // PR-ONLY-LINEAGE-01: the original is Done with the pull request its linked task opened; nothing merged.
+        update(
+            &mut completion,
+            json!({"source_branch": g(&proof, "source_branch"), "pr_number": g(&proof, "pr_number"),
+                   "pr_url": g(&proof, "pr_url"), "merged": false}),
+        );
+    }
+    let summary = match (opened, updating) {
+        (true, true) => format!(
+            "The change was brought up to date with {target}, passed fresh tests and review, and pull request #{} was opened; nothing was merged",
+            crate::publication::state::py_str(g(&proof, "pr_number"))
+        ),
+        (true, false) => format!(
+            "CI was repaired, the replacement passed trusted tests and independent review, and pull request #{} was opened; nothing was merged",
+            crate::publication::state::py_str(g(&proof, "pr_number"))
+        ),
+        (false, true) => {
+            format!("The change was brought up to date with {target}, passed fresh tests and review, and merged")
+        }
+        (false, false) => {
+            "CI was repaired and the replacement passed trusted tests, independent review and normal publication".into()
+        }
     };
     let root_id = gs(root, "id").unwrap_or_default().to_string();
     let mut current = work.run(&root_id).unwrap_or_else(|| root.clone());
+    let published = if opened { "pull_request_opened" } else { "merged" };
     update(
         &mut current,
         json!({"completion": completion, "status": "completed", "summary": summary, "updated_at": now,
-               "publication": {"status": "merged", "target_branch": g(child, "target_branch"), "source_head": g(root, "verified_commit"),
+               "publication": {"status": published, "target_branch": g(child, "target_branch"), "source_head": g(root, "verified_commit"),
                                "integrated_head": g(&source, "head"), "run_id": g(child, "id"), "pr_url": g(&proof, "pr_url")}}),
     );
     update(state, json!({"completed_run_id": g(child, "id")}));
@@ -2102,10 +2176,17 @@ fn finalize(work: &mut Work<'_, '_>, root: &Value, child: &Value, state: &mut Va
                 work.put(STEP, &job);
             }
         }
-        let text = format!(
-            "Superseded: the linked task {} merged this change into {target}",
-            gs(child, "id").unwrap_or_default()
-        );
+        let text = if opened {
+            format!(
+                "Superseded: the linked task {} opened the pull request of this change into {target}",
+                gs(child, "id").unwrap_or_default()
+            )
+        } else {
+            format!(
+                "Superseded: the linked task {} merged this change into {target}",
+                gs(child, "id").unwrap_or_default()
+            )
+        };
         let mut progress = match g(&other, "ci_recovery") {
             v @ Value::Object(_) => v.clone(),
             _ => json!({}),
@@ -3633,6 +3714,91 @@ mod tests {
         assert_eq!(source["head"], json!(F));
         assert_eq!(source["source_run_id"], json!("run-c"));
         assert!(tick_world(&mut world).is_empty(), "a completed lineage is left alone");
+    }
+
+    /// The linked task of a run that only opens a pull request, which opened its pull request.
+    fn opened_child(world: &mut World, id: &str) {
+        merged_child(world, id, Some("destination_update"));
+        world.patch(
+            "run",
+            id,
+            json!({"publish_mode": "pull_request_only", "publication_branch": "kordlet/original-task",
+                   "completion": {"action": "pull_request", "merge_job_id": format!("{id}-merge"), "head": F,
+                                  "merged": false, "pr_number": 18}}),
+        );
+        world.patch(
+            "step",
+            &format!("{id}-merge"),
+            json!({"publish_mode": "pull_request_only",
+                   "result": {"ok": true, "data": {"commands": [{"argv": ["@adapter:github-merge"], "returncode": 0}],
+                       "merge": {"pull_request_opened": true, "merged": false, "method": "pull_request_only",
+                                 "head": F, "target_branch": "release", "source_branch": "kordlet/original-task",
+                                 "pr_number": 18, "pr_url": "https://github.com/owner/repo/pull/18",
+                                 "verified_via": "github_api"}}}}),
+        );
+    }
+
+    // PR-ONLY-LINEAGE-01: the original of a run that only opens a pull request is Done through the pull request its
+    // linked task opened, which says nothing was merged; a pull request never completes an original that merges, and a
+    // merge never completes an original that only opens a pull request.
+    #[test]
+    fn a_pull_request_opened_by_a_linked_task_completes_the_original_without_a_merge() {
+        let lineage = |world: &mut World| {
+            world.setting(
+                "ci_recovery:run-root",
+                json!({"updates": 1, "entries": [{"run_id": "run-c"}], "active_run_id": "run-c"}),
+            );
+        };
+        let mut world = World::new();
+        world.patch("run", "run-root", json!({"publish_mode": "pull_request_only"}));
+        opened_child(&mut world, "run-c");
+        lineage(&mut world);
+        tick_world(&mut world);
+        let root = world.run("run-root");
+        assert_eq!(root["status"], json!("completed"), "{root}");
+        assert_eq!(root["completion"]["action"], json!("pull_request"));
+        assert_eq!(root["completion"]["merged"], json!(false));
+        assert_eq!(root["completion"]["pr_number"], json!(18));
+        assert_eq!(
+            root["completion"]["pr_url"],
+            json!("https://github.com/owner/repo/pull/18")
+        );
+        assert_eq!(root["completion"]["source_branch"], json!("kordlet/original-task"));
+        assert_eq!(root["completion"]["via_run_id"], json!("run-c"));
+        assert_eq!(root["publication"]["status"], json!("pull_request_opened"));
+        assert_eq!(
+            root["summary"],
+            json!(
+                "The change was brought up to date with release, passed fresh tests and review, and pull request #18 was opened; nothing was merged"
+            )
+        );
+        assert_eq!(world.card("card-root")["lane"], json!("done"));
+        assert_eq!(world.card("card-root")["completion"]["action"], json!("pull_request"));
+        // An original that merges is not completed by a pull request.
+        let mut world = World::new();
+        opened_child(&mut world, "run-c");
+        lineage(&mut world);
+        tick_world(&mut world);
+        assert_eq!(world.run("run-root").get("completion"), None);
+        assert_eq!(
+            world.run("run-root")["ci_recovery"]["reason_code"],
+            json!("ci_completion_unverified")
+        );
+        // An original that only opens a pull request is not completed by a merge.
+        let mut world = World::new();
+        world.patch("run", "run-root", json!({"publish_mode": "pull_request_only"}));
+        merged_child(&mut world, "run-c", Some("destination_update"));
+        lineage(&mut world);
+        tick_world(&mut world);
+        assert_eq!(world.run("run-root").get("completion"), None);
+        // A pull request from another branch does not complete it either.
+        let mut world = World::new();
+        world.patch("run", "run-root", json!({"publish_mode": "pull_request_only"}));
+        opened_child(&mut world, "run-c");
+        world.patch("run", "run-c", json!({"publication_branch": "kordlet/other-task"}));
+        lineage(&mut world);
+        tick_world(&mut world);
+        assert_eq!(world.run("run-root").get("completion"), None);
     }
 
     #[test]

@@ -1,0 +1,8 @@
+# Rust tests added by work package PR-ONLY-LINEAGE-01 (a run that only opens a pull request keeps that mode in its
+# linked tasks: the task that brings a moved destination up to date has no target and opens its pull request from the
+# same branch, the original is Done through that pull request and never through a merge, and a chat follow-up of such
+# a run opens a pull request instead of merging), per crate.
+package = "PR-ONLY-LINEAGE-01"
+
+[added]
+kordlet-domain = 3

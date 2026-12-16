@@ -1538,11 +1538,7 @@ pub fn followup_execute(
         .get(parent.project())
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let task_publication = kind == "task"
-        && project.get("auto_merge") == Some(&json!(true))
-        && context.merge
-        && (parent_doc.get("target_branch").is_some_and(truthy)
-            || project.get("default_target_branch").is_some_and(truthy));
+    let task_publication = kind == "task" && task_publishes(&project, context, &parent_doc);
     let initial_ready = on_top(ctx, &events, |ctx| {
         followup_actions(ctx.view, ctx.config, &parent, Some(&context_v), ctx.now)
     })
@@ -1684,6 +1680,28 @@ pub fn followup_execute(
     Ok(decision)
 }
 
+/// Whether a follow-up task of `parent` is published into a target branch (a merge follow-up) rather than started
+/// as a plain linked task: the project merges automatically, the caller may merge, and there is a target.
+///
+/// PR-ONLY-LINEAGE-01: never after a parent that only opened a pull request. Its follow-up is a linked task that
+/// opens its own pull request too; the branch its parent's pull request went to is not a merge target.
+fn task_publishes(project: &Value, context: &ActionContext, parent: &Value) -> bool {
+    project.get("auto_merge") == Some(&json!(true))
+        && context.merge
+        && !crate::publication::state::pull_request_only(parent)
+        && (parent.get("target_branch").is_some_and(truthy) || project.get("default_target_branch").is_some_and(truthy))
+}
+
+/// The target branch of a plain linked task of `parent`: its parent's, or none after a parent that only opened a
+/// pull request (PR-ONLY-LINEAGE-01), so the linked task opens a pull request too instead of merging.
+fn linked_target(parent: &Value) -> String {
+    if crate::publication::state::pull_request_only(parent) {
+        String::new()
+    } else {
+        s(parent, "target_branch").to_string()
+    }
+}
+
 /// The plain linked task of v1 `execute` (`followups.py:371-380`): the exact verified source, the project's terminal
 /// action within the caller's authority, and the linked child run.
 fn start_linked_task(
@@ -1692,7 +1710,8 @@ fn start_linked_task(
     request: &Value,
     context: &ActionContext,
 ) -> Result<(Value, Vec<NewEvent>), Rejection> {
-    let doc = obj_of(parent.to_v1());
+    let doc_value = parent.to_v1();
+    let doc = obj_of(doc_value.clone());
     let source = crate::board::deps::verified_source(ctx.view, ctx.config, &doc)?;
     let project = crate::config::effective_project(ctx.view, ctx.config, parent.project())?.to_v1();
     let mut terminal = match project.get("completion_action").and_then(Value::as_str) {
@@ -1717,7 +1736,7 @@ fn start_linked_task(
         seed_mode: "snapshot".into(),
         external_plan: Value::Null,
         completion_action: terminal,
-        target_branch: s(&parent.to_v1(), "target_branch").to_string(),
+        target_branch: linked_target(&doc_value),
         source_base_commit: Value::Null,
     };
     crate::ci_recovery::create_child_from_spec(ctx, &spec)
@@ -1801,6 +1820,26 @@ pub fn history_question(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // PR-ONLY-LINEAGE-01: a follow-up task of a run that only opened a pull request is never published into the
+    // branch that pull request went to: it is a plain linked task without a target, which opens its own pull request;
+    // after a run that merged, a follow-up task still publishes into its target.
+    #[test]
+    fn a_follow_up_of_a_pull_request_only_run_opens_a_pull_request_too() {
+        let project = json!({"auto_merge": true, "default_target_branch": "main"});
+        let context = ActionContext {
+            merge: true,
+            ..ActionContext::default()
+        };
+        let merged = json!({"id": "run-1", "target_branch": "release"});
+        let opened = json!({"id": "run-2", "target_branch": "release", "publish_mode": "pull_request_only"});
+        assert!(task_publishes(&project, &context, &merged));
+        assert!(!task_publishes(&project, &context, &opened));
+        assert_eq!(linked_target(&merged), "release");
+        assert_eq!(linked_target(&opened), "");
+        let cannot_merge = ActionContext::default();
+        assert!(!task_publishes(&project, &cannot_merge, &merged));
+    }
 
     #[test]
     fn request_kind_reads_the_kind_or_the_merge_phrase() {

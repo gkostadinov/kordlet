@@ -352,6 +352,9 @@ fn moved_in(
     let title = format!("Bring the verified change up to date with {target}");
     let plan = one_task_plan(&title, "integrate-results", &title, &prompt, &harness);
     let deploy = is_true(g(g(&run, "terminal_permissions"), "deploy"));
+    // PR-ONLY-LINEAGE-01: a run that only opens a pull request is brought up to date by a linked task that, like it,
+    // has no target branch and opens its pull request from the same branch; it never merges.
+    let pull_request = crate::publication::state::pull_request_only(&run);
     let action = create_child(
         work,
         seams,
@@ -368,11 +371,12 @@ fn moved_in(
             seed_mode: "integration",
             external_plan: Some(plan),
             completion_action: g(&run, "completion_action").clone(),
-            target_branch: json!(target),
+            target_branch: ci_recovery::lineage_target(&run, &json!(target)),
         },
     )?;
     let child_id = gs(&action, "run_id").unwrap_or_default().to_string();
     let mut child = work.run(&child_id).ok_or(Rejection::NotFound)?;
+    ci_recovery::keep_publication_branch(&run, &mut child);
     let ci_autofix = get_or(&root_card, "ci_autofix", get_or(&root, "ci_autofix", &json!(true))).clone();
     let title_source = [g(&root, "publication_title"), g(&root_card, "title")]
         .into_iter()
@@ -414,9 +418,15 @@ fn moved_in(
         json!({"updates": updates, "entries": entries, "active_run_id": child_id}),
     );
     work.put_setting(&state_key(&root_id), state.clone());
-    let summary = format!(
-        "Tests and review passed, but {target} moved on before the merge. A linked task is bringing the change up to date; fresh tests and review run before it merges."
-    );
+    let summary = if pull_request {
+        format!(
+            "Tests and review passed, but {target} moved on before the pull request was opened. A linked task is bringing the change up to date; fresh tests and review run before it opens the pull request, and nothing is merged."
+        )
+    } else {
+        format!(
+            "Tests and review passed, but {target} moved on before the merge. A linked task is bringing the change up to date; fresh tests and review run before it merges."
+        )
+    };
     block(work, run_id, &summary);
     let mut message_action = action.clone();
     update(&mut message_action, json!({"kind": "merge", "status": "queued"}));
@@ -877,6 +887,48 @@ mod tests {
         );
         let created = world.view.docs_of(&crate::entities::run::KIND).count();
         assert_eq!(created, 2);
+    }
+
+    // PR-ONLY-LINEAGE-01: a run that only opens a pull request and found its destination moved is brought up to date
+    // by a linked task without a target branch, which therefore opens a pull request too, from the same readable
+    // branch; it is never turned into a merge into the moved branch.
+    #[test]
+    fn a_moved_pull_request_only_run_is_brought_up_to_date_by_a_task_that_only_opens_a_pull_request() {
+        let mut world = World::new();
+        world.patch(
+            "run",
+            "run-root",
+            json!({"publish_mode": "pull_request_only", "publication_branch": "kordlet/original-task"}),
+        );
+        world.patch("card", "card-root", json!({"target_branch": null}));
+        world.patch("step", "job-merge", json!({"publish_mode": "pull_request_only"}));
+        stopped_merge(&mut world, E, 1);
+        moved(&mut world, false);
+        let state = world.state("run-root");
+        let child_id = state["active_run_id"].as_str().unwrap().to_string();
+        let child = world.run(&child_id);
+        assert_eq!(child["recovery_kind"], json!("destination_update"));
+        assert!(child["target_branch"].is_null(), "{child}");
+        assert_eq!(child["publication_branch"], json!("kordlet/original-task"));
+        assert_eq!(child["source_context"]["branch"], json!("release"));
+        let card = world.card(child["card_id"].as_str().unwrap());
+        assert!(card["target_branch"].is_null(), "{card}");
+        assert_eq!(card["completion_action"], json!("merge"));
+        let root = world.run("run-root");
+        assert_eq!(
+            root["summary"],
+            json!(
+                "Tests and review passed, but release moved on before the pull request was opened. A linked task is bringing the change up to date; fresh tests and review run before it opens the pull request, and nothing is merged."
+            )
+        );
+        // A run that merges is still brought up to date into its target.
+        let mut world = World::new();
+        stopped_merge(&mut world, E, 1);
+        moved(&mut world, false);
+        let child_id = world.state("run-root")["active_run_id"].as_str().unwrap().to_string();
+        let child = world.run(&child_id);
+        assert_eq!(child["target_branch"], json!("release"));
+        assert!(child.get("publication_branch").is_none_or(Value::is_null));
     }
 
     fn entries(world: &mut World, slow: usize, quick: usize) -> Vec<Value> {
