@@ -246,6 +246,13 @@ pub fn handle_moved_with(
     owner: bool,
     seams: &Seams,
 ) -> Result<Vec<NewEvent>, Rejection> {
+    // IDEAS-01: an idea's finish run is brought up to date by starting its finish card again, never by applying its
+    // change (the target merged into the idea branch) onto the new target.
+    if crate::idea_finish::finish_of_run(ctx.view, &run.to_v1()).is_some() {
+        let mut work = crate::board::card::Work::new(ctx);
+        crate::idea_finish::destination_moved(&crate::board::completion::Live, &mut work, run.id())?;
+        return Ok(work.finish().events);
+    }
     let mut work = Work::new(ctx);
     moved_in(&mut work, run.id(), step.id(), moved, owner, seams)?;
     Ok(work.events)

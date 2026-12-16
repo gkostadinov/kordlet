@@ -62,7 +62,11 @@ The keys are v1's project keys; the reference lists every one.
 How a project publishes finished work (`publication`: its mode, the idea branch prefix, pull request auto-merge,
 auto-fix and subagents) is set from the hub's project settings or `POST /api/v1/projects/<id>`, not in this file;
 see [ideas](ideas.md#settings). A project defined only in this file publishes as its merge keys say
-(`completion_action`, `merge_enabled`, `auto_merge`, `ci_autofix`, ...), and its steps may use subagents.
+(`completion_action`, `merge_enabled`, `auto_merge`, `ci_autofix`, ...), and its steps may use subagents. In the
+`idea_branch` mode a card published on its own merges without the owner only by its effective `pr_auto_merge` (its
+brainstorm draft's, else the project's), not by `auto_merge` alone. The idea branch prefix follows one rule
+everywhere (`kordlet_types::link::idea_prefix_ok`); `codex/kordlet/` and segments starting with `.` or `-` are
+refused.
 
 `publication.subagents` (default `true`) lets every agent step of the project use its harness's own subagents; `false`
 turns them off for every run that does not set its own `subagents` ([ideas](ideas.md#subagents),

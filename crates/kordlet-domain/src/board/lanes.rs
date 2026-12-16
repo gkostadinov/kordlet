@@ -121,6 +121,8 @@ fn publication_branch(work: &Work<'_, '_>, run: &Doc, card: &Doc) -> Option<Stri
         }
         taken.extend(occupied_of(&other.doc));
     }
+    // IDEAS-01: an idea branch shares the `kordlet/` names; one a live idea holds, pushed or not, is never a run's.
+    taken.extend(crate::ideas::idea_branch_names(&view, project));
     let title = text(card, "title")
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| text(card, "description").unwrap_or_default());
@@ -537,7 +539,23 @@ fn merge(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -
     // IDEAS-01: a card of an idea lands in its idea branch without a pull request; the idea's finish run publishes
     // from the idea branch with one pull request into the idea's target.
     let run_value = Value::Object(run.clone());
-    let landing = crate::idea_finish::of_card(&work.view(), &Value::Object(card.clone())).filter(|_| !pr_only);
+    let card_value = Value::Object(card.clone());
+    // A finish card publishes only into its own live idea, and a card of an idea only while its idea takes it (not
+    // dropped, not once the idea is finishing): either stops here with the reason, never taking the per-card path.
+    let refusal = if crate::idea_finish::belongs_to_finish(&work.view(), &run_value, &card_value) {
+        crate::idea_finish::finish_of_run(&work.view(), &run_value)
+            .is_none()
+            .then(|| "The idea of this finish card is closed or merged, so nothing is published".to_string())
+    } else {
+        crate::idea_finish::landing_refusal(&work.view(), &card_value)
+    };
+    if let Some(reason) = refusal {
+        let typed = Run::from_v1(&run_value).map_err(|_| Rejection::NotFound)?;
+        let events = work.seam(|c| seams.finish_run(c, &typed, RunStatus::Blocked, &reason, None));
+        work.extend(events);
+        return Ok(());
+    }
+    let landing = crate::idea_finish::of_card(&work.view(), &card_value).filter(|_| !pr_only);
     let finish = crate::idea_finish::finish_of_run(&work.view(), &run_value).filter(|_| !pr_only);
     let mode = match (&landing, &finish) {
         (Some(_), _) => Some(crate::publication::state::IDEA_BRANCH),
@@ -568,6 +586,15 @@ fn merge(seams: &dyn Seams, work: &mut Work<'_, '_>, run_id: &str, card: &Doc) -
     }
     if let Some(mode) = mode {
         job.insert(PUBLISH_MODE_KEY.to_string(), json!(mode));
+    }
+    // IDEAS-01: the idea branch head the controller recorded (`null` before the first card lands): the worker lands
+    // only on a branch that is absent while it is `null`, or that descends from it, so a branch of another publication
+    // that took the name is never merged into.
+    if let Some(idea) = &landing {
+        job.insert(
+            crate::idea_finish::IDEA_HEAD_KEY.to_string(),
+            idea.head().map_or(Value::Null, |h| json!(h)),
+        );
     }
     if let Some(idea) = &finish {
         let verdict = work
@@ -766,6 +793,13 @@ pub fn pin_requirements(card: &Doc, requirements: &Doc, review: bool) -> Doc {
 /// v1 `BoardManager.move_card` (`board.py:657-744`).
 pub fn move_card(ctx: &mut Ctx<'_>, card_id: &str, body: &Map<String, Value>) -> Result<Decision, Rejection> {
     move_card_with(&Live, ctx, card_id, body)
+}
+
+/// IDEAS-01: starts a card again from Plan whatever lane its run left it in (an idea's finish card that is brought up
+/// to date again): its run, finished or not, is cancelled and archived and a new lane run is submitted.
+pub(crate) fn restart_from_plan(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str) -> Result<(), Rejection> {
+    let before = public_of(work, card_id)?;
+    to_plan(seams, work, card_id, before)
 }
 
 fn public_of(work: &Work<'_, '_>, card_id: &str) -> Result<Doc, Rejection> {
@@ -1281,20 +1315,26 @@ fn advance(seams: &dyn Seams, work: &mut Work<'_, '_>, run: &Doc, job: &Doc, str
             if crate::publication::state::pull_request_only(&current_value) {
                 return pull_request_opened(seams, work, &run_id, &card_id, job, &project, &current, proof);
             }
-            // IDEAS-01: the finish run's pull request, and a card landing in its idea branch.
+            // IDEAS-01: the finish run's pull request (its idea live or not: a finish card never takes the per-card
+            // path), and a card landing in its idea branch.
             if crate::publication::state::idea_pull_request(&current_value)
-                && let Some(idea) = crate::idea_finish::finish_of_run(&work.view(), &current_value)
+                || crate::idea_finish::belongs_to_finish(&work.view(), &current_value, &Value::Object(card.clone()))
             {
-                return crate::idea_finish::pull_request_result(
-                    seams, work, &idea, &run_id, &card_id, job, &project, proof,
-                );
+                return crate::idea_finish::finish_result(seams, work, &run_id, &card_id, job, &project, proof);
             }
             let landing = crate::idea_finish::of_run(&work.view(), &current_value)
                 .filter(|_| crate::publication::state::idea_branch(&current_value));
             let landed_proof = proof.clone();
+            let landed_ok = landing.as_ref().is_none_or(|idea| {
+                verified
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .is_some_and(|head| crate::idea_finish::idea_branch_proof_ok(idea, &proof, head))
+            });
             let exact = proof.get("merged") == Some(&json!(true))
                 && same(proof.get("target_branch"), card.get("target_branch"))
-                && same(proof.get("head"), verified.as_ref());
+                && same(proof.get("head"), verified.as_ref())
+                && landed_ok;
             if !exact {
                 let fresh = work.run(&run_id).ok_or(Rejection::NotFound)?;
                 let typed = Run::from_v1(&Value::Object(fresh)).map_err(|_| Rejection::NotFound)?;
@@ -1774,6 +1814,26 @@ mod tests {
         );
         assert_eq!(name, format!("kordlet/{}-10", "a".repeat(50)));
         assert!(crate::publication::state::publication_branch_ok(&name));
+    }
+
+    // IDEAS-FIX-01 (1): a run never names its publication branch after a live idea's branch, even one GitHub does not
+    // show yet (the idea's first card has not landed).
+    #[test]
+    fn a_run_never_publishes_from_a_live_idea_branch() {
+        let mut w = World::new();
+        w.patch(
+            crate::entities::brainstorm::KIND,
+            "draft-1",
+            json!({"id": "draft-1", "project": "demo", "title": "Add CSV export", "status": "committed",
+                "idea": {"branch": "kordlet/add-csv-export", "target_branch": "main", "status": "active",
+                    "head": null, "card_ids": [], "dropped_card_ids": []}}),
+        );
+        let card = w.verified();
+        let id = id_of(&card);
+        w.observe_branches(&["main"]);
+        w.mv(&id, "done").unwrap();
+        let job = w.claim().unwrap();
+        assert_eq!(job["publication_branch"], "kordlet/add-csv-export-2");
     }
 
     // PR-BRANCH-NAME-01: a run names its branch once, from its card's title, avoiding a branch seen on the repository

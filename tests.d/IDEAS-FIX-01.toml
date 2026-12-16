@@ -1,0 +1,6 @@
+# Idea fixes: branch ownership and names, finish follow-ups, auto-merge off, the worker's squash merge checks, dropped and closed ideas, one prefix rule, subagents and per-card auto-merge.
+package = "IDEAS-FIX-01"
+
+[added]
+kordlet-domain = 18
+kordlet-targets = 3

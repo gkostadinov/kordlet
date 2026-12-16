@@ -690,8 +690,8 @@ pub const IDEA_PREFIX_MAX: usize = 32;
 pub const IDEA_SLUG_MAX: usize = 56;
 
 /// An idea branch prefix: lowercase letters, digits and `._-/`, 1 to [`IDEA_PREFIX_MAX`] characters, ending with
-/// `/`, no empty segment, no `..`, no segment starting with `.` or ending with `.lock`, never `refs/` and never the
-/// runs' own `codex/kordlet/` branches.
+/// `/`, no empty segment, no `..`, no segment starting with `.` or `-` or ending with `.lock`, never `refs/` and never
+/// the runs' own `codex/kordlet/` branches. The one rule for the project setting, the controller and the worker.
 pub fn idea_prefix_ok(prefix: &str) -> bool {
     let Some(body) = prefix.strip_suffix('/') else {
         return false;
@@ -705,7 +705,7 @@ pub fn idea_prefix_ok(prefix: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b'/'))
         && body
             .split('/')
-            .all(|seg| !seg.is_empty() && !seg.starts_with('.') && !seg.ends_with(".lock"))
+            .all(|seg| !seg.is_empty() && !seg.starts_with('.') && !seg.starts_with('-') && !seg.ends_with(".lock"))
 }
 
 /// An idea branch: a valid prefix and a slug of lowercase ASCII letters, digits and single `-` (at most
@@ -744,6 +744,8 @@ mod tests {
             "a//",
             "a/../",
             ".a/",
+            "-a/",
+            "a/-b/",
             "a.lock/",
             "a b/",
         ] {

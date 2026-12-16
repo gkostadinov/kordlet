@@ -126,9 +126,11 @@ pub fn branches_wanted(view: &dyn View, config: &Config, now: TsUs) -> Vec<Strin
             .get("completion_action")
             .and_then(Value::as_str)
             .unwrap_or("merge");
+        // IDEAS-01: in an idea_branch project a card merges on its own by its effective `pr_auto_merge`.
         let auto_merge = enrolled
             .get(&project)
-            .is_some_and(|p| p.get("auto_merge").is_some_and(crate::entities::run::truthy));
+            .is_some_and(|p| crate::ideas::card_auto_merge(view, p, &card))
+            || crate::idea_finish::finish_of_card(view, &Value::Object(card.clone())).is_some();
         if action != "verify" && auto_merge {
             projects.push(project);
         }
@@ -224,8 +226,14 @@ fn pass(seams: &dyn Seams, work: &mut Work<'_, '_>, card: &Doc, lane: &str) -> R
             board_card::project_policy(&work.view(), work.ctx.config, text(card, "project").unwrap_or_default())?;
         let action = card.get("completion_action").and_then(Value::as_str).unwrap_or("merge");
         // IDEAS-01: a card of an idea always merges into its idea's branch; the idea's pull request is what waits.
-        let idea = text(card, "target_branch").is_some_and(|b| crate::ideas::is_idea_branch(&project, b));
-        if action != "verify" && !truthy_at(&project, "auto_merge") && !idea {
+        // So does the finish card of a live idea: the owner's commit of the plan authorizes its one pull request.
+        let idea = text(card, "target_branch").is_some_and(|b| crate::ideas::is_idea_branch(&project, b))
+            || crate::idea_finish::finish_of_card(&work.view(), &Value::Object(card.clone())).is_some();
+        // A card published on its own merges without the owner only by its effective auto-merge (in an idea_branch
+        // project the draft's `pr_auto_merge`, else the project's); otherwise the owner moves it to Done.
+        let raw = board_card::raw_in(&work.view(), &id)?;
+        let auto = crate::ideas::card_auto_merge(&work.view(), &Value::Object(project.clone()), &raw);
+        if action != "verify" && !auto && !idea {
             return Ok(());
         }
     }

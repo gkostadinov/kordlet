@@ -719,7 +719,12 @@ impl GitHubService {
             let status = api.read(&format!("/commits/{head}/status")).await.ok()?;
             kordlet_domain::idea_finish::checks_state(&runs, &status)
         };
-        Some(json!({"number": watch.number, "state": state, "merged": merged, "checks": checks, "head": head}))
+        // IDEAS-01: whether GitHub's auto-merge is on, so the idea shows it and a turning off is followed up.
+        let auto_merge = pull.get("auto_merge").is_some_and(|a| !a.is_null());
+        Some(
+            json!({"number": watch.number, "state": state, "merged": merged, "checks": checks, "head": head,
+            "auto_merge": auto_merge}),
+        )
     }
 
     /// The reads of one project policy.
@@ -2145,7 +2150,10 @@ mod tests {
         let rig = rig(
             vec![],
             vec![
-                printed(&json!({"number": 7, "state": "open", "merged": false, "head": {"sha": HEAD}})),
+                printed(
+                    &json!({"number": 7, "state": "open", "merged": false, "head": {"sha": HEAD},
+                    "auto_merge": {"merge_method": "squash"}}),
+                ),
                 printed(&json!({"check_runs": [{"status": "completed", "conclusion": "success"},
                     {"status": "in_progress"}]})),
                 printed(&json!({"state": "success", "total_count": 1})),
@@ -2171,7 +2179,8 @@ mod tests {
             .expect("read");
         assert_eq!(
             open,
-            json!({"number": 7, "state": "open", "merged": false, "checks": "pending", "head": HEAD})
+            json!({"number": 7, "state": "open", "merged": false, "checks": "pending", "head": HEAD,
+                "auto_merge": true})
         );
         let paths: Vec<String> = rig
             .runner
@@ -2196,8 +2205,13 @@ mod tests {
             .await
             .expect("read");
         assert_eq!(
-            (&merged["merged"], &merged["state"], &merged["checks"]),
-            (&json!(true), &json!("closed"), &json!("passed"))
+            (
+                &merged["merged"],
+                &merged["state"],
+                &merged["checks"],
+                &merged["auto_merge"]
+            ),
+            (&json!(true), &json!("closed"), &json!("passed"), &json!(false))
         );
         assert_eq!(rig.runner.calls().len(), 4);
     }

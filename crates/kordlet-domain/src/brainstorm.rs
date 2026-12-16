@@ -3866,10 +3866,20 @@ pub fn idea_with(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    // An idea that is merged or closed keeps the settings it ended with.
+    if !settings.is_empty() && !ideas::live_status(&status) {
+        return Err(Rejection::Conflict(format!(
+            "This idea is already {status}; its settings no longer change"
+        )));
+    }
+    let auto_merge_before = idea.get("pr_auto_merge").and_then(Value::as_bool).unwrap_or(false);
     let mut draft = before.clone();
     let mut events: Vec<NewEvent> = Vec::new();
     let mut extra = Decision::empty();
     let now = ctx.now;
+    // What the idea's finish needs after the idea is written: start again, follow a changed auto-merge, stop.
+    let mut finish_retry = false;
+    let mut undropped = false;
     if !settings.is_empty() {
         for (key, flag) in &settings {
             idea.insert((*key).into(), json!(flag));
@@ -3895,6 +3905,48 @@ pub fn idea_with(
             status = "closed".into();
             idea.remove(ideas::STOPPED_KEY);
             idea.remove("replanning");
+        } else if let Some(card_id) = named_card
+            .as_deref()
+            .filter(|id| action == "retry" && ideas::list(&idea, "dropped_card_ids").iter().any(|d| d == id))
+        {
+            // A dropped card comes back: it counts again, runs again, and lands before the idea finishes (a finish
+            // card that already started stops and starts again after it).
+            if !ideas::live_status(&status) {
+                return Err(Rejection::Conflict(format!("This idea is already {status}")));
+            }
+            if idea.get("replanning").is_some_and(truthy) {
+                return Err(Rejection::Conflict("This idea is being re-planned".into()));
+            }
+            if crate::idea_finish::finish_publishing(ctx.view, draft_id) {
+                return Err(Rejection::Conflict(
+                    "The idea's pull request is being published; retry the card when that ends".into(),
+                ));
+            }
+            let card_id = card_id.to_string();
+            let kept: Vec<Value> = ideas::list(&idea, "dropped_card_ids")
+                .into_iter()
+                .filter(|d| *d != card_id)
+                .map(Value::from)
+                .collect();
+            idea.insert("dropped_card_ids".into(), Value::Array(kept));
+            let key = request.as_ref().map_or_else(
+                || to_hex(&sha256(format!("idea\0{draft_id}\0{card_id}\0{}", now.0).as_bytes())),
+                |r| r.key.clone(),
+            );
+            let card = crate::board::card::raw_in(ctx.view, &card_id)?;
+            let again = if ideas::stopped(ctx.view, &card).is_some() {
+                on_top(ctx, &events, |c| retry_card(c, &card_id, &key))?
+            } else {
+                on_top(ctx, &events, |c| {
+                    crate::board::lanes::move_card(c, &card_id, &doc_of(json!({"lane": "plan"})))
+                })?
+            };
+            extra.merge(again);
+            if matches!(status.as_str(), "finishing" | "pr_open") || status == "needs_owner" {
+                undropped = true;
+            }
+            status = "active".into();
+            idea.remove(ideas::STOPPED_KEY);
         } else {
             if action == "replan" && made_for_card(&before) {
                 return Err(Rejection::Conflict(CARD_IDEA_NO_REPLAN.into()));
@@ -3917,7 +3969,18 @@ pub fn idea_with(
                 || to_hex(&sha256(format!("idea\0{draft_id}\0{card_id}\0{}", now.0).as_bytes())),
                 |r| r.key.clone(),
             );
+            let finish = stopped.get("finish").is_some_and(truthy);
             match action {
+                // The finish card: its run waiting on the pull request is queued again, or it starts again.
+                "retry" if finish => {
+                    finish_retry = true;
+                    status = "finishing".into();
+                }
+                "finish_without" if finish => {
+                    return Err(Rejection::Conflict(
+                        "The finish card is the idea's pull request; retry it, re-plan or abandon the idea".into(),
+                    ));
+                }
                 "retry" => {
                     let retried = on_top(ctx, &events, |c| retry_card(c, &card_id, &key))?;
                     extra.merge(retried);
@@ -3955,6 +4018,35 @@ pub fn idea_with(
     decision.merge(extra);
     put_draft(&mut decision.events, Some(&before), &mut draft, now);
     decision.reply = Reply::Empty;
+    // IDEAS-01: the idea's finish follows what changed, on top of the idea as written.
+    let auto_merge_after = idea.get("pr_auto_merge").and_then(Value::as_bool).unwrap_or(false);
+    let abandon = action.as_deref() == Some("abandon");
+    if abandon || finish_retry || undropped || auto_merge_after != auto_merge_before {
+        let followed = on_top(ctx, &decision.events, |c| -> Result<Decision, Rejection> {
+            let seams = crate::board::completion::Live;
+            let mut work = crate::board::card::Work::new(c);
+            if abandon {
+                crate::idea_finish::abandoned(&seams, &mut work, draft_id)?;
+            } else {
+                if auto_merge_after != auto_merge_before {
+                    crate::idea_finish::auto_merge_changed(&seams, &mut work, draft_id, auto_merge_after)?;
+                }
+                if finish_retry {
+                    crate::idea_finish::retry_finish(&seams, &mut work, draft_id)?;
+                }
+                if undropped {
+                    crate::idea_finish::reopened(&seams, &mut work, draft_id);
+                }
+            }
+            Ok(work.finish())
+        })?;
+        decision.merge(followed);
+        decision.reply = Reply::Empty;
+    }
+    let draft = match on_top(ctx, &decision.events, |c| draft_of(c.view, draft_id)) {
+        Ok(after) => after,
+        Err(_) => draft,
+    };
     let response = on_top(ctx, &decision.events, |c| public(host, c.view, c.config, c.now, &draft))?;
     let response = json!({"draft": response});
     match &request {

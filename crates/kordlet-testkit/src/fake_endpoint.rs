@@ -46,6 +46,7 @@
 //! | `check_runs`, `annotations`, `workflow_runs`, `jobs`, `logs` | Rows by id; a job's log is plain text |
 //! | `permissions` | The login's permissions the repository read returns (default: push and pull) |
 //! | `allow_auto_merge` | Whether GitHub's auto-merge may be turned on (default `true`) |
+//! | `auto_merge_holds` | Whether a pull request with auto-merge on waits instead of merging at once (default `false`); `disablePullRequestAutoMerge` turns it off |
 //!
 //! `script` (beside `repos`) is a list of `{match, responses}`: `match` is `"<METHOD> <path>"` (a trailing `*` matches
 //! a prefix). A pattern without `?` compares the path alone, so it matches a read with any query string; a pattern that
@@ -213,15 +214,21 @@ def route(method, path, query, body):
         deep_merge(spec, body)
         return 200, {"ok": True}
     if path == "/graphql" and method == "POST":
-        # Only GitHub's auto-merge mutation: the pull request with that node id merges (squash) once mergeable.
+        # Only GitHub's auto-merge mutations: turned on, the pull request with that node id merges (squash) once
+        # mergeable (unless the repository's `auto_merge_holds`); turned off, it keeps waiting.
         node = (body.get("variables") or {}).get("id")
+        disable = "disablePullRequestAutoMerge" in (body.get("query") or "")
         for name, repo in spec.get("repos", {}).items():
             for row in repo.get("pulls", []):
                 if row.get("node_id", "PR_" + str(row["number"])) == node:
+                    if disable:
+                        row["auto_merge"] = None
+                        return 200, {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"number": row["number"]}}}}
                     if not repo.get("allow_auto_merge", True):
                         return 200, {"errors": [{"message": "Auto merge is not allowed for this repository"}]}
                     row["auto_merge"] = {"merge_method": "SQUASH"}
-                    if row.get("mergeable") is True and row.get("mergeable_state") == "clean":
+                    ready = row.get("mergeable") is True and row.get("mergeable_state") == "clean"
+                    if ready and not repo.get("auto_merge_holds", False):
                         merge_pull(repo, row, {"sha": row["head"]["sha"], "merge_method": "squash"})
                     return 200, {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"number": row["number"]}}}}
         return 200, {"errors": [{"message": "Could not resolve to a node"}]}

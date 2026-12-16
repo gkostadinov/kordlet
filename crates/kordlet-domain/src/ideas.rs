@@ -122,9 +122,12 @@ pub fn idea_branch<'p>(project: &'p Doc, branch: &str) -> Option<&'p Doc> {
         .and_then(Value::as_object)
 }
 
-/// Whether `branch` is a live idea branch of the project (never its default branch).
+/// Whether `branch` is a live idea branch of the project: it has the idea branch shape
+/// ([`kordlet_types::link::idea_branch_ok`]) and is never the project's default branch.
 pub fn is_idea_branch(project: &Doc, branch: &str) -> bool {
-    !branch.is_empty() && text(project, "default_branch") != Some(branch) && idea_branch(project, branch).is_some()
+    kordlet_types::link::idea_branch_ok(branch)
+        && text(project, "default_branch") != Some(branch)
+        && idea_branch(project, branch).is_some()
 }
 
 /// [`is_idea_branch`] for a project and a branch held as JSON values.
@@ -234,6 +237,37 @@ pub fn pr_auto_merge(project: &Value) -> bool {
     flag(project, "pr_auto_merge").unwrap_or(false)
 }
 
+/// Whether a card published on its own (not into an idea branch) merges into its target without the owner. In an
+/// `idea_branch` project that is the card's effective `pr_auto_merge`: its draft's when the draft set one (only the
+/// owner can), else the project's; otherwise the card waits for the owner's merge as in `manual_merge`. Any other
+/// project merges on its own exactly when its `auto_merge` is on.
+pub fn per_card_auto_merge(project: &Value, draft: Option<&Value>) -> bool {
+    if project_mode(project) != IDEA_MODE {
+        return project.get("auto_merge").is_some_and(truthy);
+    }
+    draft
+        .and_then(|d| d.get("pr_auto_merge"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| pr_auto_merge(project))
+}
+
+/// [`per_card_auto_merge`] for a card: its own `pr_auto_merge` when it carries one, else that of the brainstorm draft
+/// it came from (`origin.draft_id`).
+pub fn card_auto_merge(view: &dyn View, project: &Value, card: &Doc) -> bool {
+    if project_mode(project) == IDEA_MODE
+        && let Some(own) = card.get("pr_auto_merge").and_then(Value::as_bool)
+    {
+        return own;
+    }
+    let draft = card
+        .get("origin")
+        .and_then(|o| o.get("draft_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .and_then(|id| view.entity(crate::entities::brainstorm::KIND, id));
+    per_card_auto_merge(project, draft.as_ref())
+}
+
 /// Whether the project repairs the failing checks of a pull request (`ci_autofix`, default on).
 pub fn ci_autofix(project: &Value) -> bool {
     project.get("ci_autofix").and_then(Value::as_bool).unwrap_or(true)
@@ -245,28 +279,17 @@ pub fn subagents(project: &Value) -> Option<bool> {
     flag(project, "subagents").or_else(|| project.get("subagents").and_then(Value::as_bool))
 }
 
-/// A branch prefix: lowercase letters, digits and `._-/`, 1–32 characters, ending with `/`, without an empty segment,
-/// `..`, a segment that starts with `.` or ends with `.lock`, and never `refs/`.
+/// A branch prefix, by the one rule the controller and the worker share ([`kordlet_types::link::idea_prefix_ok`]):
+/// lowercase letters, digits and `._-/`, 1–32 characters, ending with `/`, without an empty segment, `..`, a segment
+/// that starts with `.` or `-` or ends with `.lock`, and never `refs/` or the runs' own `codex/kordlet/`.
 pub fn check_prefix(prefix: &str) -> Result<String, String> {
-    let bad = || Err("A branch prefix is 1–32 lowercase letters, digits and ._-/ ending with /".to_string());
-    if !(1..=32).contains(&prefix.len())
-        || !prefix.ends_with('/')
-        || !prefix
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b'/'))
-        || prefix.contains("..")
-        || prefix.starts_with("refs/")
-    {
-        return bad();
+    if kordlet_types::link::idea_prefix_ok(prefix) {
+        return Ok(prefix.to_string());
     }
-    let segments: Vec<&str> = prefix[..prefix.len() - 1].split('/').collect();
-    if segments
-        .iter()
-        .any(|s| s.is_empty() || s.starts_with('.') || s.starts_with('-') || s.ends_with(".lock"))
-    {
-        return bad();
+    if prefix.starts_with("codex/kordlet/") {
+        return Err("A branch prefix may not be codex/kordlet/: those are the runs' own branches".to_string());
     }
-    Ok(prefix.to_string())
+    Err("A branch prefix is 1–32 lowercase letters, digits and ._-/ ending with /".to_string())
 }
 
 /// The slug of a plan title: its lowercase ASCII words joined by `-`, at most [`SLUG_LIMIT`] characters; `idea` when
@@ -305,13 +328,39 @@ pub fn branch_for(prefix: &str, title: &str, taken: &BTreeSet<String>) -> String
         .unwrap_or(base)
 }
 
-/// The branch names a new idea of `project` must not take: those of its live ideas and those of its reported GitHub
-/// branch list (`github:<project>`, however old).
-pub fn taken_branches(view: &dyn View, project: &str) -> BTreeSet<String> {
-    let mut taken: BTreeSet<String> = project_ideas(view)
+/// The branches the live ideas of `project` hold, pushed or not.
+pub fn idea_branch_names(view: &dyn View, project: &str) -> BTreeSet<String> {
+    project_ideas(view)
         .remove(project)
         .map(|b| b.keys().cloned().collect())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// The branch names a new idea of `project` must not take: those of its live ideas, those its runs publish from
+/// (`publication_branch`, and the names GitHub showed to hold other work), which share the `kordlet/` names, and
+/// those of its reported GitHub branch list (`github:<project>`, however old).
+pub fn taken_branches(view: &dyn View, project: &str) -> BTreeSet<String> {
+    let mut taken = idea_branch_names(view, project);
+    for run in view.query("run_project", &[IndexArg::from(project)]) {
+        if let Some(name) = run
+            .doc
+            .get(crate::publication::state::PUBLICATION_BRANCH_KEY)
+            .and_then(Value::as_str)
+        {
+            taken.insert(name.to_string());
+        }
+        let occupied = run
+            .doc
+            .get(crate::board::lanes::OCCUPIED_BRANCHES_KEY)
+            .and_then(Value::as_array);
+        taken.extend(
+            occupied
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string),
+        );
+    }
     if let Some(Value::Object(report)) = view.setting(&format!("github:{project}")) {
         for row in report.get("branches").and_then(Value::as_array).into_iter().flatten() {
             if let Some(name) = row.get("name").and_then(Value::as_str) {
@@ -322,8 +371,9 @@ pub fn taken_branches(view: &dyn View, project: &str) -> BTreeSet<String> {
     taken
 }
 
-/// Whether a step of `run` may use its harness's subagents, when the idea of the run's card, the run's brainstorm or
-/// the project says: the idea's `subagents`, else the draft's, else the project's. `None` means the default, on.
+/// Whether a step of `run` may use its harness's subagents, when the idea of the run's card, the brainstorm that made
+/// the card (`origin.draft_id`, idea or not) or the run's own brainstorm, or the project says: the idea's
+/// `subagents`, else the draft's, else the project's. `None` means the default, on.
 pub fn step_subagents(view: &dyn View, project: &Value, run: &Map<String, Value>) -> Option<bool> {
     let card = run
         .get("card_id")
@@ -336,9 +386,15 @@ pub fn step_subagents(view: &dyn View, project: &Value, run: &Map<String, Value>
     {
         return Some(flag);
     }
-    let draft = run
-        .get("brainstorm_id")
-        .and_then(Value::as_str)
+    // The brainstorm a card came from: every card a plan made carries it in `origin.draft_id`; a brainstorm's own
+    // run names it in `brainstorm_id`.
+    let made_by = card
+        .as_ref()
+        .and_then(|c| c.get("origin"))
+        .and_then(|o| o.get("draft_id"))
+        .and_then(Value::as_str);
+    let draft = made_by
+        .or_else(|| run.get("brainstorm_id").and_then(Value::as_str))
         .filter(|id| !id.is_empty())
         .and_then(|id| view.entity(crate::entities::brainstorm::KIND, id));
     if let Some(flag) = draft.as_ref().and_then(|d| d.get("subagents")).and_then(Value::as_bool) {
@@ -348,6 +404,17 @@ pub fn step_subagents(view: &dyn View, project: &Value, run: &Map<String, Value>
 }
 
 // --- progress -----------------------------------------------------------------------------------------------------
+
+/// The ids in one of the idea's lists (`card_ids`, `dropped_card_ids`).
+pub fn list(idea: &Doc, key: &str) -> Vec<String> {
+    idea.get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
 
 /// The cards of an idea that count: every card but the dropped ones.
 pub fn counted_cards(idea: &Doc) -> Vec<String> {
@@ -461,24 +528,31 @@ pub(crate) fn watch(work: &mut Work<'_, '_>) {
     let now = work.now();
     for draft in live_drafts(work.ctx.view) {
         let Some(idea) = idea_of(&draft) else { continue };
-        if text(idea, "status") != Some("active") {
-            continue;
-        }
         let view = work.view();
-        let found = counted_cards(idea).into_iter().find_map(|id| {
-            let card = raw_in(&view, &id).ok()?;
-            stopped(&view, &card).map(|because| (id, card, because))
-        });
-        let Some((card_id, card, because)) = found else {
+        // A stopped card of an active idea, or the stopped finish card of one that is finishing or has its pull
+        // request open.
+        let found = match text(idea, "status") {
+            Some("active") => counted_cards(idea).into_iter().find_map(|id| {
+                let card = raw_in(&view, &id).ok()?;
+                let title = card.get("title").cloned().unwrap_or(Value::Null);
+                stopped(&view, &card).map(|because| (id, title, because, false))
+            }),
+            Some("finishing" | "pr_open") => {
+                crate::idea_finish::finish_stopped(&view, idea).map(|(id, title, because)| (id, title, because, true))
+            }
+            _ => None,
+        };
+        drop(view);
+        let Some((card_id, title, because, finish)) = found else {
             continue;
         };
         let mut after = idea.clone();
         after.insert("status".into(), json!("needs_owner"));
-        after.insert(
-            STOPPED_KEY.into(),
-            json!({"card_id": card_id, "title": card.get("title").cloned().unwrap_or(Value::Null),
-                "because": because, "at": now_text(now)}),
-        );
+        let mut record = json!({"card_id": card_id, "title": title, "because": because, "at": now_text(now)});
+        if finish {
+            record["finish"] = json!(true);
+        }
+        after.insert(STOPPED_KEY.into(), record);
         let mut events = Vec::new();
         put_idea(&mut events, &draft, after, now);
         events.push(changed_event(
@@ -611,6 +685,62 @@ mod tests {
             owner: false,
             actor: "brain:planner".into(),
         }
+    }
+
+    // IDEAS-FIX-01 (9): the project setting, the controller and the worker share one rule for prefixes and branch
+    // names: a prefix the worker would refuse is refused when set, and a branch of another shape is no idea branch.
+    #[test]
+    fn prefixes_and_idea_branches_follow_the_one_shape_rule() {
+        let refused = check_prefix("codex/kordlet/").unwrap_err();
+        assert!(refused.contains("codex/kordlet/"), "{refused}");
+        for bad in ["-a/", "a/-b/", "a/.b/"] {
+            assert!(check_prefix(bad).is_err(), "{bad}");
+            assert!(!kordlet_types::link::idea_prefix_ok(bad), "{bad}");
+        }
+        let mut world = World::new();
+        world.commit();
+        let mut idea = world.idea();
+        idea.insert("branch".into(), json!("codex/kordlet/add-csv-export"));
+        let mut events = Vec::new();
+        put_idea(&mut events, &world.draft(), idea, T0);
+        world.view.apply_events(&events);
+        assert!(!is_idea_branch(&world.project(), "codex/kordlet/add-csv-export"));
+    }
+
+    // IDEAS-FIX-01 (10): the subagents switch of a brainstorm holds for its cards in any publish mode, not only for
+    // the cards of an idea.
+    #[test]
+    fn a_drafts_subagents_switch_holds_for_its_per_card_cards() {
+        let mut world = World::new();
+        world.put(
+            crate::entities::brainstorm::KIND,
+            DRAFT,
+            json!({"subagents": false, "publish_mode": "per_card"}),
+        );
+        world.put(
+            crate::entities::card::KIND,
+            "card-p",
+            json!({"id": "card-p", "project": "demo", "title": "Per card", "lane": "plan",
+                "origin": {"source": "brainstorm", "draft_id": DRAFT}}),
+        );
+        let run = doc_of(json!({"id": "run-p", "card_id": "card-p", "project": "demo"}));
+        let project = Value::Object(world.project());
+        assert_eq!(step_subagents(&world.view, &project, &run), Some(false));
+    }
+
+    // IDEAS-FIX-01 (1): a new idea never takes a branch name a run of its project publishes from, pushed or not.
+    #[test]
+    fn an_idea_never_takes_a_runs_publication_branch() {
+        let mut world = World::new();
+        world.put(
+            crate::entities::run::KIND,
+            "run-pr",
+            json!({"id": "run-pr", "project": "demo", "status": "verified",
+                "publication_branch": "kordlet/add-csv-export"}),
+        );
+        assert!(taken_branches(&world.view, "demo").contains("kordlet/add-csv-export"));
+        world.commit();
+        assert_eq!(world.idea()["branch"], json!("kordlet/add-csv-export-2"));
     }
 
     #[test]

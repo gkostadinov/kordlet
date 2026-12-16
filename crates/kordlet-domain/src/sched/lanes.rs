@@ -462,9 +462,33 @@ pub fn schedule(
         if candidates.is_empty() {
             // IDEAS-01: a merge step of a GitHub project waits for a machine that may publish it: one whose GitHub
             // login can push to the repository advertises the publishing capabilities.
-            if let Some(repo) = (step.stage() == "merge")
+            let project = (step.stage() == "merge")
                 .then(|| crate::config::effective_projects(view, config).remove(text(&doc, "project")))
-                .flatten()
+                .flatten();
+            // A step pinned to one publisher (by the step or the project's `merge_worker`) waits for that machine.
+            let publisher = doc
+                .get("requirements")
+                .and_then(|r| r.get("worker_id"))
+                .and_then(Value::as_str)
+                .filter(|w| !w.is_empty())
+                .or_else(|| {
+                    project
+                        .as_ref()
+                        .and_then(|p| p.get("merge_worker"))
+                        .and_then(Value::as_str)
+                        .filter(|w| !w.is_empty())
+                })
+                .map(str::to_string);
+            if let (Some(publisher), true) = (publisher, project.is_some()) {
+                explains.push(Explain::new(
+                    &step_id,
+                    "queued.publisher_unavailable",
+                    format!("its publisher {publisher} is offline or cannot publish it now"),
+                    "that machine comes online with a GitHub login that can push to the repository",
+                ));
+                continue;
+            }
+            if let Some(repo) = project
                 .and_then(|p| p.get("github_repo").and_then(Value::as_str).map(str::to_string))
                 .filter(|r| !r.is_empty())
             {
@@ -1233,6 +1257,24 @@ mod tests {
         assert_eq!(explains[0].code, "queued.publisher_unavailable");
         assert!(
             explains[0].detail.contains("acme/demo") && explains[0].detail.contains("push"),
+            "{}",
+            explains[0].detail
+        );
+    }
+
+    // IDEAS-01: a merge step pinned to a publisher that is offline names that publisher, not a missing login.
+    #[test]
+    fn a_merge_step_pinned_to_an_offline_publisher_names_it() {
+        let config = fixture::config(json!({"demo": {"allowed_harnesses": ["codex"], "managed": true,
+            "github_repo": "acme/demo", "merge_policy": "pull_request", "merge_enabled": true,
+            "merge_worker": "w9"}}));
+        let view = fixture::view(&json!({"runs": [run()], "jobs": [queued("m1", "merge", None, NOW - 5)],
+            "workers": [worker("w1", &["codex"])]}));
+        let (placed, explains) = schedule(&view, fixture::now(), &config, &Flags::none(), &Policy::default());
+        assert!(placed.is_empty());
+        assert_eq!(explains[0].code, "queued.publisher_unavailable");
+        assert!(
+            explains[0].detail.contains("its publisher w9"),
             "{}",
             explains[0].detail
         );

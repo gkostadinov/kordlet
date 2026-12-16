@@ -74,10 +74,12 @@ optimistically.
 Most read routes are for the owner only.
 
 **Ideas (IDEAS-01).** A merge step of an idea carries `publish_mode` `idea_branch` (a card landing in its idea
-branch) or `idea_pull_request` (the finish card's one pull request, with `pull_request {title, body}`,
-`pr_auto_merge`, `ci_autofix` and `idea_lease`); the finish review step carries `review_output: "pull_request"`
-and answers `pr_title` and `pr_body`. `GET /api/v2/machines/queue` shows a merge step no machine may publish as
-`queued.publisher_unavailable`. The receipts and the controller's reading of the pull request are in
+branch, with `idea_head`, the branch head the controller recorded or `null`) or `idea_pull_request` (the finish card's
+one pull request, with `pull_request {title, body}`, `pr_auto_merge`, `ci_autofix`, `idea_lease`, and for an
+abandoned idea `idea_followup: "disable_auto_merge"`, which may run on a finished run and only turns GitHub's
+auto-merge off); the finish review step carries `review_output: "pull_request"` and answers `pr_title` and
+`pr_body`. `GET /api/v2/machines/queue` shows a merge step no machine may publish as
+`queued.publisher_unavailable`, naming the pinned publisher when the step or project has one. The receipts and the controller's reading of the pull request are in
 [ideas](ideas.md#worker-contract).
 
 ## Computer-use requests
@@ -229,10 +231,14 @@ plan ([ideas](ideas.md)). The routes are the hub's (`/api/v1`):
 - `POST /api/v1/brainstorms/<id>/idea` (owner only): `{"action": "retry" | "finish_without" | "replan" |
   "abandon"}` and/or `{"pr_auto_merge": bool, "ci_autofix": bool}`, with an optional `idempotency_key`. The first
   three need an idea in `needs_owner`; with a `card_id` they also need it to be the card that stopped, so an action
-  taken on an out-of-date view reaches no other card. Answers `{"draft": ...}`.
+  taken on an out-of-date view reaches no other card. `retry` with the `card_id` of a dropped card brings it back
+  while the idea is live. A setting sent to a `merged` or `closed` idea is refused (`409`). Turning `pr_auto_merge`
+  off while GitHub's auto-merge is on shows the idea's `pr.auto_merge` as `turning_off` until the worker confirms it
+  off. Answers `{"draft": ...}`.
 
 A card of an idea carries `idea_id` (the draft id) and `idea`, `{draft_id, branch, target_branch, status, landed,
-total, pr}`, in `GET /api/v2/cards[/<id>]` and in the hub's card reads. The plan's `contracts` reach each card in
+total, pr}`, in `GET /api/v2/cards[/<id>]` and in the hub's card reads; `pr` is `{number, url, state, checks,
+auto_merge}` (`auto_merge`: `enabled`, `disabled` or `turning_off`). The plan's `contracts` reach each card in
 `approved_plan_task.contracts`. Journal kind: `brainstorm.idea_changed`.
 
 ## Subagents

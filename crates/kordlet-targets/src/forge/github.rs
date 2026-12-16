@@ -537,21 +537,7 @@ impl Forge for GitHubForge {
             // an administrator or bypass flag or changes branch settings.
             return Ok(branch);
         }
-        if !truthy(at(&branch, &["protected"])) {
-            return Err(blocked("Destination lacks the enrolled strict protection policy"));
-        }
-        let rules = self.api(&format!("{}/protection", self.branch_path()))?;
-        let checks = at(&rules, &["required_status_checks"]);
-        let named = truthy(at(checks, &["contexts"])) || truthy(at(checks, &["checks"]));
-        if !is_true(at(checks, &["strict"]))
-            || !named
-            || !is_true(at(&rules, &["enforce_admins", "enabled"]))
-            || is_true(at(&rules, &["allow_force_pushes", "enabled"]))
-        {
-            return Err(blocked(
-                "Require strict status checks, administrator enforcement and disabled force pushes",
-            ));
-        }
+        self.checked_protection(&branch)?;
         Ok(branch)
     }
 
@@ -860,7 +846,11 @@ impl Forge for GitHubForge {
             return self.push_direct(&tree).map(Publication::Merged);
         }
         match &spec.idea {
-            Some(IdeaPublication::Branch) => return self.land_in_idea_branch(&tree).map(Publication::Idea),
+            Some(IdeaPublication::Branch { recorded }) => {
+                return self
+                    .land_in_idea_branch(&tree, recorded.as_deref())
+                    .map(Publication::Idea);
+            }
             Some(IdeaPublication::PullRequest { .. }) => return self.publish_idea_pull_request(&tree, options),
             None => {}
         }
@@ -1006,6 +996,27 @@ impl Forge for GitHubForge {
 }
 
 impl GitHubForge {
+    /// The destination row shows the enrolled strict protection: strict named status checks, administrator
+    /// enforcement and no force pushes.
+    fn checked_protection(&self, branch: &Value) -> Result<(), MergeBlocked> {
+        if !truthy(at(branch, &["protected"])) {
+            return Err(blocked("Destination lacks the enrolled strict protection policy"));
+        }
+        let rules = self.api(&format!("{}/protection", self.branch_path()))?;
+        let checks = at(&rules, &["required_status_checks"]);
+        let named = truthy(at(checks, &["contexts"])) || truthy(at(checks, &["checks"]));
+        if !is_true(at(checks, &["strict"]))
+            || !named
+            || !is_true(at(&rules, &["enforce_admins", "enabled"]))
+            || is_true(at(&rules, &["allow_force_pushes", "enabled"]))
+        {
+            return Err(blocked(
+                "Require strict status checks, administrator enforcement and disabled force pushes",
+            ));
+        }
+        Ok(())
+    }
+
     /// IDEAS-01: the head of a branch of the repository, or `None` when GitHub has no such branch.
     fn branch_head(&self, branch: &str) -> Result<Option<String>, MergeBlocked> {
         let reader = GitHubReader::new(self.gh.clone(), &self.spec.repo);
@@ -1027,15 +1038,42 @@ impl GitHubForge {
                 .is_ok()
     }
 
-    /// IDEAS-01: lands the tested head in the idea branch (`target`). An absent branch is created at the tested head
-    /// (a lease that it does not exist); one at an ancestor of the tested head is fast-forwarded (a lease on its
-    /// head); a moved one gets a merge commit of its head and the tested head, pushed with a lease on its head when
-    /// the merge is clean. A conflict pushes nothing and is reported as a moved destination. GitHub's branch head is
-    /// re-read before the receipt, and a merge commit's parents must be exactly the branch head and the tested head.
-    fn land_in_idea_branch(&self, tree: &str) -> Result<Value, MergeBlocked> {
+    /// IDEAS-01: lands the tested head in the idea branch (`target`), only when the branch is the idea's: absent
+    /// before the idea's first landing (`recorded` is `None`; a branch already at the tested head is a retried
+    /// landing), else descending from the head the controller recorded, so a branch another publication took is never
+    /// pushed to. An absent branch is created at the tested head (a lease that it does not exist); one at an ancestor
+    /// of the tested head is fast-forwarded (a lease on its head); a moved one gets a merge commit of its head and the
+    /// tested head, pushed with a lease on its head when the merge is clean. A conflict pushes nothing and is reported
+    /// as a moved destination. GitHub's branch head is re-read before the receipt, and a merge commit's parents must be
+    /// exactly the branch head and the tested head.
+    fn land_in_idea_branch(&self, tree: &str, recorded: Option<&str>) -> Result<Value, MergeBlocked> {
         let spec = &self.spec;
         let branch = format!("refs/heads/{}", spec.target);
         let current = self.branch_head(&spec.target)?;
+        let local = "refs/kordlet/idea-base";
+        if let Some(current) = current.as_deref().filter(|c| *c != spec.head && !self.reaches(c)) {
+            self.gh.fetch(&spec.repo, &format!("+{branch}:{local}"))?;
+            if self.git(&["rev-parse", local])? != current {
+                return Err(blocked("The idea branch moved while it was read; inspect publication"));
+            }
+        }
+        let foreign = |why: &str| {
+            Err(blocked(&format!(
+                "The branch {} on GitHub {why}, so it is not this idea's; nothing was pushed",
+                spec.target
+            )))
+        };
+        match (current.as_deref(), recorded) {
+            (None, None) => {}
+            (Some(c), None) if c == spec.head => {}
+            (Some(_), None) => return foreign("already exists before the idea's first card landed"),
+            (None, Some(_)) => return foreign("is missing although the idea recorded its head"),
+            (Some(c), Some(h)) => {
+                if c != h && self.git(&["merge-base", "--is-ancestor", h, c]).is_err() {
+                    return foreign("does not descend from the idea's recorded head");
+                }
+            }
+        }
         let direct = |created: bool| {
             let mut receipt = json!({"merged": true, "method": "direct_push", "target_branch": spec.target,
                 "head": spec.head, "merge_commit": spec.head, "tree": tree, "merged_tree": tree});
@@ -1064,11 +1102,6 @@ impl GitHubForge {
                 (direct(false), spec.head.clone())
             }
             Some(current) => {
-                let local = "refs/kordlet/idea-base";
-                self.gh.fetch(&spec.repo, &format!("+{branch}:{local}"))?;
-                if self.git(&["rev-parse", local])? != current {
-                    return Err(blocked("The idea branch moved while it was read; inspect publication"));
-                }
                 let Ok(merged) = self.git(&["merge-tree", "--write-tree", &current, &spec.head]) else {
                     self.evidence.write(
                         MOVED_RECEIPT,
@@ -1134,10 +1167,95 @@ impl GitHubForge {
         Ok(receipt)
     }
 
+    /// IDEAS-01: the destination of the idea's pull request still is what the tested head contains (its head is the
+    /// tested head or one of its ancestors), and, when enrolled, strictly protected. A destination that moved past
+    /// it is recorded for the controller, which brings the finish run up to date and tests it again.
+    fn checked_idea_target(&self) -> Result<(), MergeBlocked> {
+        let branch = self.api(&self.branch_path())?;
+        let current = text_at(&branch, &["commit", "sha"]).filter(|c| is_revision(c));
+        let Some(current) = current else {
+            return Err(blocked("The destination head is unavailable; inspect publication"));
+        };
+        if !self.reaches(current) {
+            self.evidence.write(
+                MOVED_RECEIPT,
+                &json!({"target_branch": self.spec.target, "target_head": current, "tested_base": self.spec.base,
+                        "head": self.spec.head, "source_branch": self.spec.source}),
+            )?;
+            return Err(blocked("Destination changed; integrate and retest before publication"));
+        }
+        if self.spec.require_protection {
+            self.checked_protection(&branch)?;
+        }
+        Ok(())
+    }
+
+    /// IDEAS-01: GitHub's auto-merge of a pull request is on.
+    fn auto_merge_on(row: &Value) -> bool {
+        row.get("auto_merge").is_some_and(|a| !a.is_null())
+    }
+
+    /// IDEAS-01: turns GitHub's auto-merge of the pull request off, and reads it back.
+    fn disable_auto_merge(&self, number: u64, row: &Value) -> Result<Value, MergeBlocked> {
+        let Some(node) = text_at(row, &["node_id"]) else {
+            return Err(blocked("Missing pull request identity"));
+        };
+        let request = json!({"query": "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { pullRequest { number } } }",
+            "variables": {"id": node}});
+        // The answer is not trusted either way: the pull request is read again.
+        let _ = self.gh.graphql(&request);
+        let after = self.api(&format!("/pulls/{number}"))?;
+        if Self::auto_merge_on(&after) {
+            return Err(blocked(
+                "GitHub's auto-merge of the idea's pull request could not be turned off",
+            ));
+        }
+        Ok(after)
+    }
+
+    /// IDEAS-01: an abandoned idea's follow-up: GitHub's auto-merge of its open pull request is turned off. Nothing is
+    /// pushed, and the pull request is otherwise left as it is.
+    fn disable_only(&self) -> Result<Publication, MergeBlocked> {
+        let spec = &self.spec;
+        let existing = self.existing_pull_request()?;
+        let open: Vec<&Value> = existing
+            .as_array()
+            .map(|rows| rows.iter().filter(|r| text_at(r, &["state"]) == Some("open")).collect())
+            .unwrap_or_default();
+        let [row] = open.as_slice() else {
+            return Err(blocked("The idea's pull request is not open; nothing to turn off"));
+        };
+        let number = match row.get("number").and_then(Value::as_u64) {
+            Some(n) if n > 0 => n,
+            _ => return Err(blocked("Missing pull request identity")),
+        };
+        let row = self.api(&format!("/pulls/{number}"))?;
+        self.checked_pr(number, &row)?;
+        let row = if Self::auto_merge_on(&row) {
+            self.disable_auto_merge(number, &row)?
+        } else {
+            row
+        };
+        let checks = match self.checks_waiting(&row) {
+            Ok(true) => "pending",
+            Ok(false) => "passed",
+            Err(_) => "failed",
+        };
+        let receipt = json!({"method": kordlet_types::link::PUBLISH_IDEA_PULL_REQUEST, "pull_request_opened": true,
+            "merged": false, "auto_merge": false, "checks": checks, "pr_number": number,
+            "pr_url": spec.pr_url(number), "head": spec.head, "target_branch": spec.target,
+            "source_branch": spec.source});
+        self.evidence.write(RESULT_RECEIPT, &receipt)?;
+        Ok(Publication::Idea(receipt))
+    }
+
     /// IDEAS-01: the finish publication. The tested head goes to the idea branch (a fast-forward, or a lease on the
     /// head the controller named), its pull request into the target is opened or updated with the reviewed title
-    /// and description, GitHub's auto-merge is turned on when asked (else, if the repository does not allow it, the
-    /// worker merges once the checks pass), and the checks are awaited up to the step's wait.
+    /// and description, GitHub's auto-merge is turned on when asked and off when not, and the checks are awaited up
+    /// to the step's wait. When the repository does not allow auto-merge, the worker merges (squash) once the checks
+    /// passed, only as the normal merge does: the destination unmoved (the tested head contains it) and strictly
+    /// protected when enrolled, GitHub showing the pull request mergeable and clean, and the merged tree the tested
+    /// tree. Every merge, GitHub's or the worker's, is read back the same way.
     fn publish_idea_pull_request(&self, tree: &str, options: PublishOptions) -> Result<Publication, MergeBlocked> {
         let spec = &self.spec;
         let Some(IdeaPublication::PullRequest {
@@ -1145,10 +1263,14 @@ impl GitHubForge {
             body,
             auto_merge,
             lease,
+            disable_only,
         }) = &spec.idea
         else {
             return Err(blocked("Unknown publication mode"));
         };
+        if *disable_only {
+            return self.disable_only();
+        }
         let branch = format!("refs/heads/{}", spec.source);
         match self.branch_head(&spec.source)? {
             Some(current) if current == spec.head => {}
@@ -1199,17 +1321,24 @@ impl GitHubForge {
             _ => return Err(blocked("Missing pull request identity")),
         };
         self.progress(json!({"head": spec.head, "pr_number": number, "phase": "pr_created"}))?;
-        let mut auto = false;
+        let mut enabled = false;
         if *auto_merge && let Some(node) = text_at(&pr, &["node_id"]) {
             let request = json!({"query": "mutation($id: ID!, $title: String!, $body: String!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH, commitHeadline: $title, commitBody: $body}) { pullRequest { number } } }",
                 "variables": {"id": node, "title": title, "body": body}});
-            auto = self.gh.graphql(&request).is_ok_and(|answer| {
+            enabled = self.gh.graphql(&request).is_ok_and(|answer| {
                 answer.get("errors").is_none_or(Value::is_null)
                     && !at(&answer, &["data", "enablePullRequestAutoMerge"]).is_null()
             });
         }
+        if !*auto_merge {
+            // The owner turned auto-merge off after GitHub's was turned on.
+            let row = self.api(&format!("/pulls/{number}"))?;
+            if Self::auto_merge_on(&row) {
+                self.disable_auto_merge(number, &row)?;
+            }
+        }
         let deadline = self.pacer.now_us() + options.wait.as_micros() as u64;
-        let finished = |checks: &str| -> Result<Publication, MergeBlocked> {
+        let finished = |checks: &str, auto: bool| -> Result<Publication, MergeBlocked> {
             let receipt = json!({"method": kordlet_types::link::PUBLISH_IDEA_PULL_REQUEST, "pull_request_opened": true,
                 "merged": false, "auto_merge": auto, "checks": checks, "pr_number": number,
                 "pr_url": spec.pr_url(number), "head": spec.head, "target_branch": spec.target,
@@ -1226,6 +1355,7 @@ impl GitHubForge {
             if text_at(&row, &["state"]) != Some("open") {
                 return Err(blocked("Pull request was closed without merging; inspect publication"));
             }
+            let auto = enabled || Self::auto_merge_on(&row);
             let checks = match self.checks_waiting(&row) {
                 Ok(true) => "pending",
                 Ok(false) => "passed",
@@ -1233,24 +1363,28 @@ impl GitHubForge {
                 Err(Stop::Blocked(error)) => return Err(error),
             };
             if checks == "passed" && !*auto_merge {
-                return finished(checks);
+                return finished(checks, auto);
             }
-            if checks == "passed" && !auto && is_true(at(&row, &["mergeable"])) {
-                // The repository does not allow auto-merge: the checks passed, so the worker merges (squash).
-                self.gh.api(
-                    &spec.repo,
-                    &format!("/pulls/{number}/merge"),
-                    Some(
-                        &json!({"sha": spec.head, "merge_method": "squash", "commit_title": title,
-                        "commit_message": body}),
-                    ),
-                    Some("PUT"),
-                )?;
-                break self.api(&format!("/pulls/{number}"))?;
+            if checks == "passed" && !auto {
+                // The repository does not allow auto-merge: the worker merges (squash) as the normal merge path does.
+                self.checked_idea_target()?;
+                if is_true(at(&row, &["mergeable"])) && text_at(&row, &["mergeable_state"]) == Some("clean") {
+                    self.gh.api(
+                        &spec.repo,
+                        &format!("/pulls/{number}/merge"),
+                        Some(
+                            &json!({"sha": spec.head, "merge_method": "squash", "commit_title": title,
+                            "commit_message": body}),
+                        ),
+                        Some("PUT"),
+                    )?;
+                    // Read the actual state after the mutation: a lost or ambiguous answer never implies success.
+                    break self.api(&format!("/pulls/{number}"))?;
+                }
             }
             let now = self.pacer.now_us();
             if now >= deadline {
-                return finished(checks);
+                return finished(checks, auto);
             }
             self.pacer
                 .pause(Duration::from_micros((deadline - now).min(10_000_000)));
@@ -1259,7 +1393,20 @@ impl GitHubForge {
         let (true, Some(commit_sha)) = (is_true(at(&merged, &["merged"])), commit_sha) else {
             return Err(blocked("GitHub has not confirmed the completed merge"));
         };
+        if text_at(&merged, &["head", "sha"]) != Some(spec.head.as_str())
+            || text_at(&merged, &["base", "ref"]) != Some(spec.target.as_str())
+        {
+            return Err(blocked(
+                "The final merged source or destination differs; inspect publication",
+            ));
+        }
         let commit = self.api(&format!("/git/commits/{commit_sha}"))?;
+        let merged_tree = text_at(&commit, &["tree", "sha"]).unwrap_or_default().to_string();
+        if merged_tree != tree {
+            return Err(blocked(
+                "Merged tree differs from tested source; publication needs operator inspection",
+            ));
+        }
         let receipt = MergeReceipt {
             merged: true,
             target_branch: spec.target.clone(),
@@ -1269,7 +1416,7 @@ impl GitHubForge {
             pr_url: Some(spec.pr_url(number)),
             merge_commit: commit_sha.to_string(),
             tree: tree.to_string(),
-            merged_tree: text_at(&commit, &["tree", "sha"]).unwrap_or_default().to_string(),
+            merged_tree,
         };
         self.evidence.write(RESULT_RECEIPT, &receipt.to_v1())?;
         Ok(Publication::Merged(receipt))
@@ -1602,7 +1749,8 @@ impl GitHubReader {
         Ok(
             json!({"pull_request_opened": true, "merged": false, "method": PULL_REQUEST_ONLY, "target_branch": target,
                   "head": tested, "source_branch": source, "pr_number": number,
-                  "pr_url": format!("https://github.com/{}/pull/{number}", self.repo)}),
+                  "pr_url": format!("https://github.com/{}/pull/{number}", self.repo),
+                  "auto_merge": row.get("auto_merge").is_some_and(|a| !a.is_null())}),
         )
     }
 
@@ -2223,12 +2371,14 @@ mod tests {
             panic!("expected an idea receipt");
         };
         assert!(again.get("created").is_none() && again["merge_commit"] == json!(rig.head));
+        // Another card landed first (the controller recorded its head).
         let side = move_idea_branch(&rig, "c.txt", "three");
-        let Publication::Idea(merged) = rig
-            .forge_with(&landing, Arc::default())
-            .publish(PublishOptions::default())
-            .expect("merges")
-        else {
+        let after = |head: &str| {
+            let mut env = landing.to_vec();
+            env.push(("KORDLET_IDEA_HEAD", head));
+            rig.forge_with(&env, Arc::default()).publish(PublishOptions::default())
+        };
+        let Publication::Idea(merged) = after(&side).expect("merges") else {
             panic!("expected an idea receipt");
         };
         assert_eq!(
@@ -2244,10 +2394,7 @@ mod tests {
         assert_eq!(rig.receipt(RESULT_RECEIPT).unwrap()["merge_commit"], json!(merge));
         // The same file written two ways is a conflict: nothing is pushed and the moved head is recorded.
         let conflict = move_idea_branch(&rig, "b.txt", "not two");
-        let error = rig
-            .forge_with(&landing, Arc::default())
-            .publish(PublishOptions::default())
-            .unwrap_err();
+        let error = after(&conflict).unwrap_err();
         assert!(error.0.contains("Destination changed"), "{}", error.0);
         assert_eq!(rig.bare_branch(IDEA), conflict);
         assert_eq!(rig.receipt(MOVED_RECEIPT).unwrap()["target_head"], json!(conflict));
@@ -2255,6 +2402,162 @@ mod tests {
         let mut env: BTreeMap<String, String> = landing.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         env.insert("KORDLET_TARGET_BRANCH".into(), "main".into());
         assert!(MergeSpec::from_env(&env, true).is_err());
+    }
+
+    // IDEAS-FIX-01 (1): a landing uses the idea branch only when it is the idea's: absent before the idea's first card
+    // landed, else descending from the head the controller recorded. A branch another publication took is never
+    // pushed to.
+    #[test]
+    fn a_landing_never_uses_a_branch_that_is_not_the_ideas() {
+        let rig = rig(|_, _, _| {});
+        let landing = |recorded: &str| {
+            let mut env = vec![
+                ("KORDLET_PUBLISH_MODE", "idea_branch"),
+                ("KORDLET_TARGET_BRANCH", IDEA),
+                ("KORDLET_TASK_TITLE", "Login form"),
+            ];
+            if !recorded.is_empty() {
+                env.push(("KORDLET_IDEA_HEAD", recorded));
+            }
+            rig.forge_with(&env, Arc::default()).publish(PublishOptions::default())
+        };
+        // Another publication's branch of the same name exists before the idea's first card lands.
+        let other = move_idea_branch(&rig, "c.txt", "three");
+        let error = landing("").unwrap_err();
+        assert!(error.0.contains("not this idea's"), "{}", error.0);
+        assert_eq!(rig.bare_branch(IDEA), other, "nothing was pushed");
+        // A branch that does not descend from the recorded head is not the idea's either.
+        let error = landing(&rig.head.clone()).unwrap_err();
+        assert!(error.0.contains("does not descend"), "{}", error.0);
+        assert_eq!(rig.bare_branch(IDEA), other);
+        // The recorded head, or a branch descending from it, is the idea's.
+        let Publication::Idea(merged) = landing(&other).expect("lands") else {
+            panic!("expected an idea receipt");
+        };
+        assert_eq!(merged["method"], json!("idea_merge"));
+        // A recorded head with no branch on GitHub stops too.
+        let gone = self::rig(|_, _, _| {});
+        let mut env = vec![("KORDLET_PUBLISH_MODE", "idea_branch"), ("KORDLET_TARGET_BRANCH", IDEA)];
+        let base = gone.base.clone();
+        env.push(("KORDLET_IDEA_HEAD", base.as_str()));
+        let error = gone
+            .forge_with(&env, Arc::default())
+            .publish(PublishOptions::default())
+            .unwrap_err();
+        assert!(error.0.contains("missing"), "{}", error.0);
+        assert!(!gone.bare_has(IDEA));
+    }
+
+    fn finish_env(auto: &'static str, lease: &str) -> Vec<(&'static str, String)> {
+        vec![
+            ("KORDLET_PUBLISH_MODE", "idea_pull_request".to_string()),
+            ("KORDLET_SOURCE_BRANCH", IDEA.to_string()),
+            ("KORDLET_PR_TITLE", "Add login".to_string()),
+            ("KORDLET_PR_BODY", "Done.".to_string()),
+            ("KORDLET_PR_AUTO_MERGE", auto.to_string()),
+            ("KORDLET_IDEA_LEASE", lease.to_string()),
+        ]
+    }
+
+    fn publish_finish(rig: &Rig, env: &[(&'static str, String)]) -> Result<Publication, MergeBlocked> {
+        let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        rig.forge_with(&pairs, Arc::default())
+            .publish(PublishOptions::default())
+    }
+
+    // IDEAS-FIX-01 (2): turned off, GitHub's auto-merge of the idea's pull request is turned off by the next finish
+    // publication, or by the follow-up that only turns it off (nothing pushed, nothing else changed).
+    #[test]
+    fn githubs_auto_merge_is_turned_off_when_the_idea_turns_it_off() {
+        let rig = rig(|model, _, _| model["auto_merge_holds"] = json!(true));
+        vcs(
+            &rig.checkout(),
+            &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", rig.base)],
+        );
+        let Publication::Idea(on) = publish_finish(&rig, &finish_env("1", &rig.base)).expect("opens") else {
+            panic!("expected an open pull request");
+        };
+        assert_eq!((&on["auto_merge"], &on["merged"]), (&json!(true), &json!(false)));
+        let Publication::Idea(off) = publish_finish(&rig, &finish_env("0", &rig.base)).expect("updates") else {
+            panic!("expected an open pull request");
+        };
+        assert_eq!(off["auto_merge"], json!(false));
+        assert!(rig.forge.state()["repos"][REPO]["pulls"][0]["auto_merge"].is_null());
+        assert!(
+            !rig.reader().opened_pull_request(1, "main", &rig.head, IDEA).unwrap()["auto_merge"]
+                .as_bool()
+                .unwrap()
+        );
+        // The follow-up of an abandoned idea: on again, then only turned off.
+        publish_finish(&rig, &finish_env("1", &rig.base)).expect("on again");
+        let before = rig.mutations().len();
+        let mut only = finish_env("0", &rig.base);
+        only.push(("KORDLET_IDEA_FOLLOWUP", "disable".to_string()));
+        let Publication::Idea(receipt) = publish_finish(&rig, &only).expect("turned off") else {
+            panic!("expected an open pull request");
+        };
+        assert_eq!(receipt["auto_merge"], json!(false));
+        assert_eq!(rig.mutations()[before..], ["POST /graphql".to_string()]);
+        assert!(rig.forge.state()["repos"][REPO]["pulls"][0]["auto_merge"].is_null());
+        // Turning off never turns on.
+        let mut both = finish_env("1", &rig.base);
+        both.push(("KORDLET_IDEA_FOLLOWUP", "disable".to_string()));
+        let env: BTreeMap<String, String> = both.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        assert!(MergeSpec::from_env(&env, true).is_err());
+    }
+
+    // IDEAS-FIX-01 (3): the worker's own squash merge (a repository without auto-merge) checks what the normal merge
+    // checks: an unmoved destination (else a moved-destination receipt and nothing merged), the enrolled strict
+    // protection, and GitHub showing the pull request mergeable and clean.
+    #[test]
+    fn the_workers_squash_merge_checks_what_the_normal_merge_checks() {
+        let setup = |tweak: fn(&mut Value)| {
+            let rig = rig(move |model, _, _| {
+                model["allow_auto_merge"] = json!(false);
+                tweak(model);
+            });
+            vcs(
+                &rig.checkout(),
+                &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", rig.base)],
+            );
+            rig
+        };
+        let merged = |rig: &Rig| rig.mutations().iter().any(|m| m.ends_with("/merge"));
+        // The destination moved past what the tested head contains.
+        let moved = setup(|_| {});
+        let at = moved.checkout();
+        vcs(&at, &["checkout", "-q", "--detach", &moved.base]);
+        std::fs::write(at.join("d.txt"), "four").expect("write");
+        vcs(&at, &["add", "-A"]);
+        vcs(&at, &["commit", "-q", "-m", "main moved"]);
+        let main = vcs(&at, &["rev-parse", "HEAD"]);
+        vcs(&at, &["push", "-q", "origin", &format!("{main}:refs/heads/main")]);
+        vcs(&at, &["checkout", "-q", "--detach", &moved.head]);
+        let error = publish_finish(&moved, &finish_env("1", &moved.base)).unwrap_err();
+        assert!(error.0.contains("Destination changed"), "{}", error.0);
+        assert_eq!(moved.receipt(MOVED_RECEIPT).unwrap()["target_head"], json!(main));
+        assert!(!merged(&moved));
+        // The enrolled strict protection is missing.
+        let loose =
+            setup(|model| model["branches"]["main"]["protection"]["enforce_admins"] = json!({"enabled": false}));
+        let error = publish_finish(&loose, &finish_env("1", &loose.base)).unwrap_err();
+        assert!(error.0.contains("strict status checks"), "{}", error.0);
+        assert!(!merged(&loose));
+        // GitHub does not show the pull request clean: nothing merges, the open pull request is reported.
+        let blocked = setup(|model| model["pull_defaults"] = json!({"mergeable": true, "mergeable_state": "blocked"}));
+        let Publication::Idea(open) = publish_finish(&blocked, &finish_env("1", &blocked.base)).expect("reports")
+        else {
+            panic!("expected an open pull request");
+        };
+        assert_eq!((&open["merged"], &open["auto_merge"]), (&json!(false), &json!(false)));
+        assert!(!merged(&blocked));
+        // All of it holds: the worker merges, and the merged tree is the tested tree.
+        let clean = setup(|_| {});
+        let Publication::Merged(receipt) = publish_finish(&clean, &finish_env("1", &clean.base)).expect("merges")
+        else {
+            panic!("expected a merge");
+        };
+        assert!(receipt.tree_equal());
     }
 
     // IDEAS-01: the finish publication pushes the tested head to the idea branch, opens its pull request with the

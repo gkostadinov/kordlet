@@ -103,9 +103,13 @@ pub fn interactive_job(job: &Map<String, Value>) -> bool {
     text(job, "stage") == "answer" && job.get("evidence_only") == Some(&Value::Bool(true))
 }
 
-/// v1 `after_completion`: questions and environment deploys may run on a finished task.
+/// v1 `after_completion`: questions and environment deploys may run on a finished task. IDEAS-01: so may the merge
+/// step of an idea's finish run that only turns GitHub's auto-merge off.
 pub fn after_completion(job: &Map<String, Value>) -> bool {
-    text(job, "stage") == "answer" || is_set(job, "environment")
+    text(job, "stage") == "answer"
+        || is_set(job, "environment")
+        || (text(job, "stage") == "merge"
+            && text(job, crate::idea_finish::FOLLOWUP_KEY) == crate::idea_finish::FOLLOWUP_DISABLE)
 }
 
 /// The step as the publication authority must judge it at a grant: held by the claiming worker. PUBLISHER-ANY-01:

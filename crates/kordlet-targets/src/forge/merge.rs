@@ -46,6 +46,11 @@ pub const PR_TITLE_ENV: &str = "KORDLET_PR_TITLE";
 pub const PR_BODY_ENV: &str = "KORDLET_PR_BODY";
 pub const PR_AUTO_MERGE_ENV: &str = "KORDLET_PR_AUTO_MERGE";
 pub const IDEA_LEASE_ENV: &str = "KORDLET_IDEA_LEASE";
+/// IDEAS-01: the idea branch head the controller recorded for a landing (empty before the first card lands): the
+/// branch must be absent while it is empty, and descend from it otherwise.
+pub const IDEA_HEAD_ENV: &str = "KORDLET_IDEA_HEAD";
+/// IDEAS-01: a finish publication that only turns GitHub's auto-merge of the open pull request off (`disable`).
+pub const IDEA_FOLLOWUP_ENV: &str = "KORDLET_IDEA_FOLLOWUP";
 /// PR-BRANCH-NAME-01: the variable that names the publication's source branch.
 pub const SOURCE_BRANCH_ENV: &str = "KORDLET_SOURCE_BRANCH";
 /// The source branch of a run that stores no readable name.
@@ -125,7 +130,9 @@ fn blocked(text: &str) -> MergeBlocked {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdeaPublication {
     /// Land the tested head in the idea branch (`target`): create it, fast-forward it, or merge onto its moved head.
-    Branch,
+    /// `recorded` is the head the controller recorded for the idea: `None` lands only on an absent branch, a head
+    /// only on a branch that descends from it, so a branch of another publication that took the name is never used.
+    Branch { recorded: Option<String> },
     /// Push the tested head to the idea branch (`source`), open or update its pull request into `target`, and, with
     /// `auto_merge`, have GitHub merge it (squash) once its checks pass.
     PullRequest {
@@ -134,6 +141,8 @@ pub enum IdeaPublication {
         auto_merge: bool,
         /// The idea branch head the push may replace when the tested head does not descend from it.
         lease: Option<String>,
+        /// Only turn GitHub's auto-merge of the open pull request off: push nothing, change nothing else.
+        disable_only: bool,
     },
 }
 
@@ -187,7 +196,13 @@ impl MergeSpec {
             _ => return Err(blocked("Unknown publication mode")),
         };
         let idea = match mode.as_str() {
-            IDEA_BRANCH => Some(IdeaPublication::Branch),
+            IDEA_BRANCH => {
+                let recorded = Some(get(IDEA_HEAD_ENV)).filter(|h| !h.is_empty());
+                if recorded.as_deref().is_some_and(|h| !is_revision(h)) {
+                    return Err(blocked("Invalid recorded idea branch head"));
+                }
+                Some(IdeaPublication::Branch { recorded })
+            }
             IDEA_PULL_REQUEST => {
                 let title = one_line(&get(PR_TITLE_ENV), 200);
                 let body: String = get(PR_BODY_ENV).chars().take(16_000).collect();
@@ -195,11 +210,21 @@ impl MergeSpec {
                 if title.is_empty() || body.trim().is_empty() || lease.as_deref().is_some_and(|l| !is_revision(l)) {
                     return Err(blocked("An idea pull request needs its title, description and lease"));
                 }
+                let disable_only = match get(IDEA_FOLLOWUP_ENV).as_str() {
+                    "" => false,
+                    "disable" => true,
+                    _ => return Err(blocked("Unknown idea follow-up")),
+                };
+                let auto_merge = get(PR_AUTO_MERGE_ENV) == "1";
+                if disable_only && auto_merge {
+                    return Err(blocked("Turning auto-merge off never turns it on"));
+                }
                 Some(IdeaPublication::PullRequest {
                     title,
                     body,
-                    auto_merge: get(PR_AUTO_MERGE_ENV) == "1",
+                    auto_merge,
                     lease,
+                    disable_only,
                 })
             }
             _ => None,
@@ -209,7 +234,7 @@ impl MergeSpec {
                 "An idea publication never pushes directly or resumes a pending one",
             ));
         }
-        if idea == Some(IdeaPublication::Branch)
+        if matches!(idea, Some(IdeaPublication::Branch { .. }))
             && (!idea_branch_ok(&target) || (!default_branch.is_empty() && default_branch == target))
         {
             return Err(blocked(
