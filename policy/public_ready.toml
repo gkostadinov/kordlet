@@ -80,8 +80,7 @@ allow = [
   "@openai-bundled.enabled",
 ]
 
-# UUIDs that stand for an identifier in test data of the v1 tree (`tests/`, `swarmhub/static/hub/mock.js`), which is
-# read-only. The documentation values of the RFCs are built into the scanner.
+# UUIDs that stand for an identifier in test data (`hub/mock.js`). The documentation values of the RFCs are built into the scanner.
 [uuids]
 allow = [
   "7f3c9a2e-41d8-4b9e-a3f1-2c6d8e0b5a17",

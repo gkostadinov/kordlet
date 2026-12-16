@@ -1,4 +1,4 @@
-// The live transcript of one step (BUILD_PLAN P10-03; the rendering rules of v1's swarmhub/static/hub/transcript.js).
+// The live transcript of one step (BUILD_PLAN P10-03; the rendering rules of the hub's hub/transcript.js).
 //
 // The stored entries are read from the transcript route after the last cursor; token deltas from the stream grow
 // the text in between. The view follows the tail unless the reader scrolled up, and then a "Jump to latest" button

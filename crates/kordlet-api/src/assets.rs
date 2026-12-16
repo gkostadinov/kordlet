@@ -1,13 +1,13 @@
-//! The embedded web assets, served at v1's paths with v1's file-name and content-type rules
-//! (`swarmhub/server.py:314-330`).
+//! The embedded web assets, served at the hub's paths with its file-name and content-type rules.
 //!
-//! The files are compiled in from a list `build.rs` generates from `swarmhub/static/` (and `web/` once it exists),
-//! so nothing is read from disk at run time. Paths v1 serves:
+//! The files are compiled in from a list `build.rs` generates from `hub/` and `web/`, so nothing is read from disk at
+//! run time. Paths served:
 //!
 //! * `/`, `/index.html`, `/hub`, `/hub/`: `hub/index.html`;
 //! * `/hub/<name>`: a file of `hub/` whose name matches `[a-z0-9][a-z0-9_.-]{0,80}`, holds no `..` and has one of
-//!   v1's suffixes; anything else under `/hub/` is 404 `Unknown route`;
-//! * `/fonts/InterVariable.woff2`, `/fonts/OFL.txt`, `/manifest.webmanifest`, `/sw.js`, `/icon.svg`.
+//!   the hub's suffixes; anything else under `/hub/` is 404 `Unknown route`;
+//! * `/fonts/InterVariable.woff2`, `/fonts/OFL.txt`, `/manifest.webmanifest`, `/sw.js`, `/icon.svg`: the files of
+//!   `hub/root/`, the hub's shell at the site root.
 
 use axum::Router;
 use axum::extract::Path;
@@ -20,8 +20,11 @@ use crate::state::AppState;
 
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
-/// The directory v1 serves from, relative to the repository.
-pub const STATIC_ROOT: &str = "swarmhub/static";
+/// The hub UI, relative to the repository.
+pub const HUB_ROOT: &str = "hub";
+
+/// The hub's files served at the site root, relative to the repository.
+pub const SITE_ROOT: &str = "hub/root";
 
 /// An embedded file by its path relative to the repository.
 pub fn file(path: &str) -> Option<&'static [u8]> {
@@ -31,7 +34,7 @@ pub fn file(path: &str) -> Option<&'static [u8]> {
         .map(|i| ASSETS[i].1)
 }
 
-/// v1's content types for files under `/hub/`, by suffix.
+/// The content types of files under `/hub/` (and `/app/`), by suffix.
 pub fn hub_content_type(name: &str) -> Option<&'static str> {
     let suffix = name.rfind('.').map(|i| &name[i..])?;
     Some(match suffix {
@@ -56,8 +59,8 @@ fn valid_hub_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
-/// What v1 serves for a GET of `path`: the bytes and content type, or `None` when the path names no servable file
-/// (for a path under `/hub/`, v1 then answers 404 `Unknown route`; [`is_asset_path`] tells the static paths apart).
+/// What a GET of `path` serves: the bytes and content type, or `None` when the path names no servable file
+/// (for a path under `/hub/`, the answer is then 404 `Unknown route`; [`is_asset_path`] tells the static paths apart).
 pub fn lookup(path: &str) -> Option<(&'static [u8], &'static str)> {
     let fixed = match path {
         "/fonts/InterVariable.woff2" => Some(("fonts/InterVariable.woff2", "font/woff2")),
@@ -68,7 +71,7 @@ pub fn lookup(path: &str) -> Option<(&'static [u8], &'static str)> {
         _ => None,
     };
     if let Some((name, kind)) = fixed {
-        return file(&format!("{STATIC_ROOT}/{name}")).map(|b| (b, kind));
+        return file(&format!("{SITE_ROOT}/{name}")).map(|b| (b, kind));
     }
     let name = match path {
         "/" | "/index.html" | "/hub" | "/hub/" => "index.html",
@@ -78,14 +81,14 @@ pub fn lookup(path: &str) -> Option<(&'static [u8], &'static str)> {
         return None;
     }
     let kind = hub_content_type(name)?;
-    file(&format!("{STATIC_ROOT}/hub/{name}")).map(|b| (b, kind))
+    file(&format!("{HUB_ROOT}/{name}")).map(|b| (b, kind))
 }
 
 /// The directory the v2 mission control is served from, relative to the repository.
 pub const WEB_ROOT: &str = "web";
 
 /// The v2 mission control (`BUILD_PLAN` P10-02) under `/app/`: `/app` and `/app/` are `index.html`; `/app/<path>` is a
-/// file of `web/` whose path segments match `[a-z0-9][a-z0-9_.-]{0,80}` and whose suffix is one of v1's. The
+/// file of `web/` whose path segments match `[a-z0-9][a-z0-9_.-]{0,80}` and whose suffix is one of the hub's. The
 /// package files and type declarations are not served.
 pub fn lookup_app(path: &str) -> Option<(&'static [u8], &'static str)> {
     let rest = match path {
@@ -103,7 +106,7 @@ pub fn lookup_app(path: &str) -> Option<(&'static [u8], &'static str)> {
     file(&format!("{WEB_ROOT}/{rest}")).map(|b| (b, kind))
 }
 
-/// Whether v1 treats `path` as a static path (served without authentication).
+/// Whether `path` is a static path (served without authentication).
 pub fn is_asset_path(path: &str) -> bool {
     matches!(
         path,
@@ -199,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_paths_resolve_with_v1_types() {
+    fn hub_paths_resolve_with_their_types() {
         let (index, kind) = lookup("/").unwrap();
         assert_eq!(kind, "text/html; charset=utf-8");
         assert_eq!(lookup("/hub/").unwrap().0, index);
@@ -225,6 +228,11 @@ mod tests {
             "/hub/sub/app.js",
             "/hub/app.py",
             "/fonts/other.woff2",
+            // The shell files live in `hub/root/` and are served only at the site root.
+            "/hub/sw.js",
+            "/hub/icon.svg",
+            "/hub/root/sw.js",
+            "/hub/root",
         ] {
             assert!(lookup(path).is_none(), "{path}");
         }

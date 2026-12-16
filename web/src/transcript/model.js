@@ -1,4 +1,4 @@
-// The transcript of one step as data (BUILD_PLAN P10-03; the rules of v1's swarmhub/static/hub/transcript.js).
+// The transcript of one step as data (BUILD_PLAN P10-03; the rules of the hub's hub/transcript.js).
 //
 // Entries are patched in place by id (a tool call that starts and later completes is one entry whose status changes)
 // and kept in (ts, seq) order. Token deltas from the stream grow the text of the entry they name, or a provisional
@@ -174,7 +174,7 @@ export function editDiff(rawInput) {
 // shell row shows the command without those prefixes, the directory they lead to beside it, and the description the
 // agent gave the call (Claude Code's Bash tool sends one) above it. The expanded input keeps the whole command. The
 // worker drops a `cd` into the session's own directory from new titles by the same grammar (`kordlet-exec` `split_cd`),
-// and the hub client (`swarmhub/static/hub/model.js`) has the same rules; `command.test.js` runs one table against both.
+// and the hub client (`hub/model.js`) has the same rules; `command.test.js` runs one table against both.
 
 /** Tool names whose title is a shell command: Claude's and Paseo's `Bash`, Codex's `shell`, and the other names the
  * worker titles as one (`kordlet-exec` `tool_title`). */

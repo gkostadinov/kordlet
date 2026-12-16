@@ -1,5 +1,5 @@
 // The domain model the screens share: lanes, statuses and the words that tell the owner what a card needs.
-// One place for this copy, for web and mobile alike (v1 kept two copies, static/hub/model.js:235-290).
+// One place for this copy, for web and mobile alike (v1 kept two copies, hub/model.js:235-290).
 
 /** @typedef {import("./types").CardView} CardView */
 /** @typedef {import("./types").StepView} StepView */

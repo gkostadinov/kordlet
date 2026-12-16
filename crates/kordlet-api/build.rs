@@ -1,11 +1,11 @@
-//! Generates the list of embedded static assets: every file under `swarmhub/static/` and, once it exists, `web/`,
+//! Generates the list of embedded static assets: every file under `hub/` (the hub UI) and `web/` (mission control),
 //! sorted by path, so adding a file needs no code change. Hidden files (names starting with a dot), `node_modules`,
 //! `tests` directories and `*.test.js` files are skipped.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-const ROOTS: [&str; 2] = ["swarmhub/static", "web"];
+const ROOTS: [&str; 2] = ["hub", "web"];
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {

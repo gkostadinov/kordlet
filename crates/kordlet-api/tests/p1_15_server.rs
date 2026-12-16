@@ -287,7 +287,7 @@ async fn request_bodies_follow_v1_rules() {
 async fn static_assets_are_served_at_v1_paths_without_authentication() {
     let rig = rig();
     let router = app(rig.state(), Vec::new());
-    let index = std::fs::read(repo_root().join("swarmhub/static/hub/index.html")).unwrap();
+    let index = std::fs::read(repo_root().join("hub/index.html")).unwrap();
     for path in ["/", "/index.html", "/hub", "/hub/"] {
         let r = call(&router, get_req(path).body(Body::empty()).unwrap()).await;
         assert_eq!(r.status, StatusCode::OK, "{path}");
@@ -296,10 +296,7 @@ async fn static_assets_are_served_at_v1_paths_without_authentication() {
     }
     let r = call(&router, get_req("/hub/app.js").body(Body::empty()).unwrap()).await;
     assert_eq!(r.headers["content-type"], "text/javascript; charset=utf-8");
-    assert_eq!(
-        r.body,
-        std::fs::read(repo_root().join("swarmhub/static/hub/app.js")).unwrap()
-    );
+    assert_eq!(r.body, std::fs::read(repo_root().join("hub/app.js")).unwrap());
     let r = call(
         &router,
         get_req("/fonts/InterVariable.woff2").body(Body::empty()).unwrap(),
@@ -349,7 +346,7 @@ fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
 fn the_asset_list_equals_the_directory() {
     let root = repo_root().canonicalize().unwrap();
     let mut on_disk = Vec::new();
-    for dir in ["swarmhub/static", "web"] {
+    for dir in ["hub", "web"] {
         if root.join(dir).is_dir() {
             walk(&root.join(dir), &root, &mut on_disk);
         }

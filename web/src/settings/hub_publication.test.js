@@ -1,13 +1,13 @@
-// What the hub at / (`swarmhub/static/hub/`) says about who publishes a project's merges (PUBLISHER-ANY-01) and about
+// What the hub at / (`hub/`) says about who publishes a project's merges (PUBLISHER-ANY-01) and about
 // a task without a target branch, which opens a pull request instead of merging (EMPTY-TARGET-PR-01).
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { completionText } from "../../../swarmhub/static/hub/model.js";
-import { ANY_PUBLISHER, publisherChoices, publisherText, repoKey } from "../../../swarmhub/static/hub/view-settings.js";
-import { EMPTY_TARGET_LABEL, pullRequestBaseText } from "../../../swarmhub/static/hub/dialogs.js";
-import { state } from "../../../swarmhub/static/hub/store.js";
+import { completionText } from "../../../hub/model.js";
+import { ANY_PUBLISHER, publisherChoices, publisherText, repoKey } from "../../../hub/view-settings.js";
+import { EMPTY_TARGET_LABEL, pullRequestBaseText } from "../../../hub/dialogs.js";
+import { state } from "../../../hub/store.js";
 
 test("a project names its pinned publisher or any available machine", () => {
   state.nodes.list = [{ id: "w-mac", machine: "macbook" }, { id: "w-ubuntu", machine: "ubuntu" }];

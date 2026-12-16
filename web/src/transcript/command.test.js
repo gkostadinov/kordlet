@@ -1,11 +1,11 @@
 // The rules a shell row is read by, run against both clients that show transcripts: mission control and the phone
-// (`./model.js`) and the hub (`swarmhub/static/hub/model.js`), so the two copies cannot drift apart.
+// (`./model.js`) and the hub (`hub/model.js`), so the two copies cannot drift apart.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import * as app from "./model.js";
-import * as hub from "../../../swarmhub/static/hub/model.js";
+import * as hub from "../../../hub/model.js";
 
 const WT = "/Users/user/.config/kordlet/worker-state/worktrees/.warm/repo-acme-orbit-50d0dc45/cards/c-7f3a";
 

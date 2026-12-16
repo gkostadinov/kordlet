@@ -79,8 +79,8 @@ async fn check_v2_mutation(State(state): State<AppState>, request: Request, next
     next.run(request).await
 }
 
-/// The v2 mutations a v1 page makes: the push subscription of v1's "Enable notifications" control
-/// (`swarmhub/static/hub/notifications.js`), which sends no `Idempotency-Key` and is in v1's frozen release tree.
+/// The v2 mutations the hub makes: the push subscription of its "Enable notifications" control
+/// (`hub/notifications.js`), which sends no `Idempotency-Key`.
 /// A subscription is the same for the same endpoint, so a retry repeats nothing.
 pub const KEYLESS: &[&str] = &["/api/v2/push/subscribe"];
 
