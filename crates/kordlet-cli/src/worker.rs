@@ -1579,6 +1579,9 @@ mod live {
     const HUB_EVERY: Duration = Duration::from_secs(180);
     /// A failed advertisement of a changed hub readiness is tried again at most this often.
     const READVERTISE_EVERY: Duration = Duration::from_secs(60);
+    /// The projects' branches are read from GitHub at most this often (v1 `_telemetry`, every 120 s). The controller
+    /// takes a report up to an hour old and checks a card's target against one at most five minutes old.
+    const GITHUB_EVERY: Duration = Duration::from_secs(120);
 
     /// The models this machine's Codex lists, for the owner's model choices: its model cache (`models_cache.json` in
     /// `$CODEX_HOME`, else `~/.codex`, the home the worker's Codex and Paseo's Codex provider read), cut to the fields
@@ -1688,6 +1691,62 @@ mod live {
             Some(Value::Object(o)) => !o.is_empty(),
             Some(Value::Bool(true)) => true,
         }
+    }
+
+    /// Whether `repo` is a plain `owner/name` of GitHub (v1 `project_metadata`).
+    pub(crate) fn repo_ok(repo: &str) -> bool {
+        let part = |p: &str| {
+            !p.is_empty()
+                && p != "."
+                && p != ".."
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        };
+        matches!(repo.split_once('/'), Some((owner, name)) if part(owner) && part(name))
+    }
+
+    /// A branch name as the controller keeps it: 1 to 240 characters, none of them a control character.
+    fn branch_name(value: Option<&Value>) -> Option<String> {
+        value
+            .and_then(Value::as_str)
+            .filter(|n| (1..=240).contains(&n.chars().count()) && !n.chars().any(char::is_control))
+            .map(str::to_string)
+    }
+
+    /// One project's branch report (v1 `project_metadata.collect`), in the shape the controller keeps as
+    /// `github:<project>`: the repository's default branch and up to 500 branches, read from `repos/<repo>` and at
+    /// most five pages of `repos/<repo>/branches`. `None` when any answer is missing or not what GitHub sends, so a
+    /// report is whole or absent.
+    pub(crate) fn branch_report(
+        repo: &str,
+        read: &mut dyn FnMut(&str) -> Option<Value>,
+        observed_at: &str,
+    ) -> Option<Value> {
+        let metadata = read(&format!("repos/{repo}"))?;
+        let default = branch_name(metadata.get("default_branch"))?;
+        let mut branches = Vec::new();
+        let mut truncated = false;
+        for page in 1..=5 {
+            let values = read(&format!("repos/{repo}/branches?per_page=100&page={page}"))?;
+            let values = values.as_array()?;
+            for item in values {
+                let protected = item.get("protected")?.as_bool()?;
+                let name = branch_name(item.get("name"))?;
+                branches.push(json!({"name": name, "protected": protected}));
+            }
+            if values.len() < 100 {
+                break;
+            }
+            truncated = page == 5;
+        }
+        branches.truncate(500);
+        Some(json!({
+            "repo": repo,
+            "default_branch": default,
+            "branches": branches,
+            "truncated": truncated,
+            "observed_at": observed_at,
+        }))
     }
 
     /// An executable by name on `PATH`, or by path.
@@ -2269,6 +2328,9 @@ mod live {
         registered_capacity: Arc<AtomicUsize>,
         /// COMPUTER-USE-01: what every registration reports of computer use, per agent.
         computer_use: Mutex<Option<Arc<run_loop::ComputerUseAttester>>>,
+        /// When the projects' branches were last read from GitHub, and whether a read runs ([`Live::start_github`]).
+        github_last: Mutex<Option<Instant>>,
+        github_running: AtomicBool,
     }
 
     /// The hub link's status and readiness, without waiting for the link while something holds it: a job holds it for
@@ -2349,6 +2411,8 @@ mod live {
                 advertised_hub: Mutex::new((None, None)),
                 registered_capacity: Arc::new(AtomicUsize::new(1)),
                 computer_use: Mutex::new(None),
+                github_last: Mutex::new(None),
+                github_running: AtomicBool::new(false),
             })
         }
 
@@ -2526,6 +2590,7 @@ mod live {
         /// keep the hub informed.
         pub fn tick(self: &Arc<Self>) {
             self.start_sync();
+            self.start_github();
             // COMPUTER-USE-01: the checks that are due (a day old, a changed CLI) run off this thread.
             if let Some(a) = self.computer_use.lock().unwrap_or_else(|p| p.into_inner()).clone() {
                 a.refresh_if_due(super::unix_now_s());
@@ -2557,6 +2622,113 @@ mod live {
             if spawned.is_err() {
                 self.hub_running.store(false, Ordering::SeqCst);
             }
+        }
+
+        /// Reads the branches of every project that asks for it (`github_metadata`, which managed projects set) with
+        /// the owner's GitHub CLI, at most every [`GITHUB_EVERY`] and on its own thread, and reports them in a heartbeat
+        /// of their own (v1 `project_metadata.collect`). The controller checks a card's target branch against this
+        /// list before it merges; it refuses a whole heartbeat whose report it does not accept, so the report never
+        /// rides on a job's lease heartbeat.
+        fn start_github(self: &Arc<Self>) {
+            {
+                let mut last = self.github_last.lock().unwrap_or_else(|p| p.into_inner());
+                if last.is_some_and(|t| t.elapsed() < GITHUB_EVERY) {
+                    return;
+                }
+                *last = Some(Instant::now());
+            }
+            if self.github_running.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let live = self.clone();
+            let spawned = std::thread::Builder::new()
+                .name("github-branches".into())
+                .spawn(move || {
+                    live.report_github();
+                    live.github_running.store(false, Ordering::SeqCst);
+                });
+            if spawned.is_err() {
+                self.github_running.store(false, Ordering::SeqCst);
+            }
+        }
+
+        fn report_github(&self) {
+            // A project behind the hub is advertised only while the hub is ready; a report on one the controller
+            // does not list for this worker would be refused with the rest of its heartbeat.
+            let hub_ready = self
+                .host
+                .hub
+                .as_ref()
+                .is_none_or(|link| read_hub(link, &self.hub_seen).1);
+            let fallback = self
+                .managed
+                .options
+                .get("github_cli")
+                .and_then(Value::as_str)
+                .unwrap_or("gh");
+            let mut reports = Vec::new();
+            for (id, project) in self.host.projects() {
+                if !truthy(project.get("github_metadata")) || (truthy(project.get("hub_resource")) && !hub_ready) {
+                    continue;
+                }
+                let Some(repo) = project
+                    .get("github_repo")
+                    .and_then(Value::as_str)
+                    .filter(|r| repo_ok(r))
+                else {
+                    continue;
+                };
+                let cli = project.get("github_cli").and_then(Value::as_str).unwrap_or(fallback);
+                if cli.is_empty() || cli.contains('\0') {
+                    continue;
+                }
+                let Some(binary) = which(cli) else {
+                    continue;
+                };
+                let observed_at = kordlet_types::rfc3339(kordlet_types::Clock::now(&kordlet_proc::clock::SystemClock));
+                let mut read = |path: &str| self.gh_api(&binary, path);
+                if let Some(report) = branch_report(repo, &mut read, &observed_at) {
+                    reports.push((id, report));
+                }
+            }
+            for chunk in reports.chunks(8) {
+                let github: Map<String, Value> = chunk.iter().cloned().collect();
+                if let Err(e) = self.client.heartbeat(&json!({ "github": github })) {
+                    tracing::warn!(target: "kordlet::worker", error = %e.message, "the controller did not take the projects' branch report");
+                }
+            }
+        }
+
+        /// One read-only `gh api` answer, or `None`; nothing of a failed read (its stderr may name the login) is kept.
+        fn gh_api(&self, binary: &Path, path: &str) -> Option<Value> {
+            let mut request = CommandRequest::new(
+                vec![
+                    binary.to_string_lossy().into_owned(),
+                    "api".into(),
+                    "--hostname".into(),
+                    "github.com".into(),
+                    path.into(),
+                ],
+                &std::env::temp_dir(),
+                Duration::from_secs(10),
+            );
+            request.set = vec![("GH_PROMPT_DISABLED".into(), "1".into())];
+            request.max_bytes = Some(2 * 1024 * 1024);
+            let mut out = String::new();
+            let outcome = self.host.exec.run(
+                &request,
+                &mut |channel, line| {
+                    if matches!(channel, kordlet_targets::worktree::deps::Channel::Stdout) {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                },
+                &|| false,
+            );
+            if !outcome.is_ok_and(|o| !o.failed()) {
+                return None;
+            }
+            serde_json::from_str(&out).ok()
         }
 
         /// The extra fields of a heartbeat.
@@ -4836,5 +5008,112 @@ resume_argv = [\"newagent\", \"{id}\"]\nresume_hint = \"r\"\nevidence_flags = []
         assert_eq!(cfg.driver_settings["provider"], "p");
         let enrolled = ["newagent".to_string()];
         assert_eq!(computer_use_harnesses(&registry, enrolled.iter()), ["newagent"]);
+    }
+}
+
+#[cfg(test)]
+mod branch_report_tests {
+    use super::live::{branch_report, repo_ok};
+    use serde_json::{Value, json};
+
+    /// A scripted `gh api`.
+    type Read = Box<dyn FnMut(&str) -> Option<Value>>;
+
+    fn page(from: usize, count: usize) -> Value {
+        Value::Array(
+            (from..from + count)
+                .map(|n| json!({"name": format!("b{n}"), "protected": n == 0, "commit": {"sha": "x"}}))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_project_reports_its_default_branch_and_every_branch_over_its_pages() {
+        let mut asked = Vec::new();
+        let mut read = |path: &str| {
+            asked.push(path.to_string());
+            match path {
+                "repos/o/r" => Some(json!({"default_branch": "main", "private": true})),
+                "repos/o/r/branches?per_page=100&page=1" => Some(page(0, 100)),
+                "repos/o/r/branches?per_page=100&page=2" => Some(page(100, 3)),
+                _ => None,
+            }
+        };
+        let report = branch_report("o/r", &mut read, "2026-12-16T07:00:00Z").expect("a report");
+        assert_eq!(report["repo"], "o/r");
+        assert_eq!(report["default_branch"], "main");
+        assert_eq!(report["observed_at"], "2026-12-16T07:00:00Z");
+        assert_eq!(report["truncated"], false);
+        let branches = report["branches"].as_array().unwrap();
+        assert_eq!(branches.len(), 103);
+        assert_eq!(branches[0], json!({"name": "b0", "protected": true}));
+        assert_eq!(branches[102], json!({"name": "b102", "protected": false}));
+        assert_eq!(asked.len(), 3, "no page after a short one: {asked:?}");
+    }
+
+    #[test]
+    fn a_report_is_whole_or_absent_and_stops_at_five_pages() {
+        let answer = |metadata: Value, first: Value| {
+            move |path: &str| match path {
+                "repos/o/r" => Some(metadata.clone()),
+                "repos/o/r/branches?per_page=100&page=1" => Some(first.clone()),
+                _ => None,
+            }
+        };
+        let none = |mut read: Read| branch_report("o/r", &mut *read, "t").is_none();
+        assert!(none(Box::new(answer(json!({}), page(0, 1)))), "no default branch");
+        assert!(
+            none(Box::new(answer(json!({"default_branch": ""}), page(0, 1)))),
+            "an empty default"
+        );
+        assert!(
+            none(Box::new(answer(
+                json!({"default_branch": "main"}),
+                json!([{"name": "a"}])
+            ))),
+            "no protected flag"
+        );
+        assert!(
+            none(Box::new(answer(
+                json!({"default_branch": "main"}),
+                json!([{"name": "a\nb", "protected": false}])
+            ))),
+            "a control character"
+        );
+        assert!(
+            none(Box::new(answer(
+                json!({"default_branch": "main"}),
+                json!({"message": "Not Found"})
+            ))),
+            "not a list"
+        );
+        assert!(
+            none(Box::new(answer(json!({"default_branch": "main"}), page(0, 100)))),
+            "a later page failed"
+        );
+        let mut pages = 0;
+        let mut read = |path: &str| {
+            if path == "repos/o/r" {
+                return Some(json!({"default_branch": "main"}));
+            }
+            pages += 1;
+            Some(page(pages * 100, 100))
+        };
+        let report = branch_report("o/r", &mut read, "t").expect("a report");
+        assert_eq!(pages, 5);
+        assert_eq!(report["truncated"], true);
+        assert_eq!(report["branches"].as_array().unwrap().len(), 500);
+    }
+
+    #[test]
+    fn only_a_plain_owner_and_name_is_read() {
+        for good in ["o/r", "my-org/my.repo_1"] {
+            assert!(repo_ok(good), "{good}");
+        }
+        for bad in [
+            "", "o", "o/", "/r", "o/r/x", "../r", "o/..", "o/.", "o r/x", "o/r?x", "o/r\0",
+        ] {
+            assert!(!repo_ok(bad), "{bad:?}");
+        }
     }
 }

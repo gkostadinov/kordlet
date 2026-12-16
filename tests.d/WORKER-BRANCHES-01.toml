@@ -1,0 +1,5 @@
+# Rust tests added by work package WORKER-BRANCHES-01 (the Rust worker reports its projects' GitHub branches again, as v1's worker did: a project's default branch and up to 500 branches read with the owner's GitHub CLI every two minutes, a report whole or absent, and only for a plain owner/name repository), per crate; counted on every Unix platform.
+package = "WORKER-BRANCHES-01"
+
+[added]
+kordlet-cli = 3
