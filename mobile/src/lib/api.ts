@@ -22,6 +22,7 @@ import type {
   FollowupKind,
   Message,
   BrainstormDraft,
+  IdeaChange,
   PlanningPlan,
   AttachmentReceipt,
   MessageAttachment,
@@ -29,6 +30,9 @@ import type {
 import { scopeBase } from "./attachments.ts";
 import type { AttachmentScope } from "./attachments.ts";
 import { MAX_ARTIFACT_PREVIEW_BYTES, validateImageArtifact } from "./images.ts";
+
+/** A brainstorm's idea fields, sent only when the owner changed them (docs/v2/ideas.md). */
+export type BrainstormSettings = Partial<Pick<BrainstormDraft, "publish_mode" | "pr_auto_merge" | "subagents" | "ci_autofix">> & { target_branch?: string | null };
 
 export class ApiError extends Error {
   readonly status: number;
@@ -213,7 +217,12 @@ export class ApiClient {
       { text, kind, ...(key ? { idempotency_key: key } : {}) },
     );
   brainstorm = (id: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}`);
-  createBrainstorm = (project: string, idea: string, brain: Harness, key: string) => this.request<BrainstormDraft>("/api/v1/brainstorms", "POST", { project, idea, brain_harness: brain, idempotency_key: key });
+  /** `settings` are the idea fields the owner changed from the project's (docs/v2/ideas.md); none by default. */
+  createBrainstorm = (project: string, idea: string, brain: Harness, key: string, settings: BrainstormSettings = {}) => this.request<BrainstormDraft>("/api/v1/brainstorms", "POST", { project, idea, brain_harness: brain, ...settings, idempotency_key: key });
+  /** Changes a draft's idea fields before its plan is added to To do. */
+  configureBrainstormIdea = (id: string, fields: BrainstormSettings, revision: number, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}`, "POST", { ...fields, revision, idempotency_key: key });
+  /** The owner's change to a committed plan's idea: auto-merge, auto-fix, or retry, finish without, re-plan, abandon. */
+  updateIdea = (id: string, change: IdeaChange, key: string) => this.request<BrainstormDraft | { draft: BrainstormDraft }>(`/api/v1/brainstorms/${encodeURIComponent(id)}/idea`, "POST", { ...change, idempotency_key: key });
   answerBrainstorm = (id: string, body: { text?: string; answers?: Record<string, string | string[]>; attachments?: string[]; revision: number }, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}/messages`, "POST", { ...body, idempotency_key: key });
   retryBrainstorm = (id: string, revision: number, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}/retry`, "POST", { revision, idempotency_key: key });
   saveBrainstorm = (id: string, plan: PlanningPlan, revision: number, key: string) => this.request<BrainstormDraft>(`/api/v1/brainstorms/${encodeURIComponent(id)}`, "POST", { plan, revision, idempotency_key: key });

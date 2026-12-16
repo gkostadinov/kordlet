@@ -1,5 +1,19 @@
 export type Harness = "codex" | "claude";
-export type PublicationMode = "verify" | "auto_merge" | "manual_merge";
+export type PublicationMode = "idea_branch" | "verify" | "auto_merge" | "manual_merge";
+/** What a plan or a new card publishes as (`publish_mode`, docs/v2/ideas.md). */
+export type PublishMode = "idea_branch" | "per_card" | "verify";
+/** The idea settings of a project's publication (docs/v2/ideas.md, Settings). */
+export interface IdeaSettings { branch_prefix: string; pr_auto_merge: boolean; auto_fix: boolean; subagents: boolean }
+/** One branch and one pull request for a committed plan (docs/v2/ideas.md, The idea). */
+export interface Idea {
+  branch: string; target_branch?: string | null; prefix?: string; pr_auto_merge?: boolean; ci_autofix?: boolean;
+  status: "active" | "finishing" | "pr_open" | "merged" | "needs_owner" | "closed" | string;
+  head?: string | null; card_ids: string[]; dropped_card_ids?: string[]; finish_card_id?: string | null;
+  pr?: { number?: number; url?: string; state?: string; checks?: string | { state?: string; status?: string } } | null;
+  created_at?: string; updated_at?: string;
+}
+/** The owner's change to an idea (`POST /api/v1/brainstorms/<id>/idea`). */
+export type IdeaChange = { pr_auto_merge: boolean } | { ci_autofix: boolean } | { action: "retry" | "finish_without"; card_id: string } | { action: "replan" | "abandon" };
 export type FollowupKind = "auto" | "question" | "task" | "merge";
 export interface FollowupAvailability { available: boolean; reason?: string; source_head?: string; target_branch?: string }
 export interface FollowupActions { task: FollowupAvailability; merge: FollowupAvailability }
@@ -38,7 +52,7 @@ export type RunStatus =
   | "cancelled";
 export interface Project {
   ci_autofix?: boolean;
-  publication?: { mode: PublicationMode; status: "ready" | "needs_worker"; reason?: string };
+  publication?: { mode: PublicationMode; status: "ready" | "needs_worker"; reason?: string } & Partial<IdeaSettings>;
   id: string;
   name: string;
   auto_deploy: boolean;
@@ -60,7 +74,7 @@ export interface Project {
   };
 }
 export interface ProjectDraft {
-  publication?: { mode: "verify" | "auto_merge" };
+  publication?: { mode?: "verify" | "auto_merge" | "idea_branch" } & Partial<IdeaSettings>;
   github_repo: string;
   name?: string;
   planner_harness?: Harness;
@@ -297,6 +311,9 @@ export type Lane =
   | "review"
   | "done";
 export interface BoardCard {
+  /** The brainstorm whose idea this card belongs to, and the controller's summary of that idea. */
+  idea_id?: string | null;
+  idea?: { branch?: string; status?: string; landed?: number; total?: number } | null;
   attachments?: CardAttachment[];
   ci_recovery?: CIRecoveryInfo;
   ci_autofix?: boolean;
@@ -392,10 +409,13 @@ export interface Board {
   next_cursor?: string | null;
 }
 export interface PlanningTask { id: string; title: string; prompt: string; depends_on: string[]; acceptance_criteria?: string[]; harness?: Harness }
-export interface PlanningPlan { summary: string; tasks: PlanningTask[] }
+export interface PlanningPlan { summary: string; tasks: PlanningTask[]; /** Shared formats, interfaces and file owners, at most 8000 characters. */ contracts?: string }
 export interface BrainstormQuestion { id: string; prompt: string; type: "text" | "single_choice" | "multi_choice"; required: boolean; options: { id: string; label: string; description?: string }[] }
 export interface BrainstormDraft {
   ci_autofix?: boolean;
+  publish_mode?: PublishMode; pr_auto_merge?: boolean; subagents?: boolean;
+  /** Set when the plan was added to To do in idea mode. */
+  idea?: Idea | null;
   id: string; project: string; title: string; brain_harness: Harness; brain_run_id: string; revision: number;
   status: "thinking" | "needs_answers" | "needs_plan" | "ready" | "blocked" | "committed";
   messages: Message[]; questions: BrainstormQuestion[]; answers: Record<string, string | string[]>;
@@ -426,6 +446,8 @@ export interface Branches {
 }
 export interface CardDraft {
   ci_autofix?: boolean;
+  /** Sent on create only, and only when the owner changed them from the project's. */
+  publish_mode?: PublishMode; pr_auto_merge?: boolean; subagents?: boolean;
   title: string;
   description: string;
   assignee?: { harness: Harness; worker_id?: string };

@@ -10,6 +10,7 @@ import { MAX_ATTACHMENTS, MAX_BYTES, formatSize } from "./attachments.js";
 import { DELETE_CONFIRM, createLifecycle, isDeleted, listPath } from "./lifecycle.js";
 import { createBlobCache, renderSent } from "./sent.js";
 import { createTray } from "./tray.js";
+import { renderIdea } from "./idea.js";
 
 /** @typedef {import("../../app.js").App} App */
 
@@ -249,6 +250,8 @@ export function register(app) {
   /** The conversation and composer of one draft, built once so what is typed and attached survives a refresh. @param {string} id */
   function panel(id) {
     const head = el("header", { class: "bs-head" });
+    // A committed plan's idea: its branch, progress and pull request, read-only (docs/v2/ideas.md).
+    const idea = el("div", { class: "bs-idea-host" });
     const log = el("div", { class: "bs-log", role: "log", "aria-label": "Brainstorm conversation", "aria-live": "polite", tabindex: "0" });
     const tray = createTray({ draftId: id, onChange: () => sync(), onRemoved: () => input.focus() });
     const input = /** @type {HTMLTextAreaElement} */ (
@@ -276,7 +279,7 @@ export function register(app) {
       confirmFault,
       el("div", { class: "bs-confirm-buttons" }, [confirmDelete, keep]),
     ]);
-    const node = el("div", { class: "bs-panel", "data-panel": id }, [head, confirm, chat]);
+    const node = el("div", { class: "bs-panel", "data-panel": id }, [head, idea, confirm, chat]);
     tray.bindDrop(chat);
     tray.bindPaste(input);
     input.setAttribute("aria-describedby", hint.id);
@@ -284,6 +287,7 @@ export function register(app) {
     let sending = false;
     let deleting = false;
     let signature = "";
+    let ideaSignature = "";
     /** @type {{signature: string, key: string} | null} */
     let pending = null;
     /** @type {any} */
@@ -386,6 +390,14 @@ export function register(app) {
         log.replaceChildren(...(next.messages ?? []).map(message));
         if (!(next.messages ?? []).length) log.append(el("p", { class: "muted", text: "No messages yet." }));
         if (atBottom) log.scrollTop = log.scrollHeight;
+      }
+      const cards = app.store.cards;
+      const ideaIds = next.idea ? [...(next.idea.card_ids ?? []), next.idea.finish_card_id] : [];
+      const ideaSig = JSON.stringify([next.idea ?? null, ideaIds.map((c) => [c, cards.get(c)?.lane, cards.get(c)?.title])]);
+      if (ideaSig !== ideaSignature) {
+        ideaSignature = ideaSig;
+        const block = renderIdea(next.idea, cards);
+        idea.replaceChildren(...(block ? [block] : []));
       }
       sync();
     }

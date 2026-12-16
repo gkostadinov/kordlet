@@ -1,0 +1,73 @@
+// What the phone shows and sends for ideas (docs/v2/ideas.md, IDEAS-01).
+import test from "node:test";
+import assert from "node:assert/strict";
+import { ApiClient } from "../src/lib/api.ts";
+import { advancedChanges, advancedDefaults, branchPrefixProblem, cardIdeaLabel, ideaChecksLabel, ideaOpen, ideaProgress, ideaSettings, ideaStatusLabel, projectPublishMode, publishModes, stoppedIdeaCards } from "../src/lib/ideas.ts";
+import { publicationChange } from "../src/lib/projects.ts";
+import { validateEditablePlan } from "../src/lib/brainstorm.ts";
+
+test("a new card or brainstorm starts from the project's publication and sends only what changed", () => {
+  assert.deepEqual(publishModes.map(mode => mode.id), ["idea_branch", "per_card", "verify"]);
+  assert.equal(projectPublishMode({ publication: { mode: "idea_branch" } }), "idea_branch");
+  assert.equal(projectPublishMode({ publication: { mode: "manual_merge" } }), "per_card");
+  assert.equal(projectPublishMode({ completion_action: "verify" }), "verify");
+  const defaults = advancedDefaults({ publication: { mode: "auto_merge", status: "ready" }, ci_autofix: false });
+  assert.deepEqual(defaults, { publish_mode: "per_card", pr_auto_merge: false, ci_autofix: false, subagents: true });
+  assert.deepEqual(advancedChanges(defaults, defaults), {});
+  assert.deepEqual(advancedChanges(defaults, { publish_mode: "idea_branch", pr_auto_merge: true, subagents: false }), { publish_mode: "idea_branch", pr_auto_merge: true, subagents: false });
+  assert.deepEqual(advancedChanges(defaults, { pr_auto_merge: true }), {});
+});
+
+test("an idea counts landed cards, leaves dropped ones out and names the stopped ones", () => {
+  const idea = { status: "needs_owner", branch: "kordlet/csv", card_ids: ["a", "b", "c"], dropped_card_ids: ["c"] };
+  const tasks = [
+    { id: "a", title: "Model", lane: "done", status: "completed" },
+    { id: "b", title: "Button", lane: "implement", status: "failed" },
+    { id: "c", title: "Docs", lane: "done", status: "completed" },
+  ];
+  assert.deepEqual(ideaProgress(idea, tasks), { landed: 1, total: 2, dropped: 1 });
+  assert.deepEqual(stoppedIdeaCards(idea, tasks).map(card => card.id), ["b"]);
+  assert.equal(ideaStatusLabel("needs_owner"), "Needs you");
+  assert.equal(ideaStatusLabel("finishing"), "Testing the whole branch");
+  assert.equal(ideaChecksLabel({ checks: "pending" }), "Checks running");
+  assert.equal(ideaChecksLabel({ checks: { state: "passed" } }), "Checks passed");
+  assert.ok(ideaOpen(idea));
+  assert.ok(!ideaOpen({ status: "merged" }));
+  assert.equal(cardIdeaLabel({ idea_id: "d1" }, { idea, created_tasks: tasks }), "1/2 · kordlet/csv");
+  assert.equal(cardIdeaLabel({ idea_id: "d1", idea: { branch: "kordlet/x", landed: 2, total: 3 } }, null), "2/3 · kordlet/x");
+  assert.equal(cardIdeaLabel({ idea_id: null }, null), null);
+});
+
+test("a project's idea settings change only when the owner changes them", () => {
+  const project = { publication: { mode: "idea_branch", status: "ready", branch_prefix: "ideas/", pr_auto_merge: false } };
+  const initial = ideaSettings(project);
+  assert.deepEqual(initial, { branch_prefix: "ideas/", pr_auto_merge: false, auto_fix: true, subagents: true });
+  assert.deepEqual(publicationChange(project, "idea_branch", initial, initial), {});
+  assert.deepEqual(publicationChange(project, "idea_branch", { ...initial, pr_auto_merge: true }, initial), { publication: { mode: "idea_branch", pr_auto_merge: true } });
+  assert.deepEqual(publicationChange(project, "verify", { ...initial, branch_prefix: "x/", auto_fix: false, subagents: false }, initial), { publication: { mode: "verify", subagents: false } });
+  assert.deepEqual(publicationChange({ completion_action: "merge" }, "preserve", { ...ideaSettings(), subagents: false }, ideaSettings()), { publication: { subagents: false } });
+  assert.equal(branchPrefixProblem("kordlet/"), null);
+  for (const bad of ["", "Kordlet/", "kordlet", "/a/", "a//", "a/../", "refs/x/", `${"a".repeat(32)}/`]) assert.ok(branchPrefixProblem(bad), bad);
+});
+
+test("a plan keeps its contracts and the idea routes carry only the owner's change", async () => {
+  const plan = { summary: "S", tasks: [{ id: "t1", title: "T", prompt: "P", depends_on: [] }], contracts: " Rows are CSV. " };
+  assert.equal(validateEditablePlan(plan).contracts, "Rows are CSV.");
+  assert.ok(!("contracts" in validateEditablePlan({ ...plan, contracts: undefined })));
+  assert.throws(() => validateEditablePlan({ ...plan, contracts: "x".repeat(8001) }));
+  const calls = [];
+  const api = new ApiClient({ url: "https://fixture.example", token: "disposable-test-key-1234567890" }, async (url, options) => {
+    calls.push([url, JSON.parse(options.body)]); return new Response(JSON.stringify({ id: "d1", revision: 2 }));
+  });
+  await api.createBrainstorm("demo", "Reports", "codex", "k1");
+  await api.createBrainstorm("demo", "Reports", "codex", "k2", { publish_mode: "idea_branch", subagents: false });
+  await api.configureBrainstormIdea("d1", { pr_auto_merge: true }, 2, "k3");
+  await api.updateIdea("d1", { action: "retry", card_id: "c1" }, "k4");
+  assert.deepEqual(Object.keys(calls[0][1]).sort(), ["brain_harness", "idea", "idempotency_key", "project"]);
+  assert.equal(calls[1][1].publish_mode, "idea_branch");
+  assert.equal(calls[1][1].subagents, false);
+  assert.ok(calls[2][0].endsWith("/api/v1/brainstorms/d1"));
+  assert.deepEqual(calls[2][1], { pr_auto_merge: true, revision: 2, idempotency_key: "k3" });
+  assert.ok(calls[3][0].endsWith("/api/v1/brainstorms/d1/idea"));
+  assert.deepEqual(calls[3][1], { action: "retry", card_id: "c1", idempotency_key: "k4" });
+});

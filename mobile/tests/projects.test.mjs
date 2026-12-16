@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { ApiClient } from "../src/lib/api.ts";
 import { initialFinishChoice, publicationChange } from "../src/lib/projects.ts";
 
-test("new projects default to the human-selected automatic merge policy", () => {
-  assert.equal(initialFinishChoice(),"auto_merge");
-  assert.deepEqual(publicationChange(undefined,initialFinishChoice()),{publication:{mode:"auto_merge"}});
+test("new projects default to one branch and one pull request per plan", () => {
+  assert.equal(initialFinishChoice(),"idea_branch");
+  assert.deepEqual(publicationChange(undefined,initialFinishChoice()),{publication:{mode:"idea_branch"}});
+  assert.deepEqual(publicationChange(undefined,"auto_merge"),{publication:{mode:"auto_merge"}});
   assert.deepEqual(publicationChange(undefined,"verify"),{publication:{mode:"verify"}});
 });
 test("unrelated edits preserve authoritative current and legacy project policy", () => {

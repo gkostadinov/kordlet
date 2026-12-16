@@ -9,6 +9,7 @@ export function PlanView({ value, pending = false }: { value?: unknown; pending?
     <SectionTitle>Plan</SectionTitle>
     {!plan ? <Text style={s.bodyMuted}>{pending ? "The main brain is preparing the plan." : "No structured plan has been recorded yet."}</Text> : <>
       {!!plan.summary && <Text selectable style={s.body}>{plan.summary}</Text>}
+      {!!plan.contracts?.trim() && <View style={[s.card, { gap: 6 }]}><Text style={s.tiny}>Contracts</Text><Text selectable style={s.bodyMuted}>{plan.contracts}</Text></View>}
       {plan.tasks.map((task, index) => <View key={task.id} style={[s.card, { gap: 8 }]}>
         <Text style={s.cardTitle}>{index + 1}. {task.title}</Text>
         <Text selectable style={s.bodyMuted}>{task.prompt}</Text>

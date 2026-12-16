@@ -25,6 +25,7 @@ import {
 } from "../../components/ui";
 import { Sheet } from "../../components/Sheet";
 import { CardForm } from "../../components/CardForm";
+import { advancedChanges, advancedDefaults, cardIdeaLabel, publishModes, type AdvancedChoices } from "../../lib/ideas";
 import { ProjectForm } from "../../components/ProjectForm";
 import { ExternalSession } from "../../components/ExternalSession";
 import { HistorySession } from "../../components/HistorySession";
@@ -59,12 +60,16 @@ export default function BoardScreen() {
       (item) => item.id === (project || preferences.project),
     ) ?? allProjects[0];
   const selectedId = selected?.id;
+  // docs/v2/ideas.md: a controller with ideas says so through the project's publication.
+  const brainstormIdeaChoices = !!selected?.publication && ["idea_branch", "auto_merge", "manual_merge", "verify"].includes(selected.publication.mode);
   const setupRequired = !!selected?.history_only || !!selected?.catalog || (!!selected?.managed && selected.readiness?.status !== "ready");
   const branchLoader = useCallback(() => api!.branches(selectedId!), [api, selectedId]);
   const branches = useResource(api && selected ? branchLoader : undefined, 30000);
   const [lane, setLane] = useState<BoardView>("all");
   const [brainstorming, setBrainstorming] = useState(false), [brainstormIdea, setBrainstormIdea] = useState("");
   const [brainstormBrain, setBrainstormBrain] = useState<Harness>("codex");
+  const [brainstormAdvanced, setBrainstormAdvanced] = useState<AdvancedChoices>(() => advancedDefaults());
+  const [brainstormAdvancedOpen, setBrainstormAdvancedOpen] = useState(false);
   const [brainstormBusy, setBrainstormBusy] = useState(false), [brainstormError, setBrainstormError] = useState<string | null>(null);
   const brainstormSending = useRef(false);
   const [task, setTask] = useState("");
@@ -111,7 +116,8 @@ export default function BoardScreen() {
     brainstormSending.current = true; setBrainstormBusy(true); setBrainstormError(null);
     const idea = brainstormIdea.trim(), brain = brainstormBrain;
     try {
-      const draft = await draftRequests.request(api, "create", selected.id, { idea, brain }, Crypto.randomUUID, key => api.createBrainstorm(selected.id, idea, brain, key));
+      const settings = brainstormIdeaChoices ? advancedChanges(advancedDefaults(selected), brainstormAdvanced) : {};
+      const draft = await draftRequests.request(api, "create", selected.id, { idea, brain, ...settings }, Crypto.randomUUID, key => api.createBrainstorm(selected.id, idea, brain, key, settings));
       setBrainstorming(false); setTask(current => current.trim() === idea ? "" : current);
       void board.refresh(); router.push({ pathname: "/brainstorm/[id]", params: { id: draft.id } });
     } catch (failure) { setBrainstormError(errorMessage(failure)); }
@@ -252,7 +258,7 @@ export default function BoardScreen() {
           <Icon name="plus" color={colors.accent} />
         </Pressable>
       </View>
-      <Button title="Brainstorm first" icon="spark" variant="quiet" disabled={!selected} onPress={() => { setBrainstormIdea(task); setBrainstormBrain(selected?.planner_harness ?? "codex"); setBrainstormError(null); setBrainstorming(true); }} />
+      <Button title="Brainstorm first" icon="spark" variant="quiet" disabled={!selected} onPress={() => { setBrainstormIdea(task); setBrainstormBrain(selected?.planner_harness ?? "codex"); setBrainstormAdvanced(advancedDefaults(selected)); setBrainstormAdvancedOpen(false); setBrainstormError(null); setBrainstorming(true); }} />
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`Project: ${selected?.name ?? "Choose a project"}`}
@@ -506,7 +512,7 @@ export default function BoardScreen() {
               </View>
               <Text style={[s.tiny, { maxWidth: "55%" }]} numberOfLines={1}>
                 {laneNames[card.lane]} ·{" "}
-                {card.completion_action === "verify" ? "Verification only" : card.target_branch ?? "Target pending"}
+                {card.idea_id ? `Idea ${cardIdeaLabel({ idea_id: card.idea_id, idea: card.idea ?? { branch: card.target_branch ?? undefined } })}` : card.completion_action === "verify" ? "Verification only" : card.target_branch ?? "Target pending"}
               </Text>
             </View>}
             {!card.managed_externally && <RecoveryStatus recovery={visibleRecovery(card)} runId={card.run_id} refresh={board.refresh} compact />}
@@ -564,6 +570,14 @@ export default function BoardScreen() {
         <Text style={s.bodyMuted}>Choose one main brain to clarify this idea. Implementation stays paused until you add an approved plan to To do.</Text>
         <TextInput accessibilityLabel="Brainstorm idea" value={brainstormIdea} onChangeText={setBrainstormIdea} multiline maxLength={12000} editable={!brainstormBusy} placeholder="What would you like to explore?" placeholderTextColor={colors.muted} style={[s.input, { minHeight: 120, textAlignVertical: "top" }]} />
         {(selected?.allowed_harnesses ?? ["codex", "claude"]).map(brain => <Choice key={brain} title={brain === "claude" ? "Claude" : "Codex"} selected={brainstormBrain === brain} onPress={() => { if (!brainstormBusy) setBrainstormBrain(brain); }} />)}
+        {brainstormIdeaChoices && <>
+          <Button title={brainstormAdvancedOpen ? "Hide advanced" : `Advanced · ${publishModes.find(mode => mode.id === brainstormAdvanced.publish_mode)?.title ?? ""}`} variant="quiet" onPress={() => setBrainstormAdvancedOpen(open => !open)} />
+          {brainstormAdvancedOpen && <>
+            {publishModes.map(mode => <Choice key={mode.id} title={mode.title} subtitle={mode.note} selected={brainstormAdvanced.publish_mode === mode.id} onPress={() => { if (!brainstormBusy) setBrainstormAdvanced(current => ({ ...current, publish_mode: mode.id })); }} />)}
+            {brainstormAdvanced.publish_mode === "idea_branch" && <View style={s.spread}><Text style={[s.body, { flex: 1 }]}>Auto-merge the plan’s pull request</Text><Switch accessibilityLabel="Auto-merge the plan's pull request" value={brainstormAdvanced.pr_auto_merge} disabled={brainstormBusy} onValueChange={value => setBrainstormAdvanced(current => ({ ...current, pr_auto_merge: value }))} trackColor={{ true: colors.accent }} /></View>}
+            <View style={s.spread}><Text style={[s.body, { flex: 1 }]}>Use subagents</Text><Switch accessibilityLabel="Use subagents" value={brainstormAdvanced.subagents} disabled={brainstormBusy} onValueChange={value => setBrainstormAdvanced(current => ({ ...current, subagents: value }))} trackColor={{ true: colors.accent }} /></View>
+          </>}
+        </>}
         {brainstormError && <Note tone="error">{brainstormError}</Note>}
         <Button title="Start brainstorming" icon="spark" busy={brainstormBusy} disabled={!brainstormIdea.trim()} onPress={() => void startBrainstorm()} />
       </Sheet>
@@ -579,6 +593,7 @@ export default function BoardScreen() {
             project={selected.id}
             projectName={selected.name}
             completionAction={selected.completion_action}
+            projectSettings={selected}
             startBlocked={setupRequired ? selected.readiness?.message || "Finish project setup before starting work." : undefined}
             workers={snapshot.data?.workers ?? []}
             defaults={advancedInitial}

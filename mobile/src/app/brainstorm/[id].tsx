@@ -12,12 +12,14 @@ import { ConversationContext, ConversationFeed } from "../../components/Conversa
 import type { ConversationFeedHandle } from "../../components/ConversationFeed";
 import { ContextSection } from "../../components/ContextSection";
 import { TaskGroupProgress } from "../../components/TaskGroupProgress";
-import { Button, colors, Empty, Loading, Note, Pill, s, Screen, SectionTitle } from "../../components/ui";
+import { IdeaPanel } from "../../components/IdeaPanel";
+import { publishModes } from "../../lib/ideas";
+import { Button, Choice, colors, Empty, Loading, Note, Pill, s, Screen, SectionTitle } from "../../components/ui";
 import { useSession } from "../../lib/session";
 import { useResource } from "../../lib/useResource";
 import { acceptDraftMutation, answeredQuestions, beginDraftMutation, draftEditable, draftEdits, draftEditsVersion, draftLabel, draftRequests, editDraftMessage, failDraftMutation, observeBrainstorm, rebaseDraftEdits, subscribeDraftEdits } from "../../lib/brainstorm";
 import { brainstormActivity, brainstormMessageLabel, isBrainstormSystemMessage } from "../../lib/brainstormActivity";
-import type { DraftMutation } from "../../lib/brainstorm";
+import type { DraftMutation, DraftSettings } from "../../lib/brainstorm";
 import { ApiError } from "../../lib/api";
 import { errorMessage } from "../../lib/security";
 import { taskGroupSummary } from "../../lib/taskGroup";
@@ -59,6 +61,7 @@ export default function BrainstormScreen() {
         if (action === "retry") return api.retryBrainstorm(id, revision, key);
         if (action === "mode") return api.configureBrainstorm(id, value === true, revision, key);
         if (action === "ci") return api.configureBrainstormCI(id, value === true, revision, key);
+        if (action === "settings") return api.configureBrainstormIdea(id, value as DraftSettings, revision, key);
         if (action === "save") return api.saveBrainstorm(id, value as PlanningPlan, revision, key);
         return api.answerBrainstorm(id, { ...(value as { text: string; answers: Record<string, string | string[]>; attachments?: string[] }), revision }, key);
       });
@@ -135,6 +138,7 @@ export default function BrainstormScreen() {
           <Button title="Restore brainstorm" icon="refresh" variant="secondary" busy={lifecycleBusy} onPress={() => void lifecycle()} />
         </View>}
         {draft.status === "committed" && <>
+          {draft.idea && api && <IdeaPanel api={api} draft={draft} onChanged={() => void resource.refresh()} />}
           {planContext}
           {!!draft.created_tasks?.length && <View onLayout={event => { anchors.current.tasks = event.nativeEvent.layout.y; }}><TaskGroupProgress tasks={draft.created_tasks} onOpen={() => feed.current?.pause()} /></View>}
         </>}
@@ -166,6 +170,13 @@ export default function BrainstormScreen() {
         {draft.status !== "committed" && <>
           <View style={s.spread}><View style={{ flex: 1, gap: 4 }}><Text style={s.body}>Start cards automatically after adding</Text><Text style={s.tiny}>{draft.autopilot ? "Auto · prerequisites still apply" : "Manual · you start each card"}</Text></View><Switch accessibilityLabel="Start cards automatically after adding to To do" value={draft.autopilot} disabled={actionsLocked} onValueChange={value => void mutate("mode", value)} trackColor={{ true: colors.accent }} /></View>
           <View style={s.spread}><View style={{ flex: 1 }}><Text style={s.body}>Automatically fix failed PR checks</Text><Text style={s.tiny}>Inherited by cards when added to To do.</Text></View><Switch accessibilityLabel="Automatically fix failed PR checks" value={draft.ci_autofix !== false} disabled={actionsLocked} onValueChange={value => void mutate("ci", value)} trackColor={{ true: colors.accent }} /></View>
+          {/* docs/v2/ideas.md: shown only when the controller sends the draft's idea fields. */}
+          {draft.publish_mode !== undefined && <>
+            <Text style={s.tiny}>Publish</Text>
+            {publishModes.map(mode => <Choice key={mode.id} title={mode.title} subtitle={mode.note} selected={draft.publish_mode === mode.id} onPress={() => { if (!actionsLocked && draft.publish_mode !== mode.id) void mutate("settings", { publish_mode: mode.id }); }} />)}
+          </>}
+          {draft.publish_mode === "idea_branch" && <View style={s.spread}><View style={{ flex: 1 }}><Text style={s.body}>Auto-merge the plan’s pull request</Text><Text style={s.tiny}>Merges once its required checks pass.</Text></View><Switch accessibilityLabel="Auto-merge the plan's pull request" value={draft.pr_auto_merge === true} disabled={actionsLocked} onValueChange={value => void mutate("settings", { pr_auto_merge: value })} trackColor={{ true: colors.accent }} /></View>}
+          {draft.subagents !== undefined && <View style={s.spread}><View style={{ flex: 1 }}><Text style={s.body}>Use subagents</Text><Text style={s.tiny}>Each step may split work across its agent’s own subagents.</Text></View><Switch accessibilityLabel="Use subagents" value={draft.subagents !== false} disabled={actionsLocked} onValueChange={value => void mutate("settings", { subagents: value })} trackColor={{ true: colors.accent }} /></View>}
         </>}
         <Button title="Main brain session details" variant="secondary" onPress={() => router.push({ pathname: "/run/[id]", params: { id: draft.brain_run_id, view: "details" } })} />
         <Text style={s.tiny}>Provider sessions are recorded per round. This draft keeps the conversation together without pretending every round has the same provider session.</Text>

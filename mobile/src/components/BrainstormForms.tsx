@@ -87,7 +87,7 @@ export function BrainstormAnswers({ scope, draft, busy, sending = false, transpo
 
 export function BrainstormPlanEditor({ scope, id, revision, initial, busy, error, save }: { scope: object; id: string; revision: number; initial: PlanningPlan | null; busy: boolean; error: string | null; save: (plan: PlanningPlan, revision: number) => void }) {
   const local = draftEdits(scope, id);
-  const [plan, setPlanState] = useState<PlanningPlan>(() => local.plan?.plan ?? (initial ? { summary: initial.summary, tasks: initial.tasks.map(task => ({ ...task, depends_on: [...task.depends_on], acceptance_criteria: [...(task.acceptance_criteria ?? [])] })) } : { summary: "", tasks: [] }));
+  const [plan, setPlanState] = useState<PlanningPlan>(() => local.plan?.plan ?? (initial ? { summary: initial.summary, tasks: initial.tasks.map(task => ({ ...task, depends_on: [...task.depends_on], acceptance_criteria: [...(task.acceptance_criteria ?? [])] })), ...(typeof initial.contracts === "string" ? { contracts: initial.contracts } : {}) } : { summary: "", tasks: [] }));
   const baseRevision = local.plan?.revision ?? revision;
   function setPlan(next: React.SetStateAction<PlanningPlan>) {
     const value = typeof next === "function" ? next(plan) : next;
@@ -98,6 +98,10 @@ export function BrainstormPlanEditor({ scope, id, revision, initial, busy, error
   return <View style={{ gap: 16 }}>
     <Text style={s.bodyMuted}>Saving changes the draft only. Add to To do is a separate action.</Text>
     <TextInput accessibilityLabel="Plan summary" value={plan.summary} onChangeText={summary => setPlan(prior => ({ ...prior, summary }))} editable={!busy} multiline maxLength={2000} placeholder="Plan summary" placeholderTextColor={colors.muted} style={[s.input, { minHeight: 88 }]} />
+    {plan.contracts !== undefined && <>
+      <Text style={s.tiny}>Contracts: shared formats, interfaces and file owners every task keeps</Text>
+      <TextInput accessibilityLabel="Plan contracts" value={plan.contracts} onChangeText={contracts => setPlan(prior => ({ ...prior, contracts }))} editable={!busy} multiline maxLength={8000} placeholder="Contracts" placeholderTextColor={colors.muted} autoCapitalize="none" autoCorrect={false} style={[s.input, { minHeight: 88 }]} />
+    </>}
     {plan.tasks.map((task, index) => <View key={task.id} style={[s.card, { gap: 10 }]}>
       <View style={s.spread}><Text style={s.label}>TASK {index + 1}</Text><Button title="Remove task" variant="quiet" disabled={busy} onPress={() => setPlan(prior => ({ ...prior, tasks: prior.tasks.filter(item => item.id !== task.id).map(item => ({ ...item, depends_on: item.depends_on.filter(id => id !== task.id) })) }))} /></View>
       <TextInput accessibilityLabel={`Task ${index + 1} title`} value={task.title} onChangeText={title => update(task.id, { title })} editable={!busy} maxLength={240} placeholder="Task title" placeholderTextColor={colors.muted} style={s.input} />

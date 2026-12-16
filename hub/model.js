@@ -512,3 +512,122 @@ export function deploymentChips(card) {
   }
   return chips;
 }
+
+// ---------------------------------------------------------------- ideas (docs/v2/ideas.md)
+/** What a plan or a task publishes as (`publish_mode` of a brainstorm or a new card). */
+export const PUBLISH_MODES = [
+  { id: 'idea_branch', label: 'Idea branch', note: 'Cards merge into a shared branch; when all are done it is tested as a whole and one pull request goes into the target.' },
+  { id: 'per_card', label: 'Merge each card', note: 'Each card publishes on its own, as the project does.' },
+  { id: 'verify', label: 'Verify only', note: 'Nothing is published; the verified work stays with the worker.' },
+];
+
+/** The publish mode a project's own publication gives a new plan or task. */
+export function projectPublishMode(project) {
+  const mode = project?.publication?.mode;
+  if (mode === 'idea_branch') return 'idea_branch';
+  if (mode === 'verify' || (!mode && project?.completion_action === 'verify')) return 'verify';
+  return 'per_card';
+}
+
+/** The Advanced choices of a new task or brainstorm as the project sets them. */
+export function advancedDefaults(project) {
+  const publication = project?.publication || {};
+  return {
+    publish_mode: projectPublishMode(project),
+    target_branch: '',
+    pr_auto_merge: publication.pr_auto_merge === true,
+    ci_autofix: (publication.auto_fix ?? project?.ci_autofix) !== false,
+    subagents: publication.subagents !== false,
+  };
+}
+
+/**
+ * The Advanced choices the owner changed from the project's, as request fields. A controller without ideas never sees
+ * a field the owner left alone; `pr_auto_merge` goes only with the idea branch, where it means something.
+ */
+export function advancedChanges(defaults, values) {
+  const changes = {};
+  if (values.publish_mode && values.publish_mode !== defaults.publish_mode) changes.publish_mode = values.publish_mode;
+  const target = String(values.target_branch || '').trim();
+  if (target && target !== defaults.target_branch) changes.target_branch = target;
+  if (values.publish_mode === 'idea_branch' && typeof values.pr_auto_merge === 'boolean' && values.pr_auto_merge !== defaults.pr_auto_merge) changes.pr_auto_merge = values.pr_auto_merge;
+  if (typeof values.ci_autofix === 'boolean' && values.ci_autofix !== defaults.ci_autofix) changes.ci_autofix = values.ci_autofix;
+  if (typeof values.subagents === 'boolean' && values.subagents !== defaults.subagents) changes.subagents = values.subagents;
+  return changes;
+}
+
+const lookup = (cards, id) => (cards instanceof Map ? cards.get(id) : cards?.[id]);
+export const cardLanded = (card) => !!card && (card.lane === 'done' || card.status === 'completed');
+
+/** Cards of an idea that landed out of those it still counts (its cards minus the dropped ones). */
+export function ideaProgress(idea, cards) {
+  const dropped = new Set(idea?.dropped_card_ids || []);
+  const counted = (idea?.card_ids || []).filter((id) => !dropped.has(id));
+  return { landed: counted.filter((id) => cardLanded(lookup(cards, id))).length, total: counted.length, dropped: dropped.size };
+}
+
+/** { tone, label } of an idea's status. */
+export function ideaState(status) {
+  return {
+    active: { tone: 'running', label: 'Cards in progress' },
+    finishing: { tone: 'running', label: 'Testing the whole branch' },
+    pr_open: { tone: 'queued', label: 'Pull request open' },
+    merged: { tone: 'success', label: 'Merged' },
+    needs_owner: { tone: 'attention', label: 'Needs you' },
+    closed: { tone: 'muted', label: 'Closed' },
+  }[status] || { tone: 'queued', label: human(status || 'idea') };
+}
+
+/** The checks of an idea's pull request, in words; empty when nothing is known. */
+export function ideaChecksText(pr) {
+  const checks = typeof pr?.checks === 'string' ? pr.checks : pr?.checks?.state || pr?.checks?.status || '';
+  return { passed: 'Checks passed', success: 'Checks passed', pending: 'Checks running', failed: 'Checks failing', failure: 'Checks failing', none: 'No checks' }[checks] || (checks ? 'Checks: ' + human(checks) : '');
+}
+
+/** Whether the owner can still change an idea: not after it merged or closed. */
+export const ideaOpen = (idea) => !!idea && !['merged', 'closed'].includes(idea.status);
+
+/** The cards of an idea that stopped (failed, cancelled or in Trash), which the owner can retry or finish without. */
+export function ideaStoppedCards(idea, cards) {
+  const dropped = new Set(idea?.dropped_card_ids || []);
+  return (idea?.card_ids || []).filter((id) => !dropped.has(id)).map((id) => lookup(cards, id) || { id, title: id })
+    .filter((card) => card.deleted_at || ['failed', 'cancelled', 'blocked'].includes(card.status));
+}
+
+/**
+ * A card's idea for the board: `{draftId, branch, status, landed, total}`, from the card's own idea summary when the
+ * controller sends one, else from its brainstorm's idea and the cards the hub holds; `null` for a card of no idea.
+ */
+export function cardIdea(card, draft, cards) {
+  if (!card?.idea_id) return null;
+  const own = card.idea && typeof card.idea === 'object' ? card.idea : null;
+  const idea = draft?.idea || null;
+  const progress = idea ? ideaProgress(idea, cards) : null;
+  const number = (...values) => values.find((value) => Number.isInteger(value));
+  return {
+    draftId: card.idea_id,
+    branch: own?.branch || idea?.branch || card.target_branch || '',
+    status: own?.status || idea?.status || '',
+    landed: number(own?.landed, own?.cards_landed, own?.done, progress?.landed),
+    total: number(own?.total, own?.cards_total, progress?.total),
+  };
+}
+
+/** The idea chip's text: how many cards landed, then the branch (a narrow chip cuts the end). */
+export function ideaChipText(summary) {
+  if (!summary) return '';
+  const count = Number.isInteger(summary.landed) && Number.isInteger(summary.total) ? summary.landed + '/' + summary.total : '';
+  return [count, summary.branch || 'Idea'].filter(Boolean).join(' · ');
+}
+
+/** Why a branch prefix is refused, or '' when it is valid (lowercase, digits and `._-/`, 1–32, ends with `/`). */
+export function branchPrefixProblem(value) {
+  const prefix = String(value ?? '');
+  if (!prefix.length || prefix.length > 32) return 'Use 1 to 32 characters.';
+  if (!/^[a-z0-9._\-/]+$/.test(prefix)) return 'Use lowercase letters, digits and . _ - / only.';
+  if (!prefix.endsWith('/')) return 'End the prefix with /.';
+  if (prefix.startsWith('/') || prefix.includes('//')) return 'Leave no empty part between slashes.';
+  if (prefix.includes('..')) return 'Do not use .. in the prefix.';
+  if (prefix.startsWith('refs/')) return 'The prefix cannot start with refs/.';
+  return '';
+}

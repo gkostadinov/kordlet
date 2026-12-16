@@ -3,11 +3,11 @@
 // the draft forward (answer, retry, add to To do), so a problem is never shown without its fix.
 
 import { h, icon, pill, chip, markdown, emptyState, loadingState, errorState, renderIfChanged, ago, toast, spinner, elapsed,
-  harnessLabel, autoGrow, fmtClock, toggleSwitch, withMenu, openMenu, fill } from './ui.js';
+  harnessLabel, autoGrow, fmtClock, toggleSwitch, withMenu, openMenu, fill, confirmDialog } from './ui.js';
 import { get } from './api.js';
 import { state, on, loadDraft, watchDraft, projectName, workerMachine, putDraft } from './store.js';
-import { draftState, cardState, draftAttention } from './model.js';
-import { brainstormMessage, brainstormUpdate } from './actions.js';
+import { draftState, cardState, draftAttention, PUBLISH_MODES, ideaProgress, ideaState, ideaChecksText, ideaOpen, ideaStoppedCards } from './model.js';
+import { brainstormMessage, brainstormUpdate, ideaUpdate } from './actions.js';
 import { openComposerDialog } from './composer.js';
 import { renderAttention } from './attention.js';
 import { draftMenuItems } from './menus.js';
@@ -296,8 +296,14 @@ export function mount(root, route, { setTitle }) {
     if (editing && parts.plan.dataset.sig === 'editing:' + draft.id) return;   // keep the editor (and focus) while typing
     const committed = draft.status === 'committed';
     const thinking = draft.status === 'thinking' || ['queued', 'running'].includes(draft.active_job?.status);
-    const sig = editing ? 'editing:' + draft.id : JSON.stringify([draft.plan, draft.revision, draft.autopilot, draft.ci_autofix, committed, thinking]);
+    const ideaCards = (draft.idea?.card_ids || []).concat(draft.idea?.finish_card_id || []).map((id) => {
+      const card = state.cards.get(id);
+      return [id, card?.lane, card?.status, card?.deleted_at, card?.title];
+    });
+    const sig = editing ? 'editing:' + draft.id : JSON.stringify([draft.plan, draft.revision, draft.autopilot, draft.ci_autofix, draft.publish_mode,
+      draft.target_branch, draft.pr_auto_merge, draft.subagents, draft.idea, ideaCards, committed, thinking]);
     renderIfChanged(parts.plan, sig, () => [
+      committed && draft.idea ? ideaSection(draft) : null,
       draft.plan ? planSection(draft, thinking || committed) : h('section', { class: 'bs-section' }, h('h2', { text: 'Plan' }),
         h('p', { class: 'muted', text: thinking ? 'The lead agent is drafting a plan.' : 'No plan yet. Answer the questions or ask the lead agent for one.' })),
       committed ? null : settingsSection(draft, thinking)]);
@@ -312,6 +318,10 @@ export function mount(root, route, { setTitle }) {
     if (!editing) {
       if (!readOnly) head.append(h('button', { class: 'btn sm', type: 'button', on: { click: () => clientActions()['edit-plan']() } }, icon('file'), h('span', { text: 'Edit plan' })));
       if (plan.summary) section.append(markdown(plan.summary));
+      // The shared formats, interfaces and file owners every card of the plan keeps (docs/v2/ideas.md, Contracts).
+      if (typeof plan.contracts === 'string' && plan.contracts.trim()) {
+        section.append(h('details', { class: 'plan-contracts', open: true }, h('summary', { text: 'Contracts' }), markdown(plan.contracts)));
+      }
       const titles = new Map(plan.tasks.map((task) => [task.id, task.title]));
       section.append(h('ol', { class: 'plan-tasks' }, plan.tasks.map((task) => h('li', { class: 'plan-task' },
         h('div', { class: 'plan-task-head' }, h('strong', { text: task.title })),
@@ -323,6 +333,15 @@ export function mount(root, route, { setTitle }) {
     const summary = h('textarea', { class: 'input', rows: 3, value: plan.summary || '', 'aria-label': 'Plan summary', maxlength: 2000 });
     summary.addEventListener('input', () => { plan.summary = summary.value; });
     section.append(h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Summary' }), summary));
+    // A plan that carries contracts keeps them; a controller without them never gets the field.
+    const hasContracts = typeof plan.contracts === 'string';
+    if (hasContracts) {
+      const contracts = h('textarea', { class: 'input mono', rows: 4, value: plan.contracts, 'aria-label': 'Contracts', maxlength: 8000 });
+      contracts.addEventListener('input', () => { plan.contracts = contracts.value; });
+      autoGrow(contracts, 400);
+      section.append(h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Contracts' }), contracts,
+        h('p', { class: 'muted small', text: 'Shared formats, interfaces and file owners every task keeps. At most 8000 characters.' })));
+    }
     const tasksBox = h('ol', { class: 'plan-edit' });
     const renderTasks = () => {
       tasksBox.replaceChildren(...plan.tasks.map((task, index) => {
@@ -360,7 +379,9 @@ export function mount(root, route, { setTitle }) {
       if (plan.tasks.some((task) => !task.title.trim() || !task.prompt.trim())) { toast('Every task needs a title and instructions.', 'warn'); return; }
       save.disabled = true;
       try {
-        await brainstormUpdate(state.drafts.get(draft.id)?.data || draft, { plan: { summary: plan.summary || '', tasks: plan.tasks.map((task) => ({ id: task.id, title: task.title.trim(), prompt: task.prompt.trim(), depends_on: task.depends_on || [], acceptance_criteria: task.acceptance_criteria || [] })) } });
+        const saved = { summary: plan.summary || '', tasks: plan.tasks.map((task) => ({ id: task.id, title: task.title.trim(), prompt: task.prompt.trim(), depends_on: task.depends_on || [], acceptance_criteria: task.acceptance_criteria || [] })) };
+        if (hasContracts) saved.contracts = plan.contracts.trim();
+        await brainstormUpdate(state.drafts.get(draft.id)?.data || draft, { plan: saved });
         planDrafts.delete(draft.id);
         parts.plan.dataset.sig = '';
         toast('Plan saved.', 'success');
@@ -376,11 +397,81 @@ export function mount(root, route, { setTitle }) {
     const save = (fields, label) => async () => {
       try { await brainstormUpdate(state.drafts.get(draft.id)?.data || draft, fields); toast(label, 'success'); return true; } catch (error) { conflict(error); return false; }
     };
+    // docs/v2/ideas.md: the publish mode, auto-merge and subagents show only when the controller sends them.
+    const ideas = 'publish_mode' in draft;
+    const mode = ideas ? h('select', { class: 'select sm', 'aria-label': 'Publish mode', disabled: busy }, PUBLISH_MODES.map((item) => h('option', { value: item.id, text: item.label }))) : null;
+    if (mode) {
+      mode.value = draft.publish_mode || 'per_card';
+      mode.addEventListener('change', async () => { mode.disabled = true; if (!await save({ publish_mode: mode.value }, 'Publish mode saved.')()) mode.value = draft.publish_mode || 'per_card'; mode.disabled = busy; });
+    }
+    const target = h('input', { class: 'input sm mono', type: 'text', value: draft.target_branch || '', placeholder: 'Project default', list: 'bs-branches-' + draft.id, autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Target branch', disabled: busy });
+    const branches = h('datalist', { id: 'bs-branches-' + draft.id });
+    get('/projects/' + encodeURIComponent(draft.project) + '/branches').then((value) => {
+      if (value?.available) branches.replaceChildren(...value.branches.map((item) => h('option', { value: item.name })));
+    }).catch(() => {});
+    target.addEventListener('change', async () => {
+      const next = target.value.trim() || null;
+      if (next === (draft.target_branch || null)) return;
+      target.disabled = true;
+      if (!await save({ target_branch: next }, next ? 'Target branch: ' + next + '.' : 'Target branch: project default.')()) target.value = draft.target_branch || '';
+      target.disabled = busy;
+    });
+    const modeNote = PUBLISH_MODES.find((item) => item.id === (draft.publish_mode || 'per_card'))?.note || '';
     return h('section', { class: 'bs-section settings-row' },
+      mode ? h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'Publish' }), h('p', { class: 'muted small', text: modeNote })), mode) : null,
+      h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'Target branch' }), h('p', { class: 'muted small', text: draft.publish_mode === 'idea_branch' ? 'Where the plan’s one pull request goes.' : 'Where the created tasks merge.' })), target, branches),
+      ideas && draft.publish_mode === 'idea_branch' ? h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'Auto-merge' }), h('p', { class: 'muted small', text: 'Merge the final pull request once its required checks pass.' })),
+        toggleSwitch('Auto-merge', draft.pr_auto_merge === true, (next) => save({ pr_auto_merge: next }, 'Auto-merge ' + (next ? 'on.' : 'off.'))(), { disabled: busy })) : null,
       h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'After adding' }), h('p', { class: 'muted small', text: draft.autopilot ? 'Auto: eligible cards start when a worker is free.' : 'Manual: cards wait in To do until you move them to Plan.' })),
         toggleSwitch('Auto pickup', !!draft.autopilot, (next) => save({ autopilot: next }, next ? 'Auto pickup on.' : 'Manual pickup.')(), { disabled: busy })),
       h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'Auto-fix CI' }), h('p', { class: 'muted small', text: 'Let agents repair failing CI on the created tasks.' })),
-        toggleSwitch('Auto-fix CI', draft.ci_autofix !== false, (next) => save({ ci_autofix: next }, 'Auto-fix CI ' + (next ? 'on.' : 'off.'))(), { disabled: busy })));
+        toggleSwitch('Auto-fix CI', draft.ci_autofix !== false, (next) => save({ ci_autofix: next }, 'Auto-fix CI ' + (next ? 'on.' : 'off.'))(), { disabled: busy })),
+      'subagents' in draft ? h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'Subagents' }), h('p', { class: 'muted small', text: 'Let each step use its agent’s own subagents.' })),
+        toggleSwitch('Subagents', draft.subagents !== false, (next) => save({ subagents: next }, 'Subagents ' + (next ? 'on.' : 'off.'))(), { disabled: busy })) : null);
+  }
+
+  // ---------------------------------------------------------------- idea (after Add to To do in idea mode)
+  function ideaSection(draft) {
+    const idea = draft.idea;
+    const status = ideaState(idea.status);
+    const progress = ideaProgress(idea, state.cards);
+    const open = ideaOpen(idea);
+    const act = (fields, done) => async () => {
+      try { await ideaUpdate(state.drafts.get(draft.id)?.data || draft, fields); toast(done, 'success'); return true; }
+      catch (error) { toast(error.message + ' Trying again sends the same request.', 'error'); return false; }
+    };
+    const finish = idea.finish_card_id ? state.cards.get(idea.finish_card_id) || { id: idea.finish_card_id, title: 'Finish' } : null;
+    const checks = ideaChecksText(idea.pr);
+    const rows = [
+      ['Branch', h('span', { class: 'mono', text: idea.branch || '' })],
+      ['Into', h('span', { class: 'mono', text: idea.target_branch || 'Project default' })],
+      ['Cards', h('span', { text: progress.landed + ' of ' + progress.total + ' landed' + (progress.dropped ? ' · ' + progress.dropped + ' dropped' : '') })],
+      finish ? ['Finish', h('a', { href: '#/task/' + encodeURIComponent(finish.id), text: finish.title || 'Finish card' })] : null,
+      idea.pr?.url ? ['Pull request', h('span', null, h('a', { href: idea.pr.url, target: '_blank', rel: 'noopener noreferrer', text: '#' + (idea.pr.number ?? '') }),
+        checks ? h('span', { class: 'muted', text: ' · ' + checks }) : null)] : null,
+    ].filter(Boolean);
+    const actions = [];
+    if (idea.status === 'needs_owner') {
+      for (const card of ideaStoppedCards(idea, state.cards)) {
+        actions.push(h('button', { class: 'btn sm primary', type: 'button', text: 'Retry ' + (card.title || 'card'), on: { click: act({ action: 'retry', card_id: card.id }, 'Retrying the card; its finished work is kept.') } }),
+          h('button', { class: 'btn sm', type: 'button', text: 'Finish without ' + (card.title || 'it'), on: { click: act({ action: 'finish_without', card_id: card.id }, 'The card is dropped from the idea.') } }));
+      }
+      actions.push(h('button', { class: 'btn sm', type: 'button', text: 'Re-plan', on: { click: act({ action: 'replan' }, 'The brainstorm reopens to plan the rest.') } }));
+    }
+    if (open) {
+      actions.push(h('button', { class: 'btn ghost sm danger', type: 'button', text: 'Abandon', on: { click: async () => {
+        const ok = await confirmDialog({ title: 'Abandon this idea?', body: 'No more cards publish into ' + (idea.branch || 'its branch') + ' and no pull request is opened. The branch stays as it is.', confirm: 'Abandon', tone: 'danger' });
+        if (ok) await act({ action: 'abandon' }, 'Idea abandoned.')();
+      } } }));
+    }
+    return h('section', { class: 'bs-section idea-section' },
+      h('div', { class: 'section-head' }, h('h2', { text: 'Idea' }), h('span', { class: 'spacer' }), pill(status.tone, status.label)),
+      h('dl', { class: 'idea-rows' }, rows.flatMap(([label, value]) => [h('dt', { text: label }), h('dd', null, value)])),
+      open ? h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'Auto-merge' }), h('p', { class: 'muted small', text: 'Merge the pull request once its required checks pass.' })),
+        toggleSwitch('Auto-merge', idea.pr_auto_merge === true, (next) => act({ pr_auto_merge: next }, 'Auto-merge ' + (next ? 'on.' : 'off.'))())) : null,
+      open ? h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'Auto-fix failing checks' }), h('p', { class: 'muted small', text: 'Repair failing checks of the pull request, at most twice in 72 hours.' })),
+        toggleSwitch('Auto-fix', idea.ci_autofix !== false, (next) => act({ ci_autofix: next }, 'Auto-fix ' + (next ? 'on.' : 'off.'))())) : null,
+      actions.length ? h('div', { class: 'idea-actions' }, actions) : null);
   }
 
   function createdSection(draft) {
@@ -389,7 +480,9 @@ export function mount(root, route, { setTitle }) {
       h('ul', { class: 'rows' }, cards.map((card) => { const status = cardState(card); return h('li', null, h('a', { class: 'row link-row', href: '#/task/' + encodeURIComponent(card.id) }, pill(status.tone, status.label), h('span', { class: 'row-main', text: card.title }))); })));
   }
 
-  cleanups.push(on('board', () => { if (listCache) renderList(); }), on('drafts', () => loadList().then(renderList)),
+  // An idea's progress follows its cards on the board.
+  const ideaDraft = () => { const draft = state.drafts.get(currentId)?.data; return parts && parts.draftId === draft?.id && draft?.idea ? draft : null; };
+  cleanups.push(on('board', () => { if (listCache) renderList(); const draft = ideaDraft(); if (draft) renderPlan(draft); }), on('drafts', () => loadList().then(renderList)),
     on('projects', () => { list.dataset.sig = ''; renderList(); if (parts) { parts.head.dataset.sig = ''; renderDetail(); } }));
   loadList().then(renderList);
   renderList();

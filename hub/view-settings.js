@@ -9,8 +9,10 @@ import { confirmDeleteProject } from './dialogs.js';
 import { devicesPanel } from './auth.js';
 import { needsSetup } from './composer.js';
 import { notificationsControl } from './notifications.js';
+import { branchPrefixProblem } from './model.js';
 
 const PUBLICATION = {
+  idea_branch: ['One branch and one pull request per plan', 'Cards of one plan merge into a shared branch; when all are done the whole branch is tested and reviewed and one pull request goes into the target. A task made on its own is a plan of one.'],
   verify: ['Verify only', 'Stop after trusted tests and independent review. Nothing is merged or deployed.'],
   auto_merge: ['Merge into the task branch', 'Merge after tests and review. Needs an enrolled publishing worker and normal branch protection.'],
   manual_merge: ['Manual merge (current policy)', 'Keeps the existing manual merge policy.'],
@@ -20,6 +22,32 @@ const PUBLICATION = {
 export const ANY_PUBLISHER = 'any';
 
 const machineName = (id) => state.nodes.list.find((node) => node.id === id)?.machine || id;
+
+/** The idea settings of a project's publication as the form starts them (docs/v2/ideas.md, Settings). */
+export function ideaSettings(project) {
+  const publication = project?.publication || {};
+  return {
+    branch_prefix: typeof publication.branch_prefix === 'string' ? publication.branch_prefix : 'kordlet/',
+    pr_auto_merge: publication.pr_auto_merge === true,
+    auto_fix: (publication.auto_fix ?? project?.ci_autofix) !== false,
+    subagents: publication.subagents !== false,
+  };
+}
+
+/**
+ * The `publication` a project save sends, or null when nothing changed: the mode and publisher as before, and each
+ * idea setting the owner changed. A new project sends the whole choice.
+ */
+export function publicationPayload({ existing, mode, initialMode, publisher, initialPublisher, settings, initialSettings }) {
+  const changed = Object.fromEntries(Object.entries(settings).filter(([key, value]) => value !== initialSettings[key]));
+  // The branch prefix and auto-merge belong to the idea branch; the others hold in every mode that publishes.
+  if (mode !== 'idea_branch') { delete changed.branch_prefix; delete changed.pr_auto_merge; }
+  if (mode === 'verify') delete changed.auto_fix;
+  const modeChanged = !existing || mode !== initialMode || (mode !== 'verify' && publisher !== initialPublisher);
+  if (!modeChanged && !Object.keys(changed).length) return null;
+  const base = mode === 'verify' ? { mode } : { mode, worker_id: publisher === ANY_PUBLISHER ? null : publisher };
+  return { ...base, ...changed };
+}
 
 /** `owner/name` of a GitHub repository typed as `owner/name` or as its address, lowercased as the controller stores it. */
 export function repoKey(value) {
@@ -161,12 +189,30 @@ export function mount(root, route, { setTitle }) {
     lead.addEventListener('change', syncAgents); syncAgents();
     const checks = h('textarea', { class: 'input mono', rows: 3, value: existing?.test_command || '', placeholder: 'npm test', spellcheck: 'false' });
     const install = h('input', { type: 'checkbox', checked: existing ? existing.auto_install_dependencies !== false : true });
-    const initialMode = existing?.publication?.mode || (existing ? (existing.completion_action === 'verify' ? 'verify' : 'manual_merge') : 'auto_merge');
+    // A new project starts in the idea branch mode (docs/v2/ideas.md); an existing one keeps its mode.
+    const initialMode = existing?.publication?.mode || (existing ? (existing.completion_action === 'verify' ? 'verify' : 'manual_merge') : 'idea_branch');
     const publication = h('select', { class: 'select' }, Object.entries(PUBLICATION).filter(([id]) => id !== 'manual_merge' || initialMode === 'manual_merge').map(([id, [label]]) => h('option', { value: id, text: label })));
     publication.value = initialMode;
     const publicationNote = h('p', { class: 'muted small' });
     const syncNote = () => { publicationNote.textContent = existing?.publication?.mode === publication.value && existing.publication.reason ? existing.publication.reason : PUBLICATION[publication.value][1]; };
     publication.addEventListener('change', syncNote); syncNote();
+    const initialSettings = ideaSettings(existing);
+    const prefix = h('input', { class: 'input mono', type: 'text', maxlength: 32, value: initialSettings.branch_prefix, autocomplete: 'off', spellcheck: 'false' });
+    const prefixNote = h('p', { class: 'muted small' });
+    const prefixField = h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Branch prefix' }), prefix, prefixNote);
+    const syncPrefix = () => { const problem = branchPrefixProblem(prefix.value); prefixNote.textContent = problem || 'Each plan’s branch is this prefix and the plan’s name, for example ' + prefix.value + 'csv-export.'; prefixNote.classList.toggle('error', !!problem); };
+    prefix.addEventListener('input', syncPrefix); syncPrefix();
+    const autoMerge = h('input', { type: 'checkbox', checked: initialSettings.pr_auto_merge });
+    const autoMergeField = h('label', { class: 'check' }, autoMerge, h('span', { text: 'Auto-merge a plan’s pull request once its required checks pass' }));
+    const autoFix = h('input', { type: 'checkbox', checked: initialSettings.auto_fix });
+    const autoFixField = h('label', { class: 'check' }, autoFix, h('span', { text: 'Auto-fix failing checks of pull requests' }));
+    const subagents = h('input', { type: 'checkbox', checked: initialSettings.subagents });
+    const subagentsField = h('label', { class: 'check' }, subagents, h('span', { text: 'Let each step use its agent’s own subagents' }));
+    const syncIdea = () => {
+      prefixField.hidden = autoMergeField.hidden = publication.value !== 'idea_branch';
+      autoFixField.hidden = publication.value === 'verify';
+    };
+    publication.addEventListener('change', syncIdea); syncIdea();
     // PUBLISHER-ANY-01: any available machine that may publish the repository (the default), or one named machine.
     const initialPublisher = existing?.publication?.worker_id || ANY_PUBLISHER;
     const publisher = h('select', { class: 'select' });
@@ -235,6 +281,7 @@ export function mount(root, route, { setTitle }) {
       field('Verification commands', checks, h('p', { class: 'muted small', text: 'One command per line. These trusted checks run after implementation.' })),
       h('label', { class: 'check' }, install, h('span', { text: 'Install dependencies automatically before checks' })),
       field('When a task is done', publication, publicationNote),
+      prefixField, autoMergeField, autoFixField, subagentsField,
       publisherField,
       existing && mergeRows(existing).length ? h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Where tasks merge' }),
         h('dl', { class: 'kv compact' }, mergeRows(existing)),
@@ -250,10 +297,10 @@ export function mount(root, route, { setTitle }) {
         worker_ids: tickedWorkers() };
       if (name.value.trim()) payload.name = name.value.trim();
       if (!existing) payload.github_repo = repo.value.trim();
-      if (!existing || publication.value !== initialMode || (publication.value !== 'verify' && publisher.value !== initialPublisher)) {
-        payload.publication = publication.value === 'verify' ? { mode: publication.value }
-          : { mode: publication.value, worker_id: publisher.value === ANY_PUBLISHER ? null : publisher.value };
-      }
+      if (publication.value === 'idea_branch' && branchPrefixProblem(prefix.value)) { error.textContent = 'Branch prefix: ' + branchPrefixProblem(prefix.value); prefix.focus(); return; }
+      const settings = { branch_prefix: prefix.value, pr_auto_merge: autoMerge.checked, auto_fix: autoFix.checked, subagents: subagents.checked };
+      const publicationBody = publicationPayload({ existing, mode: publication.value, initialMode, publisher: publisher.value, initialPublisher, settings, initialSettings });
+      if (publicationBody) payload.publication = publicationBody;
       const allowed = allowedNow();
       if (allowed.length !== initialAllowed.length || allowed.some((id) => !initialAllowed.includes(id))) payload.allowed_harnesses = allowed;
       save.disabled = true; error.textContent = '';

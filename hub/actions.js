@@ -3,7 +3,7 @@
 // so retrying after an uncertain failure cannot duplicate work.
 
 import { post, get, api, idemKey, settleKey, ApiError } from './api.js';
-import { state, emit, putCard, loadBoard, loadCard, loadRun, loadSnapshot, putDraft, loadNodes, loadProjects, applyTranscript } from './store.js';
+import { state, emit, putCard, loadBoard, loadCard, loadRun, loadSnapshot, putDraft, loadDraft, loadNodes, loadProjects, applyTranscript } from './store.js';
 import { toast, uid, short } from './ui.js';
 import { laneLabel, transitionLabel } from './model.js';
 
@@ -15,8 +15,11 @@ async function keyed(scope, signature, run) {
 }
 
 // ---------------------------------------------------------------- tasks
-/** mode: 'auto' (start now) · 'todo' (Add to To do, manual) */
-export async function createTask({ project, text, mode = 'auto', harness = null, ciAutofix = null, title = null, targetBranch = null }) {
+/**
+ * mode: 'auto' (start now) · 'todo' (Add to To do, manual). `settings` are the Advanced choices the owner changed
+ * (`publish_mode`, `pr_auto_merge`, `subagents`; docs/v2/ideas.md), sent only when present.
+ */
+export async function createTask({ project, text, mode = 'auto', harness = null, ciAutofix = null, title = null, targetBranch = null, settings = null }) {
   const description = text.trim();
   const body = {
     project, description,
@@ -26,6 +29,7 @@ export async function createTask({ project, text, mode = 'auto', harness = null,
   if (harness) body.assignee = { harness };
   if (typeof ciAutofix === 'boolean') body.ci_autofix = ciAutofix;
   if (targetBranch) body.target_branch = targetBranch;
+  for (const key of ['publish_mode', 'pr_auto_merge', 'subagents']) if (settings && key in settings) body[key] = settings[key];
   const card = await keyed('card', JSON.stringify(body), (idempotency_key) => post('/cards', { ...body, idempotency_key }));
   const value = card.card || card;
   putCard(value);
@@ -266,8 +270,9 @@ export async function setPaused(paused) {
 }
 
 // ---------------------------------------------------------------- brainstorms
-export async function createBrainstorm({ project, idea, harness = null }) {
-  const body = { project, idea: idea.trim() };
+/** `settings` are the Advanced choices the owner changed from the project's (`advancedChanges`), sent only when present. */
+export async function createBrainstorm({ project, idea, harness = null, settings = null }) {
+  const body = { project, idea: idea.trim(), ...(settings || {}) };
   if (harness) body.brain_harness = harness;
   const draft = await keyed('brainstorm', JSON.stringify(body), (idempotency_key) => post('/brainstorms', { ...body, idempotency_key }));
   putDraft(draft);
@@ -298,6 +303,21 @@ export async function brainstormRetry(draft) {
   const result = await keyed('bs-retry:' + draft.id, JSON.stringify(body), (idempotency_key) =>
     post('/brainstorms/' + encodeURIComponent(draft.id) + '/retry', { ...body, idempotency_key }));
   putDraft(result.draft || result);
+  return result;
+}
+
+/**
+ * The owner's change to a committed plan's idea (`POST /brainstorms/<id>/idea`): `{pr_auto_merge}` or `{ci_autofix}`,
+ * or `{action}` (`retry` or `finish_without` with the `card_id`, `replan`, `abandon`).
+ */
+export async function ideaUpdate(draft, fields) {
+  const body = { ...fields };
+  const result = await keyed('idea:' + draft.id, JSON.stringify(body), (idempotency_key) =>
+    post('/brainstorms/' + encodeURIComponent(draft.id) + '/idea', { ...body, idempotency_key }));
+  if (result?.draft?.id || result?.id === draft.id) putDraft(result.draft || result);
+  else loadDraft(draft.id);
+  for (const card of result?.cards || []) putCard(card);
+  loadBoard();
   return result;
 }
 

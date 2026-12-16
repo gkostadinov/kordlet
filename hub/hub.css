@@ -257,6 +257,11 @@ textarea.input { resize: vertical; line-height: 1.5; }
 .composer-options .select { width: auto; max-width: 220px; field-sizing: content; padding-right: 28px; }
 .composer-hint { flex: 1 1 0; text-align: right; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .composer-warning { margin: 0 6px 8px; color: var(--attention); }
+.composer-advanced { margin: 0 6px 8px; }
+.composer-advanced > summary { cursor: pointer; font-size: 13px; color: var(--text-2); }
+.composer-advanced-body { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; }
+.composer-advanced-body .field { margin: 0; }
+.composer-advanced-body .select, .composer-advanced-body .input { max-width: 420px; }
 .composer-answer { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
 .composer-dialog { width: min(720px, calc(100vw - 32px)); }
 /* A narrow composer (the dialog on a small window) has no room for the hint: drop it rather than squeeze it. */
@@ -699,6 +704,11 @@ details.raw summary { cursor: pointer; font-size: 12.5px; color: var(--text-2); 
 .plan-edit-task { padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); display: flex; flex-direction: column; gap: 8px; }
 .plan-edit-task .field { margin: 0; }
 .plan-edit-head { display: flex; align-items: center; }
+.idea-section .idea-rows { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 8px 0; font-size: 13px; }
+.idea-section .idea-rows dt { color: var(--text-2); }
+.idea-section .idea-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.chip.idea { font-family: var(--mono, ui-monospace, monospace); }
+.plan-contracts { margin-top: 10px; }
 .settings-row { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
 .setting { display: flex; align-items: center; gap: 16px; justify-content: space-between; }
 .setting p { margin: 0; }
@@ -1052,3 +1062,4 @@ a.stretched:focus-visible::after { outline: 2px solid var(--focus); outline-offs
 /* Machine version line (self-updating installs) */
 .text-attention { color: var(--attention); }
 .text-failed { color: var(--failed); }
+.settings-row .switch-label, .idea-section .switch-label { white-space: nowrap; }

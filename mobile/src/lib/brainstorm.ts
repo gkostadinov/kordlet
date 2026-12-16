@@ -10,6 +10,7 @@ export function readablePlan(value: unknown): PlanningPlan | null {
 }
 export function validateEditablePlan(plan: PlanningPlan): PlanningPlan {
   if (!readablePlan(plan) || !plan.tasks.length || plan.summary.length > 2000 || JSON.stringify(plan).length > 60000) throw new Error("Use a plan summary and 1–12 tasks, within the draft size limit.");
+  if (plan.contracts !== undefined && (typeof plan.contracts !== "string" || plan.contracts.length > 8000)) throw new Error("Keep the contracts within 8000 characters.");
   const ids = new Set(plan.tasks.map(task => task.id));
   if (ids.size !== plan.tasks.length) throw new Error("Each task needs a distinct ID.");
   for (const task of plan.tasks) {
@@ -25,7 +26,9 @@ export function validateEditablePlan(plan: PlanningPlan): PlanningPlan {
     visiting.delete(id); visited.add(id);
   }
   for (const id of ids) visit(id);
-  return { summary: plan.summary.trim(), tasks: plan.tasks.map(({ id, title, prompt, depends_on, acceptance_criteria }) => ({ id, title: title.trim(), prompt: prompt.trim(), depends_on: [...new Set(depends_on)], acceptance_criteria: acceptance_criteria?.map(item => item.trim()) ?? [] })) };
+  // A plan's contracts (docs/v2/ideas.md) stay with it; a plan without them gets none.
+  return { summary: plan.summary.trim(), tasks: plan.tasks.map(({ id, title, prompt, depends_on, acceptance_criteria }) => ({ id, title: title.trim(), prompt: prompt.trim(), depends_on: [...new Set(depends_on)], acceptance_criteria: acceptance_criteria?.map(item => item.trim()) ?? [] })),
+    ...(typeof plan.contracts === "string" ? { contracts: plan.contracts.trim() } : {}) };
 }
 export function draftEditable(draft: BrainstormDraft): boolean { return !["thinking", "committed"].includes(draft.status); }
 export function draftLabel(draft: Pick<BrainstormDraft, "status" | "deleted_at">): string {
@@ -65,7 +68,9 @@ export class DraftRequests {
 }
 export const draftRequests = new DraftRequests();
 
-export type DraftMutation = { action: "message" | "retry" | "save" | "commit" | "mode" | "ci"; revision: number; value?: { text: string; answers: Record<string, string | string[]>; attachments?: string[] } | PlanningPlan | boolean };
+export type DraftMutation = { action: "message" | "retry" | "save" | "commit" | "mode" | "ci" | "settings"; revision: number; value?: { text: string; answers: Record<string, string | string[]>; attachments?: string[] } | PlanningPlan | boolean | DraftSettings };
+/** The idea fields of a draft the owner changes before adding its plan to To do (docs/v2/ideas.md). */
+export type DraftSettings = { publish_mode?: "idea_branch" | "per_card" | "verify"; pr_auto_merge?: boolean; subagents?: boolean; target_branch?: string | null };
 type LocalMessage = { revision: number; text: string; answers: Record<string, string | string[]>; followLatest?: boolean };
 type LocalPlan = { revision: number; plan: PlanningPlan };
 export interface DraftEdits { attachments?: PendingAttachment[]; message?: LocalMessage; plan?: LocalPlan; request?: DraftMutation; error?: string; conflict?: boolean; sending?: boolean; acknowledgedRoundRevision?: number; observedDraft?: BrainstormDraft }

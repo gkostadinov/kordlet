@@ -1,10 +1,11 @@
 import React, { useRef, useState } from "react";
-import { Pressable, Text, TextInput, View } from "react-native";
+import { Pressable, Switch, Text, TextInput, View } from "react-native";
 import { Button, Choice, colors, Icon, Note, s } from "./ui";
 import { useSession } from "../lib/session";
 import { errorMessage } from "../lib/security";
 import type { Harness, Project, ProjectDraft, ProjectPreview, Worker } from "../lib/types";
 import { initialFinishChoice, publicationChange, type FinishChoice } from "../lib/projects";
+import { branchPrefixProblem, ideaSettings } from "../lib/ideas";
 
 export function ProjectForm({ busy, error, onSave, initial, workers }: {
   busy: boolean;
@@ -19,6 +20,10 @@ export function ProjectForm({ busy, error, onSave, initial, workers }: {
   const [command, setCommand] = useState(initial?.test_command ?? "");
   const [harness, setHarness] = useState<Harness>(initial?.planner_harness ?? "codex");
   const [finish, setFinish] = useState<FinishChoice>(() => initialFinishChoice(initial));
+  const [initialIdea] = useState(() => ideaSettings(initial));
+  const [idea, setIdea] = useState(initialIdea);
+  const ideaMode = finish === "idea_branch" || (finish === "preserve" && initial?.publication?.mode === "idea_branch");
+  const prefixProblem = ideaMode ? branchPrefixProblem(idea.branch_prefix) : null;
   const [settings, setSettings] = useState(!!initial);
   const [workerIds, setWorkerIds] = useState<string[] | undefined>(initial?.selected_workers);
   const workersEdited = useRef(false);
@@ -46,13 +51,13 @@ export function ProjectForm({ busy, error, onSave, initial, workers }: {
     }
   }
   function save() {
-    if (!repository.trim() || busy) return;
+    if (!repository.trim() || busy || prefixProblem) return;
     commandEdited.current = true;
     onSave({ github_repo: repository.trim(), planner_harness: harness,
       ...(name.trim() ? { name: name.trim() } : {}),
       ...(command.trim() || initial ? { test_command: command.trim() } : {}),
       ...(workersEdited.current ? { worker_ids: workerIds ?? [] } : {}),
-      ...publicationChange(initial, finish),
+      ...publicationChange(initial, finish, idea, initialIdea),
     });
   }
   return <>
@@ -79,11 +84,20 @@ export function ProjectForm({ busy, error, onSave, initial, workers }: {
     <View style={{ gap: 8 }}>
       <Text style={s.body}>Finish after</Text>
       {initial && !initial.publication && <Choice title="Keep current project policy" selected={finish === "preserve"} onPress={() => { if (!busy) setFinish("preserve"); }} />}
+      <Choice title="Idea branch · one pull request per plan" selected={finish === "idea_branch"} onPress={() => { if (!busy) setFinish("idea_branch"); }} />
       <Choice title="Verify only" selected={finish === "verify"} onPress={() => { if (!busy) setFinish("verify"); }} />
       <Choice title="Merge into task branch" selected={finish === "auto_merge"} onPress={() => { if (!busy) setFinish("auto_merge"); }} />
       {initial?.publication?.mode === "manual_merge" && <Choice title="Manual merge · current policy" selected={finish === "manual_merge"} onPress={() => { if (!busy) setFinish("manual_merge"); }} />}
       {initial?.publication?.status === "needs_worker" && initial.publication.reason && <Note>{initial.publication.reason}</Note>}
-      <Text style={s.tiny}>{finish === "auto_merge" ? "After tests and independent review, merge into the task’s selected target branch when an authorized publisher is ready." : finish === "verify" ? "Record verification and keep the result unmerged." : "Keep the project’s existing completion policy."}</Text>
+      <Text style={s.tiny}>{finish === "idea_branch" ? "Cards of one plan merge into a shared branch. When all are done the whole branch is tested and reviewed, and one pull request goes into the target." : finish === "auto_merge" ? "After tests and independent review, merge into the task’s selected target branch when an authorized publisher is ready." : finish === "verify" ? "Record verification and keep the result unmerged." : "Keep the project’s existing completion policy."}</Text>
+      {ideaMode && <>
+        <Text style={s.body}>Branch prefix</Text>
+        <TextInput accessibilityLabel="Branch prefix" value={idea.branch_prefix} onChangeText={(value) => setIdea({ ...idea, branch_prefix: value })} autoCapitalize="none" autoCorrect={false} editable={!busy} maxLength={32} style={s.input} />
+        {prefixProblem ? <Note tone="error">{prefixProblem}</Note> : <Text style={s.tiny}>Each plan’s branch is this prefix and the plan’s name.</Text>}
+        <View style={s.spread}><Text style={[s.body, { flex: 1 }]}>Auto-merge a plan’s pull request once its checks pass</Text><Switch accessibilityLabel="Auto-merge a plan’s pull request" value={idea.pr_auto_merge} disabled={busy} onValueChange={(value) => setIdea({ ...idea, pr_auto_merge: value })} trackColor={{ true: colors.accent }} /></View>
+      </>}
+      {finish !== "verify" && <View style={s.spread}><Text style={[s.body, { flex: 1 }]}>Automatically fix failed PR checks</Text><Switch accessibilityLabel="Automatically fix failed PR checks" value={idea.auto_fix} disabled={busy} onValueChange={(value) => setIdea({ ...idea, auto_fix: value })} trackColor={{ true: colors.accent }} /></View>}
+      <View style={s.spread}><Text style={[s.body, { flex: 1 }]}>Let each step use its agent’s own subagents</Text><Switch accessibilityLabel="Use subagents" value={idea.subagents} disabled={busy} onValueChange={(value) => setIdea({ ...idea, subagents: value })} trackColor={{ true: colors.accent }} /></View>
     </View>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded: settings }} onPress={() => setSettings(!settings)} style={[s.spread, { minHeight: 44 }]}>
       <Text style={s.body}>Project settings</Text><Icon name={settings ? "close" : "plus"} color={colors.muted} size={18} />
@@ -104,6 +118,6 @@ export function ProjectForm({ busy, error, onSave, initial, workers }: {
     </View>}
     <Text style={s.bodyMuted}>Worker and publisher readiness are checked after enrollment. Deployment is configured separately.</Text>
     {error && <Note tone="error">{error}</Note>}
-    <Button title={initial ? "Save project" : "Add project"} icon={initial ? "check" : "plus"} onPress={save} busy={busy} disabled={!repository.trim()} />
+    <Button title={initial ? "Save project" : "Add project"} icon={initial ? "check" : "plus"} onPress={save} busy={busy} disabled={!repository.trim() || !!prefixProblem} />
   </>;
 }

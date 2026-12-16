@@ -8,7 +8,7 @@ import { state, on, loadCard, loadRun, watchRun, jobInfo, projectName, workerMac
 import { apiBlob } from './api.js';
 import { cardState, transitionLabel, primaryTransition, laneLabel, stageLabel, jobTone, jobStatusLabel, isExternal, isHistory,
   TERMINAL_RUN, deploymentChips, completionText, cardAttention, canStopRun } from './model.js';
-import { stepper } from './cards.js';
+import { stepper, ideaChip } from './cards.js';
 import { createAgentPanel } from './agent.js';
 import { messageView, pendingView } from './chat.js';
 import { moveCard, updateCard, sendMessage, steerJob } from './actions.js';
@@ -168,7 +168,8 @@ export function mount(root, route, { setTitle }) {
     const source = card?.source_context?.branch || run?.source_context?.branch;
     const target = card?.target_branch || run?.target_branch;
     const sig = JSON.stringify([card?.updated_at, card?.status, card?.lane, card?.autopilot, card?.available_transitions, card?.retry, card?.pending_approvals, card?.deployments, card?.attention,
-      card?.active_step, card?.run_id, run?.status, run?.updated_at, run?.approvals, run?.deployments, (run?.jobs || []).map((job) => job.id + job.status), status]);
+      card?.active_step, card?.run_id, run?.status, run?.updated_at, run?.approvals, run?.deployments, (run?.jobs || []).map((job) => job.id + job.status), status,
+      card?.idea, card?.idea_id ? state.drafts.get(card.idea_id)?.data?.idea : null]);
     if (head.dataset.sig === sig) return;
     head.dataset.sig = sig;
 
@@ -217,6 +218,7 @@ export function mount(root, route, { setTitle }) {
       source || target ? h('span', { class: 'branch mono small', title: 'Source → target branch' }, icon('branch'), h('span', { text: (source && source !== target ? source + ' → ' : '') + (target || source) })) : null,
       card?.assignee?.harness ? chip(harnessLabel(card.assignee.harness) + (card.assignee.worker_id ? ' · ' + workerMachine(card.assignee.worker_id) : ''), 'harness') : null,
       card?.completion_action ? chip({ verify: 'Verify only', merge: 'Merge when done', deploy: 'Merge & deploy' }[card.completion_action] || card.completion_action, 'muted') : null,
+      card ? ideaChip(card, { link: true }) : null,
       ...deploymentChips(card || { deployments: run?.deployments, approvals: run?.approvals }).map((c) => h('span', { class: 'chip ' + c.tone, title: c.title, text: c.label })));
 
     const banners = [];

@@ -55,6 +55,26 @@ Brainstorm draft (create and update): `publish_mode`, `target_branch`, `pr_auto_
 from the project when absent: the draft stores only what was sent, and its reads show the values in force. They can change until the plan is added to To do; after that the idea keeps its own copy,
 and `pr_auto_merge` and `ci_autofix` stay editable on the idea (`POST /api/v1/brainstorms/<id>/idea`).
 
+A new card (`POST /api/v1/cards`) takes `publish_mode`, `pr_auto_merge` and `subagents` under the same names, copied
+from the project when absent; a card made on its own in `idea_branch` mode is an idea of one. The hub and the phone send
+each of these keys (on a card or a draft) only when the owner changed it from the project's, so a controller without
+ideas never receives one.
+
+The owner changes a committed plan's idea with one change per `POST /api/v1/brainstorms/<id>/idea`, each with an
+`idempotency_key`:
+
+| Body | Effect |
+|---|---|
+| `{"pr_auto_merge": true\|false}` | Turn auto-merge of the idea's pull request on or off. |
+| `{"ci_autofix": true\|false}` | Turn auto-fix of its failing checks on or off. |
+| `{"action": "retry", "card_id": "…"}` | Retry a stopped card of the idea (see below). |
+| `{"action": "finish_without", "card_id": "…"}` | Drop a stopped card from the idea. |
+| `{"action": "replan"}` | Reopen the brainstorm to plan the rest. |
+| `{"action": "abandon"}` | Close the idea: no more cards publish into it and no pull request opens. The branch stays. |
+
+The answer is the draft (bare or as `{"draft": …}`) with its updated `idea`. The changes are allowed only while the
+idea is neither `merged` nor `closed`, and the three choices only while it is `needs_owner`.
+
 Only the owner can turn `pr_auto_merge` on: a brain, an MCP participant or a hub principal that asks for it gets an
 owner approval (tier 2, kind `idea_pr_auto_merge`, effect `idea.pr_auto_merge`, 7 days), and the idea opens its pull
 request without merging until the owner approves. While it waits the draft shows `pr_auto_merge_pending`
@@ -206,11 +226,21 @@ its own:
 ## On the board
 
 - The brainstorm and the board show an idea's progress: cards landed out of total, the idea branch, the finish card
-  and the pull request with its checks.
+  and the pull request with its checks. A card counts as landed when it is in Done; dropped cards are not counted.
+  A card with an `idea_id` shows a chip with the branch and the progress; a card's own `idea` summary
+  (`branch`, `status`, `landed`, `total`) wins over the one worked out from its brainstorm.
+- The hub's and the phone's brainstorm show the idea's owner actions: auto-merge and auto-fix switches while the
+  idea is open, **Retry** and **Finish without it** for each stopped card and **Re-plan** while it is `needs_owner`,
+  and **Abandon** with a confirmation. Mission control (`web/`) shows the idea read-only.
 - The New window (Start task and Brainstorm) has an **Advanced** section with the publish mode, the target branch,
-  auto-merge and auto-fix, prefilled from the project. The phone's task options and brainstorm sheet have the same
-  fields.
-- The project settings have the publish mode, the branch prefix, auto-merge and auto-fix.
+  auto-merge, auto-fix and subagents, prefilled from the project. The phone's task options and brainstorm sheet have
+  the same fields. Before the plan is added to To do the brainstorm's settings change them on the draft.
+- A plan with `contracts` shows them above its tasks, and the plan editor keeps and edits them (at most 8000
+  characters); a plan without them never gets the field.
+- The project settings have the publish mode, the branch prefix, auto-merge, auto-fix and subagents. Each is sent only
+  when changed; the branch prefix and auto-merge only in `idea_branch` mode, auto-fix not in `verify`.
+- A UI talking to a controller without ideas (no `publish_mode` on a draft, no `idea` on a committed one) keeps
+  today's behaviour and hides the idea view.
 - A card of an idea carries `idea_id` and `idea` (`{draft_id, branch, target_branch, status, landed, total, pr}`)
   in the hub's card reads and in `GET /api/v2/cards[/<id>]`.
 

@@ -2,7 +2,7 @@
 
 import { h, fill, icon, pill, statusDot, elapsed, harnessLabel, chip, fmtDuration, short, stageIcon, ago, withMenu } from './ui.js';
 import { state, on, latestActivity, projectName, workerMachine } from './store.js';
-import { cardState, stageSteps, activityLine, eventActivity, isActiveCard, stageLabel, deploymentChips, cardAttention } from './model.js';
+import { cardState, stageSteps, activityLine, eventActivity, isActiveCard, stageLabel, deploymentChips, cardAttention, cardIdea, ideaChipText, ideaState } from './model.js';
 import { renderAttention, actionButton } from './attention.js';
 import { cardMenuItems, draftMenuItems } from './menus.js';
 
@@ -71,6 +71,22 @@ export function stageDots(card) {
   return h('span', { class: 'stage-dots', 'aria-hidden': 'true' }, steps.map((step) => h('span', { class: 'sd ' + (STEP_TONE[step.state] || 'pending'), title: step.label + ': ' + step.state })));
 }
 
+// ---------------------------------------------------------------- idea chip
+/**
+ * The idea a card belongs to (docs/v2/ideas.md): its branch and how many of its cards landed. A link to the brainstorm
+ * when `link` is set; nothing for a card of no idea.
+ */
+export function ideaChip(card, { link = false } = {}) {
+  const summary = cardIdea(card, state.drafts.get(card?.idea_id)?.data, state.cards);
+  if (!summary) return null;
+  const text = ideaChipText(summary);
+  const status = summary.status ? ideaState(summary.status) : null;
+  const title = 'Idea branch ' + (summary.branch || '') + (Number.isInteger(summary.total) ? ': ' + summary.landed + ' of ' + summary.total + ' cards landed' : '') + (status ? ' · ' + status.label : '');
+  const cls = 'chip idea' + (status && status.tone !== 'queued' ? ' ' + status.tone : '');
+  return link ? h('a', { class: cls, href: '#/brainstorms/' + encodeURIComponent(summary.draftId), title }, icon('branch'), h('span', { text }))
+    : h('span', { class: cls + ' xs', title, text });
+}
+
 // ---------------------------------------------------------------- task card
 /**
  * Board card: the title is a stretched link (whole card opens the task) while the ⋯ menu and the
@@ -96,6 +112,7 @@ export function taskCard(card, { showProject = !state.project, draggable = false
       ...harnesses.map((name) => chip(harnessLabel(name), 'harness ' + name)),
       ...machines.map((name) => chip(name, 'chip-machine')),
       ...deploymentChips(card).map((c) => h('span', { class: 'chip xs ' + c.tone, title: c.title, text: c.label })),
+      ideaChip(card),
       card.autopilot ? null : chip('Manual', 'muted'),
       h('span', { class: 'spacer' }),
       running.length && running[0].started_at ? elapsed(running[0].started_at, null, 'elapsed mono small') : ago(card.updated_at, 'ago small')));

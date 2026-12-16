@@ -1,9 +1,12 @@
 // The one composer: Start task (Auto) · Add to To do · Brainstorm · Ask the hub.
 // Used at the top of Home and in the global "New task" dialog.
 
-import { h, fill, icon, toast, autoGrow, modKey, markdown, spinner, harnessLabel } from './ui.js';
+import { h, fill, icon, toast, autoGrow, modKey, markdown, spinner, harnessLabel, uid } from './ui.js';
 import { state, on } from './store.js';
+import { get } from './api.js';
 import { createTask, createBrainstorm, askHub } from './actions.js';
+import { PUBLISH_MODES, advancedDefaults, advancedChanges } from './model.js';
+import { EMPTY_TARGET_LABEL } from './dialogs.js';
 
 export const MODES = [
   { id: 'auto', label: 'Start task', short: 'Start', hint: 'Plans, implements, tests and reviews automatically', placeholder: 'Describe the task. Agents plan, implement, test and review it…', submit: 'Start task' },
@@ -37,14 +40,30 @@ export function createComposer({ mode = 'auto', onAsk = null, onDone = null, aut
   const textarea = h('textarea', { class: 'composer-input', rows: 2, maxlength: 12000, 'aria-label': 'Message' });
   const project = h('select', { class: 'select sm', 'aria-label': 'Project' });
   const lead = h('select', { class: 'select sm', 'aria-label': 'Lead agent' });
-  const ci = h('input', { type: 'checkbox', 'aria-label': 'Auto-fix CI' });
-  const ciLabel = h('label', { class: 'check sm', title: 'Let agents repair failing CI on this task' }, ci, h('span', { text: 'Auto-fix CI' }));
+  // Advanced (docs/v2/ideas.md): how the work publishes, prefilled from the project; only what the owner changes is sent.
+  const publish = h('select', { class: 'select sm', 'aria-label': 'Publish mode' }, PUBLISH_MODES.map((item) => h('option', { value: item.id, text: item.id === 'idea_branch' ? 'Idea branch: one branch and one pull request per plan' : item.label })));
+  const publishNote = h('p', { class: 'muted small' });
+  const listId = 'composer-branches-' + uid();
+  const target = h('input', { class: 'input sm mono', type: 'text', list: listId, autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Target branch', placeholder: 'Project default' });
+  const targetList = h('datalist', { id: listId });
+  const autoMerge = h('input', { type: 'checkbox' });
+  const autoMergeLabel = h('label', { class: 'check sm', title: 'Merge the final pull request once its required checks pass' }, autoMerge, h('span', { text: 'Auto-merge the final pull request' }));
+  const ci = h('input', { type: 'checkbox' });
+  const ciLabel = h('label', { class: 'check sm', title: 'Let agents repair failing checks of the pull request' }, ci, h('span', { text: 'Auto-fix failing checks' }));
+  const subagents = h('input', { type: 'checkbox' });
+  const subagentsLabel = h('label', { class: 'check sm', title: 'Let each step use its agent’s own subagents' }, subagents, h('span', { text: 'Use subagents' }));
+  const advancedSummary = h('span', { class: 'muted small' });
+  const advanced = h('details', { class: 'composer-advanced' }, h('summary', null, h('span', { text: 'Advanced' }), ' ', advancedSummary),
+    h('div', { class: 'composer-advanced-body' },
+      h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Publish' }), publish, publishNote),
+      h('label', { class: 'field' }, h('span', { class: 'field-label', text: 'Target branch' }), target, targetList),
+      autoMergeLabel, ciLabel, subagentsLabel));
   const hint = h('span', { class: 'composer-hint muted small' });
   const submit = h('button', { class: 'btn primary', type: 'submit' });
   const warning = h('p', { class: 'composer-warning small', hidden: true });
   const answer = h('div', { class: 'composer-answer', hidden: true });
-  const form = h('form', { class: 'composer' }, tabs, textarea, warning,
-    h('div', { class: 'composer-bar' }, h('div', { class: 'composer-options' }, project, lead, ciLabel), hint, submit), answer);
+  const form = h('form', { class: 'composer' }, tabs, textarea, warning, advanced,
+    h('div', { class: 'composer-bar' }, h('div', { class: 'composer-options' }, project, lead), hint, submit), answer);
   const grow = autoGrow(textarea, 320);
   let busy = false;
 
@@ -73,8 +92,34 @@ export function createComposer({ mode = 'auto', onAsk = null, onDone = null, aut
     lead.replaceChildren(h('option', { value: '', text: harnessLabel(p?.planner_harness || 'codex') + ' lead' }),
       ...allowed.filter((name) => name !== p?.planner_harness).map((name) => h('option', { value: name, text: harnessLabel(name) + ' lead' })));
     lead.value = [...lead.options].some((option) => option.value === previous) ? previous : '';
-    ci.checked = p?.ci_autofix !== false;
+    if (advanced.dataset.project !== (p?.id || '')) applyDefaults(p);
     renderState();
+  }
+  /** The project's own choices; a branch list is read for the target's suggestions. */
+  function applyDefaults(p) {
+    advanced.dataset.project = p?.id || '';
+    const defaults = advancedDefaults(p);
+    publish.value = defaults.publish_mode;
+    target.value = '';
+    autoMerge.checked = defaults.pr_auto_merge;
+    ci.checked = defaults.ci_autofix;
+    subagents.checked = defaults.subagents;
+    targetList.replaceChildren();
+    if (p?.id) get('/projects/' + encodeURIComponent(p.id) + '/branches').then((value) => {
+      if (value?.available && advanced.dataset.project === p.id) targetList.replaceChildren(...value.branches.map((item) => h('option', { value: item.name })));
+    }).catch(() => {});
+  }
+  function advancedValues() {
+    return { publish_mode: publish.value, target_branch: target.value.trim(), pr_auto_merge: autoMerge.checked, ci_autofix: ci.checked, subagents: subagents.checked };
+  }
+  function renderAdvanced() {
+    const item = PUBLISH_MODES.find((mode) => mode.id === publish.value);
+    publishNote.textContent = item?.note || '';
+    autoMergeLabel.hidden = publish.value !== 'idea_branch';
+    ciLabel.hidden = publish.value === 'verify';
+    // A task that merges on its own with no target opens a pull request from a branch of its own (EMPTY-TARGET-PR-01).
+    target.placeholder = current !== 'brainstorm' && publish.value === 'per_card' ? EMPTY_TARGET_LABEL : 'Project default';
+    advancedSummary.textContent = '· ' + [item?.label, target.value.trim()].filter(Boolean).join(' · ');
   }
   function renderState() {
     const item = MODES.find((m) => m.id === current);
@@ -84,7 +129,8 @@ export function createComposer({ mode = 'auto', onAsk = null, onDone = null, aut
     hint.textContent = item.hint;
     hint.title = item.hint + ' · ↵ to send, Shift↵ for a new line';
     lead.hidden = !(current === 'auto' || current === 'todo' || current === 'brainstorm');
-    ciLabel.hidden = !(current === 'auto' || current === 'todo');
+    advanced.hidden = !(current === 'auto' || current === 'todo' || current === 'brainstorm');
+    renderAdvanced();
     const p = selectedProject();
     const blocked = current === 'auto' && needsSetup(p);
     warning.hidden = !blocked && !(current !== 'ask' && !state.projects.length && state.projectsLoaded);
@@ -111,13 +157,17 @@ export function createComposer({ mode = 'auto', onAsk = null, onDone = null, aut
         if (onAsk) { textarea.value = ''; grow(); await onAsk(text, projectId || null); }
         else await askInline(text, projectId || null);
       } else if (current === 'brainstorm') {
-        const draft = await createBrainstorm({ project: projectId, idea: text, harness: lead.value || null });
+        const settings = advancedChanges(advancedDefaults(selectedProject()), advancedValues());
+        const draft = await createBrainstorm({ project: projectId, idea: text, harness: lead.value || null, settings });
         textarea.value = '';
         toast('Brainstorm started — the lead agent is reading the project.', 'success');
         onDone?.();
         location.hash = '#/brainstorms/' + encodeURIComponent(draft.id);
       } else {
-        const card = await createTask({ project: projectId, text, mode: current, harness: lead.value || null, ciAutofix: ci.checked });
+        const values = advancedValues();
+        const settings = advancedChanges(advancedDefaults(selectedProject()), values);
+        const card = await createTask({ project: projectId, text, mode: current, harness: lead.value || null,
+          ciAutofix: ci.checked, targetBranch: values.target_branch || null, settings });
         textarea.value = '';
         onDone?.();
         if (current === 'auto') { toast('Task started.', 'success'); location.hash = '#/task/' + encodeURIComponent(card.id); }
@@ -149,6 +199,7 @@ export function createComposer({ mode = 'auto', onAsk = null, onDone = null, aut
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); send(); }
   });
   project.addEventListener('change', renderLead);
+  for (const control of [publish, target]) control.addEventListener(control === target ? 'input' : 'change', renderAdvanced);
   const off = on('projects', renderProjects);
   setMode(current);
   if (autofocus) requestAnimationFrame(() => textarea.focus());

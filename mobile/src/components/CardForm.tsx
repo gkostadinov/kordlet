@@ -10,7 +10,8 @@ import {
 import { Button, Choice, colors, Icon, Loading, Note, s } from "./ui";
 import { useSession } from "../lib/session";
 import { useResource } from "../lib/useResource";
-import type { BoardCard, CardDraft, Harness, Worker } from "../lib/types";
+import type { BoardCard, CardDraft, Harness, Project, PublishMode, Worker } from "../lib/types";
+import { advancedChanges, advancedDefaults, publishModes } from "../lib/ideas";
 
 export function CardForm({
   project,
@@ -23,6 +24,7 @@ export function CardForm({
   onSave,
   completionAction,
   startBlocked,
+  projectSettings,
 }: {
   project: string;
   projectName: string;
@@ -34,6 +36,8 @@ export function CardForm({
   onSave: (draft: CardDraft, lane?: "backlog" | "plan") => void;
   completionAction?: "verify" | "merge" | "deploy";
   startBlocked?: string;
+  /** The project, for a new card's publish choices (docs/v2/ideas.md); its idea fields go only when changed. */
+  projectSettings?: Pick<Project, "publication" | "completion_action" | "ci_autofix">;
 }) {
   const { api } = useSession();
   const loader = useCallback(() => api!.branches(project), [api, project]);
@@ -50,6 +54,12 @@ export function CardForm({
   const [target, setTarget] = useState(seed?.target_branch ?? "");
   const [autopilot, setAutopilot] = useState(seed?.autopilot ?? true);
   const [ciAutofix, setCiAutofix] = useState(seed?.ci_autofix ?? true);
+  // A controller with ideas says so through the project's publication; without it the card form is as before.
+  const ideaChoices = !initial && !!projectSettings?.publication && ["idea_branch", "auto_merge", "manual_merge", "verify"].includes(projectSettings.publication.mode);
+  const [ideaDefaults] = useState(() => advancedDefaults(projectSettings));
+  const [publishMode, setPublishMode] = useState<PublishMode>(ideaDefaults.publish_mode);
+  const [prAutoMerge, setPrAutoMerge] = useState(ideaDefaults.pr_auto_merge);
+  const [subagents, setSubagents] = useState(ideaDefaults.subagents);
   const [picker, setPicker] = useState<"machine" | "branch" | null>(null);
   const eligible = workers.filter(
     (item) =>
@@ -62,6 +72,7 @@ export function CardForm({
     target_branch: target || null,
     autopilot,
     ci_autofix: ciAutofix,
+    ...(ideaChoices ? advancedChanges(ideaDefaults, { publish_mode: publishMode, pr_auto_merge: prAutoMerge, subagents }) : {}),
   });
   const changeHarness = (value: Harness) => {
     setHarness(value);
@@ -232,7 +243,13 @@ export function CardForm({
         />
       </View>
       {error && <Note tone="error">{error}</Note>}
-      <View style={s.spread}><View style={{ flex: 1 }}><Text style={s.body}>Automatically fix failed PR checks</Text><Text style={s.tiny}>Bounded code repair reuses the same verified task and PR.</Text></View><Switch accessibilityLabel="Automatically fix failed PR checks" value={ciAutofix} onValueChange={setCiAutofix} trackColor={{ true: colors.accent }} /></View>
+      {ideaChoices && <View style={{ gap: 8 }}>
+        <Text style={s.fieldLabel}>PUBLISH</Text>
+        {publishModes.map(mode => <Choice key={mode.id} title={mode.title} subtitle={mode.id === "idea_branch" ? "A plan of one: its own branch and one pull request." : mode.note} selected={publishMode === mode.id} onPress={() => setPublishMode(mode.id)} />)}
+        {publishMode === "idea_branch" && <View style={s.spread}><Text style={[s.body, { flex: 1 }]}>Auto-merge the pull request once its checks pass</Text><Switch accessibilityLabel="Auto-merge the pull request" value={prAutoMerge} onValueChange={setPrAutoMerge} trackColor={{ true: colors.accent }} /></View>}
+      </View>}
+      {(!ideaChoices || publishMode !== "verify") && <View style={s.spread}><View style={{ flex: 1 }}><Text style={s.body}>Automatically fix failed PR checks</Text><Text style={s.tiny}>Bounded code repair reuses the same verified task and PR.</Text></View><Switch accessibilityLabel="Automatically fix failed PR checks" value={ciAutofix} onValueChange={setCiAutofix} trackColor={{ true: colors.accent }} /></View>}
+      {ideaChoices && <View style={s.spread}><View style={{ flex: 1 }}><Text style={s.body}>Use subagents</Text><Text style={s.tiny}>Each step may split work across its agent’s own subagents.</Text></View><Switch accessibilityLabel="Use subagents" value={subagents} onValueChange={setSubagents} trackColor={{ true: colors.accent }} /></View>}
       {!initial && startBlocked && <Note>{startBlocked}</Note>}
       {initial ? (
         <Button
