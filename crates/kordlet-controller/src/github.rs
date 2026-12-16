@@ -30,6 +30,10 @@
 //!   observations in the shape the domain expects. The facade submits them in the command's trusted slot, never from
 //!   a client's body.
 //!
+//! * [`watch_idea_pull_requests`] (IDEAS-01) reads each idea's open pull request at most every two minutes from the
+//!   clock's pass and stores what it saw (`idea_pr:<draft id>`), so an auto-merge that completes after the finish step
+//!   ended still finishes the idea.
+//!
 //! Credentials come from the configuration's project policies (`github_token_file`, `github_cli`,
 //! `github_cli_fallback`, and `project_management.github_cli` / `github_connections.default.github_cli` for project
 //! setup), read as v1 reads them.
@@ -648,6 +652,8 @@ pub struct GitHubService {
     branch_cache: Mutex<HashMap<String, (u64, Value)>>,
     /// When a direct branch read of a project last failed, on the monotonic clock: no new one starts for 30 s.
     branch_failed: Mutex<HashMap<String, u64>>,
+    /// IDEAS-01: when each idea's pull request was last read, on the monotonic clock.
+    idea_read: Mutex<HashMap<String, u64>>,
 }
 
 fn epoch_seconds(ts: TsUs) -> f64 {
@@ -663,7 +669,57 @@ impl GitHubService {
             io,
             branch_cache: Mutex::new(HashMap::new()),
             branch_failed: Mutex::new(HashMap::new()),
+            idea_read: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// IDEAS-01: an idea's open pull request as the controller's read-only access sees it (`{"number", "state",
+    /// "merged", "checks", "head"}`), read at most once every [`WATCH_SECONDS`](kordlet_domain::idea_finish::WATCH_SECONDS)
+    /// per idea; `None` when it is not due or GitHub cannot be read.
+    pub async fn idea_pull_request_observation(
+        &self,
+        policy: &Value,
+        watch: &kordlet_domain::idea_finish::Watch,
+    ) -> Option<Value> {
+        let every = kordlet_domain::idea_finish::WATCH_SECONDS * 1_000_000;
+        let now = self.clock.monotonic_us();
+        {
+            let mut read = self.idea_read.lock().unwrap_or_else(|p| p.into_inner());
+            if read
+                .get(&watch.draft_id)
+                .is_some_and(|at| now.saturating_sub(*at) < every)
+            {
+                return None;
+            }
+            read.insert(watch.draft_id.clone(), now);
+        }
+        let api = self.api(policy);
+        let pull = api.read(&format!("/pulls/{}", watch.number)).await.ok()?;
+        let head = pull
+            .pointer("/head/sha")
+            .and_then(Value::as_str)
+            .filter(|h| sha40(h))?
+            .to_string();
+        if pull.get("number").and_then(Value::as_u64) != Some(watch.number) {
+            return None;
+        }
+        let merged = pull.get("merged") == Some(&Value::Bool(true));
+        let state = if pull.get("state").and_then(Value::as_str) == Some("open") && !merged {
+            "open"
+        } else {
+            "closed"
+        };
+        let checks = if merged {
+            "passed"
+        } else {
+            let runs = api
+                .read(&format!("/commits/{head}/check-runs?per_page=100"))
+                .await
+                .ok()?;
+            let status = api.read(&format!("/commits/{head}/status")).await.ok()?;
+            kordlet_domain::idea_finish::checks_state(&runs, &status)
+        };
+        Some(json!({"number": watch.number, "state": state, "merged": merged, "checks": checks, "head": head}))
     }
 
     /// The reads of one project policy.
@@ -1067,6 +1123,39 @@ pub async fn refresh_board_branches(handle: &crate::startup::Handle) {
         let setting = kordlet_domain::command::system::Cmd::PollerSetting {
             key: format!("github:{project}"),
             data: record,
+        };
+        let submission = kordlet_domain::Submission::new(
+            kordlet_domain::Command::System(setting),
+            kordlet_domain::Actor::system(),
+        );
+        let _ = handle.submit_detailed(submission).await;
+    }
+}
+
+/// IDEAS-01: what one pass of the clock does for ideas: each idea's open pull request is read at most every two
+/// minutes, and what GitHub showed is stored (`idea_pr:<draft id>`), where the domain records its checks, a merge
+/// or a close.
+pub async fn watch_idea_pull_requests(handle: &crate::startup::Handle) {
+    let Some(any) = handle.service_state(SERVICE) else {
+        return;
+    };
+    let Ok(service) = any.downcast::<GitHubService>() else {
+        return;
+    };
+    let watched: Vec<(kordlet_domain::idea_finish::Watch, Value)> = {
+        let live = handle.live();
+        kordlet_domain::idea_finish::watched(&*live, &service.config)
+            .into_iter()
+            .filter_map(|w| service.policy(&*live, &w.project).ok().map(|p| (w, p)))
+            .collect()
+    };
+    for (watch, policy) in watched {
+        let Some(data) = service.idea_pull_request_observation(&policy, &watch).await else {
+            continue;
+        };
+        let setting = kordlet_domain::command::system::Cmd::PollerSetting {
+            key: format!("{}{}", kordlet_domain::idea_finish::OBSERVATION_PREFIX, watch.draft_id),
+            data,
         };
         let submission = kordlet_domain::Submission::new(
             kordlet_domain::Command::System(setting),
@@ -2047,5 +2136,69 @@ mod tests {
             rejection,
             Rejection::BadRequest("GitHub metadata is unavailable; check repository access".into())
         );
+    }
+
+    // IDEAS-01: an idea's open pull request is read at most every two minutes: its state, its head and the checks of
+    // that head; a merged one needs no checks read.
+    #[tokio::test]
+    async fn an_ideas_pull_request_is_read_at_most_every_two_minutes() {
+        let rig = rig(
+            vec![],
+            vec![
+                printed(&json!({"number": 7, "state": "open", "merged": false, "head": {"sha": HEAD}})),
+                printed(&json!({"check_runs": [{"status": "completed", "conclusion": "success"},
+                    {"status": "in_progress"}]})),
+                printed(&json!({"state": "success", "total_count": 1})),
+                printed(&json!({"number": 7, "state": "closed", "merged": true, "head": {"sha": HEAD}})),
+            ],
+        );
+        let clock = StepClock::at(T0);
+        let service = GitHubService::new(
+            DomainConfig::from_v1(&enrolled(json!({}))),
+            clock.clone(),
+            kordlet_testkit::sut::test_grant(),
+            rig.io.clone(),
+        );
+        let policy = service.policy(&MemView::new(), "demo").unwrap();
+        let watch = kordlet_domain::idea_finish::Watch {
+            draft_id: "draft-1".into(),
+            project: "demo".into(),
+            number: 7,
+        };
+        let open = service
+            .idea_pull_request_observation(&policy, &watch)
+            .await
+            .expect("read");
+        assert_eq!(
+            open,
+            json!({"number": 7, "state": "open", "merged": false, "checks": "pending", "head": HEAD})
+        );
+        let paths: Vec<String> = rig
+            .runner
+            .calls()
+            .iter()
+            .map(|c| argv(c).last().cloned().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "repos/owner/repo/pulls/7".to_string(),
+                format!("repos/owner/repo/commits/{HEAD}/check-runs?per_page=100"),
+                format!("repos/owner/repo/commits/{HEAD}/status"),
+            ]
+        );
+        clock.advance_s(119);
+        assert!(service.idea_pull_request_observation(&policy, &watch).await.is_none());
+        assert_eq!(rig.runner.calls().len(), 3, "not read again within two minutes");
+        clock.advance_s(1);
+        let merged = service
+            .idea_pull_request_observation(&policy, &watch)
+            .await
+            .expect("read");
+        assert_eq!(
+            (&merged["merged"], &merged["state"], &merged["checks"]),
+            (&json!(true), &json!("closed"), &json!("passed"))
+        );
+        assert_eq!(rig.runner.calls().len(), 4);
     }
 }

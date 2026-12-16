@@ -39,6 +39,8 @@ pub async fn pass(handle: &Handle) -> Pass {
     let fired = fire_due(handle).await;
     // v1's board tick reads the repository's branches itself; the decider reads what the forge service stored.
     crate::github::refresh_board_branches(handle).await;
+    // IDEAS-01: an idea's open pull request is read from GitHub at most every two minutes.
+    crate::github::watch_idea_pull_requests(handle).await;
     let tick = Submission::new(Command::System(SystemCmd::Tick), Actor::system());
     let tick = handle.submit_detailed(tick).await.map(|_| ());
     Pass { fired, tick }

@@ -43,7 +43,7 @@ Project (`publication` in `POST /api/v1/projects[/<id>]`):
 | Key | Default | Meaning |
 |---|---|---|
 | `mode` | `idea_branch` for new projects | See above. |
-| `branch_prefix` | `kordlet/` | Prefix of every idea branch. Lowercase letters, digits and `._-/`, 1–32 characters, ends with `/`, no empty segment, no `..`, never `refs/`. |
+| `branch_prefix` | `kordlet/` | Prefix of every idea branch. Lowercase letters, digits and `._-/`, 1–32 characters, ends with `/`, no empty segment, no `..`, never `refs/` and never `codex/kordlet/` (the runs' own branches). |
 | `pr_auto_merge` | `false` | Merge an idea's pull request once its required checks pass. |
 | `auto_fix` | `true` | Repair failing checks of an idea's pull request (the project's `ci_autofix`). |
 | `subagents` | `true` | Let every step use subagents (see below). |
@@ -168,17 +168,24 @@ cancelled, but its branch is no longer accepted anywhere). Owner only.
 ## Finishing
 
 When every card of the idea that is not dropped is done, Kordlet creates the **finish card** (`origin.source` =
-`idea_finish`) without asking:
+`idea_finish`) without asking: when the last card lands, or at the next board tick when the last one was dropped. It
+carries `idea_id`, `autopilot`, the idea's `ci_autofix` and `terminal_permissions` `{merge: true, deploy: false}`: the
+owner's commit of the plan authorizes the idea's one pull request, and whether it merges into the target is the idea's
+`pr_auto_merge`, which only the owner turns on. The idea moves to `finishing` with `finish_card_id`.
 
 - Its run starts from the idea branch head (`source_branch` = the idea branch) and publishes from the idea branch
   (`publication_branch` = the idea branch) into the idea's target.
-- **Bring up to date.** Its single task merges the target into the idea branch when the target moved and resolves any
-  conflict, changing nothing else. When the target has not moved, the task changes nothing.
+- **Bring up to date.** Its single task (an external plan, so no planner runs) merges the target into the idea branch
+  when the target moved and resolves any conflict, changing nothing else. When the target has not moved, the task
+  changes nothing, and the run still tests, reviews and publishes (`ChangeRequired` does not apply to it).
 - **Test.** The project's test command runs on the whole branch.
 - **Review.** The reviewer sees the plan, the contracts, every card's title, summary and acceptance criteria, and the
   whole change from the target to the idea branch. It writes the pull request's title and description: what the idea
   does, a section per card, the test result, and what it could not confirm. When the repository squash-merges, the
-  description follows the repository's commit-message rules.
+  description follows the repository's commit-message rules. The review step's job carries `review_output:
+  "pull_request"`, and its answer has `pr_title` (at most 200 characters, one line) and `pr_body` (at most 16000)
+  besides `approved` and `summary` (`kits/builtin/schemas/review-pull-request.json`; the extra prompt is the kit's
+  `[idea_finish] review` fragment). An answer without them gives a plain title (the card's) and description.
 - **Pull request.** The worker pushes the tested head to the idea branch, then opens the pull request into the target
   with that title and description (or updates the open one).
   - With `pr_auto_merge` on, it turns on GitHub's auto-merge for the pull request (squash, using the description), so
@@ -201,6 +208,13 @@ A worker advertises the publishing capabilities (`github-pr-merge-v1`, `github-p
 its GitHub login can push to that repository (`permissions.push` of `GET /repos/<owner>/<name>`, re-read every ten
 minutes). A worker that cannot push never claims a merge step, and the card names the missing publisher instead of
 failing on the push.
+
+- The worker re-reads the push permission of each repository of its publication registry at most every ten minutes
+  (with the GitHub CLI the managed projects use) and leaves out of `publication_scopes` every repository its login
+  cannot push to; a failed read counts as no push access. A change re-registers the worker at once.
+- A merge step of a GitHub project that no machine may publish gets the scheduler's explain record
+  `queued.publisher_unavailable` ("no online machine can publish it to `<repo>`: it needs one whose GitHub login can
+  push there"), and the card's waiting reason is `no_publisher` with that text.
 
 ## Subagents
 
@@ -253,6 +267,43 @@ The merge step's job carries `target_branch`, `publication_branch` and `publish_
 | `idea_branch` (a card of an idea; `target_branch` is the idea branch) | — | Reads the idea branch. Absent: creates it at the tested head (push with a lease that the branch does not exist). At the run's base, or an ancestor of the tested head: fast-forward push. Moved: `merge --no-ff` onto its head; clean → push the merge commit with a lease on that head; conflict → `destination_changed`. | `direct_push` receipt (plus `"created": true` when it created the branch), or the `idea_merge` receipt above, or the usual `destination_changed` receipt. |
 | `idea_pull_request` (the finish card; `target_branch` is the idea's target, `publication_branch` the idea branch) | `pull_request {title, body}`, `pr_auto_merge`, `ci_autofix` | Fast-forward pushes the tested head to the idea branch (lease on the run's base). Opens the pull request into the target, or updates the title and body of the open one. `pr_auto_merge`: enables GitHub auto-merge (squash, with the title and body); if the repository does not allow it, waits for the checks and merges. Otherwise waits for the checks up to the step's wait. | Merged: the usual merge receipt with `pr_number` and `pr_url`. Not merged: `{"method": "idea_pull_request", "pull_request_opened": true, "merged": false, "auto_merge": bool, "checks": "passed" | "pending", "pr_number", "pr_url", "head", "target_branch", "source_branch"}`. Failing checks: the usual `ci_failed` result with `source_branch` = the idea branch. |
 
+Details of the worker's side:
+
+- **Who may publish.** An idea publication needs the same GitHub repository and pull request policy in both
+  enrollments and never resumes a pending publication. An `idea_branch` target must have the idea branch shape (the
+  prefix rules above and a slug of lowercase letters, digits and single `-`) and is never a default, merge or source
+  branch of either enrollment: an idea branch is a working branch, like a run's own source branch. The finish step's
+  `publication_branch` follows the same rule; its target must be a merge branch of the worker's enrollment when
+  `pr_auto_merge` is on, else a merge or source branch.
+- **The merge onto a moved idea branch** is made without touching the checkout: the worker fetches the branch,
+  `git merge-tree --write-tree` gives the merged tree or the conflict, and `git commit-tree -p <branch head> -p <tested
+  head>` makes the merge commit (author `Kordlet`), pushed with a lease on the branch head. GitHub's branch head and
+  the merge commit's parents are read back before the receipt.
+- **The finish push.** The job also carries `idea_lease`: the idea branch head the push may replace (the run's base,
+  or for a CI repair the head its original run pushed). The worker pushes nothing when the branch is at the tested
+  head, fast-forwards it (lease on its observed head), or replaces it only when its head is `idea_lease`; any other
+  head stops the step without a push.
+- **Pull request.** GitHub's auto-merge is turned on through the GraphQL `enablePullRequestAutoMerge` mutation
+  (`gh api graphql`, squash, the title and description as the commit). When it is refused, the worker merges (squash)
+  once the checks pass, within the step's wait. GitHub's own merge rules apply to both.
+- **Receipts** are re-read with the worker's own GitHub read before it reports them and carry `"verified_via":
+  "github_api"`.
+- **Helper environment** (built by the worker, never by model text): `KORDLET_PUBLISH_MODE` (`idea_branch` or
+  `idea_pull_request`), `KORDLET_DEFAULT_BRANCH`, and for the finish step `KORDLET_SOURCE_BRANCH`,
+  `KORDLET_PR_TITLE`, `KORDLET_PR_BODY`, `KORDLET_PR_AUTO_MERGE` (`1`/`0`) and `KORDLET_IDEA_LEASE`.
+- **Sources.** A claimed step's `project_config` carries the project's live `idea_branches`; a worker with source
+  sync adds the ones in the idea branch shape (never its default branch) to its source allowlist, so it fetches the
+  idea branch as it fetches an enrolled branch. A project without source sync starts from the pinned base commit,
+  which the worker's checkout must already have.
+
 The controller verifies every receipt against GitHub as for other publications, and keeps reading an idea's open pull
 request (state, checks, merge) through its own read-only GitHub access until it is merged or closed, so an auto-merge
 that completes after the step ended still finishes the idea.
+
+- The merge step's result is recorded on the idea as `pr` `{number, url, state, checks}` and `status` `pr_open`, or
+  `merged`. A pending finish publication leaves the run merging; the controller's reading completes it.
+- The controller reads each `pr_open` idea's pull request at most every two minutes (`GET pulls/<n>`, then the head's
+  `check-runs` and `status`) and stores `{number, state, merged, checks, head}` as the system setting
+  `idea_pr:<draft id>`, which the domain applies and does not keep: a merge sets the idea `merged` and completes the
+  finish card; a pull request closed without merging sets the idea `closed` and blocks the finish run; an open one
+  records its checks, and with auto-merge off and checks passed completes the finish card.

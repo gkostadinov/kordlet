@@ -12,6 +12,11 @@
 //! tested head goes to the run's own source branch (`publication_branch`, PR-BRANCH-NAME-01, else
 //! `codex/kordlet/<run id>`), and the worker reports it only once GitHub shows that pull request open and unmerged.
 //!
+//! A card of an idea lands in its idea branch (IDEAS-01, `publish_mode` `idea_branch`): no pull request, the branch is
+//! created, fast-forwarded or merged onto, and GitHub must show the result. The idea's finish step (`idea_pull_request`)
+//! pushes the idea branch and opens its one pull request. An idea branch is never a default, merge or source branch of
+//! either enrollment; it is a working branch like a run's own source branch.
+//!
 //! Ported from `swarmhub/worker.py:1396-1452` (enrollment checks), `:1463-1516` and `:1517-1590` (the helper's
 //! environment, the receipts and their independent confirmation) and `:1617-1650` (`_destination_moved`).
 //!
@@ -37,9 +42,11 @@ use kordlet_targets::forge::github::{
     Forge, Gh, GitHubForge, GitHubReader, MergeBlocked, ReadError, branch_name, quote,
 };
 use kordlet_targets::forge::merge::{
-    Evidence, MOVED_RECEIPT, MergeSpec, OCCUPIED_RECEIPT, PUBLISH_MODE_ENV, PULL_REQUEST_ONLY, Publication,
-    PublishOptions, RESULT_RECEIPT, RUN_SOURCE_PREFIX, SOURCE_BRANCH_ENV, source_branch_ok,
+    Evidence, IDEA_LEASE_ENV, MOVED_RECEIPT, MergeSpec, OCCUPIED_RECEIPT, PR_AUTO_MERGE_ENV, PR_BODY_ENV, PR_TITLE_ENV,
+    PUBLISH_MODE_ENV, PULL_REQUEST_ONLY, Publication, PublishOptions, RESULT_RECEIPT, RUN_SOURCE_PREFIX,
+    SOURCE_BRANCH_ENV, idea_branch_ok, source_branch_ok,
 };
+use kordlet_types::link::{IDEA_MERGE_METHOD, PUBLISH_IDEA_BRANCH, PUBLISH_IDEA_PULL_REQUEST};
 use serde_json::{Map, Value, json};
 
 use crate::run_loop::{Job, JobCtx, JobResult};
@@ -197,6 +204,21 @@ pub struct Plan {
     pub pull_request_only: bool,
     /// PR-BRANCH-NAME-01: the run's readable source branch, when the controller named one.
     pub source: Option<String>,
+    /// IDEAS-01: an idea publication.
+    pub idea: Option<IdeaPlan>,
+}
+
+/// IDEAS-01: what an idea publication may do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdeaPlan {
+    /// `idea_branch` or `idea_pull_request`.
+    pub mode: &'static str,
+    /// The finish pull request's title and description (empty for `idea_branch`).
+    pub title: String,
+    pub body: String,
+    pub auto_merge: bool,
+    /// The idea branch head the finish push may replace.
+    pub lease: Option<String>,
 }
 
 impl Plan {
@@ -265,11 +287,21 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
     // EMPTY-TARGET-PR-01: a pull-request-only step merges nothing, so its destination need not be a merge branch: it
     // must be a branch the local enrollment syncs from (its default or a source branch), of a GitHub repository whose
     // pull request policy both enrollments share.
-    let pull_request_only = match job.get("publish_mode") {
-        None | Some(Value::Null) => false,
-        Some(Value::String(mode)) if mode == PULL_REQUEST_ONLY => true,
+    let (pull_request_only, idea_mode) = match job.get("publish_mode") {
+        None | Some(Value::Null) => (false, None),
+        Some(Value::String(mode)) if mode == PULL_REQUEST_ONLY => (true, None),
+        Some(Value::String(mode)) if mode == PUBLISH_IDEA_BRANCH => (false, Some(PUBLISH_IDEA_BRANCH)),
+        Some(Value::String(mode)) if mode == PUBLISH_IDEA_PULL_REQUEST => (false, Some(PUBLISH_IDEA_PULL_REQUEST)),
         Some(_) => return Err(Refusal::new("Unknown publication mode")),
     };
+    // IDEAS-01: an idea publishes through GitHub only, never resumes a pending pull request, and the finish pull
+    // request merges only into an enrolled merge branch.
+    let auto_merge = job.get("pr_auto_merge") == Some(&Value::Bool(true));
+    if idea_mode.is_some() && (!protected || truthy(job.get("publication_pending"))) {
+        return Err(Refusal::new(
+            "An idea publication needs the same GitHub repository and pull request policy in both enrollments",
+        ));
+    }
     if pull_request_only && !protected {
         return Err(Refusal::new(
             "A pull request publication needs the same GitHub repository and pull request policy in both enrollments",
@@ -286,14 +318,25 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
         list.extend(text(local, "default_branch"));
         list
     };
-    let enrolled_branch = |target: &str| {
-        if pull_request_only {
-            return source_branches().contains(&target);
-        }
+    let merge_branch = |target: &str| {
         local
             .get("merge_branches")
             .and_then(Value::as_array)
             .is_some_and(|b| b.iter().any(|x| x.as_str() == Some(target)))
+    };
+    // An idea branch is a working branch: never a default, merge or source branch of either enrollment.
+    let idea_branch = |name: &str| {
+        idea_branch_ok(name)
+            && !merge_branch(name)
+            && !source_branches().contains(&name)
+            && text(remote, "default_branch") != Some(name)
+            && text(remote, "base_ref") != Some(name)
+    };
+    let enrolled_branch = |target: &str| match idea_mode {
+        Some(PUBLISH_IDEA_BRANCH) => idea_branch(target),
+        Some(_) if !auto_merge => source_branches().contains(&target) || merge_branch(target),
+        _ if pull_request_only => source_branches().contains(&target),
+        _ => merge_branch(target),
     };
     let target = match target {
         Some(t)
@@ -335,9 +378,20 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
     // PR-BRANCH-NAME-01: the run's readable source branch, when the controller names one, in the only shape it stores.
     let run_id = text(job, "run_id").unwrap_or_default();
     let source = match job.get("publication_branch") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(name)) if source_branch_ok(name, run_id) && name != target => Some(name.clone()),
-        Some(_) => {
+        None | Some(Value::Null) if idea_mode != Some(PUBLISH_IDEA_PULL_REQUEST) => None,
+        Some(Value::String(name)) if idea_mode == Some(PUBLISH_IDEA_PULL_REQUEST) => {
+            if !idea_branch(name) || name == target {
+                return Err(Refusal::integrity(
+                    "Publication source branch is not a branch this run may publish from",
+                    "reference_mismatch",
+                ));
+            }
+            Some(name.clone())
+        }
+        Some(Value::String(name)) if idea_mode.is_none() && source_branch_ok(name, run_id) && name != target => {
+            Some(name.clone())
+        }
+        _ => {
             return Err(Refusal::integrity(
                 "Publication source branch is not a branch this run may publish from",
                 "reference_mismatch",
@@ -346,7 +400,32 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
     };
     // Both enrollments must allow pushing straight to a non-default branch; a known PR keeps its PR flow.
     let default_branch = text(local, "default_branch");
+    let idea = match idea_mode {
+        None => None,
+        Some(mode) => {
+            let request = job.get("pull_request").unwrap_or(&Value::Null);
+            let lease = match job.get("idea_lease") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(sha)) if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    Some(sha.to_ascii_lowercase())
+                }
+                Some(_) => return Err(Refusal::integrity("Invalid idea branch lease", "reference_mismatch")),
+            };
+            let idea = IdeaPlan {
+                mode,
+                title: text(request, "title").unwrap_or_default().to_string(),
+                body: text(request, "body").unwrap_or_default().to_string(),
+                auto_merge,
+                lease,
+            };
+            if mode == PUBLISH_IDEA_PULL_REQUEST && (idea.title.trim().is_empty() || idea.body.trim().is_empty()) {
+                return Err(Refusal::new("An idea pull request needs its title and description"));
+            }
+            Some(idea)
+        }
+    };
     let direct = !pull_request_only
+        && idea.is_none()
         && local.get("direct_push") == Some(&Value::Bool(true))
         && remote.get("direct_push") == Some(&Value::Bool(true))
         && default_branch.is_some()
@@ -366,6 +445,7 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
         anchor,
         pull_request_only,
         source,
+        idea,
     })
 }
 
@@ -398,6 +478,19 @@ fn helper_env(job: &Value, local: &Value, plan: &Plan, evidence: &Path) -> BTree
     }
     if let Some(source) = &plan.source {
         put(SOURCE_BRANCH_ENV, source.clone());
+    }
+    if let Some(idea) = &plan.idea {
+        put(PUBLISH_MODE_ENV, idea.mode.to_string());
+        put(
+            "KORDLET_DEFAULT_BRANCH",
+            plan.default_branch.clone().unwrap_or_default(),
+        );
+        if idea.mode == PUBLISH_IDEA_PULL_REQUEST {
+            put(PR_TITLE_ENV, idea.title.clone());
+            put(PR_BODY_ENV, idea.body.clone());
+            put(PR_AUTO_MERGE_ENV, if idea.auto_merge { "1" } else { "0" }.to_string());
+            put(IDEA_LEASE_ENV, idea.lease.clone().unwrap_or_default());
+        }
     }
     if plan.direct {
         put("KORDLET_MERGE_METHOD", "direct".to_string());
@@ -515,6 +608,13 @@ fn run_checked(host: &dyn StageHost, job: &Job, emit: &dyn Fn(&str, Value)) -> R
                 json!({"commands": [merge_command_record(&plan, 0, None)], "merge": opened}),
             ))
         }
+        Ok(Publication::Idea(receipt)) => idea_receipt(&plan, &job.spec, &reader, receipt),
+        Ok(Publication::Merged(_)) if plan.idea.as_ref().is_some_and(|i| i.mode == PUBLISH_IDEA_BRANCH) => {
+            Err(Refusal::integrity(
+                "A card of an idea must land in its idea branch; inspect publication",
+                "artifact_invalid",
+            ))
+        }
         Ok(_) if plan.pull_request_only => Err(Refusal::integrity(
             "A pull request publication must only open its pull request; inspect publication",
             "artifact_invalid",
@@ -590,6 +690,64 @@ fn run_checked(host: &dyn StageHost, job: &Job, emit: &dyn Fn(&str, Value)) -> R
             ))
         }
     }
+}
+
+/// IDEAS-01: an idea receipt holds only once GitHub, read with the worker's own credential, shows it: the idea branch
+/// at the tested head or at a merge commit of its old head and the tested head, or the finish pull request open from
+/// the tested head of the idea branch.
+fn idea_receipt(plan: &Plan, job: &Value, reader: &GitHubReader, receipt: Value) -> Result<JobResult, Refusal> {
+    let invalid = || {
+        Refusal::integrity(
+            "The idea publication receipt does not match the job",
+            "artifact_invalid",
+        )
+    };
+    let idea = plan.idea.as_ref().ok_or_else(invalid)?;
+    let method = text(&receipt, "method").unwrap_or_default().to_string();
+    if text(&receipt, "head") != Some(plan.head.as_str()) || text(&receipt, "target_branch") != Some(&plan.target) {
+        return Err(invalid());
+    }
+    let mut checked = receipt.clone();
+    let summary = match (idea.mode, method.as_str()) {
+        (PUBLISH_IDEA_BRANCH, "direct_push") => {
+            let verified = reader.pushed_branch(&plan.target, &plan.head).map_err(read_error)?;
+            merge_into(&mut checked, verified);
+            format!("The verified card landed in the idea branch {}.", plan.target)
+        }
+        (PUBLISH_IDEA_BRANCH, IDEA_MERGE_METHOD) => {
+            let merge = text(&receipt, "merge_commit").unwrap_or_default();
+            let base = text(&receipt, "base_head").unwrap_or_default();
+            let verified = reader
+                .idea_merged(&plan.target, merge, base, &plan.head)
+                .map_err(read_error)?;
+            merge_into(&mut checked, verified);
+            format!(
+                "The verified card was merged into the idea branch {} at {merge}.",
+                plan.target
+            )
+        }
+        (PUBLISH_IDEA_PULL_REQUEST, PUBLISH_IDEA_PULL_REQUEST) => {
+            let number = receipt.get("pr_number").and_then(Value::as_u64).unwrap_or(0);
+            let source = plan.source_branch(job);
+            let verified = reader
+                .opened_pull_request(number, &plan.target, &plan.head, &source)
+                .map_err(read_error)?;
+            merge_into(&mut checked, verified);
+            checked["method"] = json!(PUBLISH_IDEA_PULL_REQUEST);
+            format!(
+                "Pull request #{number} is open from {source} into {} (checks {}).",
+                plan.target,
+                text(&receipt, "checks").unwrap_or("pending")
+            )
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(result(
+        true,
+        &summary,
+        None,
+        json!({"commands": [merge_command_record(plan, 0, None)], "merge": checked}),
+    ))
 }
 
 fn merge_into(merged: &mut Value, verified: Value) {
@@ -1153,5 +1311,205 @@ mod tests {
             .as_secs_f64();
         let observed = destination["observed_at"].as_f64().expect("seconds since the epoch");
         assert!((now - 60.0..=now).contains(&observed), "{observed} vs {now}");
+    }
+
+    // IDEAS-01: an idea publication needs GitHub in both enrollments. A card lands only in an idea branch that is no
+    // default, merge or source branch, and pushes nothing directly; the finish step opens its pull request from such a
+    // branch with the reviewed title and description, into a merge branch when it auto-merges.
+    #[test]
+    fn an_idea_publication_keeps_to_working_branches_and_github() {
+        let (head, base) = ("a".repeat(40), "b".repeat(40));
+        let landing = |target: &str| job(&head, &base, target, json!({"publish_mode": "idea_branch"}));
+        let plan = enforce(&landing("kordlet/add-login"), &local()).expect("an idea branch");
+        assert_eq!(plan.idea.as_ref().map(|i| i.mode), Some(PUBLISH_IDEA_BRANCH));
+        assert!(!plan.direct);
+        let env = helper_env(&landing("kordlet/add-login"), &local(), &plan, Path::new("/evidence"));
+        assert_eq!(env.get(PUBLISH_MODE_ENV).map(String::as_str), Some(PUBLISH_IDEA_BRANCH));
+        assert_eq!(env.get("KORDLET_DEFAULT_BRANCH").map(String::as_str), Some("main"));
+        assert!(!env.contains_key("KORDLET_MERGE_METHOD") && !env.contains_key(PR_TITLE_ENV));
+        let refused = |job: &Value, local: &Value| enforce(job, local).expect_err("refused").text;
+        for bad in ["main", "release", "kordlet/Add", "kordlet/a--b", "-kordlet/x"] {
+            assert!(refused(&landing(bad), &local()).contains("not authorized"), "{bad}");
+        }
+        let mut synced = local();
+        synced["source_sync"] = json!({"branches": ["kordlet/develop"], "default_branch": "main"});
+        let mut synced_job = landing("kordlet/develop");
+        synced_job["project_config"] = synced.clone();
+        assert!(refused(&synced_job, &synced).contains("not authorized"));
+        let mut direct = local();
+        direct["merge_policy"] = json!("direct");
+        let mut direct_job = landing("kordlet/add-login");
+        direct_job["project_config"] = direct.clone();
+        assert!(refused(&direct_job, &direct).contains("GitHub repository"));
+
+        let finish = |target: &str, extra: Value| {
+            let mut job = job(
+                &head,
+                &base,
+                target,
+                json!({"publish_mode": "idea_pull_request", "publication_branch": "kordlet/add-login",
+                       "pull_request": {"title": "Add login", "body": "Adds the login page."},
+                       "idea_lease": base, "ci_autofix": true, "pr_auto_merge": true}),
+            );
+            job.as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().cloned().unwrap_or_default());
+            job
+        };
+        let plan = enforce(&finish("main", json!({})), &local()).expect("the finish step");
+        let idea = plan.idea.clone().expect("an idea plan");
+        assert_eq!(
+            (idea.mode, idea.auto_merge, idea.lease.as_deref()),
+            (PUBLISH_IDEA_PULL_REQUEST, true, Some(base.as_str()))
+        );
+        let env = helper_env(&finish("main", json!({})), &local(), &plan, Path::new("/evidence"));
+        for (key, value) in [
+            (PUBLISH_MODE_ENV, PUBLISH_IDEA_PULL_REQUEST),
+            (SOURCE_BRANCH_ENV, "kordlet/add-login"),
+            (PR_TITLE_ENV, "Add login"),
+            (PR_BODY_ENV, "Adds the login page."),
+            (PR_AUTO_MERGE_ENV, "1"),
+            (IDEA_LEASE_ENV, base.as_str()),
+            ("KORDLET_CI_AUTOFIX", "1"),
+        ] {
+            assert_eq!(env.get(key).map(String::as_str), Some(value), "{key}");
+        }
+        // Auto-merge needs a merge branch; without it a branch the project syncs from will do.
+        let mut develop = local();
+        develop["source_sync"] = json!({"branches": ["develop"], "default_branch": "main"});
+        let mut onto_develop = finish("develop", json!({}));
+        onto_develop["project_config"] = develop.clone();
+        assert!(refused(&onto_develop, &develop).contains("not authorized"));
+        onto_develop["pr_auto_merge"] = json!(false);
+        assert!(enforce(&onto_develop, &develop).is_ok());
+        for bad in [
+            json!("release"),
+            json!("main"),
+            Value::Null,
+            json!("codex/kordlet/run-1"),
+        ] {
+            let text = refused(&finish("main", json!({"publication_branch": bad})), &local());
+            assert!(text.contains("source branch"), "{bad}: {text}");
+        }
+        assert!(
+            refused(
+                &finish("main", json!({"pull_request": {"title": " ", "body": "x"}})),
+                &local()
+            )
+            .contains("title")
+        );
+        assert!(refused(&finish("main", json!({"idea_lease": "nope"})), &local()).contains("lease"));
+    }
+
+    // IDEAS-01: through the fake forge, a card creates its idea branch, a later one is merged onto the moved branch
+    // (GitHub shows the merge commit and its two parents), a conflicting one is reported as a moved destination, and
+    // the finish step opens the idea's pull request and reports it open with its checks.
+    #[cfg(unix)]
+    #[test]
+    fn idea_cards_land_in_their_branch_and_the_finish_step_opens_one_pull_request() {
+        const IDEA: &str = "kordlet/add-login";
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spec = RepoSpec {
+            name: "demo".into(),
+            branch: "main".into(),
+            files: [("a.txt".to_string(), "one".to_string())].into(),
+            commits: Vec::new(),
+        };
+        let repo = FixtureRepo::create(dir.path(), &spec).expect("fixture repository");
+        let base = repo.head().to_string();
+        std::fs::write(repo.path().join("b.txt"), "two").expect("write");
+        vcs(repo.path(), &["add", "-A"]);
+        vcs(repo.path(), &["commit", "-q", "-m", "change"]);
+        let head = vcs(repo.path(), &["rev-parse", "HEAD"]);
+        let evidence = dir.path().join("evidence");
+        std::fs::create_dir_all(&evidence).expect("evidence");
+        let model = json!({"default_branch": "main", "bare": repo.origin(), "pulls": [],
+            "branches": {"main": {"sha": base, "protected": false}}});
+        let forge =
+            ForgeServer::start(&dir.path().join("forge"), &json!({"repos": {REPO: model}})).expect("forge starts");
+        let host = TestHost {
+            checkout: repo.path().to_path_buf(),
+            origin: repo.origin().to_path_buf(),
+            evidence,
+            gh: forge.gh().to_path_buf(),
+        };
+        let move_idea = |file: &str, text: &str| {
+            let at = repo.path();
+            vcs(at, &["checkout", "-q", "--detach", &base]);
+            std::fs::write(at.join(file), text).expect("write");
+            vcs(at, &["add", "-A"]);
+            vcs(at, &["commit", "-q", "-m", "another card"]);
+            let side = vcs(at, &["rev-parse", "HEAD"]);
+            vcs(
+                at,
+                &["push", "-q", "--force", "origin", &format!("{side}:refs/heads/{IDEA}")],
+            );
+            vcs(at, &["checkout", "-q", "--detach", &head]);
+            side
+        };
+        let land = || {
+            let spec = job(&head, &base, IDEA, json!({"publish_mode": "idea_branch"}));
+            execute(&host, &Job::from_claim(spec).expect("a claimed job"), &|_, _| {})
+        };
+        let created = land();
+        assert!(created.ok, "{}", created.summary);
+        let proof = &created.extra["data"]["merge"];
+        assert_eq!(
+            (&proof["method"], &proof["created"], &proof["verified_via"]),
+            (&json!("direct_push"), &json!(true), &json!("github_api"))
+        );
+        let side = move_idea("c.txt", "three");
+        let merged = land();
+        assert!(merged.ok, "{}", merged.summary);
+        let proof = &merged.extra["data"]["merge"];
+        assert_eq!(
+            (
+                &proof["method"],
+                &proof["base_head"],
+                &proof["head"],
+                &proof["verified_via"]
+            ),
+            (&json!("idea_merge"), &json!(side), &json!(head), &json!("github_api"))
+        );
+        assert!(proof.get("pr_number").is_none());
+        let conflict = move_idea("b.txt", "not two");
+        let moved = land();
+        assert!(!moved.ok);
+        assert_eq!(moved.extra["error"], "destination_changed", "{}", moved.summary);
+        assert_eq!(moved.extra["data"]["destination"]["target_head"], json!(conflict));
+
+        vcs(
+            repo.path(),
+            &["push", "-q", "--force", "origin", &format!("{base}:refs/heads/{IDEA}")],
+        );
+        let spec = job(
+            &head,
+            &base,
+            "main",
+            json!({"publish_mode": "idea_pull_request", "publication_branch": IDEA,
+                   "pull_request": {"title": "Add login", "body": "Adds the login page."},
+                   "idea_lease": base, "pr_auto_merge": false}),
+        );
+        let opened = execute(&host, &Job::from_claim(spec).expect("a claimed job"), &|_, _| {});
+        assert!(opened.ok, "{}", opened.summary);
+        let proof = &opened.extra["data"]["merge"];
+        assert_eq!(
+            (
+                &proof["method"],
+                &proof["merged"],
+                &proof["checks"],
+                &proof["source_branch"],
+                &proof["verified_via"]
+            ),
+            (
+                &json!("idea_pull_request"),
+                &json!(false),
+                &json!("passed"),
+                &json!(IDEA),
+                &json!("github_api")
+            )
+        );
+        assert_eq!(proof["pr_url"], "https://github.com/acme/demo/pull/1");
+        assert_eq!(forge.state()["repos"][REPO]["pulls"][0]["title"], "Add login");
     }
 }

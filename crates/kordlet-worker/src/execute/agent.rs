@@ -1616,7 +1616,7 @@ impl WorkerHost {
         let stage = job.stage.as_str();
         let jobspec: JobSpec = serde_json::from_value(spec.clone())
             .map_err(|_| StageError::config("Invalid job workspace").to_result(None, &[]))?;
-        let project = project_spec(local);
+        let project = with_idea_sources(project_spec(local), spec);
         let checkout = {
             // One checkout of a project is prepared at a time: jobs side by side would fetch into and add worktrees
             // to the same source repository at once, and git's own lock files refuse the second.
@@ -3712,7 +3712,7 @@ impl WorkerHost {
             cwd,
             prompt: fresh_prompt,
             title,
-            schema: stage_schema(stage),
+            schema: job_schema(stage, spec),
             timeout,
             steerable: STEERABLE_STAGES.contains(&stage) && ctx.steering.is_some(),
             steer_files: steer_files.clone(),
@@ -6617,6 +6617,18 @@ pub fn blocked_failure(result: &mut JobResult, kind: BlockedKind) {
     d.insert("failure_code".into(), json!(code));
 }
 
+/// IDEAS-01: the review of an idea's finish card (`review_output: "pull_request"`) also writes its pull request's
+/// title and description; every other step answers with its stage's schema.
+fn job_schema(stage: &str, spec: &Value) -> Option<Value> {
+    if stage == "review" && spec.get("review_output").and_then(Value::as_str) == Some("pull_request") {
+        return Some(json!({"type": "object", "additionalProperties": false,
+            "properties": {"approved": {"type": "boolean"}, "summary": {"type": "string", "maxLength": 12000},
+                "pr_title": {"type": "string", "maxLength": 200}, "pr_body": {"type": "string", "maxLength": 16000}},
+            "required": ["approved", "summary", "pr_title", "pr_body"]}));
+    }
+    stage_schema(stage)
+}
+
 /// The schema the final answer of a stage must satisfy.
 fn stage_schema(stage: &str) -> Option<Value> {
     match stage {
@@ -6862,6 +6874,28 @@ pub fn project_spec(local: &Value) -> ProjectSpec {
     }
 }
 
+/// IDEAS-01: the enrollment's source branches with the live idea branches the controller names for the job's project
+/// (`project_config.idea_branches`). A branch in the idea branch shape that is not the default branch is fetched as a
+/// source like an enrolled one, up to the source sync limit of 100 branches; a project without source sync is left as
+/// it is.
+pub fn with_idea_sources(mut project: ProjectSpec, job: &Value) -> ProjectSpec {
+    let Some(sync) = project.source_sync.as_mut() else {
+        return project;
+    };
+    let ideas = job.pointer("/project_config/idea_branches").and_then(Value::as_object);
+    for name in ideas.into_iter().flat_map(|m| m.keys()) {
+        if sync.branches.len() >= 100 {
+            break;
+        }
+        let default = project.default_branch.as_deref() == Some(name.as_str())
+            || sync.default_branch.as_deref() == Some(name.as_str());
+        if kordlet_types::link::idea_branch_ok(name) && !default && !sync.branches.contains(name) {
+            sync.branches.push(name.clone());
+        }
+    }
+    project
+}
+
 /// The `Git` of the workspace, for stages that need it.
 pub fn workspace_git(host: &WorkerHost) -> &Git {
     host.workspace.git()
@@ -6869,6 +6903,35 @@ pub fn workspace_git(host: &WorkerHost) -> &Git {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    // IDEAS-01: a live idea branch the controller names is a source like an enrolled branch; the default branch, a
+    // name outside the idea branch shape and a project without source sync gain nothing.
+    #[test]
+    fn the_projects_live_idea_branches_are_sources_too() {
+        let local = json!({"github_repo": "acme/demo", "default_branch": "main",
+            "source_sync": {"branches": ["main"], "default_branch": "main"}});
+        let job = json!({"project_config": {"idea_branches": {"kordlet/add-login": {}, "main": {},
+            "codex/kordlet/run-1": {}, "Kordlet/Bad": {}}}});
+        let project = super::with_idea_sources(super::project_spec(&local), &job);
+        assert_eq!(
+            project.source_sync.expect("source sync").branches,
+            ["main", "kordlet/add-login"]
+        );
+        let plain = super::with_idea_sources(super::project_spec(&json!({"github_repo": "acme/demo"})), &job);
+        assert!(plain.source_sync.is_none());
+    }
+
+    // IDEAS-01: only an idea's finish review answers with the pull request's title and description.
+    #[test]
+    fn a_finish_review_asks_for_the_pull_request_and_other_reviews_do_not() {
+        let finish = job_schema("review", &json!({"review_output": "pull_request"})).unwrap();
+        assert_eq!(
+            finish["required"],
+            json!(["approved", "summary", "pr_title", "pr_body"])
+        );
+        assert_eq!(job_schema("review", &json!({})), stage_schema("review"));
+        assert_eq!(job_schema("implement", &json!({"review_output": "pull_request"})), None);
+    }
+
     /// The schema of each structured stage reaches Claude as v1's exact `--json-schema` text.
     #[test]
     fn every_stage_schema_is_passed_to_claude_as_v1_wrote_it() {

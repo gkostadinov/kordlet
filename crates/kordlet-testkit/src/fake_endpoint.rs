@@ -11,7 +11,9 @@
 //!
 //! * [`ForgeServer`] holds a small model of a few repositories (branches with a commit graph, pull requests, check
 //!   data) and serves it over loopback. A pull request created through it, merged through it, then compared answers
-//!   as GitHub does: the merge moves the base branch to a merge commit that has both heads as parents. A scripted
+//!   as GitHub does: the merge moves the base branch to a merge commit that has both heads as parents (one parent for
+//!   a squash merge). A pull request's title and body can be edited, and GitHub's auto-merge mutation
+//!   (`POST graphql`, `enablePullRequestAutoMerge`) merges a mergeable one at once (squash). A scripted
 //!   response list overrides any route, in order, to produce the races the model alone cannot (a check that flips, a
 //!   pull request edited between two reads, an outage).
 //! * [`install_gh`] writes a `gh` executable beside a file that names the forge; it understands `gh api` (read,
@@ -42,6 +44,8 @@
 //! | `pull_defaults` | Fields given to a pull request created through the API (default: mergeable and clean) |
 //! | `checks`, `statuses` | Revision to its check runs, or to `{state, statuses}` |
 //! | `check_runs`, `annotations`, `workflow_runs`, `jobs`, `logs` | Rows by id; a job's log is plain text |
+//! | `permissions` | The login's permissions the repository read returns (default: push and pull) |
+//! | `allow_auto_merge` | Whether GitHub's auto-merge may be turned on (default `true`) |
 //!
 //! `script` (beside `repos`) is a list of `{match, responses}`: `match` is `"<METHOD> <path>"` (a trailing `*` matches
 //! a prefix). A pattern without `?` compares the path alone, so it matches a read with any query string; a pattern that
@@ -147,7 +151,7 @@ def create_pull(name, repo, body):
     if any(row["head"]["ref"] == head and row["base"]["ref"] == base and row.get("state") == "open" for row in repo.get("pulls", [])):
         return 422, {"message": "Validation Failed", "errors": [{"message": "A pull request already exists"}]}
     number = max([row["number"] for row in repo.get("pulls", [])] + [0]) + 1
-    row = {"number": number, "html_url": "https://github.com/" + name + "/pull/" + str(number), "state": "open", "merged": False, "draft": False,
+    row = {"number": number, "node_id": "PR_" + str(number), "html_url": "https://github.com/" + name + "/pull/" + str(number), "state": "open", "merged": False, "draft": False,
            "title": body.get("title", ""), "body": body.get("body", ""), "mergeable": True, "mergeable_state": "clean",
            "head": {"sha": repo["branches"][head]["sha"], "ref": head, "repo": {"full_name": name}},
            "base": {"sha": repo["branches"][base]["sha"], "ref": base, "repo": {"full_name": name}}}
@@ -164,7 +168,9 @@ def merge_pull(repo, row, body):
     base = repo["branches"][row["base"]["ref"]]
     merge = sha_of("merge", base["sha"], row["head"]["sha"])
     head_commit = repo.get("commits", {}).get(row["head"]["sha"], {})
-    repo.setdefault("commits", {})[merge] = {"parents": [base["sha"], row["head"]["sha"]], "tree": head_commit.get("tree", sha_of("tree", row["head"]["sha"]))}
+    # A squash merge is one new commit on the base with the head's tree.
+    parents = [base["sha"]] if body.get("merge_method") == "squash" else [base["sha"], row["head"]["sha"]]
+    repo.setdefault("commits", {})[merge] = {"parents": parents, "tree": head_commit.get("tree", sha_of("tree", row["head"]["sha"]))}
     base["sha"] = merge
     row.update(merged=True, state="closed", merge_commit_sha=merge)
     return 200, {"merged": True, "sha": merge, "message": "Pull Request successfully merged"}
@@ -206,6 +212,19 @@ def route(method, path, query, body):
     if path == "/__control/patch" and method == "POST":
         deep_merge(spec, body)
         return 200, {"ok": True}
+    if path == "/graphql" and method == "POST":
+        # Only GitHub's auto-merge mutation: the pull request with that node id merges (squash) once mergeable.
+        node = (body.get("variables") or {}).get("id")
+        for name, repo in spec.get("repos", {}).items():
+            for row in repo.get("pulls", []):
+                if row.get("node_id", "PR_" + str(row["number"])) == node:
+                    if not repo.get("allow_auto_merge", True):
+                        return 200, {"errors": [{"message": "Auto merge is not allowed for this repository"}]}
+                    row["auto_merge"] = {"merge_method": "SQUASH"}
+                    if row.get("mergeable") is True and row.get("mergeable_state") == "clean":
+                        merge_pull(repo, row, {"sha": row["head"]["sha"], "merge_method": "squash"})
+                    return 200, {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"number": row["number"]}}}}
+        return 200, {"errors": [{"message": "Could not resolve to a node"}]}
     match = re.fullmatch(r"/repos/([^/]+/[^/]+)(/.*)?", path)
     if not match:
         return error(404, "Not Found")
@@ -217,7 +236,8 @@ def route(method, path, query, body):
     parts = [urllib.parse.unquote(p) for p in rest.split("/")[1:]] if rest else []
     if method == "GET":
         if not parts:
-            return 200, {"full_name": name, "name": name.split("/")[1], "default_branch": repo.get("default_branch", "main")}
+            return 200, {"full_name": name, "name": name.split("/")[1], "default_branch": repo.get("default_branch", "main"),
+                         "permissions": repo.get("permissions", {"admin": False, "push": True, "pull": True})}
         if parts == ["branches"]:
             rows = [{"name": b, "protected": bool(v.get("protected"))} for b, v in repo.get("branches", {}).items()]
             return 200, paged(rows, query)
@@ -244,7 +264,8 @@ def route(method, path, query, body):
             return (200, {"ref": "refs/heads/" + "/".join(parts[3:]), "object": {"sha": branch["sha"]}}) if branch else error(404, "Not Found")
         if parts[:2] == ["git", "commits"] and len(parts) == 3:
             commit = repo.get("commits", {}).get(parts[2])
-            return (200, {"sha": parts[2], "tree": {"sha": commit.get("tree", sha_of("tree", parts[2]))}}) if commit else error(404, "Not Found")
+            return (200, {"sha": parts[2], "tree": {"sha": commit.get("tree", sha_of("tree", parts[2]))},
+                          "parents": [{"sha": p} for p in commit.get("parents", [])]}) if commit else error(404, "Not Found")
         if parts[0] == "compare" and len(parts) == 2 and "..." in parts[1]:
             base, head = parts[1].split("...", 1)
             return compare(repo, base, head)
@@ -273,6 +294,12 @@ def route(method, path, query, body):
         return error(404, "Not Found")
     if method == "POST" and parts == ["pulls"]:
         return create_pull(name, repo, body)
+    if method == "PATCH" and len(parts) == 2 and parts[0] == "pulls":
+        row = find_pull(repo, int(parts[1])) if parts[1].isdigit() else None
+        if row is None:
+            return error(404, "Not Found")
+        row.update({k: v for k, v in body.items() if k in ("title", "body")})
+        return 200, row
     if method == "PUT" and len(parts) == 3 and parts[0] == "pulls" and parts[2] == "merge":
         row = find_pull(repo, int(parts[1])) if parts[1].isdigit() else None
         return merge_pull(repo, row, body) if row else error(404, "Not Found")

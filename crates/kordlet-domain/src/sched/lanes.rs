@@ -460,6 +460,24 @@ pub fn schedule(
             }
         };
         if candidates.is_empty() {
+            // IDEAS-01: a merge step of a GitHub project waits for a machine that may publish it: one whose GitHub
+            // login can push to the repository advertises the publishing capabilities.
+            if let Some(repo) = (step.stage() == "merge")
+                .then(|| crate::config::effective_projects(view, config).remove(text(&doc, "project")))
+                .flatten()
+                .and_then(|p| p.get("github_repo").and_then(Value::as_str).map(str::to_string))
+                .filter(|r| !r.is_empty())
+            {
+                explains.push(Explain::new(
+                    &step_id,
+                    "queued.publisher_unavailable",
+                    format!(
+                        "no online machine can publish it to {repo}: it needs one whose GitHub login can push there"
+                    ),
+                    "a machine whose GitHub login can push to the repository comes online",
+                ));
+                continue;
+            }
             let pinned = text(&doc, "harness");
             explains.push(Explain::new(
                 &step_id,
@@ -1200,6 +1218,23 @@ mod tests {
         assert_eq!(
             assigned.iter().map(|a| a.step_id.as_str()).collect::<Vec<_>>(),
             [b.as_str()]
+        );
+    }
+
+    // IDEAS-01: a merge step of a GitHub project that no machine may publish names the repository and what it needs.
+    #[test]
+    fn a_merge_step_no_machine_may_publish_names_the_missing_publisher() {
+        let config = fixture::config(json!({"demo": {"allowed_harnesses": ["codex"], "managed": true,
+            "github_repo": "acme/demo", "merge_policy": "pull_request", "merge_enabled": true}}));
+        let view = fixture::view(&json!({"runs": [run()], "jobs": [queued("m1", "merge", None, NOW - 5)],
+            "workers": [worker("w1", &["codex"])]}));
+        let (placed, explains) = schedule(&view, fixture::now(), &config, &Flags::none(), &Policy::default());
+        assert!(placed.is_empty());
+        assert_eq!(explains[0].code, "queued.publisher_unavailable");
+        assert!(
+            explains[0].detail.contains("acme/demo") && explains[0].detail.contains("push"),
+            "{}",
+            explains[0].detail
         );
     }
 }

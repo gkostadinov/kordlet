@@ -206,6 +206,13 @@ fn waiting_reason(
     if paused {
         return (true, "paused", "Dispatch is paused".to_string());
     }
+    // IDEAS-01: the scheduler found no machine that may publish this merge step; its record names the repository.
+    if let Some(explain) = step.get(kordlet_domain::sched::lanes::EXPLAIN_FIELD)
+        && explain.get("code").and_then(Value::as_str) == Some("queued.publisher_unavailable")
+    {
+        let detail = explain.get("detail").and_then(Value::as_str).unwrap_or_default();
+        return (true, "no_publisher", format!("Waiting for a publisher: {detail}"));
+    }
     let project = text(step, "project");
     let harness = text(step, "harness");
     let workers: Vec<Value> = view.workers().iter().map(|w| w.to_v1()).collect();
@@ -868,6 +875,28 @@ mod tests {
         v.seen.insert("worker-1".into(), now());
         let card = self::card("status", &v);
         assert_eq!(card["waiting"][0]["reason"]["code"], "workers_busy");
+    }
+
+    // IDEAS-01: a merge step no machine may publish names the missing publisher.
+    #[test]
+    fn a_merge_no_machine_may_publish_names_the_missing_publisher() {
+        let mut v = MemView::new();
+        v.put(
+            &Run::from_v1(
+                &json!({"id": "run-1", "project": "demo", "idea": "x", "status": "merging",
+                "updated_at": at(1)}),
+            )
+            .unwrap(),
+        );
+        v.put(
+            &Step::from_v1(&json!({"id": "m", "run_id": "run-1", "project": "demo", "stage": "merge",
+                "status": "queued", "created_at": at(4), "queued_explain": {"code": "queued.publisher_unavailable",
+                "detail": "no online machine can publish it to acme/demo: it needs one whose GitHub login can push there"}}))
+            .unwrap(),
+        );
+        let card = self::card("status", &v);
+        assert_eq!(card["waiting"][0]["reason"]["code"], "no_publisher");
+        assert!(text(&card["waiting"][0]["reason"], "text").contains("acme/demo"));
     }
 
     #[test]

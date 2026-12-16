@@ -1593,6 +1593,63 @@ mod live {
     /// The projects' branches are read from GitHub at most this often (v1 `_telemetry`, every 120 s). The controller
     /// takes a report up to an hour old and checks a card's target against one at most five minutes old.
     const GITHUB_EVERY: Duration = Duration::from_secs(120);
+    /// IDEAS-01: whether this machine's GitHub login can push to a repository is read again at most this often.
+    pub(crate) const PUSH_EVERY: Duration = Duration::from_secs(600);
+
+    /// IDEAS-01: whether this machine's GitHub login can push to each publication repository
+    /// (`permissions.push` of `GET /repos/<owner>/<name>`), each read again after [`PUSH_EVERY`]. A worker advertises
+    /// the publishing capabilities and a repository's scope only while its login can push there; an unread or
+    /// failed read counts as no push access.
+    #[derive(Default)]
+    pub(crate) struct PushAccess {
+        seen: Mutex<BTreeMap<String, (Instant, bool)>>,
+    }
+
+    impl PushAccess {
+        /// Reads every repository not read within [`PUSH_EVERY`]; answers whether any answer changed.
+        pub(crate) fn refresh(
+            &self,
+            repos: &[String],
+            now: Instant,
+            read: &mut dyn FnMut(&str) -> Option<Value>,
+        ) -> bool {
+            let due: Vec<&String> = {
+                let seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+                repos
+                    .iter()
+                    .filter(|r| {
+                        seen.get(*r)
+                            .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= PUSH_EVERY)
+                    })
+                    .collect()
+            };
+            let mut changed = false;
+            for repo in due {
+                let push = read(&format!("repos/{repo}"))
+                    .is_some_and(|answer| answer.pointer("/permissions/push") == Some(&Value::Bool(true)));
+                let before = self
+                    .seen
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(repo.clone(), (now, push));
+                changed |= before.is_none_or(|(_, was)| was != push);
+            }
+            changed
+        }
+
+        /// The scopes whose repository the login can push to, as last read.
+        pub(crate) fn pushable(&self, scopes: Vec<Value>) -> Vec<Value> {
+            let seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+            scopes
+                .into_iter()
+                .filter(|s| {
+                    s["repo"]
+                        .as_str()
+                        .is_some_and(|r| seen.get(r).is_some_and(|(_, push)| *push))
+                })
+                .collect()
+        }
+    }
 
     /// The models this machine's Codex lists, for the owner's model choices: its model cache (`models_cache.json` in
     /// `$CODEX_HOME`, else `~/.codex`, the home the worker's Codex and Paseo's Codex provider read), cut to the fields
@@ -2342,6 +2399,8 @@ mod live {
         /// When the projects' branches were last read from GitHub, and whether a read runs ([`Live::start_github`]).
         github_last: Mutex<Option<Instant>>,
         github_running: AtomicBool,
+        /// IDEAS-01: the publication repositories this machine's GitHub login can push to.
+        push_access: PushAccess,
     }
 
     /// The hub link's status and readiness, without waiting for the link while something holds it: a job holds it for
@@ -2424,6 +2483,7 @@ mod live {
                 computer_use: Mutex::new(None),
                 github_last: Mutex::new(None),
                 github_running: AtomicBool::new(false),
+                push_access: PushAccess::default(),
             })
         }
 
@@ -2522,7 +2582,10 @@ mod live {
             );
             body["codex_model_catalog"] =
                 codex_model_report(&self.cfg.harnesses, &|name| std::env::var(name).ok(), home.as_deref());
+            // IDEAS-01: a scope is advertised only while this machine's GitHub login can push to its repository.
             let scopes = self.publication_scopes();
+            self.refresh_push_access(&scopes);
+            let scopes = self.push_access.pushable(scopes);
             if !scopes.is_empty()
                 && let Some(list) = body["capabilities"].as_array_mut()
             {
@@ -2666,6 +2729,27 @@ mod live {
             }
         }
 
+        /// IDEAS-01: reads the push access of the scopes' repositories that are due, with the GitHub CLI the managed
+        /// projects use; answers whether any changed.
+        fn refresh_push_access(&self, scopes: &[Value]) -> bool {
+            let repos: Vec<String> = scopes
+                .iter()
+                .filter_map(|s| s["repo"].as_str().map(str::to_string))
+                .collect();
+            if repos.is_empty() {
+                return false;
+            }
+            let cli = self
+                .managed
+                .options
+                .get("github_cli")
+                .and_then(Value::as_str)
+                .unwrap_or("gh");
+            let binary = (!cli.is_empty() && !cli.contains('\0')).then(|| which(cli)).flatten();
+            let mut read = |path: &str| binary.as_deref().and_then(|b| self.gh_api(b, path));
+            self.push_access.refresh(&repos, Instant::now(), &mut read)
+        }
+
         fn report_github(&self) {
             // A project behind the hub is advertised only while the hub is ready; a report on one the controller
             // does not list for this worker would be refused with the rest of its heartbeat.
@@ -2704,6 +2788,10 @@ mod live {
                 if let Some(report) = branch_report(repo, &mut read, &observed_at) {
                     reports.push((id, report));
                 }
+            }
+            // IDEAS-01: a change in push access is advertised at once.
+            if self.refresh_push_access(&self.publication_scopes()) {
+                self.register();
             }
             for chunk in reports.chunks(8) {
                 let github: Map<String, Value> = chunk.iter().cloned().collect();
@@ -5129,5 +5217,43 @@ mod branch_report_tests {
         ] {
             assert!(!repo_ok(bad), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod push_access_tests {
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+
+    use super::live::{PUSH_EVERY, PushAccess};
+
+    // IDEAS-01: a repository's scope is advertised only while GitHub says the login can push to it; the answer is read
+    // again after ten minutes, and a failed read counts as no push access.
+    #[test]
+    fn a_scope_is_advertised_only_while_the_login_can_push() {
+        let access = PushAccess::default();
+        let repos = vec!["acme/demo".to_string(), "acme/docs".to_string()];
+        let scopes = || vec![json!({"repo": "acme/demo"}), json!({"repo": "acme/docs"})];
+        let mut asked = Vec::new();
+        let mut push = true;
+        let start = Instant::now();
+        let mut read = |path: &str| -> Option<Value> {
+            asked.push(path.to_string());
+            match path {
+                "repos/acme/demo" => Some(json!({"permissions": {"pull": true, "push": push}})),
+                _ => None,
+            }
+        };
+        assert!(access.refresh(&repos, start, &mut read));
+        assert_eq!(access.pushable(scopes()), vec![json!({"repo": "acme/demo"})]);
+        assert!(!access.refresh(&repos, start + Duration::from_secs(599), &mut read));
+        assert_eq!(asked.len(), 2, "not read again within ten minutes");
+        push = false;
+        let mut read = |path: &str| -> Option<Value> {
+            (path == "repos/acme/demo").then(|| json!({"permissions": {"push": push}}))
+        };
+        assert!(access.refresh(&repos, start + PUSH_EVERY, &mut read));
+        assert!(access.pushable(scopes()).is_empty());
     }
 }

@@ -92,6 +92,11 @@ its bypass permission mode; stages that need Kordlet's sandbox go to a machine i
 `"system"`; the two may not disagree. The owner can switch a machine from the Machines page, which wins until cleared
 and reaches the worker with its next job. See [security](security.md#execution-security).
 
+A worker advertises a repository of its publication registry (and the publishing capabilities) only while its GitHub
+login can push to that repository (`permissions.push` of `GET /repos/<owner>/<name>`, read with the managed
+projects' GitHub CLI, `gh` by default, at most every ten minutes). An idea branch is published by such a worker
+without being listed in `merge_branches` (IDEAS-01, see [ideas](ideas.md#worker-contract)).
+
 ## MCP clients
 
 `kordlet mcp --config <client.json>` is a stdio MCP server for Claude Code, Codex and other MCP clients:

@@ -45,7 +45,7 @@ optimistically.
 | `GET /api/v2/cards/<id>/runs`, `GET /api/v2/runs/<id>` | Runs with their steps. |
 | `POST /api/v2/cards/<id>/steers` | Guidance for the running step: `{text, mode: queue | interrupt | redirect}`, answered with its delivery. |
 | `POST /api/v2/cards/<id>/move` | Move a card to a lane. |
-| `GET /api/v2/ask?q=` | A question answered from live state (the T0 card). `deeper` names the tier that answers more, its route and why. With `Accept: text/event-stream` the card comes first, then the concierge's read-only session (`t1.started`, `t1.tool`, `t1.answer` with chips, never executed) or `t2` with the reason, then `done`. |
+| `GET /api/v2/ask?q=` | A question answered from live state (the T0 card). A waiting step's reason `no_publisher` names the repository no online machine may publish to ([ideas](ideas.md#machines-that-cannot-push)). `deeper` names the tier that answers more, its route and why. With `Accept: text/event-stream` the card comes first, then the concierge's read-only session (`t1.started`, `t1.tool`, `t1.answer` with chips, never executed) or `t2` with the reason, then `done`. |
 | `GET /api/v2/stops`, `POST /api/v2/stops/<id>/act` | What is stopped, one cause each, and its action. |
 | `GET /api/v2/approvals`, `POST .../decide`, `.../passkey/begin`, `.../passkey/complete` | Approvals; a tier 3 acceptance goes only through the passkey ceremony, and nothing makes a tier 4 action executable. |
 | `GET /api/v2/time?card=|week=` | Where the time went. |
@@ -72,6 +72,13 @@ optimistically.
 | `POST /api/v2/push/devices` | A phone's Expo push token `{token}`; one subscription per phone. Every push carries a fixed sentence and an opaque id only. |
 
 Most read routes are for the owner only.
+
+**Ideas (IDEAS-01).** A merge step of an idea carries `publish_mode` `idea_branch` (a card landing in its idea
+branch) or `idea_pull_request` (the finish card's one pull request, with `pull_request {title, body}`,
+`pr_auto_merge`, `ci_autofix` and `idea_lease`); the finish review step carries `review_output: "pull_request"`
+and answers `pr_title` and `pr_body`. `GET /api/v2/machines/queue` shows a merge step no machine may publish as
+`queued.publisher_unavailable`. The receipts and the controller's reading of the pull request are in
+[ideas](ideas.md#worker-contract).
 
 ## Computer-use requests
 

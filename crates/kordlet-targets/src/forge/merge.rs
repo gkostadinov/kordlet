@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub use kordlet_types::link::idea_branch_ok;
+use kordlet_types::link::{PUBLISH_IDEA_BRANCH as IDEA_BRANCH, PUBLISH_IDEA_PULL_REQUEST as IDEA_PULL_REQUEST};
+
 use super::ci_diag::CiFailure;
 use super::github::MergeBlocked;
 use crate::worktree::checkout::is_revision;
@@ -37,6 +40,12 @@ pub const OCCUPIED_RECEIPT: &str = "merge-branch-occupied.json";
 pub const PUBLISH_MODE_ENV: &str = "KORDLET_PUBLISH_MODE";
 /// Its one value.
 pub const PULL_REQUEST_ONLY: &str = "pull_request_only";
+/// IDEAS-01: the variables of an idea's finish publication: the pull request's title and description, whether GitHub
+/// auto-merges it (`1`), and the idea branch head its push may replace.
+pub const PR_TITLE_ENV: &str = "KORDLET_PR_TITLE";
+pub const PR_BODY_ENV: &str = "KORDLET_PR_BODY";
+pub const PR_AUTO_MERGE_ENV: &str = "KORDLET_PR_AUTO_MERGE";
+pub const IDEA_LEASE_ENV: &str = "KORDLET_IDEA_LEASE";
 /// PR-BRANCH-NAME-01: the variable that names the publication's source branch.
 pub const SOURCE_BRANCH_ENV: &str = "KORDLET_SOURCE_BRANCH";
 /// The source branch of a run that stores no readable name.
@@ -101,6 +110,8 @@ pub struct MergeSpec {
     /// EMPTY-TARGET-PR-01: push the tested head to `source` and open (or find) its pull request into `target`, and
     /// merge nothing (`KORDLET_PUBLISH_MODE=pull_request_only`).
     pub pull_request_only: bool,
+    /// IDEAS-01: an idea publication (`KORDLET_PUBLISH_MODE` `idea_branch` or `idea_pull_request`).
+    pub idea: Option<IdeaPublication>,
     pub evidence: PathBuf,
     /// Require strict protection on the destination (`--allow-unprotected` turns it off).
     pub require_protection: bool,
@@ -108,6 +119,32 @@ pub struct MergeSpec {
 
 fn blocked(text: &str) -> MergeBlocked {
     MergeBlocked(text.to_string())
+}
+
+/// IDEAS-01: what an idea publication does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdeaPublication {
+    /// Land the tested head in the idea branch (`target`): create it, fast-forward it, or merge onto its moved head.
+    Branch,
+    /// Push the tested head to the idea branch (`source`), open or update its pull request into `target`, and, with
+    /// `auto_merge`, have GitHub merge it (squash) once its checks pass.
+    PullRequest {
+        title: String,
+        body: String,
+        auto_merge: bool,
+        /// The idea branch head the push may replace when the tested head does not descend from it.
+        lease: Option<String>,
+    },
+}
+
+/// One line of at most `limit` characters, without control characters.
+fn one_line(text: &str, limit: usize) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(limit)
+        .collect()
 }
 
 impl MergeSpec {
@@ -143,11 +180,42 @@ impl MergeSpec {
                 "The default branch and known pull requests are merged only through a pull request",
             ));
         }
-        let pull_request_only = match get(PUBLISH_MODE_ENV).as_str() {
-            "" => false,
+        let mode = get(PUBLISH_MODE_ENV);
+        let pull_request_only = match mode.as_str() {
+            "" | IDEA_BRANCH | IDEA_PULL_REQUEST => false,
             PULL_REQUEST_ONLY => true,
             _ => return Err(blocked("Unknown publication mode")),
         };
+        let idea = match mode.as_str() {
+            IDEA_BRANCH => Some(IdeaPublication::Branch),
+            IDEA_PULL_REQUEST => {
+                let title = one_line(&get(PR_TITLE_ENV), 200);
+                let body: String = get(PR_BODY_ENV).chars().take(16_000).collect();
+                let lease = Some(get(IDEA_LEASE_ENV)).filter(|l| !l.is_empty());
+                if title.is_empty() || body.trim().is_empty() || lease.as_deref().is_some_and(|l| !is_revision(l)) {
+                    return Err(blocked("An idea pull request needs its title, description and lease"));
+                }
+                Some(IdeaPublication::PullRequest {
+                    title,
+                    body,
+                    auto_merge: get(PR_AUTO_MERGE_ENV) == "1",
+                    lease,
+                })
+            }
+            _ => None,
+        };
+        if idea.is_some() && (direct || expected_pr.is_some()) {
+            return Err(blocked(
+                "An idea publication never pushes directly or resumes a pending one",
+            ));
+        }
+        if idea == Some(IdeaPublication::Branch)
+            && (!idea_branch_ok(&target) || (!default_branch.is_empty() && default_branch == target))
+        {
+            return Err(blocked(
+                "An idea branch publication needs an idea branch other than the default branch",
+            ));
+        }
         if pull_request_only && direct {
             return Err(blocked(
                 "A pull-request-only publication never pushes to its destination",
@@ -170,9 +238,11 @@ impl MergeSpec {
         if target.is_empty() {
             return Err(blocked("Invalid enrolled destination branch"));
         }
+        let idea_pull_request = matches!(idea, Some(IdeaPublication::PullRequest { .. }));
         let source = match get(SOURCE_BRANCH_ENV).as_str() {
-            "" => format!("{RUN_SOURCE_PREFIX}{run_id}"),
-            name if source_branch_ok(name, &run_id) => name.to_string(),
+            "" if !idea_pull_request => format!("{RUN_SOURCE_PREFIX}{run_id}"),
+            name if idea_pull_request && idea_branch_ok(name) => name.to_string(),
+            name if !idea_pull_request && source_branch_ok(name, &run_id) => name.to_string(),
             _ => return Err(blocked("Invalid publication source branch")),
         };
         if source == target {
@@ -187,6 +257,7 @@ impl MergeSpec {
         Ok(MergeSpec {
             source,
             pull_request_only,
+            idea,
             repo,
             head,
             base,
@@ -330,6 +401,9 @@ pub enum Publication {
     Opened(PullRequestReceipt),
     Pending(PendingPublication),
     CiFailed(CiFailure),
+    /// IDEAS-01: the tested head landed in the idea branch (`direct_push`, also `created`, or `idea_merge`), or the
+    /// idea's pull request is open and not merged yet (`idea_pull_request`): the receipt in its v1 shape.
+    Idea(Value),
 }
 
 /// What `publish` is asked to do.

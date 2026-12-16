@@ -1,0 +1,12 @@
+# Rust tests added by work package IDEAS-PUBLISH-01 (ideas: cards land in the idea branch, the finish card opens the idea's one pull request, the controller follows it, and only a machine whose GitHub login can push publishes), per crate. See docs/v2/README.md.
+package = "IDEAS-PUBLISH-01"
+
+[added]
+kordlet-api = 1
+kordlet-cli = 1
+kordlet-controller = 1
+kordlet-domain = 11
+kordlet-kit = 1
+kordlet-targets = 2
+kordlet-types = 1
+kordlet-worker = 4
