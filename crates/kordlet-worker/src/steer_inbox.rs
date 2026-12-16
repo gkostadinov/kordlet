@@ -1,6 +1,6 @@
 //! Owner steers taken from heartbeat and transcript replies, and the bounded text helpers their transcript entries use.
 //!
-//! Ported from v1's `SteerInbox` (`swarmhub/worker.py:251-272`) and the helpers it relies on in
+//! Ported from v1's `SteerInbox` and the helpers it relies on in
 //! `swarmhub/adapters.py` (`normalize_steer`, `steer_entry`, `clip`, `one_line`).
 
 use std::collections::HashSet;

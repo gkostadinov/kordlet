@@ -11,7 +11,7 @@
 //! whose stop cannot be confirmed is an error (`CleanupFailed`), so a failure never turns into success during
 //! cleanup.
 //!
-//! Ported from v1's `adapters.run_process` (`swarmhub/adapters.py:527-657`).
+//! Ported from v1's `adapters.run_process`.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};

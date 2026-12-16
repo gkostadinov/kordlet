@@ -1,4 +1,4 @@
-//! v1 `board_cards` and `board_submissions` (`swarmhub/board.py:36-38`).
+//! v1 `board_cards` and `board_submissions`.
 //!
 //! A card row becomes the domain's `card` document with its id, revision and run history as written (`project`
 //! repeats `data.project`). `board_submissions(id, card_id, digest)` are the idempotency receipts of card creation;

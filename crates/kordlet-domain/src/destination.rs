@@ -1,5 +1,5 @@
 //! Destination updates: a verified change whose destination moved before anything was published is brought up to
-//! date in a linked task (`swarmhub/ci_recovery.py:291-495`).
+//! date in a linked task.
 //!
 //! The linked task applies the exact verified delta onto the current destination. A clean apply goes straight to
 //! trusted tests and keeps its review ([`carried_review`], only when the added and removed lines are identical); a

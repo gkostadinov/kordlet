@@ -1,4 +1,4 @@
-//! The transcript and steering routes of the live feed (`swarmhub/server.py:198-305`, `swarmhub/live.py`):
+//! The transcript and steering routes of the live feed:
 //!
 //! - `GET /api/v1/jobs/<id>/transcript` and `GET /api/v1/runs/<id>/transcript` (`after`, `limit`, `format=md`);
 //! - `POST /api/v1/jobs/<id>/steer`: a steering message to a running agent (queue or interrupt, at most 10 per job,

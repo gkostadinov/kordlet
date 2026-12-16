@@ -26,9 +26,9 @@ use crate::pipeline::{
 };
 use crate::plan::py;
 
-/// v1's `REPAIR_CYCLE_CEILING` (`swarmhub/recovery.py:31`).
+/// v1's `REPAIR_CYCLE_CEILING`.
 pub const REPAIR_CYCLE_CEILING: i64 = crate::operator::REPAIR_CYCLE_CEILING;
-/// v1's `DEFAULT_POLICY["max_code_repairs"]` (`swarmhub/recovery.py:24`): the default `max_repairs`.
+/// v1's `DEFAULT_POLICY["max_code_repairs"]`: the default `max_repairs`.
 pub const DEFAULT_MAX_REPAIRS: i64 = 6;
 /// A merge a stopping worker took and never ran is retried until this many such interruptions (`controller.py:2053`).
 pub const MERGE_INTERRUPTIONS: usize = 3;

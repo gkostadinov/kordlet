@@ -1,4 +1,4 @@
-//! v1 artifacts into the content-addressed store, and `swarmhub.backup.v1` archives (`swarmhub/portable.py:42-114`).
+//! v1 artifacts into the content-addressed store, and `swarmhub.backup.v1` archives.
 //!
 //! Every regular file in v1's artifact directory with one of the suffixes v1's `backup` takes ([`SUFFIXES`]:
 //! bundles, payloads, their metadata JSON, images, text) is added to the store by hard link (a copy only where
@@ -8,7 +8,7 @@
 //! maps each v1 file name present to its digest and size, which the mirror (P3-01) uses to link the files back
 //! under their v1 names; names no longer present are dropped from it.
 //!
-//! Each v1 metadata file `<id>.json` (`swarmhub/controller.py:2960-2968`, `swarmhub/followups.py:207-213`) also
+//! Each v1 metadata file `<id>.json` also
 //! becomes the journal's artifact record: the entity [`ARTIFACT_KIND`] `<id>` with v1's metadata verbatim, which is
 //! what the Rust controller's repair, review, evidence and download paths read. A record is written only when its
 //! payload (`<id>` + `storage_suffix`, else `suffix`, else `.bundle`, as v1's `download_artifact` picks it) was

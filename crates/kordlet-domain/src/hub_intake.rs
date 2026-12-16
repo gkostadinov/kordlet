@@ -1,4 +1,4 @@
-//! Hub intake: how a snapshot of the agent hub's tasks becomes externally managed cards (`swarmhub/hub_intake.py`).
+//! Hub intake: how a snapshot of the agent hub's tasks becomes externally managed cards.
 //!
 //! The agent hub stays authoritative. An imported card never creates a run, a lease, a model call, a merge or a
 //! deployment, and only an owner-enrolled project mapping admits data. Running the hub's read-only command, the

@@ -1,4 +1,4 @@
-//! The board over the v1 API: the board, cards, their lane moves and Trash (`swarmhub/server.py:503-598`), and the
+//! The board over the v1 API: the board, cards, their lane moves and Trash, and the
 //! owner's files on a card (attach, details, file, pin and remove; not in v1).
 //!
 //! Every route sits behind v1's controller gate. A brain reads inside its projects and, to write, needs

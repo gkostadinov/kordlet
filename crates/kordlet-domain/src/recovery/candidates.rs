@@ -1,4 +1,4 @@
-//! Recovery targets: v1's `_candidates` (`swarmhub/recovery.py:206-228`), which keeps the controller-attested
+//! Recovery targets: v1's `_candidates`, which keeps the controller-attested
 //! candidates that may take the recovered stage, and the controller's `_recovery_candidates`
 //! (`controller.py:1643-1674`), which builds those facts from the fleet.
 

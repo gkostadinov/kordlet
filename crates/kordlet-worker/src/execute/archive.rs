@@ -4,7 +4,7 @@
 //! The owner's private transcript archive answers only on its own machine's loopback, so `kordlet import archive`
 //! queues an `archive` step pinned to that machine and this stage runs it there:
 //!
-//! 1. **Read** through the existing local reader only, exactly as v1 does (`swarmhub/private_history.py:136-190`):
+//! 1. **Read** through the existing local reader only, exactly as v1 does:
 //!    `http://127.0.0.1:8785` and no other address ([`ReaderSettings::from_section`]), the credential read from the
 //!    file the owner named and sent as a bearer header, no redirect and no proxy (`kordlet_net`'s client follows
 //!    neither), a 512 KiB bound on each answer, and only the two session routes v1 uses ([`route_ok`]): the listing,

@@ -1,4 +1,4 @@
-//! v1's error mapping (`swarmhub/server.py:730-745`) and its JSON reply format.
+//! v1's error mapping and its JSON reply format.
 //!
 //! | v1 exception | status | body |
 //! |---|---|---|

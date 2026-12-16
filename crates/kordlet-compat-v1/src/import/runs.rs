@@ -8,7 +8,7 @@
 
 use crate::manifest::Typed;
 
-/// `runs(id, status, data)` (`swarmhub/store.py:36`).
+/// `runs(id, status, data)`.
 pub const RUNS: Typed = Typed {
     table: "runs",
     kind: kordlet_domain::entities::run::KIND,
@@ -16,7 +16,7 @@ pub const RUNS: Typed = Typed {
     volatile: &[],
 };
 
-/// `messages(id, run_id, data)` (`swarmhub/store.py:42`).
+/// `messages(id, run_id, data)`.
 pub const MESSAGES: Typed = Typed {
     table: "messages",
     kind: kordlet_domain::entities::message::KIND,

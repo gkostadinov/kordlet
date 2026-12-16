@@ -713,7 +713,7 @@ pub(crate) fn react(
 }
 
 /// The longest an open run may have nothing queued or running and still be the controller's own overhead. v1's
-/// autopilot looks at each card at most every 30 seconds (`swarmhub/board.py:779-808`); a longer idle stretch is a
+/// autopilot looks at each card at most every 30 seconds; a longer idle stretch is a
 /// gate waiting for the owner.
 pub const IDLE_CONTROLLER_US: i64 = 30 * TsUs::SECOND;
 

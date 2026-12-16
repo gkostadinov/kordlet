@@ -23,14 +23,14 @@
 //! Trust: the client trusts the bundled webpki roots (Mozilla's list), not the operating system's store, so a
 //! machine that relies on a private authority installed in its OS store must name that authority with
 //! [`NetPolicy::with_ca_pem`]. Once any authority is named the bundled roots are dropped and only the named ones are
-//! trusted, as v1's `ca_file` replaced its default roots (`swarmhub/__main__.py:35-36`).
+//! trusted, as v1's `ca_file` replaced its default roots.
 //!
 //! Timeouts: [`Client::send`] bounds the whole request, body included. [`Client::sse`] bounds only the connection and
 //! the response headers with that deadline, and then the gap between two chunks with
 //! [`NetPolicy::sse_idle_timeout`], so a stream with keep-alive comments can last for hours.
 //!
 //! Retries: the client never retries. v1's router call retries a 429, 503 or 529 answer once, after `Retry-After`
-//! seconds clamped to 0..5 s, or 1 s when the header is missing or not a number (`swarmhub/routing.py:107-119`); that
+//! seconds clamped to 0..5 s, or 1 s when the header is missing or not a number; that
 //! loop belongs to the router choice service of the controller (P1-20), which can read the hint with
 //! [`Response::retry_after`].
 
@@ -428,7 +428,7 @@ impl Client {
     /// Sends one request and reads its body up to the limit. Redirects are errors; other statuses are returned.
     ///
     /// The body limit is enforced on a successful answer to a request other than `HEAD`. Any other answer is
-    /// classified by its status, as v1 does (`swarmhub/github_api.py:74-76`): its body is cut at the limit (with
+    /// classified by its status, as v1 does: its body is cut at the limit (with
     /// `truncated` set) instead of turning the status into [`NetError::BodyTooLarge`].
     pub async fn send(&self, g: &LiveGrant, req: Request) -> Result<Response, NetError> {
         let limit = req.max_body.unwrap_or(self.policy.max_body());

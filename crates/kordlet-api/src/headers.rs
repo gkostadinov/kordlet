@@ -1,4 +1,4 @@
-//! v1's security headers (`swarmhub/server.py:46-58`), set on every reply that does not already carry them.
+//! v1's security headers, set on every reply that does not already carry them.
 
 use axum::response::Response;
 use http::{HeaderMap, HeaderName, HeaderValue};

@@ -1,6 +1,6 @@
 //! The run loop and the job types it hands to the stage modules.
 //!
-//! Ported from v1's `Worker.run` (`swarmhub/worker.py:2369-2458`) and `Worker._run_job`
+//! Ported from v1's `Worker.run` and `Worker._run_job`
 //! (`swarmhub/worker.py:2165-2287`):
 //!
 //! - startup takes the private state lock (waiting at most 5 s), opens the receipts and registers;
@@ -1813,7 +1813,7 @@ impl Linked {
     }
 }
 
-/// The registration body (v1 `_advertise`, `swarmhub/worker.py:641-684`). `available` are the harnesses whose
+/// The registration body (v1 `_advertise`). `available` are the harnesses whose
 /// executables resolved; `evidence` those of them that can answer from evidence.
 pub fn advertise(
     cfg: &WorkerConfig,

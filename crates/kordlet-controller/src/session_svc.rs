@@ -6,7 +6,7 @@
 //!
 //! * `{"op": "upsert", "job_id", "run_id", "entries"}` stores the entries by `(job_id, entry id)` (v1 `store.upsert_transcript`).
 //! * `{"op": "settle", "job_id", "run_id"}` shows the tool calls still marked running as stopped (v1
-//!   `live.settle_transcript`, `swarmhub/live.py:147-152`), because their job ended.
+//!   `live.settle_transcript`), because their job ended.
 //!
 //! One task handles the items in the order they were committed. The store writes on its own thread and calls the
 //! journal's full-disk hook when `transcript.db` runs out of space. A failed write is logged without its content and

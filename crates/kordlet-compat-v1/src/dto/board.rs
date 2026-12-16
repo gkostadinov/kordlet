@@ -1,5 +1,5 @@
 //! The board side of the v1 facade: query validation, the brain's view of a brainstorm draft, and the seam for the
-//! controller's own repository read (`swarmhub/server.py:423-599`).
+//! controller's own repository read.
 //!
 //! The facade does no network I/O. A project preview or a connection needs what GitHub says about the repository;
 //! the service that owns the forge client registers a [`RepositoryPreview`] as the controller's service state named

@@ -1,5 +1,5 @@
 //! Projects over the v1 API: the list, setup, preview, import, archive and restore, history directories and the
-//! branch list (`swarmhub/server.py:352-366, 487-517, 520-531`).
+//! branch list.
 //!
 //! Setup is the owner's. A brain may read the list (of its own projects) and nothing else. A project preview or a
 //! connection needs what the forge says about the repository: it comes from the registered reader

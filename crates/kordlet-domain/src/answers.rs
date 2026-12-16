@@ -708,7 +708,7 @@ pub fn workspace_run_id(project: &str) -> String {
     format!("run-workspace-{}", &to_hex(&sha256(project.as_bytes()))[..20])
 }
 
-/// v1 `live.workspace_run` (`swarmhub/live.py:506-516`): the project's one durable workspace conversation, created
+/// v1 `live.workspace_run`: the project's one durable workspace conversation, created
 /// when the first question about the whole workspace arrives. The route names the project in the body of the
 /// question (`project`); the run is created only under the id that project's workspace has.
 fn create_workspace_run(ctx: &mut Ctx<'_>, run_id: &str, body: &Doc) -> Result<Vec<NewEvent>, Rejection> {

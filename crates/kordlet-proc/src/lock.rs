@@ -3,7 +3,7 @@
 //! The lock is an OS file lock (`flock` on POSIX, `LockFileEx` on Windows) on `<dir>/state.lock`. The file is opened,
 //! never replaced or truncated, so a waiter locks the same inode the holder had and anything the holder wrote in it
 //! survives. The OS drops the lock when the holder's process ends, however it ends. Ported from v1's
-//! `Worker._lock_runtime` (`swarmhub/worker.py:726-761`).
+//! `Worker._lock_runtime`.
 //!
 //! An `flock` belongs to the open file, and a child this process forks holds a copy of every descriptor until it
 //! execs (all of them are close-on-exec, so none survives the exec). A lock this process just released can therefore

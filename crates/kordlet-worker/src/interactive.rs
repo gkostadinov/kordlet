@@ -1,6 +1,6 @@
 //! The interactive lane: context-only answers claimed beside the serial main lane.
 //!
-//! Ported from v1 `_interactive_job` and `_interactive_loop` (`swarmhub/worker.py:2289-2318`). The lane claims with
+//! Ported from v1 `_interactive_job` and `_interactive_loop`. The lane claims with
 //! `{"lane": "interactive"}` every poll interval. Only an older, lane-unaware controller hands it something other
 //! than a context-only answer; that lease is real, so the job goes to the main lane and this lane stops polling.
 

@@ -27,7 +27,7 @@ use crate::reply::Reply;
 use crate::sched::eligible::{Eligibility, eligible};
 use crate::view::View;
 
-/// v1's `REPAIR_CYCLE_CEILING` (`swarmhub/recovery.py:31`): no run repairs past cycle 10.
+/// v1's `REPAIR_CYCLE_CEILING`: no run repairs past cycle 10.
 pub const REPAIR_CYCLE_CEILING: i64 = 10;
 /// An owner repairs one failure origin at most this many times (`controller.py:2297`).
 pub const OWNER_REPAIRS_PER_ORIGIN: i64 = 3;

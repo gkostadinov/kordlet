@@ -1,5 +1,5 @@
 //! Runs over the v1 API: the snapshot, one run, a new run, follow-up messages, the owner's run actions and the
-//! event list (`swarmhub/server.py:600-728`).
+//! event list.
 //!
 //! Every route here sits behind v1's controller gate (the owner or a brain credential). A brain must hold the
 //! scope for what it asks, and sees only its projects: the checks are `Caller`'s, in the order v1 makes them. The

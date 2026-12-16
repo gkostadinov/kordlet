@@ -1,5 +1,5 @@
 //! The owner and brain side of the v1 facade: who the caller is, what a brain credential may do, and the facts the
-//! deciders take from the route rather than from the client (`swarmhub/server.py:164-196, 715-728`).
+//! deciders take from the route rather than from the client.
 //!
 //! v1 builds three things from the credential: the actor (`operator` or `brain:<name>`), the trusted terminal
 //! permissions of a new run or card (`merge` and `deploy`, true for the owner and for a brain holding the scope),

@@ -11,7 +11,7 @@
 //! installation is finished; a thing that is there and wrong (a secret file that others can read, a journal on a
 //! network disk, free space under the floor, a listener the controller would refuse) is a failure. The exit code is 1
 //! when any check failed, and with `--strict` also when any warned. Nothing printed names a secret's value or a value
-//! from the configuration. v1's `doctor` (`swarmhub/__main__.py:117-132`) probed the same tools and credentials.
+//! from the configuration. v1's `doctor` probed the same tools and credentials.
 
 use std::io;
 use std::path::{Path, PathBuf};

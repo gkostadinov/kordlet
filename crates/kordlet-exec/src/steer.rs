@@ -4,7 +4,7 @@
 //! turn) or `rejected` (with a reason the owner sees). Nothing else: a steer is in exactly one state, a state only
 //! moves forward, an id seen once is never accepted again, and the number of steering turns never passes the cap
 //! (10 in parity). Port of `adapters._Steering`, `normalize_steer`, `steer_entry` and `_steer_prompt`
-//! (`swarmhub/adapters.py:1039-1115`, `swarmhub/live.py:15-18`).
+//! (`swarmhub/adapters.py:1039-1115`).
 //!
 //! A Kordlet note ([`Steering::offer_note`], `StallWatchdog`'s "continue") rides the same queue and turns, so it is
 //! delivered exactly as a steer is, but it is not the owner's: it never counts against the owner's cap, its prompt and

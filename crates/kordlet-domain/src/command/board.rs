@@ -8,7 +8,7 @@ use crate::engine::{Ctx, Decision, Rejection};
 /// Commands of the `board` family.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
-    /// One pass of v1's board tick (`swarmhub/board.py:779-806`). `System::Tick` runs the same pass.
+    /// One pass of v1's board tick. `System::Tick` runs the same pass.
     Tick,
 }
 

@@ -1,4 +1,4 @@
-//! v1 `brainstorm_drafts` and `brainstorm_requests` (`swarmhub/brainstorm.py:161-162`).
+//! v1 `brainstorm_drafts` and `brainstorm_requests`.
 //!
 //! A draft row becomes the domain's `brainstorm` document as written; drafts stuck in `thinking` are imported as
 //! they are (the v2 decider closes them once the waits flag is on). `brainstorm_requests(id, digest, data)` are

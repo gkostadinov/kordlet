@@ -1,4 +1,4 @@
-//! The recovery decision: v1's `decide_recovery` (`swarmhub/recovery.py:231-390`), unchanged.
+//! The recovery decision: v1's `decide_recovery`, unchanged.
 //!
 //! One decision from trusted facts; inputs are never changed. Each applied history entry is a decision plus
 //! `applied: true`; a wait is `applied: false` and is reconsidered with new fleet and transport facts. Costs are

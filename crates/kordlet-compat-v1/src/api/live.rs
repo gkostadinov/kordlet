@@ -1,4 +1,4 @@
-//! `GET /api/v1/live` (`swarmhub/server.py:198-221`, `swarmhub/live.py:live`) and what the live-feed routes share:
+//! `GET /api/v1/live` and what the live-feed routes share:
 //! the caller checks, the query parsing, and [`Snapshot`], the [`LiveSource`] over the controller's derived state
 //! and the transcript database.
 //!

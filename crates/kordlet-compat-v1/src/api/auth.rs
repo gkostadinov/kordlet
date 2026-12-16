@@ -1,4 +1,4 @@
-//! v1's passkey and session routes, `/api/v1/auth/*` (`swarmhub/server.py:98-133`).
+//! v1's passkey and session routes, `/api/v1/auth/*`.
 //!
 //! The order of v1's checks is kept: `GET status` needs nothing; every other route is throttled per client address
 //! and action; `logout` and the two `login` steps need no identity; everything else needs the owner (bearer

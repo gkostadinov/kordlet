@@ -1,4 +1,4 @@
-//! `POST /api/v1/ask`: a question about the whole workspace (`swarmhub/live.py:ask`, `swarmhub/server.py:238-247`).
+//! `POST /api/v1/ask`: a question about the whole workspace.
 //!
 //! A progress question ("how is it going?") is answered at once from what the controller knows
 //! (`source: controller_live`). Anything else goes to a context-only agent in the project's durable workspace

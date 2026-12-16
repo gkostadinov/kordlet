@@ -1,4 +1,4 @@
-//! Trash: task deletion and restoration (`swarmhub/task_management.py`).
+//! Trash: task deletion and restoration.
 //!
 //! Owner-only, reversible card visibility and execution fences; source is never deleted. A card's Trash state is
 //! the setting `task_lifecycle:<card id>`, applied on every read of the card ([`apply_lifecycle`]); a deleted card's

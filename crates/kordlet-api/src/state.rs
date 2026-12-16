@@ -13,9 +13,9 @@ use crate::auth::identity::Auth;
 /// depend on the v1 compatibility crate.
 pub type V1Classify = fn(result: &serde_json::Value, stage: &str) -> (Option<FailureCode>, Option<GateResult>);
 
-/// v1's largest JSON request body (`swarmhub/server.py:20`).
+/// v1's largest JSON request body.
 pub const MAX_JSON: usize = 256 * 1024;
-/// v1's largest artifact upload body (`swarmhub/server.py:21`).
+/// v1's largest artifact upload body.
 pub const MAX_ARTIFACT_JSON: usize = 29 * 1024 * 1024;
 
 /// API configuration that is not a credential. Credentials live in [`Auth`].

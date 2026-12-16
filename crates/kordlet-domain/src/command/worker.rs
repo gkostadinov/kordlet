@@ -1,4 +1,4 @@
-//! Command family `worker`: the v1 worker protocol (`swarmhub/server.py:378-401`).
+//! Command family `worker`: the v1 worker protocol.
 //!
 //! The facade checks the worker credential and that the path id is the caller's own; the commands carry the v1
 //! request body verbatim so the deciders validate it with v1's exact rules and error texts.

@@ -1,6 +1,6 @@
 //! Context-only (evidence) answers: a provider session in a fresh empty directory with only the leased records.
 //!
-//! Ported from v1 `Worker._execute_evidence_answer` (`swarmhub/worker.py:1697-1801`) and `_archive_quote_echo`
+//! Ported from v1 `Worker._execute_evidence_answer` and `_archive_quote_echo`
 //! (`:370-385`). No Git is opened and no checkout is made: the lease must be live, assigned to this worker, opted in
 //! locally and carry the exact context its checksum names. The session runs with the strictest permission mode and
 //! the pinned isolation argv of the driver (no tools). A session that writes into its directory is rejected.

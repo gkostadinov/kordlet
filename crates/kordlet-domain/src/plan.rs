@@ -408,7 +408,7 @@ pub mod py {
         crate::entities::run::truthy(value)
     }
 
-    /// v1 `identifier` (`swarmhub/config.py:27-30`): `[A-Za-z0-9][A-Za-z0-9_.-]{0,95}`, else `Invalid <name>`.
+    /// v1 `identifier`: `[A-Za-z0-9][A-Za-z0-9_.-]{0,95}`, else `Invalid <name>`.
     pub fn identifier(value: Option<&Value>, name: &str) -> Result<String, Rejection> {
         match value {
             Some(Value::String(s)) if is_identifier(s) => Ok(s.clone()),

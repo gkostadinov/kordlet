@@ -1,4 +1,4 @@
-//! `GET /api/v1/stream`: server-sent events for the owner's live wall (`swarmhub/server.py:223-305`).
+//! `GET /api/v1/stream`: server-sent events for the owner's live wall.
 //!
 //! The frames are v1's: `hello {events_after, transcript_after, server_time}` first, then `events {events,
 //! events_after}`, `transcript {entries, transcript_after}` and `live {...}` (only when something that matters in

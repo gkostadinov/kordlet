@@ -1,11 +1,11 @@
 //! The v1 worker protocol client.
 //!
-//! Request rules of v1 `Worker._request` (`swarmhub/worker.py:545-577`): only `/api/v1/` paths without a query, a JSON
+//! Request rules of v1 `Worker._request`: only `/api/v1/` paths without a query, a JSON
 //! body, a bearer token, no redirects (a 3xx answer is a rejection), HTTPS unless the host is loopback or plain HTTP
 //! was allowed, a 35 s deadline, a body limit of 29 MiB and a JSON object as the answer. A rejection keeps only the
 //! controller's own short error text, redacted; never a URL, a body or a credential.
 //!
-//! One deliberate difference from v1 (`swarmhub/worker.py:2320-2356`): the `release` value of a heartbeat is reported
+//! One deliberate difference from v1: the `release` value of a heartbeat is reported
 //! ([`reported_release`]) and never acted on. A Rust worker updates only through signed manifests.
 
 use std::sync::Arc;

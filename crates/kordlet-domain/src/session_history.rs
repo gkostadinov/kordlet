@@ -1,5 +1,5 @@
 //! Session history: how the catalog of past agent conversations becomes read-only cards, and which workers may read
-//! which project's private history (`swarmhub/session_history.py`).
+//! which project's private history.
 //!
 //! Reading the private archive, its cursor and its schedule are the poller's (P1-20). It parses each listed item with
 //! [`metadata`], collects the sessions Kordlet itself ran with [`known_execution_sessions`], and submits each parsed
@@ -488,7 +488,7 @@ fn outcome(matched: bool, imported: bool) -> Decision {
     Decision::reply(Reply::V1(json!({"matched": matched, "imported": imported})))
 }
 
-/// `SessionHistory._import` and the match in front of it (`swarmhub/session_history.py:194-263`): one parsed archive
+/// `SessionHistory._import` and the match in front of it: one parsed archive
 /// session becomes, or refreshes, a read-only history card and its run.
 ///
 /// The session's directory must match exactly one project's history binding. A session Kordlet ran itself, one whose

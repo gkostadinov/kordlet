@@ -1,6 +1,6 @@
 //! The network policy: HTTPS or loopback only unless an endpoint allows plain HTTP.
 //!
-//! Ported from v1's address checks (`swarmhub/routing.py:51-56`, `swarmhub/__main__.py:26-37`): a URL is `http` or
+//! Ported from v1's address checks: a URL is `http` or
 //! `https`, has a host, carries no user name or password and no fragment, and plain HTTP goes only to a loopback
 //! host (`127.0.0.1`, `localhost`, `::1`) unless that endpoint was allowed by name (v1's `allow_http` and
 //! `allow_insecure_http`). Redirects are never followed and no proxy is used unless one is configured
@@ -13,7 +13,7 @@ use url::{Host, Url};
 use crate::body::DEFAULT_MAX_BODY;
 use crate::client::{NetError, PolicyViolation};
 
-/// The hosts v1 treats as trusted loopback (`swarmhub/routing.py:52`).
+/// The hosts v1 treats as trusted loopback.
 pub const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 
 /// A host, and optionally a port, that may be reached over plain HTTP.

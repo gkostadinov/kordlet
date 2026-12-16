@@ -1,6 +1,6 @@
 //! `kordlet.toml`: the strict configuration of the controller, and what every command that needs it shares.
 //!
-//! The file is trusted private configuration, like v1's `controller.json` (`swarmhub/config.py:43-96`), and refers to
+//! The file is trusted private configuration, like v1's `controller.json`, and refers to
 //! its secrets by path: [`Kordlet::load`] reads no secret, [`Kordlet::read_tokens`] and [`Kordlet::head_key`] read
 //! the files named in it, and only with a grant. The schema is strict. Every table and key is known, and an unknown
 //! one is an error that names its place (`projects.demo.merge_polcy`), so a typo never turns a safety setting off.
@@ -47,7 +47,7 @@ pub const SCHEMA: i64 = 1;
 /// The largest configuration file read.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
-/// v1's `identifier` (`swarmhub/config.py:29-32`): worker ids, brain names and project ids.
+/// v1's `identifier`: worker ids, brain names and project ids.
 pub fn identifier(value: &str) -> bool {
     let mut chars = value.chars();
     let Some(first) = chars.next() else { return false };
@@ -601,10 +601,10 @@ const PROJECT_KEYS: &[&str] = &[
     "workflow_effects",
 ];
 
-/// v1's stage names a project may route to a worker (`swarmhub/config.py:78`).
+/// v1's stage names a project may route to a worker.
 const STAGES: &[&str] = &["plan", "implement", "test", "review", "merge", "deploy", "answer"];
 
-/// v1's harnesses (`swarmhub/config.py:93`): what a project allows when it names none.
+/// v1's harnesses: what a project allows when it names none.
 const HARNESSES: &[&str] = &["codex", "claude"];
 
 /// Every harness a project may name: v1's, oh-my-pi (`omp`), Paseo (`paseo`) and Kordlet's API tool loop
@@ -817,7 +817,7 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
-/// v1's `commands` (`swarmhub/config.py:33-40`).
+/// v1's `commands`.
 fn check_commands(key: &str, value: &Value) -> Result<(), ConfigError> {
     let invalid = || bad(key, "must be an array of argument arrays");
     let list = value.as_array().filter(|l| l.len() <= 30).ok_or_else(invalid)?;
@@ -838,7 +838,7 @@ fn check_commands(key: &str, value: &Value) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// A project policy under v1's rules (`swarmhub/config.py:70-96`).
+/// A project policy under v1's rules.
 fn project(base: &Path, id: &str, table: &toml::Table) -> Result<Map<String, Value>, ConfigError> {
     let at = |key: &str| format!("projects.{id}.{key}");
     for key in table.keys() {

@@ -8,7 +8,7 @@
 //! is never replaced with another worker's head.
 //!
 //! Ported from `swarmhub/source_sync.py`, `swarmhub/managed_worker_projects.py` (the clone, ownership marker and
-//! status reasons) and `repo_identity` (`swarmhub/worker.py:64-90`).
+//! status reasons) and `repo_identity`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

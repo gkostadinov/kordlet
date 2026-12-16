@@ -9,7 +9,7 @@ use crate::entities::run::v1_entity;
 pub const KIND: EntityKind = EntityKind::new("project");
 
 v1_entity! {
-    /// One project policy (`swarmhub/config.py`, `swarmhub/projects.py`), with its id.
+    /// One project policy, with its id.
     pub struct Project [KIND] {
         id: String,
         name: String,

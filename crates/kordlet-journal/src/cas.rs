@@ -1,6 +1,6 @@
 //! The content-addressed store: `cas/sha256/ab/cd/<64 hex>` under the data directory, blobs up to 64 MiB.
 //!
-//! Ported from v1's artifact discipline (`swarmhub/controller.py:2933-2995`): a blob is written to a temporary file
+//! Ported from v1's artifact discipline: a blob is written to a temporary file
 //! created exclusively with mode 0600, synced, renamed into place, and the directory synced; a blob is trusted only
 //! after its hash is verified again on read. `put_link` adds an existing file by hard link (or a copy across
 //! filesystems) and verifies the stored bytes' hash before answering; it takes regular files only, never a symlink,

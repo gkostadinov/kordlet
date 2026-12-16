@@ -239,7 +239,7 @@ pub fn violations(turn: &ProviderScript, argv: &[String], stdin: &str) -> Vec<St
 /// Whether a turn answers one of the GitHub reads a controller caches in its own memory: a read-only `gh` stage (it
 /// forbids `--method`, so it can only answer a `gh api` GET) for a repository's branch list
 /// (`repos/<owner>/<repo>/branches?per_page=…`) or the repository itself (`repos/<owner>/<repo>`, its default branch).
-/// v1 keeps both for 30 s in `BoardManager.branches` (`swarmhub/board.py`), and so does the Rust controller
+/// v1 keeps both for 30 s in `BoardManager.branches`, and so does the Rust controller
 /// (`GitHubService::branches`). Every other read (a branch's head, a compare, the pull requests) is made afresh each
 /// time, so its turns stay in their scripted order.
 pub fn cached_observation(turn: &ProviderScript) -> bool {

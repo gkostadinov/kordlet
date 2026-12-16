@@ -110,7 +110,7 @@ pub struct RouterConfig {
 }
 
 impl RouterConfig {
-    /// The router's `__init__` (`swarmhub/routing.py:41-76`): the settings of the `router` section (else a legacy
+    /// The router's `__init__`: the settings of the `router` section (else a legacy
     /// section of the same shape, else the top level) with the options of the chosen endpoint merged in, and the
     /// endpoint checked. The text of an error never carries a value of the configuration.
     pub fn from_config(config: &DomainConfig) -> Result<RouterConfig, String> {
@@ -344,7 +344,7 @@ impl RouterService {
         with_latency(typed.answer(response.as_ref()), took(&self.clock))
     }
 
-    /// The router's `_call` (`swarmhub/routing.py:77-121`): the credential, the bounded body, and at most one retry.
+    /// The router's `_call`: the credential, the bounded body, and at most one retry.
     /// `None` for any failure.
     async fn call(&self, config: &RouterConfig, payload: &Value) -> Option<Value> {
         let secret = match &config.key {

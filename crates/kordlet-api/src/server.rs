@@ -1,12 +1,12 @@
 //! Assembling and serving the HTTP application.
 //!
 //! [`routes`] merges every route module of this crate; [`app`] adds the routers the binary hands in (the v1 facade
-//! of the compatibility crate), v1's origin check on every request (`swarmhub/server.py:91-96`), v1's security
+//! of the compatibility crate), v1's origin check on every request, v1's security
 //! headers on every reply, the v2 mutation headers on every `/api/v2/` mutation ([`check_v2_mutation`]), and v1's
 //! answer for anything unrouted: the caller must still authenticate, then gets 404
-//! `Unknown route` (`swarmhub/server.py:331-335`). [`serve`] runs it on the public listener and on the optional TLS
+//! `Unknown route`. [`serve`] runs it on the public listener and on the optional TLS
 //! worker listener; both come from `kordlet_net::listen`, so this crate binds nothing itself. [`V1Json`] reads a
-//! request body under v1's rules (`swarmhub/server.py:135-153`).
+//! request body under v1's rules.
 
 use std::future::Future;
 
@@ -36,7 +36,7 @@ pub fn routes() -> Router<AppState> {
 /// any API path, then 404 `Unknown route`.
 async fn unrouted(caller: Identity, uri: http::Uri) -> ApiError {
     // v1 sends a worker credential to the worker routes only; any other `/api/v1/` path is behind the controller gate,
-    // which refuses it before it looks for a route (`swarmhub/server.py:578`).
+    // which refuses it before it looks for a route.
     let path = uri.path();
     if caller.role == crate::auth::identity::Role::Worker
         && path.starts_with("/api/v1/")

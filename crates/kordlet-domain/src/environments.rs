@@ -1,4 +1,4 @@
-//! Named deployment environments, deploy approvals and deployments (`swarmhub/environments.py`).
+//! Named deployment environments, deploy approvals and deployments.
 //!
 //! Staging deploys automatically once verified work is done. Production waits for the owner's approval unless the
 //! owner asked for it directly, or the project sets `approval: false` for it; every other environment needs no
@@ -365,7 +365,7 @@ fn start_in(work: &mut Work<'_, '_>, seams: &Seams, run_id: &str, name: &str, ac
     Ok(job)
 }
 
-/// v1 `environments.start` (`swarmhub/environments.py:77-87`): queue a deploy of the exact verified commit.
+/// v1 `environments.start`: queue a deploy of the exact verified commit.
 pub fn start(ctx: &mut Ctx<'_>, run: &Run, name: &str, actor: &str) -> Result<Vec<NewEvent>, Rejection> {
     start_with(ctx, run, name, actor, &SEAMS)
 }
@@ -522,7 +522,7 @@ pub fn request_approval_with(
     Ok((work.events, answer))
 }
 
-/// v1 `environments.decide` (`swarmhub/environments.py:109-140`): the owner approves or rejects a pending deploy.
+/// v1 `environments.decide`: the owner approves or rejects a pending deploy.
 /// An approval deploys only the head it was requested for; a decided approval answers as it is.
 pub fn decide(
     ctx: &mut Ctx<'_>,
@@ -624,7 +624,7 @@ pub fn decide_with(
     Ok(out)
 }
 
-/// v1 `environments.after_completion` (`swarmhub/environments.py:143-153`): verified work deploys to the project's
+/// v1 `environments.after_completion`: verified work deploys to the project's
 /// automatic environment (normally staging) as soon as its task is Done.
 ///
 /// Caller contract: the run is read from `ctx.view` first, and the argument is only a fallback when the view has no

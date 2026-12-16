@@ -6,7 +6,7 @@
 //! * A node row becomes a `node` document; only the credential's SHA-256 is stored, as in v1.
 //! * Node permission settings become explicit bypass enrollments: for every enrolled, unrevoked node the effective
 //!   permission mode of each harness is computed as v1's `effective_profile` does (`swarmhub/execution_settings.py`
-//!   `_defaults` and `effective_profile`): the built-in default (`swarmhub/worker_modes.py`), overlaid by the
+//!   `_defaults` and `effective_profile`): the built-in default, overlaid by the
 //!   `execution_defaults` setting, overlaid by the node's `execution_profiles` override; a `null` mode at either
 //!   level means the built-in default, as v1's `validate_permission_mode` reads it. Every mode that skips the
 //!   harness's own permission checks becomes an enrollment, stored in the journal setting [`BYPASS_KEY`] and
@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use crate::import::events::Op;
 use crate::manifest::{ImportError, RowOps, Split, Typed, V1Row, hash_form};
 
-/// `workers(id, data)` (`swarmhub/store.py:39`).
+/// `workers(id, data)`.
 pub const WORKERS: Typed = Typed {
     table: "workers",
     kind: kordlet_domain::entities::worker::KIND,
@@ -34,7 +34,7 @@ pub const WORKERS: Typed = Typed {
     volatile: &["last_seen"],
 };
 
-/// `nodes(id, data)` (`swarmhub/store.py:40`).
+/// `nodes(id, data)`.
 pub const NODES: Typed = Typed {
     table: "nodes",
     kind: kordlet_domain::entities::node::KIND,
@@ -54,7 +54,7 @@ pub const REGISTERED_ROWS_PER_BLOB: u64 = 10_000;
 /// The setting with the bypass enrollments of the last import or sweep: a list of [`BypassEnrollment`].
 pub const BYPASS_KEY: &str = "v1.import.bypass_enrollments";
 
-/// v1's default permission mode per harness (`swarmhub/worker_modes.py:7`).
+/// v1's default permission mode per harness.
 pub const DEFAULT_MODES: &[(&str, &str)] = &[("codex", "full_access"), ("claude", "bypass_permissions")];
 /// Modes that skip the harness's own permission checks.
 pub const BYPASS_MODES: &[&str] = &["full_access", "bypass_permissions"];

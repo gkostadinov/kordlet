@@ -1,6 +1,6 @@
 //! The v1 result classifier: a v1 job result as a typed failure code or a gate result.
 //!
-//! [`v1_signature`] is v1's `recovery.classify_failure` (`swarmhub/recovery.py:75-137`), ported exactly, including
+//! [`v1_signature`] is v1's `recovery.classify_failure`, ported exactly, including
 //! its fingerprint; a differential property test compares it with v1. [`structured`] is v1's `controller.structured`
 //! (`swarmhub/controller.py:49-82`), which reads a plan or review verdict object from a result. [`classify_v1_job`]
 //! turns the signature into a [`Classified`]:
@@ -13,7 +13,7 @@
 //!   review whose evidence v1 rejected (`Invalid worker evidence:`) is an integrity failure;
 //! * every other signature maps through `kordlet_types::failure` (v1 reasons, then v1 provider codes), and a reason
 //!   with no better code is refined from the diagnostic texts the way v1's `attention.cause`
-//!   (`swarmhub/attention.py:25-96`) and the adapters' diagnostic categories (`swarmhub/adapters.py:67-105`) read
+//!   and the adapters' diagnostic categories read
 //!   them. No text goes into a code's parameters, only v1's own codes.
 
 use kordlet_types::failure::{V1Outcome, classify_v1_reason, from_v1_provider_code, from_v1_reason};
@@ -658,11 +658,11 @@ fn unclassified(code: &FailureCode) -> bool {
 /// A review step v1 stopped because its reviewer asked for changes.
 ///
 /// v1 overwrites a rejected review's result with `{ok: false, summary: <the verdict's summary>}` and keeps the other
-/// fields (`swarmhub/controller.py:1402-1403`): no `error`, no verdict object, no `data.failure`. An unreadable verdict
+/// fields: no `error`, no verdict object, no `data.failure`. An unreadable verdict
 /// always carries `error: review_verdict_unreadable` (`controller.py:1398-1400`), a worker's own failure carries an
 /// `error` or a `data.failure`, and evidence v1 rejected has a summary starting `Invalid worker evidence:`
 /// (`controller.py:1411-1413`), which [`v1_signature`] reads as integrity. v1's `attention.cause` reads every other
-/// stopped review as findings (`swarmhub/attention.py:90-93`). A result still holding a verdict object (one v1 had not
+/// stopped review as findings. A result still holding a verdict object (one v1 had not
 /// processed) is findings only when the verdict is `approved: false`.
 fn review_rejection(stage: &str, result: &Map<String, Value>) -> Option<Classified> {
     if stage != "review" || result.get("ok") != Some(&Value::Bool(false)) || result.contains_key("error") {

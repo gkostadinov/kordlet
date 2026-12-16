@@ -38,7 +38,7 @@ pub enum Cmd {
     SetExecutionDefaults { body: Map<String, Value> },
     /// `POST /api/v1/nodes/<id>/permissions`.
     SetNodeProfile { node_id: String, body: Map<String, Value> },
-    /// `POST /api/v1/jobs/<id>/steer` (`swarmhub/live.py:169-196`): a steering message to a running step.
+    /// `POST /api/v1/jobs/<id>/steer`: a steering message to a running step.
     Steer { job_id: String, body: Map<String, Value> },
 }
 

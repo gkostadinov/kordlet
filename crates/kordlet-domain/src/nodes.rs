@@ -1,5 +1,5 @@
 //! Node enrollment, draining and revocation, the machines' own reports (account limits, GitHub branches) and the
-//! node listing (`swarmhub/management.py`).
+//! node listing.
 //!
 //! The credential never enters the domain. v1 mints the token inside `enroll_node` and writes it to a private file;
 //! here the facade mints it, writes the file and hands the decider only the sha256 of the token under

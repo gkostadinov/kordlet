@@ -1,4 +1,4 @@
-//! Failure classification: v1's `classify_failure` (`swarmhub/recovery.py:75-137`), and the Python value semantics
+//! Failure classification: v1's `classify_failure`, and the Python value semantics
 //! the recovery policy relies on.
 //!
 //! v1's recovery policy reads JSON documents with Python's rules: `1 == 1.0 == True`, `in` on a string is a substring

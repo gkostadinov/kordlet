@@ -5,7 +5,7 @@
 //! the installed npm's own `semver` over JSON data on stdin, never over code. Python constraints are evaluated here.
 //! A ready result only changes the per-job environment (`PATH`) and the argv of known tools.
 //!
-//! Ported from `swarmhub/runtime_preflight.py:1-673` and `_prepare_runtime` (`swarmhub/worker.py:1325-1343`).
+//! Ported from `swarmhub/runtime_preflight.py:1-673` and `_prepare_runtime`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

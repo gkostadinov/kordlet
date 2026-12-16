@@ -5,7 +5,7 @@
 //! shape. Every flow checks the simulator's built-in invariants after each step and the journal replay at the end.
 //!
 //! The clock is the controller's in parity mode: `System::Tick` every 2 s of simulated time ([`EngineFlow::pass`]),
-//! which is what v1's clock thread does (`swarmhub/server.py:768-781`). The domain's `react` emits nothing in parity
+//! which is what v1's clock thread does. The domain's `react` emits nothing in parity
 //! mode, so nothing else drives the controller.
 //!
 //! The incidents:

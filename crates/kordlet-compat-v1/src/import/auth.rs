@@ -1,4 +1,4 @@
-//! v1 sign-in tables: `auth_credentials`, `auth_challenges`, `auth_sessions`, `auth_meta` (`swarmhub/auth.py:63-68`).
+//! v1 sign-in tables: `auth_credentials`, `auth_challenges`, `auth_sessions`, `auth_meta`.
 //!
 //! Passkeys keep their COSE key and sign count as stored, sessions their token hash and expiry, so the owner stays
 //! signed in across the flip (`ARCHITECTURE.md` 11.3). Until the API's identity store (P1-15) gives them a typed

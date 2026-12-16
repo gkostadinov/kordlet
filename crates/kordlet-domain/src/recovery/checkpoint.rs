@@ -1,4 +1,4 @@
-//! Verified source checkpoints: v1's `_checkpoint` (`swarmhub/recovery.py:176-203`), which picks the one exact
+//! Verified source checkpoints: v1's `_checkpoint`, which picks the one exact
 //! checkpoint a code repair may start from, and the controller's `_recovery_points` and `_recovery_verify_bundle`
 //! (`controller.py:1598-1641`), which build those checkpoints from step receipts and artifact metadata.
 

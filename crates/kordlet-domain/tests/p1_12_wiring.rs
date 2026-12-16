@@ -302,7 +302,7 @@ fn completed_parent() -> (Driver, String) {
 }
 
 /// Parity mode: `react` submits nothing after any commit of a whole run, so v1's clock thread duties all come from
-/// the clock's `System::Tick` every 2 s (`swarmhub/server.py:768-781`), which `drain` submits.
+/// the clock's `System::Tick` every 2 s, which `drain` submits.
 #[test]
 fn parity_mode_react_submits_nothing_over_a_whole_run() {
     let (d, _) = completed_parent();

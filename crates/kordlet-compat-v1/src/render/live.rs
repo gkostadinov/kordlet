@@ -1,4 +1,4 @@
-//! v1's live agent feed as the `/api/v1` facade renders it (`swarmhub/live.py`): readable one-line descriptions of
+//! v1's live agent feed as the `/api/v1` facade renders it: readable one-line descriptions of
 //! transcript entries, the job views and the `live` payload, the instant replies to progress questions, the
 //! workspace facts an answer agent gets, and the markdown export.
 //!

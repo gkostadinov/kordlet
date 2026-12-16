@@ -6,7 +6,7 @@
 //!   holds; for a job with a live lease the plaintext goes to the token vault (`crate::tokens`) so its worker keeps
 //!   working after the flip, and the lease row (`lease_state`) gets the raw SHA-256. A live lease is a `running` job
 //!   with a token, or a `cancelled` one that still has its `worker_id` and token: v1's owner cancel
-//!   (`swarmhub/controller.py:2551-2552`) keeps both, and v1 still accepts that worker's heartbeat (answering
+//!   keeps both, and v1 still accepts that worker's heartbeat (answering
 //!   `cancelled: true`) and completion (`_lease(allow_cancelled=True)`, `controller.py:445-453`). Every other job
 //!   (finished, or queued without a lease) keeps only the hash, its lease row is removed and its tokens leave the
 //!   vault. v1's idempotent-completion check (`controller.py:1324`) compares a finished job's stored token with the
@@ -28,7 +28,7 @@ use serde_json::{Map, Value};
 use crate::import::events::Op;
 use crate::manifest::{RowOps, Split, Typed, V1Row};
 
-/// `jobs(id, run_id, status, data)` (`swarmhub/store.py:37`).
+/// `jobs(id, run_id, status, data)`.
 pub const JOBS: Typed = Typed {
     table: "jobs",
     kind: kordlet_domain::entities::step::KIND,

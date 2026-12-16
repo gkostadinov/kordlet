@@ -1,6 +1,6 @@
 //! `transcript.db`: live transcript entries with v1's keys, on their own writer thread with `synchronous=NORMAL`.
 //!
-//! Rows are keyed by `(job_id, entry_id)` as in v1 (`swarmhub/store.py:105-117`). Writing an entry again replaces
+//! Rows are keyed by `(job_id, entry_id)` as in v1. Writing an entry again replaces
 //! it and moves it to the newest position, as v1's upsert does. Each row has `seq`, the v2 cursor, and `v1_seq`, the
 //! cursor v1 clients hold: imported rows keep their v1 sequence and new rows continue after the highest one, so a
 //! `transcript_after` cursor held by a v1 client stays valid. Writes from many callers share a transaction (group
