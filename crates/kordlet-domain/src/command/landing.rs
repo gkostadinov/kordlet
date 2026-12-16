@@ -349,11 +349,6 @@ pub fn holds(view: &dyn View, flags: &Flags, step: &Step) -> bool {
     if !flags.on(Flag::LandingTrain) || step.stage() != "merge" {
         return false;
     }
-    // IDEAS-01: a finish run's merge step that only turns GitHub's auto-merge off changes no branch, so it never
-    // waits its turn on the target's train.
-    if crate::idea_finish::is_disable_followup(&step.to_v1()) {
-        return false;
-    }
     let waiting = |e: &LandingEntry| {
         !e.state.is_final()
             && !e.state.is_critical()

@@ -14,8 +14,9 @@
 //!
 //! A card of an idea lands in its idea branch (IDEAS-01, `publish_mode` `idea_branch`): no pull request, the branch is
 //! created, fast-forwarded or merged onto, and GitHub must show the result. The idea's finish step (`idea_pull_request`)
-//! pushes the idea branch and opens its one pull request. An idea branch is never a default, merge or source branch of
-//! either enrollment; it is a working branch like a run's own source branch.
+//! pushes the idea branch, opens its one pull request and, when the idea's auto-merge is on, merges it itself once its
+//! checks passed; GitHub's own auto-merge is never turned on. An idea branch is never a default, merge or source branch
+//! of either enrollment; it is a working branch like a run's own source branch.
 //!
 //! Ported from `swarmhub/worker.py:1396-1452` (enrollment checks), `:1463-1516` and `:1517-1590` (the helper's
 //! environment, the receipts and their independent confirmation) and `:1617-1650` (`_destination_moved`).
@@ -42,9 +43,9 @@ use kordlet_targets::forge::github::{
     Forge, Gh, GitHubForge, GitHubReader, MergeBlocked, ReadError, branch_name, quote,
 };
 use kordlet_targets::forge::merge::{
-    DISABLE_FOLLOWUP, Evidence, IDEA_FOLLOWUP_ENV, IDEA_HEAD_ENV, IDEA_LEASE_ENV, MOVED_RECEIPT, MergeSpec,
-    OCCUPIED_RECEIPT, PR_AUTO_MERGE_ENV, PR_BODY_ENV, PR_TITLE_ENV, PUBLISH_MODE_ENV, PULL_REQUEST_ONLY, Publication,
-    PublishOptions, RESULT_RECEIPT, RUN_SOURCE_PREFIX, SOURCE_BRANCH_ENV, idea_branch_ok, source_branch_ok,
+    Evidence, IDEA_HEAD_ENV, IDEA_LEASE_ENV, MOVED_RECEIPT, MergeSpec, OCCUPIED_RECEIPT, PR_AUTO_MERGE_ENV,
+    PR_BODY_ENV, PR_TITLE_ENV, PUBLISH_MODE_ENV, PULL_REQUEST_ONLY, Publication, PublishOptions, RESULT_RECEIPT,
+    RUN_SOURCE_PREFIX, SOURCE_BRANCH_ENV, idea_branch_ok, source_branch_ok,
 };
 use kordlet_types::link::{IDEA_MERGE_METHOD, PUBLISH_IDEA_BRANCH, PUBLISH_IDEA_PULL_REQUEST};
 use serde_json::{Map, Value, json};
@@ -216,13 +217,12 @@ pub struct IdeaPlan {
     /// The finish pull request's title and description (empty for `idea_branch`).
     pub title: String,
     pub body: String,
+    /// Merge the finish pull request once its checks passed.
     pub auto_merge: bool,
     /// The idea branch head the finish push may replace.
     pub lease: Option<String>,
     /// The idea branch head the controller recorded for a landing (`None` before the first card lands).
     pub recorded: Option<String>,
-    /// The finish follow-up that only turns GitHub's auto-merge off.
-    pub disable_only: bool,
 }
 
 impl Plan {
@@ -329,16 +329,12 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
             .is_some_and(|b| b.iter().any(|x| x.as_str() == Some(target)))
     };
     // An idea branch is a working branch: never a default, merge or source branch of either enrollment, and one of
-    // the project's live idea branches the controller sent with the step. Only the follow-up of a finish step that
-    // turns GitHub's auto-merge off (it pushes and merges nothing) is sent its idea's branch once the idea closed.
-    let turning_off = idea_mode == Some(PUBLISH_IDEA_PULL_REQUEST)
-        && !auto_merge
-        && text(job, "idea_followup") == Some("disable_auto_merge");
+    // the project's live idea branches the controller sent with the step.
     let live_ideas = remote.get("idea_branches").and_then(Value::as_object);
     let listed = |name: &str| {
         live_ideas
             .and_then(|ideas| ideas.get(name))
-            .is_some_and(|entry| turning_off || !matches!(text(entry, "status"), Some("closed" | "merged")))
+            .is_some_and(|entry| !matches!(text(entry, "status"), Some("closed" | "merged")))
     };
     let idea_branch = |name: &str| {
         idea_branch_ok(name)
@@ -440,15 +436,6 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
                     ));
                 }
             };
-            let disable_only = match job.get("idea_followup") {
-                None | Some(Value::Null) => false,
-                Some(Value::String(f))
-                    if f == "disable_auto_merge" && mode == PUBLISH_IDEA_PULL_REQUEST && !auto_merge =>
-                {
-                    true
-                }
-                Some(_) => return Err(Refusal::new("Unknown idea follow-up")),
-            };
             let idea = IdeaPlan {
                 mode,
                 title: text(request, "title").unwrap_or_default().to_string(),
@@ -456,7 +443,6 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
                 auto_merge,
                 lease,
                 recorded,
-                disable_only,
             };
             if mode == PUBLISH_IDEA_PULL_REQUEST && (idea.title.trim().is_empty() || idea.body.trim().is_empty()) {
                 return Err(Refusal::new("An idea pull request needs its title and description"));
@@ -530,9 +516,6 @@ fn helper_env(job: &Value, local: &Value, plan: &Plan, evidence: &Path) -> BTree
             put(PR_BODY_ENV, idea.body.clone());
             put(PR_AUTO_MERGE_ENV, if idea.auto_merge { "1" } else { "0" }.to_string());
             put(IDEA_LEASE_ENV, idea.lease.clone().unwrap_or_default());
-            if idea.disable_only {
-                put(IDEA_FOLLOWUP_ENV, "disable".to_string());
-            }
         } else {
             put(IDEA_HEAD_ENV, idea.recorded.clone().unwrap_or_default());
         }
@@ -779,38 +762,6 @@ fn idea_receipt(plan: &Plan, job: &Value, reader: &GitHubReader, receipt: Value)
                 plan.target
             )
         }
-        // The follow-up that only turns GitHub's auto-merge off: GitHub shows the idea branch's pull request in that
-        // state, with its auto-merge off, or no pull request from the branch at all.
-        (PUBLISH_IDEA_PULL_REQUEST, PUBLISH_IDEA_PULL_REQUEST) if text(&receipt, "followup").is_some() => {
-            if !idea.disable_only || text(&receipt, "followup") != Some(DISABLE_FOLLOWUP) {
-                return Err(invalid());
-            }
-            let source = plan.source_branch(job);
-            let state = text(&receipt, "state").unwrap_or_default().to_string();
-            let verified = match state.as_str() {
-                "none" => reader.no_idea_pull_request(&plan.target, &source),
-                _ => {
-                    let number = receipt.get("pr_number").and_then(Value::as_u64).unwrap_or(0);
-                    reader.idea_pull_request_state(number, &plan.target, &source)
-                }
-            }
-            .map_err(read_error)?;
-            if verified.get("state") != receipt.get("state") || verified.get("auto_merge") != Some(&json!(false)) {
-                return Err(Refusal::integrity(
-                    "GitHub does not show the idea's pull request as the receipt says; inspect publication",
-                    "reference_mismatch",
-                ));
-            }
-            merge_into(&mut checked, verified);
-            match state.as_str() {
-                "none" => format!("The idea branch {source} has no pull request into {}.", plan.target),
-                "open" => format!(
-                    "GitHub's auto-merge of pull request #{} from {source} is off.",
-                    py_number(&receipt)
-                ),
-                other => format!("Pull request #{} from {source} is {other}.", py_number(&receipt)),
-            }
-        }
         (PUBLISH_IDEA_PULL_REQUEST, PUBLISH_IDEA_PULL_REQUEST) => {
             let number = receipt.get("pr_number").and_then(Value::as_u64).unwrap_or(0);
             let source = plan.source_branch(job);
@@ -833,10 +784,6 @@ fn idea_receipt(plan: &Plan, job: &Value, reader: &GitHubReader, receipt: Value)
         None,
         json!({"commands": [merge_command_record(plan, 0, None)], "merge": checked}),
     ))
-}
-
-fn py_number(receipt: &Value) -> u64 {
-    receipt.get("pr_number").and_then(Value::as_u64).unwrap_or(0)
 }
 
 fn merge_into(merged: &mut Value, verified: Value) {
@@ -883,8 +830,8 @@ fn blocked_result(
 }
 
 /// IDEAS-01: a finish publication that stopped reports the idea branch's open pull request into the destination as
-/// GitHub shows it to the worker's own read credential (`data.idea_pull_request`), so the controller knows whether
-/// GitHub's auto-merge may still be on although nothing was confirmed.
+/// GitHub shows it to the worker's own read credential (`data.idea_pull_request`), so the controller records the pull
+/// request it may have opened before it stopped and follows it.
 fn idea_pull_request(plan: &Plan, job: &Value, reader: &GitHubReader, repo: &str, out: &mut JobResult) {
     if !plan.idea.as_ref().is_some_and(|i| i.mode == PUBLISH_IDEA_PULL_REQUEST) {
         return;
@@ -912,8 +859,7 @@ fn idea_pull_request(plan: &Plan, job: &Value, reader: &GitHubReader, repo: &str
     if let Some(Value::Object(data)) = out.extra.get_mut("data") {
         data.insert(
             "idea_pull_request".into(),
-            json!({"pr_number": number, "pr_url": shown.get("pr_url"), "state": "open",
-                   "auto_merge": shown.get("auto_merge").cloned().unwrap_or(json!(true)), "source_branch": source,
+            json!({"pr_number": number, "pr_url": shown.get("pr_url"), "state": "open", "source_branch": source,
                    "target_branch": plan.target, "verified_via": "github_api"}),
         );
     }
@@ -1563,20 +1509,11 @@ mod tests {
             .contains("title")
         );
         assert!(refused(&finish("main", json!({"idea_lease": "nope"})), &local()).contains("lease"));
-        // IDEAS-FIX-01 (2): the follow-up that only turns GitHub's auto-merge off never asks for it.
-        let disable = json!({"idea_followup": "disable_auto_merge"});
-        assert!(refused(&finish("main", disable.clone()), &local()).contains("follow-up"));
-        let mut off = finish("main", disable);
-        off["pr_auto_merge"] = json!(false);
-        let plan = enforce(&off, &local()).expect("turning off");
-        let env = helper_env(&off, &local(), &plan, Path::new("/evidence"));
-        assert_eq!(env.get(IDEA_FOLLOWUP_ENV).map(String::as_str), Some("disable"));
     }
 
-    // IDEAS-FIX-02 (1): a closed or merged idea's branch, which the controller sends only with the follow-up that
-    // turns GitHub's auto-merge off, takes that follow-up and nothing else: no landing, no finish publication.
+    // IDEAS-FIX-02 (1): a closed or merged idea's branch takes no publication: no landing, no finish publication.
     #[test]
-    fn a_closed_ideas_branch_takes_only_the_follow_up_that_turns_auto_merge_off() {
+    fn a_closed_or_merged_ideas_branch_takes_no_publication() {
         let (head, base) = ("a".repeat(40), "b".repeat(40));
         let entry = |status: &str| {
             json!({"kordlet/add-login": {"draft_id": "draft-1", "target_branch": "main", "head": base,
@@ -1599,9 +1536,6 @@ mod tests {
         };
         let refused = |job: &Value| enforce(job, &local()).expect_err("refused").text;
         for status in ["closed", "merged"] {
-            let off = finish(status, json!({"idea_followup": "disable_auto_merge"}));
-            let plan = enforce(&off, &local()).expect("the follow-up");
-            assert!(plan.idea.as_ref().is_some_and(|i| i.disable_only), "{status}");
             assert!(
                 refused(&finish(status, json!({}))).contains("source branch"),
                 "{status}"
@@ -1738,12 +1672,8 @@ mod tests {
         );
         assert_eq!(proof["pr_url"], "https://github.com/acme/demo/pull/1");
         assert_eq!(forge.state()["repos"][REPO]["pulls"][0]["title"], "Add login");
-        // IDEAS-FIX-01 (3): the worker's own merge (no auto-merge on the repository) finds the destination moved
-        // past what the tested head contains: nothing merges, and the moved destination is reported although the
-        // idea's own pull request is open.
-        forge
-            .patch(&json!({"repos": {REPO: {"allow_auto_merge": false}}}))
-            .expect("patched");
+        // IDEAS-FIX-01 (3): the worker's own merge finds the destination moved past what the tested head contains:
+        // nothing merges, and the moved destination is reported although the idea's own pull request is open.
         let at = repo.path();
         vcs(at, &["checkout", "-q", "--detach", &base]);
         std::fs::write(at.join("d.txt"), "four").expect("write");
@@ -1755,11 +1685,7 @@ mod tests {
         let mut auto = finish_spec;
         auto["pr_auto_merge"] = json!(true);
         auto["project_config"]["merge_branches"] = json!(["main", "release"]);
-        let moved = execute(
-            &host,
-            &Job::from_claim(auto.clone()).expect("a claimed job"),
-            &|_, _| {},
-        );
+        let moved = execute(&host, &Job::from_claim(auto).expect("a claimed job"), &|_, _| {});
         assert!(!moved.ok);
         assert_eq!(moved.extra["error"], "destination_changed", "{}", moved.summary);
         assert_eq!(moved.extra["data"]["destination"]["target_head"], json!(main));
@@ -1770,50 +1696,13 @@ mod tests {
         // IDEAS-FIX-03 (2): the stopped publication reports the idea's open pull request as GitHub shows it.
         let shown = &moved.extra["data"]["idea_pull_request"];
         assert_eq!(
-            (
-                &shown["pr_number"],
-                &shown["state"],
-                &shown["auto_merge"],
-                &shown["verified_via"]
-            ),
-            (&json!(1), &json!("open"), &json!(false), &json!("github_api"))
+            (&shown["pr_number"], &shown["state"], &shown["verified_via"]),
+            (&json!(1), &json!("open"), &json!("github_api"))
         );
-        // IDEAS-FIX-03 (3a): the follow-up that only turns GitHub's auto-merge off reports the pull request open with
-        // it off, and once GitHub merged it, merged; the worker confirms each with its own read.
-        let mut off = auto.clone();
-        off["pr_auto_merge"] = json!(false);
-        off["idea_followup"] = json!("disable_auto_merge");
-        let turned = execute(&host, &Job::from_claim(off.clone()).expect("a claimed job"), &|_, _| {});
-        assert!(turned.ok, "{}", turned.summary);
-        let proof = &turned.extra["data"]["merge"];
-        assert_eq!(
-            (
-                &proof["state"],
-                &proof["auto_merge"],
-                &proof["followup"],
-                &proof["verified_via"]
-            ),
-            (
-                &json!("open"),
-                &json!(false),
-                &json!("disable_auto_merge"),
-                &json!("github_api")
-            )
-        );
-        let mut pulls = forge.state()["repos"][REPO]["pulls"].clone();
-        pulls[0]["merged"] = json!(true);
-        pulls[0]["state"] = json!("closed");
-        forge
-            .patch(&json!({"repos": {REPO: {"pulls": pulls}}}))
-            .expect("patched");
-        let merged = execute(&host, &Job::from_claim(off).expect("a claimed job"), &|_, _| {});
-        assert!(merged.ok, "{}", merged.summary);
-        assert_eq!(
-            (
-                &merged.extra["data"]["merge"]["state"],
-                &merged.extra["data"]["merge"]["merged"]
-            ),
-            (&json!("merged"), &json!(true))
+        assert!(shown.get("auto_merge").is_none());
+        assert!(
+            !forge.requests().iter().any(|r| r.path.contains("graphql")),
+            "GitHub's auto-merge is never asked for"
         );
     }
 }

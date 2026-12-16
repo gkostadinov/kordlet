@@ -2399,8 +2399,7 @@ pub fn check_evidence(
         // IDEAS-01: a card of an idea lands in the branch of its own live idea (pushed as is, also creating it, or
         // merged onto it); the finish run's pull request is merged, or open from the idea branch at the tested head.
         // A finish receipt is taken also once its idea closed or merged (a publication that was running when the
-        // owner abandoned the idea, the follow-up that only turns GitHub's auto-merge off): `finish_result` records
-        // what GitHub showed and publishes nothing more.
+        // owner abandoned the idea): `finish_result` records what GitHub showed and publishes nothing more.
         let merge = data.get("merge").cloned().unwrap_or(json!({}));
         let enabled = py::truthy(gv(&p, "merge_enabled")) || py::truthy(gv(&p, "auto_merge"));
         let head = if leased_on {
@@ -2422,12 +2421,8 @@ pub fn check_evidence(
                     && gv(&merge, "head") == &head
                     && merge_proof_verified(&p, &merge);
                 let idea = Value::Object(i.doc.clone());
-                // The follow-up that only turns GitHub's auto-merge off reports the pull request in any state.
-                let turned_off = crate::idea_finish::is_disable_followup(&job_value)
-                    && crate::idea_finish::disable_proof(&p, &idea, &merge, target, text(&head)).is_some();
                 i.target() == target
                     && (merged
-                        || turned_off
                         || crate::idea_finish::idea_pull_request_proof_ok(&p, &idea, &merge, target, text(&head)))
             })
         };

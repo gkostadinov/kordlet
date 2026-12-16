@@ -400,16 +400,10 @@ pub fn authority_with(
         // IDEAS-01: a card of an idea lands only in the branch of its own live idea.
         merges && crate::idea_finish::of_run(view, &r).is_some_and(|i| target.as_str() == Some(i.branch()))
     } else if idea_pull_request(&r) {
-        // IDEAS-01: the finish run opens its pull request from its idea branch into the idea's target; one GitHub
-        // merges on its own must go into an enrolled merge branch.
+        // IDEAS-01: the finish run opens its pull request from its idea branch into the idea's target; one Kordlet
+        // merges must go into an enrolled merge branch.
         let auto_merge = get(&job, "pr_auto_merge") == Some(&Value::Bool(true));
-        // Only the turning off of GitHub's auto-merge reaches the pull request of an idea that is no longer live.
-        let disable_only = text(&job, crate::idea_finish::FOLLOWUP_KEY) == Some(crate::idea_finish::FOLLOWUP_DISABLE);
-        let found = if disable_only {
-            crate::idea_finish::finish_lineage(view, &r).filter(|_| !auto_merge)
-        } else {
-            crate::idea_finish::finish_of_run(view, &r)
-        };
+        let found = crate::idea_finish::finish_of_run(view, &r);
         merges
             && found.is_some_and(|i| target.as_str() == Some(i.target()) && source_branch(&r) == i.branch())
             && (!auto_merge || py_in_key(&target, &p, "merge_branches").map_err(|_| outside())?)

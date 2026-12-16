@@ -28,9 +28,9 @@ use super::ci_diag::{
     log_windows, safe_excerpt, take_chars,
 };
 use super::merge::{
-    CI_FAILED_RECEIPT, DISABLE_FOLLOWUP, Evidence, IdeaPublication, MOVED_RECEIPT, MergeReceipt, MergeSpec,
-    OCCUPIED_RECEIPT, PROGRESS_RECEIPT, PULL_REQUEST_ONLY, PendingPublication, Publication, PublishOptions,
-    PullRequestReceipt, RESULT_RECEIPT, repo_ok,
+    CI_FAILED_RECEIPT, Evidence, IdeaPublication, MOVED_RECEIPT, MergeReceipt, MergeSpec, OCCUPIED_RECEIPT,
+    PROGRESS_RECEIPT, PULL_REQUEST_ONLY, PendingPublication, Publication, PublishOptions, PullRequestReceipt,
+    RESULT_RECEIPT, repo_ok,
 };
 use crate::worktree::checkout::is_revision;
 
@@ -289,27 +289,6 @@ impl Gh {
     /// IDEAS-01: fetches one ref of the repository into the checkout, with the same credential rules as a push.
     fn fetch(&self, repo: &str, refspec: &str) -> Result<(), MergeBlocked> {
         self.remote(repo, "fetch", refspec, None)
-    }
-
-    /// IDEAS-01: one GitHub GraphQL request (`gh api graphql --input -`); its answer, errors included.
-    pub fn graphql(&self, body: &Value) -> Result<Value, MergeBlocked> {
-        let argv = Gh::argv(&[
-            &self.program,
-            "api",
-            "--hostname",
-            "github.com",
-            "--method",
-            "POST",
-            "graphql",
-            "--input",
-            "-",
-        ]);
-        let stdin = serde_json::to_vec(body).unwrap_or_default();
-        let raw = self.exec_raw(argv, Some(stdin), Gh::caps(BOUND, LongLines::Kill), DEADLINE, &self.cwd)?;
-        if raw.timed_out || raw.truncated {
-            return Err(blocked(UNCERTAIN));
-        }
-        serde_json::from_slice(&raw.stdout).map_err(|_| blocked("GitHub returned an invalid response"))
     }
 
     fn remote(&self, repo: &str, verb: &str, refspec: &str, lease: Option<&str>) -> Result<(), MergeBlocked> {
@@ -1190,123 +1169,14 @@ impl GitHubForge {
         Ok(())
     }
 
-    /// IDEAS-01: GitHub's auto-merge of a pull request is on.
-    fn auto_merge_on(row: &Value) -> bool {
-        row.get("auto_merge").is_some_and(|a| !a.is_null())
-    }
-
-    /// IDEAS-01: turns GitHub's auto-merge of the pull request off, and reads it back.
-    fn disable_auto_merge(&self, number: u64, row: &Value) -> Result<Value, MergeBlocked> {
-        let Some(node) = text_at(row, &["node_id"]) else {
-            return Err(blocked("Missing pull request identity"));
-        };
-        let request = json!({"query": "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { pullRequest { number } } }",
-            "variables": {"id": node}});
-        // The answer is not trusted either way: the pull request is read again.
-        let _ = self.gh.graphql(&request);
-        let after = self.api(&format!("/pulls/{number}"))?;
-        if Self::auto_merge_on(&after) {
-            return Err(blocked(
-                "GitHub's auto-merge of the idea's pull request could not be turned off",
-            ));
-        }
-        Ok(after)
-    }
-
-    /// IDEAS-01: a pull request row is the idea branch's into the destination, in this repository, at any head (a finish
-    /// run that started again may not have published its own yet).
-    fn checked_idea_pr(&self, number: u64, row: &Value) -> Result<(), MergeBlocked> {
-        if row.get("number").and_then(Value::as_u64) != Some(number)
-            || text_at(row, &["head", "ref"]) != Some(self.spec.source.as_str())
-            || text_at(row, &["base", "ref"]) != Some(self.spec.target.as_str())
-            || !self.same_repository(row)
-        {
-            return Err(blocked("Pull request repository, source or destination changed"));
-        }
-        Ok(())
-    }
-
-    /// IDEAS-01: the follow-up that only turns GitHub's auto-merge of the idea's pull request off. Nothing is pushed,
-    /// and the pull request is otherwise left as it is. The receipt (`followup` [`DISABLE_FOLLOWUP`]) says what GitHub
-    /// shows of the idea branch's pull request into the destination: `open` (its auto-merge now off), `merged`,
-    /// `closed`, or `none` when the branch has none; one already merged or closed has nothing to turn off.
-    fn disable_only(&self) -> Result<Publication, MergeBlocked> {
-        let spec = &self.spec;
-        let existing = self.existing_pull_request()?;
-        let Some(rows) = existing.as_array() else {
-            return Err(blocked("Pull request metadata is unavailable"));
-        };
-        let open: Vec<&Value> = rows.iter().filter(|r| text_at(r, &["state"]) == Some("open")).collect();
-        let row = match open.as_slice() {
-            [row] => Some(*row),
-            [] => rows
-                .iter()
-                .max_by_key(|r| r.get("number").and_then(Value::as_u64).unwrap_or(0)),
-            _ => return Err(blocked("Ambiguous prior PR; inspect before retrying")),
-        };
-        let mut receipt = json!({"method": kordlet_types::link::PUBLISH_IDEA_PULL_REQUEST,
-            "followup": DISABLE_FOLLOWUP, "head": spec.head, "target_branch": spec.target, "source_branch": spec.source,
-            "auto_merge": false});
-        let state = match row {
-            None => "none",
-            Some(row) => {
-                let number = match row.get("number").and_then(Value::as_u64) {
-                    Some(n) if n > 0 => n,
-                    _ => return Err(blocked("Missing pull request identity")),
-                };
-                let mut row = self.api(&format!("/pulls/{number}"))?;
-                self.checked_idea_pr(number, &row)?;
-                let state = if is_true(at(&row, &["merged"])) {
-                    "merged"
-                } else if text_at(&row, &["state"]) == Some("open") {
-                    "open"
-                } else {
-                    "closed"
-                };
-                if state == "open" && Self::auto_merge_on(&row) {
-                    row = self.disable_auto_merge(number, &row)?;
-                }
-                receipt["pr_number"] = json!(number);
-                receipt["pr_url"] = json!(spec.pr_url(number));
-                receipt["pr_head"] = at(&row, &["head", "sha"]).clone();
-                receipt["auto_merge"] = json!(state == "open" && Self::auto_merge_on(&row));
-                state
-            }
-        };
-        receipt["state"] = json!(state);
-        receipt["pull_request_opened"] = json!(state == "open");
-        receipt["merged"] = json!(state == "merged");
-        self.evidence.write(RESULT_RECEIPT, &receipt)?;
-        Ok(Publication::Idea(receipt))
-    }
-
-    /// IDEAS-01: a finish publication that stops at its destination (moved past the tested head, or not protected as
-    /// enrolled) turns GitHub's auto-merge of its pull request off first, so GitHub never merges what the controller
-    /// is about to bring up to date and test again; the error says so when that fails.
-    fn refused_target(&self, number: u64, error: MergeBlocked) -> MergeBlocked {
-        let off = self.api(&format!("/pulls/{number}")).and_then(|row| {
-            if Self::auto_merge_on(&row) {
-                self.disable_auto_merge(number, &row).map(|_| ())
-            } else {
-                Ok(())
-            }
-        });
-        match off {
-            Ok(()) => error,
-            Err(_) => MergeBlocked(format!(
-                "{}; GitHub's auto-merge of the pull request could not be turned off",
-                error.0
-            )),
-        }
-    }
-
     /// IDEAS-01: the finish publication. The tested head goes to the idea branch (a fast-forward, or a lease on the
     /// head the controller named), its pull request into the target is opened or updated with the reviewed title
-    /// and description, GitHub's auto-merge is turned on when asked and off when not, and the checks are awaited up
-    /// to the step's wait. When the repository does not allow auto-merge, the worker merges (squash) once the checks
-    /// passed, only as the normal merge does: the destination unmoved (the tested head contains it) and strictly
-    /// protected when enrolled, GitHub showing the pull request mergeable and clean, and the merged tree the tested
-    /// tree. Every merge, GitHub's or the worker's, is read back the same way.
+    /// and description, and the checks are awaited up to the step's wait. With `auto_merge` the worker merges it
+    /// (squash) once its checks passed, only as the normal merge does: the destination unmoved (the tested head
+    /// contains it) and strictly protected when enrolled, GitHub showing the pull request mergeable and clean, and the
+    /// merged tree the tested tree. Otherwise, and while a merge check does not hold yet, the open pull request is
+    /// reported. GitHub's own auto-merge is never turned on. A merge made on GitHub meanwhile is read back the same
+    /// way.
     fn publish_idea_pull_request(&self, tree: &str, options: PublishOptions) -> Result<Publication, MergeBlocked> {
         let spec = &self.spec;
         let Some(IdeaPublication::PullRequest {
@@ -1314,14 +1184,10 @@ impl GitHubForge {
             body,
             auto_merge,
             lease,
-            disable_only,
         }) = &spec.idea
         else {
             return Err(blocked("Unknown publication mode"));
         };
-        if *disable_only {
-            return self.disable_only();
-        }
         let branch = format!("refs/heads/{}", spec.source);
         match self.branch_head(&spec.source)? {
             Some(current) if current == spec.head => {}
@@ -1372,34 +1238,17 @@ impl GitHubForge {
             _ => return Err(blocked("Missing pull request identity")),
         };
         self.progress(json!({"head": spec.head, "pr_number": number, "phase": "pr_created"}))?;
-        // A destination that moved past the tested head, or is not protected as enrolled, is reported before GitHub's
-        // auto-merge is turned on (and with it turned off, when an earlier publication turned it on).
+        // A pull request the worker may merge: a destination that moved past the tested head, or is not protected as
+        // enrolled, is reported before the checks are awaited, so the finish run brings the branch up to date and
+        // tests it again.
         if *auto_merge {
-            self.checked_idea_target()
-                .map_err(|error| self.refused_target(number, error))?;
-        }
-        let mut enabled = false;
-        if *auto_merge && let Some(node) = text_at(&pr, &["node_id"]) {
-            let request = json!({"query": "mutation($id: ID!, $title: String!, $body: String!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH, commitHeadline: $title, commitBody: $body}) { pullRequest { number } } }",
-                "variables": {"id": node, "title": title, "body": body}});
-            enabled = self.gh.graphql(&request).is_ok_and(|answer| {
-                answer.get("errors").is_none_or(Value::is_null)
-                    && !at(&answer, &["data", "enablePullRequestAutoMerge"]).is_null()
-            });
-        }
-        if !*auto_merge {
-            // The owner turned auto-merge off after GitHub's was turned on.
-            let row = self.api(&format!("/pulls/{number}"))?;
-            if Self::auto_merge_on(&row) {
-                self.disable_auto_merge(number, &row)?;
-            }
+            self.checked_idea_target()?;
         }
         let deadline = self.pacer.now_us() + options.wait.as_micros() as u64;
-        let finished = |checks: &str, auto: bool| -> Result<Publication, MergeBlocked> {
+        let finished = |checks: &str| -> Result<Publication, MergeBlocked> {
             let receipt = json!({"method": kordlet_types::link::PUBLISH_IDEA_PULL_REQUEST, "pull_request_opened": true,
-                "merged": false, "auto_merge": auto, "checks": checks, "pr_number": number,
-                "pr_url": spec.pr_url(number), "head": spec.head, "target_branch": spec.target,
-                "source_branch": spec.source});
+                "merged": false, "checks": checks, "pr_number": number, "pr_url": spec.pr_url(number),
+                "head": spec.head, "target_branch": spec.target, "source_branch": spec.source});
             self.evidence.write(RESULT_RECEIPT, &receipt)?;
             Ok(Publication::Idea(receipt))
         };
@@ -1412,7 +1261,6 @@ impl GitHubForge {
             if text_at(&row, &["state"]) != Some("open") {
                 return Err(blocked("Pull request was closed without merging; inspect publication"));
             }
-            let auto = enabled || Self::auto_merge_on(&row);
             let checks = match self.checks_waiting(&row) {
                 Ok(true) => "pending",
                 Ok(false) => "passed",
@@ -1420,17 +1268,12 @@ impl GitHubForge {
                 Err(Stop::Blocked(error)) => return Err(error),
             };
             if checks == "passed" && !*auto_merge {
-                return finished(checks, auto);
+                return finished(checks);
             }
-            // The idea merges: a destination that moved past the tested head is reported, so the finish run brings
-            // the branch up to date and tests it again. GitHub's own auto-merge never merges a pull request that
-            // strict protection holds behind its destination, so this is checked for it too.
-            if checks == "passed" || text_at(&row, &["mergeable_state"]) == Some("behind") {
-                self.checked_idea_target()
-                    .map_err(|error| self.refused_target(number, error))?;
-            }
-            if checks == "passed" && !auto {
-                // The repository does not allow auto-merge: the worker merges (squash) as the normal merge path does.
+            if checks == "passed" {
+                // The checks of the normal merge path: a destination that moved past the tested head is reported, so
+                // the finish run brings the branch up to date and tests it again.
+                self.checked_idea_target()?;
                 if is_true(at(&row, &["mergeable"])) && text_at(&row, &["mergeable_state"]) == Some("clean") {
                     self.gh.api(
                         &spec.repo,
@@ -1447,7 +1290,7 @@ impl GitHubForge {
             }
             let now = self.pacer.now_us();
             if now >= deadline {
-                return finished(checks, auto);
+                return finished(checks);
             }
             self.pacer
                 .pause(Duration::from_micros((deadline - now).min(10_000_000)));
@@ -1812,8 +1655,7 @@ impl GitHubReader {
         Ok(
             json!({"pull_request_opened": true, "merged": false, "method": PULL_REQUEST_ONLY, "target_branch": target,
                   "head": tested, "source_branch": source, "pr_number": number,
-                  "pr_url": format!("https://github.com/{}/pull/{number}", self.repo),
-                  "auto_merge": row.get("auto_merge").is_some_and(|a| !a.is_null())}),
+                  "pr_url": format!("https://github.com/{}/pull/{number}", self.repo)}),
         )
     }
 
@@ -1835,8 +1677,7 @@ impl GitHubReader {
     }
 
     /// IDEAS-01: what GitHub shows of the idea branch's pull request `number` into `target` of this repository, at any
-    /// head: `{state ("open", "merged", "closed"), auto_merge, pr_number, pr_url, pr_head, source_branch,
-    /// target_branch}`.
+    /// head: `{state ("open", "merged", "closed"), pr_number, pr_url, pr_head, source_branch, target_branch}`.
     pub fn idea_pull_request_state(&self, number: u64, target: &str, source: &str) -> Result<Value, ReadError> {
         if number == 0 {
             return Err(unavailable("Invalid pull request number"));
@@ -1862,30 +1703,9 @@ impl GitHubReader {
             "closed"
         };
         Ok(
-            json!({"state": state, "auto_merge": state == "open" && row.get("auto_merge").is_some_and(|a| !a.is_null()),
-                  "pull_request_opened": state == "open", "merged": state == "merged", "pr_number": number,
+            json!({"state": state, "pull_request_opened": state == "open", "merged": state == "merged", "pr_number": number,
                   "pr_url": format!("https://github.com/{}/pull/{number}", self.repo),
                   "pr_head": at(&row, &["head", "sha"]).clone(), "source_branch": source, "target_branch": target}),
-        )
-    }
-
-    /// IDEAS-01: GitHub shows no pull request, in any state, from `source` into `target` of this repository.
-    pub fn no_idea_pull_request(&self, target: &str, source: &str) -> Result<Value, ReadError> {
-        let owner = self.repo.split('/').next().unwrap_or_default();
-        let query = format!(
-            "state=all&head={}&base={}",
-            quote_plus(&format!("{owner}:{source}")),
-            quote_plus(target)
-        );
-        let rows = self.read(&format!("/pulls?{query}"))?;
-        if rows.as_array().is_none_or(|rows| !rows.is_empty()) {
-            return Err(unavailable(
-                "The idea branch has a pull request into the requested branch",
-            ));
-        }
-        Ok(
-            json!({"state": "none", "auto_merge": false, "pull_request_opened": false, "merged": false,
-                  "source_branch": source, "target_branch": target}),
         )
     }
 
@@ -2600,57 +2420,13 @@ mod tests {
             .publish(PublishOptions::default())
     }
 
-    // IDEAS-FIX-01 (2): turned off, GitHub's auto-merge of the idea's pull request is turned off by the next finish
-    // publication, or by the follow-up that only turns it off (nothing pushed, nothing else changed).
-    #[test]
-    fn githubs_auto_merge_is_turned_off_when_the_idea_turns_it_off() {
-        let rig = rig(|model, _, _| model["auto_merge_holds"] = json!(true));
-        vcs(
-            &rig.checkout(),
-            &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", rig.base)],
-        );
-        let Publication::Idea(on) = publish_finish(&rig, &finish_env("1", &rig.base)).expect("opens") else {
-            panic!("expected an open pull request");
-        };
-        assert_eq!((&on["auto_merge"], &on["merged"]), (&json!(true), &json!(false)));
-        let Publication::Idea(off) = publish_finish(&rig, &finish_env("0", &rig.base)).expect("updates") else {
-            panic!("expected an open pull request");
-        };
-        assert_eq!(off["auto_merge"], json!(false));
-        assert!(rig.forge.state()["repos"][REPO]["pulls"][0]["auto_merge"].is_null());
-        assert!(
-            !rig.reader().opened_pull_request(1, "main", &rig.head, IDEA).unwrap()["auto_merge"]
-                .as_bool()
-                .unwrap()
-        );
-        // The follow-up of an abandoned idea: on again, then only turned off.
-        publish_finish(&rig, &finish_env("1", &rig.base)).expect("on again");
-        let before = rig.mutations().len();
-        let mut only = finish_env("0", &rig.base);
-        only.push(("KORDLET_IDEA_FOLLOWUP", "disable".to_string()));
-        let Publication::Idea(receipt) = publish_finish(&rig, &only).expect("turned off") else {
-            panic!("expected an open pull request");
-        };
-        assert_eq!(receipt["auto_merge"], json!(false));
-        assert_eq!(rig.mutations()[before..], ["POST /graphql".to_string()]);
-        assert!(rig.forge.state()["repos"][REPO]["pulls"][0]["auto_merge"].is_null());
-        // Turning off never turns on.
-        let mut both = finish_env("1", &rig.base);
-        both.push(("KORDLET_IDEA_FOLLOWUP", "disable".to_string()));
-        let env: BTreeMap<String, String> = both.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
-        assert!(MergeSpec::from_env(&env, true).is_err());
-    }
-
-    // IDEAS-FIX-01 (3): the worker's own squash merge (a repository without auto-merge) checks what the normal merge
-    // checks: an unmoved destination (else a moved-destination receipt and nothing merged), the enrolled strict
-    // protection, and GitHub showing the pull request mergeable and clean.
+    // IDEAS-FIX-01 (3): the worker's own squash merge checks what the normal merge checks: an unmoved destination (else
+    // a moved-destination receipt and nothing merged), the enrolled strict protection, and GitHub showing the pull
+    // request mergeable and clean.
     #[test]
     fn the_workers_squash_merge_checks_what_the_normal_merge_checks() {
         let setup = |tweak: fn(&mut Value)| {
-            let rig = rig(move |model, _, _| {
-                model["allow_auto_merge"] = json!(false);
-                tweak(model);
-            });
+            let rig = rig(move |model, _, _| tweak(model));
             vcs(
                 &rig.checkout(),
                 &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", rig.base)],
@@ -2684,7 +2460,8 @@ mod tests {
         else {
             panic!("expected an open pull request");
         };
-        assert_eq!((&open["merged"], &open["auto_merge"]), (&json!(false), &json!(false)));
+        assert_eq!((&open["merged"], &open["checks"]), (&json!(false), &json!("passed")));
+        assert!(open.get("auto_merge").is_none());
         assert!(!merged(&blocked));
         // All of it holds: the worker merges, and the merged tree is the tested tree.
         let clean = setup(|_| {});
@@ -2695,60 +2472,11 @@ mod tests {
         assert!(receipt.tree_equal());
     }
 
-    // IDEAS-FIX-02 (4): with GitHub's auto-merge on, a destination that moved past the tested head is reported as a
-    // moved destination (nothing merged), whether the checks passed or GitHub shows the pull request behind, so the
-    // finish run starts again instead of waiting for a merge strict protection never allows.
-    #[test]
-    fn githubs_auto_merge_reports_a_moved_destination() {
-        for behind in [false, true] {
-            let rig = rig(move |model, head, _| {
-                model["auto_merge_holds"] = json!(true);
-                if behind {
-                    // Checks still running, and GitHub shows the pull request behind its destination.
-                    model["pull_defaults"] = json!({"mergeable": false, "mergeable_state": "behind"});
-                    model["checks"] = json!({head: [{"id": 1, "name": "ci", "head_sha": head,
-                        "status": "in_progress", "conclusion": null}]});
-                }
-            });
-            let at = rig.checkout();
-            vcs(
-                &at,
-                &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", rig.base)],
-            );
-            vcs(&at, &["checkout", "-q", "--detach", &rig.base]);
-            std::fs::write(at.join("d.txt"), "four").expect("write");
-            vcs(&at, &["add", "-A"]);
-            vcs(&at, &["commit", "-q", "-m", "main moved"]);
-            let main = vcs(&at, &["rev-parse", "HEAD"]);
-            vcs(&at, &["push", "-q", "origin", &format!("{main}:refs/heads/main")]);
-            vcs(&at, &["checkout", "-q", "--detach", &rig.head]);
-            let error = publish_finish(&rig, &finish_env("1", &rig.base)).unwrap_err();
-            assert!(error.0.contains("Destination changed"), "{}", error.0);
-            assert_eq!(rig.receipt(MOVED_RECEIPT).unwrap()["target_head"], json!(main));
-            assert!(
-                !rig.forge.state()["repos"][REPO]["pulls"][0]["merged"]
-                    .as_bool()
-                    .unwrap_or(false)
-            );
-        }
-        // Unmoved, GitHub's auto-merge waits on its own and the open pull request is reported with it on.
-        let held = rig(|model, _, _| model["auto_merge_holds"] = json!(true));
-        vcs(
-            &held.checkout(),
-            &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", held.base)],
-        );
-        let Publication::Idea(open) = publish_finish(&held, &finish_env("1", &held.base)).expect("reports") else {
-            panic!("expected an open pull request");
-        };
-        assert_eq!((&open["merged"], &open["auto_merge"]), (&json!(false), &json!(true)));
-    }
-
     // IDEAS-01: the finish publication pushes the tested head to the idea branch, opens its pull request with the
-    // reviewed title and description, and has GitHub auto-merge it (squash); without auto-merge it reports the open
-    // pull request with its checks, and it updates the open one on a retry. A repository that does not allow
-    // auto-merge is merged by the worker once the checks pass.
+    // reviewed title and description, and with auto-merge on merges it (squash) itself once the checks passed;
+    // without auto-merge it reports the open pull request with its checks, and it updates the open one on a retry.
     #[test]
-    fn the_idea_pull_request_is_opened_updated_and_auto_merged() {
+    fn the_idea_pull_request_is_opened_updated_and_merged_by_the_worker() {
         let finish = |auto: &'static str, title: &'static str, lease: String| {
             move |rig: &Rig| {
                 let env = [
@@ -2773,13 +2501,8 @@ mod tests {
             panic!("expected an open pull request");
         };
         assert_eq!(
-            (
-                &receipt["merged"],
-                &receipt["checks"],
-                &receipt["auto_merge"],
-                &receipt["source_branch"]
-            ),
-            (&json!(false), &json!("passed"), &json!(false), &json!(IDEA))
+            (&receipt["merged"], &receipt["checks"], &receipt["source_branch"]),
+            (&json!(false), &json!("passed"), &json!(IDEA))
         );
         assert_eq!(open.bare_branch(IDEA), open.head);
         let state = open.forge.state();
@@ -2795,7 +2518,7 @@ mod tests {
         );
         assert!(open.mutations().contains(&"PATCH /repos/acme/demo/pulls/1".to_string()));
         assert!(open.reader().opened_pull_request(1, "main", &open.head, IDEA).is_ok());
-        // Auto-merge: GitHub merges the pull request (squash) once it is mergeable.
+        // Auto-merge: the worker merges the pull request (squash) once the checks passed.
         let auto = rig(|_, _, _| {});
         vcs(
             &auto.checkout(),
@@ -2805,20 +2528,9 @@ mod tests {
             panic!("expected a merge");
         };
         assert_eq!((merged.pr_number, merged.method.as_deref()), (Some(1), None));
-        assert!(auto.mutations().contains(&"POST /graphql".to_string()));
-        assert!(!auto.mutations().iter().any(|m| m.ends_with("/merge")));
-        // A repository without auto-merge: the worker merges once the checks pass.
-        let manual = rig(|model, _, _| model["allow_auto_merge"] = json!(false));
-        vcs(
-            &manual.checkout(),
-            &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", manual.base)],
-        );
-        let Publication::Merged(_) = finish("1", "Add login", manual.base.clone())(&manual).expect("merges") else {
-            panic!("expected a merge");
-        };
+        assert!(merged.tree_equal());
         assert!(
-            manual
-                .mutations()
+            auto.mutations()
                 .contains(&"PUT /repos/acme/demo/pulls/1/merge".to_string())
         );
         // An idea branch that moved to another head than the lease is never pushed over.
@@ -2829,133 +2541,50 @@ mod tests {
         assert_eq!(moved.bare_branch(IDEA), side);
     }
 
-    /// The idea branch at the base, and the finish publication's pull request opened with GitHub's auto-merge on
-    /// (held: it waits instead of merging).
-    fn auto_merging(rig: &Rig) {
-        vcs(
-            &rig.checkout(),
-            &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", rig.base)],
-        );
-        let Publication::Idea(on) = publish_finish(rig, &finish_env("1", &rig.base)).expect("opens") else {
+    // IDEAS-MERGE-01: Kordlet merges an idea's pull request itself and never has GitHub do it: no finish publication
+    // sends a GraphQL request (GitHub's auto-merge mutations go there), whether it merges, waits for checks that have
+    // not passed (nothing merges then) or only opens the pull request, and the forge names neither mutation.
+    #[test]
+    fn no_finish_publication_turns_on_githubs_auto_merge() {
+        let source = include_str!("github.rs");
+        for verb in ["enable", "disable"] {
+            let mutation = format!("{verb}PullRequestAutoMerge");
+            assert!(!source.contains(&mutation), "{mutation}");
+        }
+        let finish = |rig: &Rig, auto: &'static str| {
+            vcs(
+                &rig.checkout(),
+                &["push", "-q", "origin", &format!("{}:refs/heads/{IDEA}", rig.base)],
+            );
+            let env = finish_env(auto, &rig.base);
+            let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let options = PublishOptions {
+                wait: Duration::from_secs(20),
+                ..PublishOptions::default()
+            };
+            rig.forge_with(&pairs, Arc::default()).publish(options)
+        };
+        let graphql = |rig: &Rig| rig.forge.requests().iter().any(|r| r.path.contains("graphql"));
+        let merging = rig(|_, _, _| {});
+        let Publication::Merged(_) = finish(&merging, "1").expect("merges") else {
+            panic!("expected a merge");
+        };
+        // Checks still running: nothing merges, and the open pull request is reported with its checks pending.
+        let pending = rig(|model, head, _| {
+            model["checks"] = json!({head: [{"id": 1, "name": "ci", "head_sha": head,
+                "status": "in_progress", "conclusion": null}]});
+        });
+        let Publication::Idea(open) = finish(&pending, "1").expect("reports") else {
             panic!("expected an open pull request");
         };
-        assert_eq!(on["auto_merge"], json!(true));
-    }
-
-    fn turn_off(rig: &Rig) -> Result<Publication, MergeBlocked> {
-        let mut only = finish_env("0", &rig.base);
-        only.push(("KORDLET_IDEA_FOLLOWUP", "disable".to_string()));
-        publish_finish(rig, &only)
-    }
-
-    fn set_pull(rig: &Rig, change: Value) {
-        let mut pulls = rig.forge.state()["repos"][REPO]["pulls"].clone();
-        for (k, v) in change.as_object().unwrap() {
-            pulls[0][k] = v.clone();
+        assert_eq!((&open["merged"], &open["checks"]), (&json!(false), &json!("pending")));
+        assert!(!pending.mutations().iter().any(|m| m.ends_with("/merge")));
+        let manual = rig(|_, _, _| {});
+        let Publication::Idea(_) = finish(&manual, "0").expect("opens") else {
+            panic!("expected an open pull request");
+        };
+        for rig in [&merging, &pending, &manual] {
+            assert!(!graphql(rig), "{:?}", rig.mutations());
         }
-        rig.forge
-            .patch(&json!({"repos": {REPO: {"pulls": pulls}}}))
-            .expect("patch");
-    }
-
-    // IDEAS-FIX-03 (3a): the follow-up that only turns GitHub's auto-merge off reports the idea branch's pull request
-    // in whatever state GitHub shows it: open (turned off), merged or closed (nothing to turn off), or none; the
-    // reader confirms each.
-    #[test]
-    fn the_turn_off_reports_the_ideas_pull_request_in_any_state() {
-        let rig = rig(|model, _, _| model["auto_merge_holds"] = json!(true));
-        auto_merging(&rig);
-        let Publication::Idea(open) = turn_off(&rig).expect("turned off") else {
-            panic!("expected a turn-off receipt");
-        };
-        assert_eq!(
-            (
-                &open["state"],
-                &open["auto_merge"],
-                &open["followup"],
-                &open["pr_number"]
-            ),
-            (&json!("open"), &json!(false), &json!(DISABLE_FOLLOWUP), &json!(1))
-        );
-        assert!(rig.forge.state()["repos"][REPO]["pulls"][0]["auto_merge"].is_null());
-        let shown = rig.reader().idea_pull_request_state(1, "main", IDEA).expect("read");
-        assert_eq!((&shown["state"], &shown["auto_merge"]), (&json!("open"), &json!(false)));
-        for (change, state) in [
-            (json!({"merged": true, "state": "closed"}), "merged"),
-            (json!({"merged": false, "state": "closed"}), "closed"),
-        ] {
-            set_pull(&rig, change);
-            let before = rig.mutations().len();
-            let Publication::Idea(receipt) = turn_off(&rig).expect("reported") else {
-                panic!("expected a turn-off receipt");
-            };
-            assert_eq!(
-                (&receipt["state"], &receipt["merged"], &receipt["auto_merge"]),
-                (&json!(state), &json!(state == "merged"), &json!(false))
-            );
-            assert_eq!(rig.mutations().len(), before, "nothing to turn off");
-            let shown = rig.reader().idea_pull_request_state(1, "main", IDEA).expect("read");
-            assert_eq!(shown["state"], json!(state));
-        }
-        assert!(rig.reader().idea_pull_request_state(1, "main", "other").is_err());
-        // No pull request from the idea branch at all.
-        let none = self::rig(|_, _, _| {});
-        let Publication::Idea(receipt) = turn_off(&none).expect("reported") else {
-            panic!("expected a turn-off receipt");
-        };
-        assert_eq!(
-            (&receipt["state"], &receipt["pr_number"]),
-            (&json!("none"), &Value::Null)
-        );
-        assert!(none.reader().no_idea_pull_request("main", IDEA).is_ok());
-        assert!(rig.reader().no_idea_pull_request("main", IDEA).is_err());
-    }
-
-    // IDEAS-FIX-03 (2): a destination that moved is reported before GitHub's auto-merge is turned on, and with it
-    // turned off when an earlier publication turned it on; when that fails, the error says so.
-    #[test]
-    fn a_moved_destination_turns_githubs_auto_merge_off_first() {
-        let move_main = |rig: &Rig| {
-            let at = rig.checkout();
-            vcs(&at, &["checkout", "-q", "--detach", &rig.base]);
-            std::fs::write(at.join("d.txt"), "four").expect("write");
-            vcs(&at, &["add", "-A"]);
-            vcs(&at, &["commit", "-q", "-m", "main moved"]);
-            let main = vcs(&at, &["rev-parse", "HEAD"]);
-            vcs(&at, &["push", "-q", "origin", &format!("{main}:refs/heads/main")]);
-            vcs(&at, &["checkout", "-q", "--detach", &rig.head]);
-            main
-        };
-        let rig = rig(|model, _, _| model["auto_merge_holds"] = json!(true));
-        auto_merging(&rig);
-        let main = move_main(&rig);
-        let before = rig.mutations().len();
-        let error = publish_finish(&rig, &finish_env("1", &rig.base)).unwrap_err();
-        assert!(error.0.contains("Destination changed"), "{}", error.0);
-        assert_eq!(rig.receipt(MOVED_RECEIPT).unwrap()["target_head"], json!(main));
-        assert!(rig.forge.state()["repos"][REPO]["pulls"][0]["auto_merge"].is_null());
-        assert_eq!(
-            rig.mutations()[before..]
-                .iter()
-                .filter(|m| m.as_str() == "POST /graphql")
-                .count(),
-            1,
-            "turned off once, never on again"
-        );
-        // GitHub refuses to turn it off: the error says so.
-        let stuck = self::rig(|model, _, _| model["auto_merge_holds"] = json!(true));
-        auto_merging(&stuck);
-        move_main(&stuck);
-        stuck
-            .forge
-            .patch(&json!({"script": [{"match": "POST /graphql",
-                "responses": [{"status": 200, "body": {"errors": [{"message": "refused"}]}}]}]}))
-            .expect("patch");
-        let error = publish_finish(&stuck, &finish_env("1", &stuck.base)).unwrap_err();
-        assert!(
-            error.0.contains("Destination changed") && error.0.contains("could not be turned off"),
-            "{}",
-            error.0
-        );
     }
 }

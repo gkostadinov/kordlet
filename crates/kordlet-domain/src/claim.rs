@@ -103,13 +103,9 @@ pub fn interactive_job(job: &Map<String, Value>) -> bool {
     text(job, "stage") == "answer" && job.get("evidence_only") == Some(&Value::Bool(true))
 }
 
-/// v1 `after_completion`: questions and environment deploys may run on a finished task. IDEAS-01: so may the merge
-/// step of an idea's finish run that only turns GitHub's auto-merge off.
+/// v1 `after_completion`: questions and environment deploys may run on a finished task.
 pub fn after_completion(job: &Map<String, Value>) -> bool {
-    text(job, "stage") == "answer"
-        || is_set(job, "environment")
-        || (text(job, "stage") == "merge"
-            && text(job, crate::idea_finish::FOLLOWUP_KEY) == crate::idea_finish::FOLLOWUP_DISABLE)
+    text(job, "stage") == "answer" || is_set(job, "environment")
 }
 
 /// The step as the publication authority must judge it at a grant: held by the claiming worker. PUBLISHER-ANY-01:
@@ -352,8 +348,7 @@ fn scan(
         if work.with(|c| crate::command::landing::holds(c.view, c.flags, &step)) {
             continue;
         }
-        // IDEAS-01: a landing in an idea branch waits while GitHub may merge the idea's open pull request, and while
-        // another landing of the idea is with a worker.
+        // IDEAS-01: a landing in an idea branch waits while another landing of the idea is with a worker.
         if work.with(|c| crate::idea_finish::landing_held(c.view, &step)) {
             continue;
         }
@@ -1005,16 +1000,6 @@ fn grant(
             .entry("auto_install_dependencies")
             .or_insert(Value::Bool(true));
     }
-    // IDEAS-01: the follow-up that only turns GitHub's auto-merge off reaches the branch of its own idea when that idea
-    // is no longer live; no other step is sent a branch that is no live idea's.
-    work.with(|c| {
-        crate::idea_finish::with_followup_branch(
-            c.view,
-            &mut project_config,
-            &run.to_v1(),
-            &Value::Object(claimed.clone()),
-        )
-    });
     if let Some(environment) = claimed.get("environment").filter(|e| truthy(e)).cloned() {
         let project = work.with(|c| crate::config::effective_project(c.view, c.config, run.project()))?;
         let name = environment.as_str().unwrap_or_default();

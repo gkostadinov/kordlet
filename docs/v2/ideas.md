@@ -49,7 +49,7 @@ Project (`publication` in `POST /api/v1/projects[/<id>]`):
 |---|---|---|
 | `mode` | `idea_branch` for new projects | See above. |
 | `branch_prefix` | `kordlet/` | Prefix of every idea branch. Lowercase letters, digits and `._-/`, 1–32 characters, ends with `/`, no empty segment, no segment starting with `.` or `-` or ending with `.lock`, no `..`, never `refs/` and never `codex/kordlet/` (the runs' own branches). The project setting, the controller and the worker check it with the one rule. |
-| `pr_auto_merge` | `false` | Merge an idea's pull request once its required checks pass. |
+| `pr_auto_merge` | `false` | Kordlet merges the pull request once its required checks pass (never through GitHub's own auto-merge). |
 | `auto_fix` | `true` | Repair failing checks of an idea's pull request (the project's `ci_autofix`). |
 | `subagents` | `true` | Let every step use subagents (see below). |
 
@@ -71,7 +71,7 @@ The owner changes a committed plan's idea with one change per `POST /api/v1/brai
 
 | Body | Effect |
 |---|---|
-| `{"pr_auto_merge": true\|false}` | Turn auto-merge of the idea's pull request on or off. |
+| `{"pr_auto_merge": true\|false}` | Turn auto-merge of the idea's pull request on or off: on, Kordlet merges it once its required checks pass; off, it only stops queuing merges. |
 | `{"ci_autofix": true\|false}` | Turn auto-fix of its failing checks on or off. |
 | `{"action": "retry", "card_id": "…"}` | Retry a stopped card of the idea (see below). |
 | `{"action": "finish_without", "card_id": "…"}` | Drop a stopped card from the idea. |
@@ -115,7 +115,9 @@ Adding a plan to To do in idea mode stores an `idea` object on the draft:
 - **Waiting for the owner.** `stopped` (`{card_id, title, because, at}`, `because` being `failed`, `cancelled` or
   `trash`) names the card that stopped the idea; `replanning: true` while a re-plan is open. A stopped finish card
   adds `"finish": true`, and its `because` may also be `checks_failed` (failing checks Kordlet does not repair) or
-  `not_merged` (checks passed with auto-merge on, and nothing merged it within the follow-ups).
+  `not_merged` (checks passed with auto-merge on, and Kordlet could not merge it within the follow-ups). A
+  `because` from an earlier version that this one no longer sets reads as stopped, and the owner's Retry starts the
+  finish card again.
 - **Follow-ups.** `followups` counts how often the finish merge step was queued again for the open pull request,
   `restarts` how often the finish card started again on its own (see Finishing); the owner's Retry sets both to 0, and
   every start of the finish card sets `followups` to 0.
@@ -205,12 +207,9 @@ one left. The worker uses the branch only when it is the idea's: absent while `i
 tested head, a retried landing), else at `idea_head` or a descendant of it. Any other branch of that name, for
 example one another publication made, stops the step with nothing pushed.
 
-One landing of an idea runs at a time: a landing waits while another landing of the same idea is with a worker, and
-while GitHub's auto-merge may be on for the idea's open pull request (`pr.auto_merge` `enabled` or `turning_off`),
-since a card landing then could be merged into the target untested. It waits until the finish merge step has turned
-GitHub's auto-merge off (below). A held landing takes no worker slot from anything else, the step that turns the
-auto-merge off included: the scheduler skips it with its own reason (`queued.idea_landing`, naming the idea branch and
-why), and the card's waiting reason is `idea_landing`.
+One landing of an idea runs at a time: a landing waits while another landing of the same idea is with a worker. A
+held landing takes no worker slot from anything else: the scheduler skips it with its own reason
+(`queued.idea_landing`, naming the idea branch and why), and the card's waiting reason is `idea_landing`.
 
 ## A card that fails or is cancelled
 
@@ -229,12 +228,10 @@ A stopped **finish card** is the idea's pull request, so it cannot be finished w
 the phone offer Retry, Re-plan and Abandon (Retry and Abandon for the idea of one card), and `finish_without` for it
 is refused with what is possible.
 
-Bringing a dropped card back, retrying a card that is not the finish card, or re-planning while the idea's pull
-request is open turns GitHub's auto-merge of it off first: the finish merge step is queued only to do that (as when
-the owner turns auto-merge off, below), the finish run stops, and the cards land only once GitHub confirmed it off;
-the finish card then starts again. When GitHub's auto-merge may be on and the finish card has no merge step that can
-turn it off now (a worker holds it), the action is refused and the owner is asked to turn it off on GitHub first; when
-the step a worker holds is itself the one turning it off, the refusal says so and asks to try again in a minute.
+Bringing a dropped card back, retrying a card that is not the finish card, or re-planning stops the finish run when
+there is one, so nothing merges the idea's pull request before the changes of the cards still to land are tested and
+reviewed with the rest; the finish card starts again once they have landed. While a worker holds the finish merge
+step, these actions are refused and the owner is asked to try again when it ends.
 
 The owner answers with `POST /api/v1/brainstorms/<id>/idea` and `{"action": "retry" | "finish_without" | "replan"}`.
 A failed card counts as stopped only when no step of its run is queued or running and no CI repair run of it is
@@ -266,38 +263,33 @@ owner's commit of the plan authorizes the idea's one pull request, and whether i
   besides `approved` and `summary` (`kits/builtin/schemas/review-pull-request.json`; the extra prompt is the kit's
   `[idea_finish] review` fragment). An answer without them gives a plain title (the card's) and description.
 - **Pull request.** The worker pushes the tested head to the idea branch, then opens the pull request into the target
-  with that title and description (or updates the open one).
+  with that title and description (or updates the open one). Kordlet never turns on GitHub's own auto-merge.
   - With `pr_auto_merge` on, it first checks the target (moved past the tested head, or not protected as enrolled:
-    reported as below, with GitHub's auto-merge of the pull request turned off when an earlier publication turned it
-    on), then turns on GitHub's auto-merge for the pull request (squash, using the description), so GitHub merges it
-    the moment the required checks pass. When the repository does not allow auto-merge, the worker
-    merges (squash) itself once the checks pass, with the checks of the normal merge path: the target unmoved (its
-    head is the tested head or one of its ancestors; otherwise the usual `destination_changed`, see below), the
-    enrolled strict protection for `protected_pr`, GitHub showing the pull request mergeable and `clean`, and the
-    merged tree equal to the tested tree. A merge GitHub made on its own is read back the same way.
-  - With `pr_auto_merge` off, the pull request waits for the owner, and a GitHub auto-merge turned on earlier is
-    turned off (GraphQL `disablePullRequestAutoMerge`).
+    reported as below), waits for the required checks up to the step's wait, and once they passed merges the pull
+    request itself (squash) with the checks of the normal merge path: the target unmoved (its head is the tested head
+    or one of its ancestors; otherwise the usual `destination_changed`, see below), the enrolled strict protection for
+    `protected_pr`, GitHub showing the pull request mergeable and `clean`, and the merged tree equal to the tested
+    tree. Checks that have not passed merge nothing: the step reports the open pull request, and the controller's
+    reading queues it again once they pass (below). A merge made on GitHub meanwhile is read back the same way.
+  - With `pr_auto_merge` off, the step reports the open pull request with its checks, and it waits for the owner.
   - With `ci_autofix` on, failing checks start the usual CI repair on the idea branch (at most two repairs in 72
     hours).
 - **Done.** The finish card is done when the pull request is merged, or, with auto-merge off, when it is open and its
-  checks have passed. The idea's `pr` holds `{"number", "url", "state", "checks", "auto_merge"}`, `auto_merge` being
-  `enabled`, `disabled` or `turning_off` (GitHub's still on while the idea's setting is off).
+  checks have passed. The idea's `pr` holds `{"number", "url", "state", "checks"}`; other fields stored by an earlier
+  version (`pr.auto_merge`, a `notice`) are ignored.
 - **Target moved.** A finish run whose target moved before its pull request merged (`destination_changed`) is not
   updated by applying its change onto the new target, as an ordinary card's is: its change is the target merged into
   the idea branch. The finish card starts again from its tested head instead (`restarts`), so the next run merges the
-  newer target in, tests and reviews it. After 4 restarts it stops and the idea needs the owner. The worker reports
-  the moved target with GitHub's auto-merge too: when the checks passed or GitHub shows the pull request `behind` its
-  target (strict protection never merges it then), it reads the target and reports `destination_changed` when it
-  moved past the tested head. Whenever the worker reports a moved or unprotected target after GitHub's auto-merge was
-  or may have been turned on, it turns that auto-merge off first, and says so in the error when it could not.
+  newer target in, tests and reviews it. After 4 restarts it stops and the idea needs the owner. The worker reads the
+  target before it waits and again before it merges, so a target that moved past the tested head is reported as
+  `destination_changed` and nothing merges.
 - **What the worker saw.** A finish publication that stops (any failure, the moved target included) reports the idea
   branch's open pull request as GitHub shows it to the worker (`data.idea_pull_request`: `{pr_number, pr_url, state,
-  auto_merge, source_branch, target_branch, verified_via}`). The controller records it as the idea's `pr` (also for a
-  closed idea), so it watches the pull request and knows whether GitHub's auto-merge may still be on.
+  source_branch, target_branch, verified_via}`). The controller records it as a live idea's `pr`, so it follows the
+  pull request.
 - **Never outside its idea.** A finish card (`origin.source` `idea_finish`) publishes only into its live idea: once
   the idea is `closed` or `merged` its merge step stops with that reason, and its result never takes the per-card
-  path. A finish publication of a closed idea that stops (its target moved, say) restarts nothing: the run stops, the
-  pull request the worker saw is recorded, and its merge step is queued only to turn GitHub's auto-merge off.
+  path. A finish publication of a closed idea that stops (its target moved, say) restarts nothing: the run stops.
 
 ### Following the pull request up
 
@@ -305,9 +297,9 @@ While the finish run waits on its open pull request (status `merging`) and no wo
 controller's reading of the pull request (below) follows it up by queuing that same merge step again (a new attempt,
 as a pending publication is): failing checks with `ci_autofix` on (the worker reports them as `ci_failed`, which
 starts the usual CI repair with its limits; with `ci_autofix` off the idea needs the owner once, `because`
-`checks_failed`); passed checks with `pr_auto_merge` on and nothing merged (the worker turns auto-merge on, or merges);
-and GitHub's auto-merge still on after the owner turned it off. At most 8 times; then the idea needs the owner
-(`not_merged` or `checks_failed`). A finish card that stops for good (failed, blocked, cancelled or in Trash, nothing
+`checks_failed`); and passed checks with `pr_auto_merge` on and nothing merged (the worker merges it, with the checks
+above). With `pr_auto_merge` off, passed checks finish the card with the pull request open, and nothing is queued to
+merge it. At most 8 times; then the idea needs the owner (`not_merged` or `checks_failed`). A finish card that stops for good (failed, blocked, cancelled or in Trash, nothing
 of it running) moves an idea that is `finishing` or `pr_open` to `needs_owner` too. The owner's Retry queues the merge
 step again when the run still waits on the pull request, and otherwise starts the finish card again; Finish without
 it is refused for a finish card.
@@ -316,49 +308,18 @@ A finish card that was done with its pull request open starts again on its own o
 while more cards land): when the pull request's checks failed, or when auto-merge is on and nothing merged it. After 4
 such starts (`restarts`) the idea needs the owner (`not_merged`).
 
-Turning `pr_auto_merge` **off** while GitHub's auto-merge is on shows `pr.auto_merge` `turning_off` and turns it off
-through the finish merge step (changed before a worker takes it, queued again when it waits, and queued only to turn
-it off, `idea_followup` `disable_auto_merge`, when the finish run already stopped or ended); the receipt confirms it.
-The same follow-up is queued when the controller's reading shows GitHub's auto-merge on while the idea's is off and
-the finish run's merge step has ended (turned on on GitHub, say).
+Turning `pr_auto_merge` **off** only stops Kordlet from queuing merges: a merge step no worker took yet takes the new
+setting, one a worker holds ends with the setting it was claimed with, and the next reading of the pull request
+finishes the card once its checks passed. Turning it **on** queues a waiting merge step again with it (the worker
+merges once the checks passed, and the controller's reading queues it again once they pass), and a finish card that
+was done with its pull request open (auto-merge was off) starts again, so its run tests, reviews and publishes with
+auto-merge.
 
-The follow-up's receipt (`followup` `disable_auto_merge`) says what GitHub shows of the idea branch's pull request
-into the target, at any head: `state` `open` (its auto-merge now off), `merged`, `closed`, or `none` when the branch
-has no pull request; one already merged or closed is reported as such, with nothing to turn off. The worker confirms
-each state with its own read. The controller accepts the receipt only for the idea's own pull request: from the
-idea branch, and with the idea's recorded `pr.number` when it has one (`none` only when it has none). It records what
-the receipt shows in the idea's `pr`: an `open` one with its auto-merge off sets `pr.auto_merge` `disabled`; a `merged`
-one sets a live idea `merged` (and its finish card done while its run waits) and gives a closed idea a notice
-(below); a `closed` one closes a live idea. A receipt of another pull request, or one that does not show the idea's
-own, is refused: the run stops, and the idea needs the owner (`auto_merge_on`) with the reason.
-
-A follow-up that fails, or whose receipt still shows the auto-merge on, is queued again after a pause that doubles
-with each try (none before the first, then 60 seconds, up to 30 minutes), counted in the idea's `followups`. After 8
-tries a live idea needs the owner (`because` `auto_merge_on`, "turn auto-merge off on GitHub"; its landings keep
-waiting), and a closed one gets the notice below. The owner's Retry on such an idea queues the follow-up again (the
-tries start over), and the controller's reading clears it on its own once GitHub shows the auto-merge off: the idea
-goes back to the status it had (`stopped.resume`).
-
-Turning it **on** queues a waiting merge step again, and a finish card that was done with its pull
-request open (auto-merge was off) starts again, so its run tests, reviews and publishes with auto-merge.
-
-**Abandoning** an idea stops its finish card: when GitHub's auto-merge of its open pull request may be on (`enabled`
-or `turning_off`), the finish merge step is queued once more only to turn it off (`idea_followup`
-`disable_auto_merge`, which may run on a finished or stopped run and pushes nothing; a queued merge step becomes that
-follow-up in place), and the run stops on its result; otherwise a finish run that has not ended stops at once. A
-finish publication a worker holds at that moment ends first: its receipt is still recorded for the closed idea, and
-when it shows GitHub's auto-merge on, the step is queued again only to turn it off. Every card of the idea whose merge
-into the branch no worker took yet stops too. The follow-up's job still carries the closed idea's branch in its
-`project_config` `idea_branches` (with `status` `closed`) and checks out from it, and the worker accepts a closed
-idea's branch only for this follow-up.
-
-The controller keeps reading a closed idea's pull request while GitHub's auto-merge of it may be on (`pr.auto_merge`
-`enabled` or `turning_off`, `pr.state` `open`), until GitHub shows it off, merged or closed. Still on with the finish
-run's merge step ended, the step is queued again only to turn it off (counted as above). The idea gets a `notice`
-`{because, text, at}`, shown as one attention item the owner dismisses (`{"action": "dismiss"}`), when Kordlet cannot
-turn the auto-merge off (`because` `auto_merge_on`: no merge step that can, or the tries ran out; cleared once GitHub
-shows it off) and when GitHub merged the abandoned idea's pull request (`merged_after_abandon`, with the pull request's
-number; `pr.state` becomes `merged`, the idea stays `closed`).
+**Abandoning** an idea stops its finish card: a finish run that has not ended stops at once, nothing more is queued
+to merge its pull request, and the controller no longer reads it. A finish publication a worker holds at that moment
+ends first: its receipt is still recorded for the closed idea (the pull request it opened or merged), and the run
+stops on it. Every card of the idea whose merge into the branch no worker took yet stops too. An abandoned idea's
+pull request stays on GitHub for the owner to close.
 
 ## Machines that cannot push
 
@@ -435,15 +396,15 @@ The merge step's job carries `target_branch`, `publication_branch` and `publish_
 | `publish_mode` | Job also carries | Worker does | Result |
 |---|---|---|---|
 | `idea_branch` (a card of an idea; `target_branch` is the idea branch) | `idea_head` (the recorded head when a worker claims it, or `null`) | Reads the idea branch; stops with nothing pushed unless it is the idea's (absent while `idea_head` is `null`, else at or descending from `idea_head`). Absent: creates it at the tested head (push with a lease that the branch does not exist). At the run's base, or an ancestor of the tested head: fast-forward push. Moved: `merge --no-ff` onto its head; clean → push the merge commit with a lease on that head; conflict → `destination_changed`. | `direct_push` receipt (plus `"created": true` when it created the branch), or the `idea_merge` receipt above, or the usual `destination_changed` receipt. |
-| `idea_pull_request` (the finish card; `target_branch` is the idea's target, `publication_branch` the idea branch) | `pull_request {title, body}`, `pr_auto_merge`, `ci_autofix`, `idea_lease`, and for the follow-up that only turns GitHub's auto-merge off `idea_followup: "disable_auto_merge"` | Fast-forward pushes the tested head to the idea branch (lease on the run's base). Opens the pull request into the target, or updates the title and body of the open one. `pr_auto_merge`: checks the target, then enables GitHub auto-merge (squash, with the title and body); if the repository does not allow it, waits for the checks and merges with the normal merge path's checks. A moved or unprotected target found after auto-merge was or may have been enabled turns it off before the error is reported. Off: turns an enabled auto-merge off. Otherwise waits for the checks up to the step's wait. `disable_auto_merge`: pushes nothing; turns auto-merge of the idea branch's open pull request off, or reports the pull request merged, closed or absent. | Merged: the usual merge receipt with `pr_number`, `pr_url` and `source_branch`. Not merged: `{"method": "idea_pull_request", "pull_request_opened": true, "merged": false, "auto_merge": bool, "checks": "passed" | "pending", "pr_number", "pr_url", "head", "target_branch", "source_branch"}`. `disable_auto_merge`: `{"method": "idea_pull_request", "followup": "disable_auto_merge", "state": "open" | "merged" | "closed" | "none", "pull_request_opened", "merged", "auto_merge": false, "pr_number", "pr_url", "pr_head", "head", "target_branch", "source_branch"}` (no `pr_number` for `none`). Failing checks: the usual `ci_failed` result with `source_branch` = the idea branch. Any other failure: `data.idea_pull_request` with the open pull request as GitHub shows it. |
+| `idea_pull_request` (the finish card; `target_branch` is the idea's target, `publication_branch` the idea branch) | `pull_request {title, body}`, `pr_auto_merge`, `ci_autofix`, `idea_lease` | Fast-forward pushes the tested head to the idea branch (lease on the run's base). Opens the pull request into the target, or updates the title and body of the open one. Waits for the checks up to the step's wait. `pr_auto_merge`: checks the target first, and once the checks passed merges the pull request itself (squash, with the title and body) with the normal merge path's checks; GitHub's own auto-merge is never turned on. | Merged: the usual merge receipt with `pr_number`, `pr_url` and `source_branch`. Not merged: `{"method": "idea_pull_request", "pull_request_opened": true, "merged": false, "checks": "passed" | "pending", "pr_number", "pr_url", "head", "target_branch", "source_branch"}`. Failing checks: the usual `ci_failed` result with `source_branch` = the idea branch. Any other failure: `data.idea_pull_request` with the open pull request as GitHub shows it. |
 
 Details of the worker's side:
 
 - **Who may publish.** An idea publication needs the same GitHub repository and pull request policy in both
   enrollments and never resumes a pending publication. An `idea_branch` target must have the idea branch shape (the
   prefix rules above and a slug of lowercase letters, digits and single `-`), must be one of the project's live
-  `idea_branches` the step's `project_config` carries (a `closed` or `merged` one only for the follow-up that turns
-  auto-merge off), and is never a default, merge or source branch of either
+  `idea_branches` the step's `project_config` carries (never a `closed` or `merged` one), and is never a default,
+  merge or source branch of either
   enrollment: an idea branch is a working branch, like a run's own source branch. The finish step's
   `publication_branch` follows the same rule; its target must be a merge branch of the worker's enrollment when
   `pr_auto_merge` is on, else a merge or source branch.
@@ -455,36 +416,33 @@ Details of the worker's side:
   or for a CI repair the head its original run pushed). The worker pushes nothing when the branch is at the tested
   head, fast-forwards it (lease on its observed head), or replaces it only when its head is `idea_lease`; any other
   head stops the step without a push.
-- **Pull request.** GitHub's auto-merge is turned on through the GraphQL `enablePullRequestAutoMerge` mutation
-  (`gh api graphql`, squash, the title and description as the commit), and off through
-  `disablePullRequestAutoMerge`, read back. When turning it on is refused, the worker merges (squash) once the checks
-  pass, within the step's wait, only with the target unmoved, strictly protected when enrolled, and the pull request
-  `clean`; a target that moved past the tested head is reported as `destination_changed` although the idea's own pull
-  request is open, with GitHub's auto-merge as well once the checks passed or the pull request is `behind`.
+- **Pull request.** With `pr_auto_merge` the worker merges (squash, `PUT pulls/<n>/merge` with the tested head) once
+  the checks passed, within the step's wait, only with the target unmoved, strictly protected when enrolled, and the
+  pull request `clean`; a target that moved past the tested head is reported as `destination_changed` although the
+  idea's own pull request is open. No step sends a GraphQL request: GitHub's auto-merge is never turned on or off.
 - **Receipts** are re-read with the worker's own GitHub read before it reports them and carry `"verified_via":
   "github_api"`.
 - **Helper environment** (built by the worker, never by model text): `KORDLET_PUBLISH_MODE` (`idea_branch` or
   `idea_pull_request`), `KORDLET_DEFAULT_BRANCH`, for a landing `KORDLET_IDEA_HEAD` (empty before the first card
   lands), and for the finish step `KORDLET_SOURCE_BRANCH`, `KORDLET_PR_TITLE`, `KORDLET_PR_BODY`,
-  `KORDLET_PR_AUTO_MERGE` (`1`/`0`), `KORDLET_IDEA_LEASE` and, for the turning off alone, `KORDLET_IDEA_FOLLOWUP`
-  (`disable`).
-- **Sources.** A claimed step's `project_config` carries the project's live `idea_branches` (and, for the follow-up
-  that turns an abandoned idea's auto-merge off, its closed branch); a worker with source
+  `KORDLET_PR_AUTO_MERGE` (`1`/`0`) and `KORDLET_IDEA_LEASE`.
+- **Sources.** A claimed step's `project_config` carries the project's live `idea_branches`; a worker with source
   sync adds the ones in the idea branch shape (never its default branch) to its source allowlist, so it fetches the
   idea branch as it fetches an enrolled branch. A project without source sync starts from the pinned base commit,
   which the worker's checkout must already have.
 
 The controller accepts a receipt only with the worker's own GitHub read-back (`"verified_via": "github_api"`) and the
-exact branch, head and pull request it expects, as for other publications, and keeps reading an idea's open pull
-request (state, checks, merge, auto-merge) through its own read-only GitHub access until it is merged or closed, so an
-auto-merge that completes after the step ended still finishes the idea.
+exact branch, head and pull request it expects, as for other publications, and keeps reading a live idea's open pull
+request (state, checks, merge) through its own read-only GitHub access until it is merged or closed, so a merge made
+on GitHub after the step ended (by a person, say) still finishes the idea, and passed checks with auto-merge on queue
+the finish merge step that merges it.
 
 - The merge step's result is recorded on the idea as `pr` `{number, url, state, checks}` and `status` `pr_open`, or
   `merged`. A pending finish publication leaves the run merging; the controller's reading completes it.
 - The controller reads the pull request of each live idea that has one open (`pr_open`, or `active`, `finishing` or
   `needs_owner` with `pr.state` `open`) at most every two minutes (`GET pulls/<n>`, then the head's `check-runs` and
-  `status`) and stores `{number, state, merged, checks, head, auto_merge}` as the system setting
+  `status`) and stores `{number, state, merged, checks, head}` as the system setting
   `idea_pr:<draft id>`, which the domain applies and does not keep: a merge sets the idea `merged` and completes the
   finish card; a pull request closed without merging sets the idea `closed` and blocks the finish run; an open one
-  records its checks and auto-merge, with auto-merge off and checks passed completes the finish card, and otherwise
-  follows the pull request up (above).
+  records its checks, with auto-merge off and checks passed completes the finish card, and otherwise follows the pull
+  request up (above).

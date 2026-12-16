@@ -132,7 +132,7 @@ pub fn idea_pull_request(doc: &Value) -> bool {
 }
 
 /// IDEAS-01: whether an idea's merge step needs its publisher's scope to list the destination branch. A landing in an
-/// idea branch, and an idea pull request GitHub does not auto-merge, merge nothing into an enrolled branch: the
+/// idea branch, and an idea pull request Kordlet does not merge, merge nothing into an enrolled branch: the
 /// repository's scope is enough and the publication authority checks the destination.
 pub fn scope_names_destination(job: &Value) -> bool {
     let auto_merge = get(job, "pr_auto_merge") == Some(&Value::Bool(true));

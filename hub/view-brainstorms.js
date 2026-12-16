@@ -420,7 +420,7 @@ export function mount(root, route, { setTitle }) {
     return h('section', { class: 'bs-section settings-row' },
       mode ? h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'Publish' }), h('p', { class: 'muted small', text: modeNote })), mode) : null,
       h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'Target branch' }), h('p', { class: 'muted small', text: draft.publish_mode === 'idea_branch' ? 'Where the plan’s one pull request goes.' : 'Where the created tasks merge.' })), target, branches),
-      ideas && draft.publish_mode === 'idea_branch' ? h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'Auto-merge' }), h('p', { class: 'muted small', text: 'Merge the final pull request once its required checks pass.' })),
+      ideas && draft.publish_mode === 'idea_branch' ? h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'Auto-merge' }), h('p', { class: 'muted small', text: 'Kordlet merges the pull request once its required checks pass.' })),
         toggleSwitch('Auto-merge', draft.pr_auto_merge === true, (next) => save({ pr_auto_merge: next }, 'Auto-merge ' + (next ? 'on.' : 'off.'))(), { disabled: busy })) : null,
       h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'After adding' }), h('p', { class: 'muted small', text: draft.autopilot ? 'Auto: eligible cards start when a worker is free.' : 'Manual: cards wait in To do until you move them to Plan.' })),
         toggleSwitch('Auto pickup', !!draft.autopilot, (next) => save({ autopilot: next }, next ? 'Auto pickup on.' : 'Manual pickup.')(), { disabled: busy })),
@@ -475,7 +475,7 @@ export function mount(root, route, { setTitle }) {
       h('div', { class: 'section-head' }, h('h2', { text: 'Idea' }), h('span', { class: 'spacer' }), pill(status.tone, status.label)),
       h('dl', { class: 'idea-rows' }, rows.flatMap(([label, value]) => [h('dt', { text: label }), h('dd', null, value)])),
       // The settings stay visible after the idea merged or closed, but no longer change.
-      h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'Auto-merge' }), h('p', { class: 'muted small', text: 'Merge the pull request once its required checks pass.' })),
+      h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'Auto-merge' }), h('p', { class: 'muted small', text: 'Kordlet merges the pull request once its required checks pass.' })),
         toggleSwitch('Auto-merge', idea.pr_auto_merge === true, (next) => act({ pr_auto_merge: next }, 'Auto-merge ' + (next ? 'on.' : 'off.'))(), { disabled: !open })),
       h('div', { class: 'setting' }, h('div', null, h('strong', { text: 'Auto-fix failing checks' }), h('p', { class: 'muted small', text: 'Repair failing checks of the pull request, at most twice in 72 hours.' })),
         toggleSwitch('Auto-fix', idea.ci_autofix !== false, (next) => act({ ci_autofix: next }, 'Auto-fix ' + (next ? 'on.' : 'off.'))(), { disabled: !open })),

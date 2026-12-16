@@ -3811,8 +3811,7 @@ pub fn idea(ctx: &mut Ctx<'_>, draft_id: &str, body: &Doc, context: &ActionConte
 ///   the idea is active again;
 /// - `replan`: the card leaves the idea, and the brainstorm reopens with a message that says what landed and what is
 ///   left, so the brain plans the rest; the idea stays `needs_owner` (with `replanning`) until the new plan is added;
-/// - `abandon`: the idea is `closed`; its branch is no longer accepted anywhere;
-/// - `dismiss`: the idea's notice (`notice`, about an idea that ended) goes.
+/// - `abandon`: the idea is `closed`; its branch is no longer accepted anywhere.
 ///
 /// The first three need an idea that waits for the owner; `abandon` refuses an idea already merged or closed.
 pub fn idea_with(
@@ -3837,15 +3836,10 @@ pub fn idea_with(
     require_owner(context, "Only the owner may act on an idea")?;
     let action = match body.get("action") {
         None => None,
-        Some(Value::String(a))
-            if matches!(
-                a.as_str(),
-                "retry" | "finish_without" | "replan" | "abandon" | "dismiss"
-            ) =>
-        {
+        Some(Value::String(a)) if matches!(a.as_str(), "retry" | "finish_without" | "replan" | "abandon") => {
             Some(a.clone())
         }
-        Some(_) => return bad("action must be retry, finish_without, replan, abandon or dismiss"),
+        Some(_) => return bad("action must be retry, finish_without, replan or abandon"),
     };
     let settings: Vec<(&str, bool)> = ["pr_auto_merge", "ci_autofix"]
         .into_iter()
@@ -3892,8 +3886,6 @@ pub fn idea_with(
     let mut undropped = false;
     // More cards are about to land in the idea (a stopped card retried, a re-plan).
     let mut more_cards = false;
-    // GitHub's auto-merge of the idea's pull request is turned off again (the finish card stopped for it).
-    let mut turn_off_retry = false;
     if !settings.is_empty() {
         for (key, flag) in &settings {
             idea.insert((*key).into(), json!(flag));
@@ -3912,13 +3904,7 @@ pub fn idea_with(
     }
     let mut status = status;
     if let Some(action) = action.as_deref() {
-        if action == "dismiss" {
-            // The owner read the notice of an idea that ended (GitHub merged it after it was abandoned, say).
-            if !idea.get(crate::idea_finish::NOTICE_KEY).is_some_and(Value::is_object) {
-                return Err(Rejection::Conflict("This idea has no notice to dismiss".into()));
-            }
-            idea.remove(crate::idea_finish::NOTICE_KEY);
-        } else if action == "abandon" {
+        if action == "abandon" {
             if !ideas::live_status(&status) {
                 return Err(Rejection::Conflict(format!("This idea is already {status}")));
             }
@@ -3941,10 +3927,6 @@ pub fn idea_with(
                 return Err(Rejection::Conflict(
                     "The idea's pull request is being published; retry the card when that ends".into(),
                 ));
-            }
-            // A card that lands joins the open pull request: GitHub's auto-merge of it is turned off first.
-            if let Some(refusal) = crate::idea_finish::reopen_refusal(ctx.view, draft_id) {
-                return Err(Rejection::Conflict(refusal.into()));
             }
             let card_id = card_id.to_string();
             let kept: Vec<Value> = ideas::list(&idea, "dropped_card_ids")
@@ -4004,26 +3986,17 @@ pub fn idea_with(
                 |r| r.key.clone(),
             );
             let finish = stopped.get("finish").is_some_and(truthy);
-            let turn_off = finish && s(&stopped, "because") == crate::idea_finish::BECAUSE_AUTO_MERGE_ON;
-            // Cards that land join the open pull request: GitHub's auto-merge of it is turned off first.
+            // Cards that land change the branch of the open pull request: the finish run stops first, and its card
+            // starts again after them, so nothing merges what was not tested and reviewed.
             if action == "replan" || (action == "retry" && !finish) {
-                if let Some(refusal) = crate::idea_finish::reopen_refusal(ctx.view, draft_id) {
-                    return Err(Rejection::Conflict(refusal.into()));
+                if crate::idea_finish::finish_publishing(ctx.view, draft_id) {
+                    return Err(Rejection::Conflict(
+                        "The idea's pull request is being published; try again when that ends".into(),
+                    ));
                 }
                 more_cards = true;
             }
             match action {
-                // GitHub's auto-merge could not be turned off: the finish card's merge step tries again, and the idea
-                // goes on as it was.
-                "retry" if turn_off => {
-                    turn_off_retry = true;
-                    status = stopped
-                        .get("resume")
-                        .and_then(Value::as_str)
-                        .filter(|r| matches!(*r, "active" | "finishing" | "pr_open"))
-                        .unwrap_or("pr_open")
-                        .into();
-                }
                 // The finish card: its run waiting on the pull request is queued again, or it starts again.
                 "retry" if finish => {
                     finish_retry = true;
@@ -4079,7 +4052,7 @@ pub fn idea_with(
     // IDEAS-01: the idea's finish follows what changed, on top of the idea as written.
     let auto_merge_after = idea.get("pr_auto_merge").and_then(Value::as_bool).unwrap_or(false);
     let abandon = action.as_deref() == Some("abandon");
-    if abandon || finish_retry || turn_off_retry || undropped || more_cards || auto_merge_after != auto_merge_before {
+    if abandon || finish_retry || undropped || more_cards || auto_merge_after != auto_merge_before {
         let followed = on_top(ctx, &decision.events, |c| -> Result<Decision, Rejection> {
             let seams = crate::board::completion::Live;
             let mut work = crate::board::card::Work::new(c);
@@ -4092,14 +4065,21 @@ pub fn idea_with(
                 if finish_retry {
                     crate::idea_finish::retry_finish(&seams, &mut work, draft_id)?;
                 }
-                if turn_off_retry {
-                    crate::idea_finish::retry_turn_off(&mut work, draft_id)?;
-                }
                 if undropped {
-                    crate::idea_finish::reopened(&seams, &mut work, draft_id);
+                    crate::idea_finish::reopened(
+                        &seams,
+                        &mut work,
+                        draft_id,
+                        "A dropped card of the idea was brought back; the finish card starts again after it lands",
+                    );
                 }
                 if more_cards {
-                    crate::idea_finish::hold_pull_request(&mut work, draft_id);
+                    crate::idea_finish::reopened(
+                        &seams,
+                        &mut work,
+                        draft_id,
+                        "More cards land in the idea; the finish card starts again after them",
+                    );
                 }
             }
             Ok(work.finish())

@@ -1,0 +1,6 @@
+# Kordlet merges an idea's pull request itself once its required checks pass and never uses GitHub's own auto-merge: no GraphQL request from any finish publication, and turning auto-merge on after the pull request opened.
+package = "IDEAS-MERGE-01"
+
+[added]
+kordlet-domain = 1
+kordlet-targets = 1

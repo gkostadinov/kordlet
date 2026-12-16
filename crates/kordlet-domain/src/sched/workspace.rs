@@ -295,14 +295,9 @@ fn build(view: &dyn View, config: &Config, step: &Step, run: &Run, deps: &dyn Wo
     let context = field(&job, "source_context");
     if !context.is_null() {
         let project_id = field(&run_doc, "project").as_str().unwrap_or_default();
-        let mut project = effective_projects(view, config)
+        let project = effective_projects(view, config)
             .remove(project_id)
             .ok_or_else(|| "Project is not enrolled".to_string())?;
-        // IDEAS-01: the follow-up that only turns GitHub's auto-merge off still checks out its idea's branch after
-        // the idea closed or merged.
-        if let Some(policy) = project.as_object_mut() {
-            crate::idea_finish::with_followup_branch(view, policy, &run_doc, &job);
-        }
         validate_context(&project, context)?;
         if &select_source(&project, &source_run)? != context {
             return Err("Job source context does not match its frozen run source".to_string());

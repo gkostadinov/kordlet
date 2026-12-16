@@ -40,8 +40,8 @@ pub const OCCUPIED_RECEIPT: &str = "merge-branch-occupied.json";
 pub const PUBLISH_MODE_ENV: &str = "KORDLET_PUBLISH_MODE";
 /// Its one value.
 pub const PULL_REQUEST_ONLY: &str = "pull_request_only";
-/// IDEAS-01: the variables of an idea's finish publication: the pull request's title and description, whether GitHub
-/// auto-merges it (`1`), and the idea branch head its push may replace.
+/// IDEAS-01: the variables of an idea's finish publication: the pull request's title and description, whether the
+/// worker merges it once its checks passed (`1`), and the idea branch head its push may replace.
 pub const PR_TITLE_ENV: &str = "KORDLET_PR_TITLE";
 pub const PR_BODY_ENV: &str = "KORDLET_PR_BODY";
 pub const PR_AUTO_MERGE_ENV: &str = "KORDLET_PR_AUTO_MERGE";
@@ -49,10 +49,6 @@ pub const IDEA_LEASE_ENV: &str = "KORDLET_IDEA_LEASE";
 /// IDEAS-01: the idea branch head the controller recorded for a landing (empty before the first card lands): the
 /// branch must be absent while it is empty, and descend from it otherwise.
 pub const IDEA_HEAD_ENV: &str = "KORDLET_IDEA_HEAD";
-/// IDEAS-01: a finish publication that only turns GitHub's auto-merge of the open pull request off (`disable`).
-pub const IDEA_FOLLOWUP_ENV: &str = "KORDLET_IDEA_FOLLOWUP";
-/// IDEAS-01: the `followup` of that publication's receipt, which says the state of the idea branch's pull request.
-pub const DISABLE_FOLLOWUP: &str = "disable_auto_merge";
 /// PR-BRANCH-NAME-01: the variable that names the publication's source branch.
 pub const SOURCE_BRANCH_ENV: &str = "KORDLET_SOURCE_BRANCH";
 /// The source branch of a run that stores no readable name.
@@ -136,15 +132,13 @@ pub enum IdeaPublication {
     /// only on a branch that descends from it, so a branch of another publication that took the name is never used.
     Branch { recorded: Option<String> },
     /// Push the tested head to the idea branch (`source`), open or update its pull request into `target`, and, with
-    /// `auto_merge`, have GitHub merge it (squash) once its checks pass.
+    /// `auto_merge`, merge it (squash) once its checks passed and every merge check holds.
     PullRequest {
         title: String,
         body: String,
         auto_merge: bool,
         /// The idea branch head the push may replace when the tested head does not descend from it.
         lease: Option<String>,
-        /// Only turn GitHub's auto-merge of the open pull request off: push nothing, change nothing else.
-        disable_only: bool,
     },
 }
 
@@ -212,21 +206,11 @@ impl MergeSpec {
                 if title.is_empty() || body.trim().is_empty() || lease.as_deref().is_some_and(|l| !is_revision(l)) {
                     return Err(blocked("An idea pull request needs its title, description and lease"));
                 }
-                let disable_only = match get(IDEA_FOLLOWUP_ENV).as_str() {
-                    "" => false,
-                    "disable" => true,
-                    _ => return Err(blocked("Unknown idea follow-up")),
-                };
-                let auto_merge = get(PR_AUTO_MERGE_ENV) == "1";
-                if disable_only && auto_merge {
-                    return Err(blocked("Turning auto-merge off never turns it on"));
-                }
                 Some(IdeaPublication::PullRequest {
                     title,
                     body,
-                    auto_merge,
+                    auto_merge: get(PR_AUTO_MERGE_ENV) == "1",
                     lease,
-                    disable_only,
                 })
             }
             _ => None,

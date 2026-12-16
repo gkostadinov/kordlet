@@ -77,12 +77,8 @@ pub fn interactive_job(job: &Value) -> bool {
 }
 
 /// v1 `after_completion` (`controller.py:40-42`): questions and environment deploys may run on a finished task.
-/// IDEAS-01: so may the merge step of an idea's finish run that only turns GitHub's auto-merge off.
 pub fn after_completion(job: &Value) -> bool {
-    field(job, "stage").as_str() == Some("answer")
-        || truthy(field(job, "environment"))
-        || (field(job, "stage").as_str() == Some("merge")
-            && field(job, crate::idea_finish::FOLLOWUP_KEY).as_str() == Some(crate::idea_finish::FOLLOWUP_DISABLE))
+    field(job, "stage").as_str() == Some("answer") || truthy(field(job, "environment"))
 }
 
 /// v1 `_eligible` for one worker, against every worker the view holds and the running steps.

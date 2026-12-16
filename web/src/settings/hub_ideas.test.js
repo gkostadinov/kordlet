@@ -152,7 +152,8 @@ test("Retry, Finish without it and Re-plan go only to the card the idea's stoppe
   assert.equal(ideaStoppedCard({ ...idea, stopped: { card_id: "b" } }, cards).title, "Export button (renamed)");
   assert.equal(ideaStoppedCard({ ...idea, stopped: { card_id: "z", because: "trash" } }, cards).title, "z");
   assert.equal(ideaStoppedText({ title: "z", because: "trash" }), "“z” was moved to Trash.");
-  assert.match(ideaStoppedText({ title: "Finish", because: "auto_merge_on" }), /turn it off on GitHub\.$/);
+  assert.equal(ideaStoppedText({ title: "Finish", because: "auto_merge_on" }), "“Finish” stopped.");
+  assert.match(ideaStoppedText({ title: "Finish", because: "not_merged" }), /Kordlet could not merge it/);
   assert.match(ideaStoppedText({ title: "Finish", because: "checks_failed" }), /checks fail/);
   // A re-plan that is open, an idea that is not waiting and a needs_owner idea without a record offer nothing.
   for (const other of [{ ...idea, replanning: true }, { ...idea, status: "active" }, { ...idea, status: "merged" }, { ...idea, stopped: null }, { ...idea, stopped: { card_id: "" } }, null]) {

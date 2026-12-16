@@ -47,7 +47,7 @@ export function createComposer({ mode = 'auto', onAsk = null, onDone = null, aut
   const target = h('input', { class: 'input sm mono', type: 'text', list: listId, autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Target branch', placeholder: 'Project default' });
   const targetList = h('datalist', { id: listId });
   const autoMerge = h('input', { type: 'checkbox' });
-  const autoMergeLabel = h('label', { class: 'check sm', title: 'Merge the final pull request once its required checks pass' }, autoMerge, h('span', { text: 'Auto-merge the final pull request' }));
+  const autoMergeLabel = h('label', { class: 'check sm', title: 'Kordlet merges the pull request once its required checks pass' }, autoMerge, h('span', { text: 'Auto-merge the final pull request' }));
   const ci = h('input', { type: 'checkbox' });
   const ciLabel = h('label', { class: 'check sm', title: 'Let agents repair failing checks of the pull request' }, ci, h('span', { text: 'Auto-fix failing checks' }));
   const subagents = h('input', { type: 'checkbox' });

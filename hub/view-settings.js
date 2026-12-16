@@ -225,7 +225,7 @@ export function mount(root, route, { setTitle }) {
     const syncPrefix = () => { const problem = branchPrefixProblem(prefix.value); prefixNote.textContent = problem || 'Each plan’s branch is this prefix and the plan’s name, for example ' + prefix.value + 'csv-export.'; prefixNote.classList.toggle('error', !!problem); };
     prefix.addEventListener('input', syncPrefix); syncPrefix();
     const autoMerge = h('input', { type: 'checkbox', checked: initialSettings.pr_auto_merge });
-    const autoMergeField = h('label', { class: 'check' }, autoMerge, h('span', { text: 'Auto-merge a plan’s pull request once its required checks pass' }));
+    const autoMergeField = h('label', { class: 'check' }, autoMerge, h('span', { text: 'Auto-merge a plan’s pull request: Kordlet merges it once its required checks pass' }));
     const autoFix = h('input', { type: 'checkbox', checked: initialSettings.auto_fix });
     const autoFixField = h('label', { class: 'check' }, autoFix, h('span', { text: 'Auto-fix failing checks of pull requests' }));
     const subagents = h('input', { type: 'checkbox', checked: initialSettings.subagents });

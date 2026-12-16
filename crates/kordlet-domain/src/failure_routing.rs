@@ -811,8 +811,8 @@ pub fn try_on_failure(ctx: &mut Ctx<'_>, run: &Run, step: &Step) -> Result<Vec<N
     {
         return Ok(events);
     }
-    // IDEAS-01: a failed merge step of an idea's finish run: turning GitHub's auto-merge off is tried again, and a
-    // live idea records what the worker showed of its pull request before the failure is routed as usual.
+    // IDEAS-01: a failed merge step of an idea's finish run: an idea that is no longer live publishes nothing more,
+    // and a live idea records what the worker showed of its pull request before the failure is routed as usual.
     if stage == "merge" {
         if let Some(events) = crate::idea_finish::publication_failed(ctx, run, step) {
             return Ok(events);

@@ -12,10 +12,9 @@
 //! * [`ForgeServer`] holds a small model of a few repositories (branches with a commit graph, pull requests, check
 //!   data) and serves it over loopback. A pull request created through it, merged through it, then compared answers
 //!   as GitHub does: the merge moves the base branch to a merge commit that has both heads as parents (one parent for
-//!   a squash merge). A pull request's title and body can be edited, and GitHub's auto-merge mutation
-//!   (`POST graphql`, `enablePullRequestAutoMerge`) merges a mergeable one at once (squash). A scripted
-//!   response list overrides any route, in order, to produce the races the model alone cannot (a check that flips, a
-//!   pull request edited between two reads, an outage).
+//!   a squash merge). A pull request's title and body can be edited. A scripted response list overrides any route, in
+//!   order, to produce the races the model alone cannot (a check that flips, a pull request edited between two reads,
+//!   an outage).
 //! * [`install_gh`] writes a `gh` executable beside a file that names the forge; it understands `gh api` (read,
 //!   `--method`, `--input -`) and `gh auth git-credential`, and prints what the real command prints: the response body
 //!   on success, and on an HTTP error the error body (which carries `"status"`) with exit code 1.
@@ -45,8 +44,6 @@
 //! | `checks`, `statuses` | Revision to its check runs, or to `{state, statuses}` |
 //! | `check_runs`, `annotations`, `workflow_runs`, `jobs`, `logs` | Rows by id; a job's log is plain text |
 //! | `permissions` | The login's permissions the repository read returns (default: push and pull) |
-//! | `allow_auto_merge` | Whether GitHub's auto-merge may be turned on (default `true`) |
-//! | `auto_merge_holds` | Whether a pull request with auto-merge on waits instead of merging at once (default `false`); `disablePullRequestAutoMerge` turns it off |
 //!
 //! `script` (beside `repos`) is a list of `{match, responses}`: `match` is `"<METHOD> <path>"` (a trailing `*` matches
 //! a prefix). A pattern without `?` compares the path alone, so it matches a read with any query string; a pattern that
@@ -152,7 +149,7 @@ def create_pull(name, repo, body):
     if any(row["head"]["ref"] == head and row["base"]["ref"] == base and row.get("state") == "open" for row in repo.get("pulls", [])):
         return 422, {"message": "Validation Failed", "errors": [{"message": "A pull request already exists"}]}
     number = max([row["number"] for row in repo.get("pulls", [])] + [0]) + 1
-    row = {"number": number, "node_id": "PR_" + str(number), "html_url": "https://github.com/" + name + "/pull/" + str(number), "state": "open", "merged": False, "draft": False,
+    row = {"number": number, "html_url": "https://github.com/" + name + "/pull/" + str(number), "state": "open", "merged": False, "draft": False,
            "title": body.get("title", ""), "body": body.get("body", ""), "mergeable": True, "mergeable_state": "clean",
            "head": {"sha": repo["branches"][head]["sha"], "ref": head, "repo": {"full_name": name}},
            "base": {"sha": repo["branches"][base]["sha"], "ref": base, "repo": {"full_name": name}}}
@@ -213,25 +210,6 @@ def route(method, path, query, body):
     if path == "/__control/patch" and method == "POST":
         deep_merge(spec, body)
         return 200, {"ok": True}
-    if path == "/graphql" and method == "POST":
-        # Only GitHub's auto-merge mutations: turned on, the pull request with that node id merges (squash) once
-        # mergeable (unless the repository's `auto_merge_holds`); turned off, it keeps waiting.
-        node = (body.get("variables") or {}).get("id")
-        disable = "disablePullRequestAutoMerge" in (body.get("query") or "")
-        for name, repo in spec.get("repos", {}).items():
-            for row in repo.get("pulls", []):
-                if row.get("node_id", "PR_" + str(row["number"])) == node:
-                    if disable:
-                        row["auto_merge"] = None
-                        return 200, {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"number": row["number"]}}}}
-                    if not repo.get("allow_auto_merge", True):
-                        return 200, {"errors": [{"message": "Auto merge is not allowed for this repository"}]}
-                    row["auto_merge"] = {"merge_method": "SQUASH"}
-                    ready = row.get("mergeable") is True and row.get("mergeable_state") == "clean"
-                    if ready and not repo.get("auto_merge_holds", False):
-                        merge_pull(repo, row, {"sha": row["head"]["sha"], "merge_method": "squash"})
-                    return 200, {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"number": row["number"]}}}}
-        return 200, {"errors": [{"message": "Could not resolve to a node"}]}
     match = re.fullmatch(r"/repos/([^/]+/[^/]+)(/.*)?", path)
     if not match:
         return error(404, "Not Found")

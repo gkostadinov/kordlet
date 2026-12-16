@@ -632,8 +632,7 @@ export function ideaStoppedText(stopped) {
   const why = {
     failed: 'failed', cancelled: 'was cancelled', trash: 'was moved to Trash',
     checks_failed: 'has a pull request whose checks fail and are not repaired automatically',
-    not_merged: 'has a pull request whose checks passed, but nothing merged it',
-    auto_merge_on: 'has a pull request whose GitHub auto-merge Kordlet could not turn off; turn it off on GitHub',
+    not_merged: 'has a pull request whose checks passed, but Kordlet could not merge it',
   }[stopped.because] || 'stopped';
   return '“' + stopped.title + '” ' + why + '.';
 }
