@@ -324,19 +324,11 @@ mod tests {
         assert!(!data.exists(), "nothing was created");
     }
 
-    /// A v1 data directory built by v1's own code (the builder of the importer's tests), and its database.
+    /// A v1 data directory in the v1 data shape, written by the importer tests' builder from a recorded v1 schema,
+    /// and its database.
     fn v1_database(dir: &Path) -> PathBuf {
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kordlet-compat-v1/tests/p1_13_v1_db.py");
         let data = dir.join("v1data");
-        let python = std::env::var("KORDLET_PYTHON").unwrap_or_else(|_| "python3".to_string());
-        let out = std::process::Command::new(python)
-            .arg(script)
-            .arg("build")
-            .arg(&data)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .output()
-            .expect("run python3");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        crate::sidecar::v1_data::build(&data, None, true).expect("build the v1 data directory");
         data.join("controller.sqlite3")
     }
 

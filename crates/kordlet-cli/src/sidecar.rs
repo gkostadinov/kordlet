@@ -656,6 +656,12 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
     }
 }
 
+/// Synthetic v1 data directories in the v1 data shape, shared with the tests of `kordlet-compat-v1` (and of
+/// `admin::import`: a file is included once per crate).
+#[cfg(test)]
+#[path = "../../kordlet-compat-v1/tests/v1_data/mod.rs"]
+pub(crate) mod v1_data;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -862,25 +868,10 @@ mod tests {
         assert!(verdict.is_ok() || verdict.is_err());
     }
 
-    // ---- the whole sidecar, on a v1 database built by v1's own tables -------------------------------------------
+    // ---- the whole sidecar, on a v1 database in the v1 data shape (the test builder's, from a recorded v1 schema) ---
 
     fn local(_: &Path) -> std::io::Result<kordlet_proc::FsKind> {
         Ok(kordlet_proc::FsKind::Local)
-    }
-
-    fn history(args: &[&str]) -> Value {
-        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("p1_21_v1_history.py");
-        let python = std::env::var("KORDLET_PYTHON").unwrap_or_else(|_| "python3".to_string());
-        let out = std::process::Command::new(python)
-            .arg(script)
-            .args(args)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .output()
-            .expect("run python3");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        serde_json::from_slice(out.stdout.trim_ascii()).expect("the builder prints JSON")
     }
 
     async fn get(url: &str, token: Option<&str>) -> (u16, Value) {
@@ -908,7 +899,7 @@ mod tests {
     async fn the_sidecar_imports_serves_the_read_surfaces_and_follows_v1() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("v1");
-        history(&["build", data.to_str().unwrap()]);
+        v1_data::history_build(&data).expect("build the v1 history");
         let side = dir.path().join("sidecar");
         let opts = SidecarOpts {
             v1_db: data.join("controller.sqlite3"),
@@ -1015,7 +1006,7 @@ mod tests {
         assert!(rows["days"].as_u64().unwrap() >= 1);
 
         // v1 moves on: a step finishes, another is claimed, one more run blocks.
-        history(&["step", data.to_str().unwrap()]);
+        v1_data::history_step(&data).expect("v1's next step");
         let (sidecar, summary) = pass(sidecar).await;
         assert!(summary.appended > 0, "{summary:?}");
         assert!(

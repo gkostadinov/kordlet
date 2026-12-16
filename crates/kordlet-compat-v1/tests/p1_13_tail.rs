@@ -1,4 +1,5 @@
-//! P1-13: the tailer follows changes the Python controller makes after an import.
+//! P1-13: the tailer follows the changes v1's controller makes after an import (its writes replayed by the test
+//! builder).
 
 mod p1_13_support;
 
@@ -28,7 +29,7 @@ mod tail {
     }
 
     #[test]
-    fn the_tailer_picks_up_a_python_change_within_one_poll() {
+    fn the_tailer_picks_up_a_v1_change_within_one_poll() {
         let (v1, _dir, j) = imported();
         let job = v1.info["running_job"].as_str().unwrap().to_string();
         assert!(j.readers().lease(&job).unwrap().is_some());

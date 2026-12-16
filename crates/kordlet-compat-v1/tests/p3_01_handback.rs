@@ -1,4 +1,5 @@
-//! P3-01: the v1 mirror and the handback, against v1 databases built by v1's own code.
+//! P3-01: the v1 mirror and the handback, against v1 databases in the v1 data shape, written by the test builder from
+//! a recorded v1 schema.
 
 mod p1_13_support;
 
@@ -46,7 +47,7 @@ mod tests {
         use super::super::*;
 
         #[test]
-        fn the_mirror_holds_v1s_rows_the_live_token_and_the_artifacts_and_python_carries_on_from_it() {
+        fn the_mirror_holds_v1s_rows_the_live_token_and_the_artifacts_and_v1_carries_on_from_it() {
             let (v1, _dir, j) = imported();
             let report = mirror::build(&j, &mirror_opts()).unwrap();
             assert_eq!(report.watermark, j.readers().head().unwrap().unwrap().seq);
@@ -78,13 +79,14 @@ mod tests {
             );
             drop(conn);
 
-            // Installed into a v1 data directory, v1's own code writes to it and its event ids continue after the journal's.
+            // Installed into a v1 data directory, v1's controller writes to it (its writes replayed by the test
+            // builder) and its event ids continue after the journal's.
             let target = tempfile::tempdir().unwrap();
             let data = target.path().join("data");
             let installed = handback::install(&report.path, &data, "test").unwrap();
             assert!(installed.kept.is_none());
             let events_before = v1.info["events"].as_i64().unwrap();
-            let changed = python(&["mutate", data.to_str().unwrap()]);
+            let changed = mutate(&data);
             assert_eq!(changed["job"], json!(running));
             let after = db::open(&data.join(MIRROR_DB), Mode::ReadOnly, pragmas()).unwrap();
             let (min_new, status): (i64, String) = after

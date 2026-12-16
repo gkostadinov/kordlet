@@ -1,7 +1,7 @@
 //! The handback with `ActiveTimeBudget` (P4-02), `LinkV2` (P4-09) and `QuotaDispatch` (P5-02) on, end to end on a
-//! journal imported from a v1 database built by v1's own code (P3-01): the handback runs each mapping's
-//! `at_handback`, journals its events before `system.authority_released` in the same transaction, and the mirror holds
-//! the mapped rows.
+//! journal imported from a v1 database in the v1 data shape, written by the test builder from a recorded v1 schema
+//! (P3-01): the handback runs each mapping's `at_handback`, journals its events before `system.authority_released` in
+//! the same transaction, and the mirror holds the mapped rows.
 
 mod p1_13_support;
 

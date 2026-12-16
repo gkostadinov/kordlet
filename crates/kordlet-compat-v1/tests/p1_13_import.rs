@@ -1,4 +1,5 @@
-//! P1-13: the v1 importer against synthetic v1 databases built by the Python oracle.
+//! P1-13: the v1 importer against synthetic v1 databases in the v1 data shape, written by the test builder from a
+//! recorded v1 schema.
 
 mod p1_13_support;
 
@@ -403,7 +404,7 @@ mod import {
     fn a_backup_archive_imports_directly() {
         let v1 = V1Data::build(&["--no-running"]);
         let archive = v1.dir.path().join("backup.tar.gz");
-        python(&["archive", v1.data().to_str().unwrap(), archive.to_str().unwrap()]);
+        super::p1_13_support::archive(&v1.data(), &archive);
         let dir = tempfile::tempdir().unwrap();
         let j = journal(dir.path());
         let report = kordlet_compat_v1::import::artifacts::import_archive(&archive, &j, &import_opts()).unwrap();

@@ -12,6 +12,10 @@ use std::time::Duration;
 use kordlet_net::{Client, NetPolicy, Request};
 use serde_json::{Value, json};
 
+/// Synthetic v1 data directories in the v1 data shape, shared with the tests of `kordlet-compat-v1`.
+#[path = "../../kordlet-compat-v1/tests/v1_data/mod.rs"]
+mod v1_data;
+
 const BIN: &str = env!("CARGO_BIN_EXE_kordlet");
 const ADMIN_TOKEN: &str = "admin-token-of-the-process-test-0123456789";
 
@@ -360,17 +364,8 @@ fn preflight_prints_every_term_and_its_verdict_matches_the_exit_code() {
 #[test]
 fn import_v1_dry_run_reports_without_writing_and_translates_the_configuration() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kordlet-compat-v1/tests/p1_13_v1_db.py");
     let v1 = dir.path().join("v1data");
-    let python = std::env::var("KORDLET_PYTHON").unwrap_or_else(|_| "python3".to_string());
-    let built = Command::new(python)
-        .arg(script)
-        .arg("build")
-        .arg(&v1)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .output()
-        .expect("run python3");
-    assert!(built.status.success(), "{}", stderr(&built));
+    v1_data::build(&v1, None, true).expect("build the v1 data directory");
     let db = v1.join("controller.sqlite3");
     let controller_json = dir.path().join("controller.json");
     std::fs::write(

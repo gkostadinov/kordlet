@@ -1,4 +1,5 @@
-//! P3-05: the flip, step by step, against v1 databases built by v1's own code.
+//! P3-05: the flip, step by step, against v1 databases in the v1 data shape, written by the test builder from a
+//! recorded v1 schema.
 
 mod p1_13_support;
 
@@ -187,16 +188,9 @@ mod tests {
             let original = manifest::build(&v1.conn()).unwrap().0;
             assert!(manifest::build(&mirror).unwrap().0.differences(&original).is_empty());
             assert_eq!(std::fs::read(v1.db()).unwrap(), before);
-            // A Python controller started on the original now fails loudly.
+            // A v1 controller started on the original now fails loudly: its next writes are refused.
             assert!(std::fs::metadata(v1.db()).unwrap().permissions().readonly());
-            let python = std::env::var("KORDLET_PYTHON").unwrap_or_else(|_| "python3".to_string());
-            let out = std::process::Command::new(python)
-                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/p1_13_v1_db.py"))
-                .args(["mutate", v1.data().to_str().unwrap()])
-                .env("PYTHONDONTWRITEBYTECODE", "1")
-                .output()
-                .unwrap();
-            assert!(!out.status.success(), "v1 wrote to a read-only database");
+            assert!(v1_data::mutate(&v1.data()).is_err(), "v1 wrote to a read-only database");
             // Run again: nothing is left to do and authority is not taken twice.
             let again = flip::run(j.clone(), &opts(&v1), &mut Script::default()).unwrap();
             assert_eq!(again.state.epoch, Some(1));
@@ -298,7 +292,7 @@ mod tests {
                 on: Some((
                     Step::Import,
                     Box::new(move |_| {
-                        python(&["mutate", data.to_str().unwrap()]);
+                        mutate(&data);
                     }),
                 )),
                 ..Script::default()
