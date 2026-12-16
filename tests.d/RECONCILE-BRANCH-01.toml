@@ -1,0 +1,5 @@
+# The controller reads the destination of a known pull request from the run's own publication branch.
+package = "RECONCILE-BRANCH-01"
+
+[added]
+kordlet-controller = 1

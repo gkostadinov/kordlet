@@ -805,7 +805,12 @@ impl GitHubService {
         let api = self
             .project_api(view, project_id)
             .map_err(|_| ForgeError::unavailable(NOT_CONFIGURED))?;
-        self.reconcile_with(api, request).await
+        let run = request
+            .get("run_id")
+            .and_then(Value::as_str)
+            .and_then(|id| view.run(id));
+        let source = source_branch_of(run.map(|r| r.to_v1()), request);
+        self.reconcile_with(api, request, &source).await
     }
 
     /// [`GitHubService::reconcile_observation`] for a request that names its run (`publication_reconcile_read`
@@ -816,20 +821,25 @@ impl GitHubService {
         live: Arc<crate::live_state::LiveState>,
         request: &Value,
     ) -> Result<Map<String, Value>, ForgeError> {
-        let project = request
+        let run = request
             .get("run_id")
             .and_then(Value::as_str)
-            .and_then(|id| live.run(id))
-            .map(|run| run.project().to_string())
-            .unwrap_or_default();
+            .and_then(|id| live.run(id));
+        let project = run.as_ref().map(|run| run.project().to_string()).unwrap_or_default();
+        let source = source_branch_of(run.map(|r| r.to_v1()), request);
         let api = self
             .project_api(&*live, &project)
             .map_err(|_| ForgeError::unavailable(NOT_CONFIGURED))?;
         drop(live);
-        self.reconcile_with(api, request).await
+        self.reconcile_with(api, request, &source).await
     }
 
-    async fn reconcile_with(&self, api: GitHubApi, request: &Value) -> Result<Map<String, Value>, ForgeError> {
+    async fn reconcile_with(
+        &self,
+        api: GitHubApi,
+        request: &Value,
+        source: &str,
+    ) -> Result<Map<String, Value>, ForgeError> {
         let path = |key: &str| {
             request
                 .get(key)
@@ -849,7 +859,7 @@ impl GitHubService {
         // (`publication.reconcile`, `publication.py:83-98`); a mismatching or closed one is refused first, and the
         // read it would not make is not made. A request that names no run or number is read as before.
         let named = request.get("run_id").is_some() && request.get("pr_number").is_some();
-        if pull.get("merged") != Some(&Value::Bool(true)) && (!named || open_pull_matches(request, &pull)) {
+        if pull.get("merged") != Some(&Value::Bool(true)) && (!named || open_pull_matches(request, &pull, source)) {
             observation.insert("branch".into(), api.read(&path("branch_path")?).await?);
         }
         observation.insert("pull".into(), pull);
@@ -996,7 +1006,21 @@ impl GitHubService {
 /// Whether a pull request row is the exact open one a publication reconciliation asks about: the number, the
 /// canonical URL, the source branch of the run, the tested head, the destination and both repositories, not merged,
 /// open and not a draft (`swarmhub/publication.py:83-94`).
-fn open_pull_matches(request: &Value, pull: &Value) -> bool {
+/// The branch a run's pull request comes from, as the domain names it (`publication::state::source_branch`: the run's
+/// stored publication branch, PR-BRANCH-NAME-01, else `codex/kordlet/<run id>`); for a run not found, the run id's.
+fn source_branch_of(run: Option<Value>, request: &Value) -> String {
+    match run {
+        Some(run) => kordlet_domain::publication::state::source_branch(&run),
+        None => format!(
+            "codex/kordlet/{}",
+            request.get("run_id").and_then(Value::as_str).unwrap_or_default()
+        ),
+    }
+}
+
+/// Whether `pull` is exactly the known, open pull request of the publication `request` names, from the run's source
+/// branch `source`: only then is the destination branch read, as v1 reads it.
+fn open_pull_matches(request: &Value, pull: &Value, source: &str) -> bool {
     let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
     let expected = request.get("expected").cloned().unwrap_or(Value::Null);
     let (Some(repo), Some(run_id)) = (text(&expected, "repo"), text(request, "run_id")) else {
@@ -1013,7 +1037,8 @@ fn open_pull_matches(request: &Value, pull: &Value) -> bool {
         && pull.get("number").and_then(Value::as_i64) == number
         && text(pull, "html_url").as_deref() == Some(&format!("https://github.com/{repo}/pull/{}", number.unwrap_or(0)))
         && pull.get("head").and_then(|h| text(h, "sha")) == text(&expected, "head")
-        && pull.get("head").and_then(|h| text(h, "ref")).as_deref() == Some(&format!("codex/kordlet/{run_id}"))
+        && !run_id.is_empty()
+        && pull.get("head").and_then(|h| text(h, "ref")).as_deref() == Some(source)
         && named("head")
         && pull.get("base").and_then(|b| text(b, "ref")) == text(&expected, "target")
         && named("base")
@@ -1080,6 +1105,37 @@ pub fn service(deps: &ServiceDeps) -> Option<ServiceHandle> {
         state: Some(state),
         task,
     })
+}
+
+#[cfg(test)]
+mod source_branch_tests {
+    use super::*;
+
+    // A run's pull request may come from the branch the run stored (PR-BRANCH-NAME-01), not only from
+    // `codex/kordlet/<run id>`: the destination is read for it as for the older name.
+    #[test]
+    fn the_known_pull_request_is_matched_on_the_runs_own_branch() {
+        let head = "a".repeat(40);
+        let request = json!({"run_id": "run-1", "pr_number": 7,
+            "expected": {"repo": "acme/demo", "head": head, "target": "main"}});
+        let pull = |branch: &str| {
+            json!({"number": 7, "html_url": "https://github.com/acme/demo/pull/7", "merged": false, "state": "open",
+                "head": {"sha": head, "ref": branch, "repo": {"full_name": "acme/demo"}},
+                "base": {"ref": "main", "repo": {"full_name": "Acme/Demo"}}})
+        };
+        let named = json!({"id": "run-1", "publication_branch": "kordlet/update-for-main-partners"});
+        let source = source_branch_of(Some(named), &request);
+        assert_eq!(source, "kordlet/update-for-main-partners");
+        assert!(open_pull_matches(
+            &request,
+            &pull("kordlet/update-for-main-partners"),
+            &source
+        ));
+        assert!(!open_pull_matches(&request, &pull("codex/kordlet/run-1"), &source));
+        let older = source_branch_of(None, &request);
+        assert_eq!(older, "codex/kordlet/run-1");
+        assert!(open_pull_matches(&request, &pull("codex/kordlet/run-1"), &older));
+    }
 }
 
 #[cfg(test)]
