@@ -629,7 +629,12 @@ export function ideaStoppedHint(stopped, oneCard) {
 /** Why the idea's card stopped, in words. */
 export function ideaStoppedText(stopped) {
   if (!stopped) return '';
-  const why = { failed: 'failed', cancelled: 'was cancelled', trash: 'was moved to Trash' }[stopped.because] || 'stopped';
+  const why = {
+    failed: 'failed', cancelled: 'was cancelled', trash: 'was moved to Trash',
+    checks_failed: 'has a pull request whose checks fail and are not repaired automatically',
+    not_merged: 'has a pull request whose checks passed, but nothing merged it',
+    auto_merge_on: 'has a pull request whose GitHub auto-merge Kordlet could not turn off; turn it off on GitHub',
+  }[stopped.because] || 'stopped';
   return '“' + stopped.title + '” ' + why + '.';
 }
 

@@ -50,6 +50,8 @@ test("Retry, Finish without it and Re-plan go only to the card the idea's stoppe
   assert.equal(stoppedIdeaCard({ ...idea, stopped: { card_id: "b" } }, tasks).title, "Button (renamed)");
   assert.equal(stoppedIdeaCard({ ...idea, stopped: { card_id: "z", because: "trash" } }, tasks).title, "z");
   assert.equal(stoppedLabel("trash"), "In Trash");
+  assert.equal(stoppedLabel("not_merged"), "PR not merged");
+  assert.equal(stoppedLabel("auto_merge_on"), "Turn auto-merge off on GitHub");
   assert.equal(stoppedLabel(""), "Stopped");
   // An open re-plan, an idea that is not waiting and a record without a card offer nothing.
   for (const other of [{ ...idea, replanning: true }, { ...idea, status: "active" }, { ...idea, status: "closed" }, { ...idea, stopped: null }, { ...idea, stopped: { card_id: "" } }, null]) {

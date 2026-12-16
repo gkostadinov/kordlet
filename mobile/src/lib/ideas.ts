@@ -110,7 +110,10 @@ export function stoppedNote(stopped: { finish: boolean } | null, oneCard: boolea
 
 /** Why the idea's card stopped, in words. */
 export function stoppedLabel(because: string): string {
-  return ({ failed: "Failed", cancelled: "Cancelled", trash: "In Trash" } as Record<string, string>)[because] ?? "Stopped";
+  return ({
+    failed: "Failed", cancelled: "Cancelled", trash: "In Trash",
+    checks_failed: "PR checks failing", not_merged: "PR not merged", auto_merge_on: "Turn auto-merge off on GitHub",
+  } as Record<string, string>)[because] ?? "Stopped";
 }
 
 /** A board card's idea in a few words (`landed/total · branch`), or null for a card of no idea. */
