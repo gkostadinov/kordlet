@@ -730,7 +730,7 @@ pub fn paseo() -> ProviderSpec {
             native_transport: Some("paseo-bridge".into()),
             native_probe: None,
             // The daemon starts the agent with its own configuration: nothing per session reaches it
-            // (`crate::paseo::driver`, which refuses every session until the daemon supports screen controls).
+            // (`crate::paseo::driver`, which refuses a step granted computer use until the daemon supports screen controls).
             screen_features: Vec::new(),
             screen_plugins: Vec::new(),
             screen_off_flags: Vec::new(),

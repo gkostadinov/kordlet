@@ -1,5 +1,6 @@
-//! Public Paseo startup fails closed: the daemon exposes no per-session screen controls. The bridge protocol is
-//! exercised by private unit fixtures; no production caller can opt out of this screen policy.
+//! Paseo and the screen guard: the daemon exposes no per-session screen controls and runs the agent outside the
+//! worker's process tree, so a step granted computer use is refused before any process starts, and a session not
+//! granted computer use is not refused for the screen. The bridge protocol is exercised by private unit fixtures.
 
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use kordlet_testkit::sut::test_grant;
 use serde_json::json;
 
 #[tokio::test]
-async fn every_paseo_session_is_refused_when_the_daemon_cannot_enforce_screen_controls() {
+async fn a_paseo_step_granted_computer_use_is_refused_and_one_without_it_is_not() {
     let scratch = tempfile::tempdir().unwrap();
     let runner = Arc::new(ScriptedRunner::new(Vec::<Scripted>::new()));
     let mut config = ExecutorConfig::new("paseo");
@@ -29,25 +30,29 @@ async fn every_paseo_session_is_refused_when_the_daemon_cannot_enforce_screen_co
         active_sessions: 0,
         max_sessions: 1,
     });
-    assert!(matches!(readiness, Readiness::NotReady(why) if why.contains("screen")));
-    let attestation = exec
-        .attest(&test_grant(), kordlet_exec::attest::AttestProbe)
-        .await
-        .expect_err("an unenforceable route cannot be attested");
-    assert_eq!(attestation.full_code(), "env.preflight_failed");
+    assert!(matches!(readiness, Readiness::Ready), "{readiness:?}");
     for stage in ["implement", "plan", "review", "answer", "brainstorm"] {
-        for granted in [false, true] {
+        let spec = |granted: bool| {
             let mut spec = SessionSpec::new(stage, scratch.path(), "fixture prompt");
             spec.sandbox = SandboxMode::Bypass;
             spec.machine_bypass = true;
             spec.computer_use = granted;
-            let why = exec.refusal(&spec).expect("screen controls cannot be enforced");
-            assert!(why.reason.contains("screen"), "{stage}, granted={granted}: {why:?}");
-            let failure = exec
-                .start(&test_grant(), spec)
-                .await
-                .expect_err("refused before spawning");
-            assert_eq!(failure.full_code(), "env.preflight_failed");
+            spec
+        };
+        let why = exec
+            .refusal(&spec(true))
+            .expect("a granted step cannot hold the screen lease");
+        assert!(why.reason.contains("screen lease"), "{stage}: {why:?}");
+        let failure = exec
+            .start(&test_grant(), spec(true))
+            .await
+            .expect_err("refused before spawning");
+        assert_eq!(failure.full_code(), "env.preflight_failed");
+        if let Some(why) = exec.refusal(&spec(false)) {
+            assert!(
+                !why.reason.contains("screen"),
+                "{stage}: not refused for the screen: {why:?}"
+            );
         }
     }
     assert!(runner.calls().is_empty(), "no bridge process was started");

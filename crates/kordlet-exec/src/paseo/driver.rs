@@ -22,10 +22,11 @@
 //! Kordlet cannot switch the agent's screen and browser control off for one Paseo session, nor on: the daemon starts
 //! the agent's CLI with its own arguments and configuration (Codex's app-server once, with flags of the daemon's
 //! choosing, for every agent it runs), and the bridge's create-agent request (provider, working directory, title,
-//! labels, model, mode, thinking option, workspace) names no feature, plugin or flag of the agent's CLI. A session
-//! therefore cannot be proven to start with screen control off. Every Paseo session is refused before a process
-//! starts until the daemon can enforce a per-session screen policy. A grant does not bypass this refusal: the
-//! daemon's agent is also outside the worker's process tree and screen lease.
+//! labels, model, mode, thinking option, workspace) names no feature, plugin or flag of the agent's CLI, and the
+//! daemon's agent runs outside the worker's process tree. A step granted computer use is therefore refused before a
+//! process starts: its session could not be bound to the screen lease. A session not granted computer use runs as it
+//! did before the screen guard, under the daemon's own configuration, in which Kordlet cannot switch screen control
+//! off; the owner keeps the screen by not enabling it in the Paseo daemon.
 //!
 //! # Approvals
 //!
@@ -84,9 +85,8 @@ const BRIDGE_MARGIN_MS: u64 = 15_000;
 /// and phone app.
 const STAGES: [&str; 5] = ["implement", "plan", "review", "answer", "brainstorm"];
 
-const SCREEN_REFUSAL: &str = "Paseo cannot disable screen and browser control for one session or bind its agent to \
-                             the screen lease; Kordlet refuses Paseo sessions until the daemon supports per-session \
-                             screen controls";
+const SCREEN_REFUSAL: &str = "Paseo cannot bind its agent to the screen lease; a step granted computer use runs on \
+                             another harness until the daemon supports per-session screen controls";
 
 /// What the configuration and the environment give the driver.
 #[derive(Clone)]
@@ -104,9 +104,6 @@ pub struct PaseoOptions {
     pub scratch: PathBuf,
     /// The checkout the job's worktree was made from: its repository picks the Paseo project the session joins.
     pub app_root: Option<PathBuf>,
-    /// Unit protocol fixtures never contact a real daemon; this seam does not exist in production builds.
-    #[cfg(test)]
-    pub(crate) uncontrolled_daemon_fixture: bool,
 }
 
 impl PaseoOptions {
@@ -123,8 +120,6 @@ impl PaseoOptions {
             entropy: Arc::new(Mutex::new(Box::new(kordlet_secrets::sign::OsEntropy))),
             scratch: std::env::temp_dir(),
             app_root: None,
-            #[cfg(test)]
-            uncontrolled_daemon_fixture: false,
         }
     }
 }
@@ -858,7 +853,7 @@ impl PaseoBridge {
         if spec.resume.is_some() {
             return Err("A Paseo agent is continued in the Paseo app, not resumed by Kordlet".into());
         }
-        if spec.computer_use || !self.is_protocol_fixture() {
+        if spec.computer_use {
             return Err(SCREEN_REFUSAL.into());
         }
         let settings = PaseoSettings::from_config(cfg)?;
@@ -876,17 +871,6 @@ impl PaseoBridge {
         let (configured_mode, _) = settings.options_for(provider);
         let mode = wire::mode_for(provider, mode, configured_mode)?;
         Ok((settings, mode))
-    }
-
-    fn is_protocol_fixture(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.opts.uncontrolled_daemon_fixture
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
     }
 
     fn start_fields(&self, spec: &SessionSpec, model: &str, mode: &str) -> kordlet_types::SessionStart {
@@ -928,10 +912,7 @@ impl Executor for PaseoBridge {
     }
 
     fn readiness(&self, view: &InstanceView) -> Readiness {
-        match default_readiness(view) {
-            Readiness::Ready if !self.is_protocol_fixture() => Readiness::NotReady(SCREEN_REFUSAL.into()),
-            readiness => readiness,
-        }
+        default_readiness(view)
     }
 
     fn refusal(&self, spec: &SessionSpec) -> Option<Refusal> {
@@ -944,9 +925,6 @@ impl Executor for PaseoBridge {
         _probe: AttestProbe,
     ) -> BoxFut<'a, Result<Attestation, FailureCode>> {
         Box::pin(async move {
-            if !self.is_protocol_fixture() {
-                return Err(code(FailureClass::Env, "preflight_failed"));
-            }
             let settings = PaseoSettings::from_config(&self.opts.config)
                 .map_err(|_| code(FailureClass::Env, "preflight_failed"))?;
             if !settings.packages_present() {
@@ -1271,7 +1249,6 @@ mod tests {
             };
             opts.probes = Arc::new(Version);
             opts.runner = runner;
-            opts.uncontrolled_daemon_fixture = true;
             opts.scratch = scratch.to_path_buf();
             opts
         }
@@ -1665,7 +1642,6 @@ mod tests {
             };
             opts.child_env = kordlet_proc::EnvSpec::InheritStripped;
             opts.scratch = dir.to_path_buf();
-            opts.uncontrolled_daemon_fixture = true;
             opts
         }
 

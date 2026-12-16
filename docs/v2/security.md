@@ -77,9 +77,11 @@ it does not protect. Report vulnerabilities privately; see [`SECURITY.md`](../..
   trusts enrolled workers as the rest of this page does. All live workers use one fixed machine-local private lease
   scope, independent of their state roots. Another OS user fails closed on that scope's ownership check; changing
   the worker's OS user requires the owner or administrator to clear the old scope after its sessions have ended.
-  Paseo sessions are currently refused before startup: its daemon exposes no per-session feature/plugin flags and
-  runs the agent outside the worker's process tree. Kordlet cannot prove screen control is off or bind computer use
-  to its screen lease. Use a directly supervised Codex, Claude Code or omp harness until Paseo supports these controls.
+  Paseo exposes no per-session feature/plugin flags and runs the agent outside the worker's process tree, so Kordlet
+  can neither switch screen control off for one Paseo session nor bind computer use to its screen lease: a step
+  granted computer use is refused on Paseo before startup (use a directly supervised Codex, Claude Code or omp
+  harness for it), and a Paseo session not granted computer use runs under the daemon's own configuration, as before
+  the screen guard; keep screen control disabled in the Paseo daemon to keep the screen the owner's.
 - **A private CLI home per confined session.** Under Kordlet's OS profile a session never runs its CLI in the
   CLI's shared home (`~/.claude`, `~/.claude.json`, `~/.codex`): what a session could write there (hooks, settings,
   MCP servers, a notify command, instructions) a later unconfined session, or the owner's own sessions, would run,
