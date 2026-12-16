@@ -728,10 +728,16 @@ fn destination_moved(
         "{} moved on after this change was tested, so nothing was published.",
         plan.target
     );
+    // When GitHub was read (v1 `time.time()`): the controller takes the receipt only with exactly these four fields
+    // and an observation at most ten minutes old, and parks the run as unverifiable evidence otherwise.
+    let observed_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
     if let Some(Value::Object(data)) = out.extra.get_mut("data") {
         data.insert(
             "destination".into(),
-            json!({"target_branch": plan.target, "target_head": current, "verified_via": "github_api"}),
+            json!({"target_branch": plan.target, "target_head": current, "observed_at": observed_at,
+                   "verified_via": "github_api"}),
         );
         data.insert("failure".into(), failure_extra("publication", "destination_changed"));
     }
@@ -1136,5 +1142,16 @@ mod tests {
         assert!(!moved.ok);
         assert_eq!(moved.extra["error"], "destination_changed", "{}", moved.summary);
         assert_eq!(moved.extra["data"]["destination"]["target_head"], newer);
+        // The receipt the controller accepts: exactly these four fields, read just now.
+        let destination = moved.extra["data"]["destination"].as_object().unwrap();
+        let mut keys: Vec<&str> = destination.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["observed_at", "target_branch", "target_head", "verified_via"]);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let observed = destination["observed_at"].as_f64().expect("seconds since the epoch");
+        assert!((now - 60.0..=now).contains(&observed), "{observed} vs {now}");
     }
 }
