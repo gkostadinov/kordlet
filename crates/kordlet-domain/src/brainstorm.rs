@@ -3711,9 +3711,16 @@ pub fn idea_with(
 ) -> Result<Decision, Rejection> {
     keys_within(
         body,
-        &["action", "pr_auto_merge", "ci_autofix", "idempotency_key"],
-        "An idea takes an action, pr_auto_merge, ci_autofix and an idempotency_key",
+        &["action", "card_id", "pr_auto_merge", "ci_autofix", "idempotency_key"],
+        "An idea takes an action, card_id, pr_auto_merge, ci_autofix and an idempotency_key",
     )?;
+    // The card the owner acted on, when the request names it: it must be the card that stopped, so an action taken on
+    // a view that is out of date never reaches another card.
+    let named_card = match body.get("card_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+        Some(_) => return bad("card_id must be a card id"),
+    };
     require_owner(context, "Only the owner may act on an idea")?;
     let action = match body.get("action") {
         None => None,
@@ -3790,6 +3797,11 @@ pub fn idea_with(
                 return Err(Rejection::Conflict("This idea is not waiting for you".into()));
             };
             let card_id = s(&stopped, "card_id").to_string();
+            if named_card.as_ref().is_some_and(|named| *named != card_id) {
+                return Err(Rejection::Conflict(
+                    "That card is not the one this idea is waiting on".into(),
+                ));
+            }
             let key = request.as_ref().map_or_else(
                 || to_hex(&sha256(format!("idea\0{draft_id}\0{card_id}\0{}", now.0).as_bytes())),
                 |r| r.key.clone(),

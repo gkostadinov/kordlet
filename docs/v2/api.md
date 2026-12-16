@@ -210,7 +210,8 @@ plan ([ideas](ideas.md)). The routes are the hub's (`/api/v1`):
   and, once committed, the `idea` with `landed` and `total`.
 - `POST /api/v1/brainstorms/<id>/idea` (owner only): `{"action": "retry" | "finish_without" | "replan" |
   "abandon"}` and/or `{"pr_auto_merge": bool, "ci_autofix": bool}`, with an optional `idempotency_key`. The first
-  three need an idea in `needs_owner`. Answers `{"draft": ...}`.
+  three need an idea in `needs_owner`; with a `card_id` they also need it to be the card that stopped, so an action
+  taken on an out-of-date view reaches no other card. Answers `{"draft": ...}`.
 
 A card of an idea carries `idea_id` (the draft id) and `idea`, `{draft_id, branch, target_branch, status, landed,
 total, pr}`, in `GET /api/v2/cards[/<id>]` and in the hub's card reads. The plan's `contracts` reach each card in

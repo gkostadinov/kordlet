@@ -791,9 +791,21 @@ mod tests {
             world.act(json!({"action": "finish_without"}), &brain()),
             Err(Rejection::Forbidden(_))
         ));
+        // An action that names another card than the one that stopped is refused.
+        assert_eq!(
+            world
+                .act(
+                    json!({"action": "finish_without", "card_id": second}),
+                    &ActionContext::owner()
+                )
+                .err(),
+            Some(Rejection::Conflict(
+                "That card is not the one this idea is waiting on".into()
+            ))
+        );
         world
             .act(
-                json!({"action": "finish_without", "idempotency_key": "drop"}),
+                json!({"action": "finish_without", "card_id": first, "idempotency_key": "drop"}),
                 &ActionContext::owner(),
             )
             .expect("finished without it");
