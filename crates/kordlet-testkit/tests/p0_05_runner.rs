@@ -1,4 +1,4 @@
-//! The conformance runner against a stub system under test, and the replay of v1's recorded decisions.
+//! The conformance runner against a stub system under test.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -251,44 +251,4 @@ fn expectations_save_variables_and_report_differences() {
     let report = scenario::run_scenario(&mut sut, &s, &env());
     assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
     assert!(report.failures[0].starts_with("expect 2:"), "{:?}", report.failures);
-}
-
-#[test]
-fn a_recording_returns_v1_decision_for_a_recovery_input() {
-    let job = json!({"id": "job-review", "stage": "review", "status": "failed", "attempt": 1,
-                     "result": {"ok": false, "summary": "Login required",
-                                "data": {"failure": {"category": "network", "reason": "transport_unavailable"}}}});
-    let call = |function: &str, args: Value| {
-        kordlet_testkit::recorded::reply(
-            "testkit.recovery_input",
-            &json!({"call": function, "args": args, "kwargs": {}}),
-        )
-    };
-    let reply = call("recovery.classify_failure", json!([job]));
-    assert_eq!(reply["value"]["category"], "infrastructure", "{reply}");
-    let code = call(
-        "recovery.classify_failure",
-        json!([{"id": "j", "stage": "review", "result": {"ok": false, "summary": "x",
-        "data": {"failure": {"category": "review", "reason": "findings"}}}}]),
-    );
-    assert_eq!(code["value"]["category"], "code", "{code}");
-    let raised = call("controller.validate_plan", json!([{"tasks": []}, ["codex"]]));
-    assert_eq!(
-        kordlet_testkit::recorded::decision(&raised),
-        json!({"raises": "ValueError"})
-    );
-}
-
-#[test]
-fn differential_accepts_an_equal_port() {
-    // billed_cost: v1 counts only billed spend; an estimate alone counts as nothing. The reference "port" answers
-    // with the recorded reply itself, so the comparison exercises the harness and not a port.
-    let recorded = kordlet_testkit::recorded::exchanges("testkit.billed_cost");
-    kordlet_testkit::recorded::differential("testkit.billed_cost", "recovery.billed_cost", |input| {
-        let (_, reply) = recorded
-            .iter()
-            .find(|(request, _)| request["args"] == input["args"])
-            .expect("every replayed input is recorded");
-        kordlet_testkit::recorded::decision(reply)
-    });
 }

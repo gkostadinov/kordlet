@@ -30,18 +30,32 @@ why = "A generated lock file: registry and funding links of public npm packages,
 
 [[off]]
 rule = "domain"
-paths = ["conformance/fixtures/recorded/"]
-why = "v1's recorded decisions on generated inputs: random text in which dotted words look like domain names."
+paths = [
+  "conformance/fixtures/recorded/redaction.config_redact.jsonl",
+  "conformance/fixtures/recorded/text.binding_key.jsonl",
+  "conformance/fixtures/recorded/text.catalog.jsonl",
+  "conformance/fixtures/recorded/text.directory.jsonl",
+  "conformance/fixtures/recorded/text.normpath.jsonl",
+  "conformance/fixtures/recorded/text.path_key.jsonl",
+  "conformance/fixtures/recorded/text.pure_posix.jsonl",
+  "conformance/fixtures/recorded/text.validate_model.jsonl",
+  "conformance/fixtures/recorded/text.windows.jsonl",
+]
+why = "v1's recorded decisions on generated inputs: random text and paths in which dotted words look like domain names."
 
 [[off]]
 rule = "provider-key"
-paths = ["conformance/fixtures/recorded/"]
-why = "v1's recorded decisions on generated inputs: random text around key prefixes, made to test redaction; no real key."
+paths = [
+  "conformance/fixtures/recorded/redaction.adapters_redact.jsonl",
+  "conformance/fixtures/recorded/redaction.config_redact.jsonl",
+  "conformance/fixtures/recorded/redaction.live_scrub.jsonl",
+]
+why = "v1's recorded redaction decisions on generated inputs: random text around key prefixes, made to test redaction; no real key."
 
 [[off]]
 rule = "uuid"
-paths = ["conformance/fixtures/recorded/"]
-why = "v1's recorded decisions on generated inputs, with the random identifiers v1 made while answering them."
+paths = ["conformance/fixtures/recorded/live.whole_states.jsonl"]
+why = "v1's recorded live-feed decisions, with the identifiers its test fixture generated."
 
 # Documentation and well-known vendor domains. A domain matches itself and its subdomains. The reserved names
 # (example.*, *.test, *.example, *.invalid, localhost) are always allowed and need no entry.

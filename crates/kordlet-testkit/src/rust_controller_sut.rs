@@ -1,6 +1,6 @@
 //! The Rust controller as a system under test: `kordlet controller` driven over the v1 HTTP API.
 //!
-//! The runner writes the scenario's fixture as a v1 `controller.json` (the same keys the Python oracle reads),
+//! The runner writes the scenario's fixture as a v1 `controller.json` (the keys of v1's controller configuration),
 //! translates it with `kordlet_compat_v1::config_v1` into the `kordlet.toml` the controller reads, and starts the
 //! `kordlet` binary built with the `test-clock` feature on a temporary directory, with `--test-clock` and
 //! `KORDLET_TEST_CLOCK_FILE` together (build plan 3.8). It starts no worker: the Rust worker's system under test

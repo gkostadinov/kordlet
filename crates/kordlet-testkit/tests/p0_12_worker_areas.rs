@@ -136,7 +136,7 @@ const GAPS: &[(&str, &str)] = &[
 ];
 
 /// The operations of the `cli step` gap: what each one passes to the system under test and what it returns as `json`,
-/// with the v1 call the Python oracle maps it to. An inventory reason that names the gap says which operations the
+/// with the v1 call it stands for. An inventory reason that names the gap says which operations the
 /// scenario needs (`op `service.plan``), and every operation here is needed by at least one entry.
 const CLI_OPS: &[(&str, &str)] = &[
     (

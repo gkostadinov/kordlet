@@ -162,7 +162,11 @@ mod tests {
 
         #[test]
         fn the_bridge_digest_is_what_v1_computes_for_the_tree_it_extracts() {
-            let p = pins(&["worker-1"], b"binary");
+            // The digest covers the pins file, which names a target triple: pin the one the digest was recorded
+            // with, whatever host runs the test.
+            let mut p = pins(&["worker-1"], b"binary");
+            let binary = p.binaries.pop_first().expect("one pinned binary").1;
+            p.binaries.insert("aarch64-apple-darwin".to_string(), binary);
             let built = bridge::build(&v1_tree(), &p).unwrap();
             assert_eq!(built.info.bundle_sha256, sha256_hex(&built.bytes));
             let dir = extract(&built.bytes);

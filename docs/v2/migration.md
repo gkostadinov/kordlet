@@ -57,8 +57,8 @@ handback drill on staging.
 
 ## 7. Closing the window
 
-When everything has moved, the compatibility window closes: the v1 tree and database are archived outside the
-repository, the facade and its aliases are removed, lease tokens are hashed everywhere, and retention starts.
+When everything has moved, the compatibility window closes: the v1 mirror and the handback end, lease tokens are
+hashed everywhere, and retention starts. The `/api/v1` routes stay.
 
 Closing is the owner's decision and cannot be undone. `kordlet admin compat close --reason <text> --backup <dir>`
 asks the running controller over its admin socket and, by default, only previews: it prints every precondition with
