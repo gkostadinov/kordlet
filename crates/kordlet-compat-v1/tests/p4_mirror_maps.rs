@@ -1,11 +1,7 @@
 //! The mirror maps of `ActiveTimeBudget` (P4-02), `LinkV2` (P4-09), `QuotaDispatch` (P5-02), `PlanDedupe` (P4-12) and
 //! `WorkflowTemplates` (P8-04), the exact `MemoryBriefs` (P6-02), and the steps `RoleRouting` (P5-07) routes: the
 //! flagged state is built in a view, the map's handback events are applied, and v1's own controller code carries on
-//! from the rows (`p4_mirror_maps_v1.py`).
-
-use std::io::Write as _;
-use std::path::Path;
-use std::process::{Command, Stdio};
+//! from the rows (its answers recorded from v1, `conformance/fixtures/recorded/mirror_maps.jsonl`).
 
 use kordlet_compat_v1::mirror::MirrorMap;
 use kordlet_compat_v1::mirror_map::{budget, dedupe, link, quota, templates};
@@ -74,34 +70,10 @@ fn rows(view: &MemView, map: Option<&dyn MirrorMap>) -> Value {
     out
 }
 
-/// Runs v1's controller on the rows and answers the ops in order.
+/// v1's controller on the rows: its answers to the ops in order, as recorded from v1 (`mirror_maps`).
 fn v1(config: Value, rows: &Value, now: i64, ops: Value) -> Vec<Value> {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("p4_mirror_maps_v1.py");
-    let python = std::env::var("KORDLET_PYTHON").unwrap_or_else(|_| "python3".to_string());
-    let mut child = Command::new(python)
-        .arg(script)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run python3");
     let request = json!({"config": config, "rows": rows, "now": now, "ops": ops});
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(request.to_string().as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "v1 failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let answer: Value = serde_json::from_slice(out.stdout.trim_ascii()).expect("v1 prints JSON");
+    let answer = kordlet_testkit::recorded::reply("mirror_maps", &request);
     answer["results"].as_array().cloned().unwrap()
 }
 

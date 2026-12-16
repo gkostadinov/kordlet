@@ -1,7 +1,8 @@
-//! The oracle scenarios of work package P0-10 (leases, pipeline, recovery, scheduler) are complete and consistent.
+//! The scenarios of work package P0-10 (leases, pipeline, recovery, scheduler) are complete and consistent.
 //!
-//! These checks read only files of the repository: the scenario files, the inventories and the v1 test files the package
-//! ports. They do not start a system under test; `cargo xtask conformance --sut python --area <area>` runs the scenarios.
+//! These checks read only files of the repository: the scenario files, the inventories and the recorded definitions of
+//! the v1 test files the package ports (`conformance/fixtures/recorded/v1_definitions.jsonl`). They do not start a
+//! system under test; `cargo xtask conformance --sut rust --area <area>` runs the scenarios.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -42,10 +43,10 @@ fn inventory(area: &str) -> Inventory {
     toml::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// The names of the test functions of a v1 test file, in source order.
+/// The names of the test functions of a v1 test file, in source order (from the recording of v1's definitions).
 fn test_functions(file: &str) -> Vec<String> {
-    let path = root().join("tests").join(format!("{file}.py"));
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    let text = kordlet_testkit::recorded::v1_source(&format!("tests/{file}.py"))
+        .unwrap_or_else(|| panic!("tests/{file}.py is not a recorded v1 file"));
     text.lines()
         .filter_map(|line| {
             let rest = line.trim_start().strip_prefix("def ")?;

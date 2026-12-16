@@ -1,4 +1,4 @@
-//! The golden wire fixtures and the inventories of the oracle scenarios of work package P0-13.
+//! The golden wire fixtures and the inventories of the scenarios of work package P0-13.
 //!
 //! `conformance/fixtures/wire/<cli>/<cli-version>/*.jsonl` hold the provider transcripts the fake CLIs replay, one
 //! JSON object per line, with a `VERSION` file that names the CLI version they were checked against. A fixture is
@@ -253,8 +253,8 @@ fn inventories_account_for_every_test_function_of_the_ported_files() {
     }
     let mut missing = Vec::new();
     for file in PORTED {
-        let text = std::fs::read_to_string(root.join("tests").join(format!("{file}.py")))
-            .unwrap_or_else(|e| panic!("tests/{file}.py: {e}"));
+        let text = kordlet_testkit::recorded::v1_source(&format!("tests/{file}.py"))
+            .unwrap_or_else(|| panic!("tests/{file}.py is not a recorded v1 file"));
         let names: Vec<&str> = text
             .lines()
             .filter_map(|l| {

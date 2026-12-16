@@ -1,4 +1,4 @@
-//! P3-07: the bridge bundle and the Python half of the worker handover.
+//! P3-07: the bridge bundle and the Python half of the worker handover (v1's `handover.py`, from a recorded v1 tree).
 #![cfg(unix)]
 
 mod p1_13_support;
@@ -10,11 +10,10 @@ use std::process::Command;
 use kordlet_compat_v1::bridge::{self, PinnedBinary, Pins};
 use serde_json::{Value, json};
 
-fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
+/// A v1 tree as a v1 installation holds it, reduced to what the bridge and the handover read: v1's `handover.py`
+/// (recorded from v1's last release), a placeholder entry point and a `pyproject.toml`.
+fn v1_tree() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1_tree")
 }
 
 fn python() -> String {
@@ -96,7 +95,11 @@ esac
 fn setup(dir: &Path, workers: &[&str], mode: &str, with_pins: bool) -> (PathBuf, PathBuf) {
     let tree = dir.join("tree");
     std::fs::create_dir_all(tree.join("swarmhub")).unwrap();
-    std::fs::copy(repo().join("swarmhub/handover.py"), tree.join("swarmhub/handover.py")).unwrap();
+    std::fs::copy(
+        v1_tree().join("swarmhub/handover.py"),
+        tree.join("swarmhub/handover.py"),
+    )
+    .unwrap();
     std::fs::write(tree.join("swarmhub/__init__.py"), "").unwrap();
     let binary = fake_binary(dir, mode);
     if with_pins {
@@ -160,25 +163,21 @@ mod tests {
         #[test]
         fn the_bridge_digest_is_what_v1_computes_for_the_tree_it_extracts() {
             let p = pins(&["worker-1"], b"binary");
-            let built = bridge::build(&repo(), &p).unwrap();
+            let built = bridge::build(&v1_tree(), &p).unwrap();
             assert_eq!(built.info.bundle_sha256, sha256_hex(&built.bytes));
             let dir = extract(&built.bytes);
             let tree = dir.path().join("tree");
-            let out = Command::new(python())
-        .args(["-c", "import sys; from pathlib import Path; from swarmhub.release import compute_version; print(compute_version(Path(sys.argv[1])))"])
-        .arg(&tree)
-        .env("PYTHONPATH", repo())
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .output()
-        .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), built.info.version);
+            // v1's `swarmhub.release.compute_version` of this tree, recorded before v1 left the repository.
+            assert_eq!(
+                built.info.version,
+                "6fcd4ea59c4404a5b3be17576c5a621ceff76d35471cc08f98e9f97c95b1dc0e"
+            );
             // The pins inside are the ones given, and the bundle carries the handover script.
             let inside: Pins = serde_json::from_slice(&std::fs::read(tree.join(bridge::PINS_FILE)).unwrap()).unwrap();
             assert_eq!(inside, p);
             assert!(tree.join(bridge::HANDOVER_FILE).is_file());
             // Building twice gives the same bytes.
-            assert_eq!(bridge::build(&repo(), &p).unwrap().bytes, built.bytes);
+            assert_eq!(bridge::build(&v1_tree(), &p).unwrap().bytes, built.bytes);
         }
 
         #[test]
@@ -246,7 +245,7 @@ mod tests {
         fn only_a_selected_worker_is_offered_the_published_bridge() {
             let dir = tempfile::tempdir().unwrap();
             let j = p1_13_support::journal(dir.path());
-            let built = bridge::build(&repo(), &pins(&["worker-1"], b"binary")).unwrap();
+            let built = bridge::build(&v1_tree(), &pins(&["worker-1"], b"binary")).unwrap();
             bridge::publish(&j, &built).unwrap();
             assert_eq!(bridge::offer(&j, "worker-1"), None, "nobody is selected yet");
             bridge::select(&j, &["worker-1".to_string()]).unwrap();
@@ -271,9 +270,9 @@ mod tests {
             let data = j.dir().to_path_buf();
             let refused = op(build(json!(["worker-1"])));
             assert!(refused["error"].as_str().unwrap().contains("no digest"), "{refused}");
-            kordlet_compat_v1::flip::pin_v1_tree(&repo(), &data).unwrap();
+            kordlet_compat_v1::flip::pin_v1_tree(&v1_tree(), &data).unwrap();
             bridge::record_pinned_digest(&data).unwrap();
-            let elsewhere = op(json!({"op": "build", "workers": ["worker-1"], "v1_root": repo().to_string_lossy()}));
+            let elsewhere = op(json!({"op": "build", "workers": ["worker-1"], "v1_root": v1_tree().to_string_lossy()}));
             assert!(
                 elsewhere["error"]
                     .as_str()

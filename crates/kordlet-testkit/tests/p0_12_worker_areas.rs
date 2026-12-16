@@ -70,8 +70,8 @@ const GAPS: &[(&str, &str)] = &[
          command line or library call (`Sut::cli(op, args) -> { exit_code, stdout, stderr, json }`), the outcome saved for \
          `[[expect]]` pointers; a scenario `tags` field (closed set: `needs-real-windows`, `slow`) and a `--tag` filter on \
          `cargo xtask conformance` so P3-09 can run the `needs-real-windows` scenarios on the real machine. Files: \
-         `crates/kordlet-testkit/src/{scenario,sut,python_sut}.rs`, `conformance/python/sut_shim.py`, \
-         `xtask/src/conformance.rs` and `conformance/SCHEMA.md`",
+         `crates/kordlet-testkit/src/{scenario,sut,rust_worker_sut}.rs`, `xtask/src/conformance.rs` and \
+         `conformance/SCHEMA.md`",
     ),
     (
         "fixture remote",
@@ -267,10 +267,10 @@ fn inventories() -> BTreeMap<String, Inventory> {
         .collect()
 }
 
-/// The names of the test functions a v1 test file defines.
+/// The names of the test functions a v1 test file defines (from the recording of v1's definitions).
 fn defined_tests(file: &str) -> Vec<String> {
-    let path = root().join("tests").join(format!("{file}.py"));
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    let text = kordlet_testkit::recorded::v1_source(&format!("tests/{file}.py"))
+        .unwrap_or_else(|| panic!("tests/{file}.py is not a recorded v1 file"));
     text.lines()
         .filter(|line| line.starts_with(char::is_whitespace))
         .filter_map(|line| line.trim_start().strip_prefix("def test_"))
@@ -358,8 +358,8 @@ fn every_area_has_scenarios_and_each_one_covers_tests_that_exist() {
                     problems.push(format!("{}: `{cover}` has no function", s.name));
                     continue;
                 };
-                let Ok(text) = std::fs::read_to_string(root().join(file)) else {
-                    problems.push(format!("{}: `{file}` does not exist", s.name));
+                let Some(text) = kordlet_testkit::recorded::v1_source(file) else {
+                    problems.push(format!("{}: `{file}` is not a recorded v1 file", s.name));
                     continue;
                 };
                 let name = function.rsplit('.').next().unwrap_or(function);
