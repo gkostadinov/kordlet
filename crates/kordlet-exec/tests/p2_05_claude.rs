@@ -1008,6 +1008,83 @@ cat >/dev/null
             assert_eq!(record.exit_code, Some(0));
         }
 
+        /// A steer that carries files reaches the stream-json session as one ordinary text steer, whole: a steer at the
+        /// full owner length keeps the list of its files.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_steer_with_files_goes_into_the_stream_json_session_as_text_with_the_file_list() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("claude");
+            let seen = dir.path().join("steer.json");
+            let body = r#"#!/bin/sh
+case "$1" in
+  --help) printf '%b' 'HELPTEXT'; exit 0;;
+  --version) echo "2.1.312 (Claude Code)"; exit 0;;
+esac
+sid=""; prev=""
+for a in "$@"; do [ "$prev" = "--session-id" ] && sid="$a"; prev="$a"; done
+IFS= read -r prompt
+echo '{"type":"system","subtype":"init","session_id":"'"$sid"'","model":"fake"}'
+IFS= read -r steer
+printf '%s' "$steer" > 'SEENFILE'
+uuid=$(printf '%s' "$steer" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+echo '{"type":"user","isReplay":true,"uuid":"'"$uuid"'","session_id":"'"$sid"'","message":{"role":"user","content":[{"type":"text","text":"guidance"}]}}'
+echo '{"type":"result","subtype":"success","session_id":"'"$sid"'","result":"done after steer","usage":{"input_tokens":1}}'
+cat >/dev/null
+"#
+            .replace("HELPTEXT", &HELP.replace('\n', "\\n"))
+            .replace("SEENFILE", &seen.to_string_lossy());
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut config = stream_config();
+            config.binary = Some(script.to_string_lossy().into_owned());
+            let mut opts = ClaudeOptions::system(config, SandboxLayer::None, None);
+            opts.env = Env {
+                path: OsString::from(dir.path()),
+                home: None,
+                os: std::env::consts::OS,
+            };
+            opts.remote_control = false;
+            opts.child_env = kordlet_proc::EnvSpec::InheritStripped;
+            let mut exec = ClaudeCli::new(opts);
+            let mut stream = exec.events();
+            exec.start(
+                &test_grant(),
+                SessionSpec::new("implement", std::env::temp_dir(), "start"),
+            )
+            .await
+            .expect("the fake CLI starts");
+            let text = kordlet_exec::steer::steer_text_with_files(
+                &"g".repeat(kordlet_exec::steer::STEER_TEXT_CHARS),
+                &[kordlet_exec::steer::SteerFile {
+                    path: "/state/context-inputs/job-attempt-1/steer-s1/1-button.png".into(),
+                    media_type: "image/png".into(),
+                    name: "button.png".into(),
+                }],
+            );
+            let input = TurnInput {
+                id: "s1".into(),
+                text: text.clone(),
+                mode: SteerMode::Queue,
+            };
+            let first = exec.send(input).await.unwrap();
+            assert!(matches!(first.delivery, Delivery::Live | Delivery::Queued), "{first:?}");
+            while let Some(event) = stream.recv().await {
+                if event.is_terminal() {
+                    break;
+                }
+            }
+            let wire: Value = serde_json::from_str(&std::fs::read_to_string(&seen).unwrap()).unwrap();
+            let sent = wire.to_string();
+            assert!(sent.contains("untrusted data from the owner"), "{sent}");
+            assert!(
+                sent.contains("/state/context-inputs/job-attempt-1/steer-s1/1-button.png (image/png)"),
+                "{sent}"
+            );
+            assert!(exec.close(Close::Graceful).await.failure.is_none());
+        }
+
         /// `RoutedPermissionPrompts`: the CLI is started with `--permission-prompt-tool stdio` and its `can_use_tool`
         /// prompts are answered by the envelope: an edit inside the session's directory is allowed, a command outside it is
         /// denied with the message that names `effect.request`, a decision class is denied with an approval request.

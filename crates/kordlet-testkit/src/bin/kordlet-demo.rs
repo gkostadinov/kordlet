@@ -213,6 +213,102 @@ fn seed_attachments(journal: &Journal, added_at: &str) -> Result<(Value, Value, 
 /// The reason the demo's machine `orion` gives for what it cannot do on the screen.
 const SCREEN_REASON: &str = "Screen Recording is not granted to kordlet-worker";
 
+/// The contrast card's made-up owner files, all unpinned card uploads, in the content store and the journal. Returns the
+/// card's `attachments` list and the `{id, name, type, kind, size, sha256}` reference of each file, in the same order.
+fn seed_contrast_files(journal: &Journal, added_at: &str) -> Result<(Value, Vec<Value>), String> {
+    let pdf = b"%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n".to_vec();
+    let files = [
+        (
+            "attachment-0000000000000000000000000000c601",
+            "button.png",
+            demo_png(160, 100, [40, 90, 200], [70, 120, 220]),
+        ),
+        ("attachment-0000000000000000000000000000c602", "spec.pdf", pdf),
+        (
+            "attachment-0000000000000000000000000000c603",
+            "old-mockup.png",
+            demo_png(160, 100, [190, 120, 60], [248, 236, 224]),
+        ),
+    ];
+    let mut entries = Vec::new();
+    let mut refs = Vec::new();
+    for (id, name, bytes) in files {
+        let digest = journal
+            .cas()
+            .put(&bytes)
+            .map_err(|e| format!("cannot store {name}: {e}"))?;
+        let (mime, kind) = if name.ends_with(".pdf") {
+            ("application/pdf", "pdf")
+        } else {
+            ("image/png", "image")
+        };
+        let reference = json!({"id": id, "name": name, "type": mime, "kind": kind, "size": bytes.len(),
+            "sha256": digest.hex()});
+        let mut record = reference.clone();
+        record["project"] = json!("storefront");
+        record["uploaded_by"] = json!("operator");
+        record["created_at"] = json!(added_at);
+        record["card_id"] = json!("card-contrast");
+        let doc = kordlet_types::EntityDoc {
+            kind: kordlet_domain::brainstorm::ATTACHMENT_KIND,
+            id: id.to_string(),
+            rev: 1,
+            status: None,
+            doc: record,
+        };
+        journal
+            .writer()
+            .submit(move |tx| tx.put_entity(&doc))
+            .wait()
+            .map_err(|e| format!("cannot store {id}: {e}"))?;
+        let mut entry = reference.clone();
+        entry["pinned"] = json!(false);
+        entry["source"] = json!("card");
+        entry["added_at"] = json!(added_at);
+        entries.push(entry);
+        refs.push(reference);
+    }
+    Ok((Value::Array(entries), refs))
+}
+
+/// The steering of the contrast card's running step: one steer the worker applied, one it refused.
+fn contrast_steering(refs: &[Value], iso: &dyn Fn(i64) -> String) -> Value {
+    json!([
+        {"id": "steer-demo-1", "text": "The button still looks like this \u{2014} make the text readable on the blue background.",
+            "mode": "queue", "status": "applied", "created_at": iso(300), "applied_at": iso(290),
+            "attachments": [refs[0], refs[1]]},
+        {"id": "steer-demo-2", "text": "Compare with the old mockup too.", "mode": "queue", "status": "rejected",
+            "reason": "Steering unavailable: attachment unavailable (old-mockup.png)", "created_at": iso(120),
+            "attachments": [refs[2]]},
+    ])
+}
+
+/// The live transcript of the running implement step of "Fix the Save button contrast", with its two steers.
+fn contrast_transcript(at: &dyn Fn(i64) -> f64, refs: &[Value]) -> Vec<Value> {
+    vec![
+        json!({"id": "s1", "kind": "system", "ts": at(420), "text": "Session started \u{b7} claude on atlas \u{b7} worktree card-contrast"}),
+        json!({"id": "t1", "kind": "tool", "ts": at(400), "status": "ok",
+            "output": "src/components/Button.css:12:  .btn-save { background: #2f6fed; color: #5b8cf5; }",
+            "tool": {"name": "Bash", "title": "rg 'btn-save' src", "input": "{\"command\": \"rg 'btn-save' src\"}"}}),
+        json!({"id": "m1", "kind": "message", "ts": at(380), "text": "The Save button's label is a lighter blue than its background. I'll check the contrast ratio and pick a darker text colour."}),
+        json!({"id": "steer-steer-demo-1", "kind": "user", "ts": at(300), "steer_id": "steer-demo-1",
+            "text": "The button still looks like this \u{2014} make the text readable on the blue background.",
+            "status": "applied", "mode": "queue", "attachments": [refs[0], refs[1]]}),
+        json!({"id": "m2", "kind": "message", "ts": at(270), "text": "Understood. The mockup shows the label at about 1.6:1; white on that blue is 5.1:1, so I'll switch the label to white."}),
+        json!({"id": "e1", "kind": "tool", "ts": at(250), "status": "ok",
+            "files": [{"path": "src/components/Button.css", "change": "update"}],
+            "tool": {"name": "Edit", "title": "src/components/Button.css", "input": serde_json::to_string(&json!({
+                "file_path": "src/components/Button.css", "old_string": "color: #5b8cf5;", "new_string": "color: #ffffff;"})).unwrap_or_default()}}),
+        json!({"id": "steer-steer-demo-2", "kind": "user", "ts": at(120), "steer_id": "steer-demo-2",
+            "text": "Compare with the old mockup too.", "status": "rejected",
+            "reason": "Steering unavailable: attachment unavailable (old-mockup.png)", "mode": "queue",
+            "attachments": [refs[2]]}),
+        json!({"id": "t2", "kind": "tool", "ts": at(90), "status": "ok",
+            "output": "running 6 tests\n......\ntest result: ok. 6 passed; 0 failed",
+            "tool": {"name": "Bash", "title": "npm test -- Button", "input": "{\"command\": \"npm test -- Button\"}"}}),
+    ]
+}
+
 /// A fresh random token for the demo's one worker.
 fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 24];
@@ -279,6 +375,19 @@ const SEEDS: &[Seed] = &[
             ("implement", "claude", "atlas", "running"),
         ],
         age_min: 40,
+    },
+    Seed {
+        id: "card-contrast",
+        project: "storefront",
+        title: "Fix the Save button contrast",
+        lane: "implement",
+        run_status: Some("running"),
+        summary: "",
+        steps: &[
+            ("plan", "claude", "atlas", "succeeded"),
+            ("implement", "claude", "atlas", "running"),
+        ],
+        age_min: 30,
     },
     Seed {
         id: "card-login",
@@ -510,6 +619,7 @@ async fn run(args: Args) -> Result<(), String> {
     }
 
     let (csv_files, csv_plan_files, csv_implement_files) = seed_attachments(&journal, &iso(40 * 60))?;
+    let (contrast_files, contrast_refs) = seed_contrast_files(&journal, &iso(25 * 60))?;
     for seed in SEEDS {
         let run_id = seed.run_status.map(|_| format!("run-{}", &seed.id[5..]));
         let created = seed.age_min * 60;
@@ -519,6 +629,9 @@ async fn run(args: Args) -> Result<(), String> {
             "created_at": iso(created), "updated_at": iso(created / 4)});
         if seed.id == "card-csv" {
             card["attachments"] = csv_files.clone();
+        }
+        if seed.id == "card-contrast" {
+            card["attachments"] = contrast_files.clone();
         }
         put(&journal, &Card::from_v1(&card).map_err(|e| e.to_string())?)?;
         let (Some(run_id), Some(status)) = (run_id, seed.run_status) else {
@@ -556,6 +669,7 @@ async fn run(args: Args) -> Result<(), String> {
             match (seed.id, *stage) {
                 ("card-csv", "plan") => step["attachments"] = csv_plan_files.clone(),
                 ("card-csv", "implement") => step["attachments"] = csv_implement_files.clone(),
+                ("card-contrast", "implement") => step["steering"] = contrast_steering(&contrast_refs, &iso),
                 _ => {}
             }
             put(&journal, &Step::from_v1(&step).map_err(|e| e.to_string())?)?;
@@ -565,6 +679,13 @@ async fn run(args: Args) -> Result<(), String> {
     let transcripts = TranscriptStore::open(dir.path(), Pragmas::transcript()).map_err(|e| e.to_string())?;
     transcripts
         .upsert("job-csv-implement", "run-csv", csv_transcript(&epoch))
+        .map_err(|e| e.to_string())?;
+    transcripts
+        .upsert(
+            "job-contrast-implement",
+            "run-contrast",
+            contrast_transcript(&epoch, &contrast_refs),
+        )
         .map_err(|e| e.to_string())?;
     transcripts
         .upsert("job-offline-plan", "run-offline", offline_transcript(&epoch))

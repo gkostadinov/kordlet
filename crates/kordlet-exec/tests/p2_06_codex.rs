@@ -616,6 +616,83 @@ mod tests {
             assert!(exec.close(Close::Graceful).await.failure.is_none());
         }
 
+        /// A queued steer that carries files resumes the thread with exec like any text steer: its prompt, on stdin,
+        /// keeps the owner's text at full length and the list of the files.
+        #[tokio::test]
+        async fn a_queued_steer_with_files_resumes_the_thread_with_the_file_list_in_its_prompt() {
+            struct Spy {
+                inner: Gated,
+                stdin: Mutex<Vec<String>>,
+            }
+            impl Runner for Spy {
+                fn run(
+                    &self,
+                    cmd: &BoundedCommand,
+                    sink: &mut dyn OutputSink,
+                    cancel: &CancelToken,
+                ) -> Result<RunResult, RunError> {
+                    if let kordlet_proc::run::StdinSpec::Bytes(bytes) = &cmd.stdin {
+                        self.stdin
+                            .lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(bytes).into_owned());
+                    }
+                    self.inner.run(cmd, sink, cancel)
+                }
+            }
+            let bin = bin_dir();
+            let turn = |text: &str| {
+                vec![
+                    r#"{"type":"thread.started","thread_id":"thread-1"}"#.to_string(),
+                    format!(
+                        r#"{{"type":"item.completed","item":{{"id":"item_9","type":"agent_message","text":"{text}"}}}}"#
+                    ),
+                    r#"{"type":"turn.completed","usage":{"input_tokens":3}}"#.to_string(),
+                ]
+            };
+            let (release, gate) = std::sync::mpsc::channel();
+            let runner = Arc::new(Spy {
+                inner: Gated {
+                    inner: ScriptedRunner::new([scripted(&turn("first"), 0), scripted(&turn("second"), 0)]),
+                    gate: Mutex::new(VecDeque::from([gate])),
+                },
+                stdin: Mutex::new(Vec::new()),
+            });
+            let mut exec = CodexExec::new(options(bin.path(), runner.clone(), "exec"));
+            let mut stream = exec.events();
+            exec.start(&test_grant(), SessionSpec::new("implement", std::env::temp_dir(), "go"))
+                .await
+                .unwrap();
+            let text = kordlet_exec::steer::steer_text_with_files(
+                &"g".repeat(kordlet_exec::steer::STEER_TEXT_CHARS),
+                &[kordlet_exec::steer::SteerFile {
+                    path: "/state/context-inputs/job-attempt-1/steer-s1/1-button.png".into(),
+                    media_type: "image/png".into(),
+                    name: "button.png".into(),
+                }],
+            );
+            let input = TurnInput {
+                id: "s1".into(),
+                text,
+                mode: SteerMode::Queue,
+            };
+            assert_eq!(exec.send(input).await.unwrap().delivery, Delivery::Queued);
+            release.send(()).unwrap();
+            let events = drain(&mut exec, &mut stream).await;
+            let Some(ExecEvent::Result(result)) = events.last() else {
+                panic!("no result: {events:?}");
+            };
+            assert_eq!(result.text, "second");
+            let prompts = runner.stdin.lock().unwrap().clone();
+            let resumed = prompts.last().expect("the resumed turn has a prompt");
+            assert!(resumed.contains("untrusted data from the owner"), "{resumed}");
+            assert!(
+                resumed.contains("/state/context-inputs/job-attempt-1/steer-s1/1-button.png (image/png)"),
+                "{resumed}"
+            );
+            assert!(exec.close(Close::Graceful).await.failure.is_none());
+        }
+
         /// A shell script that speaks the app-server JSON-RPC: it answers the handshake, starts a turn, and finishes it only
         /// after a `turn/steer` arrived.
         #[cfg(unix)]
@@ -692,6 +769,85 @@ done
             assert_eq!(acks, 1);
             let record = exec.close(Close::Graceful).await;
             assert!(record.failure.is_none(), "{record:?}");
+        }
+
+        /// A steer that carries files goes into the running app-server turn as an ordinary `turn/steer` text input.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_live_steer_with_files_goes_into_the_app_server_turn_with_the_file_list() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("codex");
+            let seen = dir.path().join("steer.json");
+            let body = r#"#!/bin/sh
+case "$1" in --version) echo "codex-cli 0.153.4"; exit 0;; esac
+[ "$1" = "app-server" ] || exit 64
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
+  [ -n "$id" ] || continue
+  method=$(printf '%s' "$line" | sed -n 's/^{"id":[0-9]*,"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    initialize) echo '{"id":'$id',"result":{"userAgent":"fake"}}';;
+    thread/start) echo '{"id":'$id',"result":{"thread":{"id":"thread-1"}}}';;
+    turn/start)
+      echo '{"id":'$id',"result":{"turn":{"id":"turn-1","status":"inProgress"}}}'
+      echo '{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"inProgress"}}}';;
+    turn/steer)
+      printf '%s' "$line" > 'SEENFILE'
+      echo '{"id":'$id',"result":{"turnId":"turn-1"}}'
+      echo '{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","id":"m1","text":"steered answer"}}}'
+      echo '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}';;
+    *) echo '{"id":'$id',"result":{}}';;
+  esac
+done
+"#
+            .replace("SEENFILE", &seen.to_string_lossy());
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut config = ExecutorConfig::new("codex");
+            config.transport = "app-server".into();
+            config.binary = Some(script.to_string_lossy().into_owned());
+            let mut opts = CodexOptions::system(config, SandboxLayer::None, None);
+            opts.env = Env {
+                path: OsString::from(dir.path()),
+                home: None,
+                os: std::env::consts::OS,
+            };
+            let mut exec = CodexAppServer::new(opts);
+            let mut stream = exec.events();
+            exec.start(
+                &test_grant(),
+                SessionSpec::new("implement", std::env::temp_dir(), "start"),
+            )
+            .await
+            .expect("the fake CLI starts");
+            let text = kordlet_exec::steer::steer_text_with_files(
+                &"g".repeat(kordlet_exec::steer::STEER_TEXT_CHARS),
+                &[kordlet_exec::steer::SteerFile {
+                    path: "/state/context-inputs/job-attempt-1/steer-s1/1-button.png".into(),
+                    media_type: "image/png".into(),
+                    name: "button.png".into(),
+                }],
+            );
+            let input = TurnInput {
+                id: "s1".into(),
+                text,
+                mode: SteerMode::Queue,
+            };
+            let first = exec.send(input).await.unwrap();
+            assert!(matches!(first.delivery, Delivery::Live | Delivery::Queued), "{first:?}");
+            let events = drain(&mut exec, &mut stream).await;
+            assert!(
+                matches!(events.last(), Some(ExecEvent::Result(r)) if r.text == "steered answer"),
+                "{events:?}"
+            );
+            let sent = std::fs::read_to_string(&seen).unwrap();
+            assert!(sent.contains("untrusted data from the owner"), "{sent}");
+            assert!(
+                sent.contains("/state/context-inputs/job-attempt-1/steer-s1/1-button.png (image/png)"),
+                "{sent}"
+            );
+            assert!(exec.close(Close::Graceful).await.failure.is_none());
         }
 
         /// A plan's final answer is a structured document read whole: one above v1's 24000-character summary bound arrives

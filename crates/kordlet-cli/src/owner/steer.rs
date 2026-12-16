@@ -35,6 +35,13 @@ pub fn command() -> Command {
                     .help("Interrupt and drop the current approach"),
             )
             .arg(
+                Arg::new("attach")
+                    .long("attach")
+                    .value_name("ATTACHMENT_ID")
+                    .action(ArgAction::Append)
+                    .help("Carry a file of the card (its attachment id, uploaded unpinned first); at most 4"),
+            )
+            .arg(
                 Arg::new("json")
                     .long("json")
                     .action(ArgAction::SetTrue)
@@ -54,6 +61,49 @@ pub fn mode(m: &ArgMatches) -> &'static str {
     }
 }
 
+/// The attachment ids the flags name, in order; more than the limit is refused here, before anything is sent.
+pub fn attachments(m: &ArgMatches) -> Result<Vec<String>, String> {
+    let ids: Vec<String> = m.get_many::<String>("attach").into_iter().flatten().cloned().collect();
+    let max = kordlet_types::api::common::attachment::MAX_PER_STEER;
+    if ids.len() > max {
+        return Err(format!("A steer can carry at most {max} attachments"));
+    }
+    Ok(ids)
+}
+
+/// The request body: the text and mode, and the files only when there are some.
+pub fn body(text: &str, mode: &str, attachments: &[String]) -> Value {
+    let mut body = json!({"text": text, "mode": mode});
+    if !attachments.is_empty() {
+        body["attachments"] = json!(attachments);
+    }
+    body
+}
+
+/// The files a steer carries, as a line; empty when it carries none.
+fn files_line(steer: &Value) -> String {
+    let files: Vec<String> = steer
+        .get("attachments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|a| {
+            let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or_default();
+            let (name, kind) = (s("name"), s("type"));
+            match (name.is_empty(), kind.is_empty()) {
+                (false, false) => format!("{name} ({kind})"),
+                (false, true) => name.to_string(),
+                _ => s("id").to_string(),
+            }
+        })
+        .collect();
+    if files.is_empty() {
+        String::new()
+    } else {
+        format!("Files: {}\n", files.join(", "))
+    }
+}
+
 /// Where the steer stands, in words.
 pub fn render_steer(steer: &Value) -> String {
     let s = |k: &str| steer.get(k).and_then(Value::as_str).unwrap_or_default();
@@ -69,10 +119,11 @@ pub fn render_steer(steer: &Value) -> String {
         .map(|r| format!(": {r}"))
         .unwrap_or_default();
     format!(
-        "Steer {} ({}) {what} on step {}{reason}\n",
+        "Steer {} ({}) {what} on step {}{reason}\n{}",
         s("id"),
         s("mode"),
-        s("step_id")
+        s("step_id"),
+        files_line(steer)
     )
 }
 
@@ -84,7 +135,14 @@ pub fn run(matches: &ArgMatches) -> ExitCode {
     };
     let card = matches.get_one::<String>("card").cloned().unwrap_or_default();
     let text = matches.get_one::<String>("message").cloned().unwrap_or_default();
-    let body = json!({"text": text, "mode": mode(matches)});
+    let attached = match attachments(matches) {
+        Ok(ids) => ids,
+        Err(e) => {
+            eprintln!("kordlet: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let body = body(&text, mode(matches), &attached);
     let path = format!("/api/v2/cards/{}/steers", encode(&card));
     print(
         send(&ep, &path, &body, &new_key()),
@@ -108,5 +166,55 @@ mod tests {
         assert!(m(&["steer", "c"]).is_err(), "a message is required");
         let text = render_steer(&json!({"id": "s1", "mode": "interrupt", "step_id": "job-1", "delivery": "queued"}));
         assert_eq!(text, "Steer s1 (interrupt) queued on step job-1\n");
+    }
+
+    #[test]
+    fn attachments_are_repeatable_limited_to_four_and_sent_only_when_given() {
+        let m = |args: &[&str]| command().try_get_matches_from(args.to_vec()).unwrap();
+        let none = m(&["steer", "c", "hi"]);
+        assert_eq!(attachments(&none).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            body("hi", "queue", &[]),
+            json!({"text": "hi", "mode": "queue"}),
+            "no attachments key without files"
+        );
+        let two = m(&[
+            "steer",
+            "c",
+            "hi",
+            "--attach",
+            "attachment-a",
+            "--attach",
+            "attachment-b",
+        ]);
+        let ids = attachments(&two).unwrap();
+        assert_eq!(ids, ["attachment-a", "attachment-b"]);
+        assert_eq!(
+            body("hi", "queue", &ids)["attachments"],
+            json!(["attachment-a", "attachment-b"])
+        );
+        let mut five = vec!["steer", "c", "hi"];
+        for _ in 0..5 {
+            five.extend(["--attach", "attachment-x"]);
+        }
+        assert_eq!(
+            attachments(&m(&five)).unwrap_err(),
+            "A steer can carry at most 4 attachments"
+        );
+    }
+
+    #[test]
+    fn a_steer_with_files_lists_them_by_name_or_else_by_id() {
+        let text = render_steer(
+            &json!({"id": "s1", "mode": "queue", "step_id": "job-1", "delivery": "queued",
+            "attachments": [
+                {"id": "attachment-1", "name": "button.png", "type": "image/png"},
+                {"id": "attachment-2", "name": "spec.pdf", "type": "application/pdf"},
+                {"id": "attachment-3"}]}),
+        );
+        assert_eq!(
+            text,
+            "Steer s1 (queue) queued on step job-1\nFiles: button.png (image/png), spec.pdf (application/pdf), attachment-3\n"
+        );
     }
 }

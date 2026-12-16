@@ -127,6 +127,10 @@ pub mod attachment {
     pub const MAX_BYTES: usize = 10 * 1024 * 1024;
     /// The most attachments one message may carry.
     pub const MAX_PER_MESSAGE: usize = 8;
+    /// The most attachments one steer may carry.
+    pub const MAX_PER_STEER: usize = 4;
+    /// The most bytes of steer files one job's worker downloads, all its steers together.
+    pub const STEER_JOB_BUDGET_BYTES: u64 = 20 * 1024 * 1024;
     /// The longest stored name, in characters.
     pub const MAX_NAME_CHARS: usize = 160;
     /// What the upload answers for a PDF: its metadata is not touched.

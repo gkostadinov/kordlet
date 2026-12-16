@@ -1670,10 +1670,14 @@ pub fn pending_steer(step: &Map<String, Value>) -> Value {
         .filter_map(Value::as_object)
         .filter(|s| s.get("status").and_then(Value::as_str) == Some("pending"))
         .map(|s| {
-            let picked: Map<String, Value> = ["id", "text", "mode", "created_at"]
+            let mut picked: Map<String, Value> = ["id", "text", "mode", "created_at"]
                 .iter()
                 .map(|k| (k.to_string(), s.get(*k).cloned().unwrap_or(Value::Null)))
                 .collect();
+            // A steer's files, only when it has some: the worker fetches them before it delivers the steer.
+            if let Some(files) = s.get("attachments") {
+                picked.insert("attachments".into(), files.clone());
+            }
             Value::Object(picked)
         })
         .collect();
@@ -2009,6 +2013,9 @@ pub fn transcript(ctx: &mut Ctx<'_>, worker_id: &str, body: &Map<String, Value>)
             entry.insert("id".into(), Value::from(format!("steer-{}", text(item, "id"))));
             entry.insert("status".into(), field(item, "status"));
             entry.insert("mode".into(), field(item, "mode"));
+            if let Some(files) = item.get("attachments") {
+                entry.insert("attachments".into(), files.clone());
+            }
         }
     }
     let mut work = Work::new(ctx);
@@ -2036,10 +2043,19 @@ pub fn transcript(ctx: &mut Ctx<'_>, worker_id: &str, body: &Map<String, Value>)
             .flatten()
             .filter_map(Value::as_object)
             .map(|item| {
-                let picked: Map<String, Value> = ["id", "text", "mode", "status", "created_at", "applied_at", "reason"]
-                    .iter()
-                    .filter_map(|k| item.get(*k).map(|v| ((*k).to_string(), v.clone())))
-                    .collect();
+                let picked: Map<String, Value> = [
+                    "id",
+                    "text",
+                    "mode",
+                    "status",
+                    "created_at",
+                    "applied_at",
+                    "reason",
+                    "attachments",
+                ]
+                .iter()
+                .filter_map(|k| item.get(*k).map(|v| ((*k).to_string(), v.clone())))
+                .collect();
                 Value::Object(picked)
             })
             .collect();
@@ -2300,10 +2316,19 @@ pub fn steer(ctx: &mut Ctx<'_>, job_id: &str, body: &Map<String, Value>) -> Resu
     let step = ctx.view.step(job_id).ok_or(Rejection::NotFound)?;
     let mut job = dict(&step);
     let public = |item: &Map<String, Value>| {
-        let picked: Map<String, Value> = ["id", "text", "mode", "status", "created_at", "applied_at", "reason"]
-            .iter()
-            .filter_map(|k| item.get(*k).map(|v| ((*k).to_string(), v.clone())))
-            .collect();
+        let picked: Map<String, Value> = [
+            "id",
+            "text",
+            "mode",
+            "status",
+            "created_at",
+            "applied_at",
+            "reason",
+            "attachments",
+        ]
+        .iter()
+        .filter_map(|k| item.get(*k).map(|v| ((*k).to_string(), v.clone())))
+        .collect();
         Value::Object(picked)
     };
     if let Some(key) = &key
@@ -2327,18 +2352,26 @@ pub fn steer(ctx: &mut Ctx<'_>, job_id: &str, body: &Map<String, Value>) -> Resu
     if let Some(reason) = steer_block_on_document(&job, limit) {
         return Err(Rejection::Conflict(reason));
     }
+    // The steer's files: the card's own, at most four (`board::card::steer_attachments`); none keeps today's shapes.
+    let files = crate::board::card::steer_attachments(ctx.view, &job, body.get("attachments"))?;
+    let with_files = |mut map: Map<String, Value>| {
+        if !files.is_empty() {
+            map.insert("attachments".into(), Value::Array(files.clone()));
+        }
+        map
+    };
     let now = ctx.now;
     let steer_id = kordlet_types::new_id("steer", now, ctx.entropy);
     let message_id = kordlet_types::new_id("msg", now, ctx.entropy);
     let created = v1_now(now);
-    let item = obj([
+    let item = with_files(obj([
         ("id", Value::from(steer_id.as_str())),
         ("text", Value::from(steering_text.as_str())),
         ("mode", Value::from(mode.as_str())),
         ("status", Value::from("pending")),
         ("created_at", Value::from(created.as_str())),
         ("key", key.map_or(Value::Null, Value::from)),
-    ]);
+    ]));
     let mut steering = match job.remove("steering") {
         Some(Value::Array(list)) => list,
         _ => Vec::new(),
@@ -2351,7 +2384,7 @@ pub fn steer(ctx: &mut Ctx<'_>, job_id: &str, body: &Map<String, Value>) -> Resu
     work.events.push(crate::view::fields_set(
         crate::entities::message::KIND,
         &message_id,
-        obj([
+        with_files(obj([
             ("id", Value::from(message_id.as_str())),
             ("run_id", Value::from(run_id.as_str())),
             ("role", Value::from("user")),
@@ -2361,7 +2394,7 @@ pub fn steer(ctx: &mut Ctx<'_>, job_id: &str, body: &Map<String, Value>) -> Resu
             ("job_id", Value::from(job_id)),
             ("steer_id", Value::from(steer_id.as_str())),
             ("mode", Value::from(mode.as_str())),
-        ]),
+        ])),
         vec![],
     ));
     work.event(
@@ -2381,7 +2414,7 @@ pub fn steer(ctx: &mut Ctx<'_>, job_id: &str, body: &Map<String, Value>) -> Resu
             ("run_id", Value::from(run_id.as_str())),
             (
                 "entries",
-                Value::Array(vec![Value::Object(obj([
+                Value::Array(vec![Value::Object(with_files(obj([
                     ("id", Value::from(format!("steer-{steer_id}"))),
                     ("kind", Value::from("user")),
                     ("ts", float(v1_time(now))),
@@ -2390,7 +2423,7 @@ pub fn steer(ctx: &mut Ctx<'_>, job_id: &str, body: &Map<String, Value>) -> Resu
                     ("status", Value::from("pending")),
                     ("mode", Value::from(mode.as_str())),
                     ("updated_at", Value::from(created.as_str())),
-                ]))]),
+                ])))]),
             ),
         ])),
     }];

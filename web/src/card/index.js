@@ -12,6 +12,7 @@ import { createTranscript, deliveryText } from "../transcript/index.js";
 import { waitingPanel } from "./waiting.js";
 import { stepAttachmentsText } from "./attachments.js";
 import { attachmentsPanel } from "./panel.js";
+import { ACCEPT, MAX_STEER_FILES, attachIcon, cardUploader, createSteerFiles, pendingStrip, steerBody, uploadThenSteer } from "./steer-files.js";
 
 /** @typedef {import("../../core/types").CardView} CardView */
 /** @typedef {import("../../core/types").RunView} RunView */
@@ -194,7 +195,7 @@ function show(app, page, id) {
       steer.setStep(null);
       return;
     }
-    transcript = createTranscript(app, next, { onEntries: (m) => renderChanges(m) });
+    transcript = createTranscript(app, next, { cardId: id, onEntries: (m) => renderChanges(m) });
     txPane.replaceChildren(transcript.el);
     const step = run?.steps.find((s) => s.id === next);
     steer.setStep(step && step.status === "running" ? step : null);
@@ -340,14 +341,65 @@ function steerForm(app, cardId) {
   const send = el("button", { type: "submit", class: "primary", text: "Send" });
   const why = el("p", { class: "muted steer-why" });
   const sent = el("ul", { class: "steers", "aria-label": "Guidance sent" });
-  form.append(text, mode, send, why, sent);
+  const pending = createSteerFiles();
+  const picker = /** @type {HTMLInputElement} */ (el("input", { type: "file", class: "att-input", accept: ACCEPT, multiple: "", tabindex: "-1", "aria-hidden": "true" }));
+  const attach = el("button", { type: "button", class: "att-attach steer-attach", "aria-label": `Attach files to this guidance (up to ${MAX_STEER_FILES})` }, [attachIcon(), el("span", { text: "Attach" })]);
+  const alerts = el("div", { class: "att-alerts", role: "alert" });
+  const strip = el("div", { class: "steer-strip" });
+  form.append(text, mode, send, el("div", { class: "steer-tools" }, [attach, picker]), alerts, strip, why, sent);
+  let running = false;
 
-  /** @param {{text: string, mode: string, key: string}} m */
+  function drawStrip() {
+    strip.replaceChildren(...(pending.items.length ? [pendingStrip(pending.items, (item) => {
+      pending.remove(item);
+      alerts.replaceChildren();
+      drawStrip();
+    })] : []));
+  }
+  /** @param {File[]} files @param {{pasted?: boolean}} [o] */
+  function addFiles(files, o) {
+    if (!running || !files.length) return;
+    const { problems } = pending.add(files, o);
+    alerts.replaceChildren(...problems.map((m) => el("p", { class: "att-problem", text: m })));
+    drawStrip();
+  }
+  attach.addEventListener("click", () => picker.click());
+  picker.addEventListener("change", () => {
+    addFiles([...(picker.files ?? [])]);
+    picker.value = "";
+  });
+  text.addEventListener("paste", (e) => {
+    const files = [...(e.clipboardData?.files ?? [])];
+    if (!files.length) return;
+    e.preventDefault();
+    addFiles(files, { pasted: true });
+  });
+  form.addEventListener("dragover", (e) => {
+    if (e.dataTransfer?.types?.includes("Files")) {
+      e.preventDefault();
+      form.classList.add("is-dragover");
+    }
+  });
+  form.addEventListener("dragleave", () => form.classList.remove("is-dragover"));
+  form.addEventListener("drop", (e) => {
+    form.classList.remove("is-dragover");
+    if (!e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    addFiles([...e.dataTransfer.files]);
+  });
+
+  const upload = cardUploader(cardId);
+  /** @param {{text: string, mode: string, key: string, files: import("./steer-files.js").SteerFile[]}} m */
   async function deliver(m, row = el("li", { class: "steer-row" })) {
-    row.replaceChildren(el("span", { class: "steer-text", text: m.text }), el("span", { class: "steer-state", "data-delivery": "sending", text: deliveryText("sending", m.mode) }));
+    const names = m.files.length ? el("span", { class: "steer-files-note", text: ` (${m.files.map((f) => f.name).join(", ")})` }) : null;
+    row.replaceChildren(el("span", { class: "steer-text", text: m.text }), ...(names ? [names] : []), el("span", { class: "steer-state", "data-delivery": "sending", text: deliveryText("sending", m.mode) }));
     if (!row.parentElement) sent.prepend(row);
     try {
-      const view = await app.api.steer(cardId, { text: m.text, mode: /** @type {any} */ (m.mode) }, m.key);
+      const view = await uploadThenSteer({
+        files: m.files,
+        upload,
+        steer: (ids) => app.api.steer(cardId, /** @type {any} */ (steerBody(m.text, m.mode, ids)), m.key),
+      });
       const state = /** @type {HTMLElement} */ (row.querySelector(".steer-state"));
       state.setAttribute("data-delivery", view.delivery);
       state.textContent = deliveryText(view.delivery, m.mode) + (view.reason ? ` — ${view.reason}` : "");
@@ -366,7 +418,11 @@ function steerForm(app, cardId) {
     const t = text.value.trim();
     if (!t) return;
     text.value = "";
-    void deliver({ text: t, mode: mode.value, key: newKey() });
+    alerts.replaceChildren();
+    const files = pending.take();
+    drawStrip();
+    for (const f of files) if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
+    void deliver({ text: t, mode: mode.value, key: newKey(), files });
   });
 
   return {
@@ -374,7 +430,8 @@ function steerForm(app, cardId) {
     /** @param {import("../../core/types").StepView | null} step */
     setStep(step) {
       const off = !step;
-      for (const c of [text, mode, send]) c.toggleAttribute("disabled", off);
+      running = !off;
+      for (const c of [text, mode, send, attach]) c.toggleAttribute("disabled", off);
       why.textContent = off ? "Nothing is running on this card that can take guidance." : `Guidance goes to ${stepLabel(step)}.`;
     },
   };

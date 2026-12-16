@@ -110,8 +110,8 @@ impl Job {
 /// [`DeltaFeed`] (dropped when it has none), everything else to the bounded progress queue.
 #[derive(Clone)]
 pub struct Emitter {
-    transcript: Arc<TranscriptBuffer>,
-    posting: Arc<AtomicBool>,
+    pub(crate) transcript: Arc<TranscriptBuffer>,
+    pub(crate) posting: Arc<AtomicBool>,
     events: SyncSender<(String, Value)>,
     deltas: Option<Arc<DeltaFeed>>,
 }

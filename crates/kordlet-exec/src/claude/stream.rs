@@ -1062,7 +1062,12 @@ impl Core {
         }
         let steer = Steer {
             id: input.id.clone(),
-            text: input.text.trim().chars().take(crate::steer::STEER_TEXT_CHARS).collect(),
+            text: input
+                .text
+                .trim()
+                .chars()
+                .take(crate::steer::STEER_INPUT_CHARS)
+                .collect(),
             mode: if note {
                 crate::steer::SteerMode::Interrupt
             } else {

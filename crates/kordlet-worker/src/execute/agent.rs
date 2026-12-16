@@ -2800,6 +2800,7 @@ impl WorkerHost {
             spec,
             ctx,
             call.steerable,
+            call.steer_files.as_ref(),
             call.private,
             call.harness,
             call.stall
@@ -3259,6 +3260,24 @@ impl WorkerHost {
             None
         };
         session_inputs.extend(evidence_dir.clone());
+        // The files of an owner's steer land in a directory of their own below the attempt's context inputs, which
+        // the session's profile hands the agent. Without that directory the session still runs, and a steer with
+        // files is refused with its reason (`prepare_steer_files`).
+        let steer_files = if STEERABLE_STAGES.contains(&stage) && ctx.steering.is_some() {
+            let dir = self.context_input_dir(spec).ok();
+            dir.filter(|dir| kordlet_proc::private_dir(dir).is_ok()).map(|dir| {
+                if !session_inputs.contains(&dir) {
+                    session_inputs.push(dir.clone());
+                }
+                SteerFiles {
+                    job: json!({"id": spec.get("id"), "run_id": spec.get("run_id"), "project": spec.get("project")}),
+                    dir,
+                    fetch: self.fetch.clone(),
+                }
+            })
+        } else {
+            None
+        };
         if integration.is_some()
             && let Ok(attempt) = evidence::attempt_name(spec)
         {
@@ -3319,6 +3338,7 @@ impl WorkerHost {
             schema: stage_schema(stage),
             timeout,
             steerable: STEERABLE_STAGES.contains(&stage) && ctx.steering.is_some(),
+            steer_files: steer_files.clone(),
             private: false,
             extra_secrets: Vec::new(),
             // Only an implement session gets a policy; every other stage declines every prompt.
@@ -3592,6 +3612,8 @@ pub(crate) struct SessionCall<'a> {
     pub schema: Option<Value>,
     pub timeout: Duration,
     pub steerable: bool,
+    /// Where the files of an owner's steer are fetched and kept; `None` for a session that takes no steer files.
+    pub steer_files: Option<SteerFiles>,
     /// Private-history answers emit nothing but a well-formed session id.
     pub private: bool,
     pub extra_secrets: Vec<String>,
@@ -3674,6 +3696,7 @@ impl<'a> SessionCall<'a> {
             schema: None,
             timeout: LIVE_CHECK_TIMEOUT,
             steerable: false,
+            steer_files: None,
             private: false,
             extra_secrets: Vec::new(),
             permission: None,
@@ -4925,6 +4948,127 @@ fn fallback_reason(text: &str) -> Option<String> {
         .then(|| reason.to_string())
 }
 
+/// Where a session's steer files come from and go: the job's identity (`id`, `run_id`, `project`) the controller binds
+/// a download to, the attempt's private context-inputs directory, and the worker's download.
+#[derive(Clone)]
+pub(crate) struct SteerFiles {
+    pub job: Value,
+    pub dir: PathBuf,
+    pub fetch: Fetch,
+}
+
+/// The name of a file shown to the owner in a rejection: no control characters, bounded.
+fn shown_name(item: &Value) -> String {
+    let name: String = item
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("file")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(60)
+        .collect();
+    if name.is_empty() { "file".into() } else { name }
+}
+
+/// Downloads and checks the files of one owner steer under the job's lease, into
+/// `<attempt context inputs>/steer-<id>/`. `used` counts the steer-file bytes of the job so far. The error is the
+/// reason the owner sees (never a path or a secret).
+fn prepare_steer_files(
+    steer: &crate::steer_inbox::Steer,
+    files: Option<&SteerFiles>,
+    used: &mut usize,
+) -> Result<Vec<kordlet_exec::steer::SteerFile>, String> {
+    if steer.attachments_malformed {
+        return Err("attachment unavailable (invalid attachment list)".into());
+    }
+    let names = || steer.attachments.iter().map(shown_name).collect::<Vec<_>>().join(", ");
+    let Some(files) = files else {
+        return Err(format!("attachment unavailable ({})", names()));
+    };
+    let dir = files.dir.join(format!("steer-{}", steer.id));
+    let fetch = files.fetch.clone();
+    let manifest = evidence::download_steer_files(&files.job, &steer.attachments, &dir, used, &mut |p| fetch(p))
+        .map_err(|e| {
+            if e.reason == "attachment_budget" {
+                format!("attachment unavailable ({})", e.message)
+            } else {
+                format!("attachment unavailable ({})", names())
+            }
+        })?;
+    let text = |item: &Value, key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+    Ok(manifest
+        .iter()
+        .map(|item| kordlet_exec::steer::SteerFile {
+            path: text(item, "path"),
+            media_type: text(item, "type"),
+            name: text(item, "name"),
+        })
+        .collect())
+}
+
+/// The result of fetching one steer's files: their private copies, or the reason the owner sees.
+type SteerFetched = Result<Vec<kordlet_exec::steer::SteerFile>, String>;
+
+/// The fetch of steer files for one session, off the session loop. The worker's download blocks on its own runtime
+/// (`HttpTransport::request`), which panics inside the loop's async context, and a slow download must not hold back
+/// cancellation, the deadline or the stall watchdog. So one plain thread, started with the first steer that carries
+/// files, takes the steers in the order they came and keeps the job's 20 MB budget; each answer comes back on the
+/// steer's own channel, which the loop looks at without waiting. The thread ends when the session drops its sender.
+struct SteerFetcher {
+    files: Option<SteerFiles>,
+    jobs: Option<std::sync::mpsc::Sender<(crate::steer_inbox::Steer, std::sync::mpsc::Sender<SteerFetched>)>>,
+}
+
+impl SteerFetcher {
+    fn new(files: Option<&SteerFiles>) -> Self {
+        Self {
+            files: files.cloned(),
+            jobs: None,
+        }
+    }
+
+    /// Starts fetching `steer`'s files. A steer refused before any fetch (a malformed list, no place for files) is
+    /// answered at once.
+    fn start(&mut self, steer: &crate::steer_inbox::Steer) -> std::sync::mpsc::Receiver<SteerFetched> {
+        let (reply, answer) = std::sync::mpsc::channel();
+        let Some(files) = self.files.clone().filter(|_| !steer.attachments_malformed) else {
+            let _ = reply.send(prepare_steer_files(steer, None, &mut 0));
+            return answer;
+        };
+        if self.jobs.is_none() {
+            let (jobs, queue) =
+                std::sync::mpsc::channel::<(crate::steer_inbox::Steer, std::sync::mpsc::Sender<SteerFetched>)>();
+            let spawned = std::thread::Builder::new().name("steer-files".into()).spawn(move || {
+                let mut used = 0usize;
+                for (steer, reply) in queue {
+                    let _ = reply.send(prepare_steer_files(&steer, Some(&files), &mut used));
+                }
+            });
+            if spawned.is_ok() {
+                self.jobs = Some(jobs);
+            }
+        }
+        match &self.jobs {
+            Some(jobs) => {
+                // A closed queue drops `reply`, which the loop reads as the steer's files being unavailable.
+                let _ = jobs.send((steer.clone(), reply));
+            }
+            None => {
+                let _ = reply.send(prepare_steer_files(steer, None, &mut 0));
+            }
+        }
+        answer
+    }
+}
+
+/// A steer waiting to be sent, in the order the owner sent them: one whose files are still being fetched holds back
+/// the steers after it.
+enum WaitingSteer {
+    /// Ready, with the text the session gets.
+    Ready(crate::steer_inbox::Steer, String),
+    Fetching(crate::steer_inbox::Steer, std::sync::mpsc::Receiver<SteerFetched>),
+}
+
 /// Runs one session to its terminal event: delivers steers, honours cancellation and the deadline, and publishes
 /// transcript entries.
 ///
@@ -4947,6 +5091,7 @@ pub(crate) fn drive(
     spec: SessionSpec,
     ctx: &JobCtx,
     steerable: bool,
+    steer_files: Option<&SteerFiles>,
     private: bool,
     harness: &str,
     stall: Option<(crate::stall::Thresholds, Arc<dyn Clock>, crate::stall::CpuWatch)>,
@@ -5001,6 +5146,11 @@ pub(crate) fn drive(
             .as_ref()
             .map(|(t, clock, _)| crate::stall::Watchdog::new(*t, true, clock.monotonic_us()));
         let mut continues = 0u32;
+        // The steers waiting for their files, in order, and the fetch that brings them (it keeps the job's budget).
+        let mut waiting: std::collections::VecDeque<WaitingSteer> = std::collections::VecDeque::new();
+        let mut fetcher = SteerFetcher::new(steer_files);
+        // The owner's own text of each steer that carried files, by steer id: what the transcript shows.
+        let mut owner_text: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         // When the CPU time of the session's trees was last read (`CpuWatch`), on the watchdog's clock.
         let mut cpu_read_us = 0u64;
         // The watchdog's kill, decided: what the stream already holds is drained first (a final result wins).
@@ -5032,18 +5182,62 @@ pub(crate) fn drive(
             }
             if steerable {
                 for steer in ctx.steers() {
-                    let mode = if steer.mode == "interrupt" {
-                        SteerMode::Interrupt
+                    waiting.push_back(if steer.has_files() {
+                        // The files are fetched and checked before anything is sent: a steer whose files are not
+                        // all good is never delivered, and the owner sees why.
+                        let answer = fetcher.start(&steer);
+                        WaitingSteer::Fetching(steer, answer)
                     } else {
-                        SteerMode::Queue
+                        let text = steer.text.clone();
+                        WaitingSteer::Ready(steer, text)
+                    });
+                }
+                while let Some(next) = waiting.pop_front() {
+                    let (steer, outcome) = match next {
+                        WaitingSteer::Ready(steer, text) => (steer, Ok(text)),
+                        WaitingSteer::Fetching(steer, answer) => match answer.try_recv() {
+                            Ok(Ok(files)) => {
+                                owner_text.insert(steer.id.clone(), steer.text.clone());
+                                let text = kordlet_exec::steer::steer_text_with_files(&steer.text, &files);
+                                (steer, Ok(text))
+                            }
+                            Ok(Err(reason)) => (steer, Err(reason)),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                waiting.push_front(WaitingSteer::Fetching(steer, answer));
+                                break;
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                let names = steer.attachments.iter().map(shown_name).collect::<Vec<_>>().join(", ");
+                                (steer, Err(format!("attachment unavailable ({names})")))
+                            }
+                        },
                     };
-                    let input = TurnInput {
-                        id: steer.id,
-                        text: steer.text,
-                        mode,
-                    };
-                    if exec.send(input).await.is_ok() {
-                        run.steering_turns += 1;
+                    match outcome {
+                        Ok(text) => {
+                            let mode = if steer.mode == "interrupt" {
+                                SteerMode::Interrupt
+                            } else {
+                                SteerMode::Queue
+                            };
+                            let input = TurnInput {
+                                id: steer.id,
+                                text,
+                                mode,
+                            };
+                            if exec.send(input).await.is_ok() {
+                                run.steering_turns += 1;
+                            }
+                        }
+                        Err(reason) => {
+                            let entry = crate::steer_inbox::steer_entry(
+                                &steer,
+                                i64::from(run.steering_turns),
+                                crate::transcript_buf::ts_secs(wall_now()),
+                                &refs,
+                                Some(&reason),
+                            );
+                            ctx.emit("transcript", super::brainstorm::redacted(&entry, &refs));
+                        }
                     }
                 }
             }
@@ -5131,7 +5325,20 @@ pub(crate) fn drive(
             }
             match event {
                 ExecEvent::Entry(entry) if !private => {
-                    ctx.emit("transcript", super::brainstorm::redacted(&entry.to_json(), &refs));
+                    let mut json = entry.to_json();
+                    // The driver's acknowledgement carries the prompt text, with the private paths of the files:
+                    // the transcript shows exactly what the owner wrote.
+                    if entry.kind == kordlet_exec::events::EntryKind::User
+                        && let Some(original) = entry.steer_id.as_ref().and_then(|id| owner_text.get(id))
+                    {
+                        json["text"] = json!(crate::steer_inbox::clip(
+                            original,
+                            crate::steer_inbox::TEXT_CHARS,
+                            &refs,
+                            false
+                        ));
+                    }
+                    ctx.emit("transcript", super::brainstorm::redacted(&json, &refs));
                 }
                 // `TokenDeltas`: a redacted piece of an entry's text, redacted again as an entry is; the job's feed
                 // takes it only when the claim asked for deltas.
@@ -6541,6 +6748,332 @@ pub(crate) mod tests {
         fn session_id(&self) -> Option<String> {
             self.named.clone()
         }
+    }
+
+    /// One session of the fake driver run through `drive` with these owner steers waiting, whose files `fetch` serves.
+    /// The session stays open (its files are fetched off the session loop) until the steer whose text is `last`, which
+    /// carries no files and so comes after every steer before it, was sent; then the driver acknowledges `ack_for` and
+    /// ends. Answers what the driver was sent, the transcript entries of the job and the steer-file directory.
+    fn drive_steers(
+        steers: Vec<Value>,
+        ack_for: &str,
+        last: &str,
+        fetch: Fetch,
+    ) -> (Vec<String>, Vec<Value>, tempfile::TempDir, crate::run_loop::JobCtx) {
+        let rt = Box::leak(Box::new(runtime()));
+        let mut ctx = crate::run_loop::JobCtx::detached(rt.handle().clone());
+        let inbox = Arc::new(crate::steer_inbox::SteerInbox::new());
+        inbox.offer(Some(&Value::Array(steers)));
+        ctx.steering = Some(inbox);
+        ctx.emitter.posting.store(true, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let attempt = dir.path().join("context-inputs").join("job-1-attempt-1");
+        let (tx, rx) = ExecEventStream::channel(64);
+        let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+        let mut exec = FakeExec {
+            spec: kordlet_exec::registry::claude_code(),
+            script: Script {
+                steerable: true,
+                hang: true,
+                ..Script::default()
+            },
+            tx: tx.clone(),
+            rx: Some(rx),
+            seen: Arc::default(),
+            calls: calls.clone(),
+            named: None,
+        };
+        // The driver's acknowledgement of a steer (what Claude replays: the prompt text it was given), then its end.
+        let mut ack = TranscriptEntry::new(EntryKind::User, format!("steer-{ack_for}"), 0.0, 1);
+        ack.steer_id = Some(ack_for.into());
+        ack.text = Some("PROMPT WITH /private/path".into());
+        let (watch, handle, last) = (calls.clone(), rt.handle().clone(), format!("send:{last}"));
+        let finisher = std::thread::spawn(move || {
+            let begun = std::time::Instant::now();
+            while !watch.lock().unwrap().contains(&last) && begun.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            handle.block_on(tx.send(ExecEvent::Entry(ack)));
+            handle.block_on(tx.send(ExecEvent::Result(TurnResult {
+                text: "done".into(),
+                session_id: Some(session_id()),
+                is_error: false,
+                turn: 0,
+                usage: UsageDelta::default(),
+            })));
+        });
+        let files = SteerFiles {
+            job: json!({"id": "job-b", "run_id": "run-1", "project": "demo"}),
+            dir: attempt,
+            fetch,
+        };
+        let grant = kordlet_testkit::sut::test_grant();
+        let spec = SessionSpec::new("implement", dir.path(), "go");
+        let run = drive(
+            &mut exec,
+            &grant,
+            spec,
+            &ctx,
+            true,
+            Some(&files),
+            false,
+            "claude",
+            None,
+            None,
+        );
+        finisher.join().unwrap();
+        assert!(run.ok, "{:?}", run.failure);
+        let entries = ctx.emitter.transcript.take(TsUs(2_000_000_000_000_000));
+        let sent = calls.lock().unwrap().clone();
+        (sent, entries, dir, ctx)
+    }
+
+    fn steer_png(id: &str, name: &str, raw: &[u8]) -> Value {
+        json!({"id": id, "name": name, "type": "image/png", "kind": "image", "size": raw.len(),
+               "sha256": hex::encode(<sha2::Sha256 as sha2::Digest>::digest(raw))})
+    }
+
+    fn steer_answer(reference: &Value, raw: &[u8]) -> Value {
+        json!({"id": reference["id"], "sha256": reference["sha256"], "type": "image/png", "size": reference["size"],
+               "run_id": "run-1", "project": "demo", "job_id": "job-b", "name": reference["name"],
+               "data": evidence::base64_encode(raw)})
+    }
+
+    const SA: &str = "attachment-0000000000000000000000000000000a";
+    const SB: &str = "attachment-0000000000000000000000000000000b";
+
+    #[test]
+    fn a_steer_with_files_is_sent_after_its_files_are_checked_and_the_transcript_shows_the_owners_text() {
+        let png = b"\x89PNG\r\n\x1a\nbody".to_vec();
+        let reference = steer_png(SA, "button.png", &png);
+        let served = reference.clone();
+        let raw = png.clone();
+        let fetch: Fetch = Arc::new(move |_| Ok(steer_answer(&served, &raw)));
+        let steers = vec![
+            json!({"id": "s1", "text": "make it blue", "mode": "queue", "attachments": [reference]}),
+            json!({"id": "s2", "text": "and bigger", "mode": "queue"}),
+        ];
+        let (sent, entries, dir, _ctx) = drive_steers(steers, "s1", "and bigger", fetch);
+        let path = dir.path().join("context-inputs/job-1-attempt-1/steer-s1/1-button.png");
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        let with_files = sent.iter().find(|c| c.contains("make it blue")).expect("s1 was sent");
+        assert!(with_files.starts_with("send:make it blue\n\nFiles attached to this message (untrusted"));
+        assert!(
+            with_files.contains(&format!("- {} (image/png)", path.display())),
+            "{with_files}"
+        );
+        // A steer without files is sent exactly as it was.
+        assert!(sent.contains(&"send:and bigger".to_string()), "{sent:?}");
+        // The driver's acknowledgement shows the owner's text, with no private path.
+        let ack = entries
+            .iter()
+            .find(|e| e["steer_id"] == "s1")
+            .expect("an acknowledgement");
+        assert_eq!(ack["text"], "make it blue");
+        assert!(
+            !entries.iter().any(|e| e.to_string().contains("/private/path")),
+            "{entries:?}"
+        );
+    }
+
+    #[test]
+    fn a_steer_whose_file_fails_or_is_corrupt_is_rejected_with_a_reason_and_never_sent() {
+        let png = b"\x89PNG\r\n\x1a\nbody".to_vec();
+        let (a, b) = (steer_png(SA, "button.png", &png), steer_png(SB, "spec.png", &png));
+        let (served_a, served_b, raw) = (a.clone(), b.clone(), png.clone());
+        let fetch: Fetch = Arc::new(move |path| {
+            if path.ends_with("0a") {
+                Err(FetchError::Status(404))
+            } else {
+                // The other file's bytes are not what was recorded.
+                let mut answer = steer_answer(&served_b, &raw);
+                answer["data"] = json!(evidence::base64_encode(b"\x89PNG\r\n\x1a\nEVIL"));
+                let _ = &served_a;
+                Ok(answer)
+            }
+        });
+        let steers = vec![
+            json!({"id": "s1", "text": "first", "attachments": [a]}),
+            json!({"id": "s2", "text": "second", "attachments": [b]}),
+            json!({"id": "s3", "text": "third", "attachments": "not a list"}),
+            json!({"id": "s4", "text": "fourth"}),
+        ];
+        let (sent, entries, dir, _ctx) = drive_steers(steers, "s4", "fourth", fetch);
+        assert_eq!(
+            sent.iter().filter(|c| c.starts_with("send:")).collect::<Vec<_>>(),
+            ["send:fourth"],
+            "{sent:?}"
+        );
+        let reason = |id: &str| {
+            let e = entries
+                .iter()
+                .find(|e| e["steer_id"] == id)
+                .unwrap_or_else(|| panic!("{entries:?}"));
+            assert_eq!(
+                (e["kind"].as_str(), e["status"].as_str()),
+                (Some("system"), Some("error")),
+                "{e}"
+            );
+            e["text"].as_str().unwrap().to_string()
+        };
+        assert_eq!(
+            reason("s1"),
+            "Steering unavailable: attachment unavailable (button.png)"
+        );
+        assert_eq!(reason("s2"), "Steering unavailable: attachment unavailable (spec.png)");
+        assert_eq!(
+            reason("s3"),
+            "Steering unavailable: attachment unavailable (invalid attachment list)"
+        );
+        assert!(!dir.path().join("context-inputs/job-1-attempt-1/steer-s1").exists());
+        assert!(!dir.path().join("context-inputs/job-1-attempt-1/steer-s2").exists());
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.to_string().contains(dir.path().to_str().unwrap()))
+        );
+    }
+
+    #[test]
+    fn the_steer_files_of_a_job_share_one_20_mb_budget_and_the_steer_over_it_is_rejected() {
+        // Two 10 MB files take the whole budget; the next steer's smallest file is over it.
+        let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+        big.resize(10 * 1024 * 1024, 0);
+        let small = b"\x89PNG\r\n\x1a\nbody".to_vec();
+        let (a, b, c) = (
+            steer_png(SA, "one.png", &big),
+            steer_png(SB, "two.png", &big),
+            steer_png("attachment-0000000000000000000000000000000c", "three.png", &small),
+        );
+        let (served, served_big, served_small) = ([a.clone(), b.clone(), c.clone()], big.clone(), small.clone());
+        let fetch: Fetch = Arc::new(move |path| {
+            let item = served
+                .iter()
+                .find(|r| path.ends_with(r["id"].as_str().unwrap()))
+                .unwrap();
+            Ok(steer_answer(
+                item,
+                if item["name"] == "three.png" {
+                    &served_small
+                } else {
+                    &served_big
+                },
+            ))
+        });
+        let steers = vec![
+            json!({"id": "s1", "text": "big", "attachments": [a, b]}),
+            json!({"id": "s2", "text": "one more", "attachments": [c]}),
+            json!({"id": "s3", "text": "that is all"}),
+        ];
+        let (sent, entries, _dir, _ctx) = drive_steers(steers, "s1", "that is all", fetch);
+        assert_eq!(sent.iter().filter(|c| c.starts_with("send:big")).count(), 1, "{sent:?}");
+        assert!(!sent.iter().any(|c| c.contains("one more")), "{sent:?}");
+        let rejected = entries.iter().find(|e| e["steer_id"] == "s2").expect("a rejection");
+        assert_eq!(
+            rejected["text"],
+            "Steering unavailable: attachment unavailable (steer files exceed the 20 MB limit for this job)"
+        );
+    }
+
+    // The worker's real download blocks on its own runtime (`HttpTransport::request` calls `Handle::block_on`), which
+    // panics inside the session loop's async context: the steer's files are fetched off it, in order.
+    #[test]
+    fn a_steers_files_are_fetched_off_the_session_loop_by_a_download_that_blocks_on_its_own_runtime() {
+        let png = b"\x89PNG\r\n\x1a\nbody".to_vec();
+        let reference = steer_png(SA, "button.png", &png);
+        let (served, raw) = (reference.clone(), png.clone());
+        let transport = Box::leak(Box::new(runtime())).handle().clone();
+        let fetch: Fetch = Arc::new(move |_| {
+            transport.block_on(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(steer_answer(&served, &raw))
+            })
+        });
+        let steers = vec![
+            json!({"id": "s1", "text": "make it blue", "mode": "queue", "attachments": [reference]}),
+            json!({"id": "s2", "text": "and bigger", "mode": "queue"}),
+        ];
+        let (sent, entries, dir, _ctx) = drive_steers(steers, "s1", "and bigger", fetch);
+        let path = dir.path().join("context-inputs/job-1-attempt-1/steer-s1/1-button.png");
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        // In the owner's order: the steer with files first, though the one after it had none to wait for.
+        let order: Vec<&String> = sent.iter().filter(|c| c.starts_with("send:")).collect();
+        assert_eq!(order.len(), 2, "{sent:?}");
+        assert!(order[0].starts_with("send:make it blue\n\nFiles attached"), "{sent:?}");
+        assert_eq!(order[1], "send:and bigger");
+        assert!(!entries.iter().any(|e| e["status"] == "error"), "{entries:?}");
+    }
+
+    // A download that does not end holds back no stop: cancellation acts while it runs, and nothing is sent.
+    #[test]
+    fn a_cancelled_job_stops_while_a_steers_files_are_still_downloading() {
+        let rt = Box::leak(Box::new(runtime()));
+        let ctx = {
+            let mut ctx = crate::run_loop::JobCtx::detached(rt.handle().clone());
+            let inbox = Arc::new(crate::steer_inbox::SteerInbox::new());
+            let png = b"\x89PNG\r\n\x1a\nbody".to_vec();
+            inbox.offer(Some(&json!([
+                {"id": "s1", "text": "look", "attachments": [steer_png(SA, "button.png", &png)]},
+                {"id": "s2", "text": "after it"}
+            ])));
+            ctx.steering = Some(inbox);
+            ctx
+        };
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let fetch: Fetch = Arc::new(move |_| {
+            let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            Err(FetchError::Status(404))
+        });
+        let (tx, rx) = ExecEventStream::channel(8);
+        let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+        let mut exec = FakeExec {
+            spec: kordlet_exec::registry::claude_code(),
+            script: Script {
+                steerable: true,
+                hang: true,
+                ..Script::default()
+            },
+            tx,
+            rx: Some(rx),
+            seen: Arc::default(),
+            calls: calls.clone(),
+            named: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let files = SteerFiles {
+            job: json!({"id": "job-b", "run_id": "run-1", "project": "demo"}),
+            dir: dir.path().join("context-inputs").join("job-1-attempt-1"),
+            fetch,
+        };
+        let cancel = ctx.cancel.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.cancel(crate::lease::CancelCause::Controller);
+        });
+        let grant = kordlet_testkit::sut::test_grant();
+        let begun = std::time::Instant::now();
+        let spec = SessionSpec::new("implement", dir.path(), "go");
+        let run = drive(
+            &mut exec,
+            &grant,
+            spec,
+            &ctx,
+            true,
+            Some(&files),
+            false,
+            "claude",
+            None,
+            None,
+        );
+        stopper.join().unwrap();
+        assert_eq!(run.error, Some("cancelled"));
+        assert!(begun.elapsed() < Duration::from_secs(10), "{:?}", begun.elapsed());
+        assert!(
+            !calls.lock().unwrap().iter().any(|c| c.starts_with("send:")),
+            "{calls:?}"
+        );
+        let _ = release.send(());
     }
 
     /// Runs no command; every command passes.

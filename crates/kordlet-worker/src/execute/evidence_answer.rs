@@ -278,6 +278,7 @@ fn answer(host: &WorkerHost, job: &Job, ctx: &JobCtx) -> Result<JobResult, Fail>
             schema: None,
             timeout: stage_timeout(spec, MAX_ANSWER_S).min(std::time::Duration::from_secs_f64(MAX_ANSWER_S)),
             steerable: false,
+            steer_files: None,
             private: private.is_some(),
             extra_secrets: extra_secrets.clone(),
             // A context-only answer keeps v1's isolation: every permission prompt is declined.

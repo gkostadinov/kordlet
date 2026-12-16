@@ -1,0 +1,11 @@
+# Rust tests added by work package STEER-ATTACH-01 (images and PDFs on the owner's steering messages to a live run: the steer request's attachment ids checked against the steered card's files in the domain and carried on the steering item, its public view, the heartbeat's pending steer and the transcript entry; the unpinned upload that keeps a steer's file in the card's history and out of later stages' pinned cut; the v1 and v2 steer routes and the CLI; the worker's access to a pending steer's files; the worker's checked download into context-inputs/<attempt>/steer-<id>/ under a 20 MB budget per job, the rejection of a steer whose file fails, and the untrusted file list in the steer prompt across every steerable harness), per crate; counted on every Unix platform.
+package = "STEER-ATTACH-01"
+
+[added]
+kordlet-types = 1
+kordlet-domain = 3
+kordlet-api = 5
+kordlet-compat-v1 = 6
+kordlet-worker = 8
+kordlet-exec = 6
+kordlet-cli = 2

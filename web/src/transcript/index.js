@@ -7,6 +7,8 @@
 // nothing is polled.
 
 import { renderMarkdown } from "../../core/markdown.js";
+import { cardBase } from "../brainstorm/attachments.js";
+import { renderSent, createBlobCache } from "../brainstorm/sent.js";
 import { el } from "../shell/index.js";
 import { TranscriptModel, editDiff, parseInput, shellView, shortDir } from "./model.js";
 
@@ -155,18 +157,25 @@ export function deliveryText(status, mode) {
   );
 }
 
-/** @param {Entry} e */
-function userRow(e) {
+/**
+ * A steering message. Files it carries (a steer's `attachments`) show between its text and its status: an image as a
+ * thumbnail, a PDF as a chip, fetched from the card's file route; a bubble without files is drawn as before.
+ * @param {Entry} e @param {((refs: import("../brainstorm/attachments.js").AttachmentRef[]) => HTMLElement) | null} [files]
+ */
+export function userRow(e, files = null) {
   const status = e.status ?? "applied";
+  const refs = Array.isArray(e.attachments) ? e.attachments.filter((a) => a && typeof a.id === "string") : [];
+  const attached = refs.length && files ? [files(refs)] : [];
   return el("div", { class: `tx-user ${status}` }, [
     el("div", { class: "tx-user-meta", text: e.mode === "interrupt" ? "You → agent · interrupt" : "You → agent" }),
     el("div", { class: "tx-user-text", text: e.text ?? "" }),
+    ...attached,
     el("div", { class: "tx-user-status", text: deliveryText(status, e.mode) + (e.reason ? ` — ${e.reason}` : "") }),
   ]);
 }
 
-/** @param {Entry} e @param {RowUi} ui @param {string} lastMessage */
-function renderEntry(e, ui, lastMessage) {
+/** @param {Entry} e @param {RowUi} ui @param {string} lastMessage @param {Parameters<typeof userRow>[1]} [files] */
+function renderEntry(e, ui, lastMessage, files = null) {
   switch (e.kind) {
     case "message": {
       const box = el("div", { class: `tx-msg${e.provisional ? " provisional" : ""}` });
@@ -201,7 +210,7 @@ function renderEntry(e, ui, lastMessage) {
       ]);
     }
     case "user":
-      return userRow(e);
+      return userRow(e, files);
     case "result": {
       const failed = e.status === "error";
       const row = el("div", { class: `tx-result${failed ? " error" : ""}`, text: failed ? "Turn ended with an error" : "Turn complete" });
@@ -219,7 +228,7 @@ function renderEntry(e, ui, lastMessage) {
       return box;
     }
     case "system":
-      if (/** @type {any} */ (e).steer_id && e.status === "error") return userRow({ ...e, status: "rejected", reason: e.text });
+      if (/** @type {any} */ (e).steer_id && e.status === "error") return userRow({ ...e, status: "rejected", reason: e.text }, files);
       return el("div", { class: `tx-system${e.status === "error" ? " error" : ""}`, text: e.text ?? "" });
     default:
       return el("div", { class: "tx-system", text: `${e.kind ?? "event"}${e.text ? `: ${e.text}` : ""}` });
@@ -230,7 +239,7 @@ function renderEntry(e, ui, lastMessage) {
  * A live transcript of one step.
  * @param {import("../../app.js").App} app
  * @param {string} stepId
- * @param {{onEntries?: (m: TranscriptModel) => void}} [o]
+ * @param {{onEntries?: (m: TranscriptModel) => void, cardId?: string}} [o] `cardId` is the card whose files a steer's attachments are
  */
 export function createTranscript(app, stepId, o = {}) {
   const model = new TranscriptModel();
@@ -242,6 +251,19 @@ export function createTranscript(app, stepId, o = {}) {
   const root = el("div", { class: "tx", "data-step": stepId }, [scroller, jump]);
   scroller.append(notice, earlier, list);
   const unwatch = app.store.watch(stepId);
+  const fileCache = createBlobCache();
+  /** @type {Parameters<typeof userRow>[1]} */
+  const filesOf = o.cardId
+    ? (refs) => {
+        const note = el("p", { class: "att-problem", role: "alert", hidden: "" });
+        const list = renderSent(cardBase(/** @type {string} */ (o.cardId)), refs, fileCache, (m) => {
+          note.textContent = m;
+          note.hidden = false;
+        });
+        list.classList.add("tx-user-files");
+        return el("div", { class: "tx-user-attachments" }, [list, note]);
+      }
+    : null;
 
   /** @type {Map<string, RowUi>} */
   const uis = new Map();
@@ -306,7 +328,7 @@ export function createTranscript(app, stepId, o = {}) {
     const key = `${model.signatures.get(e.id) ?? ""}|${ui.open}|${e.kind === "result" ? last : ""}`;
     const prior = rows.get(e.id);
     if (prior && prior.key === key) return prior.node;
-    const node = el("div", { class: `tx-entry kind-${e.kind ?? "system"}`, "data-entry": e.id }, [renderEntry(e, ui, last)]);
+    const node = el("div", { class: `tx-entry kind-${e.kind ?? "system"}`, "data-entry": e.id }, [renderEntry(e, ui, last, filesOf)]);
     rows.set(e.id, { key, node });
     return node;
   }
@@ -420,6 +442,7 @@ export function createTranscript(app, stepId, o = {}) {
       if (reread) clearTimeout(reread);
       unsubscribe();
       unwatch();
+      fileCache.release();
     },
   };
 }

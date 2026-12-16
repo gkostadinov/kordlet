@@ -10,7 +10,8 @@
  * @typedef {{id: string, kind?: string, ts?: number | string, seq?: number, text?: string, status?: string,
  *   output?: string, tool?: {name?: string, title?: string, input?: unknown}, files?: {path: string, change?: string}[],
  *   items?: {text: string, done?: boolean}[], mode?: string, reason?: string, exit_code?: number,
- *   provisional?: boolean}} Entry
+ *   provisional?: boolean, steer_id?: string,
+ *   attachments?: {id: string, name: string, type: string, kind: string, size: number, sha256?: string}[]}} Entry
  */
 
 /** The fields whose change makes an entry render again. @param {Entry} e */
@@ -23,6 +24,7 @@ export function signature(e) {
     e.items ? JSON.stringify(e.items) : "",
     e.files?.length ?? 0,
     e.reason ?? "",
+    e.attachments ? e.attachments.map((a) => a.id).join(",") : "",
     e.provisional ? "p" : "",
   ].join("|");
 }

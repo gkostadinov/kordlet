@@ -30,6 +30,22 @@ pub struct Steer {
     pub text: String,
     /// `queue` or `interrupt`.
     pub mode: String,
+    /// The files the owner attached (at most [`MAX_ATTACHMENTS`] references, as the controller sent them); empty for
+    /// a steer without files.
+    pub attachments: Vec<Value>,
+    /// The controller's `attachments` was not a list of at most [`MAX_ATTACHMENTS`] objects: the steer is rejected
+    /// with a reason, never delivered without its files.
+    pub attachments_malformed: bool,
+}
+
+/// Files one steer may carry (`attachment::MAX_PER_STEER`).
+pub const MAX_ATTACHMENTS: usize = kordlet_types::api::common::attachment::MAX_PER_STEER;
+
+impl Steer {
+    /// Whether the steer names files (or claims to, malformed).
+    pub fn has_files(&self) -> bool {
+        !self.attachments.is_empty() || self.attachments_malformed
+    }
 }
 
 /// v1 `_STEER_ID`: `[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}`.
@@ -59,10 +75,19 @@ pub fn normalize_steer(raw: &Value) -> Option<Steer> {
         Some("interrupt") => "interrupt",
         _ => "queue",
     };
+    let (attachments, attachments_malformed) = match obj.get("attachments") {
+        None | Some(Value::Null) => (Vec::new(), false),
+        Some(Value::Array(list)) if list.len() <= MAX_ATTACHMENTS && list.iter().all(Value::is_object) => {
+            (list.clone(), false)
+        }
+        Some(_) => (Vec::new(), true),
+    };
     Some(Steer {
         id: id.to_string(),
         text: text.chars().take(STEER_TEXT_CHARS).collect(),
         mode: mode.to_string(),
+        attachments,
+        attachments_malformed,
     })
 }
 
@@ -207,6 +232,8 @@ mod tests {
             id: "s1".into(),
             text: "hi".into(),
             mode: "queue".into(),
+            attachments: Vec::new(),
+            attachments_malformed: false,
         };
         let entry = steer_entry(&steer, 0, 1.5, &[], Some("trusted command stages cannot be steered"));
         assert_eq!(entry["kind"], "system");
@@ -215,5 +242,28 @@ mod tests {
         let ack = steer_entry(&steer, 2, 1.5, &[], None);
         assert_eq!(ack["kind"], "user");
         assert_eq!(ack["text"], "hi");
+    }
+
+    #[test]
+    fn a_steer_keeps_its_attachments_and_one_without_them_is_as_before() {
+        let file = json!({"id": "attachment-0123456789abcdef0123456789abcdef", "name": "a.png", "type": "image/png",
+            "kind": "image", "size": 3, "sha256": "0".repeat(64)});
+        let with = normalize_steer(&json!({"id": "s1", "text": "look", "attachments": [file]})).unwrap();
+        assert_eq!(with.attachments, vec![file.clone()]);
+        assert!(!with.attachments_malformed && with.has_files());
+        let plain = normalize_steer(&json!({"id": "s2", "text": "look"})).unwrap();
+        assert!(plain.attachments.is_empty() && !plain.attachments_malformed && !plain.has_files());
+        let empty = normalize_steer(&json!({"id": "s3", "text": "look", "attachments": []})).unwrap();
+        assert!(!empty.has_files());
+        // A list that is too long, or not a list of objects, is never dropped silently.
+        for bad in [
+            json!([file, file, file, file, file]),
+            json!("x"),
+            json!([1]),
+            json!({"a": 1}),
+        ] {
+            let steer = normalize_steer(&json!({"id": "s4", "text": "look", "attachments": bad})).unwrap();
+            assert!(steer.attachments_malformed && steer.has_files(), "{bad}");
+        }
     }
 }

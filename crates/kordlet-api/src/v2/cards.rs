@@ -21,8 +21,8 @@ use axum::routing::{get, post};
 use http::{HeaderMap, StatusCode};
 use kordlet_domain::{Actor, Command, Reply, Submission, View};
 use kordlet_types::api::cards::{
-    CardAccept, CardAttachment, CardAttachmentPin, CardCreate, CardMove, CardView, SteerDelivery, SteerMode,
-    SteerRequest, SteerView,
+    CardAccept, CardAttachment, CardAttachmentPin, CardCreate, CardMove, CardView, SteerAttachment, SteerDelivery,
+    SteerMode, SteerRequest, SteerView,
 };
 use kordlet_types::api::common::{IDEMPOTENCY_HEADER, Page, attachment, valid_idempotency_key};
 use kordlet_types::api::runs::{RunView, StepAttachment, StepView};
@@ -563,6 +563,17 @@ fn prior_steer(view: &dyn View, card_id: &str, key: &str) -> Option<(String, Val
     None
 }
 
+/// The files a stored steer carries, as the v2 shape (none when the key is absent).
+fn steer_attachments(steer: &Value) -> Vec<SteerAttachment> {
+    steer
+        .get("attachments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|a| serde_json::from_value(a.clone()).ok())
+        .collect()
+}
+
 /// v1's steering status as a v2 delivery state.
 fn delivery_of(status: &str) -> SteerDelivery {
     match status {
@@ -607,6 +618,13 @@ pub(crate) async fn steer_card(
             format!("Redirect: drop the current approach and follow this instead.\n\n{guidance}"),
         ),
     };
+    if request.attachments.len() > kordlet_types::api::common::attachment::MAX_PER_STEER {
+        return Err(ApiError::BadRequest(format!(
+            "A steer can carry at most {} attachments",
+            kordlet_types::api::common::attachment::MAX_PER_STEER
+        ))
+        .into());
+    }
     let stored_key = format!("v2:{key}");
     // A key seen before answers what it did then, whatever runs now; the same key with other guidance is refused.
     let prior = {
@@ -614,7 +632,12 @@ pub(crate) async fn steer_card(
         prior_steer(&*live, &card_id, &stored_key)
     };
     if let Some((step_id, steer)) = prior {
-        if text(&steer, "text") != text_out || text(&steer, "mode") != mode {
+        let files = steer_attachments(&steer);
+        let asked: Vec<&str> = request.attachments.iter().map(String::as_str).collect();
+        if text(&steer, "text") != text_out
+            || text(&steer, "mode") != mode
+            || files.iter().map(|f| f.id.as_str()).collect::<Vec<_>>() != asked
+        {
             return Err(V2Error::coded(
                 ApiError::Conflict("This idempotency key was used for other guidance".into()),
                 "idempotency_mismatch",
@@ -627,6 +650,7 @@ pub(crate) async fn steer_card(
             mode: request.mode,
             delivery: delivery_of(text(&steer, "status")),
             reason: opt(&steer, "reason").or_else(|| opt(&steer, "error")),
+            attachments: files,
         };
         return Ok(view);
     }
@@ -638,6 +662,9 @@ pub(crate) async fn steer_card(
     v1.insert("text".into(), json!(text_out));
     v1.insert("mode".into(), json!(mode));
     v1.insert("idempotency_key".into(), json!(stored_key));
+    if !request.attachments.is_empty() {
+        v1.insert("attachments".into(), json!(request.attachments));
+    }
     let reply = state
         .controller
         .submit(Submission::new(
@@ -661,6 +688,7 @@ pub(crate) async fn steer_card(
         mode: request.mode,
         delivery: delivery_of(status),
         reason: opt(&steer, "reason").or_else(|| opt(&steer, "error")),
+        attachments: steer_attachments(&steer),
     };
     Ok(view)
 }
@@ -848,6 +876,8 @@ pub fn card_attachment(view: &dyn View, card_id: &str, attachment_id: &str) -> O
 #[derive(Debug, Default, Deserialize)]
 struct AttachQuery {
     name: Option<String>,
+    /// `false` stores the file on the card unpinned (a steer's file); absent or `true` pins it.
+    pinned: Option<bool>,
 }
 
 /// The card's own attachment entries, as the v2 shape.
@@ -882,6 +912,9 @@ async fn post_attachment(
     // card has since filled up. The content store deduplicates the checked bytes of a retry.
     let mut facts = store_upload(&state, checked, q.name.as_deref().unwrap_or_default(), "owner").await?;
     facts.insert("idempotency_key".into(), json!(format!("v2:{key}")));
+    if q.pinned == Some(false) {
+        facts.insert("pinned".into(), json!(false));
+    }
     let reply = state
         .controller
         .submit(Submission::new(
@@ -1078,20 +1111,22 @@ pub fn openapi() -> Value {
             "/api/v2/cards/{id}/runs": {"get": {"operationId": "listCardRuns", "parameters": id,
                 "responses": with_failure(answer("200", "RunViewPage", "The card's runs, newest first"))}},
             "/api/v2/cards/{id}/steers": {"post": {"operationId": "steerCard", "parameters": both(&id, &mutation),
+                "description": "Guidance for the running step. attachments names up to 4 files of this card (upload each with POST /attachments?pinned=false first); the worker fetches them before the steer is delivered.",
                 "requestBody": body("SteerRequest"),
                 "responses": with_failure(answer("202", "SteerView", "Where the steer stands"))}},
             "/api/v2/cards/{id}/attachments": {
                 "get": {"operationId": "listCardAttachments", "parameters": id,
                     "responses": with_failure(answer("200", "CardAttachmentPage", "The files the card holds, oldest first"))},
                 "post": {"operationId": "attachToCard", "description": "Raw bytes of a PNG, JPEG, WebP, GIF or PDF file (at most 10 MB) with its media type as Content-Type; the type is read from the bytes. 201 for a new file, 200 when the key was seen before.",
-                    "parameters": both(&both(&id, &mutation), &json!([{"name": "name", "in": "query", "schema": {"type": "string"}}])),
+                    "parameters": both(&both(&id, &mutation), &json!([{"name": "name", "in": "query", "schema": {"type": "string"}},
+                        {"name": "pinned", "in": "query", "description": "false stores the file unpinned: it shows in the card's history but later stages do not get it unless it is pinned (a steer's files)", "schema": {"type": "boolean"}}])),
                     "requestBody": {"required": true, "content": {
                         "image/png": {"schema": {"type": "string", "format": "binary"}},
                         "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
                         "image/webp": {"schema": {"type": "string", "format": "binary"}},
                         "image/gif": {"schema": {"type": "string", "format": "binary"}},
                         "application/pdf": {"schema": {"type": "string", "format": "binary"}}}},
-                    "responses": with_failure(answer("201", "CardAttachment", "The file, pinned"))}
+                    "responses": with_failure(answer("201", "CardAttachment", "The file, pinned unless uploaded with pinned=false"))}
             },
             "/api/v2/cards/{id}/attachments/{attachment}": {
                 "get": {"operationId": "getCardAttachment", "parameters": aid,

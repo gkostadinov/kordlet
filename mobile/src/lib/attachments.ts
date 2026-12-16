@@ -132,7 +132,7 @@ const receiptBelongs = (receipt: AttachmentReceipt, scope: AttachmentScope): boo
 
 /** The upload surface of the authenticated API client. `key` makes a retried card upload the same request. */
 export interface AttachmentApi {
-  uploadAttachment(scope: AttachmentScope, name: string, mime: string, body: Blob | Uint8Array, signal?: AbortSignal, key?: string): Promise<AttachmentReceipt>;
+  uploadAttachment(scope: AttachmentScope, name: string, mime: string, body: Blob | Uint8Array, signal?: AbortSignal, key?: string, options?: { pinned?: boolean }): Promise<AttachmentReceipt>;
   attachmentFile(scope: AttachmentScope, attachment: MessageAttachment, signal?: AbortSignal): Promise<Uint8Array>;
 }
 
@@ -140,7 +140,7 @@ export interface AttachmentApi {
  * Uploads one picked file as raw bytes with its declared type. Progress is coarse (0 when reading starts, 1 when the
  * controller has acknowledged it): the platform fetch exposes no upload progress.
  */
-export async function uploadAttachment(api: Pick<AttachmentApi, "uploadAttachment">, scope: AttachmentScope, file: PickedFile, onProgress?: (fraction: number) => void, options: { signal?: AbortSignal; read?: (uri: string) => Promise<Blob>; key?: string } = {}): Promise<AttachmentReceipt> {
+export async function uploadAttachment(api: Pick<AttachmentApi, "uploadAttachment">, scope: AttachmentScope, file: PickedFile, onProgress?: (fraction: number) => void, options: { signal?: AbortSignal; read?: (uri: string) => Promise<Blob>; key?: string; pinned?: boolean } = {}): Promise<AttachmentReceipt> {
   const problem = attachmentProblem({ name: file.name, type: file.type, size: file.size || undefined });
   if (problem) throw new Error(problem);
   onProgress?.(0);
@@ -148,7 +148,7 @@ export async function uploadAttachment(api: Pick<AttachmentApi, "uploadAttachmen
   try { body = await (options.read ?? readLocalFile)(file.uri); } catch { throw new Error(`${file.name}: This file could not be read from the device.`); }
   const sizeProblem = attachmentProblem({ name: file.name, type: file.type, size: body.size });
   if (sizeProblem) throw new Error(sizeProblem);
-  const receipt = await api.uploadAttachment(scope, safeAttachmentName(file.name), declaredType(file), body, options.signal, options.key);
+  const receipt = await api.uploadAttachment(scope, safeAttachmentName(file.name), declaredType(file), body, options.signal, options.key, options.pinned === false ? { pinned: false } : undefined);
   if (!receipt || !/^attachment-[a-f0-9]{32}$/.test(receipt.id) || !receiptBelongs(receipt, scope))
     throw new Error("The controller returned an incomplete attachment receipt. Remove the file and attach it again.");
   onProgress?.(1);

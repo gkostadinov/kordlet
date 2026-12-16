@@ -538,7 +538,6 @@ pub fn download_context_inputs(
     output: &Path,
     fetch: &mut dyn FnMut(&str) -> Result<Value, FetchError>,
 ) -> Result<Vec<Value>, ReviewEvidenceError> {
-    use kordlet_types::api::common::attachment as file;
     let empty = Vec::new();
     let references = match job.get("attachments") {
         None | Some(Value::Null) => &empty,
@@ -548,9 +547,78 @@ pub fn download_context_inputs(
     if references.is_empty() {
         return Ok(Vec::new());
     }
-    if references.len() > MAX_FILES {
+    let mut used = 0usize;
+    let rules = FileRules {
+        max_files: MAX_FILES,
+        budget: MAX_BYTES,
+        used: &mut used,
+        steer: false,
+    };
+    download_checked_files(job, references, output, fetch, rules)
+}
+
+/// What one checked download is allowed, and how it names what it writes.
+struct FileRules<'a> {
+    max_files: usize,
+    /// The bytes all downloads sharing `used` may take together.
+    budget: usize,
+    /// Bytes already taken by earlier downloads of the same budget; raised by what this one wrote.
+    used: &'a mut usize,
+    /// A steer's files: named `<n>-<clean name><suffix>` and over-budget is its own refusal.
+    steer: bool,
+}
+
+/// The longest stem of a steer file's name on disk.
+const STEER_NAME_CHARS: usize = 40;
+
+/// `<n>-<clean name><suffix>`: the owner's name reduced to ASCII letters, digits, `-`, `_` and `.`, never a path.
+fn steer_file_name(ordinal: usize, owner_name: &str, suffix: &str) -> String {
+    let stem = Path::new(owner_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let clean: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(STEER_NAME_CHARS)
+        .collect();
+    let clean = if clean.trim_matches('_').is_empty() {
+        "file".to_string()
+    } else {
+        clean
+    };
+    format!("{ordinal}-{clean}{suffix}")
+}
+
+/// The one checked download of recorded attachments of a job, shared by the card and brainstorm files and the files
+/// of a steer.
+fn download_checked_files(
+    job: &Value,
+    references: &[Value],
+    output: &Path,
+    fetch: &mut dyn FnMut(&str) -> Result<Value, FetchError>,
+    rules: FileRules<'_>,
+) -> Result<Vec<Value>, ReviewEvidenceError> {
+    use kordlet_types::api::common::attachment as file;
+    if references.len() > rules.max_files {
         return Err(unverified("Attachments exceed the file limit"));
     }
+    let over_budget = || {
+        if rules.steer {
+            ReviewEvidenceError {
+                message: "steer files exceed the 20 MB limit for this job".into(),
+                reason: "attachment_budget".into(),
+            }
+        } else {
+            unverified("Attachments exceed the byte limit")
+        }
+    };
     let invalid = || unverified("Recorded attachments are invalid or their private output is unavailable");
     // Check every reference before anything is fetched or written.
     let mut declared = 0usize;
@@ -585,8 +653,8 @@ pub fn download_context_inputs(
         declared += size;
         checked.push((id.to_string(), digest.to_string(), kind, size));
     }
-    if declared > MAX_BYTES {
-        return Err(unverified("Attachments exceed the byte limit"));
+    if declared > rules.budget.saturating_sub(*rules.used) {
+        return Err(over_budget());
     }
     if is_symlink(output) || output.parent().is_some_and(is_symlink) {
         return Err(unverified("Attachment directory may not be a symlink"));
@@ -598,6 +666,14 @@ pub fn download_context_inputs(
     // A retry of the same attempt starts from nothing: stale regular files go, anything else is refused.
     for entry in std::fs::read_dir(output).map_err(|_| invalid())?.flatten() {
         let meta = std::fs::symlink_metadata(entry.path()).map_err(|_| invalid())?;
+        // A retry of the card's files also starts without the steer files an earlier run of the attempt left.
+        let stale_steer_dir = !rules.steer
+            && meta.file_type().is_dir()
+            && entry.file_name().to_str().is_some_and(|n| n.starts_with("steer-"));
+        if stale_steer_dir {
+            std::fs::remove_dir_all(entry.path()).map_err(|_| invalid())?;
+            continue;
+        }
         if !meta.file_type().is_file() {
             return Err(unverified("Attachment directory holds something that is not a file"));
         }
@@ -644,13 +720,21 @@ pub fn download_context_inputs(
         let raw =
             base64_decode(response.get("data").and_then(Value::as_str).unwrap_or_default()).ok_or_else(invalid)?;
         total += raw.len();
-        if raw.len() != size || total > MAX_BYTES || hex::encode(Sha256::digest(&raw)) != digest {
+        if total > rules.budget.saturating_sub(*rules.used) && rules.steer {
+            return Err(over_budget());
+        }
+        if raw.len() != size || total > rules.budget || hex::encode(Sha256::digest(&raw)) != digest {
             return Err(unverified("Attachment checksum or byte limit differs"));
         }
         if file::verify(kind.mime(), &raw).is_err() {
             return Err(unverified("Attachment file type differs from its record"));
         }
-        let target = output.join(format!("{id}{}", kind.extension()));
+        let target = if rules.steer {
+            let owner_name = s(Some(response.get("name").unwrap_or(&json!(id))));
+            output.join(steer_file_name(manifest.len() + 1, &owner_name, kind.extension()))
+        } else {
+            output.join(format!("{id}{}", kind.extension()))
+        };
         write_new_private(&target, &raw).map_err(|_| invalid())?;
         let mut entry = json!({"name": r(&s(Some(response.get("name").unwrap_or(&json!(id)))), 160),
             "path": target.to_string_lossy(), "type": kind.mime(), "kind": kind.label(), "size": size,
@@ -661,7 +745,36 @@ pub fn download_context_inputs(
         }
         manifest.push(entry);
     }
+    *rules.used += total;
     Ok(manifest)
+}
+
+/// Downloads the files of one owner steer into its own fresh private directory `dir`
+/// (`<state>/context-inputs/<attempt>/steer-<id>`), with every check the card's and brainstorm's files have (see
+/// [`download_context_inputs`]): the record, the checksum, the size, the type, the job's binding, and no symlink. At
+/// most [`kordlet_types::api::common::attachment::MAX_PER_STEER`] files; `used` is the bytes the job's earlier steers
+/// took, and all of a job's steers share [`kordlet_types::api::common::attachment::STEER_JOB_BUDGET_BYTES`]. The
+/// steer's directory is removed again when any file fails, and `used` counts only a steer that was taken whole. The
+/// manifest entries carry `path`, `type`, `kind`, `name` and `size`.
+pub fn download_steer_files(
+    job: &Value,
+    references: &[Value],
+    dir: &Path,
+    used: &mut usize,
+    fetch: &mut dyn FnMut(&str) -> Result<Value, FetchError>,
+) -> Result<Vec<Value>, ReviewEvidenceError> {
+    use kordlet_types::api::common::attachment as file;
+    let rules = FileRules {
+        max_files: file::MAX_PER_STEER,
+        budget: file::STEER_JOB_BUDGET_BYTES as usize,
+        used,
+        steer: true,
+    };
+    let result = download_checked_files(job, references, dir, fetch, rules);
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    result
 }
 
 /// The text a planning round gets about its attachment files: where each is, what type it is, that it is the
@@ -1041,6 +1154,104 @@ mod tests {
         assert!(
             download_context_inputs(&job, &dir.path().join("legacy"), &mut |_| Ok(answer(&reference, &png))).is_ok()
         );
+    }
+
+    #[test]
+    fn steer_files_land_in_their_own_directory_with_clean_names_and_recorded_checksums() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = png();
+        let pdf = b"%PDF-1.4\n%%EOF".to_vec();
+        let mut r1 = reference(A1, &png, "image/png");
+        r1["name"] = json!("../etc/pass\nwd.png");
+        let r2 = reference(A2, &pdf, "application/pdf");
+        let job = json!({"id": "job-b", "run_id": "run-1", "project": "demo"});
+        let attempt = dir.path().join("context-inputs").join("job-b-attempt-1");
+        // The card's files of the attempt, then a steer's: the card's own retry later clears the steer's directory.
+        let steer_dir = attempt.join("steer-s1");
+        let mut used = 0usize;
+        let manifest = download_steer_files(&job, &[r1.clone(), r2.clone()], &steer_dir, &mut used, &mut |p| {
+            Ok(if p.ends_with("0001") {
+                let mut a = answer(&r1, &png);
+                a["name"] = r1["name"].clone();
+                a
+            } else {
+                let mut a = answer(&r2, &pdf);
+                a["name"] = json!("spec.pdf");
+                a
+            })
+        })
+        .unwrap();
+        assert_eq!(used, png.len() + pdf.len());
+        let names: Vec<String> = manifest
+            .iter()
+            .map(|m| {
+                Path::new(m["path"].as_str().unwrap())
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, ["1-pass_wd.png", "2-spec.pdf"]);
+        for (item, raw) in manifest.iter().zip([&png, &pdf]) {
+            let path = Path::new(item["path"].as_str().unwrap());
+            assert!(path.starts_with(&steer_dir));
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(&bytes, raw);
+            assert_eq!(item["sha256"], json!(hex::encode(Sha256::digest(&bytes))));
+        }
+        assert_eq!(manifest[0]["type"], "image/png");
+        // A retry of the card's files drops the steer's leftovers instead of refusing the directory.
+        let card_job = brainstorm_job(vec![reference(A1, &png, "image/png")]);
+        let again = download_context_inputs(&card_job, &attempt, &mut |_| {
+            Ok(answer(&reference(A1, &png, "image/png"), &png))
+        });
+        assert!(again.is_ok() && !steer_dir.exists());
+    }
+
+    #[test]
+    fn steer_files_share_one_budget_and_a_failed_steer_leaves_nothing_and_costs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = png();
+        let ok = reference(A1, &png, "image/png");
+        let job = json!({"id": "job-b", "run_id": "run-1", "project": "demo"});
+        let never = &mut |_: &str| -> Result<Value, FetchError> { panic!("fetched") };
+        // The budget is the job's: what earlier steers took counts.
+        let mut used = 19 * 1024 * 1024;
+        let mut big = ok.clone();
+        big["size"] = json!(2 * 1024 * 1024);
+        let err = download_steer_files(&job, &[big], &dir.path().join("steer-a"), &mut used, never).unwrap_err();
+        assert_eq!(err.reason, "attachment_budget");
+        assert_eq!(err.message, "steer files exceed the 20 MB limit for this job");
+        assert_eq!(used, 19 * 1024 * 1024);
+        // At most four files per steer.
+        let five: Vec<Value> = (0..5)
+            .map(|i| reference(&format!("attachment-{i:032x}"), &png, "image/png"))
+            .collect();
+        assert!(download_steer_files(&job, &five, &dir.path().join("steer-b"), &mut 0, never).is_err());
+        // The second file fails: the first is removed with its directory and nothing is counted.
+        let two = [ok.clone(), reference(A2, &png, "image/png")];
+        let mut used = 0usize;
+        let target = dir.path().join("steer-c");
+        let err = download_steer_files(&job, &two, &target, &mut used, &mut |p| {
+            if p.ends_with("0001") {
+                Ok(answer(&ok, &png))
+            } else {
+                Err(FetchError::Status(404))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.reason, "evidence_unverified");
+        assert!(!target.exists());
+        assert_eq!(used, 0);
+        // A file whose bytes are not the recorded checksum is refused, not delivered.
+        let target = dir.path().join("steer-d");
+        let err = download_steer_files(&job, std::slice::from_ref(&ok), &target, &mut used, &mut |_| {
+            Ok(answer(&ok, b"\x89PNG\r\n\x1a\nother"))
+        })
+        .unwrap_err();
+        assert_eq!(err.reason, "evidence_unverified");
+        assert!(!target.exists());
     }
 
     #[test]

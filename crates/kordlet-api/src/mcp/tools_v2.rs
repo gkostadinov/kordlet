@@ -453,6 +453,7 @@ async fn run(state: &AppState, p: &Participant, name: &str, args: &Map<String, V
             let request = kordlet_types::api::cards::SteerRequest {
                 text: s(args, "text").unwrap_or_default().to_string(),
                 mode,
+                attachments: vec![],
             };
             let key = format!("{}:{key}", p.actor());
             crate::v2::cards::steer_card(state, &p.actor(), id, request, &key)

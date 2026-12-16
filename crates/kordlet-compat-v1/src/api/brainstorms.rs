@@ -249,8 +249,31 @@ async fn attachment_file(
 /// test and review jobs.
 const ATTACHMENT_STAGES: [&str; 5] = ["brainstorm", "plan", "implement", "test", "review"];
 
+/// The stages a steer can reach (v1's `STEERABLE`).
+const STEERABLE_STAGES: [&str; 4] = ["implement", "plan", "review", "answer"];
+
+/// Whether an attachment list (a job's, or a steering item's) names `attachment` with the checksum `sha256`.
+fn lists_file(list: Option<&Value>, attachment: &str, sha256: Option<&Value>) -> bool {
+    list.and_then(Value::as_array).is_some_and(|list| {
+        list.iter()
+            .any(|a| a.get("id").and_then(Value::as_str) == Some(attachment) && a.get("sha256") == sha256)
+    })
+}
+
+/// Whether a steering item of the step that the worker has not received yet carries the file: a steer's files are not
+/// in the job's own attachments (its pinned cut), and are readable only while the steer waits for its worker.
+fn pending_steer_lists_file(step: &Value, attachment: &str, sha256: Option<&Value>) -> bool {
+    step.get("steering").and_then(Value::as_array).is_some_and(|items| {
+        items.iter().any(|item| {
+            item.get("status").and_then(Value::as_str) == Some("pending")
+                && lists_file(item.get("attachments"), attachment, sha256)
+        })
+    })
+}
+
 /// What the worker holding a job's lease may read of an owner's attachment: only a file its running brainstorm, plan,
-/// implement, test or review job names, in the job's project, bound to the checksum the job recorded. `None` when
+/// implement, test or review job names (or that a pending steering item of a steerable stage's running job names),
+/// in the job's project, bound to the checksum the job recorded. `None` when
 /// `attachment` is not an attachment at all, so the artifact route answers as it always did.
 pub(crate) async fn attachment_for_worker(
     state: &AppState,
@@ -271,16 +294,13 @@ pub(crate) async fn attachment_for_worker(
         .into_iter()
         .map(|s| s.to_v1())
         .filter(|step| {
-            step.get("stage")
-                .and_then(Value::as_str)
-                .is_some_and(|stage| ATTACHMENT_STAGES.contains(&stage))
-                && step.get("worker_id").and_then(Value::as_str) == Some(name)
+            let stage = step.get("stage").and_then(Value::as_str).unwrap_or_default();
+            step.get("worker_id").and_then(Value::as_str) == Some(name)
                 && step.get("project") == doc.get("project")
-                && step.get("attachments").and_then(Value::as_array).is_some_and(|list| {
-                    list.iter().any(|a| {
-                        a.get("id").and_then(Value::as_str) == Some(attachment) && a.get("sha256") == doc.get("sha256")
-                    })
-                })
+                && ((ATTACHMENT_STAGES.contains(&stage)
+                    && lists_file(step.get("attachments"), attachment, doc.get("sha256")))
+                    || (STEERABLE_STAGES.contains(&stage)
+                        && pending_steer_lists_file(step, attachment, doc.get("sha256"))))
         })
         .collect();
     let Some(step) = holds.first() else {

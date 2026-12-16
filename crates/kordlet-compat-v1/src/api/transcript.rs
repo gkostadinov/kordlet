@@ -276,9 +276,14 @@ pub struct SteerRequest {
     pub text: String,
     pub mode: String,
     pub key: Option<String>,
+    /// The ids of the card files the steer carries (at most [`MAX_STEER_ATTACHMENTS`]); the writer checks them.
+    pub attachments: Vec<String>,
 }
 
-/// Validates a steering body in v1's order: text, mode, idempotency key.
+/// The most files one steer carries.
+const MAX_STEER_ATTACHMENTS: usize = kordlet_types::api::common::attachment::MAX_PER_STEER;
+
+/// Validates a steering body in v1's order: text, mode, idempotency key, attachments.
 pub fn steer_request(body: &Map<String, Value>) -> Result<SteerRequest, ApiError> {
     let text = match body.get("text") {
         Some(Value::String(t)) if (1..=8000).contains(&t.trim().chars().count()) => t.trim().to_string(),
@@ -294,7 +299,27 @@ pub fn steer_request(body: &Map<String, Value>) -> Result<SteerRequest, ApiError
         Some(Value::String(k)) if (1..=160).contains(&k.chars().count()) => Some(k.clone()),
         Some(_) => return Err(bad("Invalid idempotency_key")),
     };
-    Ok(SteerRequest { text, mode, key })
+    let attachments = match body.get("attachments") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(ids)) => {
+            if ids.len() > MAX_STEER_ATTACHMENTS {
+                return Err(bad(&format!(
+                    "A steer can carry at most {MAX_STEER_ATTACHMENTS} attachments"
+                )));
+            }
+            ids.iter()
+                .map(|id| id.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| bad("Steer attachments must be a list of attachment ids"))?
+        }
+        Some(_) => return Err(bad("Steer attachments must be a list of attachment ids")),
+    };
+    Ok(SteerRequest {
+        text,
+        mode,
+        key,
+        attachments,
+    })
 }
 
 /// The command a steering request becomes. The body is the validated request as v1's `steer` reads it.
@@ -304,6 +329,9 @@ pub fn steer_submission(identity: &Identity, job_id: &str, request: &SteerReques
     body.insert("mode".into(), json!(request.mode));
     if let Some(key) = &request.key {
         body.insert("idempotency_key".into(), json!(key));
+    }
+    if !request.attachments.is_empty() {
+        body.insert("attachments".into(), json!(request.attachments));
     }
     let actor = match (&identity.role, &identity.name) {
         (Role::Brain, Some(name)) => format!("brain:{name}"),
@@ -921,7 +949,8 @@ mod tests {
             SteerRequest {
                 text: "Focus on the API".into(),
                 mode: "queue".into(),
-                key: None
+                key: None,
+                attachments: vec![],
             }
         );
         let full = steer_request(&body(json!({"text": "x", "mode": "interrupt", "idempotency_key": "k"}))).unwrap();
@@ -969,6 +998,7 @@ mod tests {
             text: "Focus".into(),
             mode: "interrupt".into(),
             key: Some("k1".into()),
+            attachments: vec![],
         };
         let owner = steer_submission(&Harness::owner(), "job-1", &request);
         assert_eq!(owner.actor, Actor::new("owner"));
@@ -991,6 +1021,7 @@ mod tests {
                 text: "x".into(),
                 mode: "queue".into(),
                 key: None,
+                attachments: vec![],
             },
         );
         assert_eq!(queued.actor, Actor::new("brain:brain"));
@@ -1006,6 +1037,7 @@ mod tests {
             text: "x".into(),
             mode: "queue".into(),
             key: Some("k".into()),
+            attachments: vec![],
         };
         let job = json!({"steering": [
             {"id": "a", "key": "other", "text": "1", "status": "applied"},

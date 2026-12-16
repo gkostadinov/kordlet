@@ -677,7 +677,16 @@ pub fn steers<'a>(job: &'a Value, statuses: &[&str]) -> Vec<&'a Value> {
 /// `_public_steer(item)`.
 pub fn public_steer(item: &Value) -> Value {
     let mut out = Map::new();
-    for key in ["id", "text", "mode", "status", "created_at", "applied_at", "reason"] {
+    for key in [
+        "id",
+        "text",
+        "mode",
+        "status",
+        "created_at",
+        "applied_at",
+        "reason",
+        "attachments",
+    ] {
         if let Some(v) = item.get(key) {
             out.insert(key.to_string(), v.clone());
         }
@@ -694,7 +703,7 @@ pub fn pending_steer(job: &Value) -> Vec<Value> {
         .into_iter()
         .map(|s| {
             let mut out = Map::new();
-            for key in ["id", "text", "mode", "created_at"] {
+            for key in ["id", "text", "mode", "created_at", "attachments"] {
                 if let Some(v) = s.get(key) {
                     out.insert(key.to_string(), v.clone());
                 }

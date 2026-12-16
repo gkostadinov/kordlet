@@ -73,9 +73,10 @@ function AttachmentImage({ api, scope, attachment }: { api: AttachmentApi; scope
 }
 
 /** Attachments of a sent message: image thumbnails and PDF chips. */
-export function MessageAttachmentList({ api, draftId, items }: { api: AttachmentApi; draftId: string; items?: MessageAttachment[] }) {
-  if (!items?.length) return null;
-  return <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}><AttachmentTiles api={api} scope={draftId} items={items} /></View>;
+export function MessageAttachmentList({ api, draftId, scope, items }: { api: AttachmentApi; draftId?: string; scope?: AttachmentScope; items?: MessageAttachment[] }) {
+  const where = scope ?? draftId;
+  if (!items?.length || where === undefined) return null;
+  return <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}><AttachmentTiles api={api} scope={where} items={items} /></View>;
 }
 function AttachmentTiles({ api, scope, items }: { api: AttachmentApi; scope: AttachmentScope; items: MessageAttachment[] }) {
   return <>{items.map(item => item.kind === "image" && canPreviewAttachment(item) ? <AttachmentImage key={item.id} api={api} scope={scope} attachment={item} /> :

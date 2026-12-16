@@ -355,7 +355,8 @@ fn attachment_card(state: &AppState, caller: &Caller, id: &str) -> Result<Doc, A
 }
 
 /// `POST /api/v1/cards/<id>/attachments?name=&idempotency_key=`: the owner's file for a card, checked, limited and
-/// stored as a brainstorm upload is (`kordlet_api::v2::cards::read_upload`), then recorded on the card, pinned. The
+/// stored as a brainstorm upload is (`kordlet_api::v2::cards::read_upload`), then recorded on the card, pinned unless
+/// `pinned=false` is given. The
 /// same key with the same file answers the attachment it made. A card in Trash takes no file.
 async fn card_attach(
     State(state): State<AppState>,
@@ -374,6 +375,15 @@ async fn card_attach(
     let mut facts = kordlet_api::v2::cards::store_upload(&state, checked, &name, &caller.actor()).await?;
     if let Some(key) = first("idempotency_key") {
         facts.insert("idempotency_key".into(), json!(key));
+    }
+    // `pinned=false` keeps the file in the card's history only: a steer's file, not a later stage's input. As in v2,
+    // only `true` and `false` are values.
+    match first("pinned").as_deref() {
+        None | Some("true") => {}
+        Some("false") => {
+            facts.insert("pinned".into(), json!(false));
+        }
+        Some(_) => return Err(ApiError::BadRequest("pinned must be true or false".into())),
     }
     let command = Command::Card(Cmd::Attach { card_id: id, facts });
     reply_response(submit(&state, command, &caller.actor()).await?)

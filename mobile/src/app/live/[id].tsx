@@ -7,7 +7,12 @@ import { useSession } from "../../lib/session";
 import { deviceDrafts } from "../../lib/deviceDrafts";
 import { draftKey, loadDraft, saveDraft } from "../../lib/drafts";
 import { currentStep } from "../../../../web/core/model.js";
-import { deliveryWords, lineOf, steerBody, TranscriptModel, type Line, type SteerMode } from "../../screens/live/model";
+import { addSteerFiles, deliveryWords, filesWords, lineOf, sendSteer, steerBody, TranscriptModel, type Line, type SteerMode } from "../../screens/live/model";
+import * as Crypto from "expo-crypto";
+import { cardScope, formatBytes, uploadAttachment } from "../../lib/attachments.ts";
+import type { PickedFile } from "../../lib/attachments.ts";
+import { pickForCard, uploadKeys } from "../../lib/cardAttachments.ts";
+import { MessageAttachmentList } from "../../components/Attachments";
 
 /** A message sent to the agent: what, how, its idempotency key (kept for a retry) and its delivery. */
 interface Sent {
@@ -15,6 +20,8 @@ interface Sent {
   text: string;
   mode: SteerMode;
   state: string;
+  /** The ids of the files it carries, kept for a retry. */
+  attachments?: string[];
 }
 
 const newKey = () => `mobile-steer-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -30,13 +37,19 @@ export default function LiveCard() {
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState("");
   const [sent, setSent] = useState<Sent[]>([]);
+  // Files picked for the next steer: they are uploaded (unpinned) and sent in one action.
+  const [files, setFiles] = useState<PickedFile[]>([]);
+  const [fileNote, setFileNote] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const keys = useRef(uploadKeys(() => Crypto.randomUUID()));
+  const uploaded = useRef(new Map<string, string>());
   /** The transcript of the step shown, with the step it belongs to: a response for another step is dropped. */
   const view = useRef<{ step: string | null; model: TranscriptModel }>({ step: null, model: new TranscriptModel({ maxEntries: 400 }) });
   const reading = useRef(false);
   const again = useRef(false);
   const sending = useRef(false);
   const mounted = useRef(true);
-  const { connection } = useSession();
+  const { connection, api } = useSession();
   const draft = connection && id ? draftKey(connection.url, `live-${id}`) : null;
   // Guidance typed before a restart is still there; it is never sent by itself.
   useEffect(() => {
@@ -153,7 +166,7 @@ export default function LiveCard() {
     async (m: Sent) => {
       if (!live || !id) return;
       try {
-        const answer = await live.api.steer(id, { text: m.text, mode: m.mode }, m.key);
+        const answer = await live.api.steer(id, steerBody(m.text, m.mode, m.attachments), m.key);
         if (mounted.current) setSent((prior) => prior.map((x) => (x.key === m.key ? { ...x, state: answer.delivery } : x)));
       } catch (e) {
         if (!mounted.current) return;
@@ -167,23 +180,61 @@ export default function LiveCard() {
   const steer = useCallback(
     async (mode: SteerMode) => {
       if (sending.current) return;
-      const body = steerBody(text, mode);
-      if ("error" in body) {
-        setError(body.error);
+      if (files.length && (!api || !id)) {
+        setError("Not connected to a controller.");
         return;
       }
       sending.current = true;
-      const m: Sent = { key: newKey(), text: body.text, mode, state: "sending" };
-      setSent((prior) => [m, ...prior]);
-      setText("");
+      setUploading(files.length > 0);
+      setError(null);
       try {
+        // Upload each file (unpinned), then post the steer with their ids; a failed upload sends nothing.
+        const result = await sendSteer({
+          text,
+          mode,
+          files,
+          uploaded: uploaded.current,
+          upload: async (file) => {
+            const receipt = await uploadAttachment(api!, cardScope(id!), file, undefined, { key: keys.current.keyFor(file), pinned: false });
+            keys.current.confirmed(file);
+            return receipt;
+          },
+          send: async (body) => body,
+        });
+        if (!result.ok) {
+          if (mounted.current) setError(result.error);
+          return;
+        }
+        const m: Sent = { key: newKey(), text: result.body.text, mode, state: "sending", attachments: result.body.attachments };
+        if (!mounted.current) return;
+        setSent((prior) => [m, ...prior]);
+        setText("");
+        setFiles([]);
+        setFileNote(null);
+        uploaded.current = new Map();
         await deliver(m);
       } finally {
         sending.current = false;
+        if (mounted.current) setUploading(false);
       }
     },
-    [text, deliver],
+    [text, files, api, id, deliver],
   );
+
+  async function attach() {
+    if (sending.current) return;
+    setError(null);
+    setFileNote(null);
+    const picked = await pickForCard();
+    if (picked.error) {
+      setError(picked.error);
+      return;
+    }
+    const added = addSteerFiles(files, picked.files);
+    const notes = [...picked.rejected, ...added.rejected];
+    setFiles(added.files);
+    if (notes.length) setFileNote(notes.join("\n"));
+  }
 
   const tone = (t: Line["tone"]) =>
     t === "error" ? colors.red : t === "muted" ? colors.muted : t === "you" ? colors.accent : colors.ink;
@@ -202,14 +253,24 @@ export default function LiveCard() {
         multiline
         style={s.input}
       />
+      {files.map((f) => (
+        <View key={`${f.uri}|${f.name}|${f.size}`} style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+          <Text accessibilityLabel={`Attached ${f.name}`} numberOfLines={1} style={[s.tiny, { flex: 1 }]}>
+            {f.type === "application/pdf" ? "PDF" : "Image"} · {f.name} · {formatBytes(f.size)}
+          </Text>
+          <Button title="Remove" variant="quiet" disabled={uploading} onPress={() => setFiles((prior) => prior.filter((x) => x !== f))} />
+        </View>
+      ))}
+      {!!fileNote && <Note>{fileNote}</Note>}
       <View style={{ flexDirection: "row", gap: 8 }}>
-        <Button title="Send" icon="send" disabled={!running || !text.trim()} onPress={() => void steer("queue")} />
-        <Button title="Interrupt" variant="danger" disabled={!running || !text.trim()} onPress={() => void steer("interrupt")} />
+        <Button title={files.length ? `Attach (${files.length}/4)` : "Attach"} icon="plus" variant="secondary" disabled={!running || uploading || files.length >= 4} onPress={() => void attach()} />
+        <Button title="Send" icon="send" busy={uploading} disabled={!running || !text.trim() || uploading} onPress={() => void steer("queue")} />
+        <Button title="Interrupt" variant="danger" disabled={!running || !text.trim() || uploading} onPress={() => void steer("interrupt")} />
       </View>
       {sent.map((m) => (
         <View key={m.key} style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
           <Text style={[s.tiny, { flex: 1 }]}>
-            {m.text.slice(0, 80)} · {m.state === "failed" ? "Failed to send" : deliveryWords(m.state, m.mode)}
+            {m.text.slice(0, 80)}{m.attachments?.length ? ` · ${filesWords(m.attachments.length)}` : ""} · {m.state === "failed" ? "Failed to send" : deliveryWords(m.state, m.mode)}
           </Text>
           {m.state === "failed" && (
             <Button
@@ -238,6 +299,8 @@ export default function LiveCard() {
               </Text>
               {!!l.text && <Text style={[s.body, { color: tone(l.tone) }]}>{l.text}</Text>}
               {!!l.code && <Text style={[s.monospaced, { fontSize: 13, lineHeight: 20, color: tone(l.tone) }]}>{l.code}</Text>}
+              {!!l.note && <Text style={[s.tiny, { color: colors.red }]}>{l.note}</Text>}
+              {!!l.attachments && !!api && !!id && <MessageAttachmentList api={api} scope={cardScope(id)} items={l.attachments} />}
             </View>
           ))
       )}

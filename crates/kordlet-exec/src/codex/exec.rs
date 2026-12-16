@@ -53,7 +53,7 @@ use crate::probe::{self, Env, ProbeRunner};
 use crate::registry::{CliSpec, ExecutorConfig, ProviderSpec, Registry, codex};
 use crate::session_links::{command_persistent, valid_session_id};
 use crate::steer::{
-    Lead, Offer, STEER_TEXT_CHARS, STEERABLE_STAGES, Steer, SteerMode, SteerState, Steering, steer_entry,
+    Lead, Offer, STEER_INPUT_CHARS, STEERABLE_STAGES, Steer, SteerMode, SteerState, Steering, steer_entry,
 };
 use crate::usage::UsageReport;
 
@@ -384,7 +384,7 @@ impl CodexCore {
         }
         let steer = Steer {
             id: input.id.clone(),
-            text: input.text.trim().chars().take(STEER_TEXT_CHARS).collect(),
+            text: input.text.trim().chars().take(STEER_INPUT_CHARS).collect(),
             mode: if note { SteerMode::Interrupt } else { input.mode },
         };
         let ack = |delivery, turn| DeliveryAck {

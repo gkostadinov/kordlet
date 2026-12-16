@@ -1125,7 +1125,8 @@ pub fn attachment_entry_view(view: &dyn View, card_id: &str, entry: &Value) -> V
 
 /// The owner's upload to a card, whose bytes the facade already stored after checking them: `facts` holds `name`,
 /// `type`, `size`, `sha256` and `uploader` (checked again, as a draft's upload is) and may hold an
-/// `idempotency_key`, under which the same file sent again answers the attachment it made. The new file is pinned.
+/// `idempotency_key`, under which the same file sent again answers the attachment it made. The new file is pinned,
+/// unless `facts` holds `"pinned": false` (a file the steer composer uploads for one steer).
 pub fn attach(ctx: &mut Ctx<'_>, card_id: &str, facts: &Map<String, Value>) -> Result<Decision, Rejection> {
     identifier(card_id, "card id")?;
     let key = attachment_receipt_key(card_id, facts, false)?;
@@ -1162,12 +1163,19 @@ pub fn attach(ctx: &mut Ctx<'_>, card_id: &str, facts: &Map<String, Value>) -> R
     }
     let project = text(&card, "project").unwrap_or_default().to_string();
     let (id, doc) = crate::brainstorm::new_attachment(ctx, facts, ("card_id", card_id), &project)?;
-    let entry = crate::brainstorm::card_attachment_entry(
+    let mut entry = crate::brainstorm::card_attachment_entry(
         &Value::Object(doc.clone()),
         crate::brainstorm::SOURCE_CARD,
         None,
         &now_text(ctx.now),
     );
+    // A steer's file (the steer composer's upload): kept in the card's history, given to no later stage unless the
+    // owner pins it (owner decision `steer_attachment_lifetime = steer_only`).
+    if facts.get("pinned") == Some(&Value::Bool(false))
+        && let Value::Object(map) = &mut entry
+    {
+        map.insert("pinned".to_string(), json!(false));
+    }
     entries.push(entry.clone());
     card.insert("attachments".to_string(), Value::Array(entries));
     let mut work = Work::new(ctx);
@@ -1181,6 +1189,61 @@ pub fn attach(ctx: &mut Ctx<'_>, card_id: &str, facts: &Map<String, Value>) -> R
     }
     work.d.reply = Reply::V1(attachment_entry_view(&work.view(), card_id, &entry));
     Ok(work.finish())
+}
+
+/// The files a steer of `step` names (`raw`, the steer body's `attachments`): at most
+/// [`attachment::MAX_PER_STEER`] distinct ids, each a file the card of the step's run holds now, as references bound
+/// to their checksums (`id`, `name`, `type`, `kind`, `size`, `sha256`). No list, `null` or an empty list is none. A
+/// file of another card or project is not the card's, so it is refused as an unknown one is.
+///
+/// [`attachment::MAX_PER_STEER`]: kordlet_types::api::common::attachment::MAX_PER_STEER
+pub fn steer_attachments(view: &dyn View, step: &Doc, raw: Option<&Value>) -> Result<Vec<Value>, Rejection> {
+    use kordlet_types::api::common::attachment;
+    let ids = match raw {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(_) => return bad("Steer attachments must be a list of attachment ids"),
+    };
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    if ids.len() > attachment::MAX_PER_STEER {
+        return bad(&format!(
+            "A steer can carry at most {} attachments",
+            attachment::MAX_PER_STEER
+        ));
+    }
+    let card = text(step, "run_id")
+        .and_then(|run_id| view.run(run_id))
+        .and_then(|run| run.to_v1().get("card_id").and_then(Value::as_str).map(str::to_string))
+        .filter(|id| !id.is_empty())
+        .and_then(|id| view.card(&id))
+        .and_then(|card| card.to_v1().as_object().cloned());
+    let held = card.as_ref().map(attachments_of).unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(id) = id.as_str() else {
+            return bad("Steer attachments must be a list of attachment ids");
+        };
+        let shown = clip(id, 80);
+        if !attachment::is_attachment_id(id) {
+            return bad(&format!("Attachment {shown} is not a file of this card"));
+        }
+        if !seen.insert(id) {
+            return bad(&format!("Attachment {shown} is listed twice"));
+        }
+        let Some(entry) = held.iter().find(|e| e.get("id").and_then(Value::as_str) == Some(id)) else {
+            return bad(&format!("Attachment {shown} is not a file of this card"));
+        };
+        let doc = view.entity(crate::brainstorm::ATTACHMENT_KIND, id);
+        let project = card.as_ref().and_then(|c| text(c, "project"));
+        if doc.as_ref().and_then(|d| d.get("project")).and_then(Value::as_str) != project {
+            return bad(&format!("Attachment {shown} is not a file of this card"));
+        }
+        out.push(crate::brainstorm::attachment_reference(doc.as_ref().unwrap_or(entry)));
+    }
+    Ok(out)
 }
 
 /// The owner pins (every stage job of the card receives it) or unpins (it stays in the card's history only) one of
@@ -3976,6 +4039,273 @@ mod tests {
         let mut w = World::new();
         let plain = approve(&mut w, &draft(json!({})), &crate::command::run::ActionContext::owner()).unwrap();
         assert!(plain.iter().all(|c| !c.contains_key("attachments")));
+    }
+
+    /// A card of project `project` with a run whose implement step `job-s` is running and can be steered.
+    fn a_steered_card(w: &mut World, project: &str, run: &str, step: &str) -> String {
+        use crate::entities::run::Run;
+        use crate::entities::step::Step;
+        let card = id_of(
+            &w.create(json!({"project": "demo", "title": "Card", "description": "Do it"}))
+                .unwrap(),
+        );
+        if project != "demo" {
+            w.patch(card_entity::KIND, &card, json!({"project": project}));
+        }
+        w.view.put(
+            &Run::from_v1(
+                &json!({"id": run, "project": project, "card_id": card, "status": "implementing",
+                "cycle": 0, "created_at": "2023-11-14T22:00:00+00:00", "summary": "s"}),
+            )
+            .unwrap(),
+        );
+        w.view.put(
+            &Step::from_v1(
+                &json!({"id": step, "run_id": run, "project": project, "stage": "implement",
+                "status": "running", "attempt": 1, "max_attempts": 2, "worker_id": "worker-1", "harness": "codex",
+                "started_at": "2023-11-14T22:10:00+00:00", "depends_on": [], "result": {}}),
+            )
+            .unwrap(),
+        );
+        card
+    }
+
+    fn steer_with(w: &mut World, step: &str, body: Value) -> Result<Decision, Rejection> {
+        let body = obj(body);
+        w.run(|_, ctx| crate::lease::steer(ctx, step, &body))
+    }
+
+    fn steering_of(w: &World, step: &str) -> Vec<Value> {
+        let job = doc_of(w.view.step(step).unwrap().to_v1());
+        job.get("steering")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_steer_carries_up_to_four_files_of_its_card_and_refuses_any_other_with_a_clear_reason() {
+        let mut w = World::new();
+        let card = a_steered_card(&mut w, "demo", "run-s", "job-s");
+        let other = a_steered_card(&mut w, "demo", "run-o", "job-o");
+        let foreign = a_steered_card(&mut w, "elsewhere", "run-f", "job-f");
+        let mut ids = Vec::new();
+        for n in 0..5 {
+            let answer = card_attach(&mut w, &card, json!({"pinned": false, "name": format!("shot-{n}.png")})).unwrap();
+            assert_eq!(answer["pinned"], false);
+            ids.push(answer["id"].as_str().unwrap().to_string());
+        }
+        let not_ours = card_attach(&mut w, &other, json!({})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let other_project = card_attach(&mut w, &foreign, json!({})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let unknown = "attachment-0000000000000000000000000000beef".to_string();
+        // A record of another project on this card (it can only be forged) is not this card's either.
+        let forged = card_attach(&mut w, &card, json!({})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        w.patch(
+            crate::brainstorm::ATTACHMENT_KIND,
+            &forged,
+            json!({"project": "elsewhere"}),
+        );
+        let bad = |m: String| Err(Rejection::BadRequest(m));
+        let refusal = |w: &mut World, files: Value| {
+            steer_with(w, "job-s", json!({"text": "like this", "attachments": files})).map(|_| ())
+        };
+        assert_eq!(
+            refusal(&mut w, json!(ids.clone())),
+            bad("A steer can carry at most 4 attachments".into())
+        );
+        for id in [&not_ours, &other_project, &unknown, &forged] {
+            assert_eq!(
+                refusal(&mut w, json!([ids[0], id])),
+                bad(format!("Attachment {id} is not a file of this card")),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            refusal(&mut w, json!([ids[0], ids[0]])),
+            bad(format!("Attachment {} is listed twice", ids[0]))
+        );
+        for shape in [json!("attachment-1"), json!([1]), json!({"id": ids[0]})] {
+            assert_eq!(
+                refusal(&mut w, shape.clone()),
+                bad("Steer attachments must be a list of attachment ids".into()),
+                "{shape}"
+            );
+        }
+        assert_eq!(
+            refusal(&mut w, json!(["../x"])),
+            bad("Attachment ../x is not a file of this card".into())
+        );
+        // The text still holds 1-8000 characters, files or not.
+        for text in [json!(""), json!(" "), json!("x".repeat(8001))] {
+            assert_eq!(
+                steer_with(&mut w, "job-s", json!({"text": text, "attachments": [ids[0]]})).map(|_| ()),
+                bad("Steering text must contain 1\u{2013}8000 characters".into())
+            );
+        }
+        assert!(steering_of(&w, "job-s").is_empty(), "nothing refused was kept");
+        // Four of the card's own files are taken, as references bound to their checksums.
+        let decision = steer_with(
+            &mut w,
+            "job-s",
+            json!({"text": "x".repeat(8000), "attachments": &ids[..4]}),
+        )
+        .unwrap();
+        let Reply::V1(reply) = &decision.reply else {
+            panic!("a reply")
+        };
+        let shown = reply["steer"]["attachments"].as_array().unwrap();
+        assert_eq!(shown.len(), 4);
+        for (file, id) in shown.iter().zip(&ids) {
+            assert_eq!(file["id"], json!(id));
+            assert_eq!(file["sha256"], json!(SHA_A));
+            assert_eq!(file["type"], "image/png");
+            assert_eq!(file["kind"], "image");
+            assert_eq!(file["size"], 1234);
+            assert!(file["name"].as_str().unwrap().starts_with("shot-"));
+            assert!(file.get("pinned").is_none(), "{file}");
+        }
+        // The steering item, the steer's message and its transcript entry carry them too.
+        let item = &steering_of(&w, "job-s")[0];
+        assert_eq!(item["attachments"], reply["steer"]["attachments"]);
+        let message = decision
+            .events
+            .iter()
+            .map(|e| format!("{:?}", e.event))
+            .find(|e| e.contains("\"kind\": String(\"steer\")") || e.contains("role"))
+            .unwrap_or_default();
+        assert!(message.contains(&ids[0]), "{message}");
+        let crate::engine::Outbound::Service { payload, .. } = &decision.outbox[0] else {
+            panic!("a transcript entry")
+        };
+        assert_eq!(payload["entries"][0]["attachments"], reply["steer"]["attachments"]);
+    }
+
+    #[test]
+    fn a_steers_files_reach_the_pending_steer_and_the_transcript_and_a_steer_without_files_is_as_before() {
+        let mut w = World::new();
+        let card = a_steered_card(&mut w, "demo", "run-s", "job-s");
+        let file = card_attach(&mut w, &card, json!({"pinned": false})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let plain = steer_with(&mut w, "job-s", json!({"text": "go on"})).unwrap();
+        let Reply::V1(plain_reply) = &plain.reply else {
+            panic!("a reply")
+        };
+        let keys: Vec<&String> = plain_reply["steer"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["created_at", "id", "mode", "status", "text"]);
+        let crate::engine::Outbound::Service { payload, .. } = &plain.outbox[0] else {
+            panic!("a transcript entry")
+        };
+        assert!(payload["entries"][0].get("attachments").is_none());
+        for empty in [json!([]), Value::Null] {
+            steer_with(&mut w, "job-s", json!({"text": "again", "attachments": empty})).unwrap();
+        }
+        steer_with(&mut w, "job-s", json!({"text": "like this", "attachments": [file]})).unwrap();
+        let job = doc_of(w.view.step("job-s").unwrap().to_v1());
+        let pending = crate::lease::pending_steer(&job);
+        let pending = pending.as_array().unwrap();
+        assert_eq!(pending.len(), 4);
+        for plain in &pending[..3] {
+            let keys: Vec<&String> = plain.as_object().unwrap().keys().collect();
+            assert_eq!(keys, ["created_at", "id", "mode", "text"], "{plain}");
+        }
+        assert_eq!(pending[3]["attachments"][0]["id"], json!(file));
+        assert_eq!(pending[3]["attachments"][0]["sha256"], json!(SHA_A));
+        // The worker's acknowledgement of the steer keeps the files on the owner's bubble.
+        let steer_id = pending[3]["id"].as_str().unwrap().to_string();
+        let mut stepped = job.clone();
+        stepped.insert(
+            "lease_token_sha256".into(),
+            json!(hex::encode(kordlet_types::sha256(b"tok"))),
+        );
+        stepped.insert("lease_until".into(), json!(w.now.0 as f64 / 1e6 + 90.0));
+        w.view
+            .put(&crate::entities::step::Step::from_v1(&Value::Object(stepped)).unwrap());
+        w.view.leases.insert(
+            "job-s".into(),
+            kordlet_types::LeaseState {
+                step: "job-s".into(),
+                attempt: 1,
+                token_hash: kordlet_types::sha256(b"tok").to_vec(),
+                lease_until_us: (w.now.0 + 90_000_000) as u64,
+                last_beat_us: w.now.0 as u64,
+            },
+        );
+        let batch = obj(json!({"job_id": "job-s", "lease_token": "tok", "entries": [
+            {"id": format!("steer-{steer_id}"), "kind": "user", "steer_id": steer_id, "text": "like this", "ts": 1.0}]}));
+        let decision = w
+            .run(|_, ctx| crate::lease::transcript(ctx, "worker-1", &batch))
+            .unwrap();
+        let crate::engine::Outbound::Service { payload, .. } = &decision.outbox[0] else {
+            panic!("a transcript entry")
+        };
+        let entry = &payload["entries"][0];
+        assert_eq!(entry["status"], "applied");
+        assert_eq!(entry["attachments"][0]["id"], json!(file));
+        let shown = steering_of(&w, "job-s");
+        assert_eq!(shown[3]["status"], "applied");
+        assert_eq!(shown[3]["attachments"][0]["id"], json!(file));
+    }
+
+    #[test]
+    fn a_steers_file_stays_unpinned_in_the_cards_history_and_reaches_a_later_stage_only_once_pinned() {
+        let mut w = World::new();
+        let card = a_steered_card(&mut w, "demo", "run-s", "job-s");
+        let pinned = card_attach(&mut w, &card, json!({"name": "kept.png"})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let file = card_attach(
+            &mut w,
+            &card,
+            json!({"pinned": false, "name": "steer.png", "idempotency_key": "s-1"}),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // The same upload again under its key answers the same unpinned file.
+        let again = card_attach(
+            &mut w,
+            &card,
+            json!({"pinned": false, "name": "steer.png", "idempotency_key": "s-1"}),
+        )
+        .unwrap();
+        assert_eq!(
+            (again["id"].as_str(), again["pinned"].as_bool()),
+            (Some(file.as_str()), Some(false))
+        );
+        steer_with(&mut w, "job-s", json!({"text": "like this", "attachments": [file]})).unwrap();
+        // The card's history holds it, unpinned; steering changes no pin.
+        let shown = w.card(&card);
+        let history: Vec<(String, bool)> = shown["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (e["id"].as_str().unwrap().to_string(), e["pinned"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(history, [(pinned.clone(), true), (file.clone(), false)]);
+        // A later stage's job gets the pinned file only.
+        let raw = raw_in(&w.view, &card).unwrap();
+        let (carried, _) = crate::brainstorm::card_job_attachments(&raw);
+        let carried: Vec<&str> = carried.iter().map(|a| a["id"].as_str().unwrap()).collect();
+        assert_eq!(carried, [pinned.as_str()]);
+        // Once the owner pins it, later stages receive it too.
+        pin(&mut w, &card, &file, true, "pin-s").unwrap();
+        let raw = raw_in(&w.view, &card).unwrap();
+        let (carried, _) = crate::brainstorm::card_job_attachments(&raw);
+        let carried: Vec<&str> = carried.iter().map(|a| a["id"].as_str().unwrap()).collect();
+        assert_eq!(carried, [file.as_str(), pinned.as_str()]);
     }
 
     #[test]

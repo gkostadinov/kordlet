@@ -143,14 +143,14 @@ export class ApiClient {
    * Raw-byte upload of one attachment of a brainstorm or a card: same bearer credential, bounded time, no redirects.
    * A card upload carries its idempotency key, so a retry after a lost reply is the same upload.
    */
-  async uploadAttachment(scope: AttachmentScope, name: string, mime: string, body: Blob | Uint8Array, signal?: AbortSignal, key?: string): Promise<AttachmentReceipt> {
+  async uploadAttachment(scope: AttachmentScope, name: string, mime: string, body: Blob | Uint8Array, signal?: AbortSignal, key?: string, options: { pinned?: boolean } = {}): Promise<AttachmentReceipt> {
     const abort = new AbortController();
     const cancel = () => abort.abort();
     if (signal?.aborted) abort.abort();
     signal?.addEventListener("abort", cancel);
     const timeout = setTimeout(cancel, 120000);
     try {
-      const response = await this.transport(`${this.connection.url}${scopeBase(scope)}/attachments?name=${encodeURIComponent(name)}${key ? `&idempotency_key=${encodeURIComponent(key)}` : ""}`, {
+      const response = await this.transport(`${this.connection.url}${scopeBase(scope)}/attachments?name=${encodeURIComponent(name)}${key ? `&idempotency_key=${encodeURIComponent(key)}` : ""}${options.pinned === false && typeof scope !== "string" && scope.kind === "card" ? "&pinned=false" : ""}`, {
         method: "POST",
         headers: { Authorization: `Bearer ${this.connection.token}`, Accept: "application/json", "Content-Type": mime },
         body: body as BodyInit, signal: abort.signal, redirect: "error", cache: "no-store",

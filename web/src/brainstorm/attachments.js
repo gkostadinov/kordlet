@@ -101,9 +101,9 @@ export function cardBase(cardId) {
   return `/api/v1/cards/${encodeURIComponent(cardId)}`;
 }
 
-/** The route that stores a file; `key` makes a repeat of the same upload one upload. @param {string} scope @param {string} name @param {string} [key] */
-export function uploadPath(scope, name, key) {
-  return `${scopeBase(scope)}/attachments?name=${encodeURIComponent(name)}${key ? `&idempotency_key=${encodeURIComponent(key)}` : ""}`;
+/** The route that stores a file; `key` makes a repeat of the same upload one upload; `pinned: false` stores a card file unpinned (a steer's file). @param {string} scope @param {string} name @param {string} [key] @param {boolean} [pinned] */
+export function uploadPath(scope, name, key, pinned) {
+  return `${scopeBase(scope)}/attachments?name=${encodeURIComponent(name)}${key ? `&idempotency_key=${encodeURIComponent(key)}` : ""}${pinned === false ? "&pinned=false" : ""}`;
 }
 
 /** The route of a stored file's bytes. @param {string} scope @param {string} id */
@@ -135,12 +135,12 @@ export function errorText(status, text) {
  * as it is for every same-origin request of the app.
  * The file goes to a draft (`draftId`) or to any scope's base path (`base`, such as `cardBase(id)`), with an optional
  * idempotency `key`.
- * @param {{draftId?: string, base?: string, key?: string, file: File, onProgress?: (loaded: number, total: number) => void, xhr?: XMLHttpRequest}} o
+ * @param {{draftId?: string, base?: string, key?: string, pinned?: boolean, file: File, onProgress?: (loaded: number, total: number) => void, xhr?: XMLHttpRequest}} o
  * @returns {{promise: Promise<Attachment>, abort: () => void}}
  */
-export function upload({ draftId, base, key, file, onProgress, xhr = new XMLHttpRequest() }) {
+export function upload({ draftId, base, key, pinned, file, onProgress, xhr = new XMLHttpRequest() }) {
   const promise = new Promise((resolve, reject) => {
-    xhr.open("POST", uploadPath(base ?? draftId ?? "", file.name, key));
+    xhr.open("POST", uploadPath(base ?? draftId ?? "", file.name, key, pinned));
     xhr.setRequestHeader("Content-Type", declaredType(file));
     xhr.setRequestHeader("Accept", "application/json");
     xhr.upload.onprogress = (e) => onProgress?.(e.loaded, e.lengthComputable ? e.total : file.size);

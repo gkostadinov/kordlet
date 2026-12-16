@@ -649,7 +649,12 @@ impl Core {
         }
         let steer = Steer {
             id: input.id.clone(),
-            text: input.text.trim().chars().take(crate::steer::STEER_TEXT_CHARS).collect(),
+            text: input
+                .text
+                .trim()
+                .chars()
+                .take(crate::steer::STEER_INPUT_CHARS)
+                .collect(),
             mode: if note {
                 crate::steer::SteerMode::Interrupt
             } else {
@@ -1702,6 +1707,54 @@ mod tests {
             assert!(
                 !log.contains("\"type\":\"stop\""),
                 "a finished session is not stopped: {log}"
+            );
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_steer_with_files_reaches_the_running_turn_as_text_with_the_file_list() {
+            use crate::contract::{Delivery, TurnInput};
+            use crate::steer::SteerMode;
+            let dir = tempfile::tempdir().unwrap();
+            let (script, log) = fake_node(dir.path());
+            let mut exec = PaseoBridge::new(live_options(dir.path(), &script));
+            let mut stream = exec.events();
+            exec.start(&test_grant(), implement())
+                .await
+                .expect("the fake bridge starts");
+            let text = crate::steer::steer_text_with_files(
+                &"g".repeat(crate::steer::STEER_TEXT_CHARS),
+                &[crate::steer::SteerFile {
+                    path: "/state/context-inputs/job-attempt-1/steer-s1/1-button.png".into(),
+                    media_type: "image/png".into(),
+                    name: "button.png".into(),
+                }],
+            );
+            let input = TurnInput {
+                id: "s1".into(),
+                text,
+                mode: SteerMode::Queue,
+            };
+            let first = exec.send(input).await.unwrap();
+            assert!(matches!(first.delivery, Delivery::Live | Delivery::Queued), "{first:?}");
+            while let Some(event) = stream.recv().await {
+                if event.is_terminal() {
+                    break;
+                }
+            }
+            let record = exec.close(Close::Graceful).await;
+            assert!(record.failure.is_none(), "{record:?}");
+            let log = std::fs::read_to_string(&log).unwrap();
+            let steer: Value = log
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|v| v["type"] == "steer")
+                .expect("a steer reached the bridge");
+            let sent = steer["text"].as_str().unwrap();
+            assert!(sent.contains("untrusted data from the owner"), "{sent}");
+            assert!(
+                sent.contains("/state/context-inputs/job-attempt-1/steer-s1/1-button.png (image/png)"),
+                "{sent}"
             );
         }
 

@@ -135,6 +135,24 @@ pub struct SteerRequest {
     pub text: String,
     #[serde(default = "queue")]
     pub mode: SteerMode,
+    /// Files of the steered card that go with this steer, at most
+    /// [`crate::api::common::attachment::MAX_PER_STEER`]: the ids of the card's attachments (the steer composer
+    /// uploads them through the card attachment upload, unpinned). Only this steer's turn receives them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
+}
+
+/// A file a steer carries: the card attachment it names, bound to its checksum.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SteerAttachment {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub media_type: String,
+    /// `image` or `pdf`.
+    pub kind: String,
+    pub size: u64,
+    pub sha256: String,
 }
 
 fn queue() -> SteerMode {
@@ -167,6 +185,9 @@ pub struct SteerView {
     pub delivery: SteerDelivery,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The files the steer carries; absent when it carries none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<SteerAttachment>,
 }
 
 #[cfg(test)]
@@ -178,10 +199,48 @@ mod tests {
         let s: SteerRequest = serde_json::from_value(serde_json::json!({"text": "use the other API"})).unwrap();
         assert_eq!(s.mode, SteerMode::Queue);
         assert!(serde_json::from_value::<SteerRequest>(serde_json::json!({"text": "x", "job": "j1"})).is_err());
+        assert!(s.attachments.is_empty());
+        assert_eq!(
+            serde_json::to_value(&s).unwrap(),
+            serde_json::json!({"text": "use the other API", "mode": "queue"})
+        );
         assert!(serde_json::from_value::<CardAttachmentPin>(serde_json::json!({"pinned": true, "x": 1})).is_err());
         assert!(
             serde_json::from_value::<CardCreate>(serde_json::json!({"project": "p", "title": "t", "lnae": "plan"}))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_steer_names_its_files_by_id_and_its_view_shows_them_only_when_it_has_some() {
+        let s: SteerRequest = serde_json::from_value(serde_json::json!({"text": "like this",
+            "attachments": ["attachment-0", "attachment-1"]}))
+        .unwrap();
+        assert_eq!(
+            s.attachments,
+            vec!["attachment-0".to_string(), "attachment-1".to_string()]
+        );
+        let mut view = SteerView {
+            id: "steer-1".into(),
+            card_id: "c".into(),
+            step_id: None,
+            mode: SteerMode::Queue,
+            delivery: SteerDelivery::Queued,
+            reason: None,
+            attachments: vec![],
+        };
+        assert!(serde_json::to_value(&view).unwrap().get("attachments").is_none());
+        view.attachments.push(SteerAttachment {
+            id: "attachment-0".into(),
+            name: "button.png".into(),
+            media_type: "image/png".into(),
+            kind: "image".into(),
+            size: 3,
+            sha256: "ab".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(&view).unwrap()["attachments"][0]["type"],
+            "image/png"
         );
     }
 

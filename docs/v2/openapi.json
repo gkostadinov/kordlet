@@ -443,6 +443,41 @@
         ],
         "type": "object"
       },
+      "SteerAttachment": {
+        "description": "A file a steer carries: the card attachment it names, bound to its checksum.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`image` or `pdf`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "type",
+          "kind",
+          "size",
+          "sha256"
+        ],
+        "type": "object"
+      },
       "SteerDelivery": {
         "description": "Where a steer stands.",
         "oneOf": [
@@ -492,6 +527,13 @@
         "additionalProperties": false,
         "description": "`POST /api/v2/cards/<id>/steers`.",
         "properties": {
+          "attachments": {
+            "description": "Files of the steered card that go with this steer, at most\n[`crate::api::common::attachment::MAX_PER_STEER`]: the ids of the card's attachments (the steer composer\nuploads them through the card attachment upload, unpinned). Only this steer's turn receives them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "mode": {
             "$ref": "#/components/schemas/SteerMode",
             "default": "queue"
@@ -509,6 +551,13 @@
       "SteerView": {
         "description": "A steer of a card.",
         "properties": {
+          "attachments": {
+            "description": "The files the steer carries; absent when it carries none.",
+            "items": {
+              "$ref": "#/components/schemas/SteerAttachment"
+            },
+            "type": "array"
+          },
           "card_id": {
             "type": "string"
           },
@@ -976,6 +1025,14 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "false stores the file unpinned: it shows in the card's history but later stages do not get it unless it is pinned (a steer's files)",
+            "in": "query",
+            "name": "pinned",
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "requestBody": {
@@ -1022,7 +1079,7 @@
                 }
               }
             },
-            "description": "The file, pinned"
+            "description": "The file, pinned unless uploaded with pinned=false"
           },
           "default": {
             "content": {
@@ -1363,6 +1420,7 @@
     },
     "/api/v2/cards/{id}/steers": {
       "post": {
+        "description": "Guidance for the running step. attachments names up to 4 files of this card (upload each with POST /attachments?pinned=false first); the worker fetches them before the steer is delivered.",
         "operationId": "steerCard",
         "parameters": [
           {

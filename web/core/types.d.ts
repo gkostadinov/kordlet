@@ -161,6 +161,17 @@ export interface RunViewPage {
   seq?: number | null;
 }
 
+/** A file a steer carries: the card attachment it names, bound to its checksum. */
+export interface SteerAttachment {
+  id: string;
+  /** `image` or `pdf`. */
+  kind: string;
+  name: string;
+  sha256: string;
+  size: number;
+  type: string;
+}
+
 /** Where a steer stands. */
 export type SteerDelivery = "queued" | "delivered" | "applied" | "rejected";
 
@@ -169,12 +180,20 @@ export type SteerMode = "queue" | "interrupt" | "redirect";
 
 /** `POST /api/v2/cards/<id>/steers`. */
 export interface SteerRequest {
+  /**
+   * Files of the steered card that go with this steer, at most
+   * [`crate::api::common::attachment::MAX_PER_STEER`]: the ids of the card's attachments (the steer composer
+   * uploads them through the card attachment upload, unpinned). Only this steer's turn receives them.
+   */
+  attachments?: string[];
   mode: SteerMode;
   text: string;
 }
 
 /** A steer of a card. */
 export interface SteerView {
+  /** The files the steer carries; absent when it carries none. */
+  attachments?: SteerAttachment[];
   card_id: string;
   delivery: SteerDelivery;
   id: string;

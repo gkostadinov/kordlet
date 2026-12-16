@@ -653,7 +653,17 @@ mod tests {
             for text in ["reference files", "pinned", "context-inputs", "attachment"] {
                 assert!(!seen[0].prompt.contains(text), "{stage}: {text}");
             }
-            assert!(!rig.host.state.join("context-inputs").exists(), "{stage}");
+            // A steerable stage keeps an empty private directory ready for the files of an owner's steer; no file is
+            // written.
+            fn files_below(dir: &std::path::Path) -> usize {
+                std::fs::read_dir(dir).map_or(0, |entries| {
+                    entries
+                        .flatten()
+                        .map(|e| if e.path().is_dir() { files_below(&e.path()) } else { 1 })
+                        .sum()
+                })
+            }
+            assert_eq!(files_below(&rig.host.state.join("context-inputs")), 0, "{stage}");
         }
     }
 

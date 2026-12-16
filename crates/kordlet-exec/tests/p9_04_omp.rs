@@ -454,3 +454,76 @@ async fn an_omp_session_starts_with_screen_control_off_unless_granted() {
         );
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_steer_with_files_reaches_the_running_turn_as_text_with_the_file_list() {
+    use kordlet_exec::contract::{Delivery, TurnInput};
+    use kordlet_exec::steer::SteerMode;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("omp");
+    let seen = dir.path().join("steer.json");
+    let body = r#"#!/bin/sh
+[ "$1" = "--version" ] && { echo "omp/18.19.0"; exit 0; }
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"prompt"'*)
+      echo '{"type":"agent_start"}'
+      echo '{"type":"message_start","message":{"role":"assistant","content":[]}}';;
+    *'"type":"steer"'*)
+      printf '%s' "$line" > 'SEENFILE'
+      echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done after steer"}],"stopReason":"stop","usage":{"input":1,"output":1}}}'
+      echo '{"type":"agent_end","messages":[]}';;
+    *'"type":"get_state"'*)
+      echo '{"id":"kordlet-state","type":"response","command":"get_state","success":true,"data":{"sessionId":"fake-1"}}';;
+  esac
+done
+exit 0
+"#
+    .replace("SEENFILE", &seen.to_string_lossy());
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = ExecutorConfig::new("omp");
+    config.binary = Some(script.to_string_lossy().into_owned());
+    let mut opts = OmpOptions::system(config, SandboxLayer::None, None);
+    opts.env = Env {
+        path: OsString::from(dir.path()),
+        home: None,
+        os: std::env::consts::OS,
+    };
+    opts.child_env = kordlet_proc::EnvSpec::InheritStripped;
+    let mut exec = OmpRpc::new(opts);
+    let mut stream = exec.events();
+    exec.start(&test_grant(), implement())
+        .await
+        .expect("the fake omp starts");
+    let text = kordlet_exec::steer::steer_text_with_files(
+        &"g".repeat(kordlet_exec::steer::STEER_TEXT_CHARS),
+        &[kordlet_exec::steer::SteerFile {
+            path: "/state/context-inputs/job-attempt-1/steer-s1/1-button.png".into(),
+            media_type: "image/png".into(),
+            name: "button.png".into(),
+        }],
+    );
+    let input = TurnInput {
+        id: "s1".into(),
+        text,
+        mode: SteerMode::Queue,
+    };
+    let first = exec.send(input).await.unwrap();
+    assert!(matches!(first.delivery, Delivery::Live | Delivery::Queued), "{first:?}");
+    while let Some(event) = stream.recv().await {
+        if event.is_terminal() {
+            break;
+        }
+    }
+    let sent = std::fs::read_to_string(&seen).unwrap();
+    assert!(sent.contains("untrusted data from the owner"), "{sent}");
+    assert!(
+        sent.contains("/state/context-inputs/job-attempt-1/steer-s1/1-button.png (image/png)"),
+        "{sent}"
+    );
+    let record = exec.close(kordlet_exec::contract::Close::Graceful).await;
+    assert!(record.failure.is_none(), "{record:?}");
+}

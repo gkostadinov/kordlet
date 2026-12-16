@@ -438,6 +438,7 @@ fn run_in(
             schema: payload.schema.clone(),
             timeout,
             steerable: false,
+            steer_files: None,
             // Nothing of what it reads or writes is published while it runs.
             private: true,
             extra_secrets: Vec::new(),
@@ -727,6 +728,7 @@ fn run_login(host: &WorkerHost, call: &LoginReplay, ctx: &JobCtx) -> LoginOutcom
             schema: None,
             timeout: call.timeout,
             steerable: false,
+            steer_files: None,
             // Nothing of what it reads or writes is published while it runs: the case is hidden material.
             private: true,
             extra_secrets: Vec::new(),
