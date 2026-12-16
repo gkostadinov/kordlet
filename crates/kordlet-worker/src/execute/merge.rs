@@ -7,6 +7,11 @@
 //! merge: a helper's receipt alone proves nothing. A destination that moved before anything was pushed is reported as
 //! `destination_changed` once GitHub confirms it, so the controller can integrate the newer destination and retest.
 //!
+//! A step of a card without a target branch only opens a pull request (EMPTY-TARGET-PR-01, `publish_mode`
+//! `pull_request_only`): its destination is a branch the local enrollment syncs from rather than a merge branch, the
+//! tested head goes to the run's own source branch (`publication_branch`, PR-BRANCH-NAME-01, else
+//! `codex/kordlet/<run id>`), and the worker reports it only once GitHub shows that pull request open and unmerged.
+//!
 //! Ported from `swarmhub/worker.py:1396-1452` (enrollment checks), `:1463-1516` and `:1517-1590` (the helper's
 //! environment, the receipts and their independent confirmation) and `:1617-1650` (`_destination_moved`).
 //!
@@ -31,7 +36,10 @@ use kordlet_targets::deploy::HealthGet;
 use kordlet_targets::forge::github::{
     Forge, Gh, GitHubForge, GitHubReader, MergeBlocked, ReadError, branch_name, quote,
 };
-use kordlet_targets::forge::merge::{Evidence, MOVED_RECEIPT, MergeSpec, Publication, PublishOptions, RESULT_RECEIPT};
+use kordlet_targets::forge::merge::{
+    Evidence, MOVED_RECEIPT, MergeSpec, PUBLISH_MODE_ENV, PULL_REQUEST_ONLY, Publication, PublishOptions,
+    RESULT_RECEIPT, RUN_SOURCE_PREFIX, SOURCE_BRANCH_ENV, source_branch_ok,
+};
 use serde_json::{Map, Value, json};
 
 use crate::run_loop::{Job, JobCtx, JobResult};
@@ -185,6 +193,19 @@ pub struct Plan {
     pub anchor: Option<u64>,
     /// The enrolled helper command's flags.
     pub flags: HelperFlags,
+    /// EMPTY-TARGET-PR-01: open the pull request and merge nothing.
+    pub pull_request_only: bool,
+    /// PR-BRANCH-NAME-01: the run's readable source branch, when the controller named one.
+    pub source: Option<String>,
+}
+
+impl Plan {
+    /// The source branch the publication pushes: the named one, else `codex/kordlet/<run id>`.
+    fn source_branch(&self, job: &Value) -> String {
+        self.source
+            .clone()
+            .unwrap_or_else(|| format!("{RUN_SOURCE_PREFIX}{}", text(job, "run_id").unwrap_or_default()))
+    }
 }
 
 /// The flags of the enrolled helper command.
@@ -241,7 +262,34 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
         ));
     }
     let enabled = |v: &Value| truthy(v.get("merge_enabled")) || truthy(v.get("auto_merge"));
+    // EMPTY-TARGET-PR-01: a pull-request-only step merges nothing, so its destination need not be a merge branch: it
+    // must be a branch the local enrollment syncs from (its default or a source branch), of a GitHub repository whose
+    // pull request policy both enrollments share.
+    let pull_request_only = match job.get("publish_mode") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(mode)) if mode == PULL_REQUEST_ONLY => true,
+        Some(_) => return Err(Refusal::new("Unknown publication mode")),
+    };
+    if pull_request_only && !protected {
+        return Err(Refusal::new(
+            "A pull request publication needs the same GitHub repository and pull request policy in both enrollments",
+        ));
+    }
+    let source_branches = || -> Vec<&str> {
+        let sync = local.get("source_sync").unwrap_or(&Value::Null);
+        let mut list: Vec<&str> = sync
+            .get("branches")
+            .and_then(Value::as_array)
+            .map(|b| b.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        list.extend(text(sync, "default_branch"));
+        list.extend(text(local, "default_branch"));
+        list
+    };
     let enrolled_branch = |target: &str| {
+        if pull_request_only {
+            return source_branches().contains(&target);
+        }
         local
             .get("merge_branches")
             .and_then(Value::as_array)
@@ -284,9 +332,22 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
         }
         anchor = number;
     }
+    // PR-BRANCH-NAME-01: the run's readable source branch, when the controller names one, in the only shape it stores.
+    let run_id = text(job, "run_id").unwrap_or_default();
+    let source = match job.get("publication_branch") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if source_branch_ok(name, run_id) && name != target => Some(name.clone()),
+        Some(_) => {
+            return Err(Refusal::integrity(
+                "Publication source branch is not a branch this run may publish from",
+                "reference_mismatch",
+            ));
+        }
+    };
     // Both enrollments must allow pushing straight to a non-default branch; a known PR keeps its PR flow.
     let default_branch = text(local, "default_branch");
-    let direct = local.get("direct_push") == Some(&Value::Bool(true))
+    let direct = !pull_request_only
+        && local.get("direct_push") == Some(&Value::Bool(true))
         && remote.get("direct_push") == Some(&Value::Bool(true))
         && default_branch.is_some()
         && default_branch == text(remote, "default_branch")
@@ -303,6 +364,8 @@ pub fn enforce(job: &Value, local: &Value) -> Result<Plan, Refusal> {
         direct,
         default_branch: default_branch.map(str::to_string),
         anchor,
+        pull_request_only,
+        source,
     })
 }
 
@@ -329,6 +392,12 @@ fn helper_env(job: &Value, local: &Value, plan: &Plan, evidence: &Path) -> BTree
     put("KORDLET_CI_AUTOFIX", if autofix { "1" } else { "0" }.to_string());
     if let Some(number) = plan.anchor {
         put("KORDLET_PUBLICATION_PR_NUMBER", number.to_string());
+    }
+    if plan.pull_request_only {
+        put(PUBLISH_MODE_ENV, PULL_REQUEST_ONLY.to_string());
+    }
+    if let Some(source) = &plan.source {
+        put(SOURCE_BRANCH_ENV, source.clone());
     }
     if plan.direct {
         put("KORDLET_MERGE_METHOD", "direct".to_string());
@@ -421,6 +490,34 @@ fn run_checked(host: &dyn StageHost, job: &Job, emit: &dyn Fn(&str, Value)) -> R
             &format!("Trusted merge adapter completed for {}.", plan.target),
             None,
             json!({"commands": [merge_command_record(&plan, 0, None)], "merge": value}),
+        )),
+        Ok(Publication::Opened(receipt)) => {
+            if !plan.pull_request_only {
+                return Err(Refusal::integrity(
+                    "A pull request was opened for a step that merges; inspect publication",
+                    "artifact_invalid",
+                ));
+            }
+            // A helper receipt alone proves nothing: GitHub must show the exact open pull request.
+            let source = plan.source_branch(&job.spec);
+            let verified = reader
+                .opened_pull_request(receipt.pr_number, &plan.target, &plan.head, &source)
+                .map_err(read_error)?;
+            let mut opened = receipt.to_v1();
+            merge_into(&mut opened, verified);
+            Ok(result(
+                true,
+                &format!(
+                    "Pull request #{} opened from {source} into {}; nothing was merged.",
+                    receipt.pr_number, plan.target
+                ),
+                None,
+                json!({"commands": [merge_command_record(&plan, 0, None)], "merge": opened}),
+            ))
+        }
+        Ok(_) if plan.pull_request_only => Err(Refusal::integrity(
+            "A pull request publication must only open its pull request; inspect publication",
+            "artifact_invalid",
         )),
         Ok(Publication::Merged(receipt)) => {
             let mut merged = receipt.to_v1();
@@ -545,7 +642,7 @@ fn destination_moved(
     repo: &str,
     out: &mut JobResult,
 ) {
-    let source = format!("codex/kordlet/{}", text(job, "run_id").unwrap_or_default());
+    let source = plan.source_branch(job);
     let Some(recorded) = Evidence::new(evidence_dir).read(MOVED_RECEIPT, 4096) else {
         return;
     };
@@ -753,6 +850,124 @@ mod tests {
             "head": head, "target_branch": "main", "pr_url": "https://github.com/acme/demo/pull/7"}});
         let anchored = enforce(&job(&head, &base, "main", right), &local()).expect("exact anchor");
         assert_eq!((anchored.anchor, anchored.direct), (Some(7), false));
+    }
+
+    // EMPTY-TARGET-PR-01 and PR-BRANCH-NAME-01: a pull-request-only step may target a branch the enrollment syncs
+    // from, needs the GitHub pull request policy, never pushes directly, and names its source branch only in the shape
+    // the controller stores.
+    #[test]
+    fn a_pull_request_only_step_targets_a_source_branch_and_names_its_own_branch() {
+        let (head, base) = ("a".repeat(40), "b".repeat(40));
+        let mut enrolled = local();
+        enrolled["source_sync"] = json!({"branches": ["main", "develop"], "default_branch": "main"});
+        let pr = |target: &str, extra: Value| {
+            let mut job = job(&head, &base, target, json!({"publish_mode": "pull_request_only"}));
+            job["project_config"] = enrolled.clone();
+            job.as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().cloned().unwrap_or_default());
+            job
+        };
+        let plan = enforce(
+            &pr("develop", json!({"publication_branch": "kordlet/fix-it"})),
+            &enrolled,
+        )
+        .expect("ok");
+        assert!(plan.pull_request_only && !plan.direct);
+        assert_eq!(plan.source.as_deref(), Some("kordlet/fix-it"));
+        let env = helper_env(&pr("develop", json!({})), &enrolled, &plan, Path::new("/evidence"));
+        assert_eq!(env.get(PUBLISH_MODE_ENV).map(String::as_str), Some(PULL_REQUEST_ONLY));
+        assert_eq!(env.get(SOURCE_BRANCH_ENV).map(String::as_str), Some("kordlet/fix-it"));
+        assert!(!env.contains_key("KORDLET_MERGE_METHOD"));
+        // "release" is a merge branch, not a branch the project syncs from.
+        let refused = |job: &Value, local: &Value| enforce(job, local).expect_err("refused").text;
+        assert!(refused(&pr("release", json!({})), &enrolled).contains("not authorized"));
+        let mut unmanaged = enrolled.clone();
+        unmanaged["merge_policy"] = json!("direct");
+        let mut unmanaged_job = pr("develop", json!({}));
+        unmanaged_job["project_config"] = unmanaged.clone();
+        assert!(refused(&unmanaged_job, &unmanaged).contains("pull request policy"));
+        assert!(refused(&pr("develop", json!({"publish_mode": "merge_now"})), &enrolled).contains("Unknown"));
+        for bad in ["kordlet/Fix", "codex/kordlet/run-2", "main", "kordlet/a--b"] {
+            let text = refused(&pr("develop", json!({"publication_branch": bad})), &enrolled);
+            assert!(text.contains("source branch"), "{bad}: {text}");
+        }
+        // A merge step keeps its merge branches, and may name its readable branch too.
+        let merging = enforce(
+            &job(&head, &base, "main", json!({"publication_branch": "kordlet/fix-it"})),
+            &local(),
+        )
+        .expect("ok");
+        assert!(!merging.pull_request_only);
+        assert_eq!(merging.source_branch(&json!({"run_id": "run-1"})), "kordlet/fix-it");
+        let plain = enforce(&job(&head, &base, "main", json!({})), &local()).expect("ok");
+        assert_eq!(plain.source_branch(&json!({"run_id": "run-1"})), "codex/kordlet/run-1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pull_request_only_step_opens_the_named_branch_and_reports_it_unmerged() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spec = RepoSpec {
+            name: "demo".into(),
+            branch: "main".into(),
+            files: [("a.txt".to_string(), "one".to_string())].into(),
+            commits: Vec::new(),
+        };
+        let repo = FixtureRepo::create(dir.path(), &spec).expect("fixture repository");
+        let base = repo.head().to_string();
+        std::fs::write(repo.path().join("b.txt"), "two").expect("write");
+        vcs(repo.path(), &["add", "-A"]);
+        vcs(repo.path(), &["commit", "-q", "-m", "change"]);
+        let head = vcs(repo.path(), &["rev-parse", "HEAD"]);
+        let evidence = dir.path().join("evidence");
+        std::fs::create_dir_all(&evidence).expect("evidence");
+        let model = json!({"default_branch": "main", "bare": repo.origin(), "pulls": [],
+            "branches": {"main": {"sha": base, "protected": false}}});
+        let forge =
+            ForgeServer::start(&dir.path().join("forge"), &json!({"repos": {REPO: model}})).expect("forge starts");
+        let host = TestHost {
+            checkout: repo.path().to_path_buf(),
+            origin: repo.origin().to_path_buf(),
+            evidence,
+            gh: forge.gh().to_path_buf(),
+        };
+        let mut spec = job(
+            &head,
+            &base,
+            "main",
+            json!({"publish_mode": "pull_request_only", "publication_branch": "kordlet/add-b"}),
+        );
+        spec["project_config"]["source_sync"] = json!({"branches": ["main"], "default_branch": "main"});
+        let opened = execute(&host, &Job::from_claim(spec).expect("a claimed job"), &|_, _| {});
+        assert!(opened.ok, "{}", opened.summary);
+        assert_eq!(
+            opened.summary,
+            "Pull request #1 opened from kordlet/add-b into main; nothing was merged."
+        );
+        let proof = &opened.extra["data"]["merge"];
+        assert_eq!(
+            (
+                proof["pull_request_opened"].clone(),
+                proof["merged"].clone(),
+                proof["verified_via"].clone()
+            ),
+            (json!(true), json!(false), json!("github_api"))
+        );
+        assert_eq!(
+            (
+                proof["source_branch"].clone(),
+                proof["target_branch"].clone(),
+                proof["pr_number"].clone()
+            ),
+            (json!("kordlet/add-b"), json!("main"), json!(1))
+        );
+        assert_eq!(vcs(repo.origin(), &["rev-parse", "refs/heads/kordlet/add-b"]), head);
+        assert_eq!(
+            vcs(repo.origin(), &["rev-parse", "refs/heads/main"]),
+            base,
+            "nothing was merged"
+        );
     }
 
     #[cfg(unix)]

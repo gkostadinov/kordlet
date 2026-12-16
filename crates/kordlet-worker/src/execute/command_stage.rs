@@ -1013,12 +1013,15 @@ pub fn destination_moved(
     }
     let empty = json!({});
     let workspace = job.get("workspace").filter(|w| !w.is_null()).unwrap_or(&empty);
-    let source = format!(
-        "codex/kordlet/{}",
-        job.get("run_id")
-            .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
-            .unwrap_or_else(|| "None".into())
-    );
+    let run_id = job
+        .get("run_id")
+        .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+        .unwrap_or_else(|| "None".into());
+    // PR-BRANCH-NAME-01: the run's readable source branch, when the controller named a valid one.
+    let source = match job.get("publication_branch").and_then(Value::as_str) {
+        Some(name) if kordlet_targets::forge::merge::source_branch_ok(name, &run_id) => name.to_string(),
+        _ => format!("codex/kordlet/{run_id}"),
+    };
     let target = job.get("target_branch");
     let Ok(recorded) = std::fs::read(&receipt)
         .map_err(|_| ())

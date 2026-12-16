@@ -54,6 +54,62 @@ class MergeHelperTests(unittest.TestCase):
             raise AssertionError("direct publication touches no pull request: " + suffix)
         return command, api, pushed
 
+    def test_a_pull_request_only_publication_opens_the_named_branch_and_merges_nothing(self):
+        # EMPTY-TARGET-PR-01 and PR-BRANCH-NAME-01: a task without a target branch gets a pull request from its own
+        # readable branch; nothing is merged and the destination's protection is not required.
+        self.env.update(KORDLET_PUBLISH_MODE="pull_request_only", KORDLET_SOURCE_BRANCH="kordlet/fix-the-parser")
+        self.branch = {"protected": False, "commit": {"sha": self.base}}
+        self.pr = {"number": 12, "state": "open", "merged": False, "head": {"sha": self.head, "ref": "kordlet/fix-the-parser"},
+                   "base": {"ref": "main"}}
+        created = []
+        def api(suffix, body=None, method=None):
+            if suffix == "/pulls":
+                created.append(body)
+            if suffix.endswith("/merge") or suffix.endswith("/protection"):
+                raise AssertionError("a pull-request-only publication never merges or reads protection: " + suffix)
+            return self.api(suffix, body, method)
+        with patch("scripts.merge_github_pr.run", side_effect=self.command):
+            adapter = self.adapter()
+            with patch.object(adapter, "api", side_effect=api):
+                receipt = adapter.publish()
+        self.assertEqual(receipt, {"pull_request_opened": True, "merged": False, "method": "pull_request_only", "target_branch": "main",
+                                   "head": self.head, "source_branch": "kordlet/fix-the-parser", "pr_number": 12,
+                                   "pr_url": "https://github.com/owner/repo/pull/12"})
+        self.assertEqual(created[0]["head"], "kordlet/fix-the-parser")
+        self.assertIn("merged nothing", created[0]["body"])
+        pushes = [argv for argv in self.calls if "push" in argv]
+        self.assertEqual(pushes[0][-1], self.head + ":refs/heads/kordlet/fix-the-parser")
+        self.assertFalse(any(arg.startswith("--force") and not arg.startswith("--force-with-lease") for arg in pushes[0]))
+        self.assertEqual(json.loads((Path(self.temp.name) / "merge-result.json").read_text()), receipt)
+        # A pull request that is no longer open is not reported as opened.
+        self.pr["state"] = "closed"
+        with patch("scripts.merge_github_pr.run", side_effect=self.command):
+            adapter = self.adapter()
+            with patch.object(adapter, "api", side_effect=lambda suffix, body=None, method=None:
+                              [self.pr] if suffix.startswith("/pulls?") else api(suffix, body, method)), \
+                    self.assertRaisesRegex(MergeBlocked, "not open"):
+                adapter.publish()
+
+    def test_the_source_branch_is_the_named_one_or_the_run_branch(self):
+        with patch("scripts.merge_github_pr.run", side_effect=self.command):
+            self.assertEqual(self.adapter().source, "codex/kordlet/run-fixture")
+            self.assertFalse(self.adapter().pull_request_only)
+            for name in ("kordlet/add-csv-export-2", "codex/kordlet/run-fixture"):
+                self.env["KORDLET_SOURCE_BRANCH"] = name
+                self.assertEqual(self.adapter().source, name)
+            for bad in ("kordlet/Fix", "kordlet/a--b", "kordlet/a/b", "codex/kordlet/other", "main", "kordlet/" + "a" * 57):
+                self.env["KORDLET_SOURCE_BRANCH"] = bad
+                with self.assertRaisesRegex(MergeBlocked, "source branch"):
+                    self.adapter()
+            self.env.pop("KORDLET_SOURCE_BRANCH")
+            self.env["KORDLET_PUBLISH_MODE"] = "merge_now"
+            with self.assertRaisesRegex(MergeBlocked, "Unknown publication mode"):
+                self.adapter()
+            self.env.update(KORDLET_PUBLISH_MODE="pull_request_only", KORDLET_TARGET_BRANCH="main",
+                            KORDLET_MERGE_METHOD="direct", KORDLET_DEFAULT_BRANCH="trunk")
+            with self.assertRaises(MergeBlocked):
+                self.adapter()
+
     def test_a_non_default_branch_takes_the_tested_head_directly_without_a_pull_request(self):
         # Owner rule (2026-10-29): only main merges through a PR; release branches take the verified result directly.
         command, api, pushed = self.direct()

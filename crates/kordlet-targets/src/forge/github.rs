@@ -28,8 +28,8 @@ use super::ci_diag::{
     log_windows, safe_excerpt, take_chars,
 };
 use super::merge::{
-    CI_FAILED_RECEIPT, Evidence, MOVED_RECEIPT, MergeReceipt, MergeSpec, PROGRESS_RECEIPT, PendingPublication,
-    Publication, PublishOptions, RESULT_RECEIPT, repo_ok,
+    CI_FAILED_RECEIPT, Evidence, MOVED_RECEIPT, MergeReceipt, MergeSpec, PROGRESS_RECEIPT, PULL_REQUEST_ONLY,
+    PendingPublication, Publication, PublishOptions, PullRequestReceipt, RESULT_RECEIPT, repo_ok,
 };
 use crate::worktree::checkout::is_revision;
 
@@ -401,7 +401,8 @@ pub trait Forge {
     fn ci_failed(&self, number: u64, checks: &[Value]) -> Result<CiFailure, MergeBlocked>;
     /// Fast-forwards the destination to the tested head, with no pull request, never forced.
     fn push_direct(&self, tree: &str) -> Result<MergeReceipt, MergeBlocked>;
-    /// Publishes the tested head: directly for an enrolled non-default branch, otherwise through its exact pull request.
+    /// Publishes the tested head: directly for an enrolled non-default branch, otherwise through its exact pull request;
+    /// a pull-request-only request (EMPTY-TARGET-PR-01) opens that pull request and merges nothing.
     fn publish(&self, options: PublishOptions) -> Result<Publication, MergeBlocked>;
 }
 
@@ -827,29 +828,17 @@ impl Forge for GitHubForge {
         if spec.direct {
             return self.push_direct(&tree).map(Publication::Merged);
         }
-        let existing = match spec.expected_pr {
-            Some(expected) => {
-                let recorded = self.api(&format!("/pulls/{expected}"))?;
-                self.checked_pr(expected, &recorded)?;
-                Value::Array(vec![recorded])
-            }
-            None => {
-                let owner = spec.repo.split('/').next().unwrap_or_default();
-                let query = format!(
-                    "state=all&head={}&base={}",
-                    quote_plus(&format!("{owner}:{}", spec.source)),
-                    quote_plus(&spec.target)
-                );
-                self.api(&format!("/pulls?{query}"))?
-            }
-        };
+        let existing = self.existing_pull_request()?;
+        if spec.pull_request_only {
+            return self.open_only(existing).map(Publication::Opened);
+        }
         let list = match existing.as_array() {
             Some(list) if list.len() <= 1 => list,
             _ => return Err(blocked("Ambiguous prior PR; inspect before retrying")),
         };
         let pr = match list.first() {
             Some(pr) => pr.clone(),
-            None => self.open_pull_request()?,
+            None => self.open_pull_request(true)?,
         };
         let number = match pr.get("number").and_then(Value::as_u64) {
             Some(n) if n > 0 => n,
@@ -1030,9 +1019,72 @@ impl GitHubForge {
 
     /// Pushes the tested head to the publication branch (create-only; an occupied branch is inspected, never
     /// overwritten) and opens the pull request.
-    fn open_pull_request(&self) -> Result<Value, MergeBlocked> {
+    /// The pull request a publication already has: the recorded one, else every pull request of the source branch
+    /// into the destination, in any state.
+    fn existing_pull_request(&self) -> Result<Value, MergeBlocked> {
         let spec = &self.spec;
-        self.checked_target(true, true)?;
+        match spec.expected_pr {
+            Some(expected) => {
+                let recorded = self.api(&format!("/pulls/{expected}"))?;
+                self.checked_pr(expected, &recorded)?;
+                Ok(Value::Array(vec![recorded]))
+            }
+            None => {
+                let owner = spec.repo.split('/').next().unwrap_or_default();
+                let query = format!(
+                    "state=all&head={}&base={}",
+                    quote_plus(&format!("{owner}:{}", spec.source)),
+                    quote_plus(&spec.target)
+                );
+                self.api(&format!("/pulls?{query}"))
+            }
+        }
+    }
+
+    /// EMPTY-TARGET-PR-01: pushes the tested head to the source branch, opens its pull request into the destination
+    /// (or finds the one already open) and merges nothing. Nothing merges, so the destination's protection is not
+    /// required; it must still be the tested base, as for a merge. GitHub's answer is re-read before the receipt.
+    fn open_only(&self, existing: Value) -> Result<PullRequestReceipt, MergeBlocked> {
+        let spec = &self.spec;
+        let pr = match existing.as_array().map(Vec::as_slice) {
+            Some([]) => self.open_pull_request(false)?,
+            Some([pr]) => pr.clone(),
+            _ => return Err(blocked("Ambiguous prior PR; inspect before retrying")),
+        };
+        let number = match pr.get("number").and_then(Value::as_u64) {
+            Some(n) if n > 0 => n,
+            _ => return Err(blocked("Missing pull request identity")),
+        };
+        self.progress(json!({"head": spec.head, "pr_number": number, "phase": "pr_created"}))?;
+        let row = self.api(&format!("/pulls/{number}"))?;
+        self.checked_pr(number, &row)?;
+        if !is_false(at(&row, &["merged"]))
+            || text_at(&row, &["state"]) != Some("open")
+            || text_at(&row, &["head", "ref"]) != Some(spec.source.as_str())
+            || !self.same_repository(&row)
+        {
+            return Err(blocked(
+                "The pull request is not open from the exact tested head; inspect publication",
+            ));
+        }
+        let receipt = PullRequestReceipt {
+            pull_request_opened: true,
+            merged: false,
+            method: PULL_REQUEST_ONLY.into(),
+            target_branch: spec.target.clone(),
+            head: spec.head.clone(),
+            source_branch: spec.source.clone(),
+            pr_number: number,
+            pr_url: spec.pr_url(number),
+        };
+        self.evidence.write(RESULT_RECEIPT, &receipt.to_v1())?;
+        self.evidence.clear_pending();
+        Ok(receipt)
+    }
+
+    fn open_pull_request(&self, protection: bool) -> Result<Value, MergeBlocked> {
+        let spec = &self.spec;
+        self.checked_target(true, protection)?;
         let refspec = format!("{}:refs/heads/{}", spec.head, spec.source);
         let lease = format!("refs/heads/{}:", spec.source);
         if self.gh.push(&spec.repo, &refspec, Some(&lease)).is_err() {
@@ -1042,13 +1094,23 @@ impl GitHubForge {
             }
         }
         self.progress(json!({"head": spec.head, "source_branch": spec.source, "phase": "pushed"}))?;
-        let body = format!(
-            "{title}.\n\nThe implementation was integrated into {target} and passed the enrolled verification commands and independent review.\n\nVerified head: {head}.\nKordlet run: {run}",
-            title = spec.title,
-            target = spec.target,
-            head = spec.head,
-            run = spec.run_id
-        );
+        let body = if spec.pull_request_only {
+            format!(
+                "{title}.\n\nThe implementation was integrated with {target} and passed the enrolled verification commands and independent review. Kordlet opened this pull request and merged nothing: review and merge it here.\n\nVerified head: {head}.\nKordlet run: {run}",
+                title = spec.title,
+                target = spec.target,
+                head = spec.head,
+                run = spec.run_id
+            )
+        } else {
+            format!(
+                "{title}.\n\nThe implementation was integrated into {target} and passed the enrolled verification commands and independent review.\n\nVerified head: {head}.\nKordlet run: {run}",
+                title = spec.title,
+                target = spec.target,
+                head = spec.head,
+                run = spec.run_id
+            )
+        };
         self.gh.api(
             &spec.repo,
             "/pulls",
@@ -1160,6 +1222,41 @@ impl GitHubReader {
         }
         Ok(
             json!({"merged": true, "target_branch": target, "head": tested, "method": "direct_push", "merge_commit": tested}),
+        )
+    }
+
+    /// EMPTY-TARGET-PR-01: the pull request is open and unmerged, from the exact tested head on `source` of this
+    /// repository into the requested branch.
+    pub fn opened_pull_request(
+        &self,
+        number: u64,
+        target: &str,
+        tested: &str,
+        source: &str,
+    ) -> Result<Value, ReadError> {
+        if number == 0 {
+            return Err(unavailable("Invalid pull request number"));
+        }
+        let row = self.read(&format!("/pulls/{number}"))?;
+        let same_repo = ["head", "base"]
+            .iter()
+            .all(|side| text_at(&row, &[side, "repo", "full_name"]).is_some_and(|n| eq_ci(n, &self.repo)));
+        if !is_false(at(&row, &["merged"]))
+            || text_at(&row, &["state"]) != Some("open")
+            || row.get("number").and_then(Value::as_u64) != Some(number)
+            || text_at(&row, &["base", "ref"]) != Some(target)
+            || text_at(&row, &["head", "sha"]) != Some(tested)
+            || text_at(&row, &["head", "ref"]) != Some(source)
+            || !same_repo
+        {
+            return Err(unavailable(
+                "Pull request is not open from the exact tested head into the requested branch",
+            ));
+        }
+        Ok(
+            json!({"pull_request_opened": true, "merged": false, "method": PULL_REQUEST_ONLY, "target_branch": target,
+                  "head": tested, "source_branch": source, "pr_number": number,
+                  "pr_url": format!("https://github.com/{}/pull/{number}", self.repo)}),
         )
     }
 
@@ -1352,6 +1449,92 @@ mod tests {
             rig.reader().merged_pull_request(1, "main", &rig.base).is_err(),
             "another head is not the merged one"
         );
+    }
+
+    // EMPTY-TARGET-PR-01 and PR-BRANCH-NAME-01: a pull-request-only publication pushes the tested head to the run's
+    // named branch, opens its pull request (or finds the open one) and merges nothing, whatever the destination's
+    // protection; GitHub's read-back names the exact branch, head and destination. A moved destination still stops it
+    // before anything is pushed.
+    #[test]
+    fn a_pull_request_only_publication_opens_the_named_branch_and_merges_nothing() {
+        let opened = rig(|model, _, _| {
+            model["branches"]["main"]["protection"]["enforce_admins"] = json!({"enabled": false});
+        });
+        let only = [
+            ("KORDLET_PUBLISH_MODE", "pull_request_only"),
+            ("KORDLET_SOURCE_BRANCH", "kordlet/add-b"),
+        ];
+        let Publication::Opened(receipt) = opened
+            .forge_with(&only, Arc::default())
+            .publish(PublishOptions::default())
+            .expect("opens")
+        else {
+            panic!("expected an opened pull request");
+        };
+        assert_eq!(
+            (receipt.pr_number, receipt.source_branch.as_str(), receipt.merged),
+            (1, "kordlet/add-b", false)
+        );
+        assert_eq!(receipt.pr_url, "https://github.com/acme/demo/pull/1");
+        assert_eq!(opened.bare_branch("kordlet/add-b"), opened.head);
+        assert_eq!(opened.bare_branch("main"), opened.base, "nothing was merged");
+        assert!(!opened.bare_has("codex/kordlet/run-1"));
+        assert_eq!(opened.mutations(), vec!["POST /repos/acme/demo/pulls"]);
+        let written = opened.receipt(RESULT_RECEIPT).expect("receipt");
+        assert_eq!(
+            (written["pull_request_opened"].clone(), written["merged"].clone()),
+            (json!(true), json!(false))
+        );
+        let confirmed = opened
+            .reader()
+            .opened_pull_request(1, "main", &opened.head, "kordlet/add-b")
+            .expect("reads back");
+        assert_eq!(confirmed["source_branch"], "kordlet/add-b");
+        assert!(
+            opened
+                .reader()
+                .opened_pull_request(1, "main", &opened.head, "codex/kordlet/run-1")
+                .is_err()
+        );
+        assert!(
+            opened
+                .reader()
+                .opened_pull_request(1, "main", &opened.base, "kordlet/add-b")
+                .is_err()
+        );
+        assert!(
+            opened
+                .reader()
+                .opened_pull_request(1, "release", &opened.head, "kordlet/add-b")
+                .is_err()
+        );
+        // Again: the open pull request is found and no other is opened.
+        let Publication::Opened(again) = opened
+            .forge_with(&only, Arc::default())
+            .publish(PublishOptions::default())
+            .expect("finds it")
+        else {
+            panic!("expected an opened pull request");
+        };
+        assert_eq!(again.pr_number, 1);
+        assert_eq!(opened.mutations(), vec!["POST /repos/acme/demo/pulls"]);
+
+        let mut moved = rig(|_, _, _| {});
+        let files = [("c.txt".to_string(), "3".to_string())].into();
+        moved
+            .repo
+            .advance_destination(None, &files, "newer")
+            .expect("destination moves");
+        let error = moved
+            .forge_with(&only, Arc::default())
+            .publish(PublishOptions::default())
+            .expect_err("moved");
+        assert!(error.0.starts_with("Destination changed"), "{error}");
+        assert_eq!(
+            moved.receipt(MOVED_RECEIPT).expect("recorded")["source_branch"],
+            "kordlet/add-b"
+        );
+        assert!(moved.mutations().is_empty() && !moved.bare_has("kordlet/add-b"));
     }
 
     #[test]

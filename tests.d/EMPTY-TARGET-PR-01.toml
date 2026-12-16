@@ -7,3 +7,5 @@ package = "EMPTY-TARGET-PR-01"
 
 [added]
 kordlet-domain = 5
+kordlet-targets = 1
+kordlet-worker = 2

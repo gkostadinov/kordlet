@@ -30,6 +30,36 @@ pub const MOVED_RECEIPT: &str = "merge-destination-moved.json";
 /// How far a publication got.
 pub const PROGRESS_RECEIPT: &str = "merge-progress.json";
 
+/// EMPTY-TARGET-PR-01: the variable that asks for a publication that only opens a pull request.
+pub const PUBLISH_MODE_ENV: &str = "KORDLET_PUBLISH_MODE";
+/// Its one value.
+pub const PULL_REQUEST_ONLY: &str = "pull_request_only";
+/// PR-BRANCH-NAME-01: the variable that names the publication's source branch.
+pub const SOURCE_BRANCH_ENV: &str = "KORDLET_SOURCE_BRANCH";
+/// The source branch of a run that stores no readable name.
+pub const RUN_SOURCE_PREFIX: &str = "codex/kordlet/";
+/// The prefix of a run's readable source branch.
+pub const READABLE_SOURCE_PREFIX: &str = "kordlet/";
+
+/// PR-BRANCH-NAME-01: a source branch a publication may push: the run's own `codex/kordlet/<run id>`, or a readable
+/// `kordlet/` name of lowercase ASCII words joined by `-` (at most 64 characters), as the controller stores it.
+pub fn source_branch_ok(name: &str, run_id: &str) -> bool {
+    if name == format!("{RUN_SOURCE_PREFIX}{run_id}") {
+        return true;
+    }
+    let Some(slug) = name.strip_prefix(READABLE_SOURCE_PREFIX) else {
+        return false;
+    };
+    name.len() <= 64
+        && !slug.is_empty()
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && !slug.contains("--")
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// The repository name rule: `owner/name`, no `.` or `..` part.
 pub fn repo_ok(repo: &str) -> bool {
     let part_ok = |p: &str| {
@@ -62,8 +92,12 @@ pub struct MergeSpec {
     /// Push the tested head straight to a non-default enrolled branch.
     pub direct: bool,
     pub default_branch: String,
-    /// `codex/kordlet/<run id>`: the only source branch a publication uses.
+    /// The source branch of the publication: the run's readable `kordlet/<words>` name when the worker passes it
+    /// (`KORDLET_SOURCE_BRANCH`, PR-BRANCH-NAME-01), else `codex/kordlet/<run id>`.
     pub source: String,
+    /// EMPTY-TARGET-PR-01: push the tested head to `source` and open (or find) its pull request into `target`, and
+    /// merge nothing (`KORDLET_PUBLISH_MODE=pull_request_only`).
+    pub pull_request_only: bool,
     pub evidence: PathBuf,
     /// Require strict protection on the destination (`--allow-unprotected` turns it off).
     pub require_protection: bool,
@@ -106,6 +140,16 @@ impl MergeSpec {
                 "The default branch and known pull requests are merged only through a pull request",
             ));
         }
+        let pull_request_only = match get(PUBLISH_MODE_ENV).as_str() {
+            "" => false,
+            PULL_REQUEST_ONLY => true,
+            _ => return Err(blocked("Unknown publication mode")),
+        };
+        if pull_request_only && direct {
+            return Err(blocked(
+                "A pull-request-only publication never pushes to its destination",
+            ));
+        }
         if !repo_ok(&repo) {
             return Err(blocked("A trusted GitHub repository is required"));
         }
@@ -123,6 +167,14 @@ impl MergeSpec {
         if target.is_empty() {
             return Err(blocked("Invalid enrolled destination branch"));
         }
+        let source = match get(SOURCE_BRANCH_ENV).as_str() {
+            "" => format!("{RUN_SOURCE_PREFIX}{run_id}"),
+            name if source_branch_ok(name, &run_id) => name.to_string(),
+            _ => return Err(blocked("Invalid publication source branch")),
+        };
+        if source == target {
+            return Err(blocked("Invalid publication source branch"));
+        }
         let evidence = PathBuf::from(get("KORDLET_EVIDENCE_DIR"));
         let private_dir = evidence.is_absolute()
             && std::fs::symlink_metadata(&evidence).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
@@ -130,7 +182,8 @@ impl MergeSpec {
             return Err(blocked("A private worker evidence directory is required"));
         }
         Ok(MergeSpec {
-            source: format!("codex/kordlet/{run_id}"),
+            source,
+            pull_request_only,
             repo,
             head,
             base,
@@ -232,6 +285,27 @@ impl MergeReceipt {
     }
 }
 
+/// EMPTY-TARGET-PR-01: the proof of a publication that only opened a pull request: GitHub holds an open, unmerged pull
+/// request of the source branch at the tested head into the destination, and nothing was merged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestReceipt {
+    pub pull_request_opened: bool,
+    pub merged: bool,
+    pub method: String,
+    pub target_branch: String,
+    pub head: String,
+    pub source_branch: String,
+    pub pr_number: u64,
+    pub pr_url: String,
+}
+
+impl PullRequestReceipt {
+    /// The receipt the worker reports (`merge-result.json`).
+    pub fn to_v1(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
 /// An exact open pull request that waits for its normal checks or reviews (`merge-pending.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPublication {
@@ -249,6 +323,8 @@ pub enum Publication {
     /// The dry run checked the destination and changed nothing.
     DryRun(Value),
     Merged(MergeReceipt),
+    /// EMPTY-TARGET-PR-01: the pull request is open and nothing was merged.
+    Opened(PullRequestReceipt),
     Pending(PendingPublication),
     CiFailed(CiFailure),
 }
@@ -311,6 +387,75 @@ pub(crate) mod tests {
             bad.insert(key.to_string(), value.to_string());
             assert!(MergeSpec::from_env(&bad, true).is_err(), "{key}={value} was accepted");
         }
+    }
+
+    // PR-BRANCH-NAME-01 and EMPTY-TARGET-PR-01: the worker names the source branch and asks for a pull request only;
+    // anything else it might pass is refused before anything is pushed.
+    #[test]
+    fn a_request_names_its_source_branch_and_may_only_open_a_pull_request() {
+        let dir = tempfile::tempdir().expect("dir");
+        let with = |pairs: &[(&str, &str)]| {
+            let mut env = env(dir.path());
+            for (k, v) in pairs {
+                env.insert(k.to_string(), v.to_string());
+            }
+            MergeSpec::from_env(&env, true)
+        };
+        let spec = with(&[]).expect("valid");
+        assert!(!spec.pull_request_only);
+        let named = with(&[
+            (SOURCE_BRANCH_ENV, "kordlet/fix-the-parser-2"),
+            (PUBLISH_MODE_ENV, PULL_REQUEST_ONLY),
+        ])
+        .expect("valid");
+        assert_eq!(named.source, "kordlet/fix-the-parser-2");
+        assert!(named.pull_request_only);
+        assert_eq!(
+            with(&[(SOURCE_BRANCH_ENV, "codex/kordlet/run-1")])
+                .expect("valid")
+                .source,
+            "codex/kordlet/run-1"
+        );
+        for bad in [
+            "codex/kordlet/run-2",
+            "kordlet/Fix",
+            "kordlet/fix--it",
+            "kordlet/fix/it",
+            "kordlet/-fix",
+            "main",
+            "refs/heads/kordlet/fix",
+        ] {
+            assert!(with(&[(SOURCE_BRANCH_ENV, bad)]).is_err(), "{bad}");
+        }
+        assert!(with(&[(PUBLISH_MODE_ENV, "merge")]).is_err());
+        assert!(
+            with(&[
+                (PUBLISH_MODE_ENV, PULL_REQUEST_ONLY),
+                ("KORDLET_MERGE_METHOD", "direct"),
+                ("KORDLET_DEFAULT_BRANCH", "trunk")
+            ])
+            .is_err()
+        );
+        let receipt = PullRequestReceipt {
+            pull_request_opened: true,
+            merged: false,
+            method: PULL_REQUEST_ONLY.into(),
+            target_branch: "main".into(),
+            head: HEAD.into(),
+            source_branch: "kordlet/fix".into(),
+            pr_number: 3,
+            pr_url: "https://github.com/acme/demo/pull/3".into(),
+        };
+        let v1 = receipt.to_v1();
+        assert_eq!(
+            (
+                v1["pull_request_opened"].clone(),
+                v1["merged"].clone(),
+                v1["method"].clone()
+            ),
+            (json!(true), json!(false), json!("pull_request_only"))
+        );
+        assert_eq!(v1["source_branch"], "kordlet/fix");
     }
 
     #[test]

@@ -5,3 +5,4 @@ package = "PR-BRANCH-NAME-01"
 
 [added]
 kordlet-domain = 3
+kordlet-targets = 1

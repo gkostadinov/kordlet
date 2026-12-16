@@ -118,7 +118,24 @@ class GitHubMerge:
             raise MergeBlocked("Invalid durable run identifier")
         if not self.target or run(["git", "check-ref-format", "--branch", self.target]).decode().strip() != self.target:
             raise MergeBlocked("Invalid enrolled destination branch")
-        self.source = "codex/kordlet/" + self.run_id
+        # EMPTY-TARGET-PR-01: open (or find) the pull request and merge nothing.
+        mode = self.env.get("KORDLET_PUBLISH_MODE", "")
+        if mode not in ("", "pull_request_only"):
+            raise MergeBlocked("Unknown publication mode")
+        self.pull_request_only = mode == "pull_request_only"
+        if self.pull_request_only and self.direct:
+            raise MergeBlocked("A pull-request-only publication never pushes to its destination")
+        # PR-BRANCH-NAME-01: the run's readable source branch when the worker names one, else the run's own branch.
+        run_source = "codex/kordlet/" + self.run_id
+        source = self.env.get("KORDLET_SOURCE_BRANCH", "")
+        if not source:
+            self.source = run_source
+        elif source == run_source or len(source) <= 64 and re.fullmatch(r"kordlet/[a-z0-9]+(?:-[a-z0-9]+)*", source):
+            self.source = source
+        else:
+            raise MergeBlocked("Invalid publication source branch")
+        if self.source == self.target:
+            raise MergeBlocked("Invalid publication source branch")
         self.prefix = "repos/" + self.repo
         self.evidence = Path(self.env.get("KORDLET_EVIDENCE_DIR", ""))
         if not self.evidence.is_absolute() or not self.evidence.is_dir() or self.evidence.is_symlink():
@@ -347,6 +364,50 @@ class GitHubMerge:
         self.receipt("merge-result.json", receipt)
         return receipt
 
+    def open_pull_request(self, protection=True):
+        self.checked_target(unpublished=True, protection=protection)
+        # Fixed repository URL and create-only refspec; never force/update an existing ref.
+        # A push failure may mean the exact branch already exists; inspect it, never overwrite it.
+        try:
+            run(["git", "-c", "credential.interactive=false", "-c", "http.followRedirects=false",
+                 "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+                 "push", "--porcelain", "--force-with-lease=refs/heads/" + self.source + ":",
+                 "https://github.com/" + self.repo + ".git", self.head + ":refs/heads/" + self.source])
+        except MergeBlocked:
+            remote = self.api("/git/ref/heads/" + quote(self.source, safe="/"))
+            if remote.get("object", {}).get("sha") != self.head:
+                raise MergeBlocked("Publication branch is occupied by different source") from None
+        self.receipt("merge-progress.json", {"head": self.head, "source_branch": self.source, "phase": "pushed"})
+        if self.pull_request_only:
+            body = (self.title + ".\n\nThe implementation was integrated with " + self.target +
+                    " and passed the enrolled verification commands and independent review. Kordlet opened this pull request"
+                    " and merged nothing: review and merge it here.\n\nVerified head: " + self.head + ".\nKordlet run: " + self.run_id)
+        else:
+            body = (self.title + ".\n\nThe implementation was integrated into " + self.target +
+                    " and passed the enrolled verification commands and independent review.\n\nVerified head: " + self.head + ".\nKordlet run: " + self.run_id)
+        return self.api("/pulls", {"title": self.title, "body": body, "head": self.source, "base": self.target})
+
+    def open_only(self, existing):
+        """EMPTY-TARGET-PR-01: push the tested head to the source branch, open its pull request (or find the open one) and
+        merge nothing. Nothing merges, so the destination's protection is not required; it must still be the tested base."""
+        pr = existing[0] if existing else self.open_pull_request(protection=False)
+        number = pr.get("number")
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            raise MergeBlocked("Missing pull request identity")
+        self.receipt("merge-progress.json", {"head": self.head, "pr_number": number, "phase": "pr_created"})
+        row = self.api("/pulls/" + str(number))
+        self.checked_pr(number, row)
+        if row.get("merged") is not False or row.get("state") != "open" or row.get("head", {}).get("ref") != self.source:
+            raise MergeBlocked("The pull request is not open from the exact tested head; inspect publication")
+        receipt = {"pull_request_opened": True, "merged": False, "method": "pull_request_only", "target_branch": self.target,
+                   "head": self.head, "source_branch": self.source, "pr_number": number,
+                   "pr_url": "https://github.com/" + self.repo + "/pull/" + str(number)}
+        self.receipt("merge-result.json", receipt)
+        pending = self.evidence / "merge-pending.json"
+        if pending.is_file() and not pending.is_symlink():
+            pending.unlink()
+        return receipt
+
     def publish(self, *, dry_run=False, wait_seconds=600, defer_pending=False):
         if run(["git", "rev-parse", "HEAD"]).decode().strip() != self.head or run(["git", "status", "--porcelain", "--untracked-files=no"]).strip():
             raise MergeBlocked("Working source differs from the exact tested snapshot")
@@ -356,7 +417,6 @@ class GitHubMerge:
             return {"dry_run": True, "repository": self.repo, "target_branch": self.target, "head": self.head, "source_branch": self.source}
         if self.direct:
             return self.push_direct(tree)
-        # Fixed repository URL and create-only refspec; never force/update an existing ref.
         query = urlencode({"state": "all", "head": self.repo.split("/")[0] + ":" + self.source, "base": self.target})
         if self.expected_pr is not None:
             recorded = self.api("/pulls/" + str(self.expected_pr))
@@ -366,25 +426,9 @@ class GitHubMerge:
             existing = self.api("/pulls?" + query)
         if not isinstance(existing, list) or len(existing) > 1:
             raise MergeBlocked("Ambiguous prior PR; inspect before retrying")
-        if existing:
-            pr = existing[0]
-        else:
-            self.checked_target(unpublished=True)
-            # A push failure may mean the exact branch already exists; inspect it, never overwrite it.
-            try:
-                run(["git", "-c", "credential.interactive=false", "-c", "http.followRedirects=false",
-                     "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
-                     "push", "--porcelain", "--force-with-lease=refs/heads/" + self.source + ":",
-                     "https://github.com/" + self.repo + ".git", self.head + ":refs/heads/" + self.source])
-            except MergeBlocked:
-                remote = self.api("/git/ref/heads/" + quote(self.source, safe="/"))
-                if remote.get("object", {}).get("sha") != self.head:
-                    raise MergeBlocked("Publication branch is occupied by different source") from None
-            self.receipt("merge-progress.json", {"head": self.head, "source_branch": self.source, "phase": "pushed"})
-            pr = self.api("/pulls", {"title": self.title,
-                                     "body": self.title + ".\n\nThe implementation was integrated into " + self.target +
-                                     " and passed the enrolled verification commands and independent review.\n\nVerified head: " + self.head + ".\nKordlet run: " + self.run_id,
-                                     "head": self.source, "base": self.target})
+        if self.pull_request_only:
+            return self.open_only(existing)
+        pr = existing[0] if existing else self.open_pull_request()
         number = pr.get("number")
         if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
             raise MergeBlocked("Missing pull request identity")
