@@ -28,6 +28,21 @@ rule = "domain"
 paths = ["mobile/package-lock.json"]
 why = "A generated lock file: registry and funding links of public npm packages, not text anyone here wrote."
 
+[[off]]
+rule = "domain"
+paths = ["conformance/fixtures/recorded/"]
+why = "v1's recorded decisions on generated inputs: random text in which dotted words look like domain names."
+
+[[off]]
+rule = "provider-key"
+paths = ["conformance/fixtures/recorded/"]
+why = "v1's recorded decisions on generated inputs: random text around key prefixes, made to test redaction; no real key."
+
+[[off]]
+rule = "uuid"
+paths = ["conformance/fixtures/recorded/"]
+why = "v1's recorded decisions on generated inputs, with the random identifiers v1 made while answering them."
+
 # Documentation and well-known vendor domains. A domain matches itself and its subdomains. The reserved names
 # (example.*, *.test, *.example, *.invalid, localhost) are always allowed and need no entry.
 [domains]
@@ -108,15 +123,3 @@ rule = "ipv4"
 sha256 = "db808f471ebe3f35aab1cbf6a22955df3f882d6a989a46aba622ab4ffa101fd5"
 path = "mobile/tests/security.test.mjs"
 why = "A private address that the controller URL check must refuse."
-
-[[allow]]
-rule = "domain"
-sha256 = "9215665798f9b0384ca4395829af9d7b3a09b20156d433da2ab7b610ae97652a"
-path = "tests/test_source_sync.py"
-why = "Look-alike hosts that the remote parser must refuse."
-
-[[allow]]
-rule = "domain"
-sha256 = "113819cc4d1975a234b26cefe73ce62fbe4e45913a8e745017481f44bee08bbd"
-path = "tests/test_source_sync.py"
-why = "Look-alike hosts that the remote parser must refuse."
