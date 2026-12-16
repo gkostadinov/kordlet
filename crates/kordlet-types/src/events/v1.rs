@@ -220,6 +220,9 @@ v1_events! {
     BrainstormCommitted => "brainstorm.committed",
     BrainstormDeleted => "brainstorm.deleted",
     BrainstormRestored => "brainstorm.restored",
+    // v2 only (IDEAS-01): a brainstorm's idea changed state or settings: it needs the owner, the owner acted on it,
+    // or a requested pull request auto-merge was asked for or decided.
+    BrainstormIdeaChanged => "brainstorm.idea_changed",
     // Projects and sign-in.
     ProjectCreated => "project.created",
     ProjectUpdated => "project.updated",

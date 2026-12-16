@@ -346,7 +346,10 @@ pub fn merge_reason(
     if text(&project, "merge_policy") == Some("never") {
         return Ok(Some("This project's isolation policy forbids merging".to_string()));
     }
-    if !permission(card, "merge") {
+    // IDEAS-01: a card of an idea merges into the idea's live branch by the owner's commit of the plan, whatever its
+    // own merge permission says (it never reaches the target branch: the idea's pull request does).
+    let idea = text(card, "target_branch").is_some_and(|b| crate::ideas::is_idea_branch(&project, b));
+    if !permission(card, "merge") && !idea {
         return Ok(Some("This card was not authorized for merging".to_string()));
     }
     if !truthy_at(&project, "merge_enabled") || !truthy_at(&project, "merge_commands") {
@@ -375,10 +378,11 @@ pub fn merge_reason(
     if let Some(reason) = verified_reason(view, run) {
         return Ok(Some(reason));
     }
-    let enrolled = project
-        .get("merge_branches")
-        .and_then(Value::as_array)
-        .is_some_and(|list| list.iter().any(|b| Some(b) == card.get("target_branch")));
+    let enrolled = idea
+        || project
+            .get("merge_branches")
+            .and_then(Value::as_array)
+            .is_some_and(|list| list.iter().any(|b| Some(b) == card.get("target_branch")));
     Ok((!enrolled).then(|| "Target branch is outside the project's enrolled merge branches".to_string()))
 }
 

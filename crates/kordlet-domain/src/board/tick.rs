@@ -207,6 +207,8 @@ pub(crate) fn tick_with(seams: &dyn Seams, ctx: &mut Ctx<'_>) -> Decision {
         // it did.
         let _ = pass(seams, &mut work, &public, lane);
     }
+    // IDEAS-01: an idea whose card stopped for good waits for the owner.
+    crate::ideas::watch(&mut work);
     work.finish()
 }
 
@@ -219,7 +221,9 @@ fn pass(seams: &dyn Seams, work: &mut Work<'_, '_>, card: &Doc, lane: &str) -> R
         let project =
             board_card::project_policy(&work.view(), work.ctx.config, text(card, "project").unwrap_or_default())?;
         let action = card.get("completion_action").and_then(Value::as_str).unwrap_or("merge");
-        if action != "verify" && !truthy_at(&project, "auto_merge") {
+        // IDEAS-01: a card of an idea always merges into its idea's branch; the idea's pull request is what waits.
+        let idea = text(card, "target_branch").is_some_and(|b| crate::ideas::is_idea_branch(&project, b));
+        if action != "verify" && !truthy_at(&project, "auto_merge") && !idea {
             return Ok(());
         }
     }

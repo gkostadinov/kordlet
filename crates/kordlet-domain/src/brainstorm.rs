@@ -59,6 +59,7 @@ use kordlet_types::{EntityKind, IdemReceipt, NewEvent, TsUs, new_id, rfc3339};
 use serde_json::{Map, Value, json};
 
 use crate::attention::util::{clip, py_str};
+use crate::board::card::doc_of;
 use crate::command::run::ActionContext;
 use crate::config::{Config, effective_project, effective_projects};
 use crate::engine::{Ctx, Decision, IdemRecord, Rejection, on_top};
@@ -67,6 +68,7 @@ use crate::entities::run::{Run, V1Entity, truthy};
 use crate::entities::step::{self, Step};
 use crate::evidence_q::EvidenceHost;
 use crate::evidence_q::ordered::{Json, Obj};
+use crate::ideas;
 use crate::pipeline::StepOptions;
 use crate::prompts::{BrainstormRoundVars, PromptKey, PromptVars};
 use crate::reply::Reply;
@@ -113,9 +115,31 @@ fn live_slot(part: &str) -> Option<Value> {
     LIVE_SLOT.with(|slot| slot.borrow().as_ref().and_then(|live| live.get(part).cloned()))
 }
 
-/// The first part of a round's prompt (v1 `_queue`), up to the conversation. Typos are v1's, kept for parity.
-pub const ROUND_INSTRUCTIONS: &str = "You are the sole main brain in a brainstorming conversation. Only inspect and reason; never implement, edit source, run tests, merge or deploy. Ask concrete clarification questions when needed and develop an editable task plan. Answer the latest human message. Existing answers remain authoritative unless the human changes them. Do not delegate to agents. Ask at most3 NEW questions per round, only for material ambiguities; suggest defaults from known project settings. A clear idea can have a ready plan without any forced questions. Inspect only bounded relevant source files, never an exhaustive audit. Plan feature work, not the workflow's own implementation/test/review stages unless those stages are themselves the human's requested deliverable. Each task becomes its own card, implemented, tested, reviewed and merged on its own, so make every task a complete change worth shipping by itself. Prefer one task per feature: never split a feature into layers (backend, UI, docs) or steps that wait for each other; the implementing agent runs its own subagents in parallel. No implementation is authorized before the owner explicitly adds the approved plan to To do. The latest_message is complete; context_truncated means earlier descriptions were shortened. Never invent omitted facts. Return ONLY JSON {\"summary\":string,\"questions\":[{\"id\":string,\"prompt\":string,\"type\":\"text|single_choice|multi_choice\",\"required\":boolean,\"options\":[{\"id\":string,\"label\":string,\"description\":string}]}],\"plan\":{\"summary\":string,\"tasks\":[{\"id\":string,\"title\":string,\"prompt\":string,\"depends_on\":[string],\"acceptance_criteria\":[string]}]}|null}. Use at most12 questions and12 tasks. Keep completed clarification questions with stable IDs so their answers remain bound.";
+/// The first part of a round's prompt (v1 `_queue`), up to the conversation, before the plan's task shape. Typos are
+/// v1's, kept for parity. The kit's `brainstorm.md` holds the same text around `{{task_shape}}`.
+pub const ROUND_HEAD: &str = "You are the sole main brain in a brainstorming conversation. Only inspect and reason; never implement, edit source, run tests, merge or deploy. Ask concrete clarification questions when needed and develop an editable task plan. Answer the latest human message. Existing answers remain authoritative unless the human changes them. Do not delegate to agents. Ask at most3 NEW questions per round, only for material ambiguities; suggest defaults from known project settings. A clear idea can have a ready plan without any forced questions. Inspect only bounded relevant source files, never an exhaustive audit. Plan feature work, not the workflow's own implementation/test/review stages unless those stages are themselves the human's requested deliverable. ";
+/// The rest of a round's instructions after the task shape, with the reply's JSON shape.
+pub const ROUND_TAIL: &str = " Prefer one task per feature: never split a feature into layers (backend, UI, docs) or steps that wait for each other; the implementing agent runs its own subagents in parallel. No implementation is authorized before the owner explicitly adds the approved plan to To do. The latest_message is complete; context_truncated means earlier descriptions were shortened. Never invent omitted facts. Return ONLY JSON {\"summary\":string,\"questions\":[{\"id\":string,\"prompt\":string,\"type\":\"text|single_choice|multi_choice\",\"required\":boolean,\"options\":[{\"id\":string,\"label\":string,\"description\":string}]}],\"plan\":{\"summary\":string,\"contracts\":string,\"tasks\":[{\"id\":string,\"title\":string,\"prompt\":string,\"depends_on\":[string],\"acceptance_criteria\":[string]}]}|null}. Use at most12 questions and12 tasks. Keep completed clarification questions with stable IDs so their answers remain bound.";
+/// IDEAS-01: the task shape of a plan whose cards each publish on their own (`publish_mode` `per_card`).
+pub const SHAPE_PER_CARD: &str = "Each task becomes its own card, implemented, tested, reviewed and merged on its own, so make every task a complete change worth shipping by itself. Put the shared data formats, interfaces and file owners the tasks agree on in contracts, or leave it empty.";
+/// IDEAS-01: the task shape of a plan whose cards publish nothing (`publish_mode` `verify`).
+pub const SHAPE_VERIFY: &str = "Each task becomes its own card, implemented, tested and reviewed on its own; nothing is published, so make every task a complete change that can be verified by itself. Put the shared data formats, interfaces and file owners the tasks agree on in contracts, or leave it empty.";
+/// IDEAS-01: the task shape of a plan that becomes one idea (`publish_mode` `idea_branch`).
+pub const SHAPE_IDEA: &str = "All tasks belong to one idea: each task becomes its own card, implemented, tested and reviewed, and its work merges into the idea's shared branch, where the tasks that depend on it start from; when every task is done the whole branch is tested, reviewed and opened as one pull request. A task need not ship on its own, but it must keep the contracts. Write the contracts: the shared data formats, interfaces and file owners the tasks agree on, at most 8000 characters. Plan a separate contracts task, which the others depend on, only when shared code (a common type, schema or module) must exist before the other tasks can start.";
 
+/// The task shape of a draft's publish mode.
+pub fn task_shape(mode: &str) -> &'static str {
+    match mode {
+        crate::ideas::IDEA_MODE => SHAPE_IDEA,
+        crate::ideas::VERIFY => SHAPE_VERIFY,
+        _ => SHAPE_PER_CARD,
+    }
+}
+
+/// A round's instructions with the task shape of `shape`: the text the builtin kit renders before the conversation.
+pub fn round_instructions(shape: &str) -> String {
+    format!("{ROUND_HEAD}{shape}{ROUND_TAIL}")
+}
 /// How v1's `classify_failure` (`swarmhub/recovery.py:75-137`) sorts a failed step, as far as a brainstorm round
 /// reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -566,9 +590,11 @@ pub fn response_schema() -> Value {
             "acceptance_criteria": {"type": "array", "items": text(500, 1), "maxItems": 8}}),
         &["id", "title", "prompt", "depends_on", "acceptance_criteria"],
     );
+    // IDEAS-01: `contracts`, what the tasks agree on (empty when nothing), required as strict outputs need it.
     let plan = obj(
-        json!({"summary": text(2000, 0), "tasks": {"type": "array", "items": task, "minItems": 1, "maxItems": 12}}),
-        &["summary", "tasks"],
+        json!({"summary": text(2000, 0), "contracts": text(crate::ideas::CONTRACTS_LIMIT, 0),
+            "tasks": {"type": "array", "items": task, "minItems": 1, "maxItems": 12}}),
+        &["summary", "contracts", "tasks"],
     );
     obj(
         json!({"summary": text(8000, 1), "questions": {"type": "array", "items": question, "maxItems": 12},
@@ -787,17 +813,29 @@ fn validate_dag(tasks: &[Doc], harness: &str) -> Result<(), String> {
 }
 
 /// v1 `validate_plan(value, harness)`: the normalized plan of a draft, or the `ValueError` text.
+///
+/// IDEAS-01: a plan may carry `contracts`, the shared data formats, interfaces and file owners its tasks agree on,
+/// at most 8,000 characters; the normalized plan keeps it only when it is not empty.
 pub fn validate_plan(value: &Value, harness: &str) -> Result<Value, String> {
     let Some(map) = value.as_object() else {
         return plan_error("Brainstorm plan requires summary and tasks");
     };
-    if map.keys().any(|k| k != "summary" && k != "tasks") {
+    if map
+        .keys()
+        .any(|k| !matches!(k.as_str(), "summary" | "tasks" | "contracts"))
+    {
         return plan_error("Brainstorm plan requires summary and tasks");
     }
     let summary = bounded_text(
         Some(map.get("summary").unwrap_or(&json!(""))),
         "plan summary",
         2000,
+        true,
+    )?;
+    let contracts = bounded_text(
+        Some(map.get("contracts").unwrap_or(&json!(""))),
+        "plan contracts",
+        crate::ideas::CONTRACTS_LIMIT,
         true,
     )?;
     let Some(tasks) = map
@@ -857,7 +895,11 @@ pub fn validate_plan(value: &Value, harness: &str) -> Result<Value, String> {
         })
         .collect();
     validate_dag(&with_harness, harness)?;
-    let plan = json!({"summary": summary, "tasks": result});
+    let plan = if contracts.trim().is_empty() {
+        json!({"summary": summary, "tasks": result})
+    } else {
+        json!({"summary": summary, "contracts": contracts, "tasks": result})
+    };
     if Json::from(&plan).dumps(false).chars().count() > 60000 {
         return plan_error("Brainstorm plan is too large");
     }
@@ -1313,6 +1355,19 @@ pub fn public(host: &dyn Host, view: &dyn View, config: &Config, now: TsUs, draf
     }
     if s(draft, "status") == "committed" {
         followup_projection(host, view, config, now, draft, &mut result);
+    }
+    // IDEAS-01: the publish mode and idea settings in force, a request that waits for the owner, and the idea.
+    let policy = effective_project(view, config, s(draft, "project"))
+        .map(|p| p.to_v1())
+        .unwrap_or(Value::Null);
+    result.insert("publish_mode".into(), json!(publish_mode(view, config, draft)));
+    result.insert("pr_auto_merge".into(), json!(draft_pr_auto_merge(&policy, draft)));
+    result.insert("subagents".into(), json!(draft_subagents(&policy, draft)));
+    if let Some(pending) = draft.get(ideas::PENDING_KEY).filter(|p| p.is_object()) {
+        result.insert(ideas::PENDING_KEY.into(), pending.clone());
+    }
+    if let Some(idea) = ideas::idea_of(draft) {
+        result.insert(ideas::IDEA_KEY.into(), idea_view(view, idea));
     }
     let public = Value::Object(result.clone());
     let attention = crate::attention::for_draft(view, &public).unwrap_or(Value::Null);
@@ -1800,6 +1855,12 @@ fn ordered_plan(plan: &Value) -> Json {
     }
     let mut out = Obj::new();
     out.set("summary", plan.get("summary").map_or(Json::Null, Json::from));
+    if let Some(contracts) = plan
+        .get("contracts")
+        .filter(|c| c.as_str().is_some_and(|c| !c.is_empty()))
+    {
+        out.set("contracts", Json::from(contracts));
+    }
     let tasks: Vec<Json> = plan
         .get("tasks")
         .and_then(Value::as_array)
@@ -1916,17 +1977,17 @@ fn queue_round(
         .first()
         .map(|m| py_str(m.get("text")))
         .unwrap_or_default();
+    let mode = publish_mode(ctx.view, ctx.config, draft);
     let vars = PromptVars::BrainstormRound(BrainstormRoundVars {
         idea,
         conversation,
         // `PlanDedupe`: the brain searches the destination for the same feature first (empty with the flag off).
-        instructions: format!(
-            "{ROUND_INSTRUCTIONS}{}",
-            crate::dedupe::note(
-                ctx.flags.on(kordlet_types::Flag::PlanDedupe),
-                crate::dedupe::BRAINSTORM_NOTE
-            )
-        ),
+        instructions: crate::dedupe::note(
+            ctx.flags.on(kordlet_types::Flag::PlanDedupe),
+            crate::dedupe::BRAINSTORM_NOTE,
+        )
+        .to_string(),
+        task_shape: task_shape(mode).to_string(),
     });
     // From the kit the run's card runs on, on the brain's executor (P7-01, P7-07); the claim records it.
     let (prompt, kit_executor) = match run.to_v1().as_object() {
@@ -1986,7 +2047,6 @@ pub fn create_with(
     body: &Doc,
     context: &ActionContext,
 ) -> Result<Decision, Rejection> {
-    let _ = context;
     keys_within(
         body,
         &[
@@ -1997,6 +2057,9 @@ pub fn create_with(
             "target_branch",
             "autopilot",
             "ci_autofix",
+            "publish_mode",
+            "pr_auto_merge",
+            "subagents",
             "idempotency_key",
         ],
         "Unsupported brainstorm fields",
@@ -2034,6 +2097,9 @@ pub fn create_with(
         _ => None,
     };
     check_source_branch(&settings, target.as_deref())?;
+    // IDEAS-01: the publish mode and idea settings; each absent one follows the project's.
+    let mut chosen = Doc::new();
+    let asked = idea_settings(&settings, body, &mut chosen, context.owner)?;
     let request = request(ctx.view, "create", &project, body)?;
     if let Some(prior) = request.prior.clone() {
         return Ok(replayed(prior));
@@ -2072,6 +2138,7 @@ pub fn create_with(
     ] {
         draft.insert(key.to_string(), value);
     }
+    draft.extend(chosen);
     let run_doc = json!({"id": run_id, "project": project, "kind": "brainstorm", "execution_mode": "brainstorm",
         "brainstorm_id": draft_id, "status": "brainstorming", "idea": idea, "brain_harness": harness, "cycle": 0,
         "base_commit": null, "target_branch": target, "terminal_permissions": {"merge": false, "deploy": false},
@@ -2090,6 +2157,7 @@ pub fn create_with(
         queue_round(host, ctx, &mut draft, &run, &mut queued)
     })?;
     events.extend(queued);
+    let approval = settle_auto_merge(ctx, &mut events, &mut draft, asked, &context.actor)?;
     put_draft(&mut events, None, &mut draft, now);
     events.extend(v1(
         "brainstorm.created",
@@ -2097,6 +2165,7 @@ pub fn create_with(
         Some(&run_id),
     ));
     let mut decision = Decision::events(events.clone());
+    decision.merge(approval);
     let response = on_top(ctx, &events, |ctx| public(host, ctx.view, ctx.config, ctx.now, &draft))?;
     finish_request(&mut decision, &request, &response);
     Ok(decision)
@@ -2147,7 +2216,8 @@ fn check_source_branch(settings: &Value, target: Option<&str>) -> Result<(), Rej
     let Some(branch) = target.map(str::to_string).or(default) else {
         return configuration("Select an enrolled source branch or configure its trusted default");
     };
-    if !allowed.contains(&branch) {
+    // IDEAS-01: the branch of a live idea of the project is a source too.
+    if !allowed.contains(&branch) && !crate::ideas::is_idea_branch_value(settings, &json!(branch)) {
         return configuration("Selected source branch is outside the enrolled branch allowlist");
     }
     Ok(())
@@ -2158,8 +2228,20 @@ pub fn update(ctx: &mut Ctx<'_>, draft_id: &str, body: &Doc) -> Result<Decision,
     update_with(&crate::evidence_q::Live, ctx, draft_id, body)
 }
 
-/// [`update`] with the seams given.
+/// [`update`] with the seams given, as the owner.
 pub fn update_with(host: &dyn Host, ctx: &mut Ctx<'_>, draft_id: &str, body: &Doc) -> Result<Decision, Rejection> {
+    update_as(host, ctx, draft_id, body, &ActionContext::owner())
+}
+
+/// [`update`] by the caller `context` names (IDEAS-01): only the owner turns `pr_auto_merge` on; anyone else's
+/// request to waits for the owner's approval.
+pub fn update_as(
+    host: &dyn Host,
+    ctx: &mut Ctx<'_>,
+    draft_id: &str,
+    body: &Doc,
+    context: &ActionContext,
+) -> Result<Decision, Rejection> {
     keys_within(
         body,
         &[
@@ -2168,6 +2250,9 @@ pub fn update_with(host: &dyn Host, ctx: &mut Ctx<'_>, draft_id: &str, body: &Do
             "target_branch",
             "autopilot",
             "ci_autofix",
+            "publish_mode",
+            "pr_auto_merge",
+            "subagents",
             "revision",
             "idempotency_key",
         ],
@@ -2214,6 +2299,16 @@ pub fn update_with(host: &dyn Host, ctx: &mut Ctx<'_>, draft_id: &str, body: &Do
         let settings = effective_project(ctx.view, ctx.config, s(&draft, "project"))?.to_v1();
         check_source_branch(&settings, target.as_deref())?;
     }
+    let mut events = Vec::new();
+    let mut approval = Decision::empty();
+    if ["publish_mode", "pr_auto_merge", "subagents"]
+        .iter()
+        .any(|k| body.contains_key(*k))
+    {
+        let settings = effective_project(ctx.view, ctx.config, s(&draft, "project"))?.to_v1();
+        let asked = idea_settings(&settings, body, &mut draft, context.owner)?;
+        approval = settle_auto_merge(ctx, &mut events, &mut draft, asked, &context.actor)?;
+    }
     let revision = draft.get("revision").and_then(Value::as_i64).unwrap_or(0) + 1;
     draft.insert("revision".into(), json!(revision));
     let status = if ready_reason(ctx.view, &draft).is_none() {
@@ -2224,9 +2319,9 @@ pub fn update_with(host: &dyn Host, ctx: &mut Ctx<'_>, draft_id: &str, body: &Do
         "needs_plan"
     };
     draft.insert("status".into(), json!(status));
-    let mut events = Vec::new();
     put_draft(&mut events, Some(&before), &mut draft, ctx.now);
     let mut decision = Decision::events(events.clone());
+    decision.merge(approval);
     let response = on_top(ctx, &events, |ctx| public(host, ctx.view, ctx.config, ctx.now, &draft))?;
     finish_request(&mut decision, &request, &response);
     Ok(decision)
@@ -2509,19 +2604,55 @@ pub fn commit_with(
     if let Some(reason) = ready_reason(ctx.view, &before) {
         return bad(reason);
     }
-    let committed = host.commit_cards(ctx, &before, context)?;
+    // IDEAS-01: in idea mode the plan's cards are cards of the draft's idea, made now or kept from before a re-plan.
+    let idea = match publish_mode(ctx.view, ctx.config, &before) {
+        ideas::IDEA_MODE => Some(idea_for_commit(ctx.view, ctx.config, ctx.now, &before)?),
+        _ => None,
+    };
+    let mut source = before.clone();
+    if let Some(idea) = &idea {
+        source.insert(ideas::IDEA_KEY.into(), Value::Object(idea.clone()));
+    }
+    let committed = host.commit_cards(ctx, &source, context)?;
     let mut draft = before.clone();
     draft.insert("status".into(), json!("committed"));
-    draft.insert("created_cards".into(), json!(committed.card_ids));
+    let mut created: Vec<Value> = match &idea {
+        Some(_) => array(&before, "created_cards").to_vec(),
+        None => Vec::new(),
+    };
+    created.extend(committed.card_ids.iter().map(|id| json!(id)));
+    draft.insert("created_cards".into(), Value::Array(created));
     let revision = draft.get("revision").and_then(Value::as_i64).unwrap_or(0) + 1;
     draft.insert("revision".into(), json!(revision));
+    if let Some(mut idea) = idea {
+        let mut cards = idea
+            .get("card_ids")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        cards.extend(committed.card_ids.iter().map(|id| json!(id)));
+        idea.insert("card_ids".into(), Value::Array(cards));
+        idea.insert("status".into(), json!("active"));
+        idea.remove("replanning");
+        idea.remove(ideas::STOPPED_KEY);
+        idea.insert("updated_at".into(), json!(stamp(ctx.now)));
+        draft.insert(ideas::IDEA_KEY.into(), Value::Object(idea));
+    }
     let mut events = committed.events.clone();
     put_draft(&mut events, Some(&before), &mut draft, ctx.now);
     events.extend(v1(
         "brainstorm.committed",
-        json!({"draft_id": draft_id, "card_ids": draft.get("created_cards").cloned().unwrap_or(json!([]))}),
+        json!({"draft_id": draft_id, "card_ids": committed.card_ids}),
         Some(s(&draft, "brain_run_id")).filter(|r| !r.is_empty()),
     ));
+    if let Some(idea) = ideas::idea_of(&draft) {
+        events.push(ideas::changed_event(
+            &draft,
+            "committed",
+            "active",
+            json!({"branch": idea.get("branch").cloned().unwrap_or(Value::Null), "card_ids": committed.card_ids}),
+        ));
+    }
     let mut decision = Decision::events(events.clone());
     let public_draft = on_top(ctx, &events, |ctx| public(host, ctx.view, ctx.config, ctx.now, &draft))?;
     let response = json!({"draft": public_draft, "created_cards": committed.public});
@@ -3308,6 +3439,574 @@ pub fn followup_finish(
         &[],
     );
     Ok(message)
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// IDEAS-01: a draft's publish mode and idea settings, its idea, and the owner's actions on the idea.
+
+/// A draft's publish mode: idea mode once it has an idea, else its own `publish_mode`, else the project's default
+/// (`ideas::default_publish_mode`).
+pub fn publish_mode(view: &dyn View, config: &Config, draft: &Doc) -> &'static str {
+    if ideas::idea_of(draft).is_some() {
+        return ideas::IDEA_MODE;
+    }
+    match s(draft, "publish_mode") {
+        "idea_branch" => ideas::IDEA_MODE,
+        "per_card" => ideas::PER_CARD,
+        "verify" => ideas::VERIFY,
+        _ => effective_project(view, config, s(draft, "project"))
+            .map(|p| ideas::default_publish_mode(&p.to_v1()))
+            .unwrap_or(ideas::PER_CARD),
+    }
+}
+
+/// A draft's `pr_auto_merge`: its own, else the project's.
+fn draft_pr_auto_merge(project: &Value, draft: &Doc) -> bool {
+    draft
+        .get("pr_auto_merge")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| ideas::pr_auto_merge(project))
+}
+
+/// A draft's `subagents`: its own, else the project's, else on.
+fn draft_subagents(project: &Value, draft: &Doc) -> bool {
+    draft
+        .get("subagents")
+        .and_then(Value::as_bool)
+        .or_else(|| ideas::subagents(project))
+        .unwrap_or(true)
+}
+
+/// What a body asked of a draft's `pr_auto_merge`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoMerge {
+    /// Nothing, or what is already in force.
+    Unchanged,
+    /// Set as asked: by the owner, or turned off by anyone.
+    Set,
+    /// Turned on by someone other than the owner: it waits for the owner's approval.
+    Ask,
+}
+
+/// Reads a body's `publish_mode`, `pr_auto_merge` and `subagents` into `draft`, each checked. `idea_branch` needs a
+/// project that merges. Only the owner turns `pr_auto_merge` on; anyone else's request to is [`AutoMerge::Ask`] and
+/// leaves the draft as it was.
+fn idea_settings(project: &Value, body: &Doc, draft: &mut Doc, owner: bool) -> Result<AutoMerge, Rejection> {
+    if let Some(mode) = body.get("publish_mode") {
+        let Some(mode) = mode.as_str().filter(|m| ideas::PUBLISH_MODES.contains(m)) else {
+            return bad("publish_mode must be idea_branch, per_card or verify");
+        };
+        if mode == ideas::IDEA_MODE && !ideas::can_merge(project) {
+            return bad("An idea needs a project that merges; choose per_card or verify");
+        }
+        draft.insert("publish_mode".into(), json!(mode));
+    }
+    if let Some(flag) = body.get("subagents") {
+        if !flag.is_boolean() {
+            return bad("subagents must be boolean");
+        }
+        draft.insert("subagents".into(), flag.clone());
+    }
+    let Some(flag) = body.get("pr_auto_merge") else {
+        return Ok(AutoMerge::Unchanged);
+    };
+    let Some(flag) = flag.as_bool() else {
+        return bad("pr_auto_merge must be boolean");
+    };
+    let pending = draft.get(ideas::PENDING_KEY).is_some_and(Value::is_object);
+    if flag == draft_pr_auto_merge(project, draft) && !pending {
+        draft.insert("pr_auto_merge".into(), json!(flag));
+        return Ok(AutoMerge::Unchanged);
+    }
+    if flag && !owner {
+        return Ok(AutoMerge::Ask);
+    }
+    draft.insert("pr_auto_merge".into(), json!(flag));
+    Ok(AutoMerge::Set)
+}
+
+/// The owner's approval that `by`'s request to turn on `pr_auto_merge` waits for (T2, kind
+/// [`ideas::PR_AUTO_MERGE_APPROVAL`]): the same request again keeps the same approval, and the draft records it in
+/// [`ideas::PENDING_KEY`]. Answers the approval's decision, without its reply, to merge into the caller's.
+fn ask_pr_auto_merge(
+    ctx: &mut Ctx<'_>,
+    events: &mut Vec<NewEvent>,
+    draft: &mut Doc,
+    by: &str,
+) -> Result<Decision, Rejection> {
+    use crate::command::approval;
+    let draft_id = s(draft, "id").to_string();
+    let target = format!("brainstorm:{draft_id}");
+    let args = approval::RequestArgs {
+        kind: ideas::PR_AUTO_MERGE_APPROVAL.to_string(),
+        tier: crate::tier::Tier::T2,
+        subject: format!("{}:{draft_id}", ideas::PR_AUTO_MERGE_APPROVAL),
+        payload: json!({"effect_type": "idea.pr_auto_merge", "targets": [target],
+            "params": {"draft_id": draft_id, "pr_auto_merge": true, "requested_by": by}}),
+        preview: format!(
+            "Merge the pull request of “{}” once its required checks pass",
+            clip(s(draft, "title"), 120)
+        ),
+        targets: vec![target],
+        blast_radius: "idea".to_string(),
+        requested_by: by.to_string(),
+        ttl_s: ideas::PR_AUTO_MERGE_TTL_S,
+    };
+    let mut asked = on_top(ctx, events, |c| {
+        approval::handle(c, approval::Cmd::Request(Box::new(args)))
+    })?;
+    let approval_id = match &asked.reply {
+        Reply::Approval(approval::Reply::Requested { id, .. }) => id.clone(),
+        _ => return bad("The auto-merge approval produced no answer"),
+    };
+    asked.reply = Reply::Empty;
+    let same = draft
+        .get(ideas::PENDING_KEY)
+        .and_then(|p| p.get("approval_id"))
+        .and_then(Value::as_str)
+        == Some(approval_id.as_str());
+    if !same {
+        draft.insert(
+            ideas::PENDING_KEY.into(),
+            json!({"approval_id": approval_id, "requested_by": by, "requested_at": stamp(ctx.now)}),
+        );
+        events.push(ideas::changed_event(
+            draft,
+            "pr_auto_merge_requested",
+            ideas::idea_of(draft)
+                .and_then(|i| i.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or(s(draft, "status")),
+            json!({"approval_id": approval_id, "by": by}),
+        ));
+    }
+    Ok(asked)
+}
+
+/// A `pr_auto_merge` set directly (by the owner, or turned off) ends a request that waited for the owner: its
+/// approval is superseded and the draft forgets it.
+fn drop_pending(events: &mut Vec<NewEvent>, view: &dyn View, draft: &mut Doc, by: &str) {
+    let Some(pending) = draft.remove(ideas::PENDING_KEY) else {
+        return;
+    };
+    let Some(id) = pending.get("approval_id").and_then(Value::as_str) else {
+        return;
+    };
+    let open = view
+        .entity(crate::entities::approval::KIND, id)
+        .is_some_and(|a| a.get("status").and_then(Value::as_str) == Some("pending"));
+    if open {
+        events.push(NewEvent {
+            stream: format!("approval:{id}"),
+            event: kordlet_types::Event::Approval(kordlet_types::events::approval::ApprovalEvent::Superseded {
+                id: id.into(),
+                by_id: format!("owner:{}", s(draft, "id")),
+            }),
+            actor: by.into(),
+            cause: None,
+            corr: None,
+        });
+    }
+}
+
+/// Applies what [`idea_settings`] found for `pr_auto_merge`: asks the owner, or ends a request that waited. Answers
+/// the approval's decision to merge into the caller's.
+fn settle_auto_merge(
+    ctx: &mut Ctx<'_>,
+    events: &mut Vec<NewEvent>,
+    draft: &mut Doc,
+    asked: AutoMerge,
+    by: &str,
+) -> Result<Decision, Rejection> {
+    match asked {
+        AutoMerge::Ask => ask_pr_auto_merge(ctx, events, draft, by),
+        AutoMerge::Set => {
+            drop_pending(events, ctx.view, draft, by);
+            Ok(Decision::empty())
+        }
+        AutoMerge::Unchanged => Ok(Decision::empty()),
+    }
+}
+
+/// The idea a commit in idea mode makes, or the draft's own when the plan was re-planned: a new idea gets its branch
+/// (`ideas::branch_for`, unique among the project's live ideas and its reported GitHub branches), its target (the
+/// draft's, else the project's default target branch, else its default branch) and the draft's settings.
+fn idea_for_commit(view: &dyn View, config: &Config, now: TsUs, draft: &Doc) -> Result<Doc, Rejection> {
+    if let Some(idea) = ideas::idea_of(draft) {
+        if !ideas::live_status(idea.get("status").and_then(Value::as_str).unwrap_or_default()) {
+            return Err(Rejection::Conflict(
+                "This idea is closed; start a new brainstorm".into(),
+            ));
+        }
+        return Ok(idea.clone());
+    }
+    let project_id = s(draft, "project");
+    let project = effective_project(view, config, project_id)?.to_v1();
+    if !ideas::can_merge(&project) {
+        return bad("An idea needs a project that merges; choose per_card or verify");
+    }
+    let target = [
+        draft.get("target_branch"),
+        project.get("default_target_branch"),
+        project.get("default_branch"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|v| truthy(v))
+    .map(|v| branch_name(py_str(Some(v)).as_str()))
+    .transpose()
+    .map_err(Rejection::BadRequest)?;
+    let Some(target) = target else {
+        return bad("Choose the target branch the idea's pull request goes into");
+    };
+    let prefix = ideas::prefix(&project);
+    let branch = ideas::branch_for(&prefix, s(draft, "title"), &ideas::taken_branches(view, project_id));
+    let branch = branch_name(&branch).map_err(Rejection::BadRequest)?;
+    let ci_autofix = draft
+        .get("ci_autofix")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| ideas::ci_autofix(&project));
+    let at = stamp(now);
+    Ok(doc_of(
+        json!({"branch": branch, "target_branch": target, "prefix": prefix,
+        "pr_auto_merge": draft_pr_auto_merge(&project, draft), "ci_autofix": ci_autofix,
+        "subagents": draft_subagents(&project, draft), "status": "active", "head": null, "card_ids": [],
+        "dropped_card_ids": [], "finish_card_id": null, "pr": null, "created_at": at, "updated_at": at}),
+    ))
+}
+
+/// What a draft's public view shows of its idea: the idea with `landed` and `total` (its counted cards that are done,
+/// and how many there are).
+fn idea_view(view: &dyn View, idea: &Doc) -> Value {
+    let (landed, total) = ideas::progress(view, idea);
+    let mut shown = idea.clone();
+    shown.insert("landed".into(), json!(landed));
+    shown.insert("total".into(), json!(total));
+    Value::Object(shown)
+}
+
+/// `POST /api/v1/brainstorms/<id>/idea` (owner only): acts on a committed draft's idea.
+pub fn idea(ctx: &mut Ctx<'_>, draft_id: &str, body: &Doc, context: &ActionContext) -> Result<Decision, Rejection> {
+    idea_with(&crate::evidence_q::Live, ctx, draft_id, body, context)
+}
+
+/// The owner's actions on an idea, one `action` per request and the settings `pr_auto_merge` and `ci_autofix`, with
+/// an optional `idempotency_key`:
+///
+/// - `retry`: the card that stopped runs again (from Trash: restored and planned; cancelled: planned; failed:
+///   retried with its finished steps kept) and the idea is active again;
+/// - `finish_without`: the card leaves the idea (`dropped_card_ids`), the cards that waited for it stop waiting, and
+///   the idea is active again;
+/// - `replan`: the card leaves the idea, and the brainstorm reopens with a message that says what landed and what is
+///   left, so the brain plans the rest; the idea stays `needs_owner` (with `replanning`) until the new plan is added;
+/// - `abandon`: the idea is `closed`; its branch is no longer accepted anywhere.
+///
+/// The first three need an idea that waits for the owner; `abandon` refuses an idea already merged or closed.
+pub fn idea_with(
+    host: &dyn Host,
+    ctx: &mut Ctx<'_>,
+    draft_id: &str,
+    body: &Doc,
+    context: &ActionContext,
+) -> Result<Decision, Rejection> {
+    keys_within(
+        body,
+        &["action", "pr_auto_merge", "ci_autofix", "idempotency_key"],
+        "An idea takes an action, pr_auto_merge, ci_autofix and an idempotency_key",
+    )?;
+    require_owner(context, "Only the owner may act on an idea")?;
+    let action = match body.get("action") {
+        None => None,
+        Some(Value::String(a)) if matches!(a.as_str(), "retry" | "finish_without" | "replan" | "abandon") => {
+            Some(a.clone())
+        }
+        Some(_) => return bad("action must be retry, finish_without, replan or abandon"),
+    };
+    let settings: Vec<(&str, bool)> = ["pr_auto_merge", "ci_autofix"]
+        .into_iter()
+        .filter_map(|k| body.get(k).map(|v| (k, v)))
+        .map(|(k, v)| {
+            v.as_bool()
+                .map(|b| (k, b))
+                .ok_or_else(|| bad_text(format!("{k} must be boolean")))
+        })
+        .collect::<Result<_, _>>()?;
+    if action.is_none() && settings.is_empty() {
+        return bad("Name an action or a setting of the idea");
+    }
+    let request = match body.get("idempotency_key") {
+        Some(_) => Some(request(ctx.view, "idea", draft_id, body)?),
+        None => None,
+    };
+    if let Some(prior) = request.as_ref().and_then(|r| r.prior.clone()) {
+        return Ok(replayed(prior));
+    }
+    let before = draft_of(ctx.view, draft_id)?;
+    not_in_trash(&before)?;
+    let Some(mut idea) = ideas::idea_of(&before).cloned() else {
+        return Err(Rejection::Conflict("This brainstorm has no idea".into()));
+    };
+    let status = idea
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut draft = before.clone();
+    let mut events: Vec<NewEvent> = Vec::new();
+    let mut extra = Decision::empty();
+    let now = ctx.now;
+    if !settings.is_empty() {
+        for (key, flag) in &settings {
+            idea.insert((*key).into(), json!(flag));
+            draft.insert((*key).into(), json!(flag));
+        }
+        if settings.iter().any(|(k, _)| *k == "pr_auto_merge") {
+            drop_pending(&mut events, ctx.view, &mut draft, &context.actor);
+        }
+        let changed: Map<String, Value> = settings.iter().map(|(k, v)| ((*k).to_string(), json!(v))).collect();
+        events.push(ideas::changed_event(
+            &draft,
+            "settings",
+            &status,
+            Value::Object(changed),
+        ));
+    }
+    let mut status = status;
+    if let Some(action) = action.as_deref() {
+        if action == "abandon" {
+            if !ideas::live_status(&status) {
+                return Err(Rejection::Conflict(format!("This idea is already {status}")));
+            }
+            status = "closed".into();
+            idea.remove(ideas::STOPPED_KEY);
+            idea.remove("replanning");
+        } else {
+            let stopped = idea
+                .get(ideas::STOPPED_KEY)
+                .and_then(Value::as_object)
+                .cloned()
+                .filter(|_| status == "needs_owner" && !idea.get("replanning").is_some_and(truthy));
+            let Some(stopped) = stopped else {
+                return Err(Rejection::Conflict("This idea is not waiting for you".into()));
+            };
+            let card_id = s(&stopped, "card_id").to_string();
+            let key = request.as_ref().map_or_else(
+                || to_hex(&sha256(format!("idea\0{draft_id}\0{card_id}\0{}", now.0).as_bytes())),
+                |r| r.key.clone(),
+            );
+            match action {
+                "retry" => {
+                    let retried = on_top(ctx, &events, |c| retry_card(c, &card_id, &key))?;
+                    extra.merge(retried);
+                    status = "active".into();
+                }
+                "finish_without" => {
+                    drop_card(&mut idea, &card_id);
+                    let dependents = ideas::counted_cards(&idea);
+                    let dropped = on_top(ctx, &events, |c| {
+                        let mut work = crate::board::card::Work::new(c);
+                        crate::board::deps::drop_prerequisite(&mut work, &dependents, &card_id, "dropped_from_idea");
+                        work.finish()
+                    });
+                    extra.merge(dropped);
+                    status = "active".into();
+                }
+                _ => {
+                    drop_card(&mut idea, &card_id);
+                    idea.insert("replanning".into(), json!(true));
+                }
+            }
+            idea.remove(ideas::STOPPED_KEY);
+        }
+        events.push(ideas::changed_event(&draft, action, &status, json!({})));
+    }
+    idea.insert("status".into(), json!(status));
+    idea.insert("updated_at".into(), json!(stamp(now)));
+    draft.insert(ideas::IDEA_KEY.into(), Value::Object(idea.clone()));
+    if action.as_deref() == Some("replan") {
+        let produced: Vec<NewEvent> = events.iter().chain(extra.events.iter()).cloned().collect();
+        on_top(ctx, &produced, |c| reopen(host, c, &mut draft, &idea, &mut events))?;
+    }
+    let mut decision = Decision::events(events);
+    decision.merge(extra);
+    put_draft(&mut decision.events, Some(&before), &mut draft, now);
+    decision.reply = Reply::Empty;
+    let response = on_top(ctx, &decision.events, |c| public(host, c.view, c.config, c.now, &draft))?;
+    let response = json!({"draft": response});
+    match &request {
+        Some(request) => finish_request(&mut decision, request, &response),
+        None => decision.reply = Reply::V1(response),
+    }
+    Ok(decision)
+}
+
+fn bad_text(message: String) -> Rejection {
+    Rejection::BadRequest(message)
+}
+
+/// Moves a card into the idea's `dropped_card_ids`.
+fn drop_card(idea: &mut Doc, card_id: &str) {
+    let mut dropped = idea
+        .get("dropped_card_ids")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !dropped.iter().any(|d| d.as_str() == Some(card_id)) {
+        dropped.push(json!(card_id));
+    }
+    idea.insert("dropped_card_ids".into(), Value::Array(dropped));
+}
+
+/// The owner's retry of an idea's card that stopped: from Trash it is restored and planned again, a cancelled one is
+/// planned again, and a failed, blocked or parked one is retried at the step the run's retry advice names, keeping its
+/// finished steps. A refusal after the restore keeps it and answers the refusal after its commit.
+fn retry_card(ctx: &mut Ctx<'_>, card_id: &str, key: &str) -> Result<Decision, Rejection> {
+    let card = crate::board::card::raw_in(ctx.view, card_id)?;
+    let plan = || doc_of(json!({"lane": "plan"}));
+    match ideas::stopped(ctx.view, &card) {
+        Some("trash") => {
+            let lifecycle = doc_of(json!({"idempotency_key": format!("idea-{}", &key[..32.min(key.len())])}));
+            let mut decision = crate::board::trash::restore(ctx, card_id, &lifecycle)?;
+            let events = decision.events.clone();
+            match on_top(ctx, &events, |c| crate::board::lanes::move_card(c, card_id, &plan())) {
+                Ok(moved) => decision.merge(moved),
+                Err(rejection) => decision.reply = Reply::RejectedAfterCommit(rejection),
+            }
+            Ok(decision)
+        }
+        Some("cancelled") => crate::board::lanes::move_card(ctx, card_id, &plan()),
+        Some(_) => {
+            let run_id = s(&card, "run_id").to_string();
+            let run = ctx.view.run(&run_id).ok_or(Rejection::NotFound)?;
+            let advice = crate::operator::retry_advice(ctx.view, ctx.config, &run, None, ctx.now);
+            if !advice.get("available").is_some_and(truthy) {
+                let reason = s_value(&advice, "reason");
+                return Err(Rejection::Conflict(if reason.is_empty() {
+                    "This card cannot be retried now".to_string()
+                } else {
+                    reason.to_string()
+                }));
+            }
+            let body = doc_of(json!({"job_id": advice.get("job_id").cloned().unwrap_or(Value::Null),
+                "idempotency_key": format!("idea-{}", &key[..32.min(key.len())])}));
+            crate::operator::retry(ctx, &run_id, &body)
+        }
+        None => Err(Rejection::Conflict(
+            "This card is running or done; nothing to retry".into(),
+        )),
+    }
+}
+
+/// Re-plan: the committed draft reopens for another round, with a message that tells the brain what of the idea
+/// landed, what stopped and what is left, so it plans only the rest.
+fn reopen(
+    host: &dyn Host,
+    ctx: &mut Ctx<'_>,
+    draft: &mut Doc,
+    idea: &Doc,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), Rejection> {
+    if array(draft, "messages").len() >= 48 {
+        return bad("This conversation reached its round limit; start a new brainstorm");
+    }
+    let mut landed = Vec::new();
+    let mut open = Vec::new();
+    for id in ideas::counted_cards(idea) {
+        let Some(card) = ctx.view.card(&id).map(|c| doc_of(c.to_v1())) else {
+            continue;
+        };
+        let line = format!("- {}", clip(s(&card, "title"), 180));
+        if s(&card, "lane") == "done" {
+            landed.push(line);
+        } else {
+            open.push(line);
+        }
+    }
+    let dropped: Vec<String> = idea
+        .get("dropped_card_ids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|id| ctx.view.card(id).map(|c| doc_of(c.to_v1())))
+        .map(|card| format!("- {}", clip(s(&card, "title"), 180)))
+        .collect();
+    let none = || vec!["- none".to_string()];
+    let or_none = |lines: Vec<String>| if lines.is_empty() { none() } else { lines };
+    let text = format!(
+        "Re-plan the rest of this idea. Its branch {} already holds the work of the cards that landed; plan only what \
+         is still missing, keeping the contracts.\nLanded:\n{}\nStill open:\n{}\nDropped:\n{}",
+        s(idea, "branch"),
+        or_none(landed).join("\n"),
+        or_none(open).join("\n"),
+        or_none(dropped).join("\n"),
+    );
+    let text = clip(&text, 12000);
+    let mut messages = array(draft, "messages").to_vec();
+    messages.push(user_message(ctx, &text));
+    draft.insert("messages".into(), Value::Array(messages));
+    draft.insert("status".into(), json!("needs_plan"));
+    let revision = draft.get("revision").and_then(Value::as_i64).unwrap_or(0) + 1;
+    draft.insert("revision".into(), json!(revision));
+    let run = ctx.view.run(s(draft, "brain_run_id")).ok_or(Rejection::NotFound)?;
+    queue_round(host, ctx, draft, &run, events)
+}
+
+/// `brainstorm::Cmd::IdeaAutoMergeDecided` (from `command::card::react`): the owner decided (or let expire) a request
+/// to turn on `pr_auto_merge`. It applies only to the draft's waiting request with that approval id: accepted, the
+/// draft and its idea merge their pull request once its checks pass; declined or expired, the request is dropped.
+pub fn pr_auto_merge_decided(ctx: &mut Ctx<'_>, approval_id: &str) -> Result<Decision, Rejection> {
+    let Some(doc) = ctx.view.entity(crate::entities::approval::KIND, approval_id) else {
+        return Ok(Decision::empty());
+    };
+    if doc.get("kind").and_then(Value::as_str) != Some(ideas::PR_AUTO_MERGE_APPROVAL) {
+        return Ok(Decision::empty());
+    }
+    let accepted = match doc.get("status").and_then(Value::as_str) {
+        Some("accepted" | "consumed") => true,
+        Some("declined" | "expired") => false,
+        _ => return Ok(Decision::empty()),
+    };
+    let draft_id = doc
+        .get("payload")
+        .and_then(|p| p.get("params"))
+        .and_then(|p| p.get("draft_id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Ok(before) = draft_of(ctx.view, draft_id) else {
+        return Ok(Decision::empty());
+    };
+    let waiting = before
+        .get(ideas::PENDING_KEY)
+        .and_then(|p| p.get("approval_id"))
+        .and_then(Value::as_str)
+        == Some(approval_id);
+    if !waiting {
+        return Ok(Decision::empty());
+    }
+    let mut draft = before.clone();
+    draft.remove(ideas::PENDING_KEY);
+    if accepted {
+        draft.insert("pr_auto_merge".into(), json!(true));
+        if let Some(Value::Object(idea)) = draft.get_mut(ideas::IDEA_KEY) {
+            idea.insert("pr_auto_merge".into(), json!(true));
+            idea.insert("updated_at".into(), json!(stamp(ctx.now)));
+        }
+    }
+    let mut events = Vec::new();
+    put_draft(&mut events, Some(&before), &mut draft, ctx.now);
+    let status = ideas::idea_of(&draft)
+        .and_then(|i| i.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or(s(&draft, "status"))
+        .to_string();
+    events.push(ideas::changed_event(
+        &draft,
+        "pr_auto_merge_decided",
+        &status,
+        json!({"approval_id": approval_id, "accepted": accepted}),
+    ));
+    Ok(Decision::events(events))
 }
 
 #[cfg(test)]

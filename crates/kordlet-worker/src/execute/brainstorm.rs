@@ -42,7 +42,7 @@ fn key() -> Value {
     json!({"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"})
 }
 
-/// v1 `brainstorm.response_schema()`: the provider-native syntax contract of a reply.
+/// v1 `brainstorm.response_schema()`: the provider-native syntax contract of a reply, with the plan's `contracts`.
 pub fn response_schema() -> Value {
     let option = obj(
         json!({"id": key(), "label": text(240, 1), "description": text(500, 0)}),
@@ -59,9 +59,11 @@ pub fn response_schema() -> Value {
                "acceptance_criteria": {"type": "array", "items": text(500, 1), "maxItems": 8}}),
         &["id", "title", "prompt", "depends_on", "acceptance_criteria"],
     );
+    // IDEAS-01: the plan's contracts, as the controller's `brainstorm::response_schema` has them.
     let plan = obj(
-        json!({"summary": text(2000, 0), "tasks": {"type": "array", "items": task, "minItems": 1, "maxItems": 12}}),
-        &["summary", "tasks"],
+        json!({"summary": text(2000, 0), "contracts": text(8000, 0),
+               "tasks": {"type": "array", "items": task, "minItems": 1, "maxItems": 12}}),
+        &["summary", "contracts", "tasks"],
     );
     obj(
         json!({"summary": text(8000, 1), "questions": {"type": "array", "items": question, "maxItems": 12},

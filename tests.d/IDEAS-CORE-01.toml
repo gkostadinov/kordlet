@@ -1,0 +1,6 @@
+# Idea publication settings, branch names, contracts, commit into an idea, idea branches as sources and destinations, stopped cards and the owner's idea route.
+package = "IDEAS-CORE-01"
+
+[added]
+kordlet-domain = 9
+kordlet-compat-v1 = 1

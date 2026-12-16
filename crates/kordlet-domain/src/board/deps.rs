@@ -134,9 +134,10 @@ fn validate_context(project: &Doc, context: &Value) -> Result<(), Rejection> {
         return outside();
     };
     let same_repo = repo_of(map.get("github_repo")).is_ok_and(|r| r.to_lowercase() == repo.to_lowercase());
-    let allowed = map
-        .get("branch")
-        .is_some_and(|b| branch_value(b).is_ok_and(|b| branches.contains(&b)));
+    // IDEAS-01: the branch of a live idea of the project is a source too.
+    let allowed = map.get("branch").is_some_and(|b| {
+        branch_value(b).is_ok_and(|b| branches.contains(&b) || crate::ideas::is_idea_branch(project, &b))
+    });
     if same_repo && allowed { Ok(()) } else { outside() }
 }
 
@@ -157,10 +158,12 @@ pub(crate) fn select_source(project: &Doc, run: &Doc) -> Result<Option<Doc>, Rej
         Some(value) => Some(branch_value(value)?),
         None => default,
     };
+    // IDEAS-01: a run into a live idea branch starts from it, or from the idea's target before it has a head.
+    let chosen = chosen.map(|b| crate::ideas::source_branch(project, &b).unwrap_or(b));
     let Some(branch) = chosen else {
         return reject("Select an enrolled source branch or configure its trusted default");
     };
-    if !branches.contains(&branch) {
+    if !branches.contains(&branch) && !crate::ideas::is_idea_branch(project, &branch) {
         return reject("Selected source branch is outside the enrolled branch allowlist");
     }
     Ok(Some(doc_of(json!({"github_repo": repo, "branch": branch}))))
@@ -169,9 +172,13 @@ pub(crate) fn select_source(project: &Doc, run: &Doc) -> Result<Option<Doc>, Rej
 // --- merge proofs (`swarmhub/publication.py:11-27`) ---------------------------------------------------------------
 
 /// `publication.direct_push_allowed`: only an enrolled non-default branch takes the verified head directly.
+/// IDEAS-01: so does a live idea branch of the project, whatever `direct_push` says.
 fn direct_push_allowed(project: &Doc, target: Option<&Value>) -> bool {
     let default = text(project, "default_branch").filter(|d| !d.is_empty());
     let target = target.and_then(Value::as_str);
+    if target.is_some_and(|t| crate::ideas::is_idea_branch(project, t)) {
+        return true;
+    }
     is_true(project.get("direct_push"))
         && matches!((default, target), (Some(d), Some(t)) if t != d)
         && project
@@ -220,7 +227,14 @@ fn merge_receipt_ok(view: &dyn View, run: &Doc, source: &VerifiedSource, target:
         .unwrap_or_else(|| json!({}));
     let source_run = source.source_run_id.as_deref().or_else(|| text(run, "id"));
     let commit = receipt.get("merge_commit").and_then(Value::as_str);
-    let exact = text(&job, "run_id") == source_run
+    // IDEAS-01: a card of an idea lands by a direct push (one that may create the idea branch) or by a merge commit
+    // onto the idea branch's head (`idea_merge`), which names that head; either way the dependent starts at its commit.
+    let method_ok = match receipt.get("method").and_then(Value::as_str) {
+        Some("idea_merge") => is_commit(receipt.get("base_head")) && receipt.get("base_head") != receipt.get("head"),
+        _ => true,
+    };
+    let exact = method_ok
+        && text(&job, "run_id") == source_run
         && text(&job, "status") == Some("succeeded")
         && receipt.get("merged") == Some(&json!(true))
         && receipt.get("head").and_then(Value::as_str) == Some(source.head.as_str())
@@ -835,6 +849,45 @@ pub(crate) fn start_without_waiting_with(
     answer_now(work, card_id)
 }
 
+/// IDEAS-01: every card of `cards` that waits on `prerequisite` stops waiting for it, as [`start_without_waiting`]
+/// records it (in [`DROPPED`], with `because`), when the owner finishes an idea without that card. A card done or in
+/// Trash is left as it is. Nothing is started here: a dependent on autopilot is planned by the board tick once nothing
+/// else holds it, and any other waits for the owner to start it.
+pub(crate) fn drop_prerequisite(work: &mut Work<'_, '_>, cards: &[String], prerequisite: &str, because: &str) {
+    let title = work
+        .raw(prerequisite)
+        .ok()
+        .map(|prior| clip(text(&prior, "title").unwrap_or_default(), 180))
+        .unwrap_or_default();
+    for id in cards {
+        let Ok(card) = work.raw(id) else { continue };
+        if truthy_at(&card, "deleted_at") || text(&card, "lane") == Some("done") {
+            continue;
+        }
+        let waits_on: Vec<String> = card
+            .get("depends_on_cards")
+            .and_then(Value::as_array)
+            .map(|l| l.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        if !waits_on.iter().any(|w| w == prerequisite) {
+            continue;
+        }
+        let mut after = card.clone();
+        let remaining: Vec<&String> = waits_on.iter().filter(|w| *w != prerequisite).collect();
+        after.insert("depends_on_cards".to_string(), json!(remaining));
+        let mut dropped = after
+            .get(DROPPED)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        dropped.push(json!({"card_id": prerequisite, "title": title, "because": because, "at": now_text(work.now())}));
+        after.insert(DROPPED.to_string(), Value::Array(dropped));
+        after.remove("dependency_preflight_error");
+        work.clear_auto_checked(id);
+        work.put_card(after);
+    }
+}
+
 /// The card as the API shows it after `work`, as the reply.
 fn answer_now(mut work: Work<'_, '_>, card_id: &str) -> Result<Decision, Rejection> {
     let shown = public_pure_on(&work.view(), work.ctx.config, work.ctx.now, work.raw(card_id)?)?;
@@ -1129,6 +1182,47 @@ mod tests {
 
     fn id_of(card: &Doc) -> String {
         text(card, "id").unwrap_or_default().to_string()
+    }
+
+    /// IDEAS-01: a prerequisite of an idea lands by a direct push, which may create the idea branch, or by a merge
+    /// commit onto the idea branch's head; the dependent starts at the commit the receipt names.
+    #[test]
+    fn an_idea_prerequisite_lands_by_direct_push_or_idea_merge() {
+        let mut view = crate::view::MemView::new();
+        let head = "d".repeat(40);
+        let source = VerifiedSource {
+            base_commit: BASE.to_string(),
+            head: head.clone(),
+            bundle: Value::Null,
+            source_context: Value::Null,
+            test_job_id: "job-test".into(),
+            review_job_id: "job-review".into(),
+            source_run_id: None,
+        };
+        let run = obj(json!({"id": "run-1", "merge_job_id": "job-merge"}));
+        let target = json!("kordlet/add-export");
+        let mut receipt = |merge: Value| {
+            view.apply_events(&[crate::view::fields_set(
+                step_entity::KIND,
+                "job-merge",
+                obj(json!({"id": "job-merge", "run_id": "run-1", "status": "succeeded",
+                    "result": {"data": {"merge": merge}}})),
+                Vec::new(),
+            )]);
+            merge_receipt_ok(&view, &run, &source, Some(&target))
+        };
+        let pushed = json!({"merged": true, "method": "direct_push", "created": true, "target_branch": target,
+            "head": head, "merge_commit": head, "verified_via": "github_api"});
+        assert_eq!(receipt(pushed), Some(head.clone()));
+        let merged = json!({"merged": true, "method": "idea_merge", "target_branch": target, "head": head,
+            "base_head": MERGED, "merge_commit": "e".repeat(40), "verified_via": "github_api"});
+        assert_eq!(receipt(merged), Some("e".repeat(40)));
+        let no_base = json!({"merged": true, "method": "idea_merge", "target_branch": target, "head": head,
+            "base_head": head, "merge_commit": "e".repeat(40), "verified_via": "github_api"});
+        assert_eq!(receipt(no_base), None);
+        let elsewhere = json!({"merged": true, "method": "idea_merge", "target_branch": "main", "head": head,
+            "base_head": MERGED, "merge_commit": "e".repeat(40), "verified_via": "github_api"});
+        assert_eq!(receipt(elsewhere), None);
     }
 
     fn verify_policy() -> Value {

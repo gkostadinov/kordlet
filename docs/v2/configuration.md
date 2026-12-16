@@ -59,6 +59,11 @@ A brain token needs the scope `participants:register` to register MCP participan
 allowed harnesses, trusted test and deploy commands as argv arrays, branch and landing settings, and environments.
 The keys are v1's project keys; the reference lists every one.
 
+How a project publishes finished work (`publication`: its mode, the idea branch prefix, pull request auto-merge,
+auto-fix and subagents) is set from the hub's project settings or `POST /api/v1/projects/<id>`, not in this file;
+see [ideas](ideas.md#settings). A project defined only in this file publishes as its merge keys say
+(`completion_action`, `merge_enabled`, `auto_merge`, `ci_autofix`, ...), and its steps may use subagents.
+
 ## Policy and flags
 
 `[policy]` holds the controller-wide keys the scheduler and services read (router, session history, hub intake,

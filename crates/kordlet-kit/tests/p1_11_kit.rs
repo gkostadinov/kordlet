@@ -263,6 +263,7 @@ fn sample_vars(key: PromptKey) -> PromptVars {
             idea: v("idea"),
             conversation: v("conversation"),
             instructions: v("instructions"),
+            task_shape: v("task_shape"),
         }),
         PromptKey::CombineParallel => PromptVars::CombineParallel(CombineParallelVars {
             idea: v("idea"),
@@ -420,7 +421,7 @@ const V1_VERBATIM: &[(&str, &str)] = &[
     ),
     (
         "prompts/code-change/brainstorm.md",
-        "9f247d7522abd5f78720ba2e81ec3fa1313a5ab9e4c79846a6129bf4c05a3804",
+        "3530e9ae5cba63eea68d49143b2afe54d4b29c8118d00b7d9c610165a5b4e3b0",
     ),
     (
         "prompts/code-change/ci-repair.md",

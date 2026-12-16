@@ -27,6 +27,7 @@ pub mod failure_routing;
 pub mod handoff;
 pub mod hub_intake;
 pub mod human_action;
+pub mod ideas;
 pub mod landing;
 pub mod lease;
 pub mod ledger;

@@ -98,6 +98,24 @@ export interface CardCreate {
   title: string;
 }
 
+/** IDEAS-01: the idea a card belongs to, as the board shows it next to the card. */
+export interface CardIdeaView {
+  /** The idea branch the idea's cards merge into. */
+  branch: string;
+  /** The brainstorm draft that holds the idea. */
+  draft_id: string;
+  /** How many of the idea's cards (all but the dropped ones) are done. */
+  landed: number;
+  /** The idea's pull request (`number`, `url`, `state`, `checks`) once it is open. */
+  pr?: unknown;
+  /** `active`, `finishing`, `pr_open`, `merged`, `needs_owner` or `closed`. */
+  status: string;
+  /** Where the idea's pull request goes. */
+  target_branch?: string | null;
+  /** How many cards the idea counts. */
+  total: number;
+}
+
 /** `POST /api/v2/cards/<id>/move`. */
 export interface CardMove {
   /** The lane to move the card to. */
@@ -119,6 +137,10 @@ export interface CardView {
   depends_on?: string[];
   description?: string;
   id: string;
+  /** IDEAS-01: that idea in short. */
+  idea?: CardIdeaView | null;
+  /** IDEAS-01: the brainstorm draft whose idea the card belongs to; absent for a card of no idea. */
+  idea_id?: string | null;
   /**
    * `backlog`, `plan`, `implement`, `test`, `review` or `done`; `held` for a card held as a likely duplicate
    * (`PlanDedupe`), which the owner starts anyway by moving it to `plan`.

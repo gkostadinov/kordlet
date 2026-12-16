@@ -791,12 +791,20 @@ pub(crate) fn map_at_setting(view: &dyn View, setting: &str, key: &str) -> bool 
 
 // --- cards from a brainstorm --------------------------------------------------------------------------------------
 
+/// IDEAS-01: how much of a run's 20,000-character idea a card's title, description and contracts may fill.
+const CONTRACTS_ROOM: usize = 19_900;
+
 /// v1 `BoardManager._commit_brainstorm` (`board.py:98-128`): one backlog card for each task of an approved plan.
 ///
 /// `draft` is the brainstorm draft and `plan` its plan as the brainstorm module validated it
 /// (`brainstorm.validate_plan`): `{summary, tasks: [{id, title, prompt, depends_on, acceptance_criteria}]}`. The
 /// caller holds the owner's commit and answers with the draft; no card starts here. The reply is
 /// `{"cards": [...]}`, the stored cards. A card is never given a terminal action the committer may not use.
+///
+/// IDEAS-01: a draft that carries an `idea` (the brainstorm module adds it in idea mode) makes cards of that idea:
+/// each targets the idea branch, merges into it (`completion_action` `merge`, whatever the committer's own merge
+/// permission, which `terminal_permissions` still records) and carries `idea_id` = the draft id. A plan's `contracts`
+/// go into every card's `approved_plan_task` and, under "Contracts:", its description.
 pub fn commit_brainstorm(
     ctx: &mut Ctx<'_>,
     draft: &Map<String, Value>,
@@ -808,6 +816,7 @@ pub fn commit_brainstorm(
     if project.get("history_only").is_some_and(truthy) && truthy_at(draft, "autopilot") {
         return bad("Connect source and checks before automatic work");
     }
+    let idea = crate::ideas::idea_of(draft);
     let mut action = completion_action(&project)?;
     if action == "deploy" && !context.deploy {
         action = if context.merge { "merge" } else { "verify" };
@@ -815,14 +824,24 @@ pub fn commit_brainstorm(
     if action == "merge" && !context.merge {
         action = "verify";
     }
-    let target = match draft.get("target_branch").filter(|v| truthy(v)) {
-        Some(value) => Some(value.clone()),
-        None if project.get("merge_enabled").is_some_and(truthy) => project
-            .get("default_target_branch")
-            .or_else(|| project.get("default_branch"))
-            .filter(|v| truthy(v))
-            .cloned(),
-        None => None,
+    if idea.is_some() {
+        action = "merge";
+    }
+    let contracts = plan
+        .get("contracts")
+        .and_then(Value::as_str)
+        .filter(|c| !c.trim().is_empty());
+    let target = match idea.and_then(|i| i.get("branch")).filter(|v| truthy(v)) {
+        Some(branch) => Some(branch.clone()),
+        None => match draft.get("target_branch").filter(|v| truthy(v)) {
+            Some(value) => Some(value.clone()),
+            None if project.get("merge_enabled").is_some_and(truthy) => project
+                .get("default_target_branch")
+                .or_else(|| project.get("default_branch"))
+                .filter(|v| truthy(v))
+                .cloned(),
+            None => None,
+        },
     };
     let target = match target {
         Some(value) => Value::String(branch_value(&value)?),
@@ -869,6 +888,16 @@ pub fn commit_brainstorm(
             description.push_str("\n\nAcceptance criteria:\n");
             description.push_str(&criteria.iter().map(|c| format!("- {c}")).collect::<Vec<_>>().join("\n"));
         }
+        let mut approved = task.clone();
+        if let Some(contracts) = contracts {
+            // The card's run takes its title and description as its idea, at most 20,000 characters: the contracts
+            // shown are clipped to fit, and the approved task keeps them whole.
+            let title = task.get("title").and_then(Value::as_str).unwrap_or_default();
+            let room = CONTRACTS_ROOM.saturating_sub(title.chars().count() + description.chars().count());
+            description.push_str("\n\nContracts:\n");
+            description.push_str(&clip(contracts, room));
+            approved.insert("contracts".to_string(), json!(contracts));
+        }
         let depends_on: Vec<&str> = task
             .get("depends_on")
             .and_then(Value::as_array)
@@ -890,8 +919,14 @@ pub fn commit_brainstorm(
             "origin": {"source": "brainstorm", "draft_id": draft.get("id").cloned().unwrap_or(Value::Null),
                 "task_id": task.get("id").cloned().unwrap_or(Value::Null),
                 "revision": draft.get("revision").cloned().unwrap_or(Value::Null)},
-            "approved_plan_task": Value::Object(task.clone()), "depends_on_cards": depends_on,
+            "approved_plan_task": Value::Object(approved), "depends_on_cards": depends_on,
         }));
+        if idea.is_some() {
+            card.insert(
+                crate::ideas::IDEA_ID_KEY.to_string(),
+                draft.get("id").cloned().unwrap_or(Value::Null),
+            );
+        }
         if !inherited.is_empty() {
             card.insert("attachments".to_string(), Value::Array(inherited.clone()));
         }
@@ -1390,6 +1425,10 @@ pub fn public(view: &dyn View, config: &Config, now: TsUs, card: Doc, inputs: &P
     // COMPUTER-USE-REQUEST-01: what the card asks for, what waits and what its sessions declined, always present.
     let computer_use = computer_use_public(view, Some((config, now)), &card);
     card.insert("computer_use".to_string(), computer_use);
+    // IDEAS-01: the card's idea in short (`idea_id` is the card's own key).
+    if let Some(summary) = crate::ideas::card_summary(view, &card) {
+        card.insert("idea".to_string(), summary);
+    }
     card.entry("completion_action".to_string())
         .or_insert_with(|| json!("merge"));
     card.entry("ci_autofix".to_string())

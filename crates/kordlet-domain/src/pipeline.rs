@@ -671,7 +671,8 @@ pub fn validate_source_context(project: &Value, context: &Value) -> Result<(), R
     }
     let branch = branch_name(g(context, "branch"))?;
     let allowed = g(&settings, "branches").as_array().cloned().unwrap_or_default();
-    if !allowed.iter().any(|b| b == &json!(branch)) {
+    // IDEAS-01: the branch of a live idea of the project is a source too.
+    if !allowed.iter().any(|b| b == &json!(branch)) && !crate::ideas::is_idea_branch_value(project, &json!(branch)) {
         return Err(refuse());
     }
     Ok(())
@@ -701,9 +702,15 @@ pub fn select_source(project: &Value, run: &Map<String, Value>) -> Result<Option
             "Select an enrolled source branch or configure its trusted default",
         ));
     }
+    // IDEAS-01: a run into a live idea branch starts from that branch, or from the idea's target branch while the
+    // idea branch has no head yet.
+    let chosen = match (project.as_object(), chosen.as_str()) {
+        (Some(policy), Some(target)) => crate::ideas::source_branch(policy, target).map_or(chosen, Value::String),
+        _ => chosen,
+    };
     let branch = branch_name(&chosen)?;
     let allowed = g(&settings, "branches").as_array().cloned().unwrap_or_default();
-    if !allowed.iter().any(|b| b == &json!(branch)) {
+    if !allowed.iter().any(|b| b == &json!(branch)) && !crate::ideas::is_idea_branch_value(project, &json!(branch)) {
         return Err(config_error(
             "Selected source branch is outside the enrolled branch allowlist",
         ));
@@ -906,6 +913,12 @@ pub fn job(
             doc.insert("computer_use".into(), Value::Bool(true));
         }
     }
+    // IDEAS-01: whether the step may use its harness's own subagents (the idea of the run's card, else its
+    // brainstorm, else the project; on unless one says off).
+    doc.insert(
+        "subagents".into(),
+        Value::Bool(crate::ideas::step_subagents(ctx.view, &p, &run.cur).unwrap_or(true)),
+    );
     let mut row = Row::new(step::KIND, doc);
     row.put(out);
     event(
@@ -2140,8 +2153,12 @@ pub fn expected_commit(view: &dyn View, step: &Map<String, Value>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// v1 `publication.direct_push_allowed` (`swarmhub/publication.py:11-15`).
+/// v1 `publication.direct_push_allowed` (`swarmhub/publication.py:11-15`). IDEAS-01: a live idea branch of the
+/// project takes the verified head directly whatever `direct_push` says.
 pub fn direct_push_allowed(project: &Value, target: &Value) -> bool {
+    if crate::ideas::is_idea_branch_value(project, target) {
+        return true;
+    }
     let default = gv(project, "default_branch");
     gv(project, "direct_push") == &Value::Bool(true)
         && matches!(default, Value::String(d) if !d.is_empty())

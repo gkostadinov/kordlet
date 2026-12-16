@@ -1341,10 +1341,50 @@ pub fn for_card(
     Some(Value::Object(attention))
 }
 
+/// IDEAS-01: the one attention item of an idea whose card stopped (`needs_owner`): retry the card, finish the idea
+/// without it, or re-plan the rest, each through `POST /api/v1/brainstorms/<id>/idea`. `None` for any other idea,
+/// and while the brainstorm re-plans.
+pub fn for_idea(public: &Value) -> Option<Value> {
+    let idea = public.get("idea").filter(|i| i.is_object())?;
+    if text(idea, "status") != "needs_owner" || truthy(idea.get("replanning").unwrap_or(&Value::Null)) {
+        return None;
+    }
+    let stopped = idea.get("stopped").filter(|s| s.is_object())?;
+    let path = format!("/api/v1/brainstorms/{}/idea", text(public, "id"));
+    let title = clip(text(stopped, "title"), 120);
+    let why = match text(stopped, "because") {
+        "trash" => "was moved to Trash",
+        "cancelled" => "was cancelled",
+        _ => "stopped and has no automatic recovery left",
+    };
+    let actions = [
+        primary(
+            call(action("retry", "Retry the card"), &path, json!({"action": "retry"})),
+            true,
+        ),
+        call(
+            action("finish_without", "Finish without it"),
+            &path,
+            json!({"action": "finish_without"}),
+        ),
+        call(action("replan", "Re-plan the rest"), &path, json!({"action": "replan"})),
+    ];
+    Some(json!({"level": "error", "title": "A card of this idea needs you",
+        "explanation": format!("“{title}” {why}. Retry it, finish the idea without it, or re-plan what is left; the idea waits until you choose."),
+        "card_id": stopped.get("card_id").cloned().unwrap_or(Value::Null),
+        "actions": actions.into_iter().map(Value::Object).collect::<Vec<_>>()}))
+}
+
 /// v1 `for_draft(manager, draft, public)`: attention for a brainstorm draft, from its public projection. `job` is
 /// the failed round the projection's `retry.job_id` names.
 pub fn for_draft(view: &dyn View, public: &Value) -> Option<Value> {
-    if truthy(public.get("deleted_at").unwrap_or(&Value::Null)) || text(public, "status") == "committed" {
+    if truthy(public.get("deleted_at").unwrap_or(&Value::Null)) {
+        return None;
+    }
+    if let Some(item) = for_idea(public) {
+        return Some(item);
+    }
+    if text(public, "status") == "committed" {
         return None;
     }
     let path = format!("/api/v1/brainstorms/{}", text(public, "id"));

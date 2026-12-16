@@ -484,10 +484,18 @@ pub fn select_source(project: &Value, run: &Value) -> Result<Value, String> {
     if branch.is_null() {
         return Err("Select an enrolled source branch or configure its trusted default".to_string());
     }
-    let branch = branch_name(branch)?;
+    let mut branch = branch_name(branch)?;
+    // IDEAS-01: a run into a live idea branch starts from it, or from the idea's target before it has a head.
+    if let Some(source) = project
+        .as_object()
+        .and_then(|p| crate::ideas::source_branch(p, &branch))
+    {
+        branch = source;
+    }
     if !field(&settings, "branches")
         .as_array()
         .is_some_and(|b| b.iter().any(|x| x.as_str() == Some(&branch)))
+        && !crate::ideas::is_idea_branch_value(project, &json!(branch))
     {
         return Err("Selected source branch is outside the enrolled branch allowlist".to_string());
     }
@@ -512,9 +520,11 @@ pub fn validate_context(project: &Value, context: &Value) -> Result<Value, Strin
         return Err(outside());
     }
     let branch = branch_name(&map["branch"])?;
+    // IDEAS-01: the branch of a live idea of the project is a source too.
     if !field(&settings, "branches")
         .as_array()
         .is_some_and(|b| b.iter().any(|x| x.as_str() == Some(&branch)))
+        && !crate::ideas::is_idea_branch_value(project, &json!(branch))
     {
         return Err(outside());
     }

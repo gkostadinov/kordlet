@@ -128,14 +128,19 @@ async fn update(
     let body = json_body(&state, &parts.headers, body).await?;
     if caller.is_brain() {
         caller.scope(&state, "runs:create", Some(&project))?;
+        // IDEAS-01: a brain may also ask for `pr_auto_merge`, which waits for the owner's approval.
         if body
             .keys()
-            .any(|k| !matches!(k.as_str(), "plan" | "revision" | "idempotency_key"))
+            .any(|k| !matches!(k.as_str(), "plan" | "revision" | "idempotency_key" | "pr_auto_merge"))
         {
             return forbidden("Brain credentials can edit draft plans; task settings require the owner");
         }
     }
-    let command = Command::Brainstorm(Cmd::Update { draft_id: id, body });
+    let command = Command::Brainstorm(Cmd::Update {
+        draft_id: id,
+        body,
+        context: caller.brainstorm_context(),
+    });
     draft_reply(&caller, submit(&state, command, &caller.actor()).await?)
 }
 
@@ -406,6 +411,23 @@ async fn restore(
     .await
 }
 
+/// `POST /api/v1/brainstorms/<id>/idea` (IDEAS-01): the owner's action on a draft's idea (`retry`,
+/// `finish_without`, `replan`, `abandon`) or its `pr_auto_merge` and `ci_autofix`.
+async fn idea(
+    State(state): State<AppState>,
+    identity: Identity,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let refusal = "Only the owner may act on an idea";
+    owner_action(state, identity, request, refusal, |body, caller| Cmd::Idea {
+        draft_id: id,
+        body,
+        context: caller.brainstorm_context(),
+    })
+    .await
+}
+
 /// Registration point: the projections this module contributes.
 pub fn projection() -> Vec<Box<dyn kordlet_journal::Projection>> {
     Vec::new()
@@ -435,6 +457,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/brainstorms/{id}/retry", post(retry))
         .route("/api/v1/brainstorms/{id}/delete", post(delete))
         .route("/api/v1/brainstorms/{id}/restore", post(restore))
+        .route("/api/v1/brainstorms/{id}/idea", post(idea))
 }
 
 #[cfg(test)]

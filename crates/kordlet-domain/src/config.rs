@@ -30,7 +30,8 @@ pub const PROJECT_HISTORY_BINDINGS: &str = "project_history_bindings";
 /// (`swarmhub/projects.py:339-371`): the file's policies, then each managed definition (with v1's defaults
 /// `auto_install_dependencies: true` and `evidence_globs: ["*.png", "*.json"]`), then each catalog project, each
 /// replacing a policy of the same id whole, and finally `history_directories` from the bindings of every project
-/// present. The id conflicts v1 refuses at start are refused by `projects::initialize`, not here.
+/// present and `idea_branches` of every project with a live idea (`crate::ideas::overlay`, not v1's). The id conflicts
+/// v1 refuses at start are refused by `projects::initialize`, not here.
 pub fn effective_projects(view: &dyn View, config: &Config) -> BTreeMap<String, Value> {
     let mut projects = config.projects.clone();
     if let Some(Value::Object(managed)) = view.setting(MANAGED_PROJECTS) {
@@ -54,6 +55,8 @@ pub fn effective_projects(view: &dyn View, config: &Config) -> BTreeMap<String, 
             }
         }
     }
+    // IDEAS-01: the live idea branches of each project, so every check that takes the policy accepts them.
+    crate::ideas::overlay(view, &mut projects);
     projects
 }
 

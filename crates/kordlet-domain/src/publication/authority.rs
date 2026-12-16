@@ -28,9 +28,14 @@ pub const PR_POLICIES: [&str; 2] = ["pull_request", "protected_pr"];
 
 /// v1 `direct_push_allowed(project, target)` on JSON, with Python's exceptions: the owner rule of 2026-10-29, only
 /// the default branch merges through a PR and other enrolled branches take the verified head directly.
+/// IDEAS-01: a live idea branch of the project (never its default branch) takes it directly too, whatever
+/// `direct_push` says; the idea's own pull request is what reaches the target.
 pub fn direct_push_allowed_json(project: &Value, target: &Value) -> Result<bool, PyError> {
     if !project.is_object() {
         return Err(PyError::Attribute);
+    }
+    if crate::ideas::is_idea_branch_value(project, target) {
+        return Ok(true);
     }
     if get(project, "direct_push") != Some(&Value::Bool(true)) {
         return Ok(false);
@@ -381,13 +386,16 @@ pub fn authority_with(
     if pr_only != pull_request_only(&job) {
         return Err(outside());
     }
+    // IDEAS-01: a card of an idea publishes into its live idea branch by the owner's commit of the plan; that branch
+    // is no merge branch and the card's own merge permission does not gate it.
+    let idea = !pr_only && crate::ideas::is_idea_branch_value(&p, &target);
     let destination_ok = if pr_only {
         text(&r, "completion_action") == Some("merge")
             && pull_request_base(&p, &r).is_some_and(|base| target.as_str() == Some(base.as_str()))
     } else {
-        py_in_key(&target, &p, "merge_branches").map_err(|_| outside())?
+        idea || py_in_key(&target, &p, "merge_branches").map_err(|_| outside())?
     };
-    if terminal_merge != Value::Bool(true)
+    if (terminal_merge != Value::Bool(true) && !idea)
         || get(&p, "merge_enabled") != Some(&Value::Bool(true))
         || !text(&p, "merge_policy").is_some_and(|m| PR_POLICIES.contains(&m))
         || !truthy_opt(get(&p, "merge_commands"))

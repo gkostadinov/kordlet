@@ -1872,7 +1872,15 @@ pub fn public(view: &dyn View, config: &Config, now: TsUs, project_id: &str, pro
     if project.get("direct_push") == Some(&Value::Bool(true)) {
         publication.insert("direct_push".to_string(), json!(true));
     }
-    if matches!(mode.as_str(), Some("manual_merge" | "auto_merge")) {
+    // IDEAS-01: the idea settings with their defaults.
+    publication.insert("branch_prefix".to_string(), json!(crate::ideas::prefix(project)));
+    publication.insert("pr_auto_merge".to_string(), json!(crate::ideas::pr_auto_merge(project)));
+    publication.insert("auto_fix".to_string(), json!(crate::ideas::ci_autofix(project)));
+    publication.insert(
+        "subagents".to_string(),
+        json!(crate::ideas::subagents(project).unwrap_or(true)),
+    );
+    if matches!(mode.as_str(), Some("manual_merge" | "auto_merge" | "idea_branch")) {
         // PUBLISHER-ANY-01: a project publishes from the one machine the owner named (`merge_worker`), or, when none
         // is named, from any selected machine that can publish it now.
         let pinned = project
@@ -2236,17 +2244,109 @@ fn selection(draft: &Draft<'_>, value: Option<&Value>) -> Result<Vec<String>, Re
     Ok(selected)
 }
 
+/// IDEAS-01: the idea settings of `publication`, which keep the publish mode as it is when sent without one.
+const IDEA_SETTINGS: [&str; 4] = ["branch_prefix", "pr_auto_merge", "auto_fix", "subagents"];
+
+/// Whether a `publication` body changes only idea settings (and so keeps the mode, the branches and the publisher).
+fn settings_only(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|p| !p.is_empty() && p.keys().all(|k| IDEA_SETTINGS.contains(&k.as_str())))
+}
+
+/// IDEAS-01: the idea settings a `publication` body sets, on top of those the project already has: `branch_prefix`
+/// (checked by `ideas::check_prefix`), `pr_auto_merge` and `subagents` stay in `publication`; `auto_fix` is the
+/// project's `ci_autofix`. Only what the owner sent is stored; a reader applies the defaults (`crate::ideas`).
+fn idea_settings(
+    project: &Map<String, Value>,
+    policy: &Map<String, Value>,
+) -> Result<(Map<String, Value>, Option<bool>), Rejection> {
+    let mut kept: Map<String, Value> = project
+        .get("publication")
+        .and_then(Value::as_object)
+        .map(|p| {
+            p.iter()
+                .filter(|(k, _)| matches!(k.as_str(), "branch_prefix" | "pr_auto_merge" | "subagents"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(prefix) = policy.get("branch_prefix") {
+        let prefix = prefix
+            .as_str()
+            .ok_or_else(|| invalid("A branch prefix is 1–32 lowercase letters, digits and ._-/ ending with /"))?;
+        kept.insert(
+            "branch_prefix".to_string(),
+            json!(crate::ideas::check_prefix(prefix).map_err(invalid)?),
+        );
+    }
+    for (key, message) in [
+        ("pr_auto_merge", "Pull request auto-merge must be boolean"),
+        ("subagents", "Subagents must be boolean"),
+    ] {
+        match policy.get(key) {
+            None => {}
+            Some(Value::Bool(flag)) => {
+                kept.insert(key.to_string(), json!(flag));
+            }
+            Some(_) => return Err(invalid(message)),
+        }
+    }
+    let auto_fix = match policy.get("auto_fix") {
+        None => None,
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(_) => return Err(invalid("Auto-fix must be boolean")),
+    };
+    Ok((kept, auto_fix))
+}
+
+/// Writes the idea settings into the project: `publication` keeps `kept`, `auto_fix` becomes `ci_autofix`, and an
+/// idea-branch project auto-merges a card published on its own exactly when its ideas' pull requests do.
+fn put_idea_settings(project: &mut Map<String, Value>, kept: Map<String, Value>, auto_fix: Option<bool>) {
+    let mut publication = project
+        .get("publication")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| {
+            let mode = crate::ideas::project_mode(&Value::Object(project.clone()));
+            let mut fresh = Map::new();
+            fresh.insert("mode".to_string(), json!(mode));
+            fresh
+        });
+    publication.extend(kept);
+    let idea_mode = publication.get("mode").and_then(Value::as_str) == Some(crate::ideas::IDEA_MODE);
+    let auto = publication.get("pr_auto_merge") == Some(&Value::Bool(true));
+    project.insert("publication".to_string(), Value::Object(publication));
+    if idea_mode {
+        project.insert("auto_merge".to_string(), json!(auto));
+    }
+    if let Some(flag) = auto_fix {
+        project.insert("ci_autofix".to_string(), json!(flag));
+    }
+}
+
 /// `projects._publication`: the owner's publication policy, checked against what the selected workers privately
 /// enrolled. Sets the project's merge fields, or refuses.
+///
+/// IDEAS-01: `idea_branch` publishes like `auto_merge` (the project must be able to merge, with a publisher and
+/// enrolled destinations); its cards merge into their idea's branch and each idea opens one pull request. The idea
+/// settings ([`IDEA_SETTINGS`]) come with any mode, or alone, when they keep the mode as it is.
 fn apply_publication(draft: &Draft<'_>, project: &mut Map<String, Value>, value: &Value) -> Result<(), Rejection> {
     let Some(policy) = value.as_object().filter(|p| {
-        p.keys()
-            .all(|k| matches!(k.as_str(), "mode" | "branches" | "worker_id" | "protection"))
+        p.keys().all(|k| {
+            matches!(k.as_str(), "mode" | "branches" | "worker_id" | "protection")
+                || IDEA_SETTINGS.contains(&k.as_str())
+        })
     }) else {
         return Err(invalid("Publication accepts a mode, enrolled branches and worker"));
     };
+    let (kept, auto_fix) = idea_settings(project, policy)?;
+    if settings_only(value) {
+        put_idea_settings(project, kept, auto_fix);
+        return Ok(());
+    }
     let mode = match policy.get("mode").and_then(Value::as_str) {
-        Some(mode @ ("verify" | "manual_merge" | "auto_merge")) => mode,
+        Some(mode @ ("verify" | "manual_merge" | "auto_merge" | "idea_branch")) => mode,
         _ => return Err(invalid("Choose verification or merge into the task branch")),
     };
     if mode == "verify" {
@@ -2259,6 +2359,7 @@ fn apply_publication(draft: &Draft<'_>, project: &mut Map<String, Value>, value:
         project.insert("publication".to_string(), json!({"mode": "verify"}));
         project.remove("merge_worker");
         project.remove("default_target_branch");
+        put_idea_settings(project, kept, auto_fix);
         return Ok(());
     }
     let view = draft.view();
@@ -2408,6 +2509,7 @@ fn apply_publication(draft: &Draft<'_>, project: &mut Map<String, Value>, value:
         "authorization".to_string(),
         json!("Owner authorized implementation, trusted verification and normal GitHub PR merging into the explicitly enrolled destination branches. Never bypass repository rules or deploy without separate enrollment."),
     );
+    put_idea_settings(project, kept, auto_fix);
     Ok(())
 }
 
@@ -2927,8 +3029,10 @@ pub fn update(ctx: &mut Ctx<'_>, project_id: &str, body: &Map<String, Value>) ->
     }
     // How a finished task is published, and how long the next step may run (a step keeps the limit it was created
     // with), change nothing a running step uses.
+    // IDEAS-01: nor do the idea settings, which reach the ideas and steps created after them.
     const WHILE_BUSY: [&str; 4] = ["direct_push", "idempotency_key", "timeout_s", "implement_timeout_s"];
-    if busy(d.view(), project_id) && body.keys().any(|k| !WHILE_BUSY.contains(&k.as_str())) {
+    let settings = |k: &str| k == "publication" && body.get(k).is_some_and(settings_only);
+    if busy(d.view(), project_id) && body.keys().any(|k| !WHILE_BUSY.contains(&k.as_str()) && !settings(k)) {
         return Err(Rejection::Conflict(
             "Wait for this project's active jobs to finish before editing its setup".to_string(),
         ));
@@ -5172,6 +5276,79 @@ mod publication_tests {
             listed["projects"][0]["publication"]["available_workers"],
             json!(["one"])
         );
+    }
+
+    /// IDEAS-01: `idea_branch` publishes as `auto_merge` does, with the idea settings beside it; the settings alone keep
+    /// the mode, a bad prefix is refused, and a project created without a mode keeps verification.
+    #[test]
+    fn the_idea_branch_mode_and_its_settings() {
+        let mut world = world();
+        capable(
+            &mut world,
+            "one",
+            json!([{"repo": "owner/repo", "branches": ["main", "preview"], "policy": "pull_request"}]),
+        );
+        assert_eq!(
+            create(
+                &mut world,
+                json!({"mode": "idea_branch", "branches": ["main"], "branch_prefix": "Ideas/"})
+            ),
+            Err(Rejection::BadRequest(
+                "A branch prefix is 1–32 lowercase letters, digits and ._-/ ending with /".into()
+            ))
+        );
+        let created = create(
+            &mut world,
+            json!({"mode": "idea_branch", "branches": ["main"], "branch_prefix": "team/ideas/", "auto_fix": false}),
+        )
+        .expect("created");
+        let id = created["project"]["id"].as_str().expect("an id").to_string();
+        let policy = policy_of(&world, &id);
+        assert_eq!(policy["completion_action"], json!("merge"));
+        assert_eq!(policy["merge_enabled"], json!(true));
+        assert_eq!(
+            policy["auto_merge"],
+            json!(false),
+            "the pull request waits for the owner by default"
+        );
+        assert_eq!(policy["ci_autofix"], json!(false));
+        assert_eq!(policy["publication"]["mode"], json!("idea_branch"));
+        assert_eq!(policy["publication"]["branch_prefix"], json!("team/ideas/"));
+        let shown = &created["project"]["publication"];
+        assert_eq!(shown["mode"], json!("idea_branch"));
+        assert_eq!(shown["branch_prefix"], json!("team/ideas/"));
+        assert_eq!(shown["pr_auto_merge"], json!(false));
+        assert_eq!(shown["auto_fix"], json!(false));
+        assert_eq!(shown["subagents"], json!(true));
+        assert_eq!(crate::ideas::project_mode(&policy), "idea_branch");
+        assert_eq!(crate::ideas::default_publish_mode(&policy), "idea_branch");
+        // The settings alone change nothing else, even while the project has work.
+        update_publication(
+            &mut world,
+            &id,
+            json!({"pr_auto_merge": true, "subagents": false, "auto_fix": true}),
+        )
+        .expect("settings");
+        let policy = policy_of(&world, &id);
+        assert_eq!(policy["publication"]["mode"], json!("idea_branch"));
+        assert_eq!(policy["merge_branches"], json!(["main"]));
+        assert_eq!(policy["auto_merge"], json!(true));
+        assert_eq!(policy["ci_autofix"], json!(true));
+        assert_eq!(policy["publication"]["subagents"], json!(false));
+        assert_eq!(crate::ideas::subagents(&policy), Some(false));
+        assert!(update_publication(&mut world, &id, json!({"pr_auto_merge": "yes"})).is_err());
+        // Back to verification: the idea settings stay, and nothing merges.
+        update_publication(&mut world, &id, json!({"mode": "verify"})).expect("verify");
+        let policy = policy_of(&world, &id);
+        assert_eq!(crate::ideas::project_mode(&policy), "verify");
+        assert_eq!(crate::ideas::default_publish_mode(&policy), "verify");
+        assert_eq!(policy["publication"]["branch_prefix"], json!("team/ideas/"));
+        assert!(!crate::ideas::can_merge(&policy));
+        // A project that never chose a mode reads as its merge fields say.
+        let unset = json!({"completion_action": "verify", "merge_enabled": false});
+        assert_eq!(crate::ideas::project_mode(&unset), "verify");
+        let merging = json!({"completion_action": "merge", "merge_enabled": true, "auto_merge": true});
+        assert_eq!(crate::ideas::default_publish_mode(&merging), "per_card");
     }
 
     fn advertise(world: &mut World, id: &str, project: &str) {

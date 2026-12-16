@@ -479,5 +479,44 @@ mod api {
             assert_eq!(error_of(&outside), "Project is outside brain credential scope");
             server.stop().await;
         }
+
+        /// IDEAS-01: a brain may ask for the pull request auto-merge, which waits for the owner; only the owner acts
+        /// on an idea, and a draft with no idea has nothing to act on.
+        #[tokio::test]
+        async fn a_brain_asks_for_auto_merge_and_only_the_owner_acts_on_an_idea() {
+            let server = Server::start(seed()).await;
+            let asked = server
+                .post(
+                    "/api/v1/brainstorms/brainstorm-1",
+                    json!({"pr_auto_merge": true, "revision": 1, "idempotency_key": "ask"}),
+                    BRAIN,
+                )
+                .await;
+            assert_eq!(asked.status, StatusCode::OK, "{}", text(&asked));
+            let draft = json_of(&server.get("/api/v1/brainstorms/brainstorm-1", ADMIN).await);
+            assert_eq!(draft["pr_auto_merge"], json!(false));
+            assert!(draft["pr_auto_merge_pending"]["approval_id"].is_string());
+            assert_eq!(draft["idea"], serde_json::Value::Null);
+            let refused = server
+                .post(
+                    "/api/v1/brainstorms/brainstorm-1/idea",
+                    json!({"action": "retry"}),
+                    BRAIN,
+                )
+                .await;
+            assert_eq!(error_of(&refused), "Only the owner may act on an idea");
+            let none = server
+                .post(
+                    "/api/v1/brainstorms/brainstorm-1/idea",
+                    json!({"action": "retry"}),
+                    ADMIN,
+                )
+                .await;
+            assert_eq!(
+                (none.status, error_of(&none).as_str()),
+                (StatusCode::CONFLICT, "This brainstorm has no idea")
+            );
+            server.stop().await;
+        }
     }
 }

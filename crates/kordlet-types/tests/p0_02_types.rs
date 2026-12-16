@@ -633,6 +633,11 @@ fn v1_samples() -> Vec<(&'static str, Option<&'static str>, Value)> {
         ("brainstorm.deleted", run, json!({"draft_id": "draft-1"})),
         ("brainstorm.restored", run, json!({"draft_id": "draft-1"})),
         (
+            "brainstorm.idea_changed",
+            run,
+            json!({"draft_id": "draft-1", "action": "needs_owner", "status": "needs_owner", "card_id": "card-1", "because": "failed"}),
+        ),
+        (
             "project.created",
             None,
             json!({"project_id": "demo", "github_repo": "acme/demo", "selected_workers": []}),

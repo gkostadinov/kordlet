@@ -45,6 +45,33 @@ pub struct CardView {
     /// COMPUTER-USE-REQUEST-01: what the card asks for, what waits for the owner and what its sessions declined.
     #[serde(default)]
     pub computer_use: CardComputerUseView,
+    /// IDEAS-01: the brainstorm draft whose idea the card belongs to; absent for a card of no idea.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idea_id: Option<String>,
+    /// IDEAS-01: that idea in short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idea: Option<CardIdeaView>,
+}
+
+/// IDEAS-01: the idea a card belongs to, as the board shows it next to the card.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CardIdeaView {
+    /// The brainstorm draft that holds the idea.
+    pub draft_id: String,
+    /// The idea branch the idea's cards merge into.
+    pub branch: String,
+    /// Where the idea's pull request goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    /// `active`, `finishing`, `pr_open`, `merged`, `needs_owner` or `closed`.
+    pub status: String,
+    /// How many of the idea's cards (all but the dropped ones) are done.
+    pub landed: u64,
+    /// How many cards the idea counts.
+    pub total: u64,
+    /// The idea's pull request (`number`, `url`, `state`, `checks`) once it is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<serde_json::Value>,
 }
 
 /// COMPUTER-USE-REQUEST-01: a card's computer use as the board shows it.

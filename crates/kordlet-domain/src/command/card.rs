@@ -176,18 +176,25 @@ pub(crate) fn react(
             .entity(crate::entities::approval::KIND, id)
             .and_then(|d| d.get("kind").and_then(Value::as_str).map(str::to_string));
         let cmd = match kind.as_deref() {
-            Some(crate::board::card::COMPUTER_USE_REQUEST_APPROVAL) => Cmd::ComputerUseDecided {
-                approval_id: id.to_string(),
-            },
-            Some(crate::board::card::COMPUTER_USE_APP_APPROVAL) => Cmd::ComputerUseAppDecided {
-                approval_id: id.to_string(),
-            },
+            Some(crate::board::card::COMPUTER_USE_REQUEST_APPROVAL) => {
+                crate::engine::Command::Card(Cmd::ComputerUseDecided {
+                    approval_id: id.to_string(),
+                })
+            }
+            Some(crate::board::card::COMPUTER_USE_APP_APPROVAL) => {
+                crate::engine::Command::Card(Cmd::ComputerUseAppDecided {
+                    approval_id: id.to_string(),
+                })
+            }
+            // IDEAS-01: a requested pull request auto-merge of an idea.
+            Some(crate::ideas::PR_AUTO_MERGE_APPROVAL) => {
+                crate::engine::Command::Brainstorm(crate::command::brainstorm::Cmd::IdeaAutoMergeDecided {
+                    approval_id: id.to_string(),
+                })
+            }
             _ => continue,
         };
-        out.push(Submission::new(
-            crate::engine::Command::Card(cmd),
-            crate::engine::Actor::new("system"),
-        ));
+        out.push(Submission::new(cmd, crate::engine::Actor::new("system")));
     }
     // `WorkflowTemplates`: a decided or expired phase approval resumes its template run, once per run per batch.
     if !flags.on(kordlet_types::Flag::WorkflowTemplates) {

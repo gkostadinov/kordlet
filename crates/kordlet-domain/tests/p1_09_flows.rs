@@ -38,7 +38,14 @@ impl Prompts for Kit {
     fn render(&self, key: PromptKey, vars: &PromptVars) -> Rendered {
         let get = |name: &str| vars.get(name).unwrap_or_default().to_string();
         let text = match key {
-            PromptKey::BrainstormRound => format!("{}\nConversation:\n{}", get("instructions"), get("conversation")),
+            // The builtin kit's layout: the round's instructions with the plan's task shape, then the conversation and
+            // what the round adds after it.
+            PromptKey::BrainstormRound => format!(
+                "{}\nConversation:\n{}{}",
+                bs::round_instructions(&get("task_shape")),
+                get("conversation"),
+                get("instructions")
+            ),
             PromptKey::EvidenceAnswer => format!(
                 "Answer using the controller-recorded facts below.\nRun:\n{}\nController evidence:\n{}\nQuestion:\n{}",
                 get("facts"),
@@ -574,7 +581,11 @@ mod brainstorm {
         assert_eq!(run.status().map(|s| s.as_str()), Some("brainstorming"));
         // The round's prompt is the instructions and the bounded conversation.
         let prompt = job["prompt"].as_str().expect("prompt");
-        assert!(prompt.starts_with(bs::ROUND_INSTRUCTIONS), "{prompt}");
+        let mode = bs::publish_mode(&world.view, &world.config, &draft);
+        assert!(
+            prompt.starts_with(&bs::round_instructions(bs::task_shape(mode))),
+            "{prompt}"
+        );
         assert!(prompt.contains("\nConversation:\n{\"idea\": \"Build a small feature and its follow-up\", \"latest_message\": \"Build a small feature and its follow-up\", \"messages\": [], \"questions\": [], \"answers\": {}, \"plan\": null, \"context_truncated\": false}"), "{prompt}");
     }
 
@@ -1956,9 +1967,10 @@ mod brainstorm {
         world
             .decide(|host, ctx| bs::message_with(host, ctx, &id, &body))
             .expect("a new round");
+        let mode = bs::publish_mode(&world.view, &world.config, &world.draft(&id));
         let expected = format!(
             "{}\nConversation:\n{}",
-            bs::ROUND_INSTRUCTIONS,
+            bs::round_instructions(bs::task_shape(mode)),
             r#"{"idea": "Idea é text", "latest_message": "Refine please", "messages": [{"role": "user", "text": "Idea é text"}, {"role": "assistant", "text": "Summary one"}], "questions": [{"id": "audience", "prompt": "Who is it for?", "type": "single_choice", "required": true, "options": [{"id": "team", "label": "Team", "description": ""}, {"id": "public", "label": "Public", "description": "Everyone"}]}], "answers": {"audience": "team"}, "plan": null, "context_truncated": false}"#
         );
         assert_eq!(queued_prompt(&world), expected);
@@ -1977,8 +1989,12 @@ mod brainstorm {
             .decide(|host, ctx| bs::message_with(host, ctx, &id, &body))
             .expect("a new round");
         let prompt = queued_prompt(&world);
-        // v1 builds exactly this prompt: 11,054 characters, texts cut to 4,000, identifiers and the newest message whole.
-        assert_eq!(prompt.chars().count(), 11054);
+        // v1 builds exactly this conversation: 9,282 characters (11,054 with v1's instructions), texts cut to 4,000,
+        // identifiers and the newest message whole.
+        let mode = bs::publish_mode(&world.view, &world.config, &world.draft(&id));
+        let head = format!("{}\nConversation:\n", bs::round_instructions(bs::task_shape(mode)));
+        assert!(prompt.starts_with(&head));
+        assert_eq!(prompt.chars().count() - head.chars().count(), 9282);
         assert!(prompt.contains(&format!("\"plan\": {{\"summary\": \"{}\", \"tasks\": [{{\"id\": \"first\", \"title\": \"T\", \"prompt\": \"{}\", \"depends_on\": [], \"acceptance_criteria\": [\"{}\"]}}]}}", "S".repeat(4000), "P".repeat(4000), "c".repeat(700))));
         assert!(prompt.ends_with(", \"context_truncated\": true}"));
         // A context that cannot fit even at the smallest limit refuses the message before anything changes.

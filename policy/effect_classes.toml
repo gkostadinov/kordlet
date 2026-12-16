@@ -49,6 +49,10 @@ exec = ["ssh.exec", "host.exec", "vm.guest_exec"]
 "computer_use.request" = "T2"
 "computer_use.app" = "T2"
 
+# IDEAS-01: the owner's approval of a brain's, an MCP participant's or a hub principal's request to merge an idea's
+# pull request once its required checks pass. The owner taps; nothing else.
+"idea.pr_auto_merge" = "T2"
+
 # A workflow template's approval phase (WorkflowTemplates): the phase names its own tier, never below this.
 "workflow.gate" = "T1"
 

@@ -119,8 +119,11 @@ prompt_vars! {
         idea,
         /// The conversation so far.
         conversation,
-        /// The round's instructions (first round, answers received or format retry).
+        /// What the round adds after the conversation (the duplicate-search note with `PlanDedupe`), or empty.
         instructions,
+        /// How the plan's tasks are published (per card, into one idea branch, or not at all), with what the plan's
+        /// contracts hold (`brainstorm::task_shape`).
+        task_shape,
     }
     /// Combine parallel changes (`controller.py:1957-1974`).
     CombineParallel => "combine", CombineParallelVars {

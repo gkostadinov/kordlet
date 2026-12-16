@@ -112,6 +112,8 @@ fn card_view_with(
             })
             .collect(),
         computer_use,
+        idea_id: opt(doc, kordlet_domain::ideas::IDEA_ID_KEY),
+        idea: kordlet_domain::ideas::card_summary(view, &raw).and_then(|s| serde_json::from_value(s).ok()),
     }
 }
 

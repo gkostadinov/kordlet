@@ -197,6 +197,25 @@ on screen.
 Journal kinds: `card.computer_use_requested` (with `in_force` and `approval_id`), `card.computer_use_decided`,
 `card.computer_use_noted`, `job.computer_use_requeued` and `system.machine_apps`.
 
+## Ideas
+
+A brainstorm whose plan publishes in the `idea_branch` mode becomes an idea: one branch and one pull request for the
+plan ([ideas](ideas.md)). The routes are the hub's (`/api/v1`):
+
+- `POST /api/v1/projects[/<id>]` takes `publication.mode = "idea_branch"` and the settings `branch_prefix`,
+  `pr_auto_merge`, `auto_fix` and `subagents`, alone or with a mode. Project reads show them under `publication`.
+- `POST /api/v1/brainstorms[/<id>]` takes `publish_mode` (`idea_branch`, `per_card`, `verify`), `pr_auto_merge` and
+  `subagents`. A brain may send `pr_auto_merge` with a plan edit; `true` from anyone but the owner waits as a tier 2
+  approval of kind `idea_pr_auto_merge` and shows as `pr_auto_merge_pending`. Draft reads show the values in force
+  and, once committed, the `idea` with `landed` and `total`.
+- `POST /api/v1/brainstorms/<id>/idea` (owner only): `{"action": "retry" | "finish_without" | "replan" |
+  "abandon"}` and/or `{"pr_auto_merge": bool, "ci_autofix": bool}`, with an optional `idempotency_key`. The first
+  three need an idea in `needs_owner`. Answers `{"draft": ...}`.
+
+A card of an idea carries `idea_id` (the draft id) and `idea`, `{draft_id, branch, target_branch, status, landed,
+total, pr}`, in `GET /api/v2/cards[/<id>]` and in the hub's card reads. The plan's `contracts` reach each card in
+`approved_plan_task.contracts`. Journal kind: `brainstorm.idea_changed`.
+
 ## MCP
 
 Kordlet is an MCP server in two ways:

@@ -970,9 +970,12 @@ fn to_stage(seams: &dyn Seams, work: &mut Work<'_, '_>, card_id: &str, lane: &st
                 .to_string();
             // EMPTY-TARGET-PR-01: a card without a target opens its pull request into the branch its source came from,
             // which must exist as a target would; when that branch is unknown, `merge_reason` says so below.
+            // IDEAS-01: a live idea branch need not exist on GitHub yet: the first card's publication creates it.
             let checked = if target.is_empty() {
                 let policy = completion::project_of(work, &raw)?;
                 crate::publication::authority::pull_request_base(&Value::Object(policy), &Value::Object(run.clone()))
+            } else if crate::ideas::is_idea_branch(&completion::project_of(work, &raw)?, &target) {
+                None
             } else {
                 Some(target)
             };

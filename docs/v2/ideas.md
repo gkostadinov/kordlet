@@ -29,8 +29,11 @@ A project chooses what happens when a task is done (`publication.mode`):
 | `manual_merge` | Each card is published for the owner to merge. |
 | `verify` | Nothing is published; the verified work stays with the worker. |
 
-A project created from the hub or the phone starts in `idea_branch`. An existing project keeps its mode until the
-owner changes it. A brainstorm can override the mode for its own plan (`publish_mode`: `idea_branch`, `per_card` or
+A project created from the hub or the phone starts in `idea_branch` (the form sends it). A project created through the
+API without `publication.mode` keeps the earlier default, and an existing project keeps its mode until the owner
+changes it. `idea_branch` needs a project that can merge (a publisher, enrolled destination branches and a merge
+policy other than `never`); it publishes as `auto_merge` does, and idea branches take direct pushes whatever
+`direct_push` says. A brainstorm can override the mode for its own plan (`publish_mode`: `idea_branch`, `per_card` or
 `verify`; `per_card` is the project's own per-card publication).
 
 ## Settings
@@ -45,12 +48,19 @@ Project (`publication` in `POST /api/v1/projects[/<id>]`):
 | `auto_fix` | `true` | Repair failing checks of an idea's pull request (the project's `ci_autofix`). |
 | `subagents` | `true` | Let every step use subagents (see below). |
 
+The settings may be sent alone (`{"publication": {"pr_auto_merge": true}}`), which keeps the mode and branches and is
+accepted while the project has work. In `idea_branch` mode the project's `auto_merge` follows `pr_auto_merge`.
+
 Brainstorm draft (create and update): `publish_mode`, `target_branch`, `pr_auto_merge`, `ci_autofix`, `subagents`. Each is copied
-from the project when absent. They can change until the plan is added to To do; after that the idea keeps its own copy,
+from the project when absent: the draft stores only what was sent, and its reads show the values in force. They can change until the plan is added to To do; after that the idea keeps its own copy,
 and `pr_auto_merge` and `ci_autofix` stay editable on the idea (`POST /api/v1/brainstorms/<id>/idea`).
 
 Only the owner can turn `pr_auto_merge` on: a brain, an MCP participant or a hub principal that asks for it gets an
-owner approval, and the idea opens its pull request without merging until the owner approves.
+owner approval (tier 2, kind `idea_pr_auto_merge`, effect `idea.pr_auto_merge`, 7 days), and the idea opens its pull
+request without merging until the owner approves. While it waits the draft shows `pr_auto_merge_pending`
+(`{approval_id, requested_by, requested_at}`); a newer request or the owner's own setting supersedes it. Approved, the
+draft (or its idea, once committed) gets `pr_auto_merge: true`; declined or expired, nothing changes. Every step is
+journaled as `brainstorm.idea_changed`.
 
 ## The idea
 
@@ -58,7 +68,7 @@ Adding a plan to To do in idea mode stores an `idea` object on the draft:
 
 ```json
 {"branch": "kordlet/<slug>", "target_branch": "main", "prefix": "kordlet/",
- "pr_auto_merge": false, "ci_autofix": true, "status": "active",
+ "pr_auto_merge": false, "ci_autofix": true, "subagents": true, "status": "active",
  "head": null, "card_ids": ["card-…"], "dropped_card_ids": [],
  "finish_card_id": null, "pr": null, "created_at": "…", "updated_at": "…"}
 ```
@@ -71,11 +81,19 @@ Adding a plan to To do in idea mode stores an `idea` object on the draft:
   was cancelled, see below) and `closed` (the pull request was closed without merging, or the owner abandoned the
   idea).
 - **Head.** The idea branch's head after the last publication into it. `null` until the first card lands.
+- **Waiting for the owner.** `stopped` (`{card_id, title, because, at}`, `because` being `failed`, `cancelled` or
+  `trash`) names the card that stopped the idea; `replanning: true` while a re-plan is open.
+
+Drafts read through `GET /api/v1/brainstorms[/<id>]` carry the idea with `landed` and `total` (its cards that are not
+dropped, and how many of them are done). Every change to an idea is journaled as `brainstorm.idea_changed`.
 
 Every card of the idea gets `target_branch` = the idea branch, `completion_action` = `merge` and `idea_id` = the draft
 id. The idea branch is accepted as a source and a merge destination wherever an enrolled branch is (source allowlist,
 merge branches, the branch report before Done), and only for that project and only while the idea is not `closed`
-or `merged`. It is never the repository's default branch.
+or `merged`. It is never the repository's default branch. The controller adds the live idea branches of a project to
+its effective policy as `idea_branches` (`{"<branch>": {draft_id, target_branch, head, status}}`); this key is derived
+and never set by hand. A card merging into its idea branch needs no owner merge permission (its
+`terminal_permissions` stay as they are).
 
 **Before the branch exists** (`head` is `null`) a card's run starts from the head of the idea's target branch, and
 its publication creates the idea branch. After that every card starts from the idea branch's current head, so it sees
@@ -88,7 +106,9 @@ same target (the idea branch) and starts from that head.
 
 The brainstorm's plan carries `contracts`: the shared data formats, interfaces and file owners that the tasks agree
 on, at most 8000 characters. The owner sees them with the plan before adding it to To do. Every card of the idea
-carries them in its prompt. A separate contracts task, which the others depend on, is planned only when shared code
+carries them in its prompt: whole in `approved_plan_task.contracts`, and appended to its description under
+`Contracts:` (clipped to keep the card's idea within the run's 20,000 characters). A plan in any mode may carry
+contracts; the brainstorm prompt says how the tasks ship in the draft's publish mode. A separate contracts task, which the others depend on, is planned only when shared code
 (a common type, schema or module) has to exist before the other tasks can start. Tasks of one idea need not ship on
 their own; they must keep the contracts.
 
@@ -117,6 +137,13 @@ When a card of an idea is cancelled, moved to Trash, or stops with no automatic 
 - **Finish without it.** The card is dropped from the idea (`dropped_card_ids`); cards that depend on it stop waiting
   for it and start from the idea branch as it is.
 - **Re-plan.** The brainstorm reopens with the idea's state so the brain can plan the rest.
+
+The owner answers with `POST /api/v1/brainstorms/<id>/idea` and `{"action": "retry" | "finish_without" | "replan"}`.
+A failed card counts as stopped only when no step of its run is queued or running and no CI repair run of it is
+active. On Re-plan the card is dropped, the brainstorm gets a message that lists what landed, what is open and what
+was dropped, and a new round plans the rest; adding that plan appends its cards to the same idea and branch. The same
+route sets the idea's `pr_auto_merge` and `ci_autofix`, and `{"action": "abandon"}` closes the idea (its cards are not
+cancelled, but its branch is no longer accepted anywhere). Owner only.
 
 ## Finishing
 
@@ -159,7 +186,9 @@ failing on the push.
 
 Every step may use its harness's own native subagents (Claude Code's subagents through its `Task` tool, Codex's
 and omp's own subagent features where their CLI has them) unless the project or the idea turns them off (`subagents`,
-default `true`). Kordlet does not imitate subagents; it lets the harness use its own:
+default `true`). Every step's job carries `subagents: bool`: the idea's setting for a card of an idea, else the
+setting of the run's brainstorm draft, else the project's. Kordlet does not imitate subagents; it lets the harness use
+its own:
 
 - Plan and review sessions get read-only subagents, with the same read-only tools as the session.
 - The implement prompt asks the agent to split independent parts of its task across subagents working in the same
@@ -174,6 +203,8 @@ default `true`). Kordlet does not imitate subagents; it lets the harness use its
   auto-merge and auto-fix, prefilled from the project. The phone's task options and brainstorm sheet have the same
   fields.
 - The project settings have the publish mode, the branch prefix, auto-merge and auto-fix.
+- A card of an idea carries `idea_id` and `idea` (`{draft_id, branch, target_branch, status, landed, total, pr}`)
+  in the hub's card reads and in `GET /api/v2/cards[/<id>]`.
 
 ## Worker contract
 

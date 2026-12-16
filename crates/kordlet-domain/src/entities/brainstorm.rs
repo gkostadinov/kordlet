@@ -45,14 +45,23 @@ fn by_project(doc: &Value) -> Vec<IndexArg> {
     text_of(doc, "project")
 }
 
-/// Registration point: the indexes this entity declares. `brainstorm_project` is v1's `brainstorm_drafts.project`.
+/// Registration point: the indexes this entity declares. `brainstorm_project` is v1's `brainstorm_drafts.project`;
+/// `brainstorm_live_idea` holds the drafts whose idea is live (`crate::ideas::live_key`).
 pub fn indexes() -> Vec<IndexSpec> {
-    vec![IndexSpec {
-        name: "brainstorm_project",
-        kind: KIND,
-        columns: &["project"],
-        extract: by_project,
-    }]
+    vec![
+        IndexSpec {
+            name: "brainstorm_project",
+            kind: KIND,
+            columns: &["project"],
+            extract: by_project,
+        },
+        IndexSpec {
+            name: crate::ideas::LIVE_INDEX,
+            kind: KIND,
+            columns: &["live"],
+            extract: crate::ideas::live_key,
+        },
+    ]
 }
 
 #[cfg(test)]

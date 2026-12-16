@@ -287,6 +287,53 @@
         ],
         "type": "object"
       },
+      "CardIdeaView": {
+        "description": "IDEAS-01: the idea a card belongs to, as the board shows it next to the card.",
+        "properties": {
+          "branch": {
+            "description": "The idea branch the idea's cards merge into.",
+            "type": "string"
+          },
+          "draft_id": {
+            "description": "The brainstorm draft that holds the idea.",
+            "type": "string"
+          },
+          "landed": {
+            "description": "How many of the idea's cards (all but the dropped ones) are done.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pr": {
+            "description": "The idea's pull request (`number`, `url`, `state`, `checks`) once it is open."
+          },
+          "status": {
+            "description": "`active`, `finishing`, `pr_open`, `merged`, `needs_owner` or `closed`.",
+            "type": "string"
+          },
+          "target_branch": {
+            "description": "Where the idea's pull request goes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "How many cards the idea counts.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "draft_id",
+          "branch",
+          "status",
+          "landed",
+          "total"
+        ],
+        "type": "object"
+      },
       "CardMove": {
         "additionalProperties": false,
         "description": "`POST /api/v2/cards/<id>/move`.",
@@ -340,6 +387,24 @@
           },
           "id": {
             "type": "string"
+          },
+          "idea": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CardIdeaView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "IDEAS-01: that idea in short."
+          },
+          "idea_id": {
+            "description": "IDEAS-01: the brainstorm draft whose idea the card belongs to; absent for a card of no idea.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "lane": {
             "description": "`backlog`, `plan`, `implement`, `test`, `review` or `done`; `held` for a card held as a likely duplicate\n(`PlanDedupe`), which the owner starts anyway by moving it to `plan`.",

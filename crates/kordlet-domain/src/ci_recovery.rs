@@ -663,8 +663,12 @@ pub fn lifecycle_reason(view: &dyn View, run: &Value) -> Option<String> {
     None
 }
 
-/// v1 `publication.direct_push_allowed` (`publication.py:11-15`).
+/// v1 `publication.direct_push_allowed` (`publication.py:11-15`). IDEAS-01: a live idea branch of the project takes
+/// the verified head directly whatever `direct_push` says.
 pub fn direct_push_allowed(project: &Value, target: &Value) -> bool {
+    if crate::ideas::is_idea_branch_value(project, target) {
+        return true;
+    }
     let default = g(project, "default_branch");
     let branches = g(project, "merge_branches").as_array().cloned().unwrap_or_default();
     is_true(g(project, "direct_push"))
