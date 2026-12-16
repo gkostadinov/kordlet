@@ -1,4 +1,4 @@
-// What the hub at / (`swarmhub/static/hub/`) shows and sends for ideas (docs/v2/ideas.md, IDEAS-01): the Advanced
+// What the hub at / (`hub/`) shows and sends for ideas (docs/v2/ideas.md, IDEAS-01): the Advanced
 // choices of a new task or brainstorm, an idea's progress and chip, and the project's idea settings.
 
 import { test } from "node:test";
@@ -19,10 +19,10 @@ import {
   ideaStoppedText,
   ideaWaiting,
   projectPublishMode,
-} from "../../../swarmhub/static/hub/model.js";
-import { ideaSettings, projectPayload, publicationPayload } from "../../../swarmhub/static/hub/view-settings.js";
-import { createBrainstorm, createTask, ideaUpdate } from "../../../swarmhub/static/hub/actions.js";
-import { setMock } from "../../../swarmhub/static/hub/api.js";
+} from "../../../hub/model.js";
+import { ideaSettings, projectPayload, publicationPayload } from "../../../hub/view-settings.js";
+import { createBrainstorm, createTask, ideaUpdate } from "../../../hub/actions.js";
+import { setMock } from "../../../hub/api.js";
 
 test("a new task or brainstorm starts from the project's publication", () => {
   assert.deepEqual(PUBLISH_MODES.map((mode) => mode.id), ["idea_branch", "per_card", "verify"]);
