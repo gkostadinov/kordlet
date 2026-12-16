@@ -358,3 +358,20 @@ scenario = "a-qa-visual-card-captures-reviews-and-completes-on-the-owners-accept
 flags = ["workflow_templates"]
 systems = ["rust"]
 reason = "a qa-visual card runs its template's phases: the Rust worker's capture stage stores screenshot receipts for the head under test, the reviewer gets them, and the owner's acceptance completes the run"
+
+# v1 published its own code as the release (a version, the digest and size of a bundle) and its workers updated
+# themselves from it. The Rust controller answers `/api/v1/release` with the bridge bundle for a v1 worker the owner
+# selected for handover and otherwise with the caller's own version, and Rust workers update through a signed release
+# manifest (`[release]` in worker.toml), so there is no one published version for these scenarios to read.
+
+[[flagged-difference]]
+scenario = "the-controller-publishes-one-reproducible-release-to-workers-and-the-owner-only"
+systems = ["rust"]
+flag = ""
+reason = "v1 publishes its own code as a reproducible release bundle; the Rust controller publishes only a handover bridge, to the v1 workers the owner selects, and otherwise answers with the caller's own version"
+
+[[flagged-difference]]
+scenario = "a-real-worker-reports-the-release-it-runs-and-a-failed-update-is-bounded"
+systems = ["rust"]
+flag = ""
+reason = "v1's workers run the release the controller publishes, so a worker's version equals the controller's; a Rust worker reports the version of its own signed release, and the controller publishes none of its own"
